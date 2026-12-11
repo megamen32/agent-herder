@@ -272,6 +272,7 @@ mod wait_registration_tests {
             (
                 catalog::WaitKind::Process {
                     execution: catalog::ProcessExecution::Start {
+                        scratch: None,
                         argv: vec!["true".into()],
                         cwd: "/tmp".into(),
                         deadline_unix_ms: None,

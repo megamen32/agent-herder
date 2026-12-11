@@ -65,7 +65,7 @@ fn main() {
             return Ok(herder::process::WorkerOutcome::Completed);
         }
         let record = store.status(&execution)?.record;
-        let mut hooks = herder::application::process_bindings::BindingHooks::new(
+        let mut hooks = herder::application::process_bindings::ProcessHooks::new(
             &store,
             &execution,
             &record.principal_ref,

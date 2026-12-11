@@ -119,6 +119,7 @@ impl Fixture {
     fn prepare(&self, key: &str, argv: Vec<String>) -> ExecutionRecord {
         self.store
             .prepare_start(StartRequest {
+                scratch: None,
                 principal_ref: "alice".into(),
                 session_ref: "session-a".into(),
                 request_key: key.into(),

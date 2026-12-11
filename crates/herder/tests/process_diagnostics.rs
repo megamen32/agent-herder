@@ -71,6 +71,7 @@ impl Fixture {
         );
         let store = ExecutionStore::open(root.join("executions"), "fixture-node").unwrap();
         let config = ProcessRuntimeConfig {
+            scratch_policy: None,
             version: 1,
             node_ref: "fixture-node".into(),
             worker: "/bin/true".into(),
@@ -121,6 +122,7 @@ impl Fixture {
         };
         let record = store
             .prepare_start(StartRequest {
+                scratch: None,
                 principal_ref: "alice".into(),
                 session_ref: "session-fixture".into(),
                 request_key: "fixture-request".into(),

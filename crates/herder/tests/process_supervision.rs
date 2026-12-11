@@ -47,6 +47,7 @@ impl Fixture {
     }
     fn request(&self, key: &str, script: &str) -> StartRequest {
         StartRequest {
+            scratch: None,
             principal_ref: "alice".into(),
             session_ref: "session-on-test-node".into(),
             request_key: key.into(),
