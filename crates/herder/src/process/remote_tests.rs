@@ -215,6 +215,7 @@ impl RemoteTransport for FakeRemote {
             source: serde_json::json!({"execution_ref":self.record.execution_ref,"executor_node":self.record.node_ref,
                 "request_digest":self.record.payload_hash,"source":null}),
             snapshot: ExecutionSnapshot {
+                scratch: None,
                 record: self.record.clone(),
                 observation: if live {
                     ExecutionObservation::ConfirmedLive

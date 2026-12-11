@@ -398,6 +398,7 @@ impl NativeExec {
         }
         validated.io.spec_hash = self.spec_hash(owner, run_id, step_key, &options_hash);
         let request = StartRequest {
+            scratch: None,
             principal_ref: owner.into(),
             session_ref: self.scope(run_id),
             request_key: step_key.into(),
@@ -700,7 +701,8 @@ fn status_value(descriptor: &PreparedExec, record: &ExecutionRecord, now_ms: u64
         Some(CompletionReason::Exited) => "completed",
         Some(CompletionReason::Cancelled) => "cancelled",
         Some(CompletionReason::TimedOut) => "timed_out",
-        Some(CompletionReason::LaunchFailed | CompletionReason::LeaseLost) => "failed",
+        Some(CompletionReason::LaunchFailed | CompletionReason::LeaseLost
+            | CompletionReason::StorageDenied | CompletionReason::StoragePressure) => "failed",
         Some(CompletionReason::ObservationLost) => "reconcile_required",
         None => match record.state {
             ExecutionState::Prepared => "prepared",

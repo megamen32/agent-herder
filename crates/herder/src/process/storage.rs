@@ -311,6 +311,9 @@ impl ExecutionStore {
                 if !r.cwd.is_dir() {
                     return Err(invalid("command cwd is not a directory"));
                 }
+                if let Some(scratch) = &r.scratch {
+                    scratch.validate()?;
+                }
                 if r.stop_grace_ms > 300_000 {
                     return Err(invalid("stop grace exceeds five minutes"));
                 }
@@ -985,11 +988,13 @@ impl ExecutionStore {
         } else {
             ExecutionObservation::Unknown
         };
+        let scratch = self.scratch_status(&record);
         Ok(ExecutionSnapshot {
             record,
             observation,
             confirmed_live,
             worker_lock_held,
+            scratch,
         })
     }
     /// Read only the bounded retained output, never the private command inputs.

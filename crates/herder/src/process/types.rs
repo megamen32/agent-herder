@@ -13,6 +13,8 @@ pub struct StartRequest {
     pub deadline_unix_ms: Option<u64>,
     #[serde(default = "default_stop_grace")]
     pub stop_grace_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch: Option<super::scratch::ScratchRequest>,
     /// Explicit native-workflow inputs. Omission preserves old request hashes.
     /// These private execution inputs must never be copied into public diagnostics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -20,6 +22,39 @@ pub struct StartRequest {
 }
 pub fn default_stop_grace() -> u64 {
     2_000
+}
+
+#[cfg(test)]
+mod scratch_compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_start_payload_bytes_and_hash_inputs_do_not_change() {
+        let legacy = r#"{"mode":"start","request":{"principal_ref":"alice","session_ref":"session","request_key":"key","argv":["/bin/true"],"cwd":"/owned/work","deadline_unix_ms":null,"stop_grace_ms":2000}}"#;
+        let request: ExecutionRequest = serde_json::from_str(legacy).unwrap();
+        assert_eq!(serde_json::to_string(&request).unwrap(), legacy);
+        let public = r#"{"mode":"start","argv":["/bin/true"],"cwd":"/owned/work","deadline_unix_ms":null,"stop_grace_ms":2000}"#;
+        let builder: crate::mcp::catalog::ProcessExecution = serde_json::from_str(public).unwrap();
+        assert_eq!(serde_json::to_string(&builder).unwrap(), public);
+    }
+
+    #[test]
+    fn optional_scratch_changes_identity_and_is_rejected_for_attach_and_remote() {
+        let plain = serde_json::json!({"mode":"start","argv":["/bin/true"],"cwd":"/owned/work","deadline_unix_ms":null,"stop_grace_ms":2000});
+        let mut enrolled = plain.clone();
+        enrolled["scratch"] = serde_json::json!({"policy_ref":"owned","peak_bytes":1024});
+        let typed: crate::mcp::catalog::ProcessExecution =
+            serde_json::from_value(enrolled).unwrap();
+        assert_ne!(serde_json::to_value(typed).unwrap(), plain);
+        for value in [
+            serde_json::json!({"mode":"attach","pid":1,"scratch":{"policy_ref":"owned","peak_bytes":1}}),
+            serde_json::json!({"mode":"remote_start","executor_ref":"remote","argv":["/bin/true"],"cwd":"/owned/work","deadline_unix_ms":1,"scratch":{"policy_ref":"owned","peak_bytes":1}}),
+        ] {
+            assert!(
+                serde_json::from_value::<crate::mcp::catalog::ProcessExecution>(value).is_err()
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +197,8 @@ pub enum CompletionReason {
     LaunchFailed,
     LeaseLost,
     ObservationLost,
+    StorageDenied,
+    StoragePressure,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -251,6 +288,8 @@ pub struct ExecutionSnapshot {
     pub observation: ExecutionObservation,
     pub confirmed_live: bool,
     pub worker_lock_held: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch: Option<super::scratch::ScratchStatus>,
 }
 
 /// This operation never stops an admitted worker or an attached external process.

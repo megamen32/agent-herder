@@ -1165,7 +1165,7 @@ impl BoundOwner {
         AutomationOwner::new(self.identity.clone(), modules)
     }
 }
-fn merge_wait_status(
+pub(super) fn merge_wait_status(
     mut base: rmcp::model::CallToolResult,
     extra: rmcp::model::CallToolResult,
 ) -> rmcp::model::CallToolResult {

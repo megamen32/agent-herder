@@ -128,6 +128,7 @@ impl Fixture {
         )
         .unwrap();
         let config = ProcessRuntimeConfig {
+            scratch_policy: None,
             remote_executors: Vec::new(),
             version: 1,
             node_ref: "node".into(),
@@ -190,6 +191,7 @@ impl Fixture {
 
     fn held_execution(&self) -> catalog::ProcessExecution {
         catalog::ProcessExecution::Start {
+            scratch: None,
             argv: vec![
                 "/bin/sh".into(), "-c".into(),
                 "printf 'run\\n' >> \"$1\"; i=0; while [ ! -e \"$2\" ] && [ \"$i\" -lt 120 ]; do sleep 0.05; i=$((i+1)); done".into(),
@@ -644,6 +646,7 @@ async fn completion_available_during_registration_returns_ready_without_wake() {
     let record = fixture
         .store()
         .prepare_start(StartRequest {
+            scratch: None,
             io: None,
             principal_ref: "alice".into(),
             session_ref: "parent".into(),
@@ -676,6 +679,7 @@ async fn completion_available_during_registration_returns_ready_without_wake() {
             request_key: key,
             rule: catalog::AutomationRule::ProcessCompletion {
                 execution: catalog::ProcessExecution::Start {
+                    scratch: None,
                     argv,
                     cwd: fixture.root.display().to_string(),
                     deadline_unix_ms: None,
@@ -1771,6 +1775,7 @@ async fn stop_after_durable_registration_before_launch_prevents_a_new_build_afte
         cwd,
         deadline_unix_ms,
         stop_grace_ms,
+        ..
     } = &execution
     else {
         panic!("expected supervised start")
@@ -1778,6 +1783,7 @@ async fn stop_after_durable_registration_before_launch_prevents_a_new_build_afte
     let record = fixture
         .store()
         .prepare_start(StartRequest {
+            scratch: None,
             io: None,
             principal_ref: "alice".into(),
             session_ref: session_ref.clone(),
@@ -1987,6 +1993,7 @@ async fn disabled_continuation_blocks_prepared_recovery_but_keeps_cancel_cleanup
         cwd,
         deadline_unix_ms,
         stop_grace_ms,
+        ..
     } = &execution
     else {
         panic!()
@@ -1994,6 +2001,7 @@ async fn disabled_continuation_blocks_prepared_recovery_but_keeps_cancel_cleanup
     let record = fixture
         .store()
         .prepare_start(StartRequest {
+            scratch: None,
             io: None,
             principal_ref: "alice".into(),
             session_ref: session_ref.clone(),

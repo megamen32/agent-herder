@@ -66,6 +66,7 @@ pub struct RemoteStartRequest {
 impl RemoteStartRequest {
     pub fn command(&self) -> StartRequest {
         StartRequest {
+            scratch: None,
             io: None,
             principal_ref: self.principal_ref.clone(),
             session_ref: self.session_ref.clone(),
