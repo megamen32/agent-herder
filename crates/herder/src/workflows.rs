@@ -14886,7 +14886,10 @@ mod tests {
             let unconfirmed = app.jobs.get(&job.id).unwrap().unwrap();
             assert_eq!(unconfirmed.state, JobState::Running);
             let snapshot = unconfirmed.result.unwrap();
-            assert_eq!(snapshot["journal"]["0:report"]["ok"], true);
+            let saved: Journal = serde_json::from_value(snapshot["journal"].clone()).unwrap();
+            assert!(saved["0:report"].is_ok());
+            assert_eq!(saved["0:report"].revision(), 1);
+            assert_eq!(matches!(saved["0:report"], JournalValue::Sequenced { .. }), stable_exec_order);
             assert_eq!(snapshot["dispatch"]["0:report"]["last_message_id"], "message-1");
             let finished = terminal_with_ticks(&app, &job.id).await;
             assert_eq!(finished.state, JobState::Completed, "{finished:?}");
