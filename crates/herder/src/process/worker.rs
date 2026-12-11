@@ -18,6 +18,9 @@ pub trait ExecutionHooks {
     fn before_spawn(&mut self, _record: &ExecutionRecord) -> io::Result<()> {
         Ok(())
     }
+    fn scratch_directory(&self) -> Option<&std::path::Path> {
+        None
+    }
     fn tick(&mut self, _record: &ExecutionRecord) -> io::Result<()> {
         Ok(())
     }
@@ -94,10 +97,24 @@ pub fn run_worker_with_hooks(
             store,
             &mut record,
             hooks,
-            CompletionReason::LeaseLost,
+            super::scratch::hook_failure_reason(&error),
             tree_complete,
             false,
             Some(bounded_detail(error)),
+        )?;
+        return Ok(WorkerOutcome::Completed);
+    }
+    if matches!(&record.request, ExecutionRequest::Start(r) if r.scratch.is_some())
+        && hooks.scratch_directory().is_none()
+    {
+        finish(
+            store,
+            &mut record,
+            hooks,
+            CompletionReason::StorageDenied,
+            true,
+            false,
+            Some("scratch request has no native storage admission".into()),
         )?;
         return Ok(WorkerOutcome::Completed);
     }
@@ -149,6 +166,13 @@ fn finish(
     detail: Option<String>,
 ) -> io::Result<()> {
     let directory = store.execution_directory(&record.execution_ref)?;
+    if matches!(&record.request, ExecutionRequest::Start(r) if r.scratch.is_some()) {
+        // Retain results before making scratch eligible, including empty logs
+        // for an admission denial. These paths are outside the scratch root.
+        for name in ["stdout.log", "stderr.log"] {
+            open_private(&directory.join(name), true, true)?.sync_all()?;
+        }
+    }
     let receipt = CompletionReceipt {
         execution_ref: record.execution_ref.clone(),
         node_ref: record.node_ref.clone(),
@@ -243,6 +267,11 @@ fn supervise_command(
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr));
+        if let Some(scratch) = hooks.scratch_directory() {
+            command.env("HERDER_SCRATCH_DIR", scratch);
+        } else {
+            command.env_remove("HERDER_SCRATCH_DIR");
+        }
         unsafe {
             command.pre_exec(move || {
                 if let Some(cutoff) = remote_permit
@@ -329,7 +358,11 @@ fn supervise_command(
         }
         if stop.is_none() {
             if let Err(error) = hooks.tick(&record) {
-                stop = Some((CompletionReason::LeaseLost, now, bounded_detail(error)));
+                stop = Some((
+                    super::scratch::hook_failure_reason(&error),
+                    now,
+                    bounded_detail(error),
+                ));
             } else if store.cancellation_requested(&record.execution_ref)? {
                 stop = Some((
                     CompletionReason::Cancelled,

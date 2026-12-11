@@ -12,6 +12,8 @@ pub mod remote;
 mod remote_controller;
 mod remote_deadline;
 mod remote_endpoint;
+pub mod scratch;
+pub mod scratch_policy;
 pub(crate) mod storage;
 mod types;
 mod worker;

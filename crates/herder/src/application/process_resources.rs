@@ -482,6 +482,7 @@ mod tests {
                     .as_nanos()
             ));
             let config = ProcessRuntimeConfig {
+                scratch_policy: None,
                 remote_executors: Vec::new(),
                 version: 1,
                 node_ref: "fixture-node".into(),

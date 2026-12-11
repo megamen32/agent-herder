@@ -1,7 +1,7 @@
 //! Durable process waits in the existing scoped authority; no second scheduler service.
 use crate::{
     application::{
-        process_bindings::{self, BindingHooks, ProcessRuntimeConfig},
+        process_bindings::{self, ProcessHooks, ProcessRuntimeConfig},
         process_diagnostics::{self, WaitDiagnosticContext},
     },
     auth::identity::{Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource},
@@ -144,6 +144,9 @@ impl ProcessAutomationApplication {
     ) -> io::Result<Self> {
         config.validate()?;
         let store = ExecutionStore::open(&config.execution_root, &config.node_ref)?;
+        if let Some(policy) = &config.scratch_policy {
+            store.install_scratch_policy(policy)?;
+        }
         Ok(Self {
             authority,
             instance,
@@ -617,7 +620,18 @@ impl ProcessAutomationApplication {
                 cwd,
                 deadline_unix_ms,
                 stop_grace_ms,
+                scratch,
             } => {
+                if let Some(request) = scratch {
+                    let policy = self
+                        .config
+                        .scratch_policy
+                        .as_ref()
+                        .ok_or("scratch_policy_not_configured")?;
+                    if request.policy_ref != policy.policy_ref {
+                        return Err("scratch_policy_mismatch");
+                    }
+                }
                 self.store
                     .prepare_start(StartRequest {
                         principal_ref: rule.principal.clone(),
@@ -627,6 +641,7 @@ impl ProcessAutomationApplication {
                         cwd: cwd.into(),
                         deadline_unix_ms: *deadline_unix_ms,
                         stop_grace_ms: stop_grace_ms.unwrap_or(2000),
+                        scratch: scratch.clone(),
                     })
                     .map_err(|_| "execution_prepare_failed")?;
             }
@@ -980,7 +995,7 @@ impl ProcessAutomationApplication {
             return self.snapshot_value(rule);
         };
         // Finalization is idempotent and may be recovered after a worker crash.
-        let mut hooks = BindingHooks::new(&self.store, &rule.execution_ref, &rule.principal)
+        let mut hooks = ProcessHooks::new(&self.store, &rule.execution_ref, &rule.principal)
             .map_err(|_| "binding_unavailable")?;
         if let Err(e) = hooks.terminal(&snapshot.record, receipt) {
             state.detail = Some(format!("lease finalization pending: {e}"));
