@@ -179,7 +179,9 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
         if (run.id !== selected?.id) return runView(run);
         const [graph, state] = await Promise.allSettled([
           request<{ graph: { nodes: RuntimeNode[] } }>(`/api/workflow-runs/${encodeURIComponent(run.id)}/graph`),
-          run.metadata?.workflow ? request<{ state: RuntimeState[] }>(`${definitionPath(run.metadata.workflow)}/state`) : Promise.resolve({ state: [] }),
+          Promise.resolve().then(() => run.metadata?.workflow
+            ? request<{ state: RuntimeState[] }>(`${definitionPath(run.metadata.workflow)}/state`)
+            : { state: [] }),
         ]);
         const view = runView(run, graph.status === "fulfilled" ? graph.value.graph.nodes : [], state.status === "fulfilled" ? state.value.state : []);
         const message = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);

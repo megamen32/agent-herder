@@ -10,6 +10,7 @@ import {
   type WorkflowStep,
 } from "./workflow-api.js";
 import { declaredSteps } from "./workflow-inspection.js";
+import { automationUpdate, type WorkflowAutomationAction } from "./workflow-policy.js";
 import "./workflow-screen.css";
 
 type WorkflowSection = "definitions" | "automations" | "executions" | "active";
@@ -154,6 +155,7 @@ export interface WorkflowWorkspaceProps {
   onDelete?: () => void;
   onRun?: () => void;
   onToggleAutomation?: (automation: WorkflowAutomation) => void;
+  onEnableAutomationSchedule?: (automation: WorkflowAutomation) => void;
   onSelectExecution?: (execution: WorkflowExecution) => void;
 }
 
@@ -178,6 +180,7 @@ export function WorkflowWorkspace({
   onDelete,
   onRun,
   onToggleAutomation,
+  onEnableAutomationSchedule,
   onSelectExecution,
 }: WorkflowWorkspaceProps) {
   const [localSection, setLocalSection] = React.useState<WorkflowSection>(initialSection);
@@ -226,6 +229,7 @@ export function WorkflowWorkspace({
         <header><div><span>{automation.trigger.kind === "resource" ? "Ресурс" : automation.trigger.kind}</span><h4>{automation.trigger.kind === "resource" ? `Ресурс · ${automation.trigger.label}` : automation.trigger.label}</h4></div><button type="button" role="switch" aria-checked={automation.enabled} aria-label={`${automation.enabled ? "Выключить" : "Включить"} ${automation.workflowName}`} disabled={busy} onClick={() => onToggleAutomation?.(automation)}><span /></button></header>
         <p><strong>{automation.workflowName}</strong><span>{automation.enabled ? "Включена" : "Выключена"} · ревизия {automation.revision}</span></p>
         <ResourceTriggerFacts automation={automation} />
+        {automationUpdate(automation, "enableSchedule") && <button type="button" disabled={busy} onClick={() => onEnableAutomationSchedule?.(automation)}>Включить расписание</button>}
         <footer><span>Обновлено {formatDate(automation.updatedAt)}</span>{automation.nextRunAt && <span>Следующий запуск {formatDate(automation.nextRunAt)}</span>}</footer>
       </article>)}</div>}
     </section>}
@@ -353,10 +357,14 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
     runAttempt.current = attempt;
     void operate(async () => { const execution = await client.run(definition.name, {}, attempt.key); const next = await client.list(execution.id); runAttempt.current = undefined; setSelectedExecution([...next.activeRuns, ...next.executions].find((run) => run.id === execution.id) ?? execution); setOverview(next); });
   };
-  const toggleAutomation = (automation: WorkflowAutomation) => void operate(async () => {
-    await client.setAutomationEnabled(automation.id, { enabled: !automation.enabled, expectedRevision: automation.revision });
-    setOverview(await client.list());
-  });
+  const changeAutomation = (automation: WorkflowAutomation, action: WorkflowAutomationAction) => {
+    const update = automationUpdate(automation, action);
+    if (!update) return;
+    void operate(async () => {
+      await client.setAutomationEnabled(automation.id, update);
+      setOverview(await client.list());
+    });
+  };
   const inspectExecution = async (execution: WorkflowExecution) => {
     const request = ++executionRequest.current;
     setSelectedExecution({ ...execution, inspectionLoading: true, inspectionErrors: undefined });
@@ -384,5 +392,8 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
     onReloadDefinition={() => { if (definition) void operate(() => openDefinition(definition.name, true)); }}
     onDraftNameChange={setDraftName} onDraftSourceChange={setDraftSource}
     onCreate={() => { selectionVersion.current += 1; setCreating(true); setDefinition(undefined); setDraftName(""); setDraftSource(NEW_WORKFLOW_SOURCE); setOperationError(""); }}
-    onSave={() => void save()} onRetryInspection={retryInspection} onDelete={remove} onRun={run} onToggleAutomation={toggleAutomation} onSelectExecution={(execution) => void inspectExecution(execution)} />;
+    onSave={() => void save()} onRetryInspection={retryInspection} onDelete={remove} onRun={run}
+    onToggleAutomation={(automation) => changeAutomation(automation, "toggle")}
+    onEnableAutomationSchedule={(automation) => changeAutomation(automation, "enableSchedule")}
+    onSelectExecution={(execution) => void inspectExecution(execution)} />;
 }

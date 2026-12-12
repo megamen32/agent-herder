@@ -15,6 +15,146 @@ def load(name, path):
 rollout = load("rollout_rust_http", "deploy/fleet/rollout-rust-http.py")
 builder = load("build_rust_http", "deploy/fleet/build-rust-http.py")
 class CatalogSelection(unittest.TestCase):
+    def test_typescript_rollback_rejects_migrated_previous_shared_store(self):
+        self.assert_typescript_store_restoration(shared=True)
+
+    def test_typescript_rollback_checks_only_its_previous_store(self):
+        self.assert_typescript_store_restoration(shared=False)
+
+    def assert_typescript_store_restoration(self, *, shared):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old, new = "a" * 40, "b" * 40
+            state = {key: root / key for key in ("config", "current", "dropin")}
+            original = json.dumps({"sourceSha": old}).encode()
+            state["config"].write_bytes(original)
+            state["current"].symlink_to(root / old)
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"database": str(root / "owner.db")}))
+            candidate_store = root / "owner.workflows.json"
+            previous_store = root / "legacy" / "workflows.json"
+            previous_store.parent.mkdir()
+            legacy = b'[{"name":"example","source":"return 1;","updatedAt":"fixture"}]'
+            upgraded = b'{"workflows":null,"herder_workflows_v2":{"workflows":[]}}'
+            candidate_store.write_bytes(legacy)
+            if shared:
+                previous_store.symlink_to(candidate_store)
+            else:
+                previous_store.write_bytes(legacy)
+            args = Namespace(fleet_dir=root, unit="herder.service", previous_sha=old, sha=new,
+                             rollback=False, public_origin=None, port=18787, auth_config=None,
+                             owner_profiles=[profile], web_root=root)
+            starts = []
+
+            def command(argv, **kwargs):
+                if argv == ["systemctl", "--user", "daemon-reload"]:
+                    return Mock(returncode=0)
+                self.assertEqual(argv, ["systemctl", "--user", "start", args.unit])
+                selected = json.loads(state["config"].read_text())["sourceSha"]
+                starts.append(selected)
+                if selected == new:
+                    candidate_store.write_bytes(upgraded)
+                else:
+                    self.assertIsInstance(json.loads(previous_store.read_bytes()), list)
+                return Mock(returncode=0)
+
+            with (patch.object(rollout, "paths", return_value=state),
+                  patch.object(rollout, "candidate", return_value=(root / new, {"binary_sha256": "fixture"})),
+                  patch.object(rollout, "legacy_workflow_stores", return_value=([previous_store], (42, "fixture")), create=True),
+                  patch.object(rollout, "quiesce_unit") as stop,
+                  patch.object(rollout, "verify_external_workflow_writers"),
+                  patch.object(rollout.subprocess, "run", side_effect=command),
+                  patch.object(rollout, "active_generation", return_value=(42, "fixture")),
+                  patch.object(rollout, "mcp_ready", side_effect=ValueError("candidate_readiness_failed")),
+                  patch.object(rollout.time, "monotonic", return_value=1.0)):
+                expected = "workflow_store_rollback_incompatible" if shared else "candidate_readiness_failed"
+                with self.assertRaisesRegex(ValueError, expected):
+                    rollout.apply(args, Mock(spec=rollout.ResourceLease))
+                self.assertEqual(stop.call_count, 2)
+            self.assertEqual(starts, [new] if shared else [new, old])
+            self.assertEqual(candidate_store.read_bytes(), upgraded)
+            if not shared:
+                self.assertEqual(previous_store.read_bytes(), legacy)
+                self.assertEqual(state["config"].read_bytes(), original)
+                self.assertEqual(state["current"].readlink(), root / old)
+                self.assertFalse(state["dropin"].exists())
+
+    def test_partial_stop_readback_failure_restores_only_after_fresh_safe_proof(self):
+        for outcome in ("inactive", "active", "readback_error", "populated"):
+            with self.subTest(outcome=outcome):
+                self.assert_partial_stop_recovery(outcome)
+
+    def test_stop_error_restores_only_if_fresh_readback_proves_inactive(self):
+        for outcome in ("inactive", "active"):
+            with self.subTest(outcome=outcome):
+                self.assert_partial_stop_recovery(outcome, stop_error=True)
+
+    def assert_partial_stop_recovery(self, outcome, *, stop_error=False):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old, new = "a" * 40, "b" * 40
+            state = {key: root / key for key in ("config", "current", "dropin")}
+            original = json.dumps({"sourceSha": old}).encode()
+            state["config"].write_bytes(original)
+            state["current"].symlink_to(root / old)
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"database": str(root / "owner.db")}))
+            cgroup = root / "cgroup"
+            (cgroup / "herder.service").mkdir(parents=True)
+            (cgroup / "cgroup.controllers").touch()
+            (cgroup / "herder.service" / "cgroup.events").write_text(
+                "populated 1\n" if outcome == "populated" else "populated 0\n")
+            args = Namespace(fleet_dir=root, unit="herder.service", previous_sha=old, sha=new,
+                             rollback=False, public_origin=None, port=18787, auth_config=None,
+                             owner_profiles=[profile], web_root=root)
+            active = "LoadState=loaded\nActiveState=active\nMainPID=42\nControlGroup=/herder.service\nTriggeredBy=\nInvocationID=fixture\n"
+            inactive = "LoadState=loaded\nActiveState=inactive\nMainPID=0\nControlGroup=\nTriggeredBy=\n"
+            shows, stops, starts = [], [], []
+
+            def command(argv, **kwargs):
+                if argv[:3] == ["systemctl", "--user", "show"]:
+                    shows.append(argv)
+                    if len(shows) == 1:
+                        return Mock(stdout=active)
+                    if (not stop_error and len(shows) == 2) or outcome == "readback_error":
+                        raise rollout.subprocess.CalledProcessError(1, argv)
+                    self.assertEqual(len(shows), 2 if stop_error else 3, "read-only recovery is bounded")
+                    return Mock(stdout=active if outcome == "active" else inactive)
+                if argv == ["systemctl", "--user", "stop", args.unit]:
+                    stops.append(argv)
+                    if stop_error:
+                        raise rollout.subprocess.CalledProcessError(1, argv)
+                    return Mock(returncode=0)
+                if argv == ["systemctl", "--user", "daemon-reload"]:
+                    return Mock(returncode=0)
+                self.assertEqual(argv, ["systemctl", "--user", "start", args.unit])
+                self.assertEqual(state["config"].read_bytes(), original)
+                self.assertEqual(state["current"].readlink(), root / old)
+                self.assertFalse(state["dropin"].exists())
+                starts.append(old)
+                return Mock(returncode=0)
+
+            real_quiesce = rollout.quiesce_unit
+            real_confirm = getattr(rollout, "confirm_unit_stopped", None)
+
+            def confirm(unit, group, *_):
+                self.assertIsNotNone(real_confirm)
+                return real_confirm(unit, group, cgroup)
+
+            with (patch.object(rollout, "paths", return_value=state),
+                  patch.object(rollout, "candidate", return_value=(root / new, {"binary_sha256": "fixture"})),
+                  patch.object(rollout, "legacy_workflow_stores", return_value=([root / "legacy" / "workflows.json"], (42, "fixture")), create=True),
+                  patch.object(rollout, "quiesce_unit", side_effect=lambda unit, **kwargs: real_quiesce(unit, cgroup, **kwargs)),
+                  patch.object(rollout, "confirm_unit_stopped", side_effect=confirm, create=True),
+                  patch.object(rollout, "verify_external_workflow_writers"),
+                  patch.object(rollout.subprocess, "run", side_effect=command)):
+                with self.assertRaises((ValueError, rollout.subprocess.CalledProcessError)):
+                    rollout.apply(args, Mock(spec=rollout.ResourceLease))
+            self.assertEqual(len(stops), 1, "an ambiguous stop must never be repeated")
+            self.assertEqual(len(shows), 2 if stop_error else 3, "recovery must obtain fresh process evidence")
+            self.assertEqual(starts, [old] if outcome == "inactive" else [])
+            self.assertEqual(state["config"].read_bytes(), original)
+
     def test_legacy_store_survives_failed_daemon_reload(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -45,6 +185,7 @@ class CatalogSelection(unittest.TestCase):
 
             with (patch.object(rollout, "paths", return_value=state),
                   patch.object(rollout, "candidate", return_value=(root / new, {"binary_sha256": "fixture"})),
+                  patch.object(rollout, "legacy_workflow_stores", return_value=([store], (42, "fixture")), create=True),
                   patch.object(rollout, "quiesce_unit"),
                   patch.object(rollout, "verify_external_workflow_writers"),
                   patch.object(rollout.subprocess, "run", side_effect=command)):
@@ -98,6 +239,7 @@ class CatalogSelection(unittest.TestCase):
 
             with (patch.object(rollout, "paths", return_value=state),
                   patch.object(rollout, "candidate", return_value=(release, {"binary_sha256": "fixture"})),
+                  patch.object(rollout, "legacy_workflow_stores", return_value=([root / "legacy" / "workflows.json"], (42, "fixture")), create=True),
                   patch.object(rollout, "quiesce_unit", side_effect=lambda _, **kwargs: events.append("stopped")),
                   patch.object(rollout, "verify_external_workflow_writers", side_effect=verify),
                   patch.object(rollout.subprocess, "run", side_effect=command)):
@@ -189,7 +331,7 @@ class CatalogSelection(unittest.TestCase):
                                         ("failed", "0", False),
                                         ("inactive", "42", False)]:
                 with self.subTest(state=state, pid=pid):
-                    after = f"LoadState=loaded\nActiveState={state}\nMainPID={pid}\nControlGroup=\n"
+                    after = f"LoadState=loaded\nActiveState={state}\nMainPID={pid}\nControlGroup=\nTriggeredBy=\n"
                     with patch.object(rollout.subprocess, "run", side_effect=[
                         Mock(stdout=failed), Mock(), Mock(stdout=after),
                     ]) as systemctl:
@@ -319,7 +461,7 @@ class CatalogSelection(unittest.TestCase):
                     rollout.quiesce_unit("herder.service", root, stores=(store,), proc=root)
                 self.assertEqual(systemctl.call_count, 1)
             (root / "43" / "environ").write_bytes(b"")
-            stopped = "LoadState=loaded\nActiveState=inactive\nMainPID=0\nControlGroup=\n"
+            stopped = "LoadState=loaded\nActiveState=inactive\nMainPID=0\nControlGroup=\nTriggeredBy=\n"
             with patch.object(rollout.subprocess, "run", side_effect=[Mock(stdout=active), Mock(), Mock(stdout=stopped)]) as systemctl:
                 rollout.quiesce_unit("herder.service", root, stores=(store,), proc=root)
                 self.assertEqual(systemctl.call_args_list[1].args[0][-2:], ["stop", "herder.service"])
@@ -335,7 +477,7 @@ class CatalogSelection(unittest.TestCase):
             events = group / "cgroup.events"
             events.write_text("populated 0\nfrozen 0\n")
             active = "LoadState=loaded\nActiveState=active\nMainPID=42\nControlGroup=/herder.service\nTriggeredBy=\n"
-            stopped = "LoadState=loaded\nActiveState=inactive\nMainPID=0\nControlGroup=\n"
+            stopped = "LoadState=loaded\nActiveState=inactive\nMainPID=0\nControlGroup=\nTriggeredBy=\n"
             with patch.object(rollout.subprocess, "run", side_effect=[
                 Mock(stdout=active), Mock(), Mock(stdout=stopped),
             ]) as systemctl:

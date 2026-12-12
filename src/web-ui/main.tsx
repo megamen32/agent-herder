@@ -50,6 +50,7 @@ import type {MeshAddress} from '../mesh/protocol.js';
 import { FleetCabinet } from "./fleet/FleetCabinet.js";
 import { RagSearchView } from "./rag-search-view.js";
 import { WorkflowScreen } from "./workflow-screen.js";
+import { shouldRestoreSessionLink } from "./workflow-policy.js";
 import { creationModels } from "./creation-models.js";
 import { isLongVisibleMessage, readCollapseLongMessages, writeCollapseLongMessages } from "./message-collapse.js";
 import { MessageActivityRows, groupMessagePartSegments } from "./message-activity.js";
@@ -846,18 +847,6 @@ function App() {
   const linkedKey=externalSessionLink?(deepLinkKey??activeKey):(activeKey?.startsWith('mesh:')?activeKey:undefined);
   const linkedResolution=React.useMemo(()=>linkedKey?resolveSessionDeepLink(linkedKey,directory.rows.map(row=>row.address),directory.localHostId,!directory.pending&&!directory.partial&&!directory.more,detailsVerified&&details?.session?[...sessions,details.session]:sessions):undefined,[linkedKey,directory.rows,directory.localHostId,directory.pending,directory.partial,directory.more,sessions,detailsVerified,details?.session]);
   const linkedLocalKey=localSessionReadKey(linkedKey??activeKey,linkedResolution);
-  React.useEffect(()=>{
-    if(!linkedResolution)return;
-    if(linkedResolution.kind==='remote'){
-      const address=linkedResolution.address;
-      setRemoteSelection(current=>current&&JSON.stringify(current)===JSON.stringify(address)?current:address);
-      const key=`mesh:${JSON.stringify([address.hostId,address.harness,address.nativeSessionId])}`;
-      writeSessionToHash(key);setDeepLinkKey(key);setActiveKey(key);setMobileView('chat');
-    }else{
-      setRemoteSelection(undefined);
-      if(linkedResolution.kind==='local'&&linkedResolution.key!==activeKey){setDeepLinkKey(linkedResolution.key);setActiveKey(linkedResolution.key);}
-    }
-  },[linkedResolution,activeKey]);
   const detailsReadGateRef = React.useRef(new DetailsReadGate());
   const [mobileView, setMobileView] = React.useState<"sessions" | "chat">(() => readPage() !== "chat" || readSessionFromHash() ? "chat" : "sessions");
   // На телефоне панель открывается тем, чем владелец закончил: открытая
@@ -1937,6 +1926,19 @@ function App() {
   }, [statisticsDays]);
   React.useEffect(() => { if (showStatistics) void loadStatistics(statisticsDays); }, [showStatistics]);
   const page = showSearch ? "search" : showProjects ? settingsTab : showFleet ? "machines" : showWorkflows ? "workflows" : showJobs ? "jobs" : showStatistics ? "statistics" : showLogs ? "logs" : showQuota ? "quota" : automationSettings || "chat";
+  React.useEffect(()=>{
+    if(!shouldRestoreSessionLink(page)){setRemoteSelection(undefined);return;}
+    if(!linkedResolution)return;
+    if(linkedResolution.kind==='remote'){
+      const address=linkedResolution.address;
+      setRemoteSelection(current=>current&&JSON.stringify(current)===JSON.stringify(address)?current:address);
+      const key=`mesh:${JSON.stringify([address.hostId,address.harness,address.nativeSessionId])}`;
+      writeSessionToHash(key);setDeepLinkKey(key);setActiveKey(key);setMobileView('chat');
+    }else{
+      setRemoteSelection(undefined);
+      if(linkedResolution.kind==='local'&&linkedResolution.key!==activeKey){setDeepLinkKey(linkedResolution.key);setActiveKey(linkedResolution.key);}
+    }
+  },[linkedResolution,activeKey,page]);
   const pageRef = React.useRef<HerderPage>(readPage());
   React.useEffect(() => {
     if (pageRef.current === page) return;

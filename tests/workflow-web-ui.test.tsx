@@ -86,6 +86,42 @@ const overview: WorkflowOverview = {
 };
 
 describe("workflow API contract", () => {
+  it.each([".", ".."])("keeps overview and graph when the selected workflow %s has no REST state path", async (name) => {
+    const calls: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const path = String(input); calls.push(path);
+      const responses: Record<string, unknown> = {
+        "/api/workflows": { workflows: [{ name, source: "source", revision: 3, updated_at_ms: 1000 }] },
+        "/api/workflow-automations": { automations: [{ automation_ref: "auto", workflow: name, enabled: true, revision: 7, trigger: { webhook: "changed" }, updated_at_ms: 1000 }] },
+        "/api/workflow-runs": { runs: [{ id: "selected", state: "running", created_at_ms: 1000, updated_at_ms: 1000, metadata: { workflow: name } }, { id: "history", state: "completed", created_at_ms: 1000, updated_at_ms: 900, metadata: { workflow: "normal" } }] },
+        "/api/workflow-runs/selected/graph": { graph: { nodes: [{ id: "phase", kind: "phase", status: "completed" }] } },
+      };
+      if (!(path in responses)) throw new Error("unexpected request: " + path);
+      return new Response(JSON.stringify(responses[path]), { status: 200 });
+    };
+    const result = await createWorkflowClient(fetchImpl).list("selected");
+    expect(result.definitions.map(item => item.name)).toEqual([name]);
+    expect(result.automations.map(item => item.id)).toEqual(["auto"]);
+    expect(result.executions.map(item => item.id)).toEqual(["history"]);
+    expect(result.activeRuns[0]).toMatchObject({
+      id: "selected", steps: [{ id: "phase", status: "completed" }], state: [],
+      inspectionErrors: { state: "workflow_name_not_addressable", graph: undefined },
+    });
+    expect(calls).toEqual(["/api/workflows", "/api/workflow-automations", "/api/workflow-runs", "/api/workflow-runs/selected/graph"]);
+  });
+
+  it("offers cron activation without disabling an already enabled mixed automation", async () => {
+    const fetchImpl: typeof fetch = async (input) => new Response(JSON.stringify(
+      String(input) === "/api/workflow-automations"
+        ? { automations: [{ automation_ref: "mixed", workflow: "review", enabled: true, revision: 11, trigger: { cron: "0 9 * * *", webhook: "changed" }, updated_at_ms: 1000, next_fire_at_ms: null }] }
+        : String(input) === "/api/workflow-runs" ? { runs: [] } : { workflows: [] }), { status: 200 });
+    const result = await createWorkflowClient(fetchImpl).list();
+    const html = renderToStaticMarkup(<WorkflowWorkspace overview={result} initialSection="automations" />);
+    expect(html).toContain(">Включить расписание</button>");
+    expect(html).toContain('role="switch" aria-checked="true" aria-label="Выключить review"');
+    expect(html).toContain("ревизия 11");
+  });
+
   it("exposes workflow sections as native navigation buttons, not incomplete tabs", () => {
     const markup = renderToStaticMarkup(<WorkflowWorkspace overview={overview} initialSection="definitions" />);
     expect(markup).toContain('<nav class="workflow-tabs" aria-label="Разделы workflows">');
