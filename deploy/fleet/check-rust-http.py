@@ -7,6 +7,12 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import os
+import stat
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import http_process_pair as pair
 
 
 def digest(path: Path) -> str:
@@ -15,6 +21,167 @@ def digest(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def observe_path(path: str, *, document: bool = False, empty: bool = False) -> dict:
+    """Read one declared object, never follow a link or walk a state tree."""
+    pair.absolute(path)
+    target = Path(path)
+    try:
+        before = target.lstat()
+    except FileNotFoundError:
+        return {"kind": "missing"}
+    if target.resolve(strict=True) != target:
+        raise ValueError("process_pair_noncanonical_path")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if stat.S_ISDIR(before.st_mode):
+        flags |= os.O_DIRECTORY
+    fd = os.open(path, flags)
+    try:
+        opened = os.fstat(fd)
+        def identity(s):
+            base = s.st_dev, s.st_ino, s.st_mode, s.st_uid
+            return base + ((s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+                           if stat.S_ISREG(s.st_mode) or empty else ())
+        if identity(opened) != identity(before):
+            raise ValueError("process_pair_object_changed")
+        value = {"canonical": path, "uid": opened.st_uid, "mode": stat.S_IMODE(opened.st_mode),
+                 "device": opened.st_dev, "inode": opened.st_ino, "size": opened.st_size,
+                 "mtime_ns": str(opened.st_mtime_ns), "ctime_ns": str(opened.st_ctime_ns)}
+        if stat.S_ISDIR(opened.st_mode):
+            value["kind"] = "directory"
+            if empty:
+                with os.scandir(fd) as entries:
+                    value["empty"] = next(entries, None) is None
+        elif stat.S_ISREG(opened.st_mode):
+            value["kind"] = "file"
+            if document and opened.st_size > 1024 * 1024:
+                raise ValueError("process_pair_document_too_large")
+            hasher, chunks, total = hashlib.sha256(), [], 0
+            while True:
+                chunk = os.read(fd, 1024 * 1024)
+                if not chunk:
+                    break
+                hasher.update(chunk); total += len(chunk)
+                if document:
+                    if total > 1024 * 1024:
+                        raise ValueError("process_pair_document_too_large")
+                    chunks.append(chunk)
+            value["sha256"] = hasher.hexdigest()
+            if document:
+                def unique_fields(items):
+                    result = {}
+                    for key, item in items:
+                        if key in result:
+                            raise ValueError("process_pair_duplicate_json_field")
+                        result[key] = item
+                    return result
+                def invalid_constant(_):
+                    raise ValueError("process_pair_invalid_json_number")
+                value["json"] = json.loads(b"".join(chunks), object_pairs_hook=unique_fields,
+                                           parse_constant=invalid_constant)
+        else:
+            raise ValueError("process_pair_special_file")
+        if (identity(os.fstat(fd)) != identity(before) or identity(target.lstat()) != identity(before)
+                or target.resolve(strict=True) != target):
+            raise ValueError("process_pair_object_changed")
+        return value
+    finally:
+        os.close(fd)
+
+
+def profile_resolution(path: str) -> dict:
+    """Trace only this trusted profile's ancestors, retaining every link witness."""
+    pair.absolute(path)
+    leaf = Path(path).lstat()
+    pair.require(stat.S_ISREG(leaf.st_mode), "profile_leaf_must_be_regular")
+    cursor, pending, links = Path("/"), list(Path(path).parts[1:]), []
+    while pending:
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cursor = cursor.parent
+            continue
+        entry = cursor / part
+        before = entry.lstat()
+        if stat.S_ISLNK(before.st_mode):
+            pair.require(bool(pending) and len(links) < 40, "invalid_profile_link_chain")
+            target = os.readlink(entry)
+            after = entry.lstat()
+            signature = lambda st: (st.st_dev, st.st_ino, st.st_uid, st.st_ctime_ns)
+            pair.require(signature(before) == signature(after), "profile_link_changed")
+            links.append({"path": str(entry), "target": target, "device": before.st_dev,
+                          "inode": before.st_ino, "uid": before.st_uid, "ctime_ns": str(before.st_ctime_ns)})
+            target_path = Path(target)
+            if target_path.is_absolute():
+                cursor = Path("/")
+                pending = list(target_path.parts[1:]) + pending
+            else:
+                pending = list(target_path.parts) + pending
+        else:
+            cursor = entry
+    pair.require(cursor == Path(path).resolve(strict=True), "profile_resolution_changed")
+    return {"resolved_path": str(cursor), "links": links,
+            "device": leaf.st_dev, "inode": leaf.st_ino, "uid": leaf.st_uid,
+            "mode": stat.S_IMODE(leaf.st_mode), "size": leaf.st_size,
+            "mtime_ns": str(leaf.st_mtime_ns), "ctime_ns": str(leaf.st_ctime_ns)}
+
+
+def observe_profile(path: str) -> dict:
+    # Ancestor aliases are supported only here; generic observe_path remains strict.
+    before = profile_resolution(path)
+    observed = observe_path(before["resolved_path"], document=True)
+    after = profile_resolution(path)
+    pair.require(before == after and all(observed.get(k) == before[k] for k in
+                 ("device", "inode", "uid", "mode", "size", "mtime_ns", "ctime_ns")), "profile_changed_during_read")
+    observed["profile_binding"] = {"path": path, **before, "sha256": observed["sha256"]}
+    return observed
+
+
+def observe_config(config: dict, profile_paths: list[str]) -> tuple[list[dict], dict]:
+    pair.validate_shape(config)
+    observations = {}
+    def observe(path, **kwargs):
+        observations[path] = observe_path(path, **kwargs)
+        return observations[path]
+    for root in (config["execution_root"], config["resources"]["root"]):
+        observe(root, empty=True)
+    for path in (config["execution_root"] + "/store.json",
+                 config["execution_root"] + "/scratch-policy.json",
+                 config["resources"]["root"] + "/storage.json"):
+        observe(path, document=True)
+    profiles = []
+    for path in profile_paths:
+        observed = observe_profile(path)
+        observations[path] = observed
+        document = observed.get("json")
+        pair.require(isinstance(document, dict) and isinstance(document.get("owner"), dict), "invalid_owner_profile")
+        owner = document["owner"]
+        pair.text(owner.get("principal")); pair.text(owner.get("node"))
+        profiles.append({"path": path, "sha256": observed["sha256"],
+                         "principal": owner["principal"], "node_ref": owner["node"],
+                         "binding": observed["profile_binding"]})
+    policy = config.get("scratch_policy")
+    if policy is not None:
+        observe(policy["scratch_root"]["path"])
+        observe(policy["marker_program"])
+    for executor in config.get("remote_executors", []):
+        for key in ("node_binary", "bridge", "fleet_mesh_config"):
+            observe(executor["transport"][key])
+    return profiles, observations
+
+
+def check_process_runtime(manifest: dict, release: Path) -> dict | None:
+    runtime = pair.manifest_pair(manifest, str(release))
+    if runtime is None:
+        return None
+    config_observed = observe_path(runtime["config"], document=True)
+    config = config_observed.get("json")
+    profiles, observations = observe_config(config, [p["path"] for p in runtime["owner_profiles"]])
+    observations[runtime["config"]] = config_observed
+    observations[runtime["worker"]] = observe_path(runtime["worker"])
+    return pair.validate_pair(manifest, str(release), config, profiles, observations, os.geteuid())
 
 
 def check_candidate(release: Path) -> dict[str, object]:
@@ -29,6 +196,7 @@ def check_candidate(release: Path) -> dict[str, object]:
         raise ValueError("unexpected candidate runtime")
     if not isinstance(manifest["source_sha"], str) or len(manifest["source_sha"]) != 40:
         raise ValueError("invalid candidate source SHA")
+    check_process_runtime(manifest, release)
     return manifest
 
 

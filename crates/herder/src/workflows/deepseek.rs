@@ -91,7 +91,10 @@ fn deepseek_remote_answer(
     hash.update(answer.text.as_bytes());
     let cursor = format!(
         "deepseek-v1:{}",
-        hash.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        hash.finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
     );
     if last_message_id == Some(cursor.as_str()) || last_message_id == Some(raw_id.as_str()) {
         return Ok(None);
@@ -352,11 +355,14 @@ impl WorkflowApplication {
             ModelEnvelope::Final { output } => {
                 self.release_deepseek_slot(&id, &call.key);
                 let mut completed = journal;
-                completed.insert(
-                    call.key.clone(),
+                stamp_journal(
+                    &mut completed,
+                    &call,
                     JournalValue::Ok {
                         ok: true,
                         value: output,
+                        rev: 0,
+                        issued_rev: 0,
                     },
                 );
                 self.spawn_advance(id, source, completed);
@@ -425,9 +431,10 @@ impl WorkflowApplication {
             .call(
                 &host.identity,
                 catalog::Request::Create(catalog::Create::Named {
+                    recover_only: false,
                     instance_ref,
                     name: format!("wf_{}_{}_deepseek", id, call.key.replace(':', "_")),
-                    title: Some(self.child_session_title(id, &call.args)),
+                    title: Some(self.child_session_title(id, &call.key, &call.args)),
                     cwd: host.cwd.clone(),
                     model: None,
                     reasoning_effort: None,
@@ -665,6 +672,7 @@ impl WorkflowApplication {
             key: request_key.unwrap_or(&call.id).to_owned(),
             kind: call.tool.clone(),
             args,
+            issued_rev: 0,
         })
         .await
     }
@@ -885,11 +893,14 @@ impl WorkflowApplication {
     ) {
         self.release_deepseek_slot(id, &call.key);
         let mut failed = journal.clone();
-        failed.insert(
-            call.key.clone(),
+        stamp_journal(
+            &mut failed,
+            call,
             JournalValue::Err {
                 ok: false,
                 error: error.clone(),
+                rev: 0,
+                issued_rev: 0,
             },
         );
         self.spawn_advance(id.to_owned(), source.to_owned(), failed);
@@ -932,8 +943,12 @@ fn tool_results_prompt(results: &[Value]) -> Result<String, String> {
     for result in results {
         let shortened = compact_one(result)?;
         compact.push(
-            if serde_json::to_vec(result).map_err(|error| error.to_string())?.len()
-                <= serde_json::to_vec(&shortened).map_err(|error| error.to_string())?.len()
+            if serde_json::to_vec(result)
+                .map_err(|error| error.to_string())?
+                .len()
+                <= serde_json::to_vec(&shortened)
+                    .map_err(|error| error.to_string())?
+                    .len()
             {
                 result.clone()
             } else {
@@ -969,10 +984,20 @@ mod tests {
         assert_ne!(first_prompt, second_prompt);
         let before = json!({"page":{"messages":[{"role":"user","text":first_prompt},{"role":"assistant","id":"assistant-4","text":"same answer"}]}});
         let old = deepseek_remote_answer(&before, None).unwrap().unwrap();
-        assert!(deepseek_remote_answer(&before, Some(&old.message_id)).unwrap().is_none());
+        assert!(
+            deepseek_remote_answer(&before, Some(&old.message_id))
+                .unwrap()
+                .is_none()
+        );
         let after = json!({"page":{"messages":[{"role":"user","text":second_prompt},{"role":"assistant","id":"assistant-4","text":"same answer"}]}});
-        let new = deepseek_remote_answer(&after, Some(&old.message_id)).unwrap().unwrap();
-        assert!(deepseek_remote_answer(&after, Some(&new.message_id)).unwrap().is_none());
+        let new = deepseek_remote_answer(&after, Some(&old.message_id))
+            .unwrap()
+            .unwrap();
+        assert!(
+            deepseek_remote_answer(&after, Some(&new.message_id))
+                .unwrap()
+                .is_none()
+        );
         assert!(serde_json::from_str::<Value>(&second_prompt).is_ok());
     }
     #[test]
@@ -980,12 +1005,26 @@ mod tests {
         let before = json!({"page":{"messages":[{"role":"user","text":"read"},{"role":"assistant","id":"assistant-4","text":"first answer"}]}});
         let after = json!({"page":{"messages":[{"role":"user","text":"tool results"},{"role":"assistant","id":"assistant-4","text":"later answer"}]}});
         let first = deepseek_remote_answer(&before, None).unwrap().unwrap();
-        assert!(deepseek_remote_answer(&before, Some(&first.message_id)).unwrap().is_none());
+        assert!(
+            deepseek_remote_answer(&before, Some(&first.message_id))
+                .unwrap()
+                .is_none()
+        );
         let awaiting = json!({"page":{"messages":[{"role":"user","text":"read"},{"role":"assistant","id":"assistant-4","text":"first answer"},{"role":"user","text":"tool results"}]}});
-        assert!(deepseek_remote_answer(&awaiting, Some(&first.message_id)).unwrap().is_none());
-        let later = deepseek_remote_answer(&after, Some(&first.message_id)).unwrap().unwrap();
+        assert!(
+            deepseek_remote_answer(&awaiting, Some(&first.message_id))
+                .unwrap()
+                .is_none()
+        );
+        let later = deepseek_remote_answer(&after, Some(&first.message_id))
+            .unwrap()
+            .unwrap();
         assert_eq!(later.text, "later answer");
-        assert!(deepseek_remote_answer(&after, Some(&later.message_id)).unwrap().is_none());
+        assert!(
+            deepseek_remote_answer(&after, Some(&later.message_id))
+                .unwrap()
+                .is_none()
+        );
     }
     use crate::auth::identity::{PrincipalId, VerifiedPrincipal};
     use crate::mcp::catalog::Request;

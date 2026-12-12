@@ -1,4 +1,20 @@
-async function useChatGptComposer(request, {list, activity, conversation, newestFirst, messageText, readFailedBoundary, filesOf, validId, exact, surface, visible, sameAccount, fail}) {
+const useChatGptComposer = (() => {
+const attachmentPreflightDecision = ({sameAttempt, outsideSend, contextValid, ready, expired}) => {
+  if (sameAttempt !== true) return 'refuse';
+  if (outsideSend === true) return 'unknown';
+  if (contextValid !== true) return 'refuse';
+  if (ready === true) return 'ready';
+  return expired === true ? 'refuse' : 'wait';
+};
+const uploadReservationDecision = ({sameAttempt, outsideSend, definiteFailure, sameReservation,
+  contextReady, captured, changed, hasFiles, hasPreview}) => {
+  if (sameAttempt !== true) return 'keep';
+  if (outsideSend === true) return 'unknown';
+  return definiteFailure === true && sameReservation === true && contextReady === true &&
+    captured === false && changed === false && hasFiles === false && hasPreview === false ? 'release' : 'keep';
+};
+
+return Object.assign(async function useChatGptComposer(request, {list, activity, conversation, newestFirst, messageText, readFailedBoundary, filesOf, validId, exact, surface, visible, sameAccount, fail}) {
   const {id, text} = request;
   const witnessKey = Symbol.for('agent-herder.chatgpt.submission');
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -253,6 +269,8 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
   const witness = globalThis[witnessKey];
   const cdpInserted = typeof request.ticket === 'string' &&
     globalThis.__herderCdpInsertTextTicket === request.ticket;
+  const sameAttempt = () => globalThis[witnessKey] === witness && witness?.ticket === request.ticket &&
+    witness?.scope === request.scope && witness?.target === id;
   const prepared = editor => editor && globalThis[witnessKey] === witness && witness?.editor === editor && witness.target === id &&
     witness.scope === request.scope && witness.ticket === request.ticket && !witness.clicked;
   const watchSend = form => {
@@ -268,6 +286,33 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     }
     return listeners;
   };
+  if (request.op === 'releaseUpload') {
+    const {editor, form} = controls(id);
+    const input = witness?.uploadedInput;
+    const batch = witness?.batch;
+    const decision = uploadReservationDecision({
+      sameAttempt: typeof request.ticket === 'string' && sameAttempt(),
+      outsideSend: witness?.outsideSend === true,
+      definiteFailure: request.definiteFailure === true,
+      sameReservation: Boolean(input?.isConnected && input.dataset.herderUpload === request.ticket &&
+        batch?.remote && batch.input === input && batch.form === form),
+      contextReady: Boolean(prepared(editor) && !witness.started && !witness.network && empty(editor)),
+      captured: batch?.captured,
+      changed: batch?.changed === true,
+      hasFiles: Boolean(batch?.files?.length) || inputs().some(picker => picker.files.length),
+      hasPreview: Boolean(form?.querySelector(preview)),
+    });
+    if (decision !== 'release') return decision === 'unknown' ? 'unknown' : false;
+    // The observation and release share one JS task; never clear a draft,
+    // selected files, a provider preview or another attempt's reservation.
+    input.removeAttribute('data-herder-upload');
+    witness.listeners?.abort();
+    delete witness.listeners;
+    delete witness.watchingSend;
+    delete witness.batch;
+    delete witness.uploadedInput;
+    return true;
+  }
   if (request.op === 'picker') {
     const {editor, form} = controls(id);
     if (!prepared(editor) || witness.started || witness.uploadedInput || witness.network || !empty(editor) || !clean(form)) return false;
@@ -313,19 +358,42 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     return `[data-herder-upload="${request.ticket}"]`;
   }
   if (request.op === 'fill') {
-    if (witness?.ticket === request.ticket && witness?.outsideSend) return 'unknown';
     const {editor, form} = controls(id);
     const uploaded = witness?.uploadedInput;
     const remoteBatch = uploaded && witness.batch;
-    if (!prepared(editor) || witness.started || (!cdpInserted && !empty(editor)) ||
-        (uploaded ? !remoteBatch?.captured || remoteBatch.form !== form || remoteBatch.changed : !clean(form))) return false;
+    const initial = attachmentPreflightDecision({sameAttempt: sameAttempt(), outsideSend: witness?.outsideSend === true,
+      contextValid: Boolean(prepared(editor) && !witness.started && (cdpInserted || empty(editor)) &&
+        (uploaded ? remoteBatch?.captured && remoteBatch.form === form && !remoteBatch.changed : clean(form))),
+      ready: true, expired: false});
+    if (initial !== 'ready') return initial === 'unknown' ? 'unknown' : false;
     const attachments = request.attachments ?? [];
     witness.started = true;
-    editor.focus();
-    if (document.activeElement !== editor || controls(id).editor !== editor || (!cdpInserted && !empty(editor)) ||
-        (uploaded ? remoteBatch.form !== form || remoteBatch.changed : !clean(form))) return false;
     const listeners = watchSend(form);
     const options = {capture: true, signal: listeners.signal};
+    let batch = remoteBatch || null;
+    const preflight = (ready, expired = false) => {
+      const current = controls(id);
+      return attachmentPreflightDecision({sameAttempt: sameAttempt(), outsideSend: witness.outsideSend === true,
+        contextValid: Boolean(prepared(editor) && current.editor === editor && current.form === form &&
+          (cdpInserted ? draft(editor) === text : empty(editor)) &&
+          (uploaded ? remoteBatch.form === form && !remoteBatch.changed : clean(form)) &&
+          (!batch || uploaded || (batch.input.isConnected && filePicker(form, attachments) === batch.input))),
+        ready, expired});
+    };
+    // Resolve picker hydration before inserting any text. Every await returns
+    // through the same decision, with outside Send taking precedence.
+    for (let i = 0; attachments.length && i < 100 && !batch; ++i) {
+      const decision = preflight(false);
+      if (decision !== 'wait') return decision === 'unknown' ? 'unknown' : false;
+      batch = prepareFiles(form, attachments);
+      if (!batch) await pause(100);
+    }
+    const hydrated = preflight(!attachments.length || Boolean(batch), true);
+    if (hydrated !== 'ready') return hydrated === 'unknown' ? 'unknown' : false;
+    editor.focus();
+    const focused = preflight(true);
+    if (focused !== 'ready') return focused === 'unknown' ? 'unknown' : false;
+    if (document.activeElement !== editor) return false;
     // Chromium's editing command dispatches the native input event in the
     // same JS task as the route, empty-draft and focus checks.
     if (text && !cdpInserted) {
@@ -340,13 +408,7 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     if (text && draft(editor) !== text) return false;
     delete globalThis.__herderCdpInsertTextTicket;
     if (recovery) editor.addEventListener('input', () => { witness.draftChanged = true; }, options);
-    let batch = remoteBatch || null;
     uploaded?.removeAttribute('data-herder-upload');
-    for (let i = 0; attachments.length && i < 100 && !batch; ++i) {
-      batch = prepareFiles(form, attachments);
-      if (!batch) await pause(100);
-    }
-    if (attachments.length && !batch) return false;
     if (batch && !uploaded) {
       if (controls(id).form !== form || !clean(form) || draft(editor) !== text) return false;
       witness.batch = batch;
@@ -476,4 +538,5 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
   } finally {
     if (witness.confirmed || witness.interrupted) witness.navigation?.abort();
   }
-}
+}, {attachmentPreflightDecision, uploadReservationDecision});
+})();

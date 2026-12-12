@@ -42,12 +42,15 @@ pub enum Admission {
     Duplicate,
     Conflict,
     Invalid,
+    TooLarge,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Record {
     item: OutboxItem,
-    attempts: u8,
+    #[serde(default)]
+    created_at: Option<u64>,
+    attempts: u64,
     ready_at: u64,
     finished: bool,
     #[serde(default)]
@@ -58,7 +61,7 @@ struct Record {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct AttemptRecord {
-    attempt: u8,
+    attempt: u64,
     started_at: u64,
     finished_at: Option<u64>,
     outcome: String,
@@ -242,11 +245,7 @@ pub fn pending(
 }
 
 /// Errors no retry can cure in this process: there is nothing to send with.
-const FINAL_CALLBACK_ERRORS: [&str; 3] = [
-    "no_callback_route",
-    "ambiguous_callback_route",
-    "callback_parent_unknown",
-];
+const FINAL_CALLBACK_ERRORS: [&str; 1] = ["callback_parent_unknown"];
 
 /// Two short gate sections per row: nothing holds the owner's gate while a
 /// parent is contacted.
@@ -273,6 +272,18 @@ pub fn deliver_due<S: OutboxStore>(
     mut send: impl FnMut(&OutboxItem) -> Result<Option<Value>, ParentSinkError>,
     mut note: impl FnMut(String),
 ) -> usize {
+    let timeout = std::env::var("HERDER_CALLBACK_FAILURE_MINUTES")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(5)
+        .saturating_mul(60_000);
+    if !matches!(
+        store.read(|writer| enqueue_overdue_notices(writer, &now, timeout)),
+        Ok(Ok(()))
+    ) {
+        note("parent callback failure notification could not be queued".into());
+    }
     let Ok(Ok(pending)) = store.read(|writer| pending(writer.connection(), now())) else {
         return 0;
     };
@@ -335,6 +346,64 @@ pub fn deliver_due<S: OutboxStore>(
     sent
 }
 
+fn enqueue_overdue_notices<F: Fn() -> u64>(
+    writer: Writer,
+    now: &F,
+    timeout: u64,
+) -> Result<(), OutboxError> {
+    let records = {
+        let mut statement = writer
+            .connection()
+            .prepare("SELECT value_json FROM settings WHERE scope=?1")
+            .map_err(|_| OutboxError::StoreUnavailable)?;
+        let rows = statement
+            .query_map([SCOPE], |row| row.get::<_, String>(0))
+            .map_err(|_| OutboxError::StoreUnavailable)?;
+        let mut records = Vec::new();
+        for row in rows {
+            let record: Record =
+                serde_json::from_str(&row.map_err(|_| OutboxError::StoreUnavailable)?)
+                    .map_err(|_| OutboxError::StoreUnavailable)?;
+            let failed = record
+                .receipt
+                .as_ref()
+                .is_some_and(|receipt| receipt["outcome"] == "unsupported");
+            let created = record
+                .created_at
+                .or_else(|| record.attempt_log.first().map(|attempt| attempt.started_at));
+            if (!record.finished || failed)
+                && record.item.payload["kind"] != "callback_delivery_failure"
+                && created.is_some_and(|created| now().saturating_sub(created) >= timeout)
+            {
+                records.push(record.item);
+            }
+        }
+        records
+    };
+    let mut core = CompletionCore::new(writer, now);
+    for item in records {
+        let event = ChildCompletion {
+            event_id: format!("delivery-failure:{}", item.request_key),
+            child: item.child.clone(),
+            parent: Some(item.parent.clone()),
+            confirmed: true,
+            parent_stopped: false,
+        };
+        let mut payload = item.payload.clone();
+        if !payload.is_object() {
+            return Err(OutboxError::StoreUnavailable);
+        }
+        payload["kind"] = json!("callback_delivery_failure");
+        payload["sender_kind"] = json!("service");
+        payload["message"] = json!(format!(
+            "[herder callback] Delivery of a child completion notification could not be confirmed. Check its callback status. Child: {}",
+            item.child.0
+        ));
+        core.accept_payload(&event, payload)?;
+    }
+    Ok(())
+}
+
 /// The stored state of one callback, for the delivery receipt tool.
 pub fn outbox_status(connection: &rusqlite::Connection, key: &str) -> Option<Value> {
     let raw: Option<String> = connection
@@ -346,20 +415,64 @@ pub fn outbox_status(connection: &rusqlite::Connection, key: &str) -> Option<Val
         .optional()
         .ok()?;
     let record: Record = serde_json::from_str(&raw?).ok()?;
+    let last = record.attempt_log.last();
+    let state = if record.finished {
+        if record
+            .receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt["outcome"] == "unsupported")
+        {
+            "failed"
+        } else {
+            "acked"
+        }
+    } else if last.is_some_and(|attempt| attempt.finished_at.is_none()) {
+        "sent"
+    } else {
+        "queued"
+    };
     let mut value = json!({
         "child": record.item.child,
         "parent": record.item.parent,
         "event_id": record.item.event_id,
         "attempts": record.attempts,
         "finished": record.finished,
+        "state": state,
+        "last_attempt_at": last.map(|attempt| attempt.started_at),
+        "last_error": last.and_then(|attempt| attempt.error.as_deref()).or_else(|| {
+            record.receipt.as_ref().filter(|_| state == "failed").and_then(|receipt| receipt["message"].as_str())
+        }),
     });
     if let Some(receipt) = record.receipt {
         value["receipt"] = receipt;
+    }
+    if !record.finished {
+        value["retry_at"] = json!(record.ready_at);
     }
     if let Some(last) = record.attempt_log.last() {
         value["last_attempt"] = json!({"started_at": last.started_at, "finished_at": last.finished_at, "outcome": last.outcome, "error": last.error});
     }
     Some(value)
+}
+
+/// Delivery records for a child whose session has already been authorized.
+pub fn outbox_for_child(
+    connection: &rusqlite::Connection,
+    child: &str,
+) -> rusqlite::Result<Vec<Value>> {
+    let mut statement = connection.prepare(
+        "SELECT setting_key FROM settings WHERE scope=?1 AND json_valid(value_json) AND json_extract(value_json, '$.item.child')=?2 ORDER BY updated_at DESC, setting_key",
+    )?;
+    let keys = statement.query_map(rusqlite::params![SCOPE, child], |row| {
+        row.get::<_, String>(0)
+    })?;
+    let mut result = Vec::new();
+    for key in keys {
+        if let Some(status) = outbox_status(connection, &key?) {
+            result.push(status);
+        }
+    }
+    Ok(result)
 }
 
 impl<F: Fn() -> u64> CompletionCore<F> {
@@ -390,6 +503,25 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         event: &ChildCompletion,
         payload: Value,
     ) -> Result<Admission, OutboxError> {
+        self.accept(event, payload, false)
+    }
+
+    /// Admit a caller-authored delivery, where replaying a key with different
+    /// content is a conflict rather than a renamed callback.
+    pub fn accept_delivery(
+        &mut self,
+        event: &ChildCompletion,
+        payload: Value,
+    ) -> Result<Admission, OutboxError> {
+        self.accept(event, payload, true)
+    }
+
+    fn accept(
+        &mut self,
+        event: &ChildCompletion,
+        payload: Value,
+        strict_payload: bool,
+    ) -> Result<Admission, OutboxError> {
         let Some(parent) = event.parent.as_ref() else {
             return Ok(Admission::Invalid);
         };
@@ -404,11 +536,13 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         // A rediscovered turn can have a renamed title. Replay the original
         // message stored at admission. Parent identity must still match.
         if let Some((_, old)) = self.load(&key)? {
-            return Ok(if old.item.parent == *parent {
-                Admission::Duplicate
-            } else {
-                Admission::Conflict
-            });
+            return Ok(
+                if old.item.parent == *parent && (!strict_payload || old.item.payload == payload) {
+                    Admission::Duplicate
+                } else {
+                    Admission::Conflict
+                },
+            );
         }
         let item = OutboxItem {
             child: event.child.clone(),
@@ -419,6 +553,7 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         };
         let record = Record {
             item,
+            created_at: Some((self.clock)()),
             attempts: 0,
             ready_at: 0,
             finished: false,
@@ -427,6 +562,10 @@ impl<F: Fn() -> u64> CompletionCore<F> {
             attempt_log: Vec::new(),
         };
         let raw = serde_json::to_string(&record).map_err(|_| OutboxError::StoreUnavailable)?;
+        // Leave room for first-lease metadata and a bounded transport receipt.
+        if strict_payload && raw.len() > 60 * 1024 {
+            return Ok(Admission::TooLarge);
+        }
         Ok(
             match self
                 .writer
@@ -569,6 +708,43 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
+    fn explicit_delivery_reuses_its_key_and_rejects_changed_content() {
+        let mut core = CompletionCore::new(Writer::temporary().unwrap(), || 0);
+        let event = ChildCompletion {
+            event_id: "request-key".into(),
+            child: SessionRef("cloud-delivery:caller".into()),
+            parent: Some(SessionRef("claude-web:session_target".into())),
+            confirmed: true,
+            parent_stopped: false,
+        };
+        assert_eq!(
+            core.accept_delivery(&event, json!({"message":"first"}))
+                .unwrap(),
+            Admission::Accepted
+        );
+        assert_eq!(
+            core.accept_delivery(&event, json!({"message":"first"}))
+                .unwrap(),
+            Admission::Duplicate
+        );
+        assert_eq!(
+            core.accept_delivery(&event, json!({"message":"changed"}))
+                .unwrap(),
+            Admission::Conflict
+        );
+
+        let large = ChildCompletion {
+            event_id: "large-key".into(),
+            ..event
+        };
+        assert_eq!(
+            core.accept_delivery(&large, json!({"message":"x".repeat(61 * 1024)}))
+                .unwrap(),
+            Admission::TooLarge
+        );
+    }
+
+    #[test]
     fn cloud_dispatch_is_not_replayed_after_a_restart_without_an_ack() {
         let path = std::env::temp_dir().join(format!(
             "herder-cloud-callback-{}-{}.sqlite",
@@ -673,6 +849,7 @@ mod tests {
         }
         let (_, record) = core.load(&key(&event)).unwrap().unwrap();
         assert_eq!(record.attempt_log.len(), ATTEMPT_LOG_LIMIT);
+        assert_eq!(json!(record.attempts), json!(600));
         let lease = core.acquire_lease(&event, 600_000).unwrap();
         assert!(
             core.complete(&event, lease, Some(json!({"ok": true})))
@@ -719,6 +896,8 @@ mod tests {
             .unwrap();
         core.accept_payload(&unroutable, json!({"message":"c"}))
             .unwrap();
+        let queued = outbox_status(core.writer.connection(), &outbox_key("child", "lost")).unwrap();
+        assert_eq!(queued["state"], "queued");
         let store = Store(path.clone());
         let sends = Cell::new(0);
         let mut send = |item: &OutboxItem| match item.event_id.as_str() {
@@ -754,11 +933,21 @@ mod tests {
         // "lost": released with back-off, nothing finished; "refused": delivered once.
         assert!(!status("lost").1);
         assert_eq!(status("lost").2, None);
+        let failed = outbox_status(core.writer.connection(), &outbox_key("child", "lost")).unwrap();
+        assert_eq!(failed["state"], "queued");
+        assert_eq!(failed["last_error"], "delivery_unconfirmed");
+        assert_eq!(failed["last_attempt_at"], 100);
         assert_eq!(status("refused").2.unwrap()["native_receipt_id"], "msg_2");
-        // A final error closes the row with its reason instead of retrying forever.
+        let acked =
+            outbox_status(core.writer.connection(), &outbox_key("child", "refused")).unwrap();
+        assert_eq!(acked["state"], "acked");
+        // A route can return after a temporary outage, so retain the row.
         let unroutable = status("unroutable");
-        assert!(unroutable.1);
-        assert_eq!(unroutable.2.unwrap()["code"], "no_callback_route");
+        assert!(!unroutable.1);
+        let failed =
+            outbox_status(core.writer.connection(), &outbox_key("child", "unroutable")).unwrap();
+        assert_eq!(failed["state"], "queued");
+        assert_eq!(failed["last_error"], "no_callback_route");
         assert!(
             notes
                 .iter()
@@ -767,7 +956,7 @@ mod tests {
         assert!(
             notes
                 .iter()
-                .any(|line| line.contains("unsupported: no_callback_route"))
+                .any(|line| line.contains("unconfirmed: no_callback_route"))
         );
         // Before the back-off elapses nothing is sent.
         assert_eq!(deliver_due(&store, || now.get(), &mut send, |_| {}), 0);

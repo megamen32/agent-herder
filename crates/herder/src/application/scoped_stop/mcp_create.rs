@@ -169,12 +169,14 @@ where
                 instance_ref,
                 name,
                 title,
+                recover_only,
                 cwd,
                 model,
                 reasoning_effort,
                 service_tier,
             }) = &request
             {
+                let recover_only = *recover_only;
                 let invalid_target = instance_ref != &self.instance_ref
                     || self
                         .named_cwd
@@ -187,7 +189,9 @@ where
                         json!({"code":"invalid_named_target","effect":"none"}),
                     ));
                 }
-                if let Some(result) = Self::check_model(self.creator.as_ref(), model.as_deref()) {
+                if !recover_only
+                    && let Some(result) = Self::check_model(self.creator.as_ref(), model.as_deref())
+                {
                     return Some(result);
                 }
                 let Caller::Principal(principal) = identity.caller() else {
@@ -230,15 +234,17 @@ where
                         now: &now,
                         retain_until: &retain,
                     };
-                    authority.create_bound_root(
-                        &identity,
-                        &grants,
-                        creator.as_ref(),
-                        issuer.as_ref(),
-                        generations.as_ref(),
-                        &request.into_payload_request(),
-                        &options,
-                    )?;
+                    if !recover_only {
+                        authority.create_bound_root(
+                            &identity,
+                            &grants,
+                            creator.as_ref(),
+                            issuer.as_ref(),
+                            generations.as_ref(),
+                            &request.into_payload_request(),
+                            &options,
+                        )?;
+                    }
                     authority.recover_create_with_options(
                         &identity,
                         &grants,
@@ -257,6 +263,11 @@ where
                         json!({"state":"created","session_ref":session,"address":address,"launchCwd":cwd}),
                     ),
                     Ok(Ok(RecoveredCreate::DefinitelyNotSent { .. })) => {
+                        CallToolResult::structured_error(
+                            json!({"code":"create_not_sent","effect":"none"}),
+                        )
+                    }
+                    Ok(Ok(RecoveredCreate::Missing)) if recover_only => {
                         CallToolResult::structured_error(
                             json!({"code":"create_not_sent","effect":"none"}),
                         )

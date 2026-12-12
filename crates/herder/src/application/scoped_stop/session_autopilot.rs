@@ -440,10 +440,7 @@ impl ApplicationPort for SessionAutopilot {
                 Automation::Get { rule_ref }
                 | Automation::Update { rule_ref, .. }
                 | Automation::Pause { rule_ref, .. }
-                    if rule_ref.starts_with("autopilot-rule:") =>
-                {
-
-                }
+                    if rule_ref.starts_with("autopilot-rule:") => {}
                 _ => return None,
             }
             let (app, id) = (self.clone(), identity.clone());

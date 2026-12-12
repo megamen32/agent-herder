@@ -17,7 +17,11 @@ use crate::adapters::browser::{
 
 const NATIVE: &str = include_str!("native.js");
 const READ: &str = include_str!("read.js");
-const COMPOSER: &str = include_str!("composer.js");
+const COMPOSER: &str = concat!(
+    "(() => {\n",
+    include_str!("composer.js"),
+    "\nreturn useChatGptComposer;\n})()"
+);
 const CANCEL: &str = include_str!("cancel.js");
 const DOWNLOAD: &str = include_str!("download.js");
 const ORIGIN: &str = "https://chatgpt.com";
@@ -66,6 +70,10 @@ fn upload_descriptors(files: &[BrowserAttachment]) -> Result<Value, BrowserSubmi
         })
         .collect::<Result<Vec<_>, _>>()
         .map(Value::Array)
+}
+
+fn upload_refusal_is_before_send(release: Option<&Value>) -> bool {
+    matches!(release, Some(Value::Bool(_)))
 }
 
 impl ChatGptReader {
@@ -468,7 +476,16 @@ impl ChatGptReader {
                     self.fresh_blank = false;
                     return Err(Unknown);
                 }
-                Err(_) => return Err(BeforeSend),
+                Err(_) => {
+                    let mut release = args.clone();
+                    release["definiteFailure"] = json!(true);
+                    let result = self.native("releaseUpload", release).await.ok();
+                    if upload_refusal_is_before_send(result.as_ref()) {
+                        return Err(BeforeSend);
+                    }
+                    self.fresh_blank = false;
+                    return Err(Unknown);
+                }
             }
             fill["cdpUploadGuard"] = json!(true);
         } else {
@@ -534,9 +551,32 @@ impl ChatGptReader {
 
 #[cfg(test)]
 mod tests {
-    use super::{COMPOSER, regular_chat_url, upload_descriptors};
+    use super::{COMPOSER, regular_chat_url, upload_descriptors, upload_refusal_is_before_send};
     use base64::{Engine, engine::general_purpose::STANDARD};
     use serde_json::json;
+
+    #[test]
+    fn upload_refusal_classification_table() {
+        for (name, release, before_send) in [
+            ("released", Some(json!(true)), true),
+            ("reservation retained", Some(json!(false)), true),
+            ("outside send", Some(json!("unknown")), false),
+            ("missing response", None, false),
+            ("null response", Some(json!(null)), false),
+            (
+                "malformed response",
+                Some(json!({ "released": true })),
+                false,
+            ),
+            ("truthy string", Some(json!("true")), false),
+        ] {
+            assert_eq!(
+                upload_refusal_is_before_send(release.as_ref()),
+                before_send,
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn upload_descriptors_bind_ten_kib_bytes_and_metadata_without_inline_body() {

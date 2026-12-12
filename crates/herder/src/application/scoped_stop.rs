@@ -1137,6 +1137,30 @@ impl ScopedAuthority {
     ) -> Result<InterruptDisposition, GateError> {
         authorize_session(identity, grants, b)?;
         let scope = format!("session:{}", b.target_ref);
+        {
+            let (_guard, writer) = self.lock_wait()?;
+            if let crate::application::reconcile::StoredReceipt::Found(receipt) = writer
+                .load_native_receipt(b)
+                .map_err(|_| GateError::Store)?
+            {
+                let existing: Option<(String, String)> = writer
+                    .connection()
+                    .query_row(
+                        "SELECT native_turn_id,state FROM humanstop_interrupts WHERE intent_id=?1 OR (session_ref=?2 AND native_turn_id=?3)",
+                        params![b.intent_id,b.target_ref,receipt.native_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|_| GateError::Store)?;
+                if let Some((turn, state)) = existing {
+                    return Ok(match (turn == receipt.native_id, state.as_str()) {
+                        (true, "acknowledged") => InterruptDisposition::InterruptAcknowledged,
+                        (true, "not_sent") => InterruptDisposition::InterruptNotSent,
+                        _ => InterruptDisposition::InterruptUnknown,
+                    });
+                }
+            }
+        }
         let status = self.stop(identity, grants, &scope, reason, now)?;
         if status == StopDisposition::HeldBeforeHandoff {
             return Ok(InterruptDisposition::HeldBeforeHandoff);
