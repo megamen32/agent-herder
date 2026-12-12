@@ -135,11 +135,7 @@ impl WorkflowApplication {
             application
                 .drive_deepseek(values.0, values.1, values.2, values.3, values.4)
                 .await;
-            application
-                .inflight
-                .lock()
-                .expect("workflow dispatch state is not poisoned")
-                .remove(&inflight_key);
+            application.finish_host_operation(&inflight_key);
         });
     }
 
