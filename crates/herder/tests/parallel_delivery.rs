@@ -767,15 +767,24 @@ fn a_failed_dispatch_is_never_reported_as_an_unknown_outcome() {
         "a refused delivery still has a durable task: {value}"
     );
     let db = Connection::open(&f.db).unwrap();
-    let raw: String = db
+    let (raw, task_status, intent_state): (String, String, String) = db
         .query_row(
-            "SELECT result_json FROM tasks WHERE task_id=(SELECT task_id FROM intents WHERE request_key='refused-key')",
+            "SELECT t.result_json,t.status,i.state FROM tasks t JOIN intents i ON i.task_id=t.task_id WHERE i.request_key='refused-key'",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
-    assert!(raw.contains("definitely_not_sent"), "refusal: {raw}");
-    assert!(raw.contains("fixture refusal"), "refusal: {raw}");
+    let result: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(result["isError"], true, "refusal: {raw}");
+    assert_eq!(result["structuredContent"]["code"], "adapter_refused");
+    assert_eq!(result["structuredContent"]["effect"], "none");
+    assert_eq!(result["structuredContent"]["retry"], "forbidden");
+    assert_eq!(task_status, "completed");
+    assert_eq!(intent_state, "rejected");
+    assert!(
+        !raw.contains("fixture refusal"),
+        "private native diagnostic leaked: {raw}"
+    );
 }
 
 #[test]
@@ -869,5 +878,5 @@ fn zz_bench_one_sequential_delivery() {
         total[6],
         total[6] - connect[6]
     ));
-    std::fs::write("/tmp/opencode/bench_one.out", lines.join("\n")).unwrap();
+    std::fs::write(f.root.join("bench_one.out"), lines.join("\n")).unwrap();
 }

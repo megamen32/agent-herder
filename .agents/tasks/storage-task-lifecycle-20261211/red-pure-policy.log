@@ -1,0 +1,198 @@
+error[E0425]: cannot find type `Budget` in this scope
+ --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:8:20
+  |
+8 |     fn limits() -> Budget {
+  |                    ^^^^^^ not found in this scope
+
+error[E0422]: cannot find struct, variant or union type `Budget` in this scope
+ --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:9:9
+  |
+9 |         Budget { reserve_bytes: 100, max_task_bytes: 500, max_reserved_bytes: 800 }
+  |         ^^^^^^ not found in this scope
+
+error[E0422]: cannot find struct, variant or union type `Observation` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:14:36
+   |
+14 |         assert_eq!(admit(limits(), Observation { available_bytes: 900, reserved_bytes: 300 }, 500), Ok(()));
+   |                                    ^^^^^^^^^^^ not found in this scope
+
+error[E0422]: cannot find struct, variant or union type `Observation` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:19:36
+   |
+19 |         assert_eq!(admit(limits(), Observation { available_bytes: 1000, reserved_bytes: 500 }, 400), Err(Denial::AggregateLimit));
+   |                                    ^^^^^^^^^^^ not found in this scope
+
+error[E0422]: cannot find struct, variant or union type `Observation` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:20:36
+   |
+20 |         assert_eq!(admit(limits(), Observation { available_bytes: 899, reserved_bytes: 300 }, 500), Err(Denial::AvailableSpace));
+   |                                    ^^^^^^^^^^^ not found in this scope
+
+error[E0422]: cannot find struct, variant or union type `Observation` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:21:36
+   |
+21 |         assert_eq!(admit(limits(), Observation { available_bytes: 1, reserved_bytes: 0 }, 1), Err(Denial::AvailableSpace));
+   |                                    ^^^^^^^^^^^ not found in this scope
+
+error[E0422]: cannot find struct, variant or union type `Observation` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:26:27
+   |
+26 |         let observation = Observation { available_bytes: u64::MAX, reserved_bytes: 0 };
+   |                           ^^^^^^^^^^^ not found in this scope
+
+error[E0422]: cannot find struct, variant or union type `Budget` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:29:20
+   |
+29 |         let huge = Budget { reserve_bytes: 1, max_task_bytes: u64::MAX, max_reserved_bytes: u64::MAX };
+   |                    ^^^^^^ not found in this scope
+
+error[E0422]: cannot find struct, variant or union type `Observation` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:31:32
+   |
+31 |         assert_eq!(admit(huge, Observation { available_bytes: u64::MAX, reserved_bytes: u64::MAX }, 1), Err(Denial::Overflow));
+   |                                ^^^^^^^^^^^ not found in this scope
+
+warning: unused import: `super::*`
+ --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:6:9
+  |
+6 |     use super::*;
+  |         ^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+error[E0425]: cannot find function `admit` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:14:20
+   |
+14 |         assert_eq!(admit(limits(), Observation { available_bytes: 900, reserved_bytes: 300 }, 500), Ok(()));
+   |                    ^^^^^ not found in this scope
+
+error[E0425]: cannot find function `admit` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:19:20
+   |
+19 |         assert_eq!(admit(limits(), Observation { available_bytes: 1000, reserved_bytes: 500 }, 400), Err(Denial::AggregateLimit));
+   |                    ^^^^^ not found in this scope
+
+error[E0433]: cannot find type `Denial` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:19:106
+   |
+19 |         assert_eq!(admit(limits(), Observation { available_bytes: 1000, reserved_bytes: 500 }, 400), Err(Denial::AggregateLimit));
+   |                                                                                                          ^^^^^^ use of undeclared type `Denial`
+
+error[E0425]: cannot find function `admit` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:20:20
+   |
+20 |         assert_eq!(admit(limits(), Observation { available_bytes: 899, reserved_bytes: 300 }, 500), Err(Denial::AvailableSpace));
+   |                    ^^^^^ not found in this scope
+
+error[E0433]: cannot find type `Denial` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:20:105
+   |
+20 |         assert_eq!(admit(limits(), Observation { available_bytes: 899, reserved_bytes: 300 }, 500), Err(Denial::AvailableSpace));
+   |                                                                                                         ^^^^^^ use of undeclared type `Denial`
+
+error[E0425]: cannot find function `admit` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:21:20
+   |
+21 |         assert_eq!(admit(limits(), Observation { available_bytes: 1, reserved_bytes: 0 }, 1), Err(Denial::AvailableSpace));
+   |                    ^^^^^ not found in this scope
+
+error[E0433]: cannot find type `Denial` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:21:99
+   |
+21 |         assert_eq!(admit(limits(), Observation { available_bytes: 1, reserved_bytes: 0 }, 1), Err(Denial::AvailableSpace));
+   |                                                                                                   ^^^^^^ use of undeclared type `Denial`
+
+error[E0425]: cannot find function `admit` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:27:20
+   |
+27 |         assert_eq!(admit(limits(), observation, 0), Err(Denial::InvalidRequest));
+   |                    ^^^^^ not found in this scope
+
+error[E0433]: cannot find type `Denial` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:27:57
+   |
+27 |         assert_eq!(admit(limits(), observation, 0), Err(Denial::InvalidRequest));
+   |                                                         ^^^^^^ use of undeclared type `Denial`
+
+error[E0425]: cannot find function `admit` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:28:20
+   |
+28 |         assert_eq!(admit(limits(), observation, 501), Err(Denial::TaskLimit));
+   |                    ^^^^^ not found in this scope
+
+error[E0433]: cannot find type `Denial` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:28:59
+   |
+28 |         assert_eq!(admit(limits(), observation, 501), Err(Denial::TaskLimit));
+   |                                                           ^^^^^^ use of undeclared type `Denial`
+
+error[E0425]: cannot find function `admit` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:30:20
+   |
+30 |         assert_eq!(admit(huge, observation, u64::MAX), Err(Denial::Overflow));
+   |                    ^^^^^ not found in this scope
+
+error[E0433]: cannot find type `Denial` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:30:60
+   |
+30 |         assert_eq!(admit(huge, observation, u64::MAX), Err(Denial::Overflow));
+   |                                                            ^^^^^^ use of undeclared type `Denial`
+
+error[E0425]: cannot find function `admit` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:31:20
+   |
+31 |         assert_eq!(admit(huge, Observation { available_bytes: u64::MAX, reserved_bytes: u64::MAX }, 1), Err(Denial::Overflow));
+   |                    ^^^^^ not found in this scope
+
+error[E0433]: cannot find type `Denial` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:31:109
+   |
+31 |         assert_eq!(admit(huge, Observation { available_bytes: u64::MAX, reserved_bytes: u64::MAX }, 1), Err(Denial::Overflow));
+   |                                                                                                             ^^^^^^ use of undeclared type `Denial`
+
+error[E0425]: cannot find function `tree_stopped` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:36:18
+   |
+36 |         assert!(!tree_stopped(false, true));
+   |                  ^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `tree_stopped` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:37:18
+   |
+37 |         assert!(!tree_stopped(false, false));
+   |                  ^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `tree_stopped` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:38:18
+   |
+38 |         assert!(!tree_stopped(true, true));
+   |                  ^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `tree_stopped` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:39:17
+   |
+39 |         assert!(tree_stopped(true, false));
+   |                 ^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `under_pressure` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:44:17
+   |
+44 |         assert!(under_pressure(99, 100));
+   |                 ^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `under_pressure` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:45:18
+   |
+45 |         assert!(!under_pressure(100, 100));
+   |                  ^^^^^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `under_pressure` in this scope
+  --> /home/roomhacker/worktrees/agent-herder/storage-task-lifecycle-20261211/crates/herder/src/process/scratch_policy.rs:46:18
+   |
+46 |         assert!(!under_pressure(101, 100));
+   |                  ^^^^^^^^^^^^^^ not found in this scope
+
+error: aborting due to 31 previous errors; 1 warning emitted
+
+Some errors have detailed explanations: E0422, E0425, E0433.
+For more information about an error, try `rustc --explain E0422`.

@@ -130,6 +130,26 @@ struct MessageListWire {
     cursor: Option<SessionCursorWire>,
 }
 
+fn parse_message_list(
+    value: serde_json::Value,
+    session_id: &str,
+) -> Result<MessageListWire, ReadError> {
+    let rows = value["data"]
+        .as_array()
+        .ok_or_else(|| ReadError("missing native messages".into()))?;
+    if rows.iter().any(|row| {
+        ["sessionID", "sessionId"].iter().any(|field| {
+            row.get(*field)
+                .is_some_and(|value| value.as_str() != Some(session_id))
+        })
+    }) {
+        return Err(ReadError(
+            "OpenCode returned another session's history".into(),
+        ));
+    }
+    serde_json::from_value(value).map_err(|error| ReadError(error.to_string()))
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type")]
 enum MessageWire {
@@ -145,6 +165,7 @@ enum MessageWire {
         #[serde(rename = "parentID")]
         parent_id: Option<String>,
         time: AssistantTimeWire,
+        #[serde(default)]
         content: Vec<AssistantContentWire>,
         finish: Option<String>,
         error: Option<serde_json::Value>,
@@ -460,7 +481,24 @@ impl OpenCodeSessionReader {
     ) -> Result<OpenCodeSessionMessages, ReadError> {
         self.message_page(address, request_id, "").await
     }
-    pub async fn snapshot_messages(&self, address: &SessionAddress) -> Result<Vec<OpenCodeMessage>, ReadError> {
+    pub async fn get_session_messages_page(
+        &self,
+        address: &SessionAddress,
+        cursor: &str,
+    ) -> Result<OpenCodeSessionMessages, ReadError> {
+        let mut url = reqwest::Url::parse("http://localhost").expect("constant URL");
+        url.query_pairs_mut().append_pair("cursor", cursor);
+        self.message_page(
+            address,
+            "herder-owner-message-page",
+            &format!("?{}", url.query().unwrap_or_default()),
+        )
+        .await
+    }
+    pub async fn snapshot_messages(
+        &self,
+        address: &SessionAddress,
+    ) -> Result<Vec<OpenCodeMessage>, ReadError> {
         let (bytes, _) = self.raw_transcript(address).await?;
         let mut messages = Vec::new();
         for page in serde_json::Deserializer::from_slice(&bytes).into_iter::<MessageListWire>() {
@@ -490,14 +528,9 @@ impl OpenCodeSessionReader {
             .await?;
         let mut seen = std::collections::HashSet::new();
         let mut url = self.connection.endpoint().clone();
-        while !history
-            .messages
-            .iter()
-            .any(|message| {
-                message.role == "user"
-                    && user_message_id.is_none_or(|id| message.id == id)
-            })
-        {
+        while !history.messages.iter().any(|message| {
+            message.role == "user" && user_message_id.is_none_or(|id| message.id == id)
+        }) {
             let Some(cursor) = history.next.take() else {
                 break;
             };
@@ -542,10 +575,11 @@ impl OpenCodeSessionReader {
                 response.status().as_u16()
             )));
         }
-        let wire = response
-            .json::<MessageListWire>()
+        let value = response
+            .json::<serde_json::Value>()
             .await
             .map_err(|error| ReadError(error.to_string()))?;
+        let wire = parse_message_list(value, &address.native_session_id)?;
         Ok(OpenCodeSessionMessages {
             session_id: address.native_session_id.clone(),
             messages: wire.data.into_iter().filter_map(project_message).collect(),
@@ -586,6 +620,19 @@ impl OpenCodeSessionReader {
         Ok(normalize_recent(user, assistant))
     }
 
+    pub async fn latest_assistant_message(
+        &self,
+        address: &SessionAddress,
+    ) -> Result<Option<SourceMessage>, ReadError> {
+        self.validate_address(address)?;
+        self.latest_message(
+            &address.native_session_id,
+            "assistant",
+            "herder-last-assistant".into(),
+        )
+        .await
+    }
+
     async fn latest_message(
         &self,
         session_id: &str,
@@ -611,12 +658,13 @@ impl OpenCodeSessionReader {
                 response.status().as_u16()
             )));
         }
-        let wire: MessageListWire = response
-            .json()
+        let value = response
+            .json::<serde_json::Value>()
             .await
             .map_err(|error| ReadError(error.to_string()))?;
+        let wire = parse_message_list(value, session_id)?;
         let Some(message) = wire.data.into_iter().find_map(|message| match message {
-            MessageWire::User { id, time, text } => Some(SourceMessage {
+            MessageWire::User { id, time, text } if kind == "user" => Some(SourceMessage {
                 text,
                 turn_id: None,
                 time: Some(time.created.to_string()),
@@ -627,7 +675,7 @@ impl OpenCodeSessionReader {
             }),
             MessageWire::Assistant {
                 id, time, content, ..
-            } => Some(SourceMessage {
+            } if kind == "assistant" => Some(SourceMessage {
                 text: content
                     .into_iter()
                     .filter_map(|part| match part {
@@ -643,7 +691,7 @@ impl OpenCodeSessionReader {
                 message_id: Some(id),
                 reply_to_input_id: None,
             }),
-            MessageWire::Other => None,
+            _ => None,
         }) else {
             return Ok(None);
         };

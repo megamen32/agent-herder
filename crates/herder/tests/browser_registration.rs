@@ -632,9 +632,17 @@ fn attachments_reach_first_prompt_action_and_envelope_with_exact_replay() {
         let mut different = create.clone();
         different["attachments"][0][field] = json!(change);
         let conflict = wire.call("session_create", different);
+        assert_eq!(conflict["result"]["resultType"], "complete");
+        assert_eq!(conflict["result"]["isError"], true);
+        assert!(conflict["result"]["taskId"].is_null());
         assert_eq!(
-            task_body(&mut wire, task_id(&conflict))["code"],
+            conflict["result"]["structuredContent"]["code"],
             "idempotency_conflict"
+        );
+        assert_eq!(conflict["result"]["structuredContent"]["effect"], "none");
+        assert_eq!(
+            conflict["result"]["structuredContent"]["retry"],
+            "forbidden"
         );
         let mut different = action.clone();
         different["attachments"][0][field] = json!(change);

@@ -147,9 +147,7 @@ impl ZcodeAppServer {
             "workspaceIdentity": workspace,
             "workspaceKey": workspace,
         });
-        let value = self
-            .call("initialize", json!([workspace_ref]))
-            .await?;
+        let value = self.call("initialize", json!([workspace_ref])).await?;
         self.initialized_workspace = Some(workspace.to_owned());
         Ok(InitializeResult {
             available: value

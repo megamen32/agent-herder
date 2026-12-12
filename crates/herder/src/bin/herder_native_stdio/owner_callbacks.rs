@@ -856,6 +856,28 @@ fn send_callback(
 /// Leased rows are sent here, apart from the scan. The delivery key is stable,
 /// so a retry after a lost answer meets the stored intent of that key instead
 /// of a second submit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CallbackRetryAdmission {
+    Allow,
+    ReadHolds,
+    Deny,
+}
+
+fn callback_retry_admission(
+    kind: Option<&str>,
+    hold_clear: Option<Result<bool, ()>>,
+) -> CallbackRetryAdmission {
+    use CallbackRetryAdmission::{Allow, Deny, ReadHolds};
+    if kind != Some("explicit_cloud_delivery") {
+        return Allow;
+    }
+    match hold_clear {
+        None => ReadHolds,
+        Some(Ok(true)) => Allow,
+        Some(Ok(false) | Err(())) => Deny,
+    }
+}
+
 fn deliver_pending(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) -> usize {
     let mut authorities = HashSet::new();
     let mut sent = 0usize;
@@ -875,17 +897,23 @@ fn deliver_pending(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) ->
             &authority,
             now,
             |item, connection| {
-                if item.payload["kind"] != "explicit_cloud_delivery" {
-                    return true;
+                use CallbackRetryAdmission::{Allow, Deny, ReadHolds};
+                let kind = item.payload["kind"].as_str();
+                match callback_retry_admission(kind, None) {
+                    Allow => true,
+                    Deny => false,
+                    ReadHolds => {
+                        let scope = format!("session:{}", item.parent.0);
+                        let hold_clear: Result<bool, ()> = connection
+                            .query_row(
+                                "SELECT NOT (EXISTS(SELECT 1 FROM humanstop_holds WHERE released_at IS NULL AND scope_ref IN ('global', ?1)) OR EXISTS(SELECT 1 FROM holds WHERE released_at IS NULL AND session_ref IN ('global', ?2)))",
+                                rusqlite::params![scope, item.parent.0],
+                                |row| row.get(0),
+                            )
+                            .map_err(|_| ());
+                        callback_retry_admission(kind, Some(hold_clear)) == Allow
+                    }
                 }
-                let scope = format!("session:{}", item.parent.0);
-                connection
-                    .query_row(
-                        "SELECT NOT (EXISTS(SELECT 1 FROM humanstop_holds WHERE released_at IS NULL AND scope_ref IN ('global', ?1)) OR EXISTS(SELECT 1 FROM holds WHERE released_at IS NULL AND session_ref IN ('global', ?2)))",
-                        rusqlite::params![scope, item.parent.0],
-                        |row| row.get(0),
-                    )
-                    .unwrap_or(false)
             },
             |item| send_callback(bindings, item, runtime),
             |line| eprintln!("{line}"),
@@ -1298,6 +1326,31 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_retry_admission_table() {
+        use CallbackRetryAdmission::{Allow, Deny, ReadHolds};
+        let cases = [
+            (None, None, Allow),
+            (Some(""), None, Allow),
+            (Some("callback_delivery_failure"), None, Allow),
+            (Some("Explicit_cloud_delivery"), None, Allow),
+            (Some("explicit_cloud_delivery"), None, ReadHolds),
+            (Some("explicit_cloud_delivery"), Some(Ok(true)), Allow),
+            (Some("explicit_cloud_delivery"), Some(Ok(false)), Deny),
+            (Some("explicit_cloud_delivery"), Some(Err(())), Deny),
+            (Some("ordinary"), Some(Ok(false)), Allow),
+            (Some("ordinary"), Some(Err(())), Allow),
+        ];
+        for (kind, hold_clear, expected) in cases {
+            assert_eq!(
+                callback_retry_admission(kind, hold_clear),
+                expected,
+                "kind={kind:?}, hold_clear={hold_clear:?}",
+            );
+        }
+    }
+
     use std::cell::Cell;
 
     #[test]
