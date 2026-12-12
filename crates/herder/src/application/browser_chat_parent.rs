@@ -506,6 +506,11 @@ pub fn parse_tool_response(body: &str) -> Result<Value, ParentSinkError> {
 
 /// One MCP `tools/call` against bezbrowser.
 pub trait BrowserMcp {
+    /// Whether an optional long read may coexist with foreground native calls.
+    fn supports_parallel_calls(&self) -> bool {
+        true
+    }
+
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError>;
 }
 

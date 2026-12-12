@@ -226,6 +226,60 @@ enum IncomingError {
     Malformed(String),
 }
 
+enum RpcDecision {
+    Complete(Result<Value, RpcError>),
+    TransportLost(RpcError),
+    Notification(Value),
+    Discard,
+}
+
+/// Classify an already observed receive result. Transport mutation, deadlines,
+/// buffering, and the single request write remain in CodexConnection::request.
+fn classify_rpc_completion(
+    request_id: u64,
+    completion: Result<Result<Value, IncomingError>, RecvTimeoutError>,
+) -> RpcDecision {
+    let response = match completion {
+        Ok(Ok(response)) => response,
+        Ok(Err(IncomingError::Disconnected)) | Err(RecvTimeoutError::Disconnected) => {
+            return RpcDecision::TransportLost(RpcError::Disconnected { request_id });
+        }
+        Ok(Err(IncomingError::Read(source))) => {
+            return RpcDecision::TransportLost(RpcError::Read { request_id, source });
+        }
+        Ok(Err(IncomingError::Malformed(reason))) => {
+            return RpcDecision::Complete(Err(RpcError::MalformedResponse { request_id, reason }));
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            return RpcDecision::Complete(Err(RpcError::Timeout { request_id }));
+        }
+    };
+    if response.get("id") == Some(&json!(request_id)) {
+        if let Some(error) = response.get("error") {
+            return RpcDecision::Complete(Err(RpcError::Remote {
+                request_id,
+                code: error.get("code").and_then(Value::as_i64),
+                message: error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unspecified RPC error")
+                    .to_owned(),
+            }));
+        }
+        return RpcDecision::Complete(response.get("result").cloned().ok_or_else(|| {
+            RpcError::MalformedResponse {
+                request_id,
+                reason: "missing result".into(),
+            }
+        }));
+    }
+    if response.get("method").and_then(Value::as_str).is_some() {
+        RpcDecision::Notification(response)
+    } else {
+        RpcDecision::Discard
+    }
+}
+
 fn is_settings_event(value: &Value, thread: &str) -> bool {
     value["method"] == "thread/settings/updated" && value["params"]["threadId"] == thread
 }
@@ -409,47 +463,16 @@ impl CodexConnection {
             if remaining.is_zero() {
                 return Err(RpcError::Timeout { request_id });
             }
-            let response = match self.incoming.recv_timeout(remaining) {
-                Ok(Ok(response)) => response,
-                Ok(Err(IncomingError::Disconnected)) | Err(RecvTimeoutError::Disconnected) => {
+            match classify_rpc_completion(request_id, self.incoming.recv_timeout(remaining)) {
+                RpcDecision::Complete(result) => return result,
+                RpcDecision::TransportLost(error) => {
                     self.outgoing.take();
-                    return Err(RpcError::Disconnected { request_id });
+                    return Err(error);
                 }
-                Ok(Err(IncomingError::Read(source))) => {
-                    self.outgoing.take();
-                    return Err(RpcError::Read { request_id, source });
-                }
-                Ok(Err(IncomingError::Malformed(reason))) => {
-                    return Err(RpcError::MalformedResponse { request_id, reason });
-                }
-                Err(RecvTimeoutError::Timeout) => {
-                    return Err(RpcError::Timeout { request_id });
-                }
-            };
-            if response.get("id") == Some(&json!(request_id)) {
-                if let Some(error) = response.get("error") {
-                    return Err(RpcError::Remote {
-                        request_id,
-                        code: error.get("code").and_then(Value::as_i64),
-                        message: error
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unspecified RPC error")
-                            .to_owned(),
-                    });
-                }
-                return response.get("result").cloned().ok_or_else(|| {
-                    RpcError::MalformedResponse {
-                        request_id,
-                        reason: "missing result".into(),
-                    }
-                });
+                RpcDecision::Notification(response) => self.notifications.push(response),
+                // Late or unrelated responses cannot satisfy this request.
+                RpcDecision::Discard => {}
             }
-            if response.get("method").and_then(Value::as_str).is_some() {
-                self.notifications.push(response);
-            }
-            // A late response for a timed-out request, or an unrelated ID,
-            // is discarded. It can never satisfy this request.
         }
     }
 
@@ -771,6 +794,99 @@ impl Drop for CodexConnection {
     }
 }
 
+#[cfg(test)]
+pub(super) mod test_fixture {
+    use serde_json::Value;
+    use std::{
+        io::{self, BufRead, BufReader, Write},
+        net::{Shutdown, TcpListener, TcpStream},
+        thread::{self, JoinHandle},
+        time::Duration,
+    };
+
+    /// A separate test channel; stdout remains exclusively JSON-RPC.
+    pub struct RpcBarrier {
+        listener: TcpListener,
+    }
+
+    impl RpcBarrier {
+        pub fn new() -> Self {
+            // Each fixture gets its own loopback port, independent of TMPDIR length.
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            Self { listener }
+        }
+
+        pub fn python_prelude(&self) -> String {
+            let port = self.listener.local_addr().unwrap().port();
+            format!(
+                "import socket\nbarrier=socket.socket(socket.AF_INET)\nbarrier.settimeout(10)\nbarrier.connect(('127.0.0.1', {port}))\n"
+            )
+        }
+
+        /// The fake connects before acknowledging initialize, so successful
+        /// control setup proves that accept already has a queued connection.
+        pub fn accept(&self) -> RpcBarrierPeer {
+            let (stream, _) = self.listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            RpcBarrierPeer { stream }
+        }
+    }
+
+    pub struct RpcBarrierPeer {
+        stream: TcpStream,
+    }
+
+    impl RpcBarrierPeer {
+        pub fn request(&mut self) -> io::Result<Value> {
+            let mut line = String::new();
+            BufReader::new(&self.stream).read_line(&mut line)?;
+            serde_json::from_str(&line).map_err(io::Error::other)
+        }
+
+        pub fn release(&mut self) -> io::Result<()> {
+            self.stream.write_all(b"R")
+        }
+
+        pub fn release_in_background(mut self) -> RpcBarrierWorker {
+            let cancel = self.stream.try_clone().unwrap();
+            let worker = thread::spawn(move || {
+                let request = self.request()?;
+                self.release()?;
+                Ok(request)
+            });
+            RpcBarrierWorker {
+                cancel,
+                worker: Some(worker),
+            }
+        }
+    }
+
+    pub struct RpcBarrierWorker {
+        cancel: TcpStream,
+        worker: Option<JoinHandle<io::Result<Value>>>,
+    }
+
+    impl RpcBarrierWorker {
+        pub fn finish(mut self) -> Value {
+            self.worker.take().unwrap().join().unwrap().unwrap()
+        }
+    }
+
+    impl Drop for RpcBarrierWorker {
+        fn drop(&mut self) {
+            let _ = self.cancel.shutdown(Shutdown::Both);
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::super::read::{CodexReadError, CodexReader};
@@ -780,6 +896,129 @@ mod tests {
         net::UnixListener,
     };
     use tokio_tungstenite::tungstenite::{WebSocket, accept};
+
+    #[test]
+    fn rpc_completion_decision_table() {
+        let reply = |value| Ok(Ok(value));
+        let cases = [
+            (
+                "matching result",
+                reply(json!({"id": 7, "result": {"ok": true}})),
+                json!({"result": {"ok": true}}),
+            ),
+            (
+                "null result is present",
+                reply(json!({"id": 7, "result": null})),
+                json!({"result": null}),
+            ),
+            (
+                "matching response wins over notification",
+                reply(json!({"id": 7, "method": "event", "result": 1})),
+                json!({"result": 1}),
+            ),
+            (
+                "missing result",
+                reply(json!({"id": 7})),
+                json!({"error": "malformed response for Codex request 7; outcome may be unknown: missing result", "transport_lost": false}),
+            ),
+            (
+                "error wins over result",
+                reply(
+                    json!({"id": 7, "error": {"code": -32600, "message": "rejected"}, "result": "ignored"}),
+                ),
+                json!({"error": "Codex app-server RPC error for request 7, code Some(-32600): rejected", "transport_lost": false}),
+            ),
+            (
+                "null error remains error",
+                reply(json!({"id": 7, "error": null, "result": "ignored"})),
+                json!({"error": "Codex app-server RPC error for request 7, code None: unspecified RPC error", "transport_lost": false}),
+            ),
+            (
+                "late ID",
+                reply(json!({"id": 6, "result": "late"})),
+                json!("discard"),
+            ),
+            (
+                "future ID",
+                reply(json!({"id": 8, "result": "other"})),
+                json!("discard"),
+            ),
+            (
+                "string ID is not numeric ID",
+                reply(json!({"id": "7", "result": "other"})),
+                json!("discard"),
+            ),
+            (
+                "unrelated result",
+                reply(json!({"result": "other"})),
+                json!("discard"),
+            ),
+            (
+                "notification",
+                reply(json!({"method": "thread/updated", "params": {"threadId": "t"}})),
+                json!({"notification": {"method": "thread/updated", "params": {"threadId": "t"}}}),
+            ),
+            (
+                "unrelated ID with method is notification",
+                reply(json!({"id": 8, "method": "event"})),
+                json!({"notification": {"id": 8, "method": "event"}}),
+            ),
+            (
+                "nonstring method is discarded",
+                reply(json!({"method": 9})),
+                json!("discard"),
+            ),
+            (
+                "reader EOF",
+                Ok(Err(IncomingError::Disconnected)),
+                json!({"error": "Codex app-server disconnected after request 7; outcome may be unknown", "transport_lost": true}),
+            ),
+            (
+                "channel disconnected",
+                Err(RecvTimeoutError::Disconnected),
+                json!({"error": "Codex app-server disconnected after request 7; outcome may be unknown", "transport_lost": true}),
+            ),
+            (
+                "read failure",
+                Ok(Err(IncomingError::Read(io::Error::other("broken reader")))),
+                json!({"error": "could not read response for Codex request 7; outcome may be unknown: broken reader", "transport_lost": true}),
+            ),
+            (
+                "malformed response",
+                Ok(Err(IncomingError::Malformed("invalid JSON".into()))),
+                json!({"error": "malformed response for Codex request 7; outcome may be unknown: invalid JSON", "transport_lost": false}),
+            ),
+            (
+                "deadline expired",
+                Err(RecvTimeoutError::Timeout),
+                json!({"error": "Codex app-server request 7 timed out; outcome may be unknown", "transport_lost": false}),
+            ),
+        ];
+        for (name, observed, expected) in cases {
+            let actual = match classify_rpc_completion(7, observed) {
+                RpcDecision::Complete(Ok(value)) => json!({"result": value}),
+                RpcDecision::Complete(Err(error)) => {
+                    json!({"error": error.to_string(), "transport_lost": false})
+                }
+                RpcDecision::TransportLost(error) => {
+                    json!({"error": error.to_string(), "transport_lost": true})
+                }
+                RpcDecision::Notification(value) => json!({"notification": value}),
+                RpcDecision::Discard => json!("discard"),
+            };
+            assert_eq!(actual, expected, "{name}");
+        }
+
+        let source = io::Error::new(io::ErrorKind::BrokenPipe, "source retained");
+        match classify_rpc_completion(23, Ok(Err(IncomingError::Read(source)))) {
+            RpcDecision::TransportLost(RpcError::Read { request_id, source }) => {
+                assert_eq!(request_id, 23);
+                assert_eq!(source.kind(), io::ErrorKind::BrokenPipe);
+                assert_eq!(source.to_string(), "source retained");
+            }
+            _ => panic!("read source and request ID must be retained"),
+        }
+    }
 
     struct TestDirectory(PathBuf);
 

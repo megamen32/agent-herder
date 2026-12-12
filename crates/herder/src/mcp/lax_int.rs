@@ -33,6 +33,35 @@ fn parse<T: TryFrom<i128>, E: de::Error>(raw: Value) -> Result<T, E> {
 /// A property the schema declares as an integer. Used as a marker only.
 const INTEGER: &str = "integer";
 
+/// Preserve small explicit integer ranges in their string spelling too. Larger
+/// or open ranges retain the existing widening rule; no generic range parser is
+/// introduced for unrelated tool properties.
+fn integer_string_pattern(number: &Map<String, Value>) -> String {
+    let bounds = number
+        .get("minimum")
+        .and_then(Value::as_i64)
+        .zip(number.get("maximum").and_then(Value::as_i64));
+    if let Some((minimum, maximum)) = bounds
+        && maximum
+            .checked_sub(minimum)
+            .is_some_and(|span| (0..=64).contains(&span))
+    {
+        let alternatives = (minimum..=maximum)
+            .map(|value| {
+                if value == 0 {
+                    "-?0+".to_owned()
+                } else if value < 0 {
+                    format!("-0*{}", value.unsigned_abs())
+                } else {
+                    format!("0*{value}")
+                }
+            })
+            .collect::<Vec<_>>();
+        return format!("^(?:{})$", alternatives.join("|"));
+    }
+    "^-?\\d+$".into()
+}
+
 /// Widens every integer *property* of a tool schema so a client-side validator
 /// lets `"40"` through to the server, which rewrites it with
 /// [`coerce_integer_strings`] before parsing.
@@ -46,7 +75,10 @@ pub fn widen_integers(schema: &mut Value) {
                             let number = property.clone();
                             let text = Map::from_iter([
                                 ("type".to_owned(), Value::String("string".into())),
-                                ("pattern".to_owned(), Value::String("^-?\\d+$".into())),
+                                (
+                                    "pattern".to_owned(),
+                                    Value::String(integer_string_pattern(&number)),
+                                ),
                             ]);
                             property.clear();
                             property.insert(
@@ -134,6 +166,38 @@ pub fn coerce_integer_strings(schema: &Value, input: &mut Value) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn bounded_integer_strings_advertise_the_same_numeric_limits() {
+        for (minimum, maximum, accepted, rejected) in [
+            (
+                1,
+                20,
+                vec!["1", "20", "00020"],
+                vec!["0", "21", "-1", "200", "x"],
+            ),
+            (
+                0,
+                3,
+                vec!["0", "3", "-0", "0003"],
+                vec!["4", "-1", "30", "x"],
+            ),
+        ] {
+            let mut schema = json!({"properties":{"limit":{"type":"integer","minimum":minimum,"maximum":maximum}}});
+            widen_integers(&mut schema);
+            let branch = &schema["properties"]["limit"]["anyOf"][1];
+            let pattern = regex::Regex::new(branch["pattern"].as_str().unwrap()).unwrap();
+            for value in accepted {
+                assert!(pattern.is_match(value), "{minimum}..={maximum}: {value}");
+                let mut input = json!({"limit":value});
+                coerce_integer_strings(&schema, &mut input);
+                assert!((minimum..=maximum).contains(&input["limit"].as_i64().unwrap()));
+            }
+            for value in rejected {
+                assert!(!pattern.is_match(value), "{minimum}..={maximum}: {value}");
+            }
+        }
+    }
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]

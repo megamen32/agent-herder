@@ -551,6 +551,12 @@ for line in sys.stdin:
   if os.path.exists(os.path.join(home,'active-fixture')):
    v['thread']['status']={'type':'active'}
    v['thread']['turns']=[{'id':'active-turn','status':'inProgress'}] if p.get('includeTurns') else []
+ elif m=='thread/turns/list':
+  turns=[{'id':'fake-turn','status':'completed','items':[{'type':'userMessage'}]}] if os.path.exists(os.path.join(home,'sent')) else []
+  if os.path.exists(os.path.join(home,'active-fixture')):turns=[{'id':'active-turn','status':'inProgress','items':[]}]
+  for turn in turns:
+   turn['itemsView']=p.get('itemsView','summary'); turn['items']=[] if turn['itemsView']=='notLoaded' else turn['items']
+  v={'data':turns,'nextCursor':None}
  elif m=='turn/steer':
   assert p['threadId']=='fake-thread' and p['expectedTurnId']=='active-turn',p
   open(os.path.join(home,'steered'),'w').close()
@@ -875,7 +881,7 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
             Some("working") if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            _ => panic!("{terminal}"),
+            _ => panic!("{terminal}; native trace: {}", fs::read_to_string(f.root.join("native-trace")).unwrap_or_default()),
         }
     };
     assert_eq!(terminal["result"]["status"], "completed", "{terminal}");
@@ -1322,22 +1328,9 @@ fn recovery_wait_status(
     harness: &str,
     target: &str,
 ) -> serde_json::Value {
-    use std::io::{BufRead, BufReader, Write};
-    let input = child.stdin.as_mut().unwrap();
-    writeln!(
-        input,
-        "{}",
-        serde_json::json!({"jsonrpc":"2.0","id":target,"method":"tools/call",
-        "params":{"_meta":recovery_client_meta(),"name":"automation_wait_status","arguments":{
-                  "harness":harness,"native_session_id":target,"node_ref":"local"}}})
-    )
-    .unwrap();
-    input.flush().unwrap();
-    let mut line = String::new();
-    BufReader::new(child.stdout.as_mut().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    serde_json::from_str::<serde_json::Value>(&line).unwrap()["result"]["structuredContent"].clone()
+    call_opencode_fixture(child, "automation_wait_status", serde_json::json!({
+        "harness":harness,"native_session_id":target,"node_ref":"local"
+    }))
 }
 
 fn check_unmapped_recovery_fences(child: &mut std::process::Child, harness: &str) {
@@ -1394,6 +1387,50 @@ fn opencode_fixture_rpc(
     response["result"].clone()
 }
 
+fn fixture_retryable_scope_busy(
+    name: &str,
+    args: &serde_json::Value,
+    content: &serde_json::Value,
+) -> bool {
+    if content["effect"] != "none" { return false; }
+    let read = matches!(name, "wait_await" | "automation_get" | "automation_list" | "automation_wait_status" | "deliver_receipt");
+    let keyed_registration = matches!(name, "wait_register" | "session_register")
+        && args["request_key"].as_str().is_some_and(|key| !key.is_empty());
+    ((read || keyed_registration) && matches!(content["code"].as_str(), Some("scope_unavailable" | "scope_busy")))
+        || (name == "session_register" && keyed_registration && content["code"] == "authority_busy")
+        || (name == "automation_wait_status" && content["code"] == "legacy_migration_unavailable")
+}
+
+#[test]
+fn fixture_scope_retry_requires_no_effect_and_stable_wait_key() {
+    use serde_json::json;
+    let keyed = json!({"request_key":"same-admission"});
+    let none = json!({"code":"scope_unavailable","effect":"none"});
+    let unknown = json!({"code":"scope_unavailable","effect":"unknown"});
+    let denied = json!({"code":"unauthorized","effect":"none"});
+    let migration = json!({"code":"legacy_migration_unavailable","effect":"none"});
+    let authority_busy = json!({"code":"authority_busy","effect":"none"});
+    let cases = [
+        ("automation_get", json!({}), none.clone(), true),
+        ("deliver_receipt", json!({}), none.clone(), true),
+        ("wait_register", keyed.clone(), none.clone(), true),
+        ("wait_register", json!({}), none.clone(), false),
+        ("wait_register", keyed.clone(), unknown.clone(), false),
+        ("automation_get", json!({}), unknown, false),
+        ("wait_register", keyed.clone(), denied, false),
+        ("deliver", keyed.clone(), none, false),
+        ("automation_wait_status", json!({}), migration, true),
+        ("session_register", keyed.clone(), authority_busy.clone(), true),
+        ("session_register", json!({}), authority_busy, false),
+        ("session_register", keyed, json!({"code":"authority_busy","effect":"unknown"}), false),
+    ];
+    let actual: Vec<_> = cases.iter()
+        .map(|(name, args, content, _)| fixture_retryable_scope_busy(name, args, content))
+        .collect();
+    let expected: Vec<_> = cases.iter().map(|(_, _, _, expected)| *expected).collect();
+    assert_eq!(actual, expected);
+}
+
 fn call_opencode_fixture(
     owner: &mut std::process::Child,
     name: &str,
@@ -1416,13 +1453,7 @@ fn call_opencode_fixture(
         let content = &response["structuredContent"];
         assert!(content.is_object(), "{response}");
         // The background sweep can briefly hold the scope gate.
-        if flat_name != "wait_await"
-            && !flat_name.starts_with("automation_")
-            && flat_name != "deliver_receipt"
-            || !matches!(
-                content["code"].as_str(),
-                Some("scope_unavailable" | "scope_busy")
-            )
+        if !fixture_retryable_scope_busy(flat_name, &flat_args, content)
             || Instant::now() >= deadline
         {
             return content.clone();
@@ -3229,7 +3260,7 @@ for line in sys.stdin:
     let direct = call(
         &mut input,
         &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":session,"message":"must not send","mode":"current","request_key":"direct-denied"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":session,"message":"must not send","mode":"current","expected_turn":"missing-fixture-turn","request_key":"direct-denied"}}}),
     );
     assert!(direct.to_string().contains("unsupported"), "{direct}");
     assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "1");
@@ -3854,19 +3885,35 @@ for line in sys.stdin:
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let mut seq = 0;
         let mut call = |method: &str, mut params: serde_json::Value| {
-            seq += 1;
             params["_meta"] = meta.clone();
-            writeln!(
-                input,
-                "{}",
-                serde_json::json!({"jsonrpc":"2.0","id":seq,"method":method,"params":params})
-            )
-            .unwrap();
-            input.flush().unwrap();
-            let mut line = String::new();
-            output.read_line(&mut line).unwrap();
-            assert!(!line.is_empty(), "core exited before reply");
-            serde_json::from_str::<serde_json::Value>(&line).unwrap()
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            loop {
+                seq += 1;
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"jsonrpc":"2.0","id":seq,"method":method,"params":params})
+                )
+                .unwrap();
+                input.flush().unwrap();
+                let mut line = String::new();
+                output.read_line(&mut line).unwrap();
+                assert!(!line.is_empty(), "core exited before reply");
+                let response = serde_json::from_str::<serde_json::Value>(&line).unwrap();
+                // Repeat only an explicitly effect-free operation, preserving
+                // the registration key and all arguments across contention.
+                if method != "tools/call"
+                    || !fixture_retryable_scope_busy(
+                        params["name"].as_str().unwrap_or_default(),
+                        &params["arguments"],
+                        &response["result"]["structuredContent"],
+                    )
+                    || std::time::Instant::now() >= deadline
+                {
+                    return response;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
         };
         let discover = call(
             "tools/call",

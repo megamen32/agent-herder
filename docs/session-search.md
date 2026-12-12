@@ -1,0 +1,117 @@
+# Indexed session reads
+
+The existing transcript search owns one canonical SQLite corpus. Schema v5 stores
+individual message rows in `session_search_messages`; Unicode61 and trigram FTS5
+tables index those same rows. Global transcript search groups matches by session.
+The two session tools query the same corpus and never fetch native history.
+The established global-search refresh policy is preserved; only the new indexed
+session reads promise zero provider-history calls.
+
+## MCP tools
+
+Both tools are flat names in the catalog and advertise `readOnlyHint: true`.
+
+### session_search
+
+```json
+{"session_ref":"session:example","query":"refresh_access_token","limit":5,"around":1}
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `session_ref` | Existing session reference, checked through the owner's normal authorization and binding path. |
+| `query` | Literal text to find, including Russian, English, or code identifier substrings. |
+| `limit` | Optional, defaults to 5; accepted range 1–20. |
+| `around` | Optional, defaults to 1; accepted range 0–3 messages on each side. |
+
+The result contains bounded message matches with `message_no`, `role`, `score`,
+a highlighted `snippet`, and nearby message excerpts. Each excerpt is limited
+to approximately 400 Unicode characters. `around: 0` omits neighbouring content.
+Results match all query terms before ranking. `score` is the message's UTF-8
+byte length; smaller messages come first, with deterministic ordering for ties.
+Scores and ordering do not depend on other sessions' content. Bounded snippets
+are extracted only for the selected page. There is no full-transcript return path.
+The response also reports `coverage` (`complete` or
+`partial`) and whether numbers describe the full normalized transcript or only
+observed messages.
+
+A known session without indexed message rows returns `index_empty`; an unknown
+or unavailable session returns `session_unavailable`. A valid query that has no
+match in a nonempty index returns an empty match list.
+
+### session_last_assistant
+
+```json
+{"session_ref":"session:example"}
+```
+
+Returns `{message_no, text, finished_at}` for the latest indexed, completed final
+assistant answer. The content lookup is one SQL query using an ordered index;
+authorization remains a separate required boundary. Commentary, reasoning,
+intermediate assistant messages, running messages, and tool calls cannot qualify.
+
+Finality comes from explicit native completion evidence, not from an assistant
+role or the presence of text alone. `finished_at` is null when the provider proves
+completion but supplies no finish timestamp. A missing completed answer is
+reported explicitly rather than replaced with a progress message.
+
+## Incremental observations
+
+Existing transcript read/write observation paths populate the corpus while the
+messages are already available. Stable native message identities make repeated
+observations idempotent. Only new or changed message text updates the FTS tables;
+changing completion or ordinal metadata does not rebuild unchanged text.
+
+A bounded tail cannot establish absolute positions in unseen earlier history.
+Such observations use stable observed message numbers and overlap anchors.
+A subsequent complete snapshot may correct ordinal metadata while preserving
+native identities and existing FTS postings. A disconnected new tail is appended
+only when native completion timestamps prove that it follows the cached answers;
+otherwise it remains partial until an anchored or complete observation arrives.
+Partial coverage is not evidence
+that the full transcript has been searched. Neither new tool contacts the
+provider to fill gaps or obtain messages that have not yet been observed.
+
+Normal Codex transcript reads may make one bounded completion-metadata observation
+when a changed page lacks finality evidence. Repeated unchanged final pages reuse
+cached proof. Native creation timestamps are retained separately from completion
+times so the existing global date filter continues to work.
+
+## Existing search and migration
+
+An explicit, fenced v4 → v5 migration preserves the existing cached searchable
+documents as legacy rows. These rows remain available to global search but are
+excluded from message search and last-assistant selection. A complete normalized
+observation replaces the legacy row with message rows. Temporary legacy data is a
+migration bridge inside the same corpus, not a second search service.
+
+Fresh owner bootstrap provisions schema v5. An existing v4 owner can be upgraded
+through the maintenance command built from this revision:
+
+```sh
+cargo run --locked --manifest-path crates/herder/Cargo.toml \
+  --bin herder_state_migrate -- \
+  upgrade-search --trusted-owner-profile /absolute/path/to/owner-profile.json
+```
+
+The command verifies the authority generation, pinned database/gate identity,
+and exact source schema. It consumes the old writer and verifies the new schema
+before reporting success. Repeating it on a validated v5 authority reports
+`changed: false`. Opening or querying a store never implicitly migrates it.
+Existing v3/v4 stores remain readable by their established paths until an explicit
+upgrade; v5 message indexing requires the new schema.
+
+Global search retains session-oriented results and authorization before counting
+or pagination. Ordinary multiword queries and explicit `AND`, `OR`, `NOT`, and
+parenthesized expressions combine matching session sets. Terms may occur in
+different messages of the same session; `NOT` excludes the entire matching
+session. Exact phrases, proximity expressions, and start anchors are evaluated
+within one message. Leaf expressions use bound SQL parameters, and parsing has
+explicit length, token, and nesting limits.
+
+## Validation
+
+Regression coverage includes a synthetic 200-message Russian/English transcript,
+identifier substrings that require trigrams, repeat observations, changed tails,
+bounded Unicode snippets/context, completed-answer filtering, authorization,
+empty/unavailable sessions, shared global search, and explicit migration fences.

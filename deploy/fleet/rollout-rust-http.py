@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import hashlib
 import http.client
 import json
@@ -11,6 +12,7 @@ from pathlib import Path
 import os
 import shlex
 import re
+import runpy
 import subprocess
 import time
 from urllib.parse import urlsplit
@@ -20,6 +22,8 @@ import sys
 sys.path.insert(0, str(ROOT / "deploy/fleet"))
 from resource_lease import ResourceLease
 import main_guard
+import http_process_pair as pair
+CHECK = runpy.run_path(str(Path(__file__).with_name("check-rust-http.py")))
 
 DEFAULT_PUBLIC_ORIGIN = "https://agent.bezrabotnyi.com"
 DEFAULT_OWNER_PROFILES = [
@@ -58,6 +62,7 @@ def candidate(catalog: Path, sha: str) -> tuple[Path, dict[str, object]]:
         raise ValueError("rust_candidate_invalid")
     if manifest.get("catalog", "legacy") not in ("legacy", "flat"):
         raise ValueError("rust_candidate_catalog_invalid")
+    CHECK["check_process_runtime"](manifest, release)
     return release, manifest
 
 
@@ -83,12 +88,13 @@ def render_service_command(
     web_root: Path,
     public_origin: str,
     auth_config: Path | None = None,
+    process_runtime: dict | None = None,
 ) -> bytes:
     return (
         "[Service]\n"
         "ExecStartPre=\n"
         "ExecStart=\n"
-        f"ExecStart={binary} --listen 127.0.0.1:{port} "
+        f"ExecStart={pair.command_prefix(process_runtime)}{binary} --listen 127.0.0.1:{port} "
         + " ".join(f"--trusted-owner-profile {profile}" for profile in profiles)
         # An explicit auth file keeps the built-in OAuth door from switching itself on.
         + (f" --auth-config {auth_config}" if auth_config is not None else "")
@@ -96,22 +102,213 @@ def render_service_command(
     ).encode()
 
 
-def launch_endpoint(command: bytes, binary: Path) -> tuple[int, str]:
+def launch_endpoint(command: bytes, binary: Path, process_runtime: dict | None = None) -> tuple[int, str]:
     # Only restore the exact drop-in shape emitted by this coordinator.
-    lines = command.decode().splitlines()
-    if len(lines) != 4 or lines[:3] != ["[Service]", "ExecStartPre=", "ExecStart="]:
-        raise ValueError("rust_launch_snapshot_invalid")
-    prefix = f"ExecStart={binary} --listen 127.0.0.1:"
-    match = re.fullmatch(
-        re.escape(prefix) + r"([0-9]+) (?:--trusted-owner-profile [^\s]+ )* *"
-        r"(?:--auth-config [^\s]+ )?--web-root [^\s]+ --public-origin ([^\s]+)", lines[-1]
+    launch = pair.parse_launch(command, str(binary))
+    pair.validate_launch_selection(process_runtime, launch)
+    return launch["port"], canonical_origin(launch["public_origin"])
+
+
+def process_config_selection(pid: int) -> str | None:
+    # Read only this typed selection; never serialize the rest of the environment.
+    with Path(f"/proc/{pid}/environ").open("rb") as stream:
+        raw = stream.read(1024 * 1024 + 1)
+    pair.require(len(raw) <= 1024 * 1024, "process_environment_incomplete")
+    values = [entry.split(b"=", 1)[1] for entry in raw.split(b"\0")
+              if entry.startswith(b"HERDER_PROCESS_CONFIG=")]
+    pair.require(len(values) <= 1, "duplicate_process_selection")
+    return values[0].decode() if values else None
+
+
+def verify_process_selection(manifest: dict, release: Path, generation: tuple[int, str]) -> dict | None:
+    runtime = pair.manifest_pair(manifest, str(release))
+    expected = runtime["config"] if runtime is not None else None
+    pair.require(process_config_selection(generation[0]) == expected, "live_selection_mismatch")
+    pair.require(process_digest(generation[0]) == manifest["binary_sha256"], "live_binary_changed")
+    return CHECK["check_process_runtime"](manifest, release)
+
+
+def workflow_stores(command: bytes, binary: Path) -> list[Path]:
+    launch_endpoint(command, binary)
+    stores = []
+    for profile in re.findall(r" --trusted-owner-profile ([^\s]+)", command.decode()):
+        database = Path(json.loads(Path(profile).read_text())["database"])
+        if not database.is_absolute():
+            raise ValueError("workflow_store_rollback_database_invalid")
+        stores.append(database.with_suffix(".workflows.json"))
+    return stores
+
+
+def legacy_workflow_store(environment: bytes, cwd: Path) -> Path:
+    """Use the TypeScript store selection rule on an observed process snapshot."""
+    if len(environment) > 1024 * 1024 or not cwd.is_absolute():
+        raise ValueError("legacy_workflow_store_unverifiable")
+    prefix = b"AGENT_HERDER_WORKFLOW_STATE="
+    values = [entry[len(prefix):] for entry in environment.split(b"\0")
+              if entry.startswith(prefix)]
+    if len(values) > 1:
+        raise ValueError("legacy_workflow_store_unverifiable")
+    root = Path(os.fsdecode(values[0])) if values and values[0] else Path(".herder-workflows")
+    if not root.is_absolute():
+        root = cwd / root
+    return root / "workflows.json"
+
+
+def legacy_generation(status: dict[str, str]) -> tuple[int, str] | None:
+    pid, invocation = status.get("MainPID", ""), status.get("InvocationID", "")
+    if (status.get("LoadState") == "loaded" and status.get("ActiveState") == "active"
+            and pid.isdecimal() and int(pid) > 0 and invocation):
+        return int(pid), invocation
+    return None
+
+
+def legacy_workflow_stores(unit: str, proc: Path = Path("/proc")) -> tuple[list[Path], tuple[int, str]]:
+    before = legacy_generation(unit_status(unit))
+    if before is None:
+        raise ValueError("legacy_workflow_store_unverifiable")
+    process = proc / str(before[0])
+    with (process / "environ").open("rb") as stream:
+        environment = stream.read(1024 * 1024 + 1)
+    store = legacy_workflow_store(environment, (process / "cwd").readlink())
+    # Keep the previous runtime's selected path, including a possible alias.
+    # A missing file is valid; a different process generation is not evidence.
+    if legacy_generation(unit_status(unit)) != before:
+        raise ValueError("legacy_workflow_store_unverifiable")
+    return [store], before
+
+
+def check_rollback_workflows(stores: list[Path], binary: Path | None) -> None:
+    for store in stores:
+        try:
+            value = json.loads(store.read_bytes())
+        except FileNotFoundError:
+            continue
+        if isinstance(value, list) and all(
+            isinstance(row, dict) and row.keys() == {"name", "source", "updatedAt"}
+            and all(isinstance(field, str) for field in row.values()) for row in value
+        ):
+            continue
+        if (binary is not None and isinstance(value, dict) and value.keys() == {"workflows"}
+                and isinstance(value["workflows"], list)
+                and all(isinstance(row, dict) and {"name", "source"} <= row.keys()
+                        and row.keys() <= {"name", "source", "triggers", "builtin"}
+                        for row in value["workflows"])):
+            continue
+        if binary is None or subprocess.run(
+            [str(binary), "--check-workflow-store", str(store)],
+            capture_output=True, timeout=10, check=False,
+        ).returncode:
+            raise ValueError("workflow_store_rollback_incompatible")
+
+
+def unit_may_be_stopped(status: dict[str, str], cgroup_v2: bool) -> bool:
+    """Decide from observed fields; stopping and post-stop proof stay in the adapter."""
+    return (
+        cgroup_v2
+        and status.get("LoadState") == "loaded"
+        and status.get("TriggeredBy") == ""
+        and (
+            bool(status.get("ControlGroup", ""))
+            or (status.get("ActiveState"), status.get("MainPID"))
+            in {("inactive", "0"), ("failed", "0")}
+        )
     )
-    if not match:
-        raise ValueError("rust_launch_snapshot_invalid")
-    port = int(match[1])
-    if not 0 < port <= 65535:
-        raise ValueError("rust_launch_snapshot_invalid")
-    return port, canonical_origin(match[2])
+
+
+def unit_status(unit: str) -> dict[str, str]:
+    result = subprocess.run(
+        ["systemctl", "--user", "show", unit, "-p", "LoadState", "-p", "ActiveState",
+         "-p", "MainPID", "-p", "ControlGroup", "-p", "TriggeredBy", "-p", "InvocationID"],
+        capture_output=True, text=True, check=True, timeout=10,
+    )
+    return dict(line.split("=", 1) for line in result.stdout.splitlines())
+
+
+def unit_is_stopped(status: dict[str, str], cgroup_v2: bool) -> bool:
+    return (unit_may_be_stopped(status, cgroup_v2)
+            and (status.get("ActiveState"), status.get("MainPID")) == ("inactive", "0"))
+
+
+def confirm_unit_stopped(unit: str, previous_group: str, cgroup_root: Path = Path("/sys/fs/cgroup")) -> None:
+    after = unit_status(unit)
+    if not unit_is_stopped(after, (cgroup_root / "cgroup.controllers").is_file()):
+        raise ValueError("workflow_writers_not_quiescent")
+    for name in {previous_group, after.get("ControlGroup", "")} - {""}:
+        path = cgroup_root / name.lstrip("/") / "cgroup.events"
+        try:
+            events = path.read_text().splitlines()
+        except FileNotFoundError:
+            # A removed cgroup cannot contain descendants.
+            if path.parent.exists():
+                raise ValueError("workflow_writers_not_quiescent")
+        else:
+            if "populated 0" not in events:
+                raise ValueError("workflow_writers_not_quiescent")
+
+
+def quiesce_unit(unit: str, cgroup_root: Path = Path("/sys/fs/cgroup"), *,
+                 stores: tuple[Path, ...] = (), proc: Path = Path("/proc"),
+                 on_stop: Callable[[str], None] | None = None,
+                 expected_generation: tuple[int, str] | None = None) -> None:
+    before = unit_status(unit)
+    group = before.get("ControlGroup", "")
+    if not unit_may_be_stopped(before, (cgroup_root / "cgroup.controllers").is_file()):
+        raise ValueError("workflow_writers_not_quiescent")
+    if expected_generation is not None and legacy_generation(before) != expected_generation:
+        raise ValueError("legacy_workflow_store_unverifiable")
+    if stores:
+        verify_external_workflow_writers(stores, proc, managed_group=group)
+    if on_stop is not None:
+        on_stop(group)
+    subprocess.run(["systemctl", "--user", "stop", unit], check=True)
+    confirm_unit_stopped(unit, group, cgroup_root)
+
+
+def rollback_quiescence_action(quiesced: bool, stop_attempted: bool, candidate_started: bool) -> str:
+    if candidate_started:
+        return "stop_candidate"
+    if quiesced:
+        return "restore"
+    if stop_attempted:
+        return "confirm_previous_stop"
+    return "unchanged"
+
+
+def verify_external_workflow_writers(stores: list[Path] | tuple[Path, ...], proc: Path = Path("/proc"),
+                                     *, managed_group: str = "") -> None:
+    targets = {store.resolve() for store in stores}
+    identities = set()
+    for target in targets:
+        try:
+            stat = target.stat()
+        except FileNotFoundError:
+            continue
+        identities.add((stat.st_dev, stat.st_ino))
+    for process in proc.iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            if process.stat().st_uid != os.geteuid():
+                continue
+            if managed_group:
+                groups = (process / "cgroup").read_text().splitlines()
+                managed = f"0::{managed_group}"
+                if any(group == managed or group.startswith(managed + "/") for group in groups):
+                    continue
+            environment = (process / "environ").read_bytes().split(b"\0")
+            prefix = b"AGENT_HERDER_WORKFLOW_STATE="
+            override = next((entry[len(prefix):] for entry in environment if entry.startswith(prefix)), b"")
+            root = Path(os.fsdecode(override)) if override else Path(".herder-workflows")
+            if not root.is_absolute():
+                root = (process / "cwd").readlink() / root
+            legacy = root / "workflows.json"
+            if legacy.resolve() in targets:
+                raise ValueError("workflow_writers_not_quiescent")
+            stat = legacy.stat()
+            if (stat.st_dev, stat.st_ino) in identities:
+                raise ValueError("workflow_writers_not_quiescent")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
 
 
 def canonical_origin(value: str) -> str:
@@ -207,7 +404,8 @@ def restoration_snapshot(catalog: Path, unit: str, previous: str, sha: str,
             or (backup / "current-target").read_text().rstrip("\n") != str(binary.parent)):
         raise ValueError("rollback_snapshot_invalid")
     command = (backup / "zzzz-rust-runtime.conf").read_bytes()
-    port, origin = launch_endpoint(command, binary)
+    release, manifest = candidate(catalog, sha)
+    port, origin = launch_endpoint(command, binary, pair.manifest_pair(manifest, str(release)))
     if port != parsed.get("port"):
         raise ValueError("rollback_snapshot_invalid")
     return config, command, port, origin
@@ -236,6 +434,7 @@ def same_revision(args: argparse.Namespace, lease: ResourceLease) -> dict[str, o
     state = paths(catalog, args.unit)
     release, manifest = candidate(catalog, args.sha)
     binary = release / "herder-http"
+    runtime = pair.manifest_pair(manifest, str(release))
     backup = catalog / "rollback" / ("config-" + args.operation_id)
     receipt_path = backup / "receipt.json"
 
@@ -257,7 +456,7 @@ def same_revision(args: argparse.Namespace, lease: ResourceLease) -> dict[str, o
                 or digest(binary) != args.expected_binary_sha256
                 or manifest["binary_sha256"] != args.expected_binary_sha256):
             raise ValueError("same_revision_identity_changed")
-        port, origin = launch_endpoint(values[1], binary)
+        port, origin = launch_endpoint(values[1], binary, runtime)
         if config.get("port") != port:
             raise ValueError("same_revision_identity_changed")
         return port, origin
@@ -270,6 +469,9 @@ def same_revision(args: argparse.Namespace, lease: ResourceLease) -> dict[str, o
                     and mcp_ready(port, origin, min(3., max(.1, deadline - time.monotonic())),
                                   manifest.get("catalog", "legacy"))
                     and active_generation(args.unit, binary) == generation):
+                if runtime is not None:
+                    verify_process_selection(manifest, release, generation)
+                    pair.require(active_generation(args.unit, binary) == generation, "live_generation_changed")
                 return generation
             time.sleep(.5)
         raise RuntimeError("same_revision_readback_timeout")
@@ -282,6 +484,8 @@ def same_revision(args: argparse.Namespace, lease: ResourceLease) -> dict[str, o
     if (hashes(before) != expected or not generation or generation[1] != args.expected_invocation
             or process_digest(generation[0]) != args.expected_binary_sha256):
         raise ValueError("same_revision_cas_changed")
+    if runtime is not None:
+        verify_process_selection(manifest, release, generation)
     if args.restore_config:
         receipt = json.loads(receipt_path.read_text())
         if (receipt.get("state") != "completed" or receipt.get("sha") != args.sha
@@ -290,7 +494,7 @@ def same_revision(args: argparse.Namespace, lease: ResourceLease) -> dict[str, o
         target = tuple((backup / name).read_bytes() for name in ("node-config.json", "dropin", "current-target"))
         if hashes(target) != receipt.get("beforeHashes"):
             raise ValueError("same_revision_restore_backup_invalid")
-        target_port, target_origin = launch_endpoint(target[1], binary)
+        target_port, target_origin = launch_endpoint(target[1], binary, runtime)
     else:
         if (not args.owner_profiles or args.public_origin is None or args.auth_config is None
                 or args.port is None or args.web_root is None):
@@ -299,8 +503,8 @@ def same_revision(args: argparse.Namespace, lease: ResourceLease) -> dict[str, o
             raise ValueError("rust_auth_config_invalid")
         target_port, target_origin = args.port, canonical_origin(args.public_origin)
         command = render_service_command(binary, target_port, args.owner_profiles, args.web_root,
-                                         target_origin, args.auth_config)
-        launch_endpoint(command, binary)
+                                         target_origin, args.auth_config, runtime)
+        launch_endpoint(command, binary, runtime)
         config = dict(json.loads(before[0]), port=target_port)
         target = ((json.dumps(config, sort_keys=True) + "\n").encode(), command, before[2])
         backup.mkdir(parents=True, mode=0o700, exist_ok=False)
@@ -402,10 +606,28 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
         raise ValueError("rust_candidate_already_current")
     release, manifest = candidate(catalog, args.sha)
     binary = release / "herder-http"
+    runtime = pair.manifest_pair(manifest, str(release))
     old_dropin = state["dropin"].read_bytes() if state["dropin"].exists() else None
     old_link = os.readlink(state["current"]) if state["current"].is_symlink() else None
     if old_link is None and state["current"].exists():
         raise ValueError("rust_current_link_invalid")
+    old_runtime, old_manifest, old_release = None, None, None
+    if current.get("runtime") == "rust-http":
+        old_release, old_manifest = candidate(catalog, args.previous_sha)
+        old_runtime = pair.manifest_pair(old_manifest, str(old_release))
+    paired_transition = runtime is not None or old_runtime is not None
+    old_generation, previous_process = None, None
+    if paired_transition:
+        pair.require(old_manifest is not None and old_dropin is not None, "current_runtime_unverifiable")
+        old_binary = old_release / "herder-http"
+        pair.require(current.get("binary") == str(old_binary)
+                     and current.get("binarySha256") == old_manifest["binary_sha256"]
+                     and state["current"].resolve() == old_release, "current_runtime_identity_changed")
+        launch_endpoint(old_dropin, old_binary, old_runtime)
+        old_generation = active_generation(args.unit, old_binary)
+        pair.require(old_generation is not None, "current_generation_unverifiable")
+        previous_process = verify_process_selection(old_manifest, old_release, old_generation)
+        pair.require(active_generation(args.unit, old_binary) == old_generation, "live_generation_changed")
     if args.rollback:
         config, command, port, public_origin = restoration_snapshot(
             catalog, args.unit, args.previous_sha, args.sha, binary, manifest["binary_sha256"],
@@ -415,7 +637,7 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
         if public_origin is None and current.get("runtime") == "rust-http":
             if old_dropin is None or not isinstance(current.get("binary"), str):
                 raise ValueError("rust_launch_snapshot_invalid")
-            _, public_origin = launch_endpoint(old_dropin, Path(current["binary"]))
+            _, public_origin = launch_endpoint(old_dropin, Path(current["binary"]), old_runtime)
         port = args.port
         # The public origin keeps the built-in OAuth door on; a loopback
         # origin would leave the door unlocked.
@@ -425,13 +647,20 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
             raise ValueError("rust_auth_config_invalid")
         command = render_service_command(
             binary, port, args.owner_profiles or DEFAULT_OWNER_PROFILES, args.web_root, public_origin,
-            auth_config,
+            auth_config, runtime,
         )
-        launch_endpoint(command, binary)
+        launch_endpoint(command, binary, runtime)
+        if paired_transition:
+            pair.require(bool(args.owner_profiles), "explicit_profiles_required")
+            pair.preserve_launch_settings(pair.parse_launch(old_dropin, str(old_binary)),
+                                          pair.parse_launch(command, str(binary)))
         config = (json.dumps({
             "sourceSha": args.sha, "runtime": "rust-http", "binary": str(binary),
             "binarySha256": manifest["binary_sha256"], "unit": args.unit, "port": port,
         }, sort_keys=True) + "\n").encode()
+    if paired_transition:
+        selected_process = CHECK["check_process_runtime"](manifest, release)
+        pair.preserve_authority(previous_process, selected_process, restoring=args.rollback)
     state["dropin"].parent.mkdir(parents=True, exist_ok=True)
     backup = catalog / "rollback" / f"{args.previous_sha}-before-{args.sha[:8]}"
     backup.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -449,32 +678,74 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
         raise ValueError("current_release_changed")
     if state["config"].read_bytes() != old_config:
         raise ValueError("current_release_changed")
+    if paired_transition:
+        pair.require(state["dropin"].read_bytes() == old_dropin
+                     and os.readlink(state["current"]) == old_link
+                     and active_generation(args.unit, old_binary) == old_generation, "current_generation_changed")
+        observed_previous = verify_process_selection(old_manifest, old_release, old_generation)
+        observed_selected = CHECK["check_process_runtime"](manifest, release)
+        pair.require(observed_previous == previous_process and observed_selected == selected_process,
+                     "process_configuration_changed")
+    stores = workflow_stores(command, binary)
+    previous_binary = Path(current["binary"]) if current.get("runtime") == "rust-http" else None
+    previous_generation = None
+    if previous_binary is not None:
+        if old_dropin is None:
+            raise ValueError("rust_launch_snapshot_invalid")
+        previous_stores = workflow_stores(old_dropin, previous_binary)
+    else:
+        previous_stores, previous_generation = legacy_workflow_stores(args.unit)
+    affected_stores = stores + previous_stores
+    # Refuse known-incompatible targets without taking the running service down.
+    check_rollback_workflows(stores, binary)
+    candidate_started = False
+    stop_attempted = False
+    quiesced = False
+    previous_group = ""
+
+    def record_stop(group: str) -> None:
+        nonlocal stop_attempted, previous_group
+        stop_attempted, previous_group = True, group
+
     try:
+        quiesce_unit(args.unit, stores=tuple(affected_stores), on_stop=record_stop,
+                     expected_generation=previous_generation)
+        quiesced = True
+        verify_external_workflow_writers(affected_stores)
         lease.assert_healthy()
+        check_rollback_workflows(stores, binary)
         write_atomic(state["dropin"], command, 0o600)
         write_atomic(state["config"], config)
         temporary_link = catalog / f".current-rust-{os.getpid()}"
         temporary_link.symlink_to(release)
         os.replace(temporary_link, state["current"])
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-        subprocess.run(shlex.split(args.restart_cmd), check=True)
+        verify_external_workflow_writers(affected_stores)
+        candidate_started = True  # A failed start may still have launched the candidate.
+        subprocess.run(["systemctl", "--user", "start", args.unit], check=True)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             lease.assert_healthy()
             generation = active_generation(args.unit, binary)
             if (generation and mcp_ready(port, public_origin, min(3., max(.1, deadline - time.monotonic())), manifest.get("catalog", "legacy"))
                     and active_generation(args.unit, binary) == generation):
+                if paired_transition:
+                    pair.require(verify_process_selection(manifest, release, generation) == selected_process,
+                                 "process_configuration_changed")
                 if state["config"].read_bytes() != config or state["current"].resolve() != release:
                     raise ValueError("current_release_changed")
                 if json.loads(state["config"].read_text()).get("sourceSha") != args.sha:
                     raise ValueError("current_release_changed")
                 if (active_generation(args.unit, binary) != generation
+                        or state["dropin"].read_bytes() != command
                         or state["config"].read_bytes() != config or state["current"].resolve() != release):
                     raise ValueError("rust_runtime_generation_changed")
                 result = {"state": "completed", "runtime": "rust-http", "sha": args.sha,
                           "pid": generation[0], "invocation": generation[1], "mcpReady": True,
                            "binary_sha256": manifest["binary_sha256"], "backup": str(backup),
                            "lease_client": {"sha": lease.client_sha, "path": lease.bridge, "sha256": lease.digest}}
+                if runtime is not None:
+                    result["process_runtime"] = runtime
                 (catalog / "ci-receipts").mkdir(exist_ok=True)
                 write_atomic(catalog / "ci-receipts" / f"{args.sha}.rust.json",
                              (json.dumps(result, indent=2, sort_keys=True) + "\n").encode())
@@ -482,6 +753,9 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
             time.sleep(.5)
         raise ValueError("rust_runtime_readback_timeout")
     except Exception:
+        recovery = rollback_quiescence_action(quiesced, stop_attempted, candidate_started)
+        if recovery == "unchanged":
+            raise
         if json.loads(state["config"].read_text()).get("sourceSha") not in (args.previous_sha, args.sha):
             raise RuntimeError("release_cleanup_revision_changed")
         observed_dropin = state["dropin"].read_bytes() if state["dropin"].exists() else None
@@ -491,6 +765,14 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
                 or observed_link not in (old_link, str(release))
                 or (observed_link is None and state["current"].exists())):
             raise RuntimeError("rust_rollback_state_changed")
+        if recovery == "stop_candidate":
+            quiesce_unit(args.unit)
+            verify_external_workflow_writers(affected_stores)
+        elif recovery == "confirm_previous_stop":
+            confirm_unit_stopped(args.unit, previous_group)
+            verify_external_workflow_writers(affected_stores)
+            lease.assert_healthy()
+        check_rollback_workflows(previous_stores, previous_binary)
         if old_dropin is None:
             state["dropin"].unlink(missing_ok=True)
         else:
@@ -502,8 +784,8 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
             os.replace(temporary_link, state["current"])
         else:
             state["current"].unlink(missing_ok=True)
-        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
-        subprocess.run(shlex.split(args.restart_cmd), check=False)
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        subprocess.run(["systemctl", "--user", "start", args.unit], check=True)
         raise
 
 
@@ -537,6 +819,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.restart_cmd is None:
         args.restart_cmd = f"systemctl --user restart {args.unit}"
+    if shlex.split(args.restart_cmd) != ["systemctl", "--user", "restart", args.unit]:
+        raise ValueError("rust_restart_must_use_managed_unit")
     if args.resource != args.unit:
         raise ValueError("resource_unit_mismatch")
     if args.restore_config and not args.same_revision_config:

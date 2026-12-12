@@ -1,0 +1,10 @@
+
+running 5 tests
+test tests::admits_exact_free_and_aggregate_boundaries ... ok
+test tests::denies_competing_full_peaks_without_underflow ... ok
+test tests::only_a_proven_stopped_tree_releases_peak_or_allows_cleanup ... ok
+test tests::pressure_is_strictly_below_the_installed_floor ... ok
+test tests::rejects_zero_oversize_and_overflow ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

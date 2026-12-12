@@ -8,14 +8,20 @@ mod linux;
 use darwin as platform;
 #[cfg(target_os = "linux")]
 use linux as platform;
+pub mod isolation;
+mod native_io;
+mod native_spawn;
 pub mod remote;
 mod remote_controller;
 mod remote_deadline;
 mod remote_endpoint;
+pub mod scratch;
+pub mod scratch_policy;
 pub(crate) mod storage;
 mod types;
 mod worker;
 
+pub use native_spawn::run as run_isolated_child;
 pub use platform::{capture_process, observe_process};
 pub use remote_controller::{remote_source_evidence, remote_terminal_observed_at};
 pub use remote_deadline::run_deadline_watchdog;

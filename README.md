@@ -327,7 +327,11 @@ The optional web UI runs on loopback:
 npm start -- --trusted-owner-profile /protected/owner.json --listen 127.0.0.1:8787 --web-root dist/web-static
 ```
 
-Open `http://127.0.0.1:8787/`. For a persistent ACP profile, set
+Open `http://127.0.0.1:8787/`. Workflow routes require the owner's SSO
+cookie even on loopback; an unauthenticated request is refused with
+`401 owner_sso_required`. Loopback access does not bypass this requirement.
+See [isolated dev verification](docs/dev-instance.md) for testing without
+production credentials. For a persistent ACP profile, set
 `ACP_AGENT_COMMAND`, `ACP_AGENT_ARGS` as a JSON array, and
 `ACP_AGENT_PROFILE` before starting the server.
 Set `AGENT_HERDER_WEB_PORT` to the loopback upstream expected by your reverse

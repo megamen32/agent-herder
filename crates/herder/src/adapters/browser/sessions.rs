@@ -5,6 +5,13 @@ use super::{
     protocol::RpcError,
     valid_route,
 };
+use crate::{
+    adapters::chatgpt::{
+        answer_ready::{HintAction, HintPhase, hint_lifecycle, hint_transport_allowed},
+        answer_ready_edge::OwnedHint,
+    },
+    application::browser_chat_parent::Lease,
+};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use tokio::time::{Duration, Instant, sleep, timeout_at};
@@ -293,12 +300,54 @@ fn stored_error(error: std::io::Error) -> RpcError {
     }
 }
 
-/// One persistent read connection and at most one additional write connection.
+fn native_hint_recheck_status(
+    initial: BrowserActivity,
+    rechecked: Option<BrowserActivity>,
+) -> BrowserActivity {
+    rechecked.unwrap_or(initial)
+}
+
+#[derive(PartialEq, Eq)]
+struct AnswerReadyBinding {
+    lease: Lease,
+    conversation: String,
+    target: String,
+}
+
+struct AnswerReadyState {
+    binding: AnswerReadyBinding,
+    cursor: u64,
+    state: Value,
+    unavailable: bool,
+    active: Option<OwnedHint>,
+    // These pages cannot release their lease while an observation is unresolved.
+    retired: Vec<Page>,
+}
+
+impl AnswerReadyState {
+    fn phase(&self) -> HintPhase {
+        self.active.as_ref().map_or_else(
+            || {
+                if self.unavailable {
+                    HintPhase::Unavailable
+                } else {
+                    HintPhase::Empty
+                }
+            },
+            OwnedHint::phase,
+        )
+    }
+}
+
+/// One persistent read connection and at most one active write connection.
+/// Retired hint targets remain owned until their cleanup receipt is confirmed.
 /// Created conversations retain their native route in the existing draft store.
 pub(super) struct Sessions {
     anchor: Page,
     writer: Option<(String, Page)>,
     drafts: DraftStore,
+    answer_ready: Option<AnswerReadyState>,
+    retired_releases: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl Sessions {
@@ -333,10 +382,13 @@ impl Sessions {
             anchor,
             drafts,
             writer: None,
+            answer_ready: None,
+            retired_releases: Vec::new(),
         })
     }
 
-    pub(super) async fn close(self) {
+    pub(super) async fn close(mut self) {
+        let _ = self.wait_retired_releases(Instant::now()+CLEANUP_BUDGET).await;
         if let Some((_, page)) = self.writer {
             page.release().await;
         }
@@ -345,8 +397,77 @@ impl Sessions {
 
     async fn release_writer(&mut self) {
         if let Some((_, page)) = self.writer.take() {
-            page.release().await;
+            if let Some(hint) = &mut self.answer_ready
+                && hint.binding.target == page.target()
+                && let Some(active) = &hint.active
+            {
+                active.stop();
+                hint.retired.push(page);
+            } else {
+                page.release().await;
+            }
         }
+    }
+
+    /// Only explicit shutdown may wait for an unfinished optional observation.
+    /// A failed cleanup receipt keeps the Sessions record and its leases intact.
+    pub(super) async fn prepare_close(&mut self) -> Result<(), RpcError> {
+        if let Some(hint) = &mut self.answer_ready
+            && let Some(active) = &mut hint.active
+        {
+            active.settle().await;
+            if active.receipt().is_none() {
+                return Err(RpcError::Unavailable);
+            }
+        }
+        self.consume_hint(false).await;
+        self.wait_retired_releases(Instant::now()+CLEANUP_BUDGET).await
+    }
+
+    async fn wait_retired_releases(&mut self, deadline: Instant) -> Result<(), RpcError> {
+        while let Some(task) = self.retired_releases.last_mut() {
+            if timeout_at(deadline, task).await.is_err() {
+                return Err(RpcError::Unavailable);
+            }
+            self.retired_releases.pop();
+        }
+        Ok(())
+    }
+
+    async fn consume_hint(&mut self, disable: bool) {
+        let Some(hint) = &mut self.answer_ready else {
+            return;
+        };
+        let Some(receipt) = hint.active.as_ref().and_then(OwnedHint::receipt).cloned() else {
+            return;
+        };
+        hint.cursor = receipt.cursor;
+        hint.state = receipt.state;
+        hint.unavailable = disable;
+        hint.active = None;
+        let retired = std::mem::take(&mut hint.retired);
+        self.retired_releases.retain(|task|!task.is_finished());
+        for page in retired {
+            self.retired_releases.push(tokio::spawn(async move { page.release().await; }));
+        }
+    }
+
+    fn answer_binding(&mut self, config: &Config, id: &str) -> Option<AnswerReadyBinding> {
+        let parallel_calls = config.bezbrowser.as_ref()
+            .is_some_and(|mcp| mcp.supports_parallel_calls());
+        if !hint_transport_allowed(config.provider == Provider::ChatGpt, parallel_calls) {
+            return None;
+        }
+        let page = match &mut self.writer {
+            Some((route, page)) if route == id => page,
+            _ => &mut self.anchor,
+        };
+        let lease = page.owned_hint_lease(std::time::Instant::now())?;
+        Some(AnswerReadyBinding {
+            lease,
+            conversation: id.to_owned(),
+            target: page.target().to_owned(),
+        })
     }
 
     pub(super) async fn create(&mut self, config: &Config, title: &str) -> Result<Value, RpcError> {
@@ -393,6 +514,86 @@ impl Sessions {
     }
 
     async fn activity(
+        &mut self,
+        config: &Config,
+        id: &str,
+        target: Option<&str>,
+    ) -> Result<BrowserActivity, RpcError> {
+        // Native state remains authoritative and does not wait behind an
+        // optional observer on this sequential AHAP connection.
+        let status = self.read_activity(config, id, target).await?;
+        let binding = self.answer_binding(config, id);
+        if let Some(hint) = &mut self.answer_ready
+            && let Some(active) = &mut hint.active
+        {
+            active.refresh(false).await;
+        }
+        let same = self
+            .answer_ready
+            .as_ref()
+            .is_some_and(|hint| binding.as_ref() == Some(&hint.binding));
+        let phase = self
+            .answer_ready
+            .as_ref()
+            .map_or(HintPhase::Empty, AnswerReadyState::phase);
+        match hint_lifecycle(
+            phase,
+            binding.is_some(),
+            status == BrowserActivity::Busy,
+            same,
+        ) {
+            HintAction::Start => {
+                let (Some(binding), Some(mcp)) = (binding, config.bezbrowser.clone()) else {
+                    return Ok(status);
+                };
+                if !same {
+                    self.answer_ready = Some(AnswerReadyState {
+                        binding,
+                        cursor: 0,
+                        state: Value::Null,
+                        unavailable: false,
+                        active: None,
+                        retired: Vec::new(),
+                    });
+                }
+                if let Some(hint) = &mut self.answer_ready {
+                    hint.active = Some(OwnedHint::start(
+                        mcp,
+                        hint.binding.lease.clone(),
+                        id.to_owned(),
+                        hint.cursor,
+                        hint.state.clone(),
+                    ));
+                }
+            }
+            HintAction::Stop => {
+                if let Some(active) = self
+                    .answer_ready
+                    .as_ref()
+                    .and_then(|hint| hint.active.as_ref())
+                {
+                    active.stop();
+                }
+            }
+            HintAction::Consume { recheck, disable } => {
+                self.consume_hint(disable).await;
+                if recheck {
+                    // A hint only asks for a fresh authoritative read. It never
+                    // supplies Idle, text, completion or a cancellation result.
+                    let page = match &mut self.writer {
+                        Some((route,page)) if route==id => page,
+                        _ => &mut self.anchor,
+                    };
+                    let rechecked = page.activity(id).await.ok();
+                    return Ok(native_hint_recheck_status(status, rechecked));
+                }
+            }
+            HintAction::Keep | HintAction::FallBack | HintAction::Retain => {}
+        }
+        Ok(status)
+    }
+
+    async fn read_activity(
         &mut self,
         config: &Config,
         id: &str,
@@ -808,6 +1009,12 @@ impl Sessions {
         let Some((remote, saved_target)) = self.bound_route(config.provider, id)? else {
             return Ok(false);
         };
+        if let Some(hint) = &self.answer_ready
+            && hint.binding.conversation == remote
+            && let Some(active) = &hint.active
+        {
+            active.stop();
+        }
         if let Some((route, page)) = &mut self.writer
             && route == &remote
         {
@@ -1150,6 +1357,228 @@ mod tests {
     };
     const TEST_REMOTE: &str = "c0010000-0000-4000-8000-000000000001";
 
+    struct ActivityBrowser {
+        calls: Mutex<Vec<(String, Value)>>,
+        activities: Mutex<std::collections::VecDeque<&'static str>>,
+        available: bool,
+        matched: bool,
+        parallel_calls: bool,
+        hint_tab: u64,
+        next_tab: std::sync::atomic::AtomicU64,
+        anchor_activity_error: bool,
+        release_gate: Option<Arc<ReleaseGate>>,
+    }
+
+    fn hint_options(expression: &str, operation: &str) -> Value {
+        let marker = format!(").{operation}(");
+        serde_json::from_str(
+            expression
+                .rsplit_once(&marker)
+                .unwrap()
+                .1
+                .strip_suffix(')')
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    impl BrowserMcp for ActivityBrowser {
+        fn supports_parallel_calls(&self) -> bool {
+            self.parallel_calls
+        }
+
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            self.calls.lock().unwrap().push((tool.into(), args.clone()));
+            match tool {
+                "browser_tabs" if args["action"] == "create" => {
+                    let tab=self.next_tab.fetch_add(1,Ordering::SeqCst);
+                    Ok(json!({"tab":{"tabId":tab},"lease":{"leaseId":format!("lease-{tab}")}}))
+                }
+                "browser_tab_release" => {
+                    if args["tabId"]==2 && let Some(gate)=&self.release_gate { gate.hold(); }
+                    Ok(Value::Null)
+                }
+                "browser_tabs" => Ok(Value::Null),
+                "browser_tab_claim" => Ok(json!({"lease":{"leaseId":"lease-2"}})),
+                "browser_cdp" if args["method"] == "Runtime.evaluate" => {
+                    let expression = args["params"]["expression"].as_str().unwrap();
+                    let value = if expression.contains("herder.answer_ready.probe") {
+                        json!({"clockMs":1000,"documentId":"fixture-document",
+                            "origin":"https://chatgpt.com","route":if self.available {Some(TEST_REMOTE)} else {None}})
+                    } else if expression.contains("herder.answer_ready.observe") {
+                        assert_eq!(args["browserId"], "fixture");
+                        assert_eq!(args["tabId"], self.hint_tab);
+                        assert_eq!(args["leaseId"], format!("lease-{}",self.hint_tab));
+                        let options = hint_options(expression, "observe");
+                        let events = if self.matched {
+                            json!([{"seq":1,"script":"herder-chatgpt-answer-ready","name":"answer-ready",
+                                "data":{"conversationId":TEST_REMOTE,"messageId":"assistant-1","ts":1}}])
+                        } else {
+                            json!([])
+                        };
+                        json!({"owner":options["owner"],"documentId":options["documentId"],
+                            "deadlineMs":options["deadlineMs"],"available":true,"cleaned":true,
+                            "next":1,"events":events,"state":null})
+                    } else if expression.contains("herder.chatgpt.activity") {
+                        if self.anchor_activity_error && args["tabId"]==1 {
+                            return Err(ParentSinkError::unknown("fixture_anchor_activity_failed"));
+                        }
+                        let activity = self.activities.lock().unwrap().pop_front().unwrap();
+                        if activity == "fixture_error" {
+                            return Err(ParentSinkError::unknown("fixture_native_recheck_failed"));
+                        }
+                        json!({"origin":"https://chatgpt.com", "scope":"a".repeat(64), "value":{"id":TEST_REMOTE,"activity":activity}})
+                    } else {
+                        json!({"origin":"https://chatgpt.com", "scope":"a".repeat(64)})
+                    };
+                    Ok(json!({"result":{"value":value}}))
+                }
+                "browser_cdp" => Ok(json!({})),
+                _ => panic!("unexpected operation: {tool}"),
+            }
+        }
+    }
+
+    fn activity_config(home:&std::path::Path,browser:Arc<ActivityBrowser>)->Config {
+        Config {
+            provider: Provider::ChatGpt,
+            identity: crate::adapters::cdp::CdpTargetIdentity {
+                node_id: "node".into(),
+                instance_id: "instance".into(),
+                browser_context_id: "fixture".into(),
+                target_id: "bezbrowser-anchor".into(),
+            },
+            endpoint: "https://chatgpt.com".into(),
+            scope: "a".repeat(64),
+            origin_port: None,
+            extension: None,
+            browser_id: Some("fixture".into()),
+            bezbrowser_namespace: None,
+            bezbrowser_legacy_namespace: None,
+            bezbrowser: Some(browser.clone()),
+            home: home.into(),
+            cwd: home.into(),
+        }
+    }
+
+    async fn activity_fixture(
+        available: bool,
+        matched: bool,
+        activities: &[&'static str],
+    ) -> (Vec<BrowserActivity>, Vec<(String, Value)>) {
+        activity_fixture_with_parallel_calls(available, matched, activities, true).await
+    }
+
+    async fn activity_fixture_with_parallel_calls(
+        available: bool,
+        matched: bool,
+        activities: &[&'static str],
+        parallel_calls: bool,
+    ) -> (Vec<BrowserActivity>, Vec<(String, Value)>) {
+        let home = tempfile::tempdir().unwrap();
+        let browser = Arc::new(ActivityBrowser {
+            calls: Mutex::new(vec![]),
+            activities: Mutex::new(activities.iter().copied().collect()),
+            available,
+            matched,
+            parallel_calls,
+            hint_tab:1, next_tab:std::sync::atomic::AtomicU64::new(1),
+            anchor_activity_error:false, release_gate:None,
+        });
+        let config = activity_config(home.path(),browser.clone());
+        let mut sessions = Sessions::open(&config).await.unwrap();
+        let mut result = Vec::new();
+        while !browser.activities.lock().unwrap().is_empty() {
+            result.push(sessions.activity(&config, TEST_REMOTE, None).await.unwrap());
+            // The test waits for its fake receipt; the public get/cancel path
+            // must never wait for an unfinished hint (covered in protocol.rs).
+            if let Some(hint) = &mut sessions.answer_ready
+                && let Some(active) = &mut hint.active
+            {
+                active.refresh(true).await;
+            }
+        }
+        sessions.prepare_close().await.unwrap();
+        sessions.close().await;
+        let calls = browser.calls.lock().unwrap().clone();
+        (result, calls)
+    }
+
+    #[tokio::test]
+    async fn serialized_transport_uses_native_activity_without_optional_hint() {
+        let (values, calls) = activity_fixture_with_parallel_calls(
+            true, false, &["busy", "busy"], false,
+        ).await;
+        assert_eq!(values, [BrowserActivity::Busy, BrowserActivity::Busy]);
+        assert!(!calls.iter().any(|(_, args)| args["params"]["expression"].as_str()
+            .is_some_and(|expression| expression.contains("herder.answer_ready."))));
+    }
+
+    #[test]
+    fn optional_recheck_keeps_a_confirmed_native_observation_on_error() {
+        use BrowserActivity::{Busy, Idle, Unknown};
+        for (initial, rechecked, expected) in [
+            (Busy, None, Busy), (Busy, Some(Idle), Idle),
+            (Busy, Some(Busy), Busy), (Busy, Some(Unknown), Unknown),
+            (Idle, None, Idle), (Unknown, None, Unknown),
+        ] {
+            assert_eq!(native_hint_recheck_status(initial, rechecked), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_hint_recheck_preserves_the_first_native_busy() {
+        let (values, _) = activity_fixture(true, true, &["busy", "busy", "fixture_error"]).await;
+        assert_eq!(values, [BrowserActivity::Busy, BrowserActivity::Busy]);
+        let (values, _) = activity_fixture(true, true, &["busy", "busy", "idle"]).await;
+        assert_eq!(values, [BrowserActivity::Busy, BrowserActivity::Idle]);
+    }
+
+    #[tokio::test]
+    async fn owned_answer_hint_rechecks_native_state_and_unavailable_is_cached() {
+        let (values, calls) = activity_fixture(true, true, &["busy", "busy", "idle"]).await;
+        assert_eq!(values, [BrowserActivity::Busy, BrowserActivity::Idle]);
+        assert!(
+            !calls
+                .iter()
+                .any(|(tool, _)| tool.starts_with("browser_script_"))
+        );
+        let probes = |calls: &[(String, Value)]| {
+            calls
+                .iter()
+                .filter(|(_, args)| {
+                    args["params"]["expression"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("herder.answer_ready.probe"))
+                })
+                .count()
+        };
+        assert_eq!(probes(&calls), 1);
+
+        let (values, calls) = activity_fixture(false, false, &["busy", "busy", "busy"]).await;
+        assert_eq!(
+            values,
+            [
+                BrowserActivity::Busy,
+                BrowserActivity::Busy,
+                BrowserActivity::Busy
+            ]
+        );
+        assert_eq!(probes(&calls), 1, "cache the unavailable bound target");
+        assert!(!calls.iter().any(|(_, args)| {
+            args["params"]["expression"]
+                .as_str()
+                .is_some_and(|s| s.contains("herder.answer_ready.observe"))
+        }));
+
+        let (values, _) = activity_fixture(true, false, &["busy", "busy"]).await;
+        assert_eq!(
+            values,
+            [BrowserActivity::Busy, BrowserActivity::Busy],
+            "an empty hint cannot manufacture Idle or an extra native read"
+        );
+    }
+
     #[derive(Default)]
     struct StopBrowser {
         calls: Mutex<Vec<(String, Value)>>,
@@ -1398,5 +1827,111 @@ mod tests {
         assert!(writer_owns_route(Some("chat"), "chat"));
         assert!(!writer_owns_route(Some("other"), "chat"));
         assert!(!writer_owns_route(None, "chat"));
+    }
+    #[derive(Default)]
+    struct ReleaseGate {
+        entered: tokio::sync::Notify,
+        armed: AtomicBool,
+        released: Mutex<bool>,
+        release: std::sync::Condvar,
+    }
+
+    impl ReleaseGate {
+        fn hold(&self) {
+            if !self.armed.load(Ordering::SeqCst) { return; }
+            self.entered.notify_one();
+            let mut released=self.released.lock().unwrap();
+            while !*released { released=self.release.wait(released).unwrap(); }
+        }
+
+        fn open(&self) {
+            *self.released.lock().unwrap()=true;
+            self.release.notify_all();
+        }
+    }
+
+    fn writer_activity_browser(
+        activities: &[&'static str],
+        matched: bool,
+        anchor_activity_error: bool,
+        release_gate: Option<Arc<ReleaseGate>>,
+    ) -> Arc<ActivityBrowser> {
+        Arc::new(ActivityBrowser {
+            calls: Mutex::new(Vec::new()),
+            activities: Mutex::new(activities.iter().copied().collect()),
+            available:true, matched, parallel_calls:true, hint_tab:2,
+            next_tab:std::sync::atomic::AtomicU64::new(1),
+            anchor_activity_error, release_gate,
+        })
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn retired_hint_release_does_not_hold_native_activity_and_close_is_bounded() {
+        let home=tempfile::tempdir().unwrap();
+        let gate=Arc::new(ReleaseGate::default());
+        let browser=writer_activity_browser(&["busy","busy"],false,false,Some(gate.clone()));
+        let config=activity_config(home.path(),browser.clone());
+        let mut sessions=Sessions::open(&config).await.unwrap();
+        let writer=Page::create(&config).await.unwrap();
+        sessions.writer=Some((TEST_REMOTE.into(),writer));
+        let first=sessions.activity(&config,TEST_REMOTE,None).await.unwrap();
+        sessions.answer_ready.as_mut().unwrap().active.as_mut().unwrap().refresh(true).await;
+        sessions.release_writer().await;
+        gate.armed.store(true,Ordering::SeqCst);
+
+        let foreground=tokio::spawn(async move {
+            let observed=sessions.activity(&config,TEST_REMOTE,None).await;
+            (sessions,observed)
+        });
+        let entered=tokio::time::timeout(Duration::from_secs(5),gate.entered.notified()).await.is_ok();
+        // On this current-thread test runtime, a release spawned by the query
+        // cannot enter until that query has returned from its non-yielding tail.
+        let returned_before_release=foreground.is_finished();
+        if !returned_before_release { gate.open(); }
+        let (mut sessions,observed)=foreground.await.unwrap();
+        let tracked=sessions.retired_releases.len();
+        let bounded=sessions.wait_retired_releases(Instant::now()).await.is_err();
+        // Release the private fake even on the old, blocking production path.
+        gate.open();
+        let drained=sessions.wait_retired_releases(Instant::now()+Duration::from_secs(5)).await;
+        sessions.prepare_close().await.unwrap();
+        sessions.close().await;
+        assert_eq!(first,BrowserActivity::Busy);
+        assert_eq!(observed.unwrap(),BrowserActivity::Busy);
+        assert!(entered);
+        assert!(returned_before_release,"native activity must return while the old tab release is held");
+        assert_eq!(tracked,1);
+        assert!(bounded,"explicit close must retain a still-running release after its budget");
+        assert!(drained.is_ok());
+        assert_eq!(browser.calls.lock().unwrap().iter().filter(|(tool,args)|tool=="browser_tab_release"&&args["tabId"]==2).count(),1);
+    }
+
+    #[tokio::test]
+    async fn failed_optional_recheck_keeps_the_same_writer_for_the_next_request() {
+        let home=tempfile::tempdir().unwrap();
+        let browser=writer_activity_browser(&["busy","busy","fixture_error","busy"],true,true,None);
+        let config=activity_config(home.path(),browser.clone());
+        let mut sessions=Sessions::open(&config).await.unwrap();
+        let writer=Page::create(&config).await.unwrap();
+        let target=writer.target().to_owned();
+        sessions.writer=Some((TEST_REMOTE.into(),writer));
+        let first=sessions.activity(&config,TEST_REMOTE,None).await;
+        sessions.answer_ready.as_mut().unwrap().active.as_mut().unwrap().refresh(true).await;
+        let second=sessions.activity(&config,TEST_REMOTE,None).await;
+        let retained=sessions.writer.as_ref().is_some_and(|(route,page)|route==TEST_REMOTE&&page.target()==target.as_str());
+        let third=sessions.activity(&config,TEST_REMOTE,None).await;
+        let native_tabs=browser.calls.lock().unwrap().iter().filter(|(_,args)|args["params"]["expression"].as_str()
+            .is_some_and(|expression|expression.contains("herder.chatgpt.activity")))
+            .map(|(_,args)|args["tabId"].clone()).collect::<Vec<_>>();
+        if let Some(active)=sessions.answer_ready.as_mut().and_then(|hint|hint.active.as_mut()) {
+            active.refresh(true).await;
+        }
+        sessions.prepare_close().await.unwrap();
+        sessions.close().await;
+        assert!(matches!(first,Ok(BrowserActivity::Busy)));
+        assert!(matches!(second,Ok(BrowserActivity::Busy)));
+        assert!(retained,"an optional read error cannot evict the successful writer");
+        assert!(matches!(third,Ok(BrowserActivity::Busy)));
+        assert_eq!(native_tabs,vec![json!(2),json!(2),json!(2),json!(2)]);
     }
 }

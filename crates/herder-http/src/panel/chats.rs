@@ -259,6 +259,20 @@ pub(super) async fn list(
     Ok(Json(result))
 }
 
+pub(super) async fn rescan(
+    State(panel): State<Panel>,
+    axum::Extension(events): axum::Extension<super::events::Journal>,
+) -> Result<Json<Value>, Error> {
+    let listing = panel.call("session_list", json!({})).await?;
+    let available = listing["sessions"].is_array()
+        && listing["complete"] == true
+        && listing["native_coverage_complete"] != false;
+    events.changed("herder://sessions");
+    Ok(Json(
+        json!({"results":[{"harness":panel.harness,"status":if available {"ok"} else {"error"}}]}),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,18 +323,4 @@ mod tests {
         assert_eq!(result["total"], 2);
         assert_eq!(result["applied"]["project"], "");
     }
-}
-
-pub(super) async fn rescan(
-    State(panel): State<Panel>,
-    axum::Extension(events): axum::Extension<super::events::Journal>,
-) -> Result<Json<Value>, Error> {
-    let listing = panel.call("session_list", json!({})).await?;
-    let available = listing["sessions"].is_array()
-        && listing["complete"] == true
-        && listing["native_coverage_complete"] != false;
-    events.changed("herder://sessions");
-    Ok(Json(
-        json!({"results":[{"harness":panel.harness,"status":if available {"ok"} else {"error"}}]}),
-    ))
 }

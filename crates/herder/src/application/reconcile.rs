@@ -371,6 +371,49 @@ pub enum MissingReceiptRecovery {
     NotRecoverable,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IntentRecoveryState {
+    state: String,
+    has_receipt: bool,
+}
+
+impl IntentRecoveryState {
+    fn new(state: impl Into<String>, has_receipt: bool) -> Self {
+        Self {
+            state: state.into(),
+            has_receipt,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MissingReceiptDecision {
+    MarkUnknown,
+    Unknown,
+    ReceiptNeedsDecoding,
+    NotFound,
+    NotRecoverable,
+}
+
+fn missing_receipt_recovery_decision(
+    recovery: Option<IntentRecoveryState>,
+) -> MissingReceiptDecision {
+    use MissingReceiptDecision::*;
+
+    match recovery {
+        None => NotFound,
+        Some(state)
+            if state.has_receipt
+                && matches!(state.state.as_str(), "dispatching" | "admitted" | "unknown") =>
+        {
+            ReceiptNeedsDecoding
+        }
+        Some(state) if state.state == "unknown" => Unknown,
+        Some(state) if matches!(state.state.as_str(), "dispatching" | "admitted") => MarkUnknown,
+        Some(_) => NotRecoverable,
+    }
+}
+
 /// Persist UNKNOWN for interrupted admissions lacking a stored receipt.
 /// The caller must provide the store's fenced writer connection after ensuring
 /// that no dispatcher for this intent remains active. This is not a native
@@ -389,24 +432,21 @@ pub fn recover_missing_receipt(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let result = match row {
-        None => MissingReceiptRecovery::NotFound,
-        Some((state, receipt))
-            if matches!(state.as_str(), "dispatching" | "admitted" | "unknown") =>
-        {
-            if receipt.is_some() {
-                MissingReceiptRecovery::ReceiptNeedsDecoding
-            } else {
-                if state != "unknown" {
-                    tx.execute(
-                        "UPDATE intents SET state = 'unknown', updated_at = ?2 WHERE intent_id = ?1 AND state IN ('dispatching', 'admitted') AND native_receipt IS NULL",
-                        params![intent_id, now],
-                    )?;
-                }
-                MissingReceiptRecovery::Unknown
-            }
+    let recovery = row.map(|(state, receipt)| IntentRecoveryState::new(state, receipt.is_some()));
+    let result = match missing_receipt_recovery_decision(recovery) {
+        MissingReceiptDecision::MarkUnknown => {
+            tx.execute(
+                "UPDATE intents SET state = 'unknown', updated_at = ?2 WHERE intent_id = ?1 AND state IN ('dispatching', 'admitted') AND native_receipt IS NULL",
+                params![intent_id, now],
+            )?;
+            MissingReceiptRecovery::Unknown
         }
-        Some(_) => MissingReceiptRecovery::NotRecoverable,
+        MissingReceiptDecision::Unknown => MissingReceiptRecovery::Unknown,
+        MissingReceiptDecision::ReceiptNeedsDecoding => {
+            MissingReceiptRecovery::ReceiptNeedsDecoding
+        }
+        MissingReceiptDecision::NotFound => MissingReceiptRecovery::NotFound,
+        MissingReceiptDecision::NotRecoverable => MissingReceiptRecovery::NotRecoverable,
     };
     tx.commit()?;
     Ok(result)
@@ -475,6 +515,52 @@ mod tests {
 
     // The three dispatch/restart cases now run under scoped authority in
     // tests/scoped_stop_gate.rs, retaining their original names and checks.
+
+    #[test]
+    fn missing_receipt_recovery_decision_table() {
+        use MissingReceiptDecision::*;
+
+        let cases = [
+            (None, NotFound),
+            (
+                Some(IntentRecoveryState::new("dispatching", false)),
+                MarkUnknown,
+            ),
+            (
+                Some(IntentRecoveryState::new("admitted", false)),
+                MarkUnknown,
+            ),
+            (Some(IntentRecoveryState::new("unknown", false)), Unknown),
+            (
+                Some(IntentRecoveryState::new("dispatching", true)),
+                ReceiptNeedsDecoding,
+            ),
+            (
+                Some(IntentRecoveryState::new("admitted", true)),
+                ReceiptNeedsDecoding,
+            ),
+            (
+                Some(IntentRecoveryState::new("unknown", true)),
+                ReceiptNeedsDecoding,
+            ),
+            (
+                Some(IntentRecoveryState::new("confirmed", false)),
+                NotRecoverable,
+            ),
+            (
+                Some(IntentRecoveryState::new("rejected", false)),
+                NotRecoverable,
+            ),
+            (
+                Some(IntentRecoveryState::new("prepared", false)),
+                NotRecoverable,
+            ),
+        ];
+
+        for (state, expected) in cases {
+            assert_eq!(missing_receipt_recovery_decision(state), expected);
+        }
+    }
 
     #[test]
     fn sha256_matches_standard_vectors() {

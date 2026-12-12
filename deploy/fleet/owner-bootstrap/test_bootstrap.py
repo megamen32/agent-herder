@@ -28,8 +28,12 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("--temp-parent", type=Path,
                         default=Path.home())
+    parser.add_argument("--migration-binary", type=Path,
+                        help="Also exercise explicit v4 to v5 upgrade in a private fixture")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
+    migration_binary = (args.migration_binary.resolve(strict=True)
+                        if args.migration_binary else None)
     args.temp_parent.mkdir(mode=0o700, exist_ok=True)
 
     def run(home):
@@ -66,11 +70,13 @@ def main():
         assert all(stat.S_IMODE(p.stat().st_mode) == 0o600
                    for p in authority.iterdir() if p.is_file())
         with sqlite3.connect(Path(seed["database"]).as_uri() + "?mode=ro", uri=True) as db:
-            assert db.execute("PRAGMA user_version").fetchone() == (4,)
+            assert db.execute("PRAGMA user_version").fetchone() == (5,)
             assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
             assert db.execute("SELECT generation FROM humanstop_authority").fetchall() == [(seed["generation"],)]
             assert db.execute("SELECT count(*) FROM session_search_fts").fetchone() == (0,)
             assert db.execute("SELECT count(*) FROM session_search_state").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM session_search_messages").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM session_search_trigrams").fetchone() == (0,)
         refused_untouched(home)
 
         existing = private_home(root / "existing")
@@ -109,14 +115,87 @@ def main():
         relative = Path(os.path.relpath(home, Path.cwd()))
         refused_untouched(relative)
         assert run(root / "missing" / "herder-owner-home").returncode != 0
-    print(json.dumps({"result": "PASS", "schema_version": 4,
-                      "checks": ["fresh-v4-and-authority", "duplicate-byte-inode-mtime-preservation",
+        if migration_binary:
+            migration_home = private_home(root / "v4-upgrade")
+            verify_search_upgrade(migration_binary, migration_home)
+    print(json.dumps({"result": "PASS", "schema_version": 5,
+                      "checks": ["fresh-v5-and-authority", "duplicate-byte-inode-mtime-preservation",
                                  "existing-authority-preserved", "symlink-root-refused",
                                  "nonprivate-root-refused", "writable-ancestor-refused",
                                  "symlink-ancestor-refused", "wrong-name-refused",
                                  "relative-path-refused", "missing-root-refused"],
+                      "migration_checks": (["v4-to-v5-preserves-legacy-search",
+                                            "v5-repeat-byte-inode-mtime-preservation",
+                                            "wrong-generation-refused"]
+                                           if migration_binary else []),
                       "binary": str(binary),
                       "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}))
+
+
+def verify_search_upgrade(binary, home):
+    """Provision exact v4 SQL under a private home, then use the real CLI."""
+    authority = home / "authority"
+    authority.mkdir(mode=0o700)
+    gate = authority / "gate"
+    database = authority / "state.db"
+    profile_path = authority / "profile.json"
+    for path in (gate, database, profile_path):
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+    source = Path(__file__).resolve().parents[3] / "crates" / "herder" / "src" / "store"
+    generation = "isolated-search-migration-fixture"
+    address = json.dumps({"instance": {"node": "fixture", "instance_id": "fixture"},
+                          "native_session_id": "fixture"}, separators=(",", ":"))
+    with sqlite3.connect(database) as db:
+        db.create_function("herder_writer_version", 0, lambda: 1)
+        db.executescript((source / "schema.sql").read_text())
+        db.executescript((source / "migration_v1_v2.sql").read_text())
+        db.create_function("herder_writer_version", 0, lambda: 2)
+        db.executescript((source / "migration_v2_v3.sql").read_text())
+        db.create_function("herder_writer_version", 0, lambda: 3)
+        db.execute("""INSERT INTO humanstop_authority
+            (singleton,generation,gate_device,gate_inode,database_device,database_inode,created_at)
+            VALUES(1,?,?,?,?,?,?)""", (generation, gate.stat().st_dev, gate.stat().st_ino,
+                                    database.stat().st_dev, database.stat().st_ino, "fixture"))
+        db.commit()
+        db.executescript((source / "migration_v3_v4.sql").read_text())
+        db.create_function("herder_writer_version", 0, lambda: 4)
+        db.execute("INSERT INTO session_search_fts(session_ref,content) VALUES(?,?)",
+                   (address, "legacy_search_marker русский English"))
+        db.execute("INSERT INTO session_search_state(session_ref,snapshot_id,content_truncated) VALUES(?,?,0)",
+                   (address, "fixture-snapshot"))
+        db.commit()
+        assert db.execute("PRAGMA user_version").fetchone() == (4,)
+    profile = {"database": str(database), "gate": str(gate), "generation": generation}
+    profile_path.write_text(json.dumps(profile))
+
+    def migrate():
+        return subprocess.run([str(binary), "upgrade-search", "--trusted-owner-profile",
+                               str(profile_path)], capture_output=True, text=True, timeout=20)
+
+    first = migrate()
+    assert first.returncode == 0, first.stderr
+    assert json.loads(first.stdout) == {"schema_version": 5, "previous_version": 4, "changed": True}
+    with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (5,)
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert db.execute("SELECT message_no, role, content, finished_at, timestamp_ms, is_final FROM session_search_messages").fetchall() == [
+            (0, "legacy", "legacy_search_marker русский English", None, None, 0)]
+        for table in ("session_search_fts", "session_search_trigrams"):
+            assert db.execute(f"SELECT count(*) FROM {table} WHERE {table} MATCH ?",
+                              ('"legacy_search_marker"',)).fetchone() == (1,)
+    before = snapshot(home)
+    second = migrate()
+    assert second.returncode == 0, second.stderr
+    assert json.loads(second.stdout) == {"schema_version": 5, "previous_version": 5, "changed": False}
+    assert snapshot(home) == before, "repeated migration changed v5 authority"
+    profile["generation"] = "wrong-generation"
+    profile_path.write_text(json.dumps(profile))
+    before = snapshot(home)
+    refused = migrate()
+    assert refused.returncode != 0 and not refused.stdout.strip(), refused.stdout
+    assert json.loads(refused.stderr) == {"error": "authority_unavailable"}
+    assert snapshot(home) == before, "wrong-generation refusal changed authority"
 
 
 if __name__ == "__main__":

@@ -263,6 +263,20 @@ pub const FLAT: &[Flat] = &[
         read_only: true,
     },
     Flat {
+        name: "session_search",
+        tool: "session",
+        action: Some("search"),
+        description: "Search indexed messages in one session with bounded highlighted excerpts and nearby context; never fetches the full transcript.",
+        read_only: true,
+    },
+    Flat {
+        name: "session_last_assistant",
+        tool: "session",
+        action: Some("last_assistant"),
+        description: "Read the latest indexed completed assistant answer, excluding intermediate messages and tool calls.",
+        read_only: true,
+    },
+    Flat {
         name: "session_attachment",
         tool: "session",
         action: Some("attachment"),
@@ -536,10 +550,73 @@ pub const FLAT: &[Flat] = &[
         read_only: false,
     },
     Flat {
+        name: "workflow_delete",
+        tool: "workflow",
+        action: Some("delete"),
+        description: "Delete a saved workflow at its expected revision.",
+        read_only: false,
+    },
+    Flat {
+        name: "workflow_revisions",
+        tool: "workflow",
+        action: Some("revisions"),
+        description: "List exact saved source revisions of one workflow.",
+        read_only: true,
+    },
+    Flat {
+        name: "workflow_runs",
+        tool: "workflow",
+        action: Some("runs"),
+        description: "List active or historical workflow executions.",
+        read_only: true,
+    },
+    Flat {
+        name: "workflow_automations",
+        tool: "workflow",
+        action: Some("automations"),
+        description: "List trigger automations separately from executions.",
+        read_only: true,
+    },
+    Flat {
+        name: "workflow_automation_update",
+        tool: "workflow",
+        action: Some("automation_update"),
+        description: "Enable or disable a workflow trigger automation at its revision.",
+        read_only: false,
+    },
+    Flat {
+        name: "workflow_state_list",
+        tool: "workflow",
+        action: Some("state_list"),
+        description: "List redacted durable state for one workflow.",
+        read_only: true,
+    },
+    Flat {
+        name: "workflow_state_set",
+        tool: "workflow",
+        action: Some("state_set"),
+        description: "Set durable workflow state at an optional expected revision. For a secret, metadata.httpOrigin grants HTTP use at that exact HTTPS origin.",
+        read_only: false,
+    },
+    Flat {
+        name: "workflow_state_delete",
+        tool: "workflow",
+        action: Some("state_delete"),
+        description: "Delete durable workflow state at its expected revision.",
+        read_only: false,
+    },
+    Flat {
+        name: "workflow_graph",
+        tool: "workflow",
+        action: Some("graph"),
+        description: "Read a derived inspection graph for a definition or execution.",
+        read_only: true,
+    },
+    Flat {
         name: "workflow_resume",
         tool: "workflow",
         action: Some("resume"),
-        description: "Resume a failed or cancelled durable workflow run.",
+        description: "Resume a failed or cancelled durable workflow run. Reconcile an external effect only with its exact saved call identity and an independently verified successful result.",
         read_only: false,
     },
     Flat {
@@ -945,6 +1022,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "session_recent",
     "session_context",
     "session_messages",
+    "session_search",
+    "session_last_assistant",
     "session_attachment",
     "session_register",
     "session_set_workspace",
@@ -984,6 +1063,15 @@ pub const TOOL_NAMES: &[&str] = &[
     "workflow_run",
     "workflow_cancel",
     "workflow_trigger",
+    "workflow_delete",
+    "workflow_revisions",
+    "workflow_runs",
+    "workflow_automations",
+    "workflow_automation_update",
+    "workflow_state_list",
+    "workflow_state_set",
+    "workflow_state_delete",
+    "workflow_graph",
     "workflow_resume",
     "workflow_answer",
     "workflow_artifact",
@@ -1427,7 +1515,7 @@ pub enum DispatchError {
 catalog! {
     "discover" => Discover(Discover) { read: ["nodes", "instances", "models", "projects", "model_quotas"], mutate: [] },
     "sessions" => Sessions(Sessions) { read: ["list", "inventory"], mutate: [] },
-    "session" => Session(Session) { read: ["recent", "context", "messages", "attachment", "resolve", "watch_snapshot", "status", "queue_get"], mutate: ["archive", "unarchive", "register", "workspace", "queue_resume"] },
+    "session" => Session(Session) { read: ["recent", "context", "messages", "search", "last_assistant", "attachment", "resolve", "watch_snapshot", "status", "queue_get"], mutate: ["archive", "unarchive", "register", "workspace", "queue_resume"] },
     "create" => Create(Create) { read: [], mutate: ["create","named","cloud"] },
     "deliver" => Deliver(Deliver) { read: ["receipt"], mutate: ["session", "reply_to"] },
     "resume" => Resume(Resume) { read: [], mutate: ["resume"] },
@@ -1436,7 +1524,7 @@ catalog! {
     "watch" => Watch(Watch) { read: ["list","status"], mutate: ["pin","unpin","mark_reported"] },
     "export" => Export(Export) { read: ["export"], mutate: [] },
     "automation" => Automation(Automation) { read: ["list", "get", "wait_status"], mutate: ["create", "update", "pause", "delete", "reconcile", "reconcile_process", "cancel_execution"] },
-    "workflow" => Workflow(Workflow) { read: ["list", "get", "status", "artifact"], mutate: ["save", "run", "cancel", "trigger", "resume", "answer"] },
+    "workflow" => Workflow(Workflow) { read: ["list", "get", "status", "revisions", "runs", "automations", "state_list", "graph", "artifact"], mutate: ["save", "run", "cancel", "trigger", "delete", "automation_update", "state_set", "state_delete", "resume", "answer"] },
     "workflow_block" => Block(Block) { read: ["list", "get"], mutate: ["save"] },
     "wait" => Wait(Wait) { read: ["await"], mutate: ["register"] },
     "resource" => Resource(Resource) { read: ["list", "get", "status"], mutate: ["register", "update", "claim", "renew", "release", "declare", "bind", "acquire", "heartbeat", "lease_release", "cancel"] },
@@ -1555,6 +1643,37 @@ pub struct SessionWorkspace {
     pub project_ref: Option<String>,
     pub purpose: Option<String>,
 }
+
+fn session_search_limit() -> u32 {
+    5
+}
+
+fn session_search_around() -> u32 {
+    1
+}
+
+fn bounded_search_limit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    let value = u32::deserialize(deserializer)?;
+    if (1..=20).contains(&value) {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom("limit must be between 1 and 20"))
+    }
+}
+
+fn bounded_search_around<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    let value = u32::deserialize(deserializer)?;
+    if value <= 3 {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom("around must be between 0 and 3"))
+    }
+}
+
 actions!(Session {
     Status {session_ref:String},
     WatchSnapshot {session_ref:String},
@@ -1564,6 +1683,17 @@ actions!(Session {
     Recent { session_ref: String, cursor: Option<String> },
     Context { session_ref: Option<String> },
     Messages { session_ref: String, cursor: Option<String> },
+    Search {
+        session_ref: String,
+        query: String,
+        #[serde(default = "session_search_limit", deserialize_with = "bounded_search_limit")]
+        #[schemars(range(min = 1, max = 20))]
+        limit: u32,
+        #[serde(default = "session_search_around", deserialize_with = "bounded_search_around")]
+        #[schemars(range(min = 0, max = 3))]
+        around: u32,
+    },
+    LastAssistant { session_ref: String },
     Attachment { session_ref: String, message_id: String, attachment_id: String },
     Register { instance_ref: String, native_session_id: String, workspace: Option<SessionWorkspace>, request_key: String, cloud_completion: Option<crate::application::claude_web_parent::CloudCompletion> },
     Workspace { session_ref: String, workspace: Option<SessionWorkspace>, request_key: String },
@@ -1639,7 +1769,7 @@ actions!(Deliver {
     Envelope { settings: Option<crate::domain::turn_settings::TurnSettings>, target: DeliveryPeer, sender: DeliveryPeer, input_id: String, message: String, attachments: Option<Vec<InlineAttachment>> },
 });
 actions!(Resume { Resume { session_ref: String, request_key: String } });
-actions!(Stop { Stop { session_ref: String, request_key: String } });
+actions!(Stop { Stop { session_ref: String, request_key: String, #[serde(default, skip_serializing_if = "Option::is_none")] expected_delivery_key: Option<String> } });
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "action",
@@ -1792,6 +1922,9 @@ pub enum ProcessExecution {
         cwd: String,
         deadline_unix_ms: Option<u64>,
         stop_grace_ms: Option<u64>,
+        /// Opt in to the installed local disk budget and terminal scratch lifecycle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scratch: Option<crate::process::scratch::ScratchRequest>,
     },
     /// Observe an existing local process by birth and boot identity. Attachment cannot invent an exit code or ownership of an untracked process tree.
     Attach {
@@ -1850,6 +1983,7 @@ pub enum Workflow {
         name: String,
         source: String,
         triggers: Option<Vec<WorkflowTrigger>>,
+        expected_revision: Option<u64>,
     },
     List {
         instance_ref: Option<String>,
@@ -1866,6 +2000,7 @@ pub enum Workflow {
         /// Per-run leader session that answers child questions: {session_ref}
         /// or {instance?, model?, cwd?, prompt}; falls back to `export const leader`.
         leader: Option<serde_json::Value>,
+        request_key: Option<String>,
     },
     Status {
         instance_ref: Option<String>,
@@ -1877,6 +2012,7 @@ pub enum Workflow {
         source: Option<WorkflowResumeSource>,
         #[serde(default)]
         rerun: Vec<String>,
+        reconciliation: Option<WorkflowExternalResolution>,
     },
     Answer {
         instance_ref: Option<String>,
@@ -1897,6 +2033,57 @@ pub enum Workflow {
         instance_ref: Option<String>,
         event: serde_json::Value,
     },
+    Delete {
+        instance_ref: Option<String>,
+        name: String,
+        revision: u64,
+    },
+    Revisions {
+        instance_ref: Option<String>,
+        name: String,
+    },
+    Runs {
+        instance_ref: Option<String>,
+        name: Option<String>,
+        state: Option<String>,
+        limit: Option<u64>,
+    },
+    Automations {
+        instance_ref: Option<String>,
+        name: Option<String>,
+    },
+    AutomationUpdate {
+        instance_ref: Option<String>,
+        automation_ref: String,
+        revision: u64,
+        enabled: bool,
+    },
+    StateList {
+        instance_ref: Option<String>,
+        name: String,
+    },
+    StateSet {
+        instance_ref: Option<String>,
+        name: String,
+        key: String,
+        value: serde_json::Value,
+        #[serde(default)]
+        secret: bool,
+        metadata: Option<serde_json::Value>,
+        revision: Option<u64>,
+        request_key: Option<String>,
+    },
+    StateDelete {
+        instance_ref: Option<String>,
+        name: String,
+        key: String,
+        revision: u64,
+    },
+    Graph {
+        instance_ref: Option<String>,
+        name: Option<String>,
+        run_id: Option<String>,
+    },
     #[serde(skip)]
     #[schemars(skip)]
     VerifiedCodeRabbit {
@@ -1905,6 +2092,18 @@ pub enum Workflow {
         delivery: String,
         args: serde_json::Value,
     },
+}
+
+/// An authenticated operator attests the successful result of exactly one
+/// previously committed external call, verified outside the workflow.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowExternalResolution {
+    pub key: String,
+    pub revision: u64,
+    pub call_hash: String,
+    pub value: serde_json::Value,
+    pub evidence: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2575,6 +2774,69 @@ mod tests {
             .is_ok()
         );
     }
+
+    #[test]
+    fn session_search_flat_tools_are_read_only_and_default_to_bounded_reads() {
+        let tools = discovery();
+        for name in ["session_search", "session_last_assistant"] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .expect("flat tool");
+            assert!(tool.read_only_hint);
+            assert!(tool.input_schema["properties"].get("action").is_none());
+        }
+        let read = dispatch(
+            "session_search",
+            json!({"session_ref":"s","query":"needle"}),
+        )
+        .unwrap();
+        assert_eq!(read.access, Access::Read);
+        let Request::Session(session) = read.request else {
+            panic!("session request");
+        };
+        assert_eq!(
+            serde_json::to_value(session).unwrap(),
+            json!({"action":"search","session_ref":"s","query":"needle","limit":5,"around":1})
+        );
+        let read = dispatch("session_last_assistant", json!({"session_ref":"s"})).unwrap();
+        assert_eq!(read.access, Access::Read);
+        let Request::Session(session) = read.request else {
+            panic!("session request");
+        };
+        assert_eq!(
+            serde_json::to_value(session).unwrap(),
+            json!({"action":"last_assistant","session_ref":"s"})
+        );
+    }
+
+    #[test]
+    fn session_search_flat_tools_validate_limits_and_reject_extra_history_fields() {
+        for args in [
+            json!({"session_ref":"s","query":"x","limit":0}),
+            json!({"session_ref":"s","query":"x","limit":21}),
+            json!({"session_ref":"s","query":"x","around":4}),
+            json!({"session_ref":"s","query":"x","around":-1}),
+            json!({"session_ref":"s","query":"x","cursor":"all"}),
+            json!({"session_ref":"s","query":"x","action":"messages"}),
+        ] {
+            assert!(dispatch("session_search", args).is_err());
+        }
+        let read = dispatch(
+            "session_search",
+            json!({"session_ref":"s","query":"x","limit":"20","around":"0"}),
+        )
+        .unwrap();
+        assert_eq!(read.access, Access::Read);
+        assert!(
+            dispatch(
+                "session_last_assistant",
+                json!({"session_ref":"s","limit":200})
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn discovery_and_dispatch_agree_on_flat_rows() {
         assert_eq!(TOOL_NAMES.len(), FLAT.len());
