@@ -58,6 +58,50 @@ impl AskOptions {
 fn protocol_error(error: ProtocolError) -> String {
     format!("DeepSeek tool protocol: {error:?}")
 }
+fn turn_prompt(prompt: &str, round: u16) -> String {
+    if let Ok(mut value) = serde_json::from_str::<Value>(prompt)
+        && value["type"] == "tool_results"
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("round".into(), json!(round));
+        return value.to_string();
+    }
+    format!("{prompt}\n\nHerder turn: {round}")
+}
+fn deepseek_remote_answer(
+    messages: &Value,
+    last_message_id: Option<&str>,
+) -> Result<Option<WorkflowCompletion>, String> {
+    use sha2::{Digest, Sha256};
+    let Some(mut answer) = remote_answer(&json!({"status":"completed"}), messages, None, None)?
+    else {
+        return Ok(None);
+    };
+    let raw_id = &answer.message_id;
+    let list = messages["page"]["messages"]
+        .as_array()
+        .or_else(|| messages["messages"].as_array());
+    let prompt = list
+        .and_then(|rows| rows.iter().rev().find(|row| row["role"] == "user"))
+        .and_then(|row| row["text"].as_str())
+        .unwrap_or_default();
+    let mut hash = Sha256::new();
+    hash.update((prompt.len() as u64).to_be_bytes());
+    hash.update(prompt.as_bytes());
+    hash.update(answer.text.as_bytes());
+    let cursor = format!(
+        "deepseek-v1:{}",
+        hash.finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    if last_message_id == Some(cursor.as_str()) || last_message_id == Some(raw_id.as_str()) {
+        return Ok(None);
+    }
+    answer.message_id = cursor;
+    Ok(Some(answer))
+}
 
 impl WorkflowApplication {
     pub(super) fn drive_deepseek_once(
@@ -311,11 +355,14 @@ impl WorkflowApplication {
             ModelEnvelope::Final { output } => {
                 self.release_deepseek_slot(&id, &call.key);
                 let mut completed = journal;
-                completed.insert(
-                    call.key.clone(),
+                stamp_journal(
+                    &mut completed,
+                    &call,
                     JournalValue::Ok {
                         ok: true,
                         value: output,
+                        rev: 0,
+                        issued_rev: 0,
                     },
                 );
                 self.spawn_advance(id, source, completed);
@@ -384,9 +431,10 @@ impl WorkflowApplication {
             .call(
                 &host.identity,
                 catalog::Request::Create(catalog::Create::Named {
+                    recover_only: false,
                     instance_ref,
                     name: format!("wf_{}_{}_deepseek", id, call.key.replace(':', "_")),
-                    title: Some(self.child_session_title(id, &call.args)),
+                    title: Some(self.child_session_title(id, &call.key, &call.args)),
                     cwd: host.cwd.clone(),
                     model: None,
                     reasoning_effort: None,
@@ -415,6 +463,7 @@ impl WorkflowApplication {
         round: u16,
     ) -> Result<(), String> {
         let host = self.host.as_ref().ok_or("workflow host is unavailable")?;
+        let prompt = turn_prompt(prompt, round);
         let port = FLEET
             .get()
             .cloned()
@@ -427,7 +476,7 @@ impl WorkflowApplication {
                 catalog::Request::Deliver(catalog::Deliver::Session {
                     settings: None,
                     session_ref: session_ref.to_owned(),
-                    message: prompt.to_owned(),
+                    message: prompt,
                     attachments: None,
                     mode: catalog::DeliveryMode::Start,
                     request_key,
@@ -486,11 +535,9 @@ impl WorkflowApplication {
                     response.structured_content
                 ));
             }
-            remote_answer(
-                &json!({"status":"completed"}),
+            deepseek_remote_answer(
                 &response.structured_content.unwrap_or(Value::Null),
                 last_message_id,
-                None,
             )
         } else {
             host.reader.completion(session_ref, last_message_id)
@@ -625,6 +672,7 @@ impl WorkflowApplication {
             key: request_key.unwrap_or(&call.id).to_owned(),
             kind: call.tool.clone(),
             args,
+            issued_rev: 0,
         })
         .await
     }
@@ -845,11 +893,14 @@ impl WorkflowApplication {
     ) {
         self.release_deepseek_slot(id, &call.key);
         let mut failed = journal.clone();
-        failed.insert(
-            call.key.clone(),
+        stamp_journal(
+            &mut failed,
+            call,
             JournalValue::Err {
                 ok: false,
                 error: error.clone(),
+                rev: 0,
+                issued_rev: 0,
             },
         );
         self.spawn_advance(id.to_owned(), source.to_owned(), failed);
@@ -892,8 +943,12 @@ fn tool_results_prompt(results: &[Value]) -> Result<String, String> {
     for result in results {
         let shortened = compact_one(result)?;
         compact.push(
-            if serde_json::to_vec(result).map_err(|error| error.to_string())?.len()
-                <= serde_json::to_vec(&shortened).map_err(|error| error.to_string())?.len()
+            if serde_json::to_vec(result)
+                .map_err(|error| error.to_string())?
+                .len()
+                <= serde_json::to_vec(&shortened)
+                    .map_err(|error| error.to_string())?
+                    .len()
             {
                 result.clone()
             } else {
@@ -921,6 +976,56 @@ fn tool_results_prompt(results: &[Value]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn identical_turns_do_not_hide_a_new_answer_or_reconsume_the_old_one() {
+        let results = r#"{"type":"tool_results","results":[]}"#;
+        let first_prompt = turn_prompt(results, 2);
+        let second_prompt = turn_prompt(results, 3);
+        assert_ne!(first_prompt, second_prompt);
+        let before = json!({"page":{"messages":[{"role":"user","text":first_prompt},{"role":"assistant","id":"assistant-4","text":"same answer"}]}});
+        let old = deepseek_remote_answer(&before, None).unwrap().unwrap();
+        assert!(
+            deepseek_remote_answer(&before, Some(&old.message_id))
+                .unwrap()
+                .is_none()
+        );
+        let after = json!({"page":{"messages":[{"role":"user","text":second_prompt},{"role":"assistant","id":"assistant-4","text":"same answer"}]}});
+        let new = deepseek_remote_answer(&after, Some(&old.message_id))
+            .unwrap()
+            .unwrap();
+        assert!(
+            deepseek_remote_answer(&after, Some(&new.message_id))
+                .unwrap()
+                .is_none()
+        );
+        assert!(serde_json::from_str::<Value>(&second_prompt).is_ok());
+    }
+    #[test]
+    fn later_deepseek_answer_survives_reused_dom_position() {
+        let before = json!({"page":{"messages":[{"role":"user","text":"read"},{"role":"assistant","id":"assistant-4","text":"first answer"}]}});
+        let after = json!({"page":{"messages":[{"role":"user","text":"tool results"},{"role":"assistant","id":"assistant-4","text":"later answer"}]}});
+        let first = deepseek_remote_answer(&before, None).unwrap().unwrap();
+        assert!(
+            deepseek_remote_answer(&before, Some(&first.message_id))
+                .unwrap()
+                .is_none()
+        );
+        let awaiting = json!({"page":{"messages":[{"role":"user","text":"read"},{"role":"assistant","id":"assistant-4","text":"first answer"},{"role":"user","text":"tool results"}]}});
+        assert!(
+            deepseek_remote_answer(&awaiting, Some(&first.message_id))
+                .unwrap()
+                .is_none()
+        );
+        let later = deepseek_remote_answer(&after, Some(&first.message_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(later.text, "later answer");
+        assert!(
+            deepseek_remote_answer(&after, Some(&later.message_id))
+                .unwrap()
+                .is_none()
+        );
+    }
     use crate::auth::identity::{PrincipalId, VerifiedPrincipal};
     use crate::mcp::catalog::Request;
     use std::sync::atomic::{AtomicUsize, Ordering};

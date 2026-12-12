@@ -79,6 +79,15 @@ test('pending attachments preserve an empty draft and block navigation, input an
   assert.deepEqual(await page.evaluate(() => [clicks, document.querySelector('textarea').value]), [0, text]);
 });
 
+test('a leftover home text draft does not block opening a chat in a Herder tab', async t => {
+  const {page, call} = await fixture(t);
+  await page.locator('textarea').fill('text a failed send left behind');
+  // The fixture blocks the navigation itself; the call must get past preflight.
+  const opened = await call('open', {id: 'old'}).catch(() => ({navigated: true}));
+  assert.notEqual(opened.error, 'preflight');
+  assert.ok(opened.value === true || opened.navigated);
+});
+
 test('ambiguous send controls and a changed account preserve the draft', async t => {
   const {page, call} = await fixture(t, 'old');
   const duplicate = () => page.locator('form').evaluate(form => form.append(form.querySelector('button').cloneNode(true)));
@@ -309,6 +318,19 @@ test('a conversation keeps the explicit ChatGPT mode label without the home togg
   assert.equal(await page.evaluate(() => clicks), 0);
 });
 
+test('a Russian UI mode switch names regular Chat inside a conversation', async t => {
+  const {page, call} = await fixture(t, 'old');
+  await page.evaluate(() => {
+    document.querySelector('[data-testid="mode-selector"]').outerHTML =
+      '<button aria-haspopup="menu" aria-label="Переключить режим, текущий режим: ChatGPT">ChatGPT</button>' +
+      '<button aria-label="Выбрать модель ChatGPT">6 Pro</button>';
+  });
+  assert.deepEqual((await call('baseline')).value, ['old-user']);
+  assert.equal((await call('fill')).value, true);
+  assert.equal((await call('click')).value, true);
+  assert.equal(await page.evaluate(() => clicks), 1);
+});
+
 test('a first-send witness is bound to the same attempt ticket', async t => {
   const {page, call} = await fixture(t);
   const args = {ticket: 'attempt-1'};
@@ -328,15 +350,14 @@ test('a first-send witness is bound to the same attempt ticket', async t => {
   assert.deepEqual((await call('witness', args)).value, {route: 'fresh'});
 });
 
-test('native async status is scoped to the requested chat and a busy signal survives an idle-looking editor', async t => {
+test('the exact loaded chat surface overrides stale native async status', async t => {
   const {page, call} = await fixture(t, 'old');
-  for (const [status, expected] of [[-1, 'busy'], [3, 'busy'], ['running', 'busy'], [0, 'idle']]) {
+  for (const [status, expected] of [[-1, 'idle'], [3, 'idle'], [4, 'idle'], ['running', 'idle'], [0, 'idle']]) {
     await page.evaluate(status => { inventory[0].async_status = chats.old.async_status = status; }, status);
     assert.equal((await call('activity')).value.activity, expected);
-    if (expected === 'busy') assert.equal((await call('baseline')).error, 'preflight');
   }
   await page.evaluate(() => { history.replaceState({}, '', '/c/other'); });
-  for (const [status, expected] of [[-1, 'busy'], [0, 'idle'], ['unrecognized', 'unknown']]) {
+  for (const [status, expected] of [[-1, 'busy'], [4, 'unknown'], [0, 'idle'], ['unrecognized', 'unknown']]) {
     await page.evaluate(status => { inventory[0].async_status = chats.old.async_status = status; }, status);
     assert.equal((await call('activity')).value.activity, expected);
   }

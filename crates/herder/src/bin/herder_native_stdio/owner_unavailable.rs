@@ -1,5 +1,5 @@
 //! Preserve a configured owner's authority when only its adapter transport is offline.
-//! No native capabilities, work admission, or background ticks are synthesized.
+//! Native workflows require their own explicit protected-profile capability.
 use super::{owner_opencode::BoundOwner, owner_policy::OwnerPolicy, scoped_profile::OpenedOwner};
 use herder::{
     application::scoped_stop::{
@@ -75,6 +75,7 @@ impl ApplicationPort for RefuseNative {
     }
 }
 struct App {
+    workflows: Option<Arc<herder::workflows::WorkflowApplication>>,
     messages: Option<std::sync::Mutex<super::owner_extra_harnesses::BoundMessages>>,
     models: super::owner_policy::models::Reader,
     policy: Arc<OwnerPolicy>,
@@ -93,6 +94,18 @@ impl ApplicationPort for App {
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             let request = request.into_owner_read();
+            if matches!(
+                &request,
+                catalog::Request::Workflow(_) | catalog::Request::Block(_)
+            ) && let Some(workflows) = &self.workflows
+            {
+                return workflows.call(identity, request).await;
+            }
+            if matches!(&request, catalog::Request::JobGet(_) | catalog::Request::JobCancel(_) | catalog::Request::JobList(_))
+                && let Some(workflows) = &self.workflows
+            {
+                return workflows.call_jobs(identity, request).await;
+            }
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
             }
@@ -188,7 +201,7 @@ pub(super) fn build_with_reason(
     reason: String,
 ) -> Result<BoundOwner, Box<dyn std::error::Error>> {
     // Offline transport must not suppress validation of static runtime policy.
-    herder::application::process_bindings::ProcessRuntimeConfig::from_environment()?;
+    let runtime = herder::application::process_bindings::ProcessRuntimeConfig::from_environment()?;
     let model_source = super::owner_policy::models::Source::profile(&opened.owner);
     let instance = InstanceRef {
         node: NodeRef(opened.owner.node.clone()),
@@ -234,6 +247,25 @@ pub(super) fn build_with_reason(
             .authority
             .with_caller_session(opened.owner.caller_session.clone()),
     );
+    let native_exec = super::owner_launch::open_native_exec(
+        opened.owner.native_exec.clone(),
+        runtime.as_ref(),
+        &policy,
+        &authority,
+        &identity,
+    )?;
+    let workflows = native_exec
+        .map(|native| {
+            let application = Arc::new(
+                herder::workflows::WorkflowApplication::open(&policy.db)?
+                    .with_legacy_jobs(false)
+                    .with_native_exec(native),
+            );
+            application.start_tick();
+            Ok::<_, std::io::Error>(application)
+        })
+        .transpose()?;
+    let workflow_engine = workflows.is_some();
     let source = Arc::new(DependencySource::new(
         authority.clone(),
         instance.clone(),
@@ -259,6 +291,7 @@ pub(super) fn build_with_reason(
         .with_automatic_continuation(false),
     );
     let app = Arc::new(App {
+        workflows,
         models,
         messages,
         policy: policy.clone(),
@@ -272,8 +305,11 @@ pub(super) fn build_with_reason(
         .with_owner_label(instance.instance_id.clone())
         .with_create_policy(policy.clone());
     Ok(BoundOwner {
+        workflow_engine,
+        legacy_workflow_owner: false,
         callback_mode: None,
         callback_control: None,
+        callback_events: None,
         adapter_available,
         autopilot: None,
         harness,

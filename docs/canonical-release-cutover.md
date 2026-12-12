@@ -105,6 +105,8 @@ paths. Resolve the project to its Git common directory and use the installed
 mapping exactly; a project-only mapping takes no `deploymentTarget`. Verify
 `status` and acquire with the real local session and live controller process
 identity. Stop if occupancy is disabled or `acquired: true` is not returned.
+If the response has `status: queued`, cancel that request through the resource
+queue using its `resource_ref` and returned `queue_id` before stopping.
 For a no-effect dry check only, open a persistent `guard` connection and require
 `guarded: true` with a guard ID. On that connection `check` and `finished`
 carry only `action`. Treat any bypass as a failed check; require a terminal

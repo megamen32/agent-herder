@@ -17,6 +17,7 @@ use std::io::Write;
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader},
+    net::IpAddr,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
@@ -24,7 +25,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    net::IpAddr,
     time::{Duration, Instant},
 };
 
@@ -162,16 +162,17 @@ fn trusted_config_file(path: &Path) -> Result<(), String> {
         if !metadata.is_file()
             || metadata.uid() != uid
             || metadata.mode() & 0o077 != 0
-            || path.ancestors().skip(1).any(|parent| {
-                match std::fs::symlink_metadata(parent) {
+            || path
+                .ancestors()
+                .skip(1)
+                .any(|parent| match std::fs::symlink_metadata(parent) {
                     Ok(meta) => {
                         !meta.is_dir()
                             || (meta.uid() != uid && meta.uid() != 0)
                             || meta.mode() & 0o022 != 0
                     }
                     Err(_) => true,
-                }
-            })
+                })
         {
             return Err("bezbrowser config is untrusted".into());
         }
@@ -443,9 +444,8 @@ fn write_json(
             if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                 break Err(ParentSinkError::unknown("browser_chat_transport_unknown"));
             }
-            let written = unsafe {
-                libc::write(fd, bytes[offset..].as_ptr().cast(), bytes.len() - offset)
-            };
+            let written =
+                unsafe { libc::write(fd, bytes[offset..].as_ptr().cast(), bytes.len() - offset) };
             if written > 0 {
                 offset += written as usize;
                 if offset == bytes.len() {
@@ -453,7 +453,8 @@ fn write_json(
                 }
             } else if written < 0 {
                 let error = std::io::Error::last_os_error();
-                if matches!(error.raw_os_error(), Some(errno) if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK) {
+                if matches!(error.raw_os_error(), Some(errno) if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK)
+                {
                     continue;
                 }
                 break Err(ParentSinkError::unknown("browser_chat_transport_unknown"));

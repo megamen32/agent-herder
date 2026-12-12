@@ -48,7 +48,7 @@ pub struct ScopedCreateApplication<C, I, G, R, D, P> {
     authority: Arc<ScopedAuthority>,
     instance_ref: String,
     named_cwd: Option<std::path::PathBuf>,
-    owner: Option<(String, bool)>,
+    owner: Option<(String, bool, &'static str)>,
     grants: Vec<Grant>,
     creator: Arc<C>,
     issuer: Arc<I>,
@@ -58,13 +58,39 @@ pub struct ScopedCreateApplication<C, I, G, R, D, P> {
     policy: Arc<P>,
     retain_until: String,
 }
+
+fn valid_owner_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 128
+        && model.as_bytes()[0].is_ascii_alphanumeric()
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
+}
+
+fn first_message_settings(
+    settings: Option<crate::domain::turn_settings::TurnSettings>,
+    opencode_owner: bool,
+) -> Option<crate::domain::turn_settings::TurnSettings> {
+    if !opencode_owner {
+        return settings;
+    }
+    settings.and_then(|mut settings| {
+        settings.model = None;
+        (settings != Default::default()).then_some(settings)
+    })
+}
 impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
     pub fn with_named_cwd(mut self, cwd: Option<std::path::PathBuf>) -> Self {
         self.named_cwd = cwd;
         self
     }
     pub fn with_codex_owner(mut self, principal: String, restrict_cwd: bool) -> Self {
-        self.owner = Some((principal, restrict_cwd));
+        self.owner = Some((principal, restrict_cwd, "codex"));
+        self
+    }
+    pub fn with_opencode_owner(mut self, principal: String, restrict_cwd: bool) -> Self {
+        self.owner = Some((principal, restrict_cwd, "opencode"));
         self
     }
     pub fn new(
@@ -143,12 +169,14 @@ where
                 instance_ref,
                 name,
                 title,
+                recover_only,
                 cwd,
                 model,
                 reasoning_effort,
                 service_tier,
             }) = &request
             {
+                let recover_only = *recover_only;
                 let invalid_target = instance_ref != &self.instance_ref
                     || self
                         .named_cwd
@@ -161,7 +189,9 @@ where
                         json!({"code":"invalid_named_target","effect":"none"}),
                     ));
                 }
-                if let Some(result) = Self::check_model(self.creator.as_ref(), model.as_deref()) {
+                if !recover_only
+                    && let Some(result) = Self::check_model(self.creator.as_ref(), model.as_deref())
+                {
                     return Some(result);
                 }
                 let Caller::Principal(principal) = identity.caller() else {
@@ -204,15 +234,17 @@ where
                         now: &now,
                         retain_until: &retain,
                     };
-                    authority.create_bound_root(
-                        &identity,
-                        &grants,
-                        creator.as_ref(),
-                        issuer.as_ref(),
-                        generations.as_ref(),
-                        &request.into_payload_request(),
-                        &options,
-                    )?;
+                    if !recover_only {
+                        authority.create_bound_root(
+                            &identity,
+                            &grants,
+                            creator.as_ref(),
+                            issuer.as_ref(),
+                            generations.as_ref(),
+                            &request.into_payload_request(),
+                            &options,
+                        )?;
+                    }
                     authority.recover_create_with_options(
                         &identity,
                         &grants,
@@ -231,6 +263,11 @@ where
                         json!({"state":"created","session_ref":session,"address":address,"launchCwd":cwd}),
                     ),
                     Ok(Ok(RecoveredCreate::DefinitelyNotSent { .. })) => {
+                        CallToolResult::structured_error(
+                            json!({"code":"create_not_sent","effect":"none"}),
+                        )
+                    }
+                    Ok(Ok(RecoveredCreate::Missing)) if recover_only => {
                         CallToolResult::structured_error(
                             json!({"code":"create_not_sent","effect":"none"}),
                         )
@@ -299,8 +336,11 @@ where
                     "Select the authorized instance reference from discovery and retry.",
                 ));
             }
-            let owner = self.owner.as_ref().filter(|(id, _)| id == &principal.id.0);
-            if project_ref.is_some() && !matches!(owner, Some((_, false))) {
+            let owner = self
+                .owner
+                .as_ref()
+                .filter(|(id, _, _)| id == &principal.id.0);
+            if project_ref.is_some() && !matches!(owner, Some((_, false, _))) {
                 return Some(input_error(
                     "project_unsupported",
                     "project_ref",
@@ -337,19 +377,16 @@ where
                 output_schema: _,
             } = settings.clone();
             let settings = (settings != Default::default()).then_some(settings);
-            if model.as_deref().is_some_and(|s| {
-                owner.is_none()
-                    || s.is_empty()
-                    || s.len() > 128
-                    || !s.as_bytes()[0].is_ascii_alphanumeric()
-                    || !s
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            }) {
+            let opencode_owner = matches!(owner, Some((_, _, "opencode")));
+            let delivery_settings = first_message_settings(settings.clone(), opencode_owner);
+            if model
+                .as_deref()
+                .is_some_and(|s| owner.is_none() || !valid_owner_model(s))
+            {
                 return Some(input_error(
                     "invalid_model",
                     "model",
-                    "invalid Codex model",
+                    "invalid model",
                     "protected route model",
                     "Select the model supported by the owner binding.",
                 ));
@@ -475,7 +512,7 @@ where
             use super::create_prompt::CreatePromptOutcome;
             let pending = if let Some(admission) = admission {
                 let payload = match SendPayload::new(&prompt, &attachments) {
-                    Ok(payload) => payload.with_settings(settings.as_ref()),
+                    Ok(payload) => payload.with_settings(delivery_settings.as_ref()),
                     Err(reason) => {
                         return Some(CallToolResult::structured_error(json!(
                             Diagnostic::invalid_attachments(reason)
@@ -519,7 +556,7 @@ where
             let execute = move || {
                 let payload = SendPayload::new(&prompt, &attachments)
                     .map_err(GateError::InvalidAttachments)?
-                    .with_settings(settings.as_ref());
+                    .with_settings(delivery_settings.as_ref());
                 let record = |outcome: CreatePromptOutcome| loop {
                     let result = authority.record_create_task(
                         &identity,
@@ -639,8 +676,8 @@ where
                     } else {
                         None
                     };
-                    if let Some(sender) = callback_sender
-                        .filter(crate::application::claude_web_parent::is_claude_web)
+                    if let Some(sender) =
+                        callback_sender.filter(crate::application::claude_web_parent::is_claude_web)
                     {
                         let callback = crate::application::claude_web_parent::CloudCompletion {
                             sender,
@@ -700,5 +737,35 @@ where
                 )),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod model_id_tests {
+    use super::{first_message_settings, valid_owner_model};
+    use crate::domain::turn_settings::TurnSettings;
+
+    #[test]
+    fn provider_qualified_model_ids_are_valid() {
+        assert!(valid_owner_model("opencodex/gpt-5.6-sol"));
+        assert!(valid_owner_model(
+            "opencodex/omniroute/opencode/glm-5.3-flash-free"
+        ));
+        assert!(valid_owner_model("openai:gpt-5.6-sol"));
+        assert!(!valid_owner_model("/gpt-5.6-sol"));
+        assert!(!valid_owner_model("openai/gpt 5.6"));
+    }
+
+    #[test]
+    fn opencode_model_is_a_create_option_not_a_first_message_setting() {
+        let settings = TurnSettings {
+            model: Some("opencodex/gpt-5.6-sol".into()),
+            ..Default::default()
+        };
+        assert_eq!(first_message_settings(Some(settings.clone()), true), None);
+        assert_eq!(
+            first_message_settings(Some(settings.clone()), false),
+            Some(settings)
+        );
     }
 }
