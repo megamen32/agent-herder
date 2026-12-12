@@ -160,6 +160,57 @@ pub fn hint_lifecycle(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProbeAdmission {
+    pub document: String,
+    pub deadline_ms: u64,
+}
+
+/// Browser time is observation data; the caller supplies the finite budget.
+pub(crate) fn probe_admission(
+    observed: &Value,
+    conversation: &str,
+    budget_ms: u64,
+) -> Option<ProbeAdmission> {
+    let deadline_ms = observed["clockMs"]
+        .as_u64()?
+        .checked_add(budget_ms)
+        .filter(|deadline| *deadline <= 9_007_199_254_740_991)?;
+    let document = observed["documentId"].as_str().filter(|document| !document.is_empty())?;
+    if observed["origin"] != "https://chatgpt.com"
+        || observed["route"].as_str() != Some(conversation)
+    {
+        return None;
+    }
+    Some(ProbeAdmission { document: document.to_owned(), deadline_ms })
+}
+
+/// Only a complete, browser-bound inventory can establish exact tab absence.
+/// A failed transport, a malformed row or a partial list remains unknown.
+pub(crate) fn confirmed_target_absence(
+    observed: Option<&Value>,
+    browser: &str,
+    target: u64,
+) -> bool {
+    let Some(observed) = observed else { return false; };
+    if observed["browserId"].as_str() != Some(browser)
+        || !matches!(observed["hasMore"], Value::Null | Value::Bool(false))
+        || !matches!(observed["truncated"], Value::Null | Value::Bool(false))
+        || !matches!(observed["partial"], Value::Null | Value::Bool(false))
+        || !matches!(observed["complete"], Value::Null | Value::Bool(true))
+        || !observed["nextCursor"].is_null()
+    {
+        return false;
+    }
+    let Some(tabs) = observed["tabs"].as_array() else { return false; };
+    tabs.iter().all(|tab| {
+        let id = tab["tabId"].as_u64().or_else(|| tab["id"].as_u64());
+        id.is_some_and(|id| id != target)
+            && (tab["browserId"].is_null() || tab["browserId"] == browser)
+            && (tab["tabId"].is_null() || tab["id"].is_null() || tab["tabId"] == tab["id"])
+    })
+}
+
 #[cfg(test)]
 mod lifecycle_tests {
     use super::{HintAction, HintPhase, hint_lifecycle, owned_hint_allowed};
@@ -428,5 +479,58 @@ mod tests {
             decide(&events, "b", 0, true, 9, 10),
             WaitDecision::KeepWaiting
         );
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn probe_admission_checks_clock_document_origin_and_route_without_io() {
+        const LIMIT: u64 = 9_007_199_254_740_991;
+        let original = json!({"clockMs":100,"documentId":"doc","origin":"https://chatgpt.com","route":"c1"});
+        assert_eq!(probe_admission(&original,"c1",15_000),Some(ProbeAdmission {document:"doc".into(),deadline_ms:15_100}));
+        for (field, value, allowed) in [
+            ("clockMs",json!(LIMIT-15_000),true),
+            ("clockMs",json!(LIMIT-14_999),false),
+            ("clockMs",json!(u64::MAX),false),
+            ("clockMs",Value::Null,false),
+            ("clockMs",json!(-1),false),
+            ("documentId",json!(""),false),
+            ("documentId",Value::Null,false),
+            ("origin",json!("https://other.invalid"),false),
+            ("route",json!("c2"),false),
+        ] {
+            let mut observed=original.clone();observed[field]=value;
+            assert_eq!(probe_admission(&observed,"c1",15_000).is_some(),allowed);
+        }
+        assert!(probe_admission(&original,"c2",15_000).is_none());
+        assert!(probe_admission(&original,"c1",u64::MAX).is_none());
+    }
+
+    #[test]
+    fn only_a_complete_matching_browser_inventory_proves_target_absent() {
+        assert!(!confirmed_target_absence(None,"b",7));
+        for (observed, absent) in [
+            (json!({"browserId":"b","tabs":[]}),true),
+            (json!({"browserId":"b","tabs":[{"tabId":8}]}),true),
+            (json!({"browserId":"b","tabs":[{"id":8}]}),true),
+            (json!({"browserId":"b","tabs":[{"tabId":7}]}),false),
+            (json!({"browserId":"other","tabs":[]}),false),
+            (json!({"tabs":[]}),false),
+            (json!({"browserId":"b"}),false),
+            (json!({"browserId":"b","tabs":[{}]}),false),
+            (json!({"browserId":"b","tabs":[{"tabId":8,"id":7}]}),false),
+            (json!({"browserId":"b","tabs":[{"tabId":8,"browserId":"other"}]}),false),
+            (json!({"browserId":"b","tabs":[],"hasMore":true}),false),
+            (json!({"browserId":"b","tabs":[],"truncated":true}),false),
+            (json!({"browserId":"b","tabs":[],"partial":true}),false),
+            (json!({"browserId":"b","tabs":[],"complete":false}),false),
+            (json!({"browserId":"b","tabs":[],"nextCursor":"next"}),false),
+        ] {
+            assert_eq!(confirmed_target_absence(Some(&observed),"b",7),absent);
+        }
     }
 }

@@ -96,6 +96,19 @@ impl Context {
             && value["deadlineMs"].as_u64() == Some(probe.deadline_ms)
     }
 
+    fn cleanup_outcome(&self, observed: Option<Value>, probe: &Probe) -> Outcome {
+        if observed.as_ref().is_some_and(|value|self.bound(value,probe) && value["settled"]==true) {
+            return self.unavailable();
+        }
+        if observed.is_none() {
+            let inventory=self.mcp.call("browser_tabs",json!({"action":"list","browserId":self.lease.browser_id})).ok();
+            if answer_ready::confirmed_target_absence(inventory.as_ref(),&self.lease.browser_id,self.lease.tab_id) {
+                return self.unavailable();
+            }
+        }
+        Outcome::Unresolved
+    }
+
     fn reconcile(&self) -> Outcome {
         let Some(probe) = self.probe.get() else {
             // No effectful observer call is admitted before this is recorded.
@@ -109,12 +122,7 @@ impl Context {
         } else {
             "stop"
         };
-        match self.evaluate(operation, self.options(probe)) {
-            Some(value) if self.bound(&value, probe) && value["settled"] == true => {
-                self.unavailable()
-            }
-            _ => Outcome::Unresolved,
-        }
+        self.cleanup_outcome(self.evaluate(operation, self.options(probe)), probe)
     }
 
     fn inspect(&self) -> Outcome {
@@ -124,40 +132,21 @@ impl Context {
         // A retry is only a fresh read of this exact owned token. It cannot
         // install another observer or replay an uncertain stop.
         std::thread::sleep(probe.not_before.saturating_duration_since(Instant::now()));
-        match self.evaluate("inspect", self.options(probe)) {
-            Some(value) if self.bound(&value, probe) && value["settled"] == true => {
-                self.unavailable()
-            }
-            _ => Outcome::Unresolved,
-        }
+        self.cleanup_outcome(self.evaluate("inspect", self.options(probe)), probe)
     }
 
     fn run(&self) -> Outcome {
         let Some(value) = self.evaluate("probe", Value::Null) else {
             return self.unavailable();
         };
-        let Some(clock) = value["clockMs"].as_u64() else {
+        let Some(admission) = answer_ready::probe_admission(&value, &self.conversation, BUDGET_MS) else {
             return self.unavailable();
         };
-        let Some(deadline_ms) = clock
-            .checked_add(BUDGET_MS)
-            .filter(|n| *n <= 9_007_199_254_740_991)
-        else {
-            return self.unavailable();
-        };
-        let Some(document) = value["documentId"].as_str().filter(|s| !s.is_empty()) else {
-            return self.unavailable();
-        };
-        if value["origin"] != "https://chatgpt.com"
-            || value["route"].as_str() != Some(self.conversation.as_str())
-        {
-            return self.unavailable();
-        }
         // Capture the ownership proof before the first effectful call, including
         // its panic/unknown path. No later retry extends this deadline.
         let _ = self.probe.set(Probe {
-            document: document.to_owned(),
-            deadline_ms,
+            document: admission.document,
+            deadline_ms: admission.deadline_ms,
             not_before: Instant::now() + Duration::from_millis(BUDGET_MS),
         });
         let Some(probe) = self.probe.get() else {
@@ -523,5 +512,46 @@ mod owned_tests {
             calls[1].get("requestId").is_none(),
             "read-only proof must be fresh"
         );
+    }
+    #[test]
+    fn lost_target_is_settled_only_by_an_exact_browser_inventory() {
+        struct MissingTarget {
+            listing: Option<Value>,
+            calls: Mutex<Vec<(String,Value)>>,
+        }
+        impl BrowserMcp for MissingTarget {
+            fn call(&self, tool:&str, args:Value)->Result<Value,ParentSinkError> {
+                self.calls.lock().unwrap().push((tool.into(),args));
+                match tool {
+                    "browser_cdp"=>Err(ParentSinkError::unknown("fixture_target_unavailable")),
+                    "browser_tabs"=>self.listing.clone().ok_or_else(||ParentSinkError::unknown("fixture_inventory_unavailable")),
+                    _=>panic!("unexpected fixture tool"),
+                }
+            }
+        }
+        for (listing, settled) in [
+            (Some(json!({"browserId":"b","tabs":[]})),true),
+            (None,false),
+            (Some(json!({"browserId":"other","tabs":[]})),false),
+            (Some(json!({"browserId":"b","tabs":[{"tabId":7}]})),false),
+        ] {
+            let browser=Arc::new(MissingTarget {listing,calls:Mutex::new(Vec::new())});
+            let context=context(browser.clone());
+            assert!(context.probe.set(Probe {document:"doc".into(),deadline_ms:15100,
+                not_before:Instant::now()-Duration::from_secs(1)}).is_ok());
+            assert_eq!(matches!(context.reconcile(),Outcome::Known(_)),settled);
+            assert_eq!(matches!(context.inspect(),Outcome::Known(_)),settled);
+            let calls=browser.calls.lock().unwrap();
+            let inventories=calls.iter().filter(|(tool,_)|tool=="browser_tabs").collect::<Vec<_>>();
+            assert_eq!(inventories.len(),2);
+            for (_,args) in inventories {
+                assert_eq!(*args,json!({"action":"list","browserId":"b"}));
+            }
+            let evaluations=calls.iter().filter(|(tool,_)|tool=="browser_cdp").collect::<Vec<_>>();
+            assert_eq!(evaluations.len(),2);
+            assert!(evaluations[0].1["params"]["expression"].as_str().unwrap().contains("herder.answer_ready.stop"));
+            assert!(evaluations[1].1["params"]["expression"].as_str().unwrap().contains("herder.answer_ready.inspect"));
+            assert!(evaluations[1].1.get("requestId").is_none());
+        }
     }
 }
