@@ -243,6 +243,15 @@ enum StopSignal {
     Kill,
 }
 
+impl StopSignal {
+    const fn as_os_signal(self) -> libc::c_int {
+        match self {
+            Self::Term => libc::SIGTERM,
+            Self::Kill => libc::SIGKILL,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SupervisionAction {
     ObserveRoot,
@@ -751,10 +760,7 @@ fn supervise_command(
                     let (reason, _, detail) =
                         stop.as_ref().expect("a signal decision has a stop reason");
                     record.observation_detail = Some(format!("{reason:?}: {detail}"));
-                    let signal = match signal {
-                        StopSignal::Term => libc::SIGTERM,
-                        StopSignal::Kill => libc::SIGKILL,
-                    };
+                    let signal = signal.as_os_signal();
                     if let Err(error) =
                         platform::signal_tree(std::process::id(), store.node_ref(), signal)
                     {
@@ -851,6 +857,16 @@ fn watch_existing(
 #[cfg(test)]
 mod capture_decision_tests {
     use super::*;
+
+    #[test]
+    fn stop_signal_os_mapping_table() {
+        for (signal, expected) in [
+            (StopSignal::Term, libc::SIGTERM),
+            (StopSignal::Kill, libc::SIGKILL),
+        ] {
+            assert_eq!(signal.as_os_signal(), expected, "{signal:?}");
+        }
+    }
 
     #[test]
     fn supervision_decision_table() {
