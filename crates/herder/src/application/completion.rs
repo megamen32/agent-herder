@@ -91,6 +91,17 @@ fn cloud_callback(record: &Record) -> bool {
     record.item.parent.0.starts_with("claude-web:")
 }
 
+fn release_decision(cloud: bool, error: &ParentSinkError) -> (bool, &'static str) {
+    (
+        cloud && error.retry_at.is_none() && error.code != "cloud_sender_unreachable",
+        if error.retry_at.is_some() {
+            "retrying"
+        } else {
+            "failed"
+        },
+    )
+}
+
 fn key(event: &ChildCompletion) -> String {
     outbox_key(&event.child.0, &event.event_id)
 }
@@ -691,23 +702,18 @@ impl<F: Fn() -> u64> CompletionCore<F> {
     ) -> Result<bool, OutboxError> {
         let mut record = lease.record;
         let delay = (1000u64 << record.attempts.saturating_sub(1).min(6)).min(180_000);
+        let (unsettled, outcome) = release_decision(cloud_callback(&record), error);
         if cloud_callback(&record) {
-            if error.retry_at.is_none() && error.code != "cloud_sender_unreachable" {
-                // Preserve ambiguous dispatch for reconciliation instead of
-                // treating lease expiry as proof the parent got no message.
-                return Ok(false);
-            }
-            record.cloud_dispatch_unsettled = Some(false);
+            record.cloud_dispatch_unsettled = Some(unsettled);
         }
         if let Some(attempt) = record.attempt_log.last_mut() {
             attempt.finished_at = Some((self.clock)());
-            attempt.outcome = if error.retry_at.is_some() {
-                "retrying"
+            attempt.outcome = outcome.into();
+            attempt.error = Some(if error.code == error.message {
+                error.code.to_owned()
             } else {
-                "failed"
-            }
-            .into();
-            attempt.error = Some(error.message.clone());
+                format!("{}: {}", error.code, error.message)
+            });
         }
         record.ready_at = error
             .retry_at
@@ -721,6 +727,54 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::cell::Cell;
+
+    #[test]
+    fn release_decision_table() {
+        for (cloud, code, retry_at, expected) in [
+            (true, "cloud_send_failed", None, (true, "failed")),
+            (true, "cloud_sender_unreachable", None, (false, "failed")),
+            (true, "cloud_send_failed", Some(42), (false, "retrying")),
+            (false, "cloud_send_failed", None, (false, "failed")),
+        ] {
+            let error = ParentSinkError {
+                code,
+                retry_at,
+                message: "detail".into(),
+            };
+            assert_eq!(release_decision(cloud, &error), expected);
+        }
+    }
+
+    #[test]
+    fn ambiguous_cloud_error_is_recorded_without_allowing_replay() {
+        let now = Cell::new(100);
+        let mut core = CompletionCore::new(Writer::temporary().unwrap(), || now.get());
+        let event = ChildCompletion {
+            event_id: "error".into(),
+            child: SessionRef("child".into()),
+            parent: Some(SessionRef("claude-web:session_fixture".into())),
+            confirmed: true,
+            parent_stopped: false,
+        };
+        core.accept_payload(&event, json!({"message":"done"}))
+            .unwrap();
+        let lease = core.acquire_lease(&event, 1).unwrap();
+        assert!(
+            core.release(
+                &event,
+                lease,
+                &ParentSinkError::unknown("cloud_send_failed")
+            )
+            .unwrap()
+        );
+        let (_, record) = core.load(&key(&event)).unwrap().unwrap();
+        let attempt = record.attempt_log.last().unwrap();
+        assert_eq!(attempt.finished_at, Some(100));
+        assert_eq!(attempt.error.as_deref(), Some("cloud_send_failed"));
+        assert_eq!(record.cloud_dispatch_unsettled, Some(true));
+        now.set(10_000);
+        assert!(core.acquire_lease(&event, 1).is_err());
+    }
 
     #[test]
     fn explicit_delivery_reuses_its_key_and_rejects_changed_content() {

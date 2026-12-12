@@ -18,6 +18,7 @@ use std::{
 };
 
 const CLOUD_SESSION_NOT_FOUND: &str = "cloud_session_not_found";
+const CLOUD_PROFILE_UNAUTHENTICATED: &str = "cloud_profile_unauthenticated";
 static SESSION_PROFILE_CACHE: OnceLock<Mutex<HashMap<(String, String), PathBuf>>> = OnceLock::new();
 
 fn now_ms() -> u64 {
@@ -40,16 +41,47 @@ fn config_dirs_from_env(value: Option<&OsStr>, fallback: &Path) -> Vec<PathBuf> 
     configured.unwrap_or_else(|| vec![fallback.to_path_buf()])
 }
 
-fn session_not_found_error(session: &str, output: &[u8]) -> Option<ParentSinkError> {
-    let receipt: Value = serde_json::from_slice(output).ok()?;
-    (receipt["ok"] == false
+#[derive(Debug, PartialEq, Eq)]
+enum CliReceipt {
+    Ok,
+    SessionNotFound,
+    ProfileUnauthenticated,
+    Other,
+}
+
+fn classify_cli_receipt(session: &str, output: &[u8]) -> CliReceipt {
+    let receipt: Value = match serde_json::from_slice(output) {
+        Ok(value) => value,
+        Err(_) => {
+            return if String::from_utf8_lossy(output)
+                .contains("Cloud sessions need a claude.ai sign-in")
+            {
+                CliReceipt::ProfileUnauthenticated
+            } else {
+                CliReceipt::Other
+            };
+        }
+    };
+    if receipt["session_id"]
+        .as_str()
+        .is_some_and(|id| id != session)
+    {
+        return CliReceipt::Other;
+    }
+    if receipt["ok"] == true && receipt["session_id"] == session {
+        return CliReceipt::Ok;
+    }
+    let error = receipt["error"].as_str().unwrap_or("");
+    if receipt["ok"] == false && error.contains("Cloud sessions need a claude.ai sign-in") {
+        CliReceipt::ProfileUnauthenticated
+    } else if receipt["ok"] == false
         && receipt["session_id"] == session
-        && receipt["error"].as_str() == Some("Request not allowed"))
-    .then(|| ParentSinkError {
-        code: CLOUD_SESSION_NOT_FOUND,
-        retry_at: None,
-        message: "Request not allowed".into(),
-    })
+        && (error == "Request not allowed" || error == format!("Session not found: {session}"))
+    {
+        CliReceipt::SessionNotFound
+    } else {
+        CliReceipt::Other
+    }
 }
 
 pub fn parse_usage_reset(message: &str) -> Option<u64> {
@@ -234,7 +266,12 @@ impl ClaudeCliCloudSessionSender {
                     }
                     return Ok(receipt);
                 }
-                Err(error) if error.code == CLOUD_SESSION_NOT_FOUND => missing = Some(error),
+                Err(error)
+                    if error.code == CLOUD_SESSION_NOT_FOUND
+                        || error.code == CLOUD_PROFILE_UNAUTHENTICATED =>
+                {
+                    missing = Some(error)
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -289,10 +326,16 @@ impl ClaudeCliCloudSessionSender {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match child.try_wait() {
                 Ok(Some(status)) if !status.success() => {
-                    if let Ok(Ok(output)) = receive.recv_timeout(remaining)
-                        && let Some(error) = session_not_found_error(session, &output)
-                    {
-                        return Err(error);
+                    if let Ok(Ok(output)) = receive.recv_timeout(remaining) {
+                        match classify_cli_receipt(session, &output) {
+                            CliReceipt::SessionNotFound => {
+                                return Err(ParentSinkError::unknown(CLOUD_SESSION_NOT_FOUND));
+                            }
+                            CliReceipt::ProfileUnauthenticated => {
+                                return Err(ParentSinkError::unknown(CLOUD_PROFILE_UNAUTHENTICATED));
+                            }
+                            _ => {}
+                        }
                     }
                     let message = child
                         .stderr
@@ -310,8 +353,14 @@ impl ClaudeCliCloudSessionSender {
                 }
                 Ok(Some(_)) => match receive.recv_timeout(remaining) {
                     Ok(Ok(output)) => {
-                        if let Some(error) = session_not_found_error(session, &output) {
-                            return Err(error);
+                        match classify_cli_receipt(session, &output) {
+                            CliReceipt::SessionNotFound => {
+                                return Err(ParentSinkError::unknown(CLOUD_SESSION_NOT_FOUND));
+                            }
+                            CliReceipt::ProfileUnauthenticated => {
+                                return Err(ParentSinkError::unknown(CLOUD_PROFILE_UNAUTHENTICATED));
+                            }
+                            _ => {}
                         }
                         return serde_json::from_slice(&output)
                             .map_err(|_| ParentSinkError::unknown("cloud_send_invalid_receipt"));
@@ -376,6 +425,44 @@ mod tests {
     use super::*;
     use crate::domain::address::SessionRef;
     use serde_json::json;
+
+    #[test]
+    fn cli_receipt_classification_table() {
+        for (output, expected) in [
+            (r#"{"ok":true,"session_id":"session_test"}"#, CliReceipt::Ok),
+            (
+                r#"{"ok":false,"session_id":"session_test","error":"Request not allowed"}"#,
+                CliReceipt::SessionNotFound,
+            ),
+            (
+                r#"{"ok":false,"session_id":"session_test","error":"Session not found: session_test"}"#,
+                CliReceipt::SessionNotFound,
+            ),
+            (
+                r#"{"ok":false,"session_id":"session_test","error":"Cloud sessions need a claude.ai sign-in to continue"}"#,
+                CliReceipt::ProfileUnauthenticated,
+            ),
+            (
+                "Cloud sessions need a claude.ai sign-in to continue",
+                CliReceipt::ProfileUnauthenticated,
+            ),
+            ("garbage", CliReceipt::Other),
+            (
+                r#"{"ok":false,"session_id":"session_other","error":"Request not allowed"}"#,
+                CliReceipt::Other,
+            ),
+            (
+                r#"{"ok":false,"session_id":"session_other","error":"Session not found: session_other"}"#,
+                CliReceipt::Other,
+            ),
+        ] {
+            assert_eq!(
+                classify_cli_receipt("session_test", output.as_bytes()),
+                expected,
+                "{output}"
+            );
+        }
+    }
 
     #[test]
     fn usage_limit_reset_is_scheduled_once_and_unknown_limit_is_not() {
