@@ -483,14 +483,19 @@ test('attachment-only submit waits for the composer upload and proves the new na
 
 test('attachment fill waits for the hydrated file picker to become enabled', async t => {
   const {page, call} = await fixture(t, 'old');
-  await page.locator('input').evaluate(input => {
-    input.disabled = true;
-    setTimeout(() => { input.disabled = false; }, 100);
-  });
+  await page.locator('input').evaluate(input => { input.disabled = true; });
   await call('baseline');
-  assert.equal((await call('fill', {
+  await holdPickerWait(page);
+  const filling = call('fill', {
     attachments: [{name: 'note.txt', mime_type: 'text/plain', data_base64: 'aGVsbG8K'}]
-  })).value, true);
+  });
+  await page.waitForFunction(() => typeof window.releasePickerWait === 'function');
+  assert.equal(await page.locator('input').isDisabled(), true);
+  await page.locator('input').evaluate(input => {
+    input.disabled = false;
+    releasePickerWait();
+  });
+  assert.equal((await filling).value, true);
 });
 
 test('a missing attachment picker refuses before inserting text into an existing chat', async t => {

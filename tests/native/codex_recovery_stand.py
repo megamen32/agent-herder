@@ -703,15 +703,74 @@ def verify_crash(read, active, database, thread, interrupted, ref, original_prom
     require(not any(row[0] == thread for row in receipt_rows(database)),
             "recovery dispatch preceded the ownership handoff")
     private_write(activation, "true\n")
+    began = time.monotonic()
+    deadline = began + 90
+    observed_states = None
+
+    def observe_admission():
+        nonlocal observed_states
+        rows = staged_rows(database, thread)
+        states = [(key, state) for key, state, _ in rows]
+        if states != observed_states:
+            print(json.dumps({"phase": "crash_admission_state",
+                              "elapsed_seconds": round(time.monotonic() - began, 3),
+                              "states": states}), flush=True)
+            observed_states = states
+        if any(state == "rejected" for _, state, _ in rows):
+            rejected = next(row for row in receipt_rows(database)
+                            if row[0] == thread and row[1] == "rejected")
+            diagnose_rejection(read, thread, rejected)
+        if len(rows) != 1 or rows[0][1] not in ("admitted", "confirmed"):
+            return None
+        key, _, raw = rows[0]
+        require(raw is not None, "crash admission has no durable receipt")
+        receipt = json.loads(raw)
+        require(receipt["address"]["native_session_id"] == thread
+                and receipt["request_key"] == key
+                and receipt["native_id"] != interrupted,
+                "crash admission receipt does not bind the recovery turn")
+        return key, receipt
+
+    def describe_readback():
+        packet = turns(read, thread)
+        staged = staged_rows(database, thread)
+        summary = []
+        for key, state, raw in staged:
+            saved = json.loads(raw) if raw else {}
+            summary.append({"state": state, "key": key, "native_id": saved.get("native_id")})
+        return {"elapsed_seconds": round(time.monotonic() - began, 3),
+                "intents": summary,
+                "native_turns": [{"id": turn["id"], "status": turn["status"],
+                                  "started_at": turn.get("startedAt"),
+                                  "completed_at": turn.get("completedAt"),
+                                  "user_items": [{"id": item.get("id"), "key": item.get("clientId")}
+                                                 for item in turn.get("items", [])
+                                                 if item.get("type") == "userMessage"]}
+                                 for turn in packet]}
+
+    phase = "admission"
     try:
-        # The owner scans native sessions every 30 seconds. Allow a complete
-        # scan interval after the app-server restart before declaring recovery lost.
+        key, admitted = wait_for("Codex did not durably admit the crash recovery turn",
+                                 observe_admission, seconds=max(0, deadline - time.monotonic()))
+        print(json.dumps({"phase": "crash_admitted",
+                          "elapsed_seconds": round(time.monotonic() - began, 3),
+                          "key": key, "native_id": admitted["native_id"]}), flush=True)
+        phase = "confirmation"
+        # Preserve the original end-to-end watchdog. Distinguish a delayed
+        # submission from a lost readback without granting either extra time.
         receipt = wait_for("Codex did not reconcile the crash turn with the same owner",
-                           lambda: crash_receipt(read, database, thread), seconds=90)
+                           lambda: crash_receipt(read, database, thread),
+                           seconds=max(0, deadline - time.monotonic()))
+        require(receipt == admitted, "crash confirmation changed the durable receipt")
+        print(json.dumps({"phase": "crash_confirmed", **describe_readback()}), flush=True)
     except TimeoutError as error:
-        retained = [row[1] for row in receipt_rows(database) if row[0] == thread]
-        statuses = [turn["status"] for turn in turns(read, thread)]
-        raise RuntimeError(f"{error}; intent states={retained}, native turns={statuses}") from error
+        try:
+            print(json.dumps({"phase": "crash_timeout", "waiting_for": phase,
+                              **describe_readback()}), flush=True)
+        except Exception as diagnostic_error:
+            print(json.dumps({"phase": "crash_diagnostic_failed",
+                              "error": str(diagnostic_error)}), flush=True)
+        raise RuntimeError(f"{error}; phase={phase}") from error
     require(turns(read, thread)[0] == before[0], "crash recovery replaced the original input")
     require(answer in json.dumps(session_tool(active, action="messages", session_ref=ref)),
             "Codex owner cannot read back the crash recovery answer")
