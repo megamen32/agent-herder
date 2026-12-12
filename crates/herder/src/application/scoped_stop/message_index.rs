@@ -536,7 +536,12 @@ impl ScopedAuthority {
                 }
             }
         }
-        let changed = messages::upsert_observation(
+        let upsert = if enrichment {
+            messages::upsert_observation
+        } else {
+            messages::upsert_ordered_observation
+        };
+        let changed = upsert(
             writer.connection_mut(),
             key,
             &rows,
@@ -1140,6 +1145,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_workflow_turn_preserves_a_newer_completed_observation() {
+        struct RacingTurnReader {
+            authority: ScopedAuthority,
+            identity: ConnectionIdentity,
+            grants: Vec<Grant>,
+            session: SessionRef,
+            instance: InstanceRef,
+        }
+        impl ScopedMessageReader for RacingTurnReader {
+            fn read_messages(&mut self, _: &SessionAddress) -> Result<Value, ()> {
+                panic!("the workflow turn is already available")
+            }
+            fn read_workflow_turn(
+                &mut self,
+                _: &SessionAddress,
+                expected: Option<&str>,
+            ) -> Result<Option<Value>, crate::workflows::WorkflowReadError> {
+                assert_eq!(expected, Some("turn"));
+                let mut completed = json!({"turns":[{"id":"turn","status":"completed",
+                    "completedAt":1700000000000_i64,"items":[{"id":"answer",
+                    "type":"agentMessage","phase":"final_answer","text":"confirmed answer"}]}]});
+                self.authority.enrich_session_messages(
+                    &self.identity, &self.grants, &self.session, &self.instance,
+                    &observation::codex_turns(&completed),
+                ).unwrap();
+                completed["turns"][0]["status"] = json!("inProgress");
+                completed["turns"][0].as_object_mut().unwrap().remove("completedAt");
+                Ok(Some(completed))
+            }
+        }
+        let fixture = Fixture::new();
+        let app = ScopedReadApplication::new(
+            fixture.authority.clone(), fixture.instance.clone(), fixture.grants.clone(),
+            RacingTurnReader {
+                authority: fixture.authority.clone(), identity: fixture.identity.clone(),
+                grants: fixture.grants.clone(), session: fixture.session.clone(),
+                instance: fixture.instance.clone(),
+            },
+        );
+        let result = app.call(&fixture.identity, catalog::Request::Session(
+            catalog::Session::Messages {
+                session_ref: fixture.session.0.clone(),
+                cursor: Some(format!("{}:turn", crate::workflows::WORKFLOW_TURN_CURSOR)),
+            },
+        )).await.unwrap();
+        assert_ne!(result.is_error, Some(true));
+        assert_eq!(payload(result)["workflow_turn"], "turn");
+        let answer = payload(fixture.authority.indexed_session_call(
+            &fixture.identity, &fixture.grants, &fixture.instance, &fixture.last(),
+        ).unwrap());
+        assert_eq!(answer["text"], "confirmed answer");
+        assert!(!answer["finished_at"].is_null());
+    }
+
+    #[tokio::test]
     async fn stale_native_page_is_returned_without_erasing_a_newer_index_commit() {
         struct RacingReader {
             authority: ScopedAuthority,
@@ -1512,6 +1572,51 @@ mod tests {
             )
             .unwrap();
         assert_eq!(payload(result)["code"], "session_unavailable");
+    }
+
+    #[test]
+    fn ordered_page_restores_a_user_before_a_sparse_completed_answer() {
+        let fixture = Fixture::new();
+        let final_row = |id: &str, finished: &str| IndexedMessage {
+            message_id: id.into(), message_no: 0, role: "assistant".into(),
+            text: id.into(), finished_at: Some(finished.into()), timestamp_ms: None,
+            is_final: true,
+        };
+        let first = final_row("a1", "2026-12-10T00:00:00Z");
+        let second = final_row("a2", "2026-12-10T00:01:00Z");
+        let mut initial: Vec<_> = (1..100).map(|id| row(&format!("old-{id}"))).collect();
+        initial.push(first.clone());
+        fixture.authority.observe_session_messages(
+            &fixture.identity, &fixture.grants, &fixture.session, &fixture.instance,
+            &initial, true,
+        ).unwrap();
+        fixture.authority.enrich_session_messages(
+            &fixture.identity, &fixture.grants, &fixture.session, &fixture.instance,
+            &[first, second.clone()],
+        ).unwrap();
+        let mut user = row("u2");
+        user.text = "needle followup".into();
+        let result = fixture.authority.observe_session_messages(
+            &fixture.identity, &fixture.grants, &fixture.session, &fixture.instance,
+            &[user, second], false,
+        );
+        assert!(result.is_ok(), "a native ordered page must restore the omitted user: {result:?}");
+        let db = Connection::open(fixture.root.join("state.db")).unwrap();
+        let saved: Vec<(String, u64)> = db.prepare(
+            "SELECT message_id,message_no FROM session_search_messages WHERE message_id IN ('a1','u2','a2') ORDER BY message_no",
+        ).unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(saved, [("a1".into(), 100), ("u2".into(), 101), ("a2".into(), 102)]);
+        let search = payload(fixture.authority.indexed_session_call(
+            &fixture.identity, &fixture.grants, &fixture.instance,
+            &fixture.search(&fixture.session.0),
+        ).unwrap());
+        assert!(search["matches"][0]["snippet"].as_str().unwrap().contains("needle"));
+        assert_eq!(search["matches"][0]["message_no"], 101);
+        let answer = payload(fixture.authority.indexed_session_call(
+            &fixture.identity, &fixture.grants, &fixture.instance, &fixture.last(),
+        ).unwrap());
+        assert_eq!(answer["text"], "a2");
+        assert_eq!(answer["message_no"], 102);
     }
 
     #[test]

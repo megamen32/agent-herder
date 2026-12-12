@@ -78,13 +78,18 @@ impl BoundOwner {
         if target.instance != self.instance {
             return Err("child_instance_mismatch");
         }
+        let index_revision = super::owner_reads::observation_revision(
+            &self.identity, &self.policy, session,
+        ).ok();
         let thread = control
             .reader
             .try_lock()
             .map_err(|_| "observation_busy")?
             .read_thread_with_turns(&target.native_session_id)
             .map_err(|_| "terminal_events_unavailable")?;
-        super::owner_reads::observe_codex_turns(&self.identity, &self.policy, session, &thread);
+        super::owner_reads::observe_codex_turns(
+            &self.identity, &self.policy, session, &thread, index_revision.as_ref(),
+        );
         let retries = (|| -> Option<HashSet<String>> {
             let db = super::owner_reads::read_store(&self.policy).ok()?;
             let mut query = db

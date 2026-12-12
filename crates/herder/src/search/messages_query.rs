@@ -6,6 +6,16 @@ const MAX_TOKENS: usize = 256;
 const MAX_NESTING: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ParseError {
+    Syntax,
+    Limit,
+}
+
+impl From<()> for ParseError {
+    fn from(_: ()) -> Self { Self::Syntax }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Operator {
     And,
     Or,
@@ -61,7 +71,7 @@ impl Plan {
             .map(Self::new)
     }
 
-    pub(super) fn parse(query: &str) -> Result<Self, ()> {
+    pub(super) fn parse(query: &str) -> Result<Self, ParseError> {
         let mut parser = Parser {
             query,
             tokens: tokens(query)?,
@@ -70,7 +80,7 @@ impl Plan {
         };
         let expression = parser.or()?;
         if parser.cursor != parser.tokens.len() {
-            return Err(());
+            return Err(ParseError::Syntax);
         }
         Ok(Self::new(expression))
     }
@@ -132,7 +142,7 @@ struct Token<'a> {
     end: usize,
 }
 
-fn tokens(query: &str) -> Result<Vec<Token<'_>>, ()> {
+fn tokens(query: &str) -> Result<Vec<Token<'_>>, ParseError> {
     let mut result = Vec::new();
     let mut position = 0;
     while position < query.len() {
@@ -169,7 +179,7 @@ fn tokens(query: &str) -> Result<Vec<Token<'_>>, ()> {
             end: position,
         });
         if result.len() > MAX_TOKENS {
-            return Err(());
+            return Err(ParseError::Limit);
         }
     }
     Ok(result)
@@ -205,7 +215,7 @@ impl Parser<'_> {
 
     // SQLite FTS5 precedence: implicit AND > NOT > explicit AND > OR.
     // https://www.sqlite.org/fts5.html#fts5_boolean_operators
-    fn or(&mut self) -> Result<Expression<String>, ()> {
+    fn or(&mut self) -> Result<Expression<String>, ParseError> {
         let mut expression = self.and()?;
         while self.take("OR") {
             expression = expression.binary(Operator::Or, self.and()?);
@@ -213,7 +223,7 @@ impl Parser<'_> {
         Ok(expression)
     }
 
-    fn and(&mut self) -> Result<Expression<String>, ()> {
+    fn and(&mut self) -> Result<Expression<String>, ParseError> {
         let mut expression = self.not()?;
         while self.take("AND") {
             expression = expression.binary(Operator::And, self.not()?);
@@ -221,7 +231,7 @@ impl Parser<'_> {
         Ok(expression)
     }
 
-    fn not(&mut self) -> Result<Expression<String>, ()> {
+    fn not(&mut self) -> Result<Expression<String>, ParseError> {
         let mut expression = self.implicit()?;
         while self.take("NOT") {
             expression = expression.binary(Operator::Not, self.implicit()?);
@@ -229,7 +239,7 @@ impl Parser<'_> {
         Ok(expression)
     }
 
-    fn implicit(&mut self) -> Result<Expression<String>, ()> {
+    fn implicit(&mut self) -> Result<Expression<String>, ParseError> {
         let (mut expression, simple) = self.atom()?;
         while simple
             && self
@@ -239,7 +249,7 @@ impl Parser<'_> {
             let (right, simple) = self.atom()?;
             // FTS does not insert implicit AND beside a parenthesized group.
             if !simple {
-                return Err(());
+                return Err(ParseError::Syntax);
             }
             expression = expression.binary(Operator::And, right);
         }
@@ -274,9 +284,9 @@ impl Parser<'_> {
         Some(self.query[self.tokens[start].start..self.tokens[end].end].to_owned())
     }
 
-    fn atom(&mut self) -> Result<(Expression<String>, bool), ()> {
+    fn atom(&mut self) -> Result<(Expression<String>, bool), ParseError> {
         if self.depth >= MAX_NESTING {
-            return Err(());
+            return Err(ParseError::Limit);
         }
         self.depth += 1;
         let result = self.atom_inner();
@@ -284,7 +294,7 @@ impl Parser<'_> {
         result
     }
 
-    fn atom_inner(&mut self) -> Result<(Expression<String>, bool), ()> {
+    fn atom_inner(&mut self) -> Result<(Expression<String>, bool), ParseError> {
         if let Some(prefix) = self.column_filter() {
             let (expression, simple) = self.atom()?;
             return Ok((
@@ -295,7 +305,7 @@ impl Parser<'_> {
         if self.take("(") {
             let expression = self.or()?;
             if !self.take(")") {
-                return Err(());
+                return Err(ParseError::Syntax);
             }
             return Ok((expression, false));
         }
@@ -328,9 +338,9 @@ impl Parser<'_> {
         Ok((Expression::Leaf(self.query[start..end].to_owned()), true))
     }
 
-    fn phrase_string(&mut self) -> Result<(), ()> {
+    fn phrase_string(&mut self) -> Result<(), ParseError> {
         if !self.peek().is_some_and(string) {
-            return Err(());
+            return Err(ParseError::Syntax);
         }
         self.cursor += 1;
         self.take("*");

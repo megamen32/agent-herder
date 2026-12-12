@@ -324,6 +324,31 @@ pub fn canonical_session_ref(address: &SessionAddress) -> rusqlite::Result<Strin
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoverageSource { LegacyFts, MessageRows }
+
+fn coverage_source(version: i64) -> CoverageSource {
+    if version == 5 { CoverageSource::MessageRows } else { CoverageSource::LegacyFts }
+}
+
+fn coverage_sql(source: CoverageSource) -> &'static str {
+    match source {
+        CoverageSource::LegacyFts =>
+            "SELECT EXISTS(SELECT 1 FROM json_each(?1) AS allowed \
+             LEFT JOIN session_search_state AS state ON state.session_ref=allowed.value \
+             WHERE state.session_ref IS NULL OR state.content_truncated = 1 \
+                 OR (NOT EXISTS(SELECT 1 FROM session_search_fts AS f WHERE f.session_ref=allowed.value) \
+                     AND NOT (?2=5 AND state.snapshot_id GLOB (?3||'*'))))",
+        CoverageSource::MessageRows =>
+            "SELECT EXISTS(SELECT 1 FROM json_each(?1) AS allowed \
+             LEFT JOIN session_search_state AS state ON state.session_ref=allowed.value \
+             WHERE state.session_ref IS NULL OR state.content_truncated = 1 \
+                 OR CASE WHEN ?2=5 AND state.snapshot_id GLOB (?3||'*') THEN 0 \
+                         ELSE NOT EXISTS(SELECT 1 FROM session_search_messages AS m \
+                             INDEXED BY session_search_message_order WHERE m.session_ref=allowed.value) END)",
+    }
+}
+
 fn has_truncated_allowed_session(
     connection: &Connection,
     allowed_refs: &[String],
@@ -335,11 +360,7 @@ fn has_truncated_allowed_session(
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM json_each(?1) AS allowed \
-         LEFT JOIN session_search_state AS state ON state.session_ref=allowed.value \
-         WHERE state.session_ref IS NULL OR state.content_truncated = 1 \
-             OR (NOT EXISTS(SELECT 1 FROM session_search_fts AS f WHERE f.session_ref=allowed.value) \
-                 AND NOT (?2=5 AND state.snapshot_id GLOB (?3||'*'))))",
+        coverage_sql(coverage_source(version)),
         params![allowed_json, version, super::messages::COMPLETE_REVISION],
         |row| row.get(0),
     )
@@ -351,6 +372,29 @@ mod tests {
     use crate::domain::address::{InstanceRef, NodeRef, SessionAddress};
     use rusqlite::{Connection, OptionalExtension};
     use std::num::NonZeroUsize;
+
+    #[test]
+    fn coverage_source_selection_is_pure() {
+        for (version, expected) in [(0, super::CoverageSource::LegacyFts), (4, super::CoverageSource::LegacyFts), (5, super::CoverageSource::MessageRows)] {
+            assert_eq!(super::coverage_source(version), expected);
+        }
+    }
+
+    #[test]
+    fn v5_coverage_selects_indexed_message_rows() {
+        let connection = crate::search::messages::test_connection();
+        let coverage = super::coverage_sql(super::coverage_source(5));
+        let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {coverage}")).unwrap();
+        let plan = statement.query_map(rusqlite::params!["[\"session-a\"]", 5, crate::search::messages::COMPLETE_REVISION], |row| row.get::<_, String>(3)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap().join("\n");
+        assert!(
+            plan.lines().any(|step| step.starts_with("SEARCH m USING ")
+                && step.contains("INDEX session_search_message_order ")
+                && step.contains("(session_ref=?)")),
+            "coverage must search message rows by indexed session: {plan}"
+        );
+        // json_each is also a virtual table; reject the actual FTS source.
+        assert!(!coverage.contains("session_search_fts"), "coverage must not read FTS: {coverage}");
+    }
 
     #[test]
     fn complete_empty_v5_is_distinct_from_never_observed_coverage() {

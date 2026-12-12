@@ -18,6 +18,18 @@ use std::time::{Duration, Instant};
 
 const INDEX_OBSERVATION_BUDGET: Duration = Duration::from_millis(250);
 
+fn should_read_index_completion(has_page: bool, index_changed: bool) -> bool {
+    has_page && !index_changed
+}
+
+fn should_schedule_index_observation(
+    has_page: bool,
+    index_changed: bool,
+    needs_completion: bool,
+) -> bool {
+    has_page && (index_changed || needs_completion)
+}
+
 /// Share one pending enrichment across short-lived applications of one owner.
 #[derive(Clone, Default)]
 pub struct IndexObservationSlot(Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>);
@@ -429,7 +441,9 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                     Ok(match reader.read_workflow_turn(&address, expected_turn.as_deref())? {
                         Some(turn) => {
                             let rows = crate::search::observation::codex_turns(&turn);
-                            let _ = index_authority.enrich_session_messages(&index_identity, &index_grants, &session, &index_instance, &rows);
+                            if let Some(expected) = &index_revision {
+                                let _ = index_authority.enrich_session_messages_at(&index_identity, &index_grants, &session, &index_instance, &rows, expected);
+                            }
                             let observation = codex_ask_observation(&turn, expected_turn.as_deref(), None);
                             json!({"workflow_turn":turn["turns"][0]["id"],"observation":observation})
                         }
@@ -593,15 +607,16 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                     }
                 }
             });
-            if result.as_ref().is_ok_and(|data| data.get("page").is_some())
-                && (index_changed.get()
-                    || self.authority.needs_completion_observation(
-                        identity,
-                        &self.grants,
-                        &session,
-                        &self.instance,
-                    ))
-            {
+            let has_page = result.as_ref().is_ok_and(|data| data.get("page").is_some());
+            let changed = index_changed.get();
+            let needs_completion = should_read_index_completion(has_page, changed)
+                && self.authority.needs_completion_observation(
+                    identity,
+                    &self.grants,
+                    &session,
+                    &self.instance,
+                );
+            if should_schedule_index_observation(has_page, changed, needs_completion) {
                 let reader = Arc::clone(&self.reader);
                 let authority = self.authority.clone();
                 let identity = identity.clone();
@@ -645,6 +660,38 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
 #[cfg(test)]
 mod native_observation_tests {
     use super::*;
+
+    #[test]
+    fn optional_completion_read_preserves_short_circuit_policy() {
+        for (page, changed, expected) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            assert_eq!(should_read_index_completion(page, changed), expected);
+        }
+    }
+
+    #[test]
+    fn optional_observation_scheduling_policy_is_pure() {
+        for (page, changed, completion, expected) in [
+            (false, false, false, false),
+            (false, false, true, false),
+            (false, true, false, false),
+            (false, true, true, false),
+            (true, false, false, false),
+            (true, false, true, true),
+            (true, true, false, true),
+            (true, true, true, true),
+        ] {
+            assert_eq!(
+                should_schedule_index_observation(page, changed, completion),
+                expected,
+                "page={page} changed={changed} completion={completion}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn optional_observation_has_one_pending_slot_and_does_not_queue_repeats() {

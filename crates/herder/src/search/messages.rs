@@ -9,6 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 #[path = "messages_query.rs"]
 mod query;
 
+#[path = "messages_order.rs"]
+mod order;
+
+#[cfg(test)]
+#[path = "postreview_storage_tests.rs"]
+mod postreview_storage_tests;
+
 pub const MAX_LIMIT: usize = 20;
 pub const MAX_AROUND: usize = 3;
 pub const SNIPPET_CHARS: usize = 400;
@@ -41,9 +48,12 @@ impl IndexUpdate {
 
 pub(crate) const COMPLETE_REVISION: &str = "messages:v2:complete:";
 const PARTIAL_REVISION: &str = "messages:v2:partial:";
+const OPAQUE_REVISION: &str = "opaque:v1:";
+pub(crate) const QUERY_LIMIT_CODE: &str = "search_query_limit_exceeded";
 
-/// A compare token from before native I/O. It is bound to the exact canonical
-/// session and stores the existing opaque revision without altering its format.
+/// A compare token from before native I/O, bound to the canonical session.
+/// Normalized and opaque v5 writes both carry a per-change token; a native
+/// source snapshot identifier alone cannot distinguish an A→B→A transition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservationRevision {
     session_ref: String,
@@ -95,7 +105,7 @@ pub struct MessageExcerpt {
 pub struct SearchHit {
     pub message_no: u64,
     pub role: String,
-    /// SQLite bm25 score: smaller values are more relevant.
+    /// Message-local character count per matched span; smaller values are more relevant.
     pub score: f64,
     pub snippet: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -221,6 +231,19 @@ fn validate_messages(session_ref: &str, messages: &[IndexedMessage]) -> Result<(
     Ok(())
 }
 
+/// A native ordered window may reconcile positions allocated by a sparse
+/// summary. The ordinary upsert remains strict about conflicting ordinals.
+pub fn upsert_ordered_observation(
+    connection: &mut Connection,
+    session_ref: &str,
+    messages: &[IndexedMessage],
+    complete: bool,
+    force_partial: bool,
+    expected: Option<&ObservationRevision>,
+) -> Result<IndexUpdate, Error> {
+    upsert_observation_impl(connection, session_ref, messages, complete, force_partial, expected, true)
+}
+
 pub fn upsert_observation(
     connection: &mut Connection,
     session_ref: &str,
@@ -228,6 +251,18 @@ pub fn upsert_observation(
     complete: bool,
     force_partial: bool,
     expected: Option<&ObservationRevision>,
+) -> Result<IndexUpdate, Error> {
+    upsert_observation_impl(connection, session_ref, messages, complete, force_partial, expected, false)
+}
+
+fn upsert_observation_impl(
+    connection: &mut Connection,
+    session_ref: &str,
+    messages: &[IndexedMessage],
+    complete: bool,
+    force_partial: bool,
+    expected: Option<&ObservationRevision>,
+    ordered: bool,
 ) -> Result<IndexUpdate, Error> {
     validate_messages(session_ref, messages)?;
     if !complete && messages.is_empty() && !force_partial {
@@ -251,7 +286,33 @@ pub fn upsert_observation(
     if !complete && messages.is_empty() && saved.is_none() {
         return Ok(IndexUpdate::default());
     }
+    let order_plan = if ordered && !complete && !messages.is_empty() {
+        let numbers = serde_json::to_string(&messages.iter().map(|message| message.message_no).collect::<Vec<_>>())
+            .map_err(|_| Error::InvalidMessage)?;
+        let mut statement = transaction.prepare(
+            "SELECT message_id,message_no FROM session_search_messages WHERE session_ref=?1 \
+             AND message_no IN (SELECT value FROM json_each(?2))")?;
+        let occupied = statement.query_map(params![session_ref, numbers], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(String, u64)>>>()?;
+        if order::required(&occupied, messages) {
+            let mut statement = transaction.prepare(
+                "SELECT message_id,message_no FROM session_search_messages WHERE session_ref=?1 \
+                 AND message_no>0 ORDER BY message_no,message_id")?;
+            let saved_order = statement.query_map([session_ref], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<(String, u64)>>>()?;
+            Some(order::reconcile(&saved_order, messages))
+        } else { None }
+    } else { None };
+    let force_partial = force_partial || order_plan.as_ref().is_some_and(|plan| plan.force_partial);
+    let messages = order_plan.as_ref().map_or(messages, |plan| plan.messages.as_slice());
     let mut stats = IndexUpdate::default();
+    if let Some(plan) = &order_plan {
+        for (id, number) in &plan.shifts {
+            stats.updated += transaction.execute(
+                "UPDATE session_search_messages SET message_no=?3 WHERE session_ref=?1 AND message_id=?2",
+                params![session_ref, id, number])?;
+        }
+    }
     for message in messages {
         let is_final = message.is_final && !message.text.trim().is_empty();
         let unchanged = transaction.query_row(
@@ -295,13 +356,11 @@ pub fn upsert_observation(
     };
     // Ordinals may be swapped inside the transaction, but must be unambiguous
     // when it commits. Only touched ordinals need checking on a partial batch.
-    let numbers = serde_json::to_string(
-        &messages
-            .iter()
-            .map(|message| message.message_no)
-            .collect::<Vec<_>>(),
-    )
-    .map_err(|_| Error::InvalidMessage)?;
+    let mut touched_numbers = messages.iter().map(|message| message.message_no).collect::<Vec<_>>();
+    if let Some(plan) = &order_plan {
+        touched_numbers.extend(plan.shifts.iter().map(|(_, number)| *number));
+    }
+    let numbers = serde_json::to_string(&touched_numbers).map_err(|_| Error::InvalidMessage)?;
     let duplicates: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM session_search_messages \
          WHERE session_ref=?1 AND message_no IN (SELECT value FROM json_each(?2)) \
@@ -346,6 +405,31 @@ pub fn upsert_observation(
 
 /// Compatibility for opaque native exports in the same corpus. Once messages
 /// are known, an old whole-transcript observation cannot replace their rows.
+fn legacy_update_action(
+    normalized_rows: bool,
+    normalized_complete: bool,
+    identical: bool,
+) -> super::index::IndexOutcome {
+    if normalized_rows || normalized_complete {
+        super::index::IndexOutcome::Skipped
+    } else if identical {
+        super::index::IndexOutcome::Unchanged
+    } else {
+        super::index::IndexOutcome::Updated
+    }
+}
+
+fn opaque_source_matches(saved_revision: &str, source_snapshot_id: &str) -> bool {
+    saved_revision == source_snapshot_id
+        || saved_revision.strip_prefix(OPAQUE_REVISION)
+            .and_then(|encoded| serde_json::from_str::<(String,String)>(encoded).ok())
+            .is_some_and(|(source, _)| source == source_snapshot_id)
+}
+
+fn encode_opaque_revision(source_snapshot_id: &str, write_token: &str) -> String {
+    format!("{OPAQUE_REVISION}{}",serde_json::json!([source_snapshot_id,write_token]))
+}
+
 pub(crate) fn update_legacy_snapshot_outcome(
     connection: &mut Connection,
     session_ref: &str,
@@ -357,34 +441,32 @@ pub(crate) fn update_legacy_snapshot_outcome(
     let normalized: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM session_search_messages WHERE session_ref=?1 AND message_no>0)",
         [session_ref], |row| row.get(0))?;
-    if normalized {
-        transaction.commit()?;
-        return Ok(super::index::IndexOutcome::Skipped);
-    }
-    let same: bool = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM session_search_messages m JOIN session_search_state s \
-         ON s.session_ref=m.session_ref WHERE m.session_ref=?1 AND m.message_no=0 \
-         AND m.content=?2 AND s.snapshot_id=?3 AND s.content_truncated=?4)",
-        params![session_ref, content, snapshot_id, truncated],
-        |row| row.get(0),
-    )?;
-    if !same {
+    let saved: Option<(String, bool, Option<String>)> = transaction.query_row(
+        "SELECT s.snapshot_id,s.content_truncated,m.content FROM session_search_state s \
+         LEFT JOIN session_search_messages m ON m.session_ref=s.session_ref AND m.message_no=0 \
+         WHERE s.session_ref=?1",
+        [session_ref], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
+    let complete = saved.as_ref().is_some_and(|(revision, _, _)| revision.starts_with(COMPLETE_REVISION));
+    let same = saved.as_ref().is_some_and(|(revision, old_truncated, old_content)| {
+        opaque_source_matches(revision, snapshot_id)
+            && *old_truncated == truncated && old_content.as_deref() == Some(content)
+    });
+    let outcome = legacy_update_action(normalized, complete, same);
+    if outcome == super::index::IndexOutcome::Updated {
         transaction.execute(
             "INSERT INTO session_search_messages(session_ref,message_id,message_no,role,content,is_final) \
              VALUES(?1,'@legacy',0,'legacy',?2,0) ON CONFLICT(session_ref,message_id) \
              DO UPDATE SET content=excluded.content WHERE content IS NOT excluded.content",
             params![session_ref, content])?;
+        let token: String = transaction.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
+        let revision = encode_opaque_revision(snapshot_id, &token);
         transaction.execute(
             "INSERT INTO session_search_state(session_ref,snapshot_id,content_truncated) VALUES(?1,?2,?3) \
              ON CONFLICT(session_ref) DO UPDATE SET snapshot_id=excluded.snapshot_id,content_truncated=excluded.content_truncated",
-            params![session_ref, snapshot_id, truncated])?;
+            params![session_ref, revision, truncated])?;
     }
     transaction.commit()?;
-    Ok(if same {
-        super::index::IndexOutcome::Unchanged
-    } else {
-        super::index::IndexOutcome::Updated
-    })
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -570,6 +652,12 @@ struct Candidate {
     marked: String,
 }
 
+fn message_rank_expression(table: &str) -> String {
+    // Both operands come from this same matched message. The two constant
+    // markers contribute exactly two characters per highlighted span.
+    format!("1.0 * length(m.content) / max(1, (length(highlight({table},1,char(1),char(2))) - length(m.content)) / 2)")
+}
+
 fn query_messages(
     connection: &Connection,
     session_ref: &str,
@@ -583,7 +671,8 @@ fn query_messages(
         .enumerate()
         .map(|(tokenizer, kind)| {
             let table = kind.table();
-            format!("SELECT m.rowid,m.message_no,m.role,t.term_id,t.term,bm25({table}) AS score,{tokenizer} AS tokenizer \
+            let rank = message_rank_expression(table);
+            format!("SELECT m.rowid,m.message_no,m.role,t.term_id,t.term,{rank} AS score,{tokenizer} AS tokenizer \
                 FROM terms t CROSS JOIN {table} f JOIN session_search_messages m ON m.rowid=f.rowid \
                 WHERE {table} MATCH t.term AND m.session_ref=?2 AND m.message_no>0")
         })
@@ -810,8 +899,28 @@ pub(crate) fn global_page(
     Ok((hits, total))
 }
 
+fn global_plain_terms(query: &str) -> rusqlite::Result<Vec<String>> {
+    let terms=query.split_whitespace().filter(|term| term.chars().any(char::is_alphanumeric))
+        .map(quote).collect::<BTreeSet<_>>();
+    if terms.len()>32 {
+        return Err(rusqlite::Error::InvalidParameterName(QUERY_LIMIT_CODE.into()));
+    }
+    if terms.is_empty() { return Err(rusqlite::Error::InvalidQuery); }
+    Ok(terms.into_iter().collect())
+}
+
+fn global_parse_error(error: query::ParseError) -> rusqlite::Error {
+    match error {
+        query::ParseError::Limit => rusqlite::Error::InvalidParameterName(QUERY_LIMIT_CODE.into()),
+        query::ParseError::Syntax => rusqlite::Error::InvalidQuery,
+    }
+}
+
 fn global_plan(query: &str) -> rusqlite::Result<query::Plan> {
-    if query.trim().is_empty() || query.chars().count() > 1024 || query.contains('\0') {
+    if query.chars().count() > 1024 {
+        return Err(rusqlite::Error::InvalidParameterName(QUERY_LIMIT_CODE.into()));
+    }
+    if query.trim().is_empty() || query.contains('\0') {
         return Err(rusqlite::Error::InvalidParameterName(
             "invalid search query".into(),
         ));
@@ -823,18 +932,9 @@ fn global_plan(query: &str) -> rusqlite::Result<query::Plan> {
             .split_whitespace()
             .any(|term| matches!(term, "AND" | "OR" | "NOT" | "NEAR"));
     if syntax {
-        return query::Plan::parse(query).map_err(|_| rusqlite::Error::InvalidQuery);
+        return query::Plan::parse(query).map_err(global_parse_error);
     }
-    let terms = literal_terms(query).map_err(|_| rusqlite::Error::InvalidQuery)?;
-    query::Plan::all(
-        terms
-            .into_iter()
-            .map(quote)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect(),
-    )
-    .ok_or(rusqlite::Error::InvalidQuery)
+    query::Plan::all(global_plain_terms(query)?).ok_or(rusqlite::Error::InvalidQuery)
 }
 
 fn global_ctes(plan: &query::Plan, scored: bool) -> String {
