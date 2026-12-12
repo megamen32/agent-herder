@@ -687,15 +687,15 @@ fn optional_cursor(result: &Value, name: &str) -> Result<Option<String>, CodexRe
 mod tests {
     #[test]
     fn workflow_status_read_needs_only_thread_read() {
-        use std::{fs, os::unix::fs::PermissionsExt};
+        use std::fs;
         let directory = tempfile::tempdir().unwrap();
-        let executable = directory.path().join("fake-codex");
-        fs::write(&executable, "#!/usr/bin/python3\nimport json, os, sys\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n m=r['method']; p=r['params']\n if m == 'initialize': result={'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}\n elif m == 'thread/read': result={'thread':{'id':p['threadId'],'status':{'type':'idle'}}}\n else: raise Exception(m)\n print(json.dumps({'id':r['id'],'result':result}), flush=True)\n").unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        // Keep the fixture as data; execute the stable interpreter, as create.rs does.
+        let script = directory.path().join("app-server");
+        fs::write(&script, "#!/usr/bin/python3\nimport json, os, sys\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n m=r['method']; p=r['params']\n if m == 'initialize': result={'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}\n elif m == 'thread/read': result={'thread':{'id':p['threadId'],'status':{'type':'idle'}}}\n else: raise Exception(m)\n print(json.dumps({'id':r['id'],'result':result}), flush=True)\n").unwrap();
         let mut reader = CodexReader::open(
             CodexInstance {
                 instance_id: "test".into(),
-                executable,
+                executable: PathBuf::from("/usr/bin/python3"),
                 code_home: directory.path().to_owned(),
                 cwd: directory.path().to_owned(),
                 socket_path: None,
@@ -711,11 +711,10 @@ mod tests {
 
     #[test]
     fn workflow_read_reopens_exited_stdio_reader() {
-        use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
-        let executable = home.path().join("codex");
+        let script = home.path().join("app-server");
         fs::write(
-            &executable,
+            &script,
             r#"#!/usr/bin/python3
 import json, os, sys
 home = os.path.realpath(os.environ['CODEX_HOME'])
@@ -732,11 +731,10 @@ for line in sys.stdin:
 "#,
         )
         .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let mut reader = CodexReader::open(
             CodexInstance {
                 instance_id: "fixture".into(),
-                executable,
+                executable: PathBuf::from("/usr/bin/python3"),
                 code_home: home.path().into(),
                 cwd: home.path().into(),
                 socket_path: None,
