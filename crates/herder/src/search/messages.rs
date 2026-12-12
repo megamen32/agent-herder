@@ -1680,11 +1680,7 @@ mod tests {
             assert_eq!(total, 1, "query {query}");
             assert_eq!(hits[0].0, "together", "query {query}");
         }
-        for query in [
-            "alpha AND".to_owned(),
-            format!("{}alpha{}", "(".repeat(65), ")".repeat(65)),
-            "a OR ".repeat(128),
-        ] {
+        for query in ["alpha AND".to_owned(), "a OR ".repeat(128)] {
             assert!(
                 matches!(
                     global_page(&connection, &query, &allowed, 0, 5, || {}),
@@ -1693,6 +1689,14 @@ mod tests {
                 "{query}"
             );
         }
+        let nested = format!("{}alpha{}", "(".repeat(65), ")".repeat(65));
+        assert!(
+            matches!(
+                global_page(&connection, &nested, &allowed, 0, 5, || {}),
+                Err(rusqlite::Error::InvalidParameterName(code)) if code == QUERY_LIMIT_CODE
+            ),
+            "nesting must retain the distinct resource-limit error"
+        );
     }
 
     #[test]
