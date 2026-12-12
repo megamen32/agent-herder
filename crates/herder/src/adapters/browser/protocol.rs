@@ -185,6 +185,9 @@ impl Runner {
             return Err(RpcError::Protocol);
         }
         if method == "shutdown" {
+            if let Some(sessions) = &mut self.sessions {
+                sessions.prepare_close().await?;
+            }
             return Ok(Value::Null);
         }
         if !METHODS.contains(&method) {
@@ -372,85 +375,222 @@ pub(super) async fn serve(
         sessions: None,
     };
     let mut line = Vec::new();
-    loop {
-        line.clear();
-        let size = (&mut input)
-            .take(MAX_FRAME as u64 + 1)
-            .read_until(b'\n', &mut line)
-            .await?;
-        if size == 0 {
-            break;
-        }
-        if size > MAX_FRAME || !line.ends_with(b"\n") {
-            if !line.ends_with(b"\n") {
-                loop {
-                    let buffered = input.fill_buf().await?;
-                    if buffered.is_empty() {
-                        break;
-                    }
-                    if let Some(end) = buffered.iter().position(|byte| *byte == b'\n') {
-                        input.consume(end + 1);
-                        break;
-                    }
-                    let size = buffered.len();
-                    input.consume(size);
-                }
+    let transport = async {
+        loop {
+            line.clear();
+            let size = (&mut input)
+                .take(MAX_FRAME as u64 + 1)
+                .read_until(b'\n', &mut line)
+                .await?;
+            if size == 0 {
+                break;
             }
-            write_response(
-                &mut output,
-                &Value::Null,
-                RpcError::TooLarge.frame(&Value::Null),
-            )
-            .await?;
-            continue;
-        }
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        let parsed: Value = match serde_json::from_slice(&line) {
-            Ok(req) => req,
-            Err(_) => {
+            if size > MAX_FRAME || !line.ends_with(b"\n") {
+                if !line.ends_with(b"\n") {
+                    loop {
+                        let buffered = input.fill_buf().await?;
+                        if buffered.is_empty() {
+                            break;
+                        }
+                        if let Some(end) = buffered.iter().position(|byte| *byte == b'\n') {
+                            input.consume(end + 1);
+                            break;
+                        }
+                        let size = buffered.len();
+                        input.consume(size);
+                    }
+                }
                 write_response(
                     &mut output,
                     &Value::Null,
-                    RpcError::Parse.frame(&Value::Null),
+                    RpcError::TooLarge.frame(&Value::Null),
                 )
                 .await?;
                 continue;
             }
-        };
-        let (id, method, params) = match request(&parsed) {
-            Ok(request) => request,
-            Err(e) => {
-                write_response(&mut output, &Value::Null, e.frame(&Value::Null)).await?;
+            if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-        };
-        let result = runner.dispatch(method, params).await;
-        let shutdown = method == "shutdown" && result.is_ok();
-        let response = match result {
-            Ok(value) => {
-                let mut frame = json!({"jsonrpc":"2.0","id":id});
-                frame["result"] = value;
-                frame
+            let parsed: Value = match serde_json::from_slice(&line) {
+                Ok(req) => req,
+                Err(_) => {
+                    write_response(
+                        &mut output,
+                        &Value::Null,
+                        RpcError::Parse.frame(&Value::Null),
+                    )
+                    .await?;
+                    continue;
+                }
+            };
+            let (id, method, params) = match request(&parsed) {
+                Ok(request) => request,
+                Err(e) => {
+                    write_response(&mut output, &Value::Null, e.frame(&Value::Null)).await?;
+                    continue;
+                }
+            };
+            let result = runner.dispatch(method, params).await;
+            let shutdown = method == "shutdown" && result.is_ok();
+            let response = match result {
+                Ok(value) => {
+                    let mut frame = json!({"jsonrpc":"2.0","id":id});
+                    frame["result"] = value;
+                    frame
+                }
+                Err(error) => error.frame(id),
+            };
+            write_response(&mut output, id, response).await?;
+            if shutdown {
+                break;
             }
-            Err(error) => error.frame(id),
-        };
-        write_response(&mut output, id, response).await?;
-        if shutdown {
-            break;
         }
+        Ok::<(), io::Error>(())
+    }
+    .await;
+    // Transport errors also reconcile the owned task before this scope ends.
+    if let Some(sessions) = &mut runner.sessions {
+        sessions.prepare_close().await.map_err(|_| {
+            io::Error::other("answer-ready cleanup unconfirmed; owned target was not released")
+        })?;
     }
     if let Some(sessions) = runner.sessions.take() {
         sessions.close().await;
     }
-    Ok(())
+    transport
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::adapters::cdp::CdpTargetIdentity;
+
+    #[tokio::test]
+    async fn pending_answer_hint_does_not_block_cancel_on_the_same_ahap_connection() {
+        tokio::task::LocalSet::new().run_until(async {
+            use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
+            use std::sync::{Arc, Condvar, Mutex, atomic::{AtomicBool, Ordering}};
+            use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, sync::Notify, time::{Duration, timeout}};
+
+            const REMOTE: &str = "c0010000-0000-4000-8000-000000000001";
+            #[derive(Default)]
+            struct Browser {
+                entered: Notify,
+                released: Mutex<bool>,
+                release: Condvar,
+                cancelled_before_release: AtomicBool,
+                calls: Mutex<Vec<String>>,
+            }
+            impl Browser {
+                fn hold_poll(&self) {
+                    self.entered.notify_one();
+                    let mut released = self.released.lock().unwrap();
+                    while !*released {
+                        released = self.release.wait(released).unwrap();
+                    }
+                }
+            }
+            impl BrowserMcp for Browser {
+                fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+                    self.calls.lock().unwrap().push(tool.to_owned());
+                    let value = match tool {
+                        "browser_tabs" if args["action"] == "create" =>
+                            json!({"tab":{"tabId":1},"lease":{"leaseId":"lease-1"}}),
+                        "browser_tabs" | "browser_tab_release" => Value::Null,
+                        "browser_tab_claim" => json!({"lease":{"leaseId":"lease-1"}}),
+                        "browser_status" => json!({"browsers":[{"browserId":"fixture","userScripts":"available"}]}),
+                        "browser_script_save" => json!({}),
+                        "browser_script_events" => {
+                            if args["waitMs"].as_u64().unwrap_or(0) > 0 { self.hold_poll(); }
+                            json!({"next":0,"events":[]})
+                        }
+                        "browser_cdp" if args["method"] == "Runtime.evaluate" => {
+                            let expression = args["params"]["expression"].as_str().unwrap();
+                            let observed = if expression.contains("herder.answer_ready.observe") {
+                                assert_eq!(args["browserId"], "fixture");
+                                assert_eq!(args["tabId"], 1);
+                                assert_eq!(args["leaseId"], "lease-1");
+                                self.hold_poll();
+                                let options: Value = serde_json::from_str(expression.rsplit_once(").observe(").unwrap().1.strip_suffix(')').unwrap()).unwrap();
+                                json!({"owner":options["owner"],"documentId":options["documentId"],
+                                    "deadlineMs":options["deadlineMs"],"available":true,"cleaned":true,"next":0,"events":[],"state":null})
+                            } else if expression.contains("herder.answer_ready.probe") {
+                                json!({"clockMs":1000,"documentId":"fixture-document","origin":"https://chatgpt.com","route":REMOTE})
+                            } else if expression.contains("herder.answer_ready.stop") {
+                                // A cleanup acknowledgement is independent of the deliberately held
+                                // poll receipt. The test releases that receipt only after cancel.
+                                let options: Value = serde_json::from_str(expression.rsplit_once(").stop(").unwrap().1.strip_suffix(')').unwrap()).unwrap();
+                                json!({"owner":options["owner"],"documentId":options["documentId"],
+                                    "deadlineMs":options["deadlineMs"],"stopped":true,"settled":true})
+                            } else if expression.contains("herder.chatgpt.activity") {
+                                json!({"origin":"https://chatgpt.com","scope":"0".repeat(64),
+                                    "value":{"id":REMOTE,"activity":"busy"}})
+                            } else if expression.contains("herder.chatgpt.cancel") {
+                                self.cancelled_before_release.store(!*self.released.lock().unwrap(), Ordering::SeqCst);
+                                json!({"origin":"https://chatgpt.com","scope":"0".repeat(64),
+                                    "value":{"id":REMOTE,"inputMessageId":"input","stopped":true}})
+                            } else if expression.contains("location.pathname") {
+                                json!({"origin":"https://chatgpt.com","path":format!("/c/{REMOTE}"),
+                                    "href":format!("https://chatgpt.com/c/{REMOTE}")})
+                            } else {
+                                json!({"origin":"https://chatgpt.com","scope":"0".repeat(64)})
+                            };
+                            json!({"result":{"value":observed}})
+                        }
+                        "browser_cdp" => json!({}),
+                        _ => panic!("unexpected fixture tool: {tool}"),
+                    };
+                    Ok(value)
+                }
+            }
+
+            let home = tempfile::tempdir().unwrap();
+            let browser = Arc::new(Browser::default());
+            let mut cfg = config(Provider::ChatGpt);
+            cfg.endpoint = "https://chatgpt.com".into();
+            cfg.browser_id = Some("fixture".into());
+            cfg.bezbrowser = Some(browser.clone());
+            cfg.home = home.path().into();
+            cfg.cwd = home.path().into();
+            let (client, server) = tokio::io::duplex(16 * 1024);
+            let (read, mut write) = tokio::io::split(client);
+            let (server_read, server_write) = tokio::io::split(server);
+            let serving = tokio::task::spawn_local(serve(cfg, BufReader::new(server_read), server_write));
+            for (id, method, params) in [
+                (1, "initialize", json!({"harness":"chatgpt","ahapVersion":"0.1"})),
+                (2, "init", json!({})),
+                (3, "getSession", json!({"id":REMOTE})),
+            ] {
+                let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+                write.write_all(format!("{frame}\n").as_bytes()).await.unwrap();
+            }
+            let entered = timeout(Duration::from_secs(5), browser.entered.notified()).await;
+            // Send cancel only after the optional operation has entered its barrier.
+            // Both requests use this same sequential AHAP connection.
+            let cancel = json!({"jsonrpc":"2.0","id":4,"method":"cancelTurn",
+                "params":{"id":REMOTE,"inputMessageId":"input"}});
+            write.write_all(format!("{cancel}\n").as_bytes()).await.unwrap();
+            let mut lines = BufReader::new(read).lines();
+            let response = timeout(Duration::from_secs(5), async {
+                loop {
+                    let line = lines.next_line().await.unwrap().expect("AHAP reply");
+                    let value: Value = serde_json::from_str(&line).unwrap();
+                    if value["id"] == 4 { break value; }
+                }
+            }).await;
+            // Always release the owned barrier before asserting, including the RED path.
+            *browser.released.lock().unwrap() = true;
+            browser.release.notify_all();
+            write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
+            let finished = timeout(Duration::from_secs(5), serving).await;
+            assert!(entered.is_ok(), "fixture never reached the optional poll");
+            let response = response.expect("cancel must finish while the optional poll is held");
+            assert_eq!(response["result"]["cancelled"], true);
+            assert!(browser.cancelled_before_release.load(Ordering::SeqCst));
+            finished.unwrap().unwrap().unwrap();
+            assert!(!browser.calls.lock().unwrap().iter().any(|tool| tool == "browser_script_save"));
+        }).await;
+    }
 
     #[test]
     fn legacy_ahap_messages_strip_index_evidence_and_opt_in_uses_a_sidecar() {

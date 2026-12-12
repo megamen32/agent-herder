@@ -24,6 +24,7 @@ impl ScopedAuthority {
             content,
             truncated,
             None,
+            None,
         )
     }
 
@@ -47,7 +48,29 @@ impl ScopedAuthority {
             snapshot_id,
             content,
             truncated,
+            None,
             Some(expected),
+        )
+    }
+
+    /// Keep a bounded opaque prefix separate from complete native records.
+    /// Only the record content is eligible for normalized message observation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_transcript_snapshot_parts_at(
+        &self,
+        identity: &ConnectionIdentity,
+        grants: &[Grant],
+        session: &SessionRef,
+        instance: &InstanceRef,
+        snapshot_id: &str,
+        normalized_content: &str,
+        opaque_content: &str,
+        truncated: bool,
+        expected: &crate::search::messages::ObservationRevision,
+    ) -> Result<index::IndexOutcome, GateError> {
+        self.index_transcript_snapshot_inner(
+            identity, grants, session, instance, snapshot_id, normalized_content,
+            truncated, Some(opaque_content), Some(expected),
         )
     }
 
@@ -61,6 +84,7 @@ impl ScopedAuthority {
         snapshot_id: &str,
         content: &str,
         truncated: bool,
+        opaque_content: Option<&str>,
         expected: Option<&crate::search::messages::ObservationRevision>,
     ) -> Result<index::IndexOutcome, GateError> {
         identity
@@ -130,7 +154,7 @@ impl ScopedAuthority {
             writer.connection_mut(),
             &address,
             snapshot_id,
-            content,
+            opaque_content.unwrap_or(content),
             truncated,
         )
         .map_err(|_| GateError::Store)

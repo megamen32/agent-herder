@@ -502,16 +502,24 @@ impl ScopedAuthority {
                 false,
             )
         } else {
-            (
-                numbered(
-                    &rows,
-                    &numbering.known,
-                    numbering.next_message_no,
-                    complete,
-                    enrichment,
-                ),
-                false,
-            )
+            let assigned = numbered(
+                &rows,
+                &numbering.known,
+                numbering.next_message_no,
+                complete,
+                enrichment,
+            );
+            if !complete && !numbering.known.is_empty() && assigned.len() < rows.len() {
+                // Inconsistent offsets can mean a sparse summary omitted an
+                // interior row. Keep the entire native ID order for the
+                // transactional planner; zero marks an unassigned position.
+                for row in &mut rows {
+                    row.message_no = numbering.known.get(&row.message_id).copied().unwrap_or(0);
+                }
+                (rows, false)
+            } else {
+                (assigned, false)
+            }
         };
         // A normalized history page can omit terminal metadata retained by an
         // earlier exact turn observation. Equal native IDs and text preserve it.
@@ -1572,6 +1580,161 @@ mod tests {
             )
             .unwrap();
         assert_eq!(payload(result)["code"], "session_unavailable");
+    }
+
+    #[test]
+    fn anchored_partial_window_retains_a_new_message_between_saved_answers() {
+        let fixture = Fixture::new();
+        let answer = |id: &str, finished: &str| IndexedMessage {
+            message_id: id.into(),
+            message_no: 0,
+            role: "assistant".into(),
+            text: id.into(),
+            finished_at: Some(finished.into()),
+            timestamp_ms: None,
+            is_final: true,
+        };
+        let first = answer("a1", "2026-12-10T00:00:00Z");
+        let second = answer("a2", "2026-12-10T00:01:00Z");
+        let observe = |rows: &[IndexedMessage], complete| {
+            fixture.authority.observe_session_messages(
+                &fixture.identity,
+                &fixture.grants,
+                &fixture.session,
+                &fixture.instance,
+                rows,
+                complete,
+            )
+        };
+        let mut initial: Vec<_> = (1..100).map(|id| row(&format!("old-{id}"))).collect();
+        initial.push(first.clone());
+        observe(&initial, true).unwrap();
+        fixture
+            .authority
+            .enrich_session_messages(
+                &fixture.identity,
+                &fixture.grants,
+                &fixture.session,
+                &fixture.instance,
+                &[first.clone(), second.clone()],
+            )
+            .unwrap();
+        let db = Connection::open(fixture.root.join("state.db")).unwrap();
+        let saved_order = || {
+            db.prepare(
+                "SELECT message_id,message_no FROM session_search_messages \
+                 WHERE message_id IN ('a1','u2','a2') ORDER BY message_no",
+            )
+            .unwrap()
+            .query_map([], |stored| Ok((stored.get::<_, String>(0)?, stored.get::<_, u64>(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+        };
+        assert_eq!(saved_order(), [("a1".into(), 100), ("a2".into(), 101)]);
+        let mut user = row("u2");
+        user.text = "needle followup".into();
+        let window = [first, user, second];
+        let result = observe(&window, false);
+        assert!(result.is_ok(), "the anchored partial page must be accepted: {result:?}");
+        assert_eq!(
+            saved_order(),
+            [("a1".into(), 100), ("u2".into(), 101), ("a2".into(), 102)],
+            "the full window proves the missing user's place between its saved anchors",
+        );
+        let search = payload(
+            fixture
+                .authority
+                .indexed_session_call(
+                    &fixture.identity,
+                    &fixture.grants,
+                    &fixture.instance,
+                    &fixture.search(&fixture.session.0),
+                )
+                .unwrap(),
+        );
+        assert_eq!(search["matches"].as_array().unwrap().len(), 1);
+        assert!(search["matches"][0]["snippet"].as_str().unwrap().contains("needle"));
+        assert_eq!(search["matches"][0]["message_no"], 101);
+        assert_eq!(search["coverage"], "partial");
+        let last = payload(
+            fixture
+                .authority
+                .indexed_session_call(
+                    &fixture.identity,
+                    &fixture.grants,
+                    &fixture.instance,
+                    &fixture.last(),
+                )
+                .unwrap(),
+        );
+        assert_eq!(last["text"], "a2");
+        assert_eq!(last["message_no"], 102);
+        assert_eq!(observe(&window, false).unwrap(), 0);
+    }
+
+    #[test]
+    fn ambiguous_partial_window_preserves_only_confirmed_updates() {
+        for anchored in [true, false] {
+            let fixture = Fixture::new();
+            let observe = |rows: &[IndexedMessage], complete| {
+                fixture.authority.observe_session_messages(
+                    &fixture.identity,
+                    &fixture.grants,
+                    &fixture.session,
+                    &fixture.instance,
+                    rows,
+                    complete,
+                )
+            };
+            observe(&[row("a1"), row("a2"), row("outside")], true).unwrap();
+            let mut first = row("a1");
+            first.text = "confirmed first update".into();
+            let mut second = row("a2");
+            second.text = "confirmed second update".into();
+            let unknown = row("unplaced");
+            let window = if anchored {
+                vec![second, unknown, first]
+            } else {
+                vec![unknown]
+            };
+            let result = observe(&window, false);
+            assert!(result.is_ok(), "confirmed rows remain usable: {result:?}");
+            let db = Connection::open(fixture.root.join("state.db")).unwrap();
+            let saved = db
+                .prepare(
+                    "SELECT message_id,message_no,content FROM session_search_messages \
+                     WHERE message_no>0 ORDER BY message_no",
+                )
+                .unwrap()
+                .query_map([], |stored| {
+                    Ok((
+                        stored.get::<_, String>(0)?,
+                        stored.get::<_, u64>(1)?,
+                        stored.get::<_, String>(2)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                saved,
+                [
+                    (
+                        "a1".into(),
+                        1,
+                        if anchored { "confirmed first update" } else { "a1" }.into(),
+                    ),
+                    (
+                        "a2".into(),
+                        2,
+                        if anchored { "confirmed second update" } else { "a2" }.into(),
+                    ),
+                    ("outside".into(), 3, "outside".into()),
+                ],
+                "contradictory anchors or no anchor cannot allocate an unknown row",
+            );
+        }
     }
 
     #[test]

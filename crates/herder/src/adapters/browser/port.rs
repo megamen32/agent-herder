@@ -191,6 +191,16 @@ impl Page {
         }
     }
 
+    pub(super) fn owned_hint_lease(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Option<crate::application::browser_chat_parent::Lease> {
+        match self {
+            Self::ChatGpt(page) => page.connection_mut().owned_hint_lease(now),
+            _ => None,
+        }
+    }
+
     fn connection(&mut self) -> &mut PageConnection {
         match self {
             Self::ChatGpt(page) => page.connection_mut(),

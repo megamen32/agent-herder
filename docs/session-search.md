@@ -27,8 +27,11 @@ Both tools are flat names in the catalog and advertise `readOnlyHint: true`.
 The result contains bounded message matches with `message_no`, `role`, `score`,
 a highlighted `snippet`, and nearby message excerpts. Each excerpt is limited
 to approximately 400 Unicode characters. `around: 0` omits neighbouring content.
-Results use BM25 ranking with deterministic ordering for ties. There is no
-full-transcript return path. The response also reports `coverage` (`complete` or
+Results match all query terms before ranking. `score` is the message's UTF-8
+byte length; smaller messages come first, with deterministic ordering for ties.
+Scores and ordering do not depend on other sessions' content. Bounded snippets
+are extracted only for the selected page. There is no full-transcript return path.
+The response also reports `coverage` (`complete` or
 `partial`) and whether numbers describe the full normalized transcript or only
 observed messages.
 

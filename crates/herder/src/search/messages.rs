@@ -105,7 +105,7 @@ pub struct MessageExcerpt {
 pub struct SearchHit {
     pub message_no: u64,
     pub role: String,
-    /// Message-local character count per matched span; smaller values are more relevant.
+    /// UTF-8 byte length of this eligible message; smaller messages rank first.
     pub score: f64,
     pub snippet: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -212,18 +212,22 @@ pub fn upsert_complete_messages(
     upsert_observation(connection, session_ref, messages, true, false, None)
 }
 
-fn validate_messages(session_ref: &str, messages: &[IndexedMessage]) -> Result<(), Error> {
+fn validate_messages(
+    session_ref: &str,
+    messages: &[IndexedMessage],
+    allow_unassigned: bool,
+) -> Result<(), Error> {
     let mut ids = BTreeSet::new();
     let mut numbers = BTreeSet::new();
     if session_ref.is_empty()
         || messages.iter().any(|message| {
             message.message_id.is_empty()
                 || message.message_id == "@legacy"
-                || message.message_no == 0
+                || (message.message_no == 0 && !allow_unassigned)
                 || message.message_no > i64::MAX as u64
                 || message.role.is_empty()
                 || !ids.insert(&message.message_id)
-                || !numbers.insert(message.message_no)
+                || (message.message_no != 0 && !numbers.insert(message.message_no))
         })
     {
         return Err(Error::InvalidMessage);
@@ -232,7 +236,9 @@ fn validate_messages(session_ref: &str, messages: &[IndexedMessage]) -> Result<(
 }
 
 /// A native ordered window may reconcile positions allocated by a sparse
-/// summary. The ordinary upsert remains strict about conflicting ordinals.
+/// summary. Zero marks an unassigned row in the full native ID order; only
+/// positions confirmed by the planner can be written. The ordinary upsert
+/// remains strict about conflicting ordinals.
 pub fn upsert_ordered_observation(
     connection: &mut Connection,
     session_ref: &str,
@@ -264,7 +270,10 @@ fn upsert_observation_impl(
     expected: Option<&ObservationRevision>,
     ordered: bool,
 ) -> Result<IndexUpdate, Error> {
-    validate_messages(session_ref, messages)?;
+    let unassigned_window = ordered
+        && !complete
+        && messages.iter().any(|message| message.message_no == 0);
+    validate_messages(session_ref, messages, unassigned_window)?;
     if !complete && messages.is_empty() && !force_partial {
         return Ok(IndexUpdate::default());
     }
@@ -294,7 +303,7 @@ fn upsert_observation_impl(
              AND message_no IN (SELECT value FROM json_each(?2))")?;
         let occupied = statement.query_map(params![session_ref, numbers], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<Vec<(String, u64)>>>()?;
-        if order::required(&occupied, messages) {
+        if unassigned_window || order::required(&occupied, messages) {
             let mut statement = transaction.prepare(
                 "SELECT message_id,message_no FROM session_search_messages WHERE session_ref=?1 \
                  AND message_no>0 ORDER BY message_no,message_id")?;
@@ -303,6 +312,9 @@ fn upsert_observation_impl(
             Some(order::reconcile(&saved_order, messages))
         } else { None }
     } else { None };
+    if let Some(plan) = &order_plan {
+        validate_messages(session_ref, &plan.messages, false)?;
+    }
     let force_partial = force_partial || order_plan.as_ref().is_some_and(|plan| plan.force_partial);
     let messages = order_plan.as_ref().map_or(messages, |plan| plan.messages.as_slice());
     let mut stats = IndexUpdate::default();
@@ -652,10 +664,36 @@ struct Candidate {
     marked: String,
 }
 
-fn message_rank_expression(table: &str) -> String {
-    // Both operands come from this same matched message. The two constant
-    // markers contribute exactly two characters per highlighted span.
-    format!("1.0 * length(m.content) / max(1, (length(highlight({table},1,char(1),char(2))) - length(m.content)) / 2)")
+fn message_rank_expression(_table: &str) -> String {
+    // The local byte length includes NUL and requires no marked text or corpus
+    // statistics. All query terms have already matched this same message.
+    "1.0 * length(CAST(m.content AS BLOB))".into()
+}
+
+fn message_query_sql() -> String {
+    let matching = [Tokenizer::Words, Tokenizer::Trigrams]
+        .into_iter()
+        .enumerate()
+        .map(|(tokenizer, kind)| {
+            let table = kind.table();
+            format!("SELECT m.rowid,t.term_id,t.term,{tokenizer} AS tokenizer \
+                FROM terms t CROSS JOIN {table} f JOIN session_search_messages m ON m.rowid=f.rowid \
+                WHERE {table} MATCH t.term AND m.session_ref=?2 AND m.message_no>0")
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let rank = message_rank_expression(Tokenizer::Words.table());
+    // First intersect row IDs across all terms. A compact, message-local score
+    // is computed once per eligible row; only the selected page needs snippets.
+    format!(
+        "WITH terms AS (SELECT CAST(key AS INTEGER) AS term_id,value AS term FROM json_each(?1)), \
+         matches AS MATERIALIZED ({matching}), \
+         eligible AS MATERIALIZED (SELECT rowid FROM matches GROUP BY rowid HAVING count(DISTINCT term_id)=?3), \
+         chosen AS (SELECT *,row_number() OVER (PARTITION BY rowid ORDER BY tokenizer,term_id) AS position \
+             FROM matches WHERE rowid IN (SELECT rowid FROM eligible)) \
+         SELECT m.rowid,m.message_no,m.role,{rank} AS score,chosen.term,chosen.tokenizer \
+         FROM chosen JOIN session_search_messages m ON m.rowid=chosen.rowid WHERE position=1 \
+         ORDER BY score,m.message_no,m.rowid LIMIT ?4")
 }
 
 fn query_messages(
@@ -666,28 +704,7 @@ fn query_messages(
 ) -> rusqlite::Result<Vec<Candidate>> {
     let encoded = serde_json::to_string(terms)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    let matching = [Tokenizer::Words, Tokenizer::Trigrams]
-        .into_iter()
-        .enumerate()
-        .map(|(tokenizer, kind)| {
-            let table = kind.table();
-            let rank = message_rank_expression(table);
-            format!("SELECT m.rowid,m.message_no,m.role,t.term_id,t.term,{rank} AS score,{tokenizer} AS tokenizer \
-                FROM terms t CROSS JOIN {table} f JOIN session_search_messages m ON m.rowid=f.rowid \
-                WHERE {table} MATCH t.term AND m.session_ref=?2 AND m.message_no>0")
-        })
-        .collect::<Vec<_>>()
-        .join(" UNION ALL ");
-    // Each term may use either tokenizer, but every term must match this same
-    // message. Apply LIMIT only after the intersection, never to individual terms.
-    let mut statement = connection.prepare(&format!(
-        "WITH terms AS (SELECT CAST(key AS INTEGER) AS term_id,value AS term FROM json_each(?1)), \
-         matches AS MATERIALIZED ({matching}), \
-         eligible AS (SELECT rowid FROM matches GROUP BY rowid HAVING count(DISTINCT term_id)=?3), \
-         ranked AS (SELECT *,row_number() OVER (PARTITION BY rowid ORDER BY score,tokenizer,term_id) AS position \
-             FROM matches WHERE rowid IN (SELECT rowid FROM eligible)) \
-         SELECT rowid,message_no,role,score,term,tokenizer FROM ranked WHERE position=1 \
-         ORDER BY score,message_no,rowid LIMIT ?4"))?;
+    let mut statement = connection.prepare(&message_query_sql())?;
     let rows = statement
         .query_map(
             params![encoded, session_ref, terms.len() as i64, limit as i64],
@@ -902,9 +919,6 @@ pub(crate) fn global_page(
 fn global_plain_terms(query: &str) -> rusqlite::Result<Vec<String>> {
     let terms=query.split_whitespace().filter(|term| term.chars().any(char::is_alphanumeric))
         .map(quote).collect::<BTreeSet<_>>();
-    if terms.len()>32 {
-        return Err(rusqlite::Error::InvalidParameterName(QUERY_LIMIT_CODE.into()));
-    }
     if terms.is_empty() { return Err(rusqlite::Error::InvalidQuery); }
     Ok(terms.into_iter().collect())
 }
@@ -931,10 +945,15 @@ fn global_plan(query: &str) -> rusqlite::Result<query::Plan> {
         || query
             .split_whitespace()
             .any(|term| matches!(term, "AND" | "OR" | "NOT" | "NEAR"));
-    if syntax {
-        return query::Plan::parse(query).map_err(global_parse_error);
+    let plan = if syntax {
+        query::Plan::parse(query).map_err(global_parse_error)?
+    } else {
+        query::Plan::all(global_plain_terms(query)?).ok_or(rusqlite::Error::InvalidQuery)?
+    };
+    if plan.terms.len() > 32 {
+        return Err(rusqlite::Error::InvalidParameterName(QUERY_LIMIT_CODE.into()));
     }
-    query::Plan::all(global_plain_terms(query)?).ok_or(rusqlite::Error::InvalidQuery)
+    Ok(plan)
 }
 
 fn global_ctes(plan: &query::Plan, scored: bool) -> String {
@@ -1697,6 +1716,116 @@ mod tests {
             ),
             "nesting must retain the distinct resource-limit error"
         );
+    }
+
+    #[test]
+    fn migrated_snapshot_ids_remain_opaque_even_with_a_v5_complete_prefix() {
+        use rusqlite::functions::FunctionFlags;
+        use super::super::index::IndexOutcome;
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection.create_scalar_function(
+            "herder_writer_version", 0,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |_| Ok(4_i32),
+        ).unwrap();
+        connection.execute_batch("PRAGMA user_version=3;").unwrap();
+        connection.execute_batch(include_str!("../store/migration_v3_v4.sql")).unwrap();
+        let sources = [
+            "messages:v2:complete:legacy",
+            "opaque:v1:[\"source\",\"token\"]",
+            "legacy\0with\"quote",
+        ];
+        for (number, source) in sources.iter().enumerate() {
+            let session = format!("legacy-{number}");
+            connection.execute(
+                "INSERT INTO session_search_fts(session_ref,content) VALUES(?1,'oldraw')",
+                [&session],
+            ).unwrap();
+            connection.execute(
+                "INSERT INTO session_search_state VALUES(?1,?2,0)",
+                params![session, source],
+            ).unwrap();
+        }
+        let migration = connection.transaction().unwrap();
+        migration.execute_batch(include_str!("../store/migration_v4_v5.sql")).unwrap();
+        migration.commit().unwrap();
+        connection.create_scalar_function(
+            "herder_writer_version", 0,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |_| Ok(5_i32),
+        ).unwrap();
+        for (number, source) in sources.iter().enumerate() {
+            let session = format!("legacy-{number}");
+            let saved = observation_revision(&connection, &session).unwrap();
+            let revision = saved.snapshot_id.as_deref().unwrap();
+            assert!(revision.starts_with(OPAQUE_REVISION), "v4 ID must be encoded as opaque");
+            assert!(opaque_source_matches(revision, source), "source ID must round-trip");
+            assert_eq!(update_legacy_snapshot_outcome(
+                &mut connection, &session, source, "oldraw", false,
+            ).unwrap(), IndexOutcome::Unchanged);
+            assert_eq!(update_legacy_snapshot_outcome(
+                &mut connection, &session, source, "newraw", false,
+            ).unwrap(), IndexOutcome::Updated);
+            assert_eq!(global_page(&connection, "oldraw", &[session.clone()], 0, 20, || {}).unwrap().1, 0);
+            assert_eq!(global_page(&connection, "newraw", &[session], 0, 20, || {}).unwrap().1, 1);
+        }
+        upsert_complete_messages(&mut connection, "empty-v5", &[]).unwrap();
+        let revision = observation_revision(&connection, "empty-v5").unwrap();
+        assert_eq!(update_legacy_snapshot_outcome(
+            &mut connection, "empty-v5", "messages:v2:complete:legacy", "stale", false,
+        ).unwrap(), IndexOutcome::Skipped);
+        assert_eq!(observation_revision(&connection, "empty-v5").unwrap(), revision);
+    }
+
+    #[test]
+    fn message_rank_counts_bytes_after_nul_and_keeps_plain_text_control() {
+        let mut connection = test_connection();
+        let texts = ["ab\0cd alpha tail", "ab cd alpha tail", "alpha tail", "я alpha"];
+        let rows = texts.iter().enumerate()
+            .map(|(index, text)| message(index as u64 + 1, text)).collect::<Vec<_>>();
+        upsert_complete_messages(&mut connection, "own", &rows).unwrap();
+        let hits = search(&connection, "own", "alpha", 20, 0).unwrap();
+        assert_eq!(hits.len(), texts.len());
+        for hit in &hits {
+            assert_eq!(hit.score, texts[hit.message_no as usize - 1].len() as f64,
+                "rank must include the complete UTF-8 message, including NUL");
+        }
+        assert_eq!(hits.iter().map(|hit| hit.message_no).collect::<Vec<_>>(), [4, 3, 1, 2]);
+    }
+
+    #[test]
+    fn message_rank_plan_intersects_before_scoring_and_never_highlights_candidates() {
+        let sql = message_query_sql();
+        for operation in ["highlight(", "snippet(", "bm25("] {
+            assert!(!sql.contains(operation), "candidate ranking must not call {operation}");
+        }
+        assert!(sql.contains("count(DISTINCT term_id)=?3"));
+        assert!(sql.find("AS score").unwrap() > sql.find("eligible AS").unwrap(),
+            "score only complete term intersections");
+        for tokenizer in [Tokenizer::Words, Tokenizer::Trigrams] {
+            assert_eq!(message_rank_expression(tokenizer.table()),
+                "1.0 * length(CAST(m.content AS BLOB))");
+        }
+    }
+
+    #[test]
+    fn global_explicit_and_uses_the_same_unique_term_limit_as_plain_and() {
+        for count in [31, 32, 33] {
+            let terms = (0..count).map(|number| format!("term{number}")).collect::<Vec<_>>();
+            for separator in [" ", " AND "] {
+                let result = global_plan(&terms.join(separator));
+                if count <= 32 {
+                    assert_eq!(result.unwrap().terms.len(), count);
+                } else {
+                    assert!(matches!(result,
+                        Err(rusqlite::Error::InvalidParameterName(code)) if code == QUERY_LIMIT_CODE),
+                        "both AND spellings must reject 33 unique terms");
+                }
+            }
+        }
+        for separator in [" ", " AND ", " OR "] {
+            assert_eq!(global_plan(&vec!["same"; 33].join(separator)).unwrap().terms.len(), 1);
+        }
     }
 
     #[test]

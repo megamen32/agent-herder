@@ -59,4 +59,10 @@ CREATE TRIGGER v5_search_message_text_update AFTER UPDATE OF content, session_re
     INSERT INTO session_search_fts(rowid, session_ref, content) VALUES(new.rowid, new.session_ref, new.content);
     INSERT INTO session_search_trigrams(rowid, session_ref, content) VALUES(new.rowid, new.session_ref, new.content);
 END;
+-- A v4 snapshot ID was opaque caller data, even when it resembles a v5
+-- normalized revision. Preserve it as the source component of an opaque token.
+-- The migration retains the exact v4 writer until commit. Update while the
+-- existing state-table fence still sees schema v4, then require a v5 reopen.
+UPDATE session_search_state
+    SET snapshot_id = 'opaque:v1:' || json_array(snapshot_id, 'v4-migration');
 PRAGMA user_version = 5;

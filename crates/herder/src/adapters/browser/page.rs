@@ -1,6 +1,6 @@
 use super::extension::ExtensionLink;
 use crate::adapters::cdp::{CdpConnection, CdpError, CdpTargetIdentity, CdpTargetInfo};
-use crate::application::browser_chat_parent::BrowserMcp;
+use crate::application::browser_chat_parent::{BrowserMcp, Lease};
 use serde_json::{Value, json};
 use std::{
     sync::Arc,
@@ -179,6 +179,31 @@ impl PageConnection {
             Self::Extension { created, .. } => *created,
             Self::Bezbrowser { created, .. } => *created,
         }
+    }
+
+    /// Only expose an existing lease for a tab this connection created. This
+    /// read never claims a borrowed tab or renews a lease for an optional hint.
+    pub(crate) fn owned_hint_lease(&self, now: Instant) -> Option<Lease> {
+        let Self::Bezbrowser {
+            browser_id,
+            tab,
+            lease,
+            created,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let remaining = lease.expires_at.saturating_duration_since(now).as_millis();
+        crate::adapters::chatgpt::answer_ready::owned_hint_allowed(
+            *created,
+            u64::try_from(remaining).unwrap_or(u64::MAX),
+        )
+        .then(|| Lease {
+            browser_id: browser_id.clone(),
+            tab_id: *tab,
+            lease_id: lease.id.clone(),
+        })
     }
 
     pub(crate) fn is_extension(&self) -> bool {
@@ -582,7 +607,7 @@ async fn renew_lease(
     Ok(())
 }
 
-fn cdp_value(value: Value) -> Result<Value, CdpError> {
+pub(crate) fn cdp_value(value: Value) -> Result<Value, CdpError> {
     if value.get("exceptionDetails").is_some() {
         return Err(CdpError::Protocol);
     }
