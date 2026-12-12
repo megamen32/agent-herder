@@ -31,6 +31,7 @@ pub(super) fn reserve(
     principal: &str,
     stop_key: &str,
     now: &str,
+    expected_delivery_key: Option<&str>,
 ) -> Result<BrowserStop, GateError> {
     use BrowserStop::Recorded;
     use InterruptDisposition::*;
@@ -57,6 +58,13 @@ pub(super) fn reserve(
         )
         .optional()
         .map_err(|_| GateError::Store)?;
+    // A workflow's automatic cleanup must not select a different input
+    // even if the same session is now running another delivery.
+    if let Some(expected) = expected_delivery_key
+        && latest.as_ref().is_some_and(|(_, key, _, _)| key != expected)
+    {
+        return Ok(Recorded(InterruptUnknown));
+    }
     // Pin the stop key even if the first call only established a hold. A
     // delayed retry after release must not target a newly arrived input.
     let key_scope = json!(["browser-input-stop", principal, session]).to_string();
