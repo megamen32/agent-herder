@@ -1224,6 +1224,7 @@ impl ScopedAuthority {
         session: &SessionRef,
         instance: &crate::domain::address::InstanceRef,
         preferred_request_key: &str,
+        require_exact: bool,
     ) -> Result<Option<NativeInterruptBinding>, GateError> {
         let (address, _) = self.resolve_session_read(identity, grants, session, instance)?;
         let (_gate, writer) = self.lock()?;
@@ -1234,12 +1235,12 @@ impl ScopedAuthority {
         let mut statement = writer
             .connection()
             .prepare(
-                "SELECT intent_id,request_key FROM intents WHERE principal=?1 AND target=?2 AND native_receipt IS NOT NULL AND state IN ('dispatching','admitted','unknown','confirmed') ORDER BY CASE WHEN request_key=?3 THEN 0 ELSE 1 END, updated_at DESC, intent_id DESC",
+                "SELECT intent_id,request_key FROM intents WHERE principal=?1 AND target=?2 AND native_receipt IS NOT NULL AND state IN ('dispatching','admitted','unknown','confirmed') AND (?4=0 OR request_key=?3) ORDER BY CASE WHEN request_key=?3 THEN 0 ELSE 1 END, updated_at DESC, intent_id DESC",
             )
             .map_err(|_| GateError::Store)?;
         let rows = statement
             .query_map(
-                params![principal, session.0, preferred_request_key],
+                params![principal, session.0, preferred_request_key, require_exact],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )
             .map_err(|_| GateError::Store)?;

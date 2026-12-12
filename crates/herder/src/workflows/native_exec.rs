@@ -112,6 +112,8 @@ pub(super) struct NativeFinalization {
     pub state: super::JobState,
     pub error: Option<String>,
     pub result: Option<Value>,
+    #[serde(default)]
+    pub drain_ai: bool,
 }
 
 pub(super) fn has_exec_work(job: &super::JobRecord) -> bool {
@@ -144,6 +146,7 @@ pub(super) fn finish_cancellation(job: &mut super::JobRecord) {
             state,
             error,
             result,
+            ..
         }) = intent
         else {
             job.metadata.as_mut().expect("intent has metadata")["native_finalization"] = value;
@@ -950,7 +953,7 @@ impl super::WorkflowApplication {
         id: &str,
         source: &str,
         calls: &[super::PendingCall],
-    ) -> bool {
+    ) -> ExecTick {
         let mut answered = false;
         let mut queued = false;
         for call in calls.iter().filter(|call| call.kind == "exec") {
@@ -1000,16 +1003,55 @@ impl super::WorkflowApplication {
                 metadata["journal"] = result["journal"].clone();
             });
         }
-        // An exhausted native slot must not prevent an independent ask()
-        // sibling from being admitted through its own model-slot scheduler.
-        // Once the ask has a durable dispatch, normal queued-exec replay may
-        // resume on the next tick.
-        let unstarted_ask = queued && calls.iter().any(|call| {
-            call.kind == "agent.ask"
-                && self.jobs.get(id).ok().flatten().and_then(|job| job.result)
-                    .is_some_and(|result| result["dispatch"][&call.key].is_null())
-        });
-        (answered || queued && !unstarted_ask) && self.resume_after_exec(id, source)
+        let action = exec_tick_action(answered, queued);
+        if action == ExecTick::Answered {
+            self.resume_after_exec(id, source);
+        }
+        action
+    }
+
+    /// Admission-only replay must not invalidate an admitted host operation's
+    /// Waiting-state checkpoint (in particular a poll's schema correction).
+    /// Hold the existing inflight gate through the claim.
+    pub(super) fn retry_exec_admission(&self, id: &str) {
+        let inflight = self
+            .inflight
+            .lock()
+            .expect("workflow dispatch state is not poisoned");
+        self.retry_exec_admission_locked(id, &inflight);
+    }
+
+    /// The last finite host operation gives queued native work another chance
+    /// before the next periodic tick can arm another poll.
+    pub(super) fn finish_host_operation(&self, key: &str) {
+        let mut inflight = self
+            .inflight
+            .lock()
+            .expect("workflow dispatch state is not poisoned");
+        if let Some(id) = inflight.remove(key) {
+            self.retry_exec_admission_locked(&id, &inflight);
+        }
+    }
+
+    fn retry_exec_admission_locked(&self, id: &str, inflight: &BTreeMap<String, String>) {
+        if host_operation_blocks_native_admission(inflight, id) {
+            return;
+        }
+        let Some(job) = self.jobs.get(id).ok().flatten() else {
+            return;
+        };
+        if job.state != super::JobState::Waiting {
+            return;
+        }
+        let Some(result) = job.result else {
+            return;
+        };
+        if !has_queued_native_admission(&result) {
+            return;
+        }
+        if let Some(source) = result["source"].as_str() {
+            self.resume_after_exec(id, source);
+        }
     }
 
     pub(super) fn validate_resume_outputs(&self, job: &super::JobRecord) -> Result<(), &'static str> {
@@ -1141,6 +1183,40 @@ fn exec_descriptors(job: &super::JobRecord) -> Vec<PreparedExec> {
         .collect()
 }
 
+/// A completed sibling is replayed first; admission-only replay is deferred
+/// until the other independent waits have had their scheduling pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExecTick {
+    Answered,
+    RetryAdmission,
+    Idle,
+}
+
+fn exec_tick_action(answered: bool, queued: bool) -> ExecTick {
+    match (answered, queued) {
+        (true, _) => ExecTick::Answered,
+        (false, true) => ExecTick::RetryAdmission,
+        (false, false) => ExecTick::Idle,
+    }
+}
+
+// Long-lived resource subscriptions are passive waits: they reconnect after
+// replay and must not prevent an independent native command from running.
+fn host_operation_blocks_native_admission(inflight: &BTreeMap<String, String>, id: &str) -> bool {
+    inflight.iter().any(|(key, owner)| owner == id && !key.starts_with("resource:"))
+}
+
+fn has_queued_native_admission(result: &Value) -> bool {
+    result["pending"].as_array().is_some_and(|calls| calls.iter().any(|call| {
+        call["kind"] == "exec" && call["key"].as_str().is_some_and(|key| {
+            result["journal"].get(key).is_none()
+                && serde_json::from_value::<PreparedExec>(
+                    result["dispatch"][key]["nativeExec"].clone()
+                ).is_err()
+        })
+    }))
+}
+
 // Called under the existing JobRegistry mutation lock. Resolution order is
 // durable before any guest continuation runs, including simultaneous completions.
 fn record_exec_answer(result: &mut Value, key: &str, mut answer: ExecJournal) {
@@ -1174,6 +1250,42 @@ fn record_exec_answer(result: &mut Value, key: &str, mut answer: ExecJournal) {
 #[cfg(test)]
 mod native_main_integration_tests {
     use super::*;
+
+    #[test]
+    fn native_admission_gate_uses_operation_owner_not_key_prefix() {
+        for (key, owner, expected) in [
+            ("run:0:agent.ask", "run", true),
+            ("poll:run:0:agent.ask", "run", true),
+            ("receipt:run:0:agent.ask", "run", true),
+            ("deepseek:run:0:agent.ask", "run", true),
+            ("poll:other:0:agent.ask", "other", false),
+            ("resource:run:0:wait", "run", false),
+            ("run:misleading-prefix", "other", false),
+        ] {
+            let operations = BTreeMap::from([(key.to_owned(), owner.to_owned())]);
+            assert_eq!(host_operation_blocks_native_admission(&operations, "run"), expected);
+        }
+        let queued = json!({
+            "pending":[{"key":"0:exec","kind":"exec"},{"key":"1:agent.ask","kind":"agent.ask"}],
+            "dispatch":{"1:agent.ask":{"queued_for_slot":true}},"journal":{}
+        });
+        assert!(has_queued_native_admission(&queued));
+        let mut settled = queued.clone();
+        settled["journal"]["0:exec"] = json!({"ok":true,"value":null});
+        assert!(!has_queued_native_admission(&settled));
+    }
+
+    #[test]
+    fn native_tick_prioritizes_answers_and_defers_admission_only_replay() {
+        for (answered, queued, expected) in [
+            (true, true, ExecTick::Answered),
+            (true, false, ExecTick::Answered),
+            (false, true, ExecTick::RetryAdmission),
+            (false, false, ExecTick::Idle),
+        ] {
+            assert_eq!(exec_tick_action(answered, queued), expected);
+        }
+    }
 
     #[test]
     fn native_status_elapsed_uses_observed_time_and_keeps_completion_fixed() {
