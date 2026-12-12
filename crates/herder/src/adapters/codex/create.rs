@@ -101,6 +101,27 @@ fn validate_created_address(
     }
 }
 
+// SubmitError carries the observed admission phase; contradictory sent/timeout
+// flags are unnecessary. Successful addresses have already passed R24 validation.
+type CreateResponse = Result<SessionAddress, SubmitError>;
+
+fn classify_create_result(request_key: &str, response: CreateResponse) -> NativeCreateOutcome {
+    match response {
+        Ok(address) => NativeCreateOutcome::Confirmed {
+            request_key: request_key.to_owned(),
+            instance: address.instance,
+            native_session_id: address.native_session_id,
+            parent_ref: None,
+        },
+        Err(SubmitError::DefinitelyNotSent { reason }) => {
+            NativeCreateOutcome::DefinitelyNotSent { reason }
+        }
+        Err(SubmitError::OutcomeUnknown { .. } | SubmitError::BrowserOutcomeUnknown(_)) => {
+            NativeCreateOutcome::Unknown
+        }
+    }
+}
+
 /// Create threads on exactly the Codex process/profile and cwd supplied here.
 pub struct CodexCreateControl {
     control: Arc<CodexControl>,
@@ -177,20 +198,7 @@ impl NativeCreateControl for CodexCreateControl {
         self.control.instance()
     }
     async fn create_once(&self, request_key: &str, _specification: &str) -> NativeCreateOutcome {
-        match self.create_address(request_key) {
-            Ok(address) => NativeCreateOutcome::Confirmed {
-                request_key: request_key.to_owned(),
-                instance: address.instance,
-                native_session_id: address.native_session_id,
-                parent_ref: None,
-            },
-            Err(SubmitError::DefinitelyNotSent { reason }) => {
-                NativeCreateOutcome::DefinitelyNotSent { reason }
-            }
-            Err(SubmitError::OutcomeUnknown { .. } | SubmitError::BrowserOutcomeUnknown(_)) => {
-                NativeCreateOutcome::Unknown
-            }
-        }
+        classify_create_result(request_key, self.create_address(request_key))
     }
 }
 
@@ -225,9 +233,101 @@ mod tests {
     };
     use std::{
         fs,
-        os::unix::fs::PermissionsExt,
         sync::atomic::{AtomicU64, Ordering},
     };
+
+    #[test]
+    fn create_result_decision_table() {
+        use crate::domain::adapter::BrowserSendDiagnostic;
+        use serde_json::json;
+
+        let instance = InstanceRef {
+            node: NodeRef("selected-node".into()),
+            instance_id: "selected-instance".into(),
+        };
+        let address = |native_id: &str| SessionAddress {
+            instance: instance.clone(),
+            native_session_id: native_id.into(),
+        };
+        let mut cases = vec![
+            (
+                "confirmed",
+                Ok(address("native-thread")),
+                json!({
+                    "request_key": "create-key", "instance_id": "selected-instance",
+                    "node": "selected-node", "native_session_id": "native-thread", "parent_ref": null
+                }),
+            ),
+            (
+                "not sent",
+                Err(SubmitError::DefinitelyNotSent {
+                    reason: "connection never started".into(),
+                }),
+                json!({"not_sent": "connection never started"}),
+            ),
+            (
+                "timeout after send",
+                Err(SubmitError::OutcomeUnknown {
+                    receipt: None,
+                    reason: "request timed out".into(),
+                }),
+                json!("unknown"),
+            ),
+            (
+                "transport after send",
+                Err(SubmitError::OutcomeUnknown {
+                    receipt: None,
+                    reason: "connection lost".into(),
+                }),
+                json!("unknown"),
+            ),
+            (
+                "browser uncertainty",
+                Err(SubmitError::BrowserOutcomeUnknown(
+                    BrowserSendDiagnostic::from_pair("before_click", "script_outcome_unknown")
+                        .unwrap(),
+                )),
+                json!("unknown"),
+            ),
+        ];
+        for (name, candidate) in [
+            ("empty native ID", address("")),
+            ("control character in ID", address("native\nthread")),
+            ("oversized native ID", address(&"x".repeat(4097))),
+            (
+                "wrong instance",
+                SessionAddress {
+                    instance: InstanceRef {
+                        node: NodeRef("other-node".into()),
+                        instance_id: "selected-instance".into(),
+                    },
+                    native_session_id: "native-thread".into(),
+                },
+            ),
+        ] {
+            let response = validate_created_address(&instance, &candidate)
+                .map(|()| candidate)
+                .map_err(CreateRefusal::into_submit_error);
+            cases.push((name, response, json!("unknown")));
+        }
+        for (name, response, expected) in cases {
+            let actual = match classify_create_result("create-key", response) {
+                NativeCreateOutcome::Confirmed {
+                    request_key,
+                    instance,
+                    native_session_id,
+                    parent_ref,
+                } => json!({
+                    "request_key": request_key, "instance_id": instance.instance_id,
+                    "node": instance.node.0, "native_session_id": native_session_id,
+                    "parent_ref": parent_ref
+                }),
+                NativeCreateOutcome::DefinitelyNotSent { reason } => json!({"not_sent": reason}),
+                NativeCreateOutcome::Unknown => json!("unknown"),
+            };
+            assert_eq!(actual, expected, "{name}");
+        }
+    }
 
     #[test]
     fn create_request_key_decision_table() {
@@ -502,26 +602,37 @@ mod tests {
         }
     }
 
+    struct CreateFixture {
+        // Field order keeps the directory alive until the process is reaped.
+        control: CodexCreateControl,
+        root: tempfile::TempDir,
+    }
+
     fn fake_create_control(
-        slow_start: bool,
-        timeout: Duration,
-    ) -> (CodexCreateControl, tempfile::TempDir) {
+        barrier: Option<&super::super::connection::test_fixture::RpcBarrier>,
+    ) -> CreateFixture {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let cwd = root.path().join("project");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&cwd).unwrap();
-        let executable = root.path().join("fake-codex");
-        let delay = if slow_start { "time.sleep(1)" } else { "pass" };
+        let prelude = barrier
+            .map(|barrier| barrier.python_prelude())
+            .unwrap_or_default();
+        let thread_start = if barrier.is_some() {
+            "barrier.sendall((json.dumps(r)+'\\n').encode()); assert barrier.recv(1)==b'R'; sys.exit(0)"
+        } else {
+            "result={'thread':{'id':'native-thread'}}"
+        };
+        // Python reads this closed file as data; only the stable interpreter
+        // is executed, so concurrent fixture setup cannot produce ETXTBSY.
         fs::write(
-            &executable,
+            cwd.join("app-server"),
             format!(
-                "#!/usr/bin/python3\nimport json, os, sys, time\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n m=r['method']\n with open(os.path.join(os.environ['CODEX_HOME'],'methods'),'a') as f: f.write(m+'\\n')\n if m == 'initialize': result={{'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}}\n elif m == 'thread/start': {delay}; result={{'thread':{{'id':'native-thread'}}}}\n else: result={{}}\n print(json.dumps({{'id':r['id'],'result':result}}),flush=True)\n"
+                "{prelude}import json, os, sys\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n m=r['method']\n with open(os.path.join(os.environ['CODEX_HOME'],'methods'),'a') as f: f.write(m+'\\n')\n if m == 'initialize': result={{'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}}\n elif m == 'thread/start': {thread_start}\n else: result={{}}\n print(json.dumps({{'id':r['id'],'result':result}}),flush=True)\n"
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        ).unwrap();
         let instance = InstanceRef {
             node: NodeRef("codex-create-test-node".into()),
             instance_id: format!("codex-create-test-{}", NEXT.fetch_add(1, Ordering::Relaxed)),
@@ -529,21 +640,22 @@ mod tests {
         let control = CodexCreateControl::open(
             CodexInstance {
                 instance_id: instance.instance_id.clone(),
-                executable,
+                executable: PathBuf::from("/usr/bin/python3"),
                 code_home: home,
                 cwd,
                 socket_path: None,
             },
             instance,
-            timeout,
+            Duration::from_secs(2),
         )
         .unwrap();
-        (control, root)
+        CreateFixture { control, root }
     }
 
     #[tokio::test]
     async fn invalid_key_is_definitely_not_sent_by_both_ports() {
-        let (control, root) = fake_create_control(false, Duration::from_secs(2));
+        let fixture = fake_create_control(None);
+        let control = &fixture.control;
         assert!(matches!(
             control.create_once("", "specification").await,
             NativeCreateOutcome::DefinitelyNotSent { .. }
@@ -551,21 +663,20 @@ mod tests {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert!(matches!(
             crate::application::scoped_stop::BoundedFreshRootCreate::create_root_bounded(
-                &control,
+                control,
                 "",
                 "specification"
             ),
             Err(SubmitError::DefinitelyNotSent { .. })
         ));
-        let methods = fs::read_to_string(root.path().join("home/methods")).unwrap();
+        let methods = fs::read_to_string(fixture.root.path().join("home/methods")).unwrap();
         assert_eq!(methods.lines().collect::<Vec<_>>(), ["initialize"]);
-        drop(control);
-        drop(root);
     }
 
     #[tokio::test]
     async fn confirms_exact_native_thread_and_request_binding() {
-        let (control, root) = fake_create_control(false, Duration::from_secs(2));
+        let fixture = fake_create_control(None);
+        let control = &fixture.control;
         let expected_instance = control.instance().clone();
         let outcome = control.create_once("create-key-1", "specification").await;
         assert!(matches!(
@@ -579,26 +690,30 @@ mod tests {
                 && instance == expected_instance
                 && native_session_id == "native-thread"
         ));
-        let methods = fs::read_to_string(root.path().join("home/methods")).unwrap();
+        let methods = fs::read_to_string(fixture.root.path().join("home/methods")).unwrap();
         assert_eq!(
             methods.lines().collect::<Vec<_>>(),
             ["initialize", "thread/start"]
         );
-        drop(control);
-        drop(root);
     }
 
     #[tokio::test]
-    async fn timeout_is_unknown_and_thread_start_is_not_repeated() {
-        let (control, root) = fake_create_control(true, Duration::from_millis(100));
-        let outcome = control.create_once("create-key-2", "specification").await;
+    async fn disconnect_after_send_is_unknown_and_thread_start_is_not_repeated() {
+        let barrier = super::super::connection::test_fixture::RpcBarrier::new();
+        let fixture = fake_create_control(Some(&barrier));
+        let worker = barrier.accept().release_in_background();
+        let outcome = fixture
+            .control
+            .create_once("create-key-2", "specification")
+            .await;
+        let observed = worker.finish();
+        assert_eq!(observed["method"], "thread/start");
+        assert_eq!(observed["id"], 2);
         assert!(matches!(outcome, NativeCreateOutcome::Unknown));
-        let methods = fs::read_to_string(root.path().join("home/methods")).unwrap();
+        let methods = fs::read_to_string(fixture.root.path().join("home/methods")).unwrap();
         assert_eq!(
             methods.lines().collect::<Vec<_>>(),
             ["initialize", "thread/start"]
         );
-        drop(control);
-        drop(root);
     }
 }
