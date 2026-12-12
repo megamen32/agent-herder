@@ -80,6 +80,102 @@ fn target(id: &str) -> SessionAddress {
 }
 
 #[test]
+fn concurrent_owner_initialization_waits_for_shared_registry_lock() {
+    use std::{
+        fs::OpenOptions,
+        os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    let (root, authority) = fixture();
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.path().join("delivery-bindings.init.lock"))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+
+    let barrier = Arc::new(Barrier::new(5));
+    let (send, receive) = mpsc::channel();
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            let barrier = barrier.clone();
+            let authority = authority.clone();
+            let send = send.clone();
+            thread::spawn(move || {
+                barrier.wait();
+                send.send(DeliveryKeyRegistry::new(authority)).unwrap();
+            })
+        })
+        .collect();
+    drop(send);
+    barrier.wait();
+    let early = receive.recv_timeout(Duration::from_millis(200));
+    drop(lock); // normal initialization releases the same file descriptor
+    let mut results = Vec::new();
+    if let Ok(result) = early {
+        results.push(result);
+    }
+    while results.len() < workers.len() {
+        results.push(
+            receive
+                .recv_timeout(Duration::from_secs(8))
+                .expect("owner init must be bounded"),
+        );
+    }
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    assert!(
+        results.into_iter().all(|result| result.is_ok()),
+        "temporary contention must not permanently disable an owner adapter"
+    );
+    let store = DeliveryKeyRegistry::new(authority).unwrap();
+    assert!(
+        store
+            .lookup("alice", "session:A", &target("A"), &key())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn stuck_initialization_lock_times_out_without_allocating_or_replacing_registry() {
+    use std::{
+        fs::OpenOptions,
+        os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+        time::{Duration, Instant},
+    };
+
+    let (root, authority) = fixture();
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.path().join("delivery-bindings.init.lock"))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let start = Instant::now();
+    let error = DeliveryKeyRegistry::new(authority.clone()).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(start.elapsed() >= Duration::from_secs(3));
+    assert!(!root.path().join("delivery-bindings").exists());
+    assert!(!root.path().join("delivery-bindings.json").exists());
+    drop(lock);
+    assert!(DeliveryKeyRegistry::new(authority).is_ok());
+}
+
+#[test]
 fn canonical_key_is_principal_wide_durable_and_bound_to_target_and_payload() {
     let (_root, authority) = fixture();
     let one = DeliveryKeyRegistry::new(authority.clone()).unwrap();
