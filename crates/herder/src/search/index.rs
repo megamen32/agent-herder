@@ -847,6 +847,7 @@ mod tests {
         assert_eq!(page.hits[0].session, own);
         assert_eq!(page.next_offset, None);
         assert_eq!(page.coverage, super::SearchCoverage::Complete);
+        let snapshot_before = saved_snapshot(&connection, &own);
         assert_eq!(
             super::update_session(
                 &mut connection,
@@ -856,8 +857,19 @@ mod tests {
                 false,
             )
             .unwrap(),
-            IndexOutcome::Unchanged
+            IndexOutcome::Skipped
         );
+        assert_eq!(saved_snapshot(&connection, &own), snapshot_before);
+        let retained_page = super::search_page(
+            &connection,
+            "alpha beta",
+            &[own.clone()],
+            true,
+            0,
+            NonZeroUsize::new(1).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(retained_page, page);
         assert_eq!(
             connection
                 .query_row("SELECT count(*) FROM session_search_messages", [], |row| {

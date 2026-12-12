@@ -704,9 +704,24 @@ async fn rust_owner_stop_selects_confirmed_receipt_and_deduplicates_interrupt() 
         catalog::Request::Stop(catalog::Stop::Stop {
             session_ref: "issued".into(),
             request_key: "stop-key".into(),
+            expected_delivery_key: None,
         })
     };
-    let first = app.call(&identity(), request()).await.unwrap();
+    // A workflow stop with an unknown exact delivery must not fall back
+    // to the most recent receipt in the same session.
+    let mismatched = app.call(&identity(), catalog::Request::Stop(catalog::Stop::Stop {
+        session_ref: "issued".into(),
+        request_key: "workflow-stop".into(),
+        expected_delivery_key: Some("not-the-owned-delivery".into()),
+    })).await.unwrap();
+    assert_eq!(mismatched.structured_content.as_ref().unwrap()["native_interrupt"],
+        "required_or_reconcile");
+    assert_eq!(interrupt.calls.load(Ordering::SeqCst), 0);
+    let first = app.call(&identity(), catalog::Request::Stop(catalog::Stop::Stop {
+        session_ref: "issued".into(),
+        request_key: "workflow-stop".into(),
+        expected_delivery_key: Some("k".into()),
+    })).await.unwrap();
     assert_eq!(
         first.structured_content.as_ref().unwrap()["native_interrupt"],
         "acknowledged"

@@ -243,6 +243,38 @@ intended. Legacy runs without native work retain the existing resume behavior.
 The artifact and resume entry points check the same owner, instance and current
 native policy as status and cancellation.
 
+If an external call (MCP, deliver, callback, git or Herder) may have executed
+before its reply became durable, the workflow stops rather than replaying
+that effect. Resume without independent evidence returns
+`workflow_resume_requires_reconciliation`. After the run is Failed and the
+original call's successful result has been independently verified, an
+authorized operator can use same-source resume with its saved
+`metadata.external_reconciliation` binding:
+
+```json
+{
+  "run_id": "<original-run-id>",
+  "source": "same",
+  "reconciliation": {
+    "key": "<saved-call-key>",
+    "revision": 1,
+    "call_hash": "<saved-call-hash>",
+    "value": "<independently-verified-success-result>",
+    "evidence": "<reference-to-the-independent-confirmation>"
+  }
+}
+```
+
+This attests a result; it does not call the external tool again. The original
+run, journal revision, completion order and all prior causal decisions are
+retained. The attestation is durably audited with the caller principal. A
+mismatched or missing binding, missing evidence, changed source, or explicit
+rerun is rejected. This recovery path accepts verified success only; do not
+supply an invented result for an ambiguous or unsuccessful effect. A legacy
+record lacking exact call evidence remains blocked. Subsequent resumes of a
+reconciled run cannot discard its recorded effects by changing source or
+rerunning steps.
+
 The existing `workflow_run` contract reuses a run when the workflow name,
 original argument representation and original `limits.cpu_ms` are unchanged.
 Retry the same request payload, including any `args.requestId`: do not convert

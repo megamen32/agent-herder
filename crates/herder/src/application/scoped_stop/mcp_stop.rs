@@ -103,6 +103,7 @@ impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
             let catalog::Request::Stop(catalog::Stop::Stop {
                 session_ref,
                 request_key,
+                expected_delivery_key,
             }) = request
             else {
                 return None;
@@ -123,6 +124,9 @@ impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
             if request_key.is_empty()
                 || request_key.len() > 4096
                 || request_key.chars().any(char::is_control)
+                || expected_delivery_key.as_ref().is_some_and(|key| {
+                    key.is_empty() || key.len() > 4096 || key.chars().any(char::is_control)
+                })
             {
                 return Some(CallToolResult::structured_error(
                     json!({"code":"invalid_request","effect":"none"}),
@@ -144,6 +148,7 @@ impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
                     &self.instance,
                     &now,
                     browser.map(|control| (control, request_key.as_str())),
+                    expected_delivery_key.as_deref(),
                 )
             };
             let result = match &self.control {
@@ -156,7 +161,8 @@ impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
                         &self.grants,
                         &session,
                         &self.instance,
-                        &request_key,
+                        expected_delivery_key.as_deref().unwrap_or(&request_key),
+                        expected_delivery_key.is_some(),
                     ) {
                         Ok(Some(binding)) => Some(binding),
                         Ok(None) => None,
@@ -232,6 +238,7 @@ impl ScopedAuthority {
         instance: &InstanceRef,
         now: &str,
         browser: Option<(&dyn BrowserInputInterrupt, &str)>,
+        expected_delivery_key: Option<&str>,
     ) -> Result<InterruptDisposition, GateError> {
         identity
             .authorize(
@@ -280,6 +287,7 @@ impl ScopedAuthority {
                 &principal.id.0,
                 request_key,
                 now,
+                expected_delivery_key,
             )?;
             // Commit both the hold and the interrupt fence before the one AHAP call.
             // The pinned gate stays held across native I/O and its durable outcome.
