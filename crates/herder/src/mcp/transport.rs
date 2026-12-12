@@ -560,6 +560,8 @@ impl NativeServer {
                     | catalog::Workflow::Get { .. }
                     | catalog::Workflow::List { .. }
                     | catalog::Workflow::Status { .. }
+                    | catalog::Workflow::Resume { .. }
+                    | catalog::Workflow::Artifact { .. }
                     | catalog::Workflow::Cancel { .. }
             ) | catalog::Request::JobGet(_)
                 | catalog::Request::JobList(_)

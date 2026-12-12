@@ -5,6 +5,13 @@ use super::{
     protocol::RpcError,
     valid_route,
 };
+use crate::{
+    adapters::chatgpt::{
+        answer_ready::{HintAction, HintPhase, hint_lifecycle},
+        answer_ready_edge::OwnedHint,
+    },
+    application::browser_chat_parent::Lease,
+};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use tokio::time::{Duration, Instant, sleep, timeout_at};
@@ -293,18 +300,46 @@ fn stored_error(error: std::io::Error) -> RpcError {
     }
 }
 
-enum AnswerReadyState {
-    Unavailable,
-    Ready(Option<u64>),
+#[derive(PartialEq, Eq)]
+struct AnswerReadyBinding {
+    lease: Lease,
+    conversation: String,
+    target: String,
 }
 
-/// One persistent read connection and at most one additional write connection.
+struct AnswerReadyState {
+    binding: AnswerReadyBinding,
+    cursor: u64,
+    state: Value,
+    unavailable: bool,
+    active: Option<OwnedHint>,
+    // These pages cannot release their lease while an observation is unresolved.
+    retired: Vec<Page>,
+}
+
+impl AnswerReadyState {
+    fn phase(&self) -> HintPhase {
+        self.active.as_ref().map_or_else(
+            || {
+                if self.unavailable {
+                    HintPhase::Unavailable
+                } else {
+                    HintPhase::Empty
+                }
+            },
+            OwnedHint::phase,
+        )
+    }
+}
+
+/// One persistent read connection and at most one active write connection.
+/// Retired hint targets remain owned until their cleanup receipt is confirmed.
 /// Created conversations retain their native route in the existing draft store.
 pub(super) struct Sessions {
     anchor: Page,
     writer: Option<(String, Page)>,
     drafts: DraftStore,
-    answer_ready: Option<(String, AnswerReadyState)>,
+    answer_ready: Option<AnswerReadyState>,
 }
 
 impl Sessions {
@@ -352,8 +387,64 @@ impl Sessions {
 
     async fn release_writer(&mut self) {
         if let Some((_, page)) = self.writer.take() {
+            if let Some(hint) = &mut self.answer_ready
+                && hint.binding.target == page.target()
+                && let Some(active) = &hint.active
+            {
+                active.stop();
+                hint.retired.push(page);
+            } else {
+                page.release().await;
+            }
+        }
+    }
+
+    /// Only explicit shutdown may wait for an unfinished optional observation.
+    /// A failed cleanup receipt keeps the Sessions record and its leases intact.
+    pub(super) async fn prepare_close(&mut self) -> Result<(), RpcError> {
+        if let Some(hint) = &mut self.answer_ready
+            && let Some(active) = &mut hint.active
+        {
+            active.settle().await;
+            if active.receipt().is_none() {
+                return Err(RpcError::Unavailable);
+            }
+        }
+        self.consume_hint(false).await;
+        Ok(())
+    }
+
+    async fn consume_hint(&mut self, disable: bool) {
+        let Some(hint) = &mut self.answer_ready else {
+            return;
+        };
+        let Some(receipt) = hint.active.as_ref().and_then(OwnedHint::receipt).cloned() else {
+            return;
+        };
+        hint.cursor = receipt.cursor;
+        hint.state = receipt.state;
+        hint.unavailable = disable;
+        hint.active = None;
+        let retired = std::mem::take(&mut hint.retired);
+        for page in retired {
             page.release().await;
         }
+    }
+
+    fn answer_binding(&mut self, config: &Config, id: &str) -> Option<AnswerReadyBinding> {
+        if config.provider != Provider::ChatGpt || config.bezbrowser.is_none() {
+            return None;
+        }
+        let page = match &mut self.writer {
+            Some((route, page)) if route == id => page,
+            _ => &mut self.anchor,
+        };
+        let lease = page.owned_hint_lease(std::time::Instant::now())?;
+        Some(AnswerReadyBinding {
+            lease,
+            conversation: id.to_owned(),
+            target: page.target().to_owned(),
+        })
     }
 
     pub(super) async fn create(&mut self, config: &Config, title: &str) -> Result<Value, RpcError> {
@@ -405,96 +496,73 @@ impl Sessions {
         id: &str,
         target: Option<&str>,
     ) -> Result<BrowserActivity, RpcError> {
+        // Native state remains authoritative and does not wait behind an
+        // optional observer on this sequential AHAP connection.
         let status = self.read_activity(config, id, target).await?;
-        if status != BrowserActivity::Busy || config.provider != Provider::ChatGpt {
-            return Ok(status);
+        let binding = self.answer_binding(config, id);
+        if let Some(hint) = &mut self.answer_ready
+            && let Some(active) = &mut hint.active
+        {
+            active.refresh(false).await;
         }
-        let (Some(mcp), Some(browser_id)) = (&config.bezbrowser, &config.browser_id) else {
-            return Ok(status);
-        };
-        if self
+        let same = self
             .answer_ready
             .as_ref()
-            .is_none_or(|(id, _)| id != browser_id)
-        {
-            let mcp = mcp.clone();
-            let key = browser_id.clone();
-            let ensure_id = browser_id.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                crate::adapters::chatgpt::answer_ready_edge::ensure_script(mcp.as_ref(), &ensure_id)
-            })
-            .await;
-            let ready = matches!(
-                result,
-                Ok(Ok(
-                    crate::adapters::chatgpt::answer_ready_edge::Ensure::Ready
-                ))
-            );
-            if !ready {
-                eprintln!("ChatGPT answer-ready unavailable: {result:?}");
-            }
-            self.answer_ready = Some((
-                key,
-                if ready {
-                    AnswerReadyState::Ready(None)
-                } else {
-                    AnswerReadyState::Unavailable
-                },
-            ));
-            if !ready {
-                return Ok(status);
-            }
-        }
-        if matches!(self.answer_ready, Some((_, AnswerReadyState::Unavailable))) {
-            return Ok(status);
-        }
-        if matches!(self.answer_ready, Some((_, AnswerReadyState::Ready(None)))) {
-            // Start at the current end of the event stream, not old answers.
-            let mcp = config.bezbrowser.as_ref().unwrap().clone();
-            let initial_id = browser_id.clone();
-            let initial = tokio::task::spawn_blocking(move || {
-                crate::adapters::chatgpt::answer_ready_edge::poll_events(
-                    mcp.as_ref(),
-                    &initial_id,
-                    0,
-                    0,
-                )
-            })
-            .await;
-            match initial {
-                Ok(Ok((_, cursor))) => {
-                    self.answer_ready.as_mut().unwrap().1 = AnswerReadyState::Ready(Some(cursor))
+            .is_some_and(|hint| binding.as_ref() == Some(&hint.binding));
+        let phase = self
+            .answer_ready
+            .as_ref()
+            .map_or(HintPhase::Empty, AnswerReadyState::phase);
+        match hint_lifecycle(
+            phase,
+            binding.is_some(),
+            status == BrowserActivity::Busy,
+            same,
+        ) {
+            HintAction::Start => {
+                let (Some(binding), Some(mcp)) = (binding, config.bezbrowser.clone()) else {
+                    return Ok(status);
+                };
+                if !same {
+                    self.answer_ready = Some(AnswerReadyState {
+                        binding,
+                        cursor: 0,
+                        state: Value::Null,
+                        unavailable: false,
+                        active: None,
+                        retired: Vec::new(),
+                    });
                 }
-                error => {
-                    eprintln!("ChatGPT answer-ready initial poll failed: {error:?}");
+                if let Some(hint) = &mut self.answer_ready {
+                    hint.active = Some(OwnedHint::start(
+                        mcp,
+                        hint.binding.lease.clone(),
+                        id.to_owned(),
+                        hint.cursor,
+                        hint.state.clone(),
+                    ));
+                }
+            }
+            HintAction::Stop => {
+                if let Some(active) = self
+                    .answer_ready
+                    .as_ref()
+                    .and_then(|hint| hint.active.as_ref())
+                {
+                    active.stop();
+                }
+            }
+            HintAction::Consume { recheck, disable } => {
+                self.consume_hint(disable).await;
+                if recheck {
+                    // A hint only asks for a fresh authoritative read. It never
+                    // supplies Idle, text, completion or a cancellation result.
                     return self.read_activity(config, id, target).await;
                 }
             }
+            HintAction::Keep | HintAction::FallBack | HintAction::Retain => {}
         }
-        let Some((_, AnswerReadyState::Ready(Some(cursor)))) = self.answer_ready.as_ref() else {
-            return Ok(status);
-        };
-        let cursor = *cursor;
-        let mcp = mcp.clone();
-        let browser_id = browser_id.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            crate::adapters::chatgpt::answer_ready_edge::poll_events(
-                mcp.as_ref(),
-                &browser_id,
-                cursor,
-                15000,
-            )
-        })
-        .await;
-        match result {
-            Ok(Ok((events, next))) => {
-                let _hint =
-                    crate::adapters::chatgpt::answer_ready::completion_for(&events, id, cursor);
-                self.answer_ready.as_mut().unwrap().1 = AnswerReadyState::Ready(Some(next));
-            }
-            error => eprintln!("ChatGPT answer-ready poll failed: {error:?}"),
-        }
-        self.read_activity(config, id, target).await
+        Ok(status)
     }
 
     async fn read_activity(
@@ -913,6 +981,12 @@ impl Sessions {
         let Some((remote, saved_target)) = self.bound_route(config.provider, id)? else {
             return Ok(false);
         };
+        if let Some(hint) = &self.answer_ready
+            && hint.binding.conversation == remote
+            && let Some(active) = &hint.active
+        {
+            active.stop();
+        }
         if let Some((route, page)) = &mut self.writer
             && route == &remote
         {
@@ -1259,32 +1333,51 @@ mod tests {
         calls: Mutex<Vec<(String, Value)>>,
         activities: Mutex<std::collections::VecDeque<&'static str>>,
         available: bool,
-        poll_error: bool,
+        matched: bool,
+    }
+
+    fn hint_options(expression: &str, operation: &str) -> Value {
+        let marker = format!(").{operation}(");
+        serde_json::from_str(
+            expression
+                .rsplit_once(&marker)
+                .unwrap()
+                .1
+                .strip_suffix(')')
+                .unwrap(),
+        )
+        .unwrap()
     }
 
     impl BrowserMcp for ActivityBrowser {
         fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
-            let mut calls = self.calls.lock().unwrap();
-            calls.push((tool.into(), args.clone()));
+            self.calls.lock().unwrap().push((tool.into(), args.clone()));
             match tool {
                 "browser_tabs" if args["action"] == "create" => {
                     Ok(json!({"tab":{"tabId":1},"lease":{"leaseId":"lease-1"}}))
                 }
+                "browser_tabs" | "browser_tab_release" => Ok(Value::Null),
                 "browser_tab_claim" => Ok(json!({"lease":{"leaseId":"lease-2"}})),
-                "browser_status" => Ok(
-                    json!({"browsers":[{"browserId":"fixture", "userScripts": if self.available {"available"} else {"unavailable"}}]}),
-                ),
-                "browser_script_save" => Ok(json!({})),
-                "browser_script_events" if self.poll_error && args["waitMs"] != 0 => {
-                    Err(ParentSinkError::unknown("poll_failed"))
-                }
-                "browser_script_events" if args["waitMs"] != 0 && args["since"] == 10 => Ok(
-                    json!({"next":11,"events":[{"seq":11,"script":"herder-chatgpt-answer-ready","name":"answer-ready","data":{"conversationId":TEST_REMOTE,"ts":1}}]}),
-                ),
-                "browser_script_events" => Ok(json!({"next": 10, "events": []})),
                 "browser_cdp" if args["method"] == "Runtime.evaluate" => {
                     let expression = args["params"]["expression"].as_str().unwrap();
-                    let value = if expression.contains("herder.chatgpt.activity") {
+                    let value = if expression.contains("herder.answer_ready.probe") {
+                        json!({"clockMs":1000,"documentId":"fixture-document",
+                            "origin":"https://chatgpt.com","route":if self.available {Some(TEST_REMOTE)} else {None}})
+                    } else if expression.contains("herder.answer_ready.observe") {
+                        assert_eq!(args["browserId"], "fixture");
+                        assert_eq!(args["tabId"], 1);
+                        assert_eq!(args["leaseId"], "lease-1");
+                        let options = hint_options(expression, "observe");
+                        let events = if self.matched {
+                            json!([{"seq":1,"script":"herder-chatgpt-answer-ready","name":"answer-ready",
+                                "data":{"conversationId":TEST_REMOTE,"messageId":"assistant-1","ts":1}}])
+                        } else {
+                            json!([])
+                        };
+                        json!({"owner":options["owner"],"documentId":options["documentId"],
+                            "deadlineMs":options["deadlineMs"],"available":true,"cleaned":true,
+                            "next":1,"events":events,"state":null})
+                    } else if expression.contains("herder.chatgpt.activity") {
                         let activity = self.activities.lock().unwrap().pop_front().unwrap();
                         json!({"origin":"https://chatgpt.com", "scope":"a".repeat(64), "value":{"id":TEST_REMOTE,"activity":activity}})
                     } else {
@@ -1300,7 +1393,7 @@ mod tests {
 
     async fn activity_fixture(
         available: bool,
-        poll_error: bool,
+        matched: bool,
         activities: &[&'static str],
     ) -> (Vec<BrowserActivity>, Vec<(String, Value)>) {
         let home = tempfile::tempdir().unwrap();
@@ -1308,7 +1401,7 @@ mod tests {
             calls: Mutex::new(vec![]),
             activities: Mutex::new(activities.iter().copied().collect()),
             available,
-            poll_error,
+            matched,
         });
         let config = Config {
             provider: Provider::ChatGpt,
@@ -1330,48 +1423,66 @@ mod tests {
             cwd: home.path().into(),
         };
         let mut sessions = Sessions::open(&config).await.unwrap();
-        let mut result = vec![sessions.activity(&config, TEST_REMOTE, None).await.unwrap()];
-        if !browser.activities.lock().unwrap().is_empty() {
+        let mut result = Vec::new();
+        while !browser.activities.lock().unwrap().is_empty() {
             result.push(sessions.activity(&config, TEST_REMOTE, None).await.unwrap());
+            // The test waits for its fake receipt; the public get/cancel path
+            // must never wait for an unfinished hint (covered in protocol.rs).
+            if let Some(hint) = &mut sessions.answer_ready
+                && let Some(active) = &mut hint.active
+            {
+                active.refresh(true).await;
+            }
         }
+        sessions.prepare_close().await.unwrap();
+        sessions.close().await;
         let calls = browser.calls.lock().unwrap().clone();
         (result, calls)
     }
 
     #[tokio::test]
-    async fn answer_ready_activity_falls_back_and_caches_script() {
-        let (values, calls) =
-            activity_fixture(true, false, &["busy", "idle", "busy", "busy"]).await;
-        assert_eq!(values, [BrowserActivity::Idle, BrowserActivity::Busy]);
-        assert_eq!(
-            calls
-                .iter()
-                .filter(|(tool, _)| tool == "browser_script_save")
-                .count(),
-            1
-        );
-        let waits: Vec<_> = calls
-            .iter()
-            .filter(|(tool, _)| tool == "browser_script_events")
-            .map(|(_, args)| args["waitMs"].as_u64().unwrap())
-            .collect();
-        assert_eq!(waits, [0, 15000, 15000]);
-        let (values, calls) = activity_fixture(false, false, &["busy", "busy"]).await;
-        assert_eq!(values, [BrowserActivity::Busy, BrowserActivity::Busy]);
+    async fn owned_answer_hint_rechecks_native_state_and_unavailable_is_cached() {
+        let (values, calls) = activity_fixture(true, true, &["busy", "busy", "idle"]).await;
+        assert_eq!(values, [BrowserActivity::Busy, BrowserActivity::Idle]);
         assert!(
             !calls
                 .iter()
-                .any(|(tool, _)| tool == "browser_script_events")
+                .any(|(tool, _)| tool.starts_with("browser_script_"))
         );
-        assert_eq!(
+        let probes = |calls: &[(String, Value)]| {
             calls
                 .iter()
-                .filter(|(tool, _)| tool == "browser_status")
-                .count(),
-            1
+                .filter(|(_, args)| {
+                    args["params"]["expression"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("herder.answer_ready.probe"))
+                })
+                .count()
+        };
+        assert_eq!(probes(&calls), 1);
+
+        let (values, calls) = activity_fixture(false, false, &["busy", "busy", "busy"]).await;
+        assert_eq!(
+            values,
+            [
+                BrowserActivity::Busy,
+                BrowserActivity::Busy,
+                BrowserActivity::Busy
+            ]
         );
-        let (values, _) = activity_fixture(true, true, &["busy", "idle"]).await;
-        assert_eq!(values, [BrowserActivity::Idle]);
+        assert_eq!(probes(&calls), 1, "cache the unavailable bound target");
+        assert!(!calls.iter().any(|(_, args)| {
+            args["params"]["expression"]
+                .as_str()
+                .is_some_and(|s| s.contains("herder.answer_ready.observe"))
+        }));
+
+        let (values, _) = activity_fixture(true, false, &["busy", "busy"]).await;
+        assert_eq!(
+            values,
+            [BrowserActivity::Busy, BrowserActivity::Busy],
+            "an empty hint cannot manufacture Idle or an extra native read"
+        );
     }
 
     #[derive(Default)]

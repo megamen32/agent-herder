@@ -1,65 +1,89 @@
 use super::*;
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf, time::SystemTime};
+use std::{fs, time::Instant};
 
-struct Home(PathBuf);
-impl Drop for Home {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+struct ReceiptBarrier {
+    listener: std::net::TcpListener,
+}
+
+impl ReceiptBarrier {
+    fn new(home: &std::path::Path) -> Self {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        fs::write(
+            home.join("barrier-port"),
+            listener.local_addr().unwrap().port().to_string(),
+        )
+        .unwrap();
+        Self { listener }
+    }
+
+    fn release_after_observation(&self, case: &str, cursor: Option<&str>) {
+        use std::{
+            io::{self, BufRead, BufReader, Write},
+            os::fd::AsRawFd,
+        };
+        // This watchdog bounds fixture failure. The completed observation,
+        // rather than elapsed fixture sleep, is what releases the held reply.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut peer = loop {
+            match self.listener.accept() {
+                Ok((peer, _)) => break peer,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("receipt barrier accept failed: {error}"),
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "{case}: fixture never reached the receipt barrier"
+            );
+            let mut fd = libc::pollfd {
+                fd: self.listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe {
+                libc::poll(
+                    &mut fd,
+                    1,
+                    remaining.as_millis().clamp(1, i32::MAX as u128) as i32,
+                )
+            };
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}");
+            }
+        };
+        // Accepted sockets may inherit the listener's mode on Darwin.
+        peer.set_nonblocking(false).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        peer.set_write_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        let mut ready = String::new();
+        BufReader::new(&peer).read_line(&mut ready).unwrap();
+        let observed: Value = serde_json::from_str(&ready).unwrap();
+        assert_eq!(observed["case"], case);
+        assert_eq!(observed["method"], "thread/turns/list");
+        assert_eq!(observed["cursor"], json!(cursor));
+        if let Err(error) = peer.write_all(b"R") {
+            // A timed-out reader may already have retired its own fixture
+            // process. Closing that peer is also a completed cancellation.
+            assert!(
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::NotConnected
+                ),
+                "{case}: releasing receipt barrier failed: {error}"
+            );
+        }
     }
 }
 
 #[tokio::test]
 async fn admitted_receipt_reads_only_the_exact_turns_and_keeps_uncertainty() {
-    let stamp = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let home =
-        Home(std::env::temp_dir().join(format!("codex-admitted-{}-{stamp}", std::process::id())));
-    let sessions = home.0.join("sessions");
-    fs::create_dir_all(&sessions).unwrap();
-    fs::write(sessions.join("rollout-thread.jsonl"), json!({"type":"event_msg","payload":{
-        "type":"task_started","turn_id":"manual","turn_attribution":{"turn_id":"manual","turn_trigger":"composer"}
-    }}).to_string()).unwrap();
-    Connection::open(home.0.join("thread_history_1.sqlite"))
-        .unwrap()
-        .execute_batch(
-            "CREATE TABLE thread_turns(thread_id,turn_id,status,rollout_byte_offset);
-         INSERT INTO thread_turns VALUES('thread','manual','failed',0);",
-        )
-        .unwrap();
-    fs::write(home.0.join("app-server"), CODEX_FIXTURE).unwrap();
-    let instance = InstanceRef {
-        node: NodeRef("fixture".into()),
-        instance_id: "instance".into(),
-    };
-    let process = CodexInstance {
-        instance_id: instance.instance_id.clone(),
-        executable: "/usr/bin/python3".into(),
-        code_home: home.0.clone(),
-        cwd: home.0.clone(),
-        socket_path: None,
-    };
-    let timeout = Duration::from_secs(2);
-    let owner = OwnerNativeReader {
-        reopened: Arc::new(NativeReader::open(process.clone(), instance.clone(), timeout).unwrap()),
-        control: Arc::new(Control {
-            reader: Arc::new(Mutex::new(
-                CodexReader::open(process.clone(), timeout).unwrap(),
-            )),
-            create: Arc::new(CodexCreateControl::open(process, instance.clone(), timeout).unwrap()),
-            database: std::path::PathBuf::from(":memory:"),
-        }),
-    };
-    let receipt = NativeReceipt {
-        target: SessionAddress {
-            instance,
-            native_session_id: "thread".into(),
-        },
-        native_id: "receipt".into(),
-    };
     for case in [
         "completed",
         "old-completed",
@@ -90,18 +114,97 @@ async fn admitted_receipt_reads_only_the_exact_turns_and_keeps_uncertainty() {
         "unattributed",
         "deadline",
     ] {
-        fs::write(home.0.join("case"), case).unwrap();
-        fs::write(home.0.join("calls"), "").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let barrier = ReceiptBarrier::new(home.path());
+        let sessions = home.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(sessions.join("rollout-thread.jsonl"), json!({"type":"event_msg","payload":{
+            "type":"task_started","turn_id":"manual","turn_attribution":{"turn_id":"manual","turn_trigger":"composer"}
+        }}).to_string()).unwrap();
+        Connection::open(home.path().join("thread_history_1.sqlite"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE thread_turns(thread_id,turn_id,status,rollout_byte_offset);
+             INSERT INTO thread_turns VALUES('thread','manual','failed',0);",
+            )
+            .unwrap();
+        fs::write(home.path().join("app-server"), CODEX_FIXTURE).unwrap();
+        let instance = InstanceRef {
+            node: NodeRef("fixture".into()),
+            instance_id: "instance".into(),
+        };
+        let process = CodexInstance {
+            instance_id: instance.instance_id.clone(),
+            executable: "/usr/bin/python3".into(),
+            code_home: home.path().to_path_buf(),
+            cwd: home.path().to_path_buf(),
+            socket_path: None,
+        };
+        let timeout = Duration::from_secs(2);
+        let owner = OwnerNativeReader {
+            reopened: Arc::new(
+                NativeReader::open(process.clone(), instance.clone(), timeout).unwrap(),
+            ),
+            control: Arc::new(Control {
+                reader: Arc::new(Mutex::new(
+                    CodexReader::open(process.clone(), timeout).unwrap(),
+                )),
+                create: Arc::new(
+                    CodexCreateControl::open(process, instance.clone(), timeout).unwrap(),
+                ),
+                database: std::path::PathBuf::from(":memory:"),
+            }),
+        };
+        let receipt = NativeReceipt {
+            target: SessionAddress {
+                instance,
+                native_session_id: "thread".into(),
+            },
+            native_id: "receipt".into(),
+        };
+        fs::write(home.path().join("case"), case).unwrap();
+        fs::write(home.path().join("calls"), "").unwrap();
+        if case == "completed" {
+            for wrong_node in [true, false] {
+                let mut foreign = receipt.clone();
+                if wrong_node {
+                    foreign.target.instance.node = NodeRef("foreign-node".into());
+                } else {
+                    foreign.target.instance.instance_id = "foreign-instance".into();
+                }
+                assert!(
+                    owner
+                        .reconcile_admitted_recovery(&foreign, "key")
+                        .await
+                        .is_err()
+                );
+                assert_eq!(fs::read_to_string(home.path().join("calls")).unwrap(), "");
+            }
+        }
         let mut observed = owner.reconcile_admitted_recovery(&receipt, "key").await;
+        if matches!(case, "resume" | "resume-changed" | "deadline") {
+            assert!(
+                matches!(observed, Err(_) | Ok(Observation::Unknown { .. })),
+                "{case}: {observed:?}"
+            );
+            barrier.release_after_observation(
+                case,
+                if case == "deadline" {
+                    None
+                } else {
+                    Some("history-12")
+                },
+            );
+        }
         if matches!(case, "resume" | "resume-changed") {
             assert!(
                 matches!(observed, Err(_) | Ok(Observation::Unknown { .. })),
                 "{case}: {observed:?}"
             );
-            fs::write(home.0.join("calls"), "").unwrap();
+            fs::write(home.path().join("calls"), "").unwrap();
             observed = owner.reconcile_admitted_recovery(&receipt, "key").await;
         }
-        let calls: Vec<Value> = fs::read_to_string(home.0.join("calls"))
+        let calls: Vec<Value> = fs::read_to_string(home.path().join("calls"))
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -113,7 +216,7 @@ async fn admitted_receipt_reads_only_the_exact_turns_and_keeps_uncertainty() {
             "{case}: full thread hydration requested: {calls:?}"
         );
         assert!(
-            !home.0.join("forbidden").exists(),
+            !home.path().join("forbidden").exists(),
             "{case}: unexpected transport request: {calls:?}"
         );
         assert!(
@@ -229,9 +332,15 @@ async fn admitted_receipt_reads_only_the_exact_turns_and_keeps_uncertainty() {
     }
 }
 
-const CODEX_FIXTURE: &str = r#"import json, os, sys, time
+const CODEX_FIXTURE: &str = r#"import json, os, socket, sys
 from pathlib import Path
 home = Path(os.environ['CODEX_HOME'])
+def hold_reply(case, params):
+    with socket.create_connection(('127.0.0.1', int((home/'barrier-port').read_text())), timeout=8) as peer:
+        peer.settimeout(None)
+        peer.sendall((json.dumps(dict(case=case, method='thread/turns/list', cursor=params.get('cursor'))) + '\n').encode())
+        if peer.recv(1) != b'R':
+            raise RuntimeError('receipt test barrier cancelled')
 def turn(id, status, at):
     return dict(id=id, rootTurnId=id, status=status, startedAt=at, completedAt=at+1,
                 itemsView='notLoaded', items=[], error={'codexErrorInfo':{'responseTooManyFailedAttempts':{'httpStatusCode':429}}})
@@ -256,7 +365,7 @@ for line in sys.stdin:
                     continue
                 assert p['sortDirection']=='desc' and p['itemsView']=='notLoaded' and 0 < p['limit'] <= 100
                 cursor = p.get('cursor')
-                if case=='deadline': time.sleep(0.85)
+                if case=='deadline': hold_reply(case, p)
                 if cursor is None:
                     id, status = {'completed':('receipt','completed'), 'pending':('receipt','inProgress'),
                                   'same':('receipt','failed'), 'no-input':('receipt','completed'),
@@ -295,7 +404,7 @@ for line in sys.stdin:
                     pause=home/('paused-'+case)
                     if case.startswith('resume') and n==12 and not pause.exists():
                         pause.touch()
-                        time.sleep(2.1)
+                        hold_reply(case, p)
                     if n == 17: result = dict(data=[turn('receipt','completed',1)],nextCursor='ancient')
                     else: result = dict(data=[turn('intermediate-'+str(n),'completed',1)],nextCursor='history-'+str(n+1))
                 else: raise ValueError('read past exact receipt')
@@ -343,15 +452,14 @@ for line in sys.stdin:
 
 #[test]
 fn workflow_reader_sanitizes_remote_rpc_errors() {
-    let home = Home(std::env::temp_dir().join(format!("workflow-rpc-{}", std::process::id())));
-    fs::create_dir(&home.0).unwrap();
-    fs::write(home.0.join("app-server"), CODEX_FIXTURE).unwrap();
-    fs::write(home.0.join("case"), "workflow-rpc-error").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("app-server"), CODEX_FIXTURE).unwrap();
+    fs::write(home.path().join("case"), "workflow-rpc-error").unwrap();
     let process = CodexInstance {
         instance_id: "workflow-fixture".into(),
         executable: "/usr/bin/python3".into(),
-        code_home: home.0.clone(),
-        cwd: home.0.clone(),
+        code_home: home.path().to_path_buf(),
+        cwd: home.path().to_path_buf(),
         socket_path: None,
     };
     let reader = CodexWorkflowReader {

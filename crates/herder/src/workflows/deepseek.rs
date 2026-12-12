@@ -135,11 +135,7 @@ impl WorkflowApplication {
             application
                 .drive_deepseek(values.0, values.1, values.2, values.3, values.4)
                 .await;
-            application
-                .inflight
-                .lock()
-                .expect("workflow dispatch state is not poisoned")
-                .remove(&inflight_key);
+            application.finish_host_operation(&inflight_key);
         });
     }
 
@@ -355,11 +351,14 @@ impl WorkflowApplication {
             ModelEnvelope::Final { output } => {
                 self.release_deepseek_slot(&id, &call.key);
                 let mut completed = journal;
-                completed.insert(
-                    call.key.clone(),
+                stamp_journal(
+                    &mut completed,
+                    &call,
                     JournalValue::Ok {
                         ok: true,
                         value: output,
+                        rev: 0,
+                        issued_rev: 0,
                     },
                 );
                 self.spawn_advance(id, source, completed);
@@ -431,7 +430,7 @@ impl WorkflowApplication {
                     recover_only: false,
                     instance_ref,
                     name: format!("wf_{}_{}_deepseek", id, call.key.replace(':', "_")),
-                    title: Some(self.child_session_title(id, &call.args)),
+                    title: Some(self.child_session_title(id, &call.key, &call.args)),
                     cwd: host.cwd.clone(),
                     model: None,
                     reasoning_effort: None,
@@ -669,6 +668,7 @@ impl WorkflowApplication {
             key: request_key.unwrap_or(&call.id).to_owned(),
             kind: call.tool.clone(),
             args,
+            issued_rev: 0,
         })
         .await
     }
@@ -889,11 +889,14 @@ impl WorkflowApplication {
     ) {
         self.release_deepseek_slot(id, &call.key);
         let mut failed = journal.clone();
-        failed.insert(
-            call.key.clone(),
+        stamp_journal(
+            &mut failed,
+            call,
             JournalValue::Err {
                 ok: false,
                 error: error.clone(),
+                rev: 0,
+                issued_rev: 0,
             },
         );
         self.spawn_advance(id.to_owned(), source.to_owned(), failed);

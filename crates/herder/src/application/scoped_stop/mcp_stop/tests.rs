@@ -261,6 +261,7 @@ async fn stop<C: BoundedNativeInterrupt + Send + Sync + 'static>(
     let request = catalog::Request::Stop(catalog::Stop::Stop {
         session_ref: "s".into(),
         request_key: key.into(),
+            expected_delivery_key: None,
     });
     app.call(&identity(caller), request)
         .await

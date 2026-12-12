@@ -1,171 +1,411 @@
-use super::answer_ready::{self, AnswerReady, EVENT_NAME, SCRIPT_NAME, SCRIPT_SOURCE};
-use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
+use super::answer_ready::{self, HintPhase, SCRIPT_SOURCE};
+use crate::{
+    adapters::browser::page::cdp_value,
+    application::browser_chat_parent::{BrowserMcp, Lease},
+};
 use serde_json::{Value, json};
+use std::{
+    collections::hash_map::RandomState,
+    hash::BuildHasher,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::task::JoinHandle;
 
-pub fn script_save_args(browser_id: &str) -> Value {
-    json!({"name": SCRIPT_NAME, "code": SCRIPT_SOURCE, "matches": ["https://chatgpt.com/*"], "runAt": "document_idle", "profiles": [browser_id]})
+const BUDGET_MS: u64 = 15_000;
+
+#[derive(Clone)]
+pub(crate) struct HintReceipt {
+    pub available: bool,
+    pub matched: bool,
+    pub cursor: u64,
+    pub state: Value,
 }
 
-pub fn user_scripts_available(status: &Value, browser_id: &str) -> bool {
-    status
-        .get("structuredContent")
-        .unwrap_or(status)
-        .get("browsers")
-        .and_then(Value::as_array)
-        .is_some_and(|browsers| {
-            browsers.iter().any(|browser| {
-                browser.get("browserId").and_then(Value::as_str) == Some(browser_id)
-                    && browser.get("userScripts").and_then(Value::as_str) == Some("available")
-            })
-        })
+enum Outcome {
+    Known(HintReceipt),
+    Unresolved,
 }
 
-pub fn events_args(browser_id: &str, cursor: u64, wait_ms: u64) -> Value {
-    json!({"browserId": browser_id, "script": SCRIPT_NAME, "name": EVENT_NAME, "since": cursor, "waitMs": wait_ms.min(60000), "limit": 100})
+struct Probe {
+    document: String,
+    deadline_ms: u64,
+    not_before: Instant,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Ensure {
-    Ready,
-    Unavailable(&'static str),
-}
-
-pub fn ensure_script(mcp: &dyn BrowserMcp, browser_id: &str) -> Result<Ensure, ParentSinkError> {
-    let status = mcp.call("browser_status", json!({}))?;
-    if !user_scripts_available(&status, browser_id) {
-        return Ok(Ensure::Unavailable("user_scripts_not_available"));
-    }
-    mcp.call("browser_script_save", script_save_args(browser_id))?;
-    Ok(Ensure::Ready)
-}
-
-pub fn poll_events(
-    mcp: &dyn BrowserMcp,
-    browser_id: &str,
+struct Context {
+    mcp: Arc<dyn BrowserMcp + Send + Sync>,
+    lease: Lease,
+    conversation: String,
+    owner: String,
     cursor: u64,
-    wait_ms: u64,
-) -> Result<(Vec<AnswerReady>, u64), ParentSinkError> {
-    let result = mcp.call(
-        "browser_script_events",
-        events_args(browser_id, cursor, wait_ms),
-    )?;
-    let (events, next) = answer_ready::parse_events(&result);
-    let cursor = answer_ready::advance_cursor(cursor, next, &events);
-    Ok((events, cursor))
+    state: Value,
+    cancelled: AtomicBool,
+    cleanup_attempted: AtomicBool,
+    probe: OnceLock<Probe>,
+}
+
+impl Context {
+    fn settled_empty(&self, available: bool) -> Outcome {
+        Outcome::Known(HintReceipt {
+            available,
+            matched: false,
+            cursor: self.cursor,
+            state: self.state.clone(),
+        })
+    }
+
+    fn unavailable(&self) -> Outcome {
+        self.settled_empty(false)
+    }
+
+    fn options(&self, probe: &Probe) -> Value {
+        json!({
+            "owner": self.owner, "conversationId": self.conversation,
+            "documentId": probe.document, "deadlineMs": probe.deadline_ms,
+            "state": self.state,
+        })
+    }
+
+    fn evaluate(&self, operation: &str, options: Value) -> Option<Value> {
+        let expression = format!(
+            "/*herder.answer_ready.{operation}*/\n({SCRIPT_SOURCE}).{operation}({options})"
+        );
+        let mut args = json!({
+            "browserId": self.lease.browser_id, "tabId": self.lease.tab_id,
+            "leaseId": self.lease.lease_id, "method": "Runtime.evaluate",
+            "params": {"expression": expression, "awaitPromise": true, "returnByValue": true},
+            "timeoutMs": if operation == "observe" {20_000} else {10_000},
+        });
+        // Only effectful admissions need a stable request identity. Read-only
+        // inspection must not reuse a cached earlier negative observation.
+        if matches!(operation, "observe" | "stop") {
+            args["requestId"] = json!(format!("{}-{operation}", self.owner));
+        }
+        let value = self.mcp.call("browser_cdp", args).ok()?;
+        cdp_value(value).ok()
+    }
+
+    fn bound(&self, value: &Value, probe: &Probe) -> bool {
+        value["owner"].as_str() == Some(self.owner.as_str())
+            && value["documentId"].as_str() == Some(probe.document.as_str())
+            && value["deadlineMs"].as_u64() == Some(probe.deadline_ms)
+    }
+
+    fn reconcile(&self) -> Outcome {
+        let Some(probe) = self.probe.get() else {
+            // No effectful observer call is admitted before this is recorded.
+            return self.unavailable();
+        };
+        // A timeout may leave a delayed request in flight. Its fixed browser
+        // deadline must elapse before "absent" can prove it cannot install later.
+        std::thread::sleep(probe.not_before.saturating_duration_since(Instant::now()));
+        let operation = if self.cleanup_attempted.swap(true, Ordering::SeqCst) {
+            "inspect"
+        } else {
+            "stop"
+        };
+        match self.evaluate(operation, self.options(probe)) {
+            Some(value) if self.bound(&value, probe) && value["settled"] == true => {
+                self.unavailable()
+            }
+            _ => Outcome::Unresolved,
+        }
+    }
+
+    fn run(&self) -> Outcome {
+        let Some(value) = self.evaluate("probe", Value::Null) else {
+            return self.unavailable();
+        };
+        let Some(clock) = value["clockMs"].as_u64() else {
+            return self.unavailable();
+        };
+        let Some(deadline_ms) = clock
+            .checked_add(BUDGET_MS)
+            .filter(|n| *n <= 9_007_199_254_740_991)
+        else {
+            return self.unavailable();
+        };
+        let Some(document) = value["documentId"].as_str().filter(|s| !s.is_empty()) else {
+            return self.unavailable();
+        };
+        if value["origin"] != "https://chatgpt.com"
+            || value["route"].as_str() != Some(self.conversation.as_str())
+        {
+            return self.unavailable();
+        }
+        // Capture the ownership proof before the first effectful call, including
+        // its panic/unknown path. No later retry extends this deadline.
+        let _ = self.probe.set(Probe {
+            document: document.to_owned(),
+            deadline_ms,
+            not_before: Instant::now() + Duration::from_millis(BUDGET_MS),
+        });
+        let Some(probe) = self.probe.get() else {
+            return self.unavailable();
+        };
+        if self.cancelled.load(Ordering::SeqCst) {
+            return self.settled_empty(true);
+        }
+        if let Some(value) = self.evaluate("observe", self.options(probe))
+            && self.bound(&value, probe)
+            && value["cleaned"] == true
+            && let Some(available) = value["available"].as_bool()
+        {
+            let (events, next) = answer_ready::parse_events(&value);
+            return Outcome::Known(HintReceipt {
+                available,
+                matched: answer_ready::completion_for(&events, &self.conversation, self.cursor)
+                    .is_some(),
+                cursor: answer_ready::advance_cursor(self.cursor, next, &events),
+                state: value.get("state").cloned().unwrap_or(Value::Null),
+            });
+        }
+        self.reconcile()
+    }
+}
+
+/// One owned optional operation. An error is not proof of browser cleanup.
+/// Keep this record and its Page/lease until a bound, settled receipt exists.
+pub(crate) struct OwnedHint {
+    context: Arc<Context>,
+    worker: Option<JoinHandle<Outcome>>,
+    result: Option<Outcome>,
+}
+
+impl OwnedHint {
+    pub(crate) fn start(
+        mcp: Arc<dyn BrowserMcp + Send + Sync>,
+        lease: Lease,
+        conversation: String,
+        cursor: u64,
+        state: Value,
+    ) -> Self {
+        let random = RandomState::new();
+        let owner = format!(
+            "herder-answer-{:016x}{:016x}",
+            random.hash_one((std::process::id(), 0_u8)),
+            random.hash_one((std::process::id(), 1_u8)),
+        );
+        let context = Arc::new(Context {
+            mcp,
+            lease,
+            conversation,
+            owner,
+            cursor,
+            state,
+            cancelled: AtomicBool::new(false),
+            cleanup_attempted: AtomicBool::new(false),
+            probe: OnceLock::new(),
+        });
+        let task_context = context.clone();
+        let worker = tokio::task::spawn_blocking(move || task_context.run());
+        Self {
+            context,
+            worker: Some(worker),
+            result: None,
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        // Never abort a blocking call or pretend a queued cancellation settled
+        // the observer. Its absolute timer remains the execution bound.
+        self.context.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn phase(&self) -> HintPhase {
+        match &self.result {
+            None => HintPhase::Pending,
+            Some(Outcome::Unresolved) => HintPhase::Unresolved,
+            Some(Outcome::Known(receipt)) => HintPhase::Finished {
+                available: receipt.available,
+                matched: receipt.matched,
+            },
+        }
+    }
+
+    pub(crate) fn receipt(&self) -> Option<&HintReceipt> {
+        match &self.result {
+            Some(Outcome::Known(receipt)) => Some(receipt),
+            _ => None,
+        }
+    }
+
+    pub(crate) async fn refresh(&mut self, wait: bool) {
+        let Some(worker) = self.worker.as_mut() else {
+            return;
+        };
+        if !wait && !worker.is_finished() {
+            return;
+        }
+        // Keep the handle in self across await, so cancelled shutdown/read
+        // futures cannot detach an unfinished owned operation.
+        self.result = Some(match worker.await {
+            Ok(outcome) => outcome,
+            Err(_) if self.context.probe.get().is_none() => self.context.unavailable(),
+            Err(_) => Outcome::Unresolved,
+        });
+        self.worker = None;
+    }
+
+    pub(crate) async fn settle(&mut self) {
+        self.stop();
+        self.refresh(true).await;
+        if matches!(self.result, Some(Outcome::Unresolved)) {
+            let context = self.context.clone();
+            self.worker = Some(tokio::task::spawn_blocking(move || context.reconcile()));
+            self.result = None;
+            self.refresh(true).await;
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
+mod owned_tests {
     use super::*;
-    use serde_json::json;
-    use std::{cell::RefCell, collections::VecDeque};
+    use crate::application::{browser_chat_parent::Lease, completion::ParentSinkError};
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex, OnceLock, atomic::AtomicBool},
+        time::{Duration, Instant},
+    };
 
     struct Fake {
-        calls: RefCell<Vec<(String, Value)>>,
-        responses: RefCell<VecDeque<Result<Value, ParentSinkError>>>,
-    }
-    impl Fake {
-        fn new(responses: Vec<Result<Value, ParentSinkError>>) -> Self {
-            Self {
-                calls: RefCell::new(vec![]),
-                responses: RefCell::new(responses.into()),
-            }
-        }
+        calls: Mutex<Vec<Value>>,
+        replies: Mutex<VecDeque<Value>>,
     }
     impl BrowserMcp for Fake {
         fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
-            self.calls.borrow_mut().push((tool.into(), args));
-            self.responses.borrow_mut().pop_front().unwrap()
+            assert_eq!(tool, "browser_cdp");
+            self.calls.lock().unwrap().push(args);
+            Ok(json!({"result":{"value":self.replies.lock().unwrap().pop_front().unwrap()}}))
         }
     }
 
-    #[test]
-    fn availability_and_args() {
-        let status = json!({"browsers": [{"browserId":"other", "userScripts":"available"}, {"browserId":"b", "userScripts":"available"}]});
-        assert!(user_scripts_available(&status, "b"));
-        assert!(user_scripts_available(
-            &json!({"structuredContent": status}),
-            "b"
-        ));
-        assert!(!user_scripts_available(
-            &json!({"browsers":[{"browserId":"b","userScripts":"unavailable"}]}),
-            "b"
-        ));
-        assert!(!user_scripts_available(&json!(null), "b"));
-        assert_eq!(
-            script_save_args("b"),
-            json!({"name": SCRIPT_NAME, "code": SCRIPT_SOURCE, "matches":["https://chatgpt.com/*"], "runAt":"document_idle", "profiles":["b"]})
-        );
-        assert_eq!(
-            events_args("b", 4, 70000),
-            json!({"browserId":"b", "script":SCRIPT_NAME, "name":EVENT_NAME, "since":4, "waitMs":60000, "limit":100})
-        );
+    fn context(mcp: Arc<dyn BrowserMcp + Send + Sync>) -> Context {
+        Context {
+            mcp,
+            lease: Lease {
+                browser_id: "b".into(),
+                tab_id: 7,
+                lease_id: "owned-lease".into(),
+            },
+            conversation: "c1".into(),
+            owner: "fixture-owner".into(),
+            cursor: 3,
+            state: Value::Null,
+            cancelled: AtomicBool::new(false),
+            cleanup_attempted: AtomicBool::new(false),
+            probe: OnceLock::new(),
+        }
     }
-    #[test]
-    fn ensure_unavailable_does_not_save() {
-        let mcp = Fake::new(vec![Ok(json!({"browsers":[]}))]);
-        assert!(matches!(
-            ensure_script(&mcp, "b").unwrap(),
-            Ensure::Unavailable("user_scripts_not_available")
-        ));
-        assert_eq!(
-            *mcp.calls.borrow(),
-            vec![("browser_status".into(), json!({}))]
-        );
+
+    fn proof() -> Value {
+        json!({"owner":"fixture-owner","documentId":"doc","deadlineMs":15100})
     }
+
     #[test]
-    fn ensure_ready_saves_once() {
-        let mcp = Fake::new(vec![
-            Ok(
-                json!({"structuredContent":{"browsers":[{"browserId":"b","userScripts":"available"}]}}),
-            ),
-            Ok(json!({})),
-        ]);
-        assert!(matches!(ensure_script(&mcp, "b").unwrap(), Ensure::Ready));
-        assert_eq!(
-            *mcp.calls.borrow(),
-            vec![
-                ("browser_status".into(), json!({})),
-                ("browser_script_save".into(), script_save_args("b"))
-            ]
-        );
+    fn owned_cdp_receipt_uses_exact_lease_and_bound_deadline() {
+        let mut receipt = proof();
+        receipt["available"] = json!(true);
+        receipt["cleaned"] = json!(true);
+        receipt["next"] = json!(8);
+        receipt["events"] = json!([{"seq":8,"name":"answer-ready","script":"herder-chatgpt-answer-ready",
+            "data":{"conversationId":"c1","messageId":"m","ts":1}}]);
+        let mcp = Arc::new(Fake {
+            calls: Mutex::new(Vec::new()),
+            replies: Mutex::new(vec![
+                json!({"clockMs":100,"documentId":"doc","origin":"https://chatgpt.com","route":"c1"}),
+                receipt,
+            ].into()),
+        });
+        let context = context(mcp.clone());
+        let Outcome::Known(result) = context.run() else {
+            panic!("owned receipt")
+        };
+        assert!(result.available && result.matched);
+        assert_eq!(result.cursor, 8);
+        let calls = mcp.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        for args in calls.iter() {
+            assert_eq!(args["browserId"], "b");
+            assert_eq!(args["tabId"], 7);
+            assert_eq!(args["leaseId"], "owned-lease");
+            assert_eq!(args["method"], "Runtime.evaluate");
+            assert_eq!(args["params"]["awaitPromise"], true);
+        }
+        assert_eq!(calls[1]["requestId"], "fixture-owner-observe");
+        assert_eq!(context.probe.get().unwrap().deadline_ms, 15100);
     }
+
     #[test]
-    fn poll_parses_and_advances_through_garbage() {
-        let mcp = Fake::new(vec![Ok(
-            json!({"next":9,"events":[null, {}, {"seq":8,"name":EVENT_NAME,"script":SCRIPT_NAME,"data":{"conversationId":"c","messageId":"m","ts":2}}]}),
-        )]);
-        let (events, cursor) = poll_events(&mcp, "b", 4, 1200).unwrap();
-        assert_eq!(
-            events,
-            vec![AnswerReady {
-                seq: 8,
-                conversation_id: "c".into(),
-                message_id: Some("m".into()),
-                ts: 2
-            }]
-        );
-        assert_eq!(cursor, 9);
-        assert_eq!(
-            *mcp.calls.borrow(),
-            vec![("browser_script_events".into(), events_args("b", 4, 1200))]
-        );
-        let mcp = Fake::new(vec![Ok(json!(null))]);
-        assert_eq!(poll_events(&mcp, "b", 4, 0).unwrap(), (vec![], 4));
+    fn cleanup_proof_is_bound_to_owner_document_and_absolute_deadline() {
+        let mcp = Arc::new(Fake {
+            calls: Mutex::new(Vec::new()),
+            replies: Mutex::new(VecDeque::new()),
+        });
+        let context = context(mcp);
+        let probe = Probe {
+            document: "doc".into(),
+            deadline_ms: 15100,
+            not_before: Instant::now(),
+        };
+        for (field, replacement) in [
+            ("owner", json!("foreign")),
+            ("documentId", json!("other")),
+            ("deadlineMs", json!(15101)),
+        ] {
+            let mut value = proof();
+            assert!(context.bound(&value, &probe));
+            value[field] = replacement;
+            assert!(!context.bound(&value, &probe), "{field}");
+        }
+        assert!(!context.bound(&Value::Null, &probe));
     }
+
     #[test]
-    fn errors_propagate() {
-        let mcp = Fake::new(vec![Err(ParentSinkError::unknown("failed"))]);
-        assert_eq!(ensure_script(&mcp, "b").unwrap_err().code, "failed");
-        let mcp = Fake::new(vec![
-            Ok(json!({"browsers":[{"browserId":"b","userScripts":"available"}]})),
-            Err(ParentSinkError::unknown("save_failed")),
-        ]);
-        assert_eq!(ensure_script(&mcp, "b").unwrap_err().code, "save_failed");
-        let mcp = Fake::new(vec![Err(ParentSinkError::unknown("poll_failed"))]);
-        assert_eq!(
-            poll_events(&mcp, "b", 0, 0).unwrap_err().code,
-            "poll_failed"
+    fn an_unknown_cleanup_is_inspected_without_replaying_the_stop() {
+        let mut unknown = proof();
+        unknown["settled"] = json!(false);
+        let mut settled = proof();
+        settled["settled"] = json!(true);
+        let mcp = Arc::new(Fake {
+            calls: Mutex::new(Vec::new()),
+            replies: Mutex::new(vec![unknown, settled].into()),
+        });
+        let context = context(mcp.clone());
+        // The clock is an edge observation; make the deadline already elapsed.
+        assert!(
+            context
+                .probe
+                .set(Probe {
+                    document: "doc".into(),
+                    deadline_ms: 15100,
+                    not_before: Instant::now() - Duration::from_secs(1),
+                })
+                .is_ok()
+        );
+        assert!(matches!(context.reconcile(), Outcome::Unresolved));
+        assert!(matches!(context.reconcile(), Outcome::Known(_)));
+        let calls = mcp.calls.lock().unwrap();
+        assert!(
+            calls[0]["params"]["expression"]
+                .as_str()
+                .unwrap()
+                .contains("herder.answer_ready.stop")
+        );
+        assert!(
+            calls[1]["params"]["expression"]
+                .as_str()
+                .unwrap()
+                .contains("herder.answer_ready.inspect")
+        );
+        assert!(
+            calls[1].get("requestId").is_none(),
+            "read-only proof must be fresh"
         );
     }
 }

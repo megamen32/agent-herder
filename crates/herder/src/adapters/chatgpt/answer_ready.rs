@@ -83,6 +83,208 @@ pub fn decide(
     }
 }
 
+// Optional observations must fit before native lease renewal. The transport is
+// bounded at 30s per call; reserve three calls plus the native 60s renewal window.
+pub fn owned_hint_allowed(created: bool, remaining_ms: u64) -> bool {
+    created && remaining_ms > 180_000
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HintPhase {
+    Empty,
+    Pending,
+    Finished { available: bool, matched: bool },
+    Unavailable,
+    Unresolved,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HintAction {
+    Start,
+    Keep,
+    Stop,
+    Consume { recheck: bool, disable: bool },
+    FallBack,
+    Retain,
+}
+
+pub fn hint_lifecycle(
+    phase: HintPhase,
+    eligible: bool,
+    busy: bool,
+    same_binding: bool,
+) -> HintAction {
+    match phase {
+        HintPhase::Unresolved => HintAction::Retain,
+        HintPhase::Pending if eligible && busy && same_binding => HintAction::Keep,
+        HintPhase::Pending => HintAction::Stop,
+        HintPhase::Finished { available, matched } => HintAction::Consume {
+            recheck: available && matched && eligible && busy && same_binding,
+            disable: !available && same_binding,
+        },
+        HintPhase::Empty if eligible && busy => HintAction::Start,
+        HintPhase::Unavailable if eligible && busy && !same_binding => HintAction::Start,
+        HintPhase::Empty | HintPhase::Unavailable => HintAction::FallBack,
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::{HintAction, HintPhase, hint_lifecycle, owned_hint_allowed};
+
+    #[test]
+    fn owned_hint_requires_created_target_and_lease_reserve() {
+        for (created, remaining, allowed) in [
+            (false, u64::MAX, false),
+            (true, 0, false),
+            (true, 179_999, false),
+            (true, 180_000, false),
+            (true, 180_001, true),
+        ] {
+            assert_eq!(owned_hint_allowed(created, remaining), allowed);
+        }
+    }
+
+    #[test]
+    fn hint_lifecycle_table() {
+        use HintAction::{Consume, FallBack, Keep, Retain, Start, Stop};
+        use HintPhase::{Empty, Finished, Pending, Unavailable, Unresolved};
+        for (name, phase, eligible, busy, same, expected) in [
+            ("start", Empty, true, true, false, Start),
+            ("unowned", Empty, false, true, false, FallBack),
+            ("native idle", Empty, true, false, false, FallBack),
+            ("pending", Pending, true, true, true, Keep),
+            ("changed binding", Pending, true, true, false, Stop),
+            ("lease unavailable", Pending, false, true, true, Stop),
+            ("native completed", Pending, true, false, true, Stop),
+            (
+                "matching hint",
+                Finished {
+                    available: true,
+                    matched: true,
+                },
+                true,
+                true,
+                true,
+                Consume {
+                    recheck: true,
+                    disable: false,
+                },
+            ),
+            (
+                "empty poll",
+                Finished {
+                    available: true,
+                    matched: false,
+                },
+                true,
+                true,
+                true,
+                Consume {
+                    recheck: false,
+                    disable: false,
+                },
+            ),
+            (
+                "stale hint",
+                Finished {
+                    available: true,
+                    matched: true,
+                },
+                true,
+                true,
+                false,
+                Consume {
+                    recheck: false,
+                    disable: false,
+                },
+            ),
+            (
+                "hint does not override idle",
+                Finished {
+                    available: true,
+                    matched: true,
+                },
+                true,
+                false,
+                true,
+                Consume {
+                    recheck: false,
+                    disable: false,
+                },
+            ),
+            (
+                "unavailable",
+                Finished {
+                    available: false,
+                    matched: false,
+                },
+                true,
+                true,
+                true,
+                Consume {
+                    recheck: false,
+                    disable: true,
+                },
+            ),
+            (
+                "old unavailable",
+                Finished {
+                    available: false,
+                    matched: false,
+                },
+                true,
+                true,
+                false,
+                Consume {
+                    recheck: false,
+                    disable: false,
+                },
+            ),
+            (
+                "cached unavailable",
+                Unavailable,
+                true,
+                true,
+                true,
+                FallBack,
+            ),
+            ("new binding retries", Unavailable, true, true, false, Start),
+            ("new but unowned", Unavailable, false, true, false, FallBack),
+            (
+                "unknown cannot restart",
+                Unresolved,
+                true,
+                true,
+                true,
+                Retain,
+            ),
+            (
+                "unknown keeps old ownership",
+                Unresolved,
+                true,
+                true,
+                false,
+                Retain,
+            ),
+            (
+                "unknown not released by idle or lost lease",
+                Unresolved,
+                false,
+                false,
+                false,
+                Retain,
+            ),
+        ] {
+            assert_eq!(
+                hint_lifecycle(phase, eligible, busy, same),
+                expected,
+                "{name}"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
