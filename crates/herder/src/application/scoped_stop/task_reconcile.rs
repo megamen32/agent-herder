@@ -368,20 +368,116 @@ impl<R: NativeSessionReader + Send + Sync + 'static> TaskReconciler for ScopedRe
             .enable_all()
             .build()
         {
-            for attempt in 0..4 {
-                let result = runtime.block_on(self.authority.reconcile_delivery_task(
-                    &identity,
-                    &grants,
-                    &target,
-                    self.reader.as_ref(),
-                ));
-                if !matches!(result, Ok(Reconciliation::Unknown)) {
-                    break;
+            retry_receipt_readback(
+                || {
+                    runtime.block_on(self.authority.reconcile_delivery_task(
+                        &identity,
+                        &grants,
+                        &target,
+                        self.reader.as_ref(),
+                    ))
+                },
+                || std::thread::sleep(Duration::from_millis(250)),
+            );
+        }
+    }
+}
+
+// A recovery turn can finish between its admission ACK and the next native
+// observation. Pending and a contended commit gate are transient observations,
+// not reasons to defer the receipt to the next 30-second recovery scan.
+// Retain the existing four-attempt bound, and always take a fresh, fully
+// authorized snapshot and exact native receipt read before committing evidence.
+fn retry_receipt_readback(
+    mut observe: impl FnMut() -> Result<Reconciliation, GateError>,
+    mut pause: impl FnMut(),
+) {
+    for attempt in 0..4 {
+        let result = observe();
+        if attempt == 3
+            || !matches!(
+                result,
+                Ok(Reconciliation::Unknown | Reconciliation::Pending(_)) | Err(GateError::Busy)
+            )
+        {
+            break;
+        }
+        pause();
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn receipt() -> NativeReceipt {
+        NativeReceipt {
+            target: SessionAddress {
+                instance: InstanceRef {
+                    node: NodeRef("fixture".into()),
+                    instance_id: "owner".into(),
+                },
+                native_session_id: "thread".into(),
+            },
+            native_id: "exact-turn".into(),
+        }
+    }
+
+    #[test]
+    fn transient_readback_is_retried_within_the_existing_budget() {
+        let receipt = receipt();
+        let outcomes = [
+            Ok(Reconciliation::Pending(receipt.clone())),
+            Err(GateError::Busy),
+            Ok(Reconciliation::Unknown),
+            Ok(Reconciliation::Confirmed(receipt)),
+        ];
+        let reads = Cell::new(0);
+        let pauses = Cell::new(0);
+        retry_receipt_readback(
+            || {
+                let index = reads.get();
+                reads.set(index + 1);
+                match &outcomes[index] {
+                    Ok(value) => Ok(value.clone()),
+                    Err(GateError::Busy) => Err(GateError::Busy),
+                    _ => unreachable!(),
                 }
-                if attempt < 3 {
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-            }
+            },
+            || pauses.set(pauses.get() + 1),
+        );
+        assert_eq!((reads.get(), pauses.get()), (4, 3));
+    }
+
+    #[test]
+    fn receipt_retry_is_bounded_and_terminal_evidence_stops_it() {
+        let receipt = receipt();
+        for (make, expected) in [
+            (0, 4), // Pending
+            (1, 4), // Busy
+            (2, 1), // Rejected
+            (3, 1), // Invalid
+            (4, 1), // Confirmed
+        ] {
+            let reads = Cell::new(0);
+            let pauses = Cell::new(0);
+            retry_receipt_readback(
+                || {
+                    reads.set(reads.get() + 1);
+                    match make {
+                        0 => Ok(Reconciliation::Pending(receipt.clone())),
+                        1 => Err(GateError::Busy),
+                        2 => Ok(Reconciliation::Rejected(receipt.clone())),
+                        3 => Err(GateError::Invalid),
+                        4 => Ok(Reconciliation::Confirmed(receipt.clone())),
+                        _ => unreachable!(),
+                    }
+                },
+                || pauses.set(pauses.get() + 1),
+            );
+            assert_eq!(reads.get(), expected);
+            assert_eq!(pauses.get(), expected - 1);
         }
     }
 }
