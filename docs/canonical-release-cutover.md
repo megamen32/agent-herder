@@ -106,12 +106,27 @@ mapping exactly; a project-only mapping takes no `deploymentTarget`. Verify
 `status` and acquire with the real local session and live controller process
 identity. Stop if occupancy is disabled or `acquired: true` is not returned.
 If the response has `status: queued`, cancel that request through the resource
-queue using its `resource_ref` and returned `queue_id` before stopping.
+queue using its `resource_ref` and returned `queue_id`. Then read queue status:
+`cancelled` only removes a waiting entry; the request may already have become
+the holder. If the holder matches the original `queue_id` and native session ID,
+release that holder through the resource queue's `Release` operation
+(`Operation::Release`) with the original session ID. Re-read status to confirm
+that this request is neither waiting nor holding. Do not release another session
+or a different request. This queue cleanup does not create a canonical claim.
 For a no-effect dry check only, open a persistent `guard` connection and require
 `guarded: true` with a guard ID. On that connection `check` and `finished`
 carry only `action`. Treat any bypass as a failed check; require a terminal
 receipt, close the connection, then release with the original owner, token and
 fence in a fresh request. Record the receipt and final free status, not the token.
+If `finished` returns `unavailable_proceeding` or the connection closes without a
+terminal receipt, record the dry-check outcome as **UNKNOWN (not passed)**, close
+the connection and leave the original claim unreleased. Do not replay `finished`
+or treat the missing receipt as success. Recovery requires the old claim to
+expire and its target execution lock to be free; confirm `stale_unknown` with
+`reconcileRequired: true` in status. A fresh `acquire` for the same exact target
+quarantines the unresolved binding and must return `acquired: true` with a new
+claim before a new `guard` is attempted. Keep the original outcome UNKNOWN and
+record the new dry check and its receipt separately; never record a token.
 Do not run a deployment inside this dry-check guard: the normal deployment
 controller acquires and holds its own guard. The sealed ledger does not support
 legacy consumers requiring a nested version 1 lease.
