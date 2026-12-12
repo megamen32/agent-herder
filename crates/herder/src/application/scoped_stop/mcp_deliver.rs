@@ -401,6 +401,14 @@ fn cloud_delivery_child(principal: &str, session: &str) -> SessionRef {
     ))
 }
 
+fn cloud_delivery_status(status: serde_json::Value) -> Result<serde_json::Value, &'static str> {
+    if status["state"] == "unknown" || status["last_attempt"]["outcome"] == "sending" {
+        Err("delivery_state_unknown")
+    } else {
+        Ok(status)
+    }
+}
+
 fn cloud_delivery(
     authority: &ScopedAuthority,
     principal: &str,
@@ -462,13 +470,7 @@ fn cloud_delivery(
         .callback_store(|writer| CompletionCore::new(writer, now_ms).acquire_lease(&event, 600_000))
         .map_err(|_| "delivery_state_unknown")?;
     let Ok(lease) = lease else {
-        if existing
-            .as_ref()
-            .is_some_and(|status| status["last_attempt"]["outcome"] == "sending")
-        {
-            return Err("delivery_state_unknown");
-        }
-        return existing.ok_or("delivery_unavailable");
+        return cloud_delivery_status(existing.ok_or("delivery_unavailable")?);
     };
     let attempted = send();
     let settled = authority
@@ -493,7 +495,7 @@ fn cloud_delivery(
         .callback_store(|writer| outbox_status(writer.connection(), &key))
         .map_err(|_| "delivery_state_unknown")?
         .ok_or("delivery_state_unknown")?;
-    Ok(status)
+    cloud_delivery_status(status)
 }
 
 fn now_ms() -> u64 {
@@ -934,6 +936,23 @@ fn refusal_reason(error: &crate::application::target::TargetError) -> &'static s
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cloud_delivery_status_table() {
+        use super::cloud_delivery_status;
+        use serde_json::json;
+        for (status, unknown) in [
+            (json!({"state":"unknown"}), true),
+            (
+                json!({"state":"sent","last_attempt":{"outcome":"sending"}}),
+                true,
+            ),
+            (json!({"state":"queued","retry_at":42}), false),
+            (json!({"state":"failed","finished":true}), false),
+            (json!({"state":"acked","finished":true}), false),
+        ] {
+            assert_eq!(cloud_delivery_status(status).is_err(), unknown);
+        }
+    }
     use super::{is_composed_delivery_mode, refusal_reason};
     use crate::application::target::TargetError;
     use crate::domain::adapter::{DecisionError, SendMode};

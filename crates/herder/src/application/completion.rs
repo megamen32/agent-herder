@@ -91,6 +91,34 @@ fn cloud_callback(record: &Record) -> bool {
     record.item.parent.0.starts_with("claude-web:")
 }
 
+fn completed_outcome(receipt: Option<&str>) -> &'static str {
+    match receipt {
+        Some("cloud_session_not_found") => "failed",
+        _ => "delivered",
+    }
+}
+
+fn callback_state(
+    finished: bool,
+    unsettled: bool,
+    sending: bool,
+    receipt: Option<&str>,
+) -> &'static str {
+    if finished {
+        if completed_outcome(receipt) == "failed" || receipt == Some("unsupported") {
+            "failed"
+        } else {
+            "acked"
+        }
+    } else if sending {
+        "sent"
+    } else if unsettled {
+        "unknown"
+    } else {
+        "queued"
+    }
+}
+
 fn release_decision(cloud: bool, error: &ParentSinkError) -> (bool, &'static str) {
     (
         cloud && error.retry_at.is_none() && error.code != "cloud_sender_unreachable",
@@ -442,21 +470,15 @@ pub fn outbox_status(connection: &rusqlite::Connection, key: &str) -> Option<Val
         .ok()?;
     let record: Record = serde_json::from_str(&raw?).ok()?;
     let last = record.attempt_log.last();
-    let state = if record.finished {
-        if record
+    let state = callback_state(
+        record.finished,
+        record.cloud_dispatch_unsettled == Some(true),
+        last.is_some_and(|attempt| attempt.finished_at.is_none()),
+        record
             .receipt
             .as_ref()
-            .is_some_and(|receipt| receipt["outcome"] == "unsupported")
-        {
-            "failed"
-        } else {
-            "acked"
-        }
-    } else if last.is_some_and(|attempt| attempt.finished_at.is_none()) {
-        "sent"
-    } else {
-        "queued"
-    };
+            .and_then(|receipt| receipt["outcome"].as_str()),
+    );
     let mut value = json!({
         "child": record.item.child,
         "parent": record.item.parent,
@@ -472,7 +494,7 @@ pub fn outbox_status(connection: &rusqlite::Connection, key: &str) -> Option<Val
     if let Some(receipt) = record.receipt {
         value["receipt"] = receipt;
     }
-    if !record.finished {
+    if !record.finished && record.cloud_dispatch_unsettled != Some(true) {
         value["retry_at"] = json!(record.ready_at);
     }
     if let Some(last) = record.attempt_log.last() {
@@ -684,13 +706,29 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         lease: Lease,
         receipt: Option<Value>,
     ) -> Result<bool, OutboxError> {
+        let outcome = completed_outcome(
+            receipt
+                .as_ref()
+                .and_then(|receipt| receipt["outcome"].as_str()),
+        );
         let mut record = lease.record;
         record.finished = true;
         record.cloud_dispatch_unsettled = None;
         record.receipt = receipt;
         if let Some(attempt) = record.attempt_log.last_mut() {
             attempt.finished_at = Some((self.clock)());
-            attempt.outcome = "delivered".into();
+            attempt.outcome = outcome.into();
+            if outcome == "failed" {
+                attempt.error = record
+                    .receipt
+                    .as_ref()
+                    .and_then(|receipt| {
+                        receipt["code"]
+                            .as_str()
+                            .or_else(|| receipt["outcome"].as_str())
+                    })
+                    .map(str::to_owned);
+            }
         }
         self.update(&key(event), lease.revision, &record)
     }
@@ -727,6 +765,35 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::cell::Cell;
+
+    #[test]
+    fn callback_outcome_table() {
+        for (finished, unsettled, sending, receipt, state, outcome) in [
+            (false, true, false, None, "unknown", "delivered"),
+            (false, false, false, None, "queued", "delivered"),
+            (false, true, true, None, "sent", "delivered"),
+            (
+                true,
+                false,
+                false,
+                Some("cloud_session_not_found"),
+                "failed",
+                "failed",
+            ),
+            (
+                true,
+                false,
+                false,
+                Some("unsupported"),
+                "failed",
+                "delivered",
+            ),
+            (true, false, false, None, "acked", "delivered"),
+        ] {
+            assert_eq!(callback_state(finished, unsettled, sending, receipt), state);
+            assert_eq!(completed_outcome(receipt), outcome);
+        }
+    }
 
     #[test]
     fn release_decision_table() {
@@ -772,7 +839,39 @@ mod tests {
         assert_eq!(attempt.finished_at, Some(100));
         assert_eq!(attempt.error.as_deref(), Some("cloud_send_failed"));
         assert_eq!(record.cloud_dispatch_unsettled, Some(true));
+        let status = outbox_status(core.writer.connection(), &key(&event)).unwrap();
+        assert_eq!(status["state"], "unknown");
+        assert!(status.get("retry_at").is_none());
         now.set(10_000);
+        assert!(core.acquire_lease(&event, 1).is_err());
+    }
+
+    #[test]
+    fn missing_cloud_session_is_final_failure() {
+        let mut core = CompletionCore::new(Writer::temporary().unwrap(), || 100);
+        let event = ChildCompletion {
+            event_id: "missing".into(),
+            child: SessionRef("child".into()),
+            parent: Some(SessionRef("claude-web:session_fixture".into())),
+            confirmed: true,
+            parent_stopped: false,
+        };
+        core.accept_delivery(&event, json!({"message":"done"}))
+            .unwrap();
+        let lease = core.acquire_lease(&event, 1).unwrap();
+        assert!(
+            core.complete(
+                &event,
+                lease,
+                Some(json!({"outcome":"cloud_session_not_found"}))
+            )
+            .unwrap()
+        );
+        let status = outbox_status(core.writer.connection(), &key(&event)).unwrap();
+        assert_eq!(status["state"], "failed");
+        assert_eq!(status["last_attempt"]["outcome"], "failed");
+        assert_eq!(status["last_attempt"]["error"], "cloud_session_not_found");
+        assert!(status.get("retry_at").is_none());
         assert!(core.acquire_lease(&event, 1).is_err());
     }
 
