@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     adapters::chatgpt::{
-        answer_ready::{HintAction, HintPhase, hint_lifecycle},
+        answer_ready::{HintAction, HintPhase, hint_lifecycle, hint_transport_allowed},
         answer_ready_edge::OwnedHint,
     },
     application::browser_chat_parent::Lease,
@@ -300,6 +300,13 @@ fn stored_error(error: std::io::Error) -> RpcError {
     }
 }
 
+fn native_hint_recheck_status(
+    initial: BrowserActivity,
+    rechecked: Option<BrowserActivity>,
+) -> BrowserActivity {
+    rechecked.unwrap_or(initial)
+}
+
 #[derive(PartialEq, Eq)]
 struct AnswerReadyBinding {
     lease: Lease,
@@ -432,7 +439,9 @@ impl Sessions {
     }
 
     fn answer_binding(&mut self, config: &Config, id: &str) -> Option<AnswerReadyBinding> {
-        if config.provider != Provider::ChatGpt || config.bezbrowser.is_none() {
+        let parallel_calls = config.bezbrowser.as_ref()
+            .is_some_and(|mcp| mcp.supports_parallel_calls());
+        if !hint_transport_allowed(config.provider == Provider::ChatGpt, parallel_calls) {
             return None;
         }
         let page = match &mut self.writer {
@@ -557,7 +566,8 @@ impl Sessions {
                 if recheck {
                     // A hint only asks for a fresh authoritative read. It never
                     // supplies Idle, text, completion or a cancellation result.
-                    return self.read_activity(config, id, target).await;
+                    let rechecked = self.read_activity(config, id, target).await.ok();
+                    return Ok(native_hint_recheck_status(status, rechecked));
                 }
             }
             HintAction::Keep | HintAction::FallBack | HintAction::Retain => {}
@@ -1334,6 +1344,7 @@ mod tests {
         activities: Mutex<std::collections::VecDeque<&'static str>>,
         available: bool,
         matched: bool,
+        parallel_calls: bool,
     }
 
     fn hint_options(expression: &str, operation: &str) -> Value {
@@ -1350,6 +1361,10 @@ mod tests {
     }
 
     impl BrowserMcp for ActivityBrowser {
+        fn supports_parallel_calls(&self) -> bool {
+            self.parallel_calls
+        }
+
         fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
             self.calls.lock().unwrap().push((tool.into(), args.clone()));
             match tool {
@@ -1379,6 +1394,9 @@ mod tests {
                             "next":1,"events":events,"state":null})
                     } else if expression.contains("herder.chatgpt.activity") {
                         let activity = self.activities.lock().unwrap().pop_front().unwrap();
+                        if activity == "fixture_error" {
+                            return Err(ParentSinkError::unknown("fixture_native_recheck_failed"));
+                        }
                         json!({"origin":"https://chatgpt.com", "scope":"a".repeat(64), "value":{"id":TEST_REMOTE,"activity":activity}})
                     } else {
                         json!({"origin":"https://chatgpt.com", "scope":"a".repeat(64)})
@@ -1396,12 +1414,22 @@ mod tests {
         matched: bool,
         activities: &[&'static str],
     ) -> (Vec<BrowserActivity>, Vec<(String, Value)>) {
+        activity_fixture_with_parallel_calls(available, matched, activities, true).await
+    }
+
+    async fn activity_fixture_with_parallel_calls(
+        available: bool,
+        matched: bool,
+        activities: &[&'static str],
+        parallel_calls: bool,
+    ) -> (Vec<BrowserActivity>, Vec<(String, Value)>) {
         let home = tempfile::tempdir().unwrap();
         let browser = Arc::new(ActivityBrowser {
             calls: Mutex::new(vec![]),
             activities: Mutex::new(activities.iter().copied().collect()),
             available,
             matched,
+            parallel_calls,
         });
         let config = Config {
             provider: Provider::ChatGpt,
@@ -1438,6 +1466,36 @@ mod tests {
         sessions.close().await;
         let calls = browser.calls.lock().unwrap().clone();
         (result, calls)
+    }
+
+    #[tokio::test]
+    async fn serialized_transport_uses_native_activity_without_optional_hint() {
+        let (values, calls) = activity_fixture_with_parallel_calls(
+            true, false, &["busy", "busy"], false,
+        ).await;
+        assert_eq!(values, [BrowserActivity::Busy, BrowserActivity::Busy]);
+        assert!(!calls.iter().any(|(_, args)| args["params"]["expression"].as_str()
+            .is_some_and(|expression| expression.contains("herder.answer_ready."))));
+    }
+
+    #[test]
+    fn optional_recheck_keeps_a_confirmed_native_observation_on_error() {
+        use BrowserActivity::{Busy, Idle, Unknown};
+        for (initial, rechecked, expected) in [
+            (Busy, None, Busy), (Busy, Some(Idle), Idle),
+            (Busy, Some(Busy), Busy), (Busy, Some(Unknown), Unknown),
+            (Idle, None, Idle), (Unknown, None, Unknown),
+        ] {
+            assert_eq!(native_hint_recheck_status(initial, rechecked), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_hint_recheck_preserves_the_first_native_busy() {
+        let (values, _) = activity_fixture(true, true, &["busy", "busy", "fixture_error"]).await;
+        assert_eq!(values, [BrowserActivity::Busy, BrowserActivity::Busy]);
+        let (values, _) = activity_fixture(true, true, &["busy", "busy", "idle"]).await;
+        assert_eq!(values, [BrowserActivity::Busy, BrowserActivity::Idle]);
     }
 
     #[tokio::test]

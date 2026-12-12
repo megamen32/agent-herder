@@ -16,6 +16,7 @@ use std::{
 use tokio::task::JoinHandle;
 
 const BUDGET_MS: u64 = 15_000;
+const RECONCILE_PAUSE: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub(crate) struct HintReceipt {
@@ -116,6 +117,21 @@ impl Context {
         }
     }
 
+    fn inspect(&self) -> Outcome {
+        let Some(probe) = self.probe.get() else {
+            return self.unavailable();
+        };
+        // A retry is only a fresh read of this exact owned token. It cannot
+        // install another observer or replay an uncertain stop.
+        std::thread::sleep(probe.not_before.saturating_duration_since(Instant::now()));
+        match self.evaluate("inspect", self.options(probe)) {
+            Some(value) if self.bound(&value, probe) && value["settled"] == true => {
+                self.unavailable()
+            }
+            _ => Outcome::Unresolved,
+        }
+    }
+
     fn run(&self) -> Outcome {
         let Some(value) = self.evaluate("probe", Value::Null) else {
             return self.unavailable();
@@ -174,6 +190,7 @@ pub(crate) struct OwnedHint {
     context: Arc<Context>,
     worker: Option<JoinHandle<Outcome>>,
     result: Option<Outcome>,
+    retry_not_before: Option<Instant>,
 }
 
 impl OwnedHint {
@@ -207,6 +224,7 @@ impl OwnedHint {
             context,
             worker: Some(worker),
             result: None,
+            retry_not_before: None,
         }
     }
 
@@ -235,11 +253,32 @@ impl OwnedHint {
     }
 
     pub(crate) async fn refresh(&mut self, wait: bool) {
+        let completed = self.collect_worker(wait).await;
+        self.after_refresh(Instant::now(), completed, !wait);
+    }
+
+    fn after_refresh(&mut self, now: Instant, completed: bool, background: bool) {
+        use answer_ready::HintRetryAction;
+        match answer_ready::hint_retry_action(
+            self.phase(), self.worker.is_some(), completed, background, now, self.retry_not_before,
+        ) {
+            HintRetryAction::Retain => {}
+            HintRetryAction::Pause => self.retry_not_before = Some(now + RECONCILE_PAUSE),
+            HintRetryAction::Inspect => {
+                let context = self.context.clone();
+                self.worker = Some(tokio::task::spawn_blocking(move || context.inspect()));
+                // Keep Unresolved visible while inspecting. The token and all
+                // retired pages remain owned until the bound receipt settles.
+            }
+        }
+    }
+
+    async fn collect_worker(&mut self, wait: bool) -> bool {
         let Some(worker) = self.worker.as_mut() else {
-            return;
+            return false;
         };
         if !wait && !worker.is_finished() {
-            return;
+            return false;
         }
         // Keep the handle in self across await, so cancelled shutdown/read
         // futures cannot detach an unfinished owned operation.
@@ -249,6 +288,7 @@ impl OwnedHint {
             Err(_) => Outcome::Unresolved,
         });
         self.worker = None;
+        true
     }
 
     pub(crate) async fn settle(&mut self) {
@@ -305,6 +345,82 @@ mod owned_tests {
 
     fn proof() -> Value {
         json!({"owner":"fixture-owner","documentId":"doc","deadlineMs":15100})
+    }
+
+    #[tokio::test]
+    async fn unresolved_hint_recovers_with_one_read_only_background_inspection() {
+        use std::sync::{Condvar, atomic::Ordering};
+        use tokio::{sync::Notify, time::timeout};
+
+        #[derive(Default)]
+        struct Inspection {
+            calls: Mutex<Vec<Value>>,
+            entered: Notify,
+            released: Mutex<bool>,
+            release: Condvar,
+            settled: AtomicBool,
+        }
+        impl BrowserMcp for Inspection {
+            fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+                assert_eq!(tool, "browser_cdp");
+                assert!(args["params"]["expression"].as_str().unwrap().contains("herder.answer_ready.inspect"));
+                assert!(args.get("requestId").is_none());
+                assert_eq!(args["browserId"], "b");
+                assert_eq!(args["tabId"], 7);
+                assert_eq!(args["leaseId"], "owned-lease");
+                self.calls.lock().unwrap().push(args);
+                self.entered.notify_one();
+                let mut released = self.released.lock().unwrap();
+                while !*released { released = self.release.wait(released).unwrap(); }
+                let mut value = proof();
+                value["settled"] = json!(self.settled.load(Ordering::SeqCst));
+                Ok(json!({"result":{"value":value}}))
+            }
+        }
+
+        let browser = Arc::new(Inspection::default());
+        let context = context(browser.clone());
+        context.cleanup_attempted.store(true, Ordering::SeqCst);
+        assert!(context.probe.set(Probe {
+            document: "doc".into(), deadline_ms: 15100,
+            not_before: Instant::now() - Duration::from_secs(1),
+        }).is_ok());
+        let mut hint = OwnedHint {
+            context: Arc::new(context), worker: None, result: Some(Outcome::Unresolved),
+            retry_not_before: None,
+        };
+        hint.refresh(false).await;
+        let entered = timeout(Duration::from_secs(5), browser.entered.notified()).await;
+        let foreground = timeout(Duration::from_secs(5), hint.refresh(false)).await;
+        let phase_while_held = hint.phase();
+        let held_calls = browser.calls.lock().unwrap().len();
+        // Always release the private fake before checking a RED assertion.
+        *browser.released.lock().unwrap() = true;
+        browser.release.notify_all();
+        assert!(entered.is_ok(), "normal refresh must retry an unresolved inspection");
+        assert!(foreground.is_ok(), "normal refresh must not await the optional inspection");
+        assert_eq!(phase_while_held, HintPhase::Unresolved);
+        assert_eq!(held_calls, 1, "only one inspection may be in flight");
+        hint.refresh(true).await;
+        assert!(hint.receipt().is_none(), "UNKNOWN must retain ownership");
+
+        let now = Instant::now();
+        hint.after_refresh(now, true, true);
+        hint.after_refresh(now + Duration::from_millis(999), false, true);
+        assert!(hint.worker.is_none(), "pause before another attempt");
+        browser.settled.store(true, Ordering::SeqCst);
+        hint.after_refresh(now + Duration::from_secs(1), false, true);
+        hint.refresh(true).await;
+        assert!(hint.receipt().is_some(), "recovered MCP must settle the retained ownership");
+        let calls = browser.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        for args in calls {
+            let expression = args["params"]["expression"].as_str().unwrap();
+            let options: Value = serde_json::from_str(expression.rsplit_once(").inspect(").unwrap().1.strip_suffix(')').unwrap()).unwrap();
+            assert_eq!(options["owner"], "fixture-owner");
+            assert_eq!(options["documentId"], "doc");
+            assert_eq!(options["deadlineMs"], 15100);
+        }
     }
 
     #[test]

@@ -313,6 +313,12 @@ impl PersistentStdioBrowserMcp {
 }
 
 impl BrowserMcp for PersistentStdioBrowserMcp {
+    fn supports_parallel_calls(&self) -> bool {
+        // A tools/call holds the persistent session mutex until its response.
+        // Optional long polls must not delay native status or STOP on it.
+        false
+    }
+
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
         let mut guard = self
             .session
@@ -497,6 +503,13 @@ fn receive_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_stdio_disables_optional_answer_observers() {
+        let mcp = PersistentStdioBrowserMcp::new(Vec::new(), "fixture".into());
+        assert!(!mcp.supports_parallel_calls());
+        assert!(mcp.session.lock().unwrap().is_none(), "capability must not start a child");
+    }
 
     #[test]
     fn persistent_stdio_restarts_after_eof_without_replaying_a_call() {

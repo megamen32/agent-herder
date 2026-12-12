@@ -108,6 +108,38 @@ pub enum HintAction {
     Retain,
 }
 
+pub fn hint_transport_allowed(chatgpt: bool, parallel_calls: bool) -> bool {
+    chatgpt && parallel_calls
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HintRetryAction {
+    Retain,
+    Pause,
+    Inspect,
+}
+
+/// A completed unknown attempt arms a pause. A later normal read may start
+/// one inspection; explicit shutdown keeps its existing bounded settle path.
+pub fn hint_retry_action<T: Ord>(
+    phase: HintPhase,
+    worker_active: bool,
+    completed: bool,
+    background: bool,
+    now: T,
+    not_before: Option<T>,
+) -> HintRetryAction {
+    if phase != HintPhase::Unresolved || worker_active {
+        HintRetryAction::Retain
+    } else if completed {
+        HintRetryAction::Pause
+    } else if background && not_before.is_none_or(|deadline| now >= deadline) {
+        HintRetryAction::Inspect
+    } else {
+        HintRetryAction::Retain
+    }
+}
+
 pub fn hint_lifecycle(
     phase: HintPhase,
     eligible: bool,
@@ -131,6 +163,36 @@ pub fn hint_lifecycle(
 #[cfg(test)]
 mod lifecycle_tests {
     use super::{HintAction, HintPhase, hint_lifecycle, owned_hint_allowed};
+
+    #[test]
+    fn hint_transport_requires_an_independent_foreground_path() {
+        for (chatgpt, parallel_calls, expected) in [
+            (false, false, false), (false, true, false),
+            (true, false, false), (true, true, true),
+        ] {
+            assert_eq!(super::hint_transport_allowed(chatgpt, parallel_calls), expected);
+        }
+    }
+
+    #[test]
+    fn unresolved_retry_is_read_only_singleflight_and_rate_limited() {
+        use super::{HintRetryAction::*, hint_retry_action};
+        for (phase, worker, completed, background, now, next, expected) in [
+            (HintPhase::Unresolved, false, false, true, 0_u64, None, Inspect),
+            (HintPhase::Unresolved, true, false, true, 2000, Some(1000), Retain),
+            (HintPhase::Unresolved, false, true, true, 2000, None, Pause),
+            (HintPhase::Unresolved, false, true, false, 2000, None, Pause),
+            (HintPhase::Unresolved, false, false, true, 999, Some(1000), Retain),
+            (HintPhase::Unresolved, false, false, true, 1000, Some(1000), Inspect),
+            (HintPhase::Unresolved, false, false, false, 1000, Some(1000), Retain),
+            (HintPhase::Pending, false, false, true, 1000, None, Retain),
+            (HintPhase::Empty, false, false, true, 1000, None, Retain),
+            (HintPhase::Unavailable, false, false, true, 1000, None, Retain),
+            (HintPhase::Finished { available: false, matched: false }, false, true, true, 1000, None, Retain),
+        ] {
+            assert_eq!(hint_retry_action(phase, worker, completed, background, now, next), expected);
+        }
+    }
 
     #[test]
     fn owned_hint_requires_created_target_and_lease_reserve() {
