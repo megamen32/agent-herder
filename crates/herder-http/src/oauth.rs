@@ -13,7 +13,7 @@ use axum::{
 /// A refusal: `wire` is the error code the client sees, `reason` is the stable
 /// internal code the journal shows.
 #[derive(Clone, Debug)]
-struct Denied {
+pub(crate) struct Denied {
     wire: String,
     reason: &'static str,
 }
@@ -504,7 +504,7 @@ impl OAuthService {
             Err(Denied::new("invalid_client", "redirect_mismatch"))
         }
     }
-    async fn check_owner(&self, headers: &HeaderMap) -> Result<(), Denied> {
+    pub(crate) async fn check_owner(&self, headers: &HeaderMap) -> Result<(), Denied> {
         let owner = headers
             .get(header::COOKIE)
             .and_then(|v| v.to_str().ok())
@@ -1019,7 +1019,7 @@ async fn token(
     request_id.respond("oauth", TOKEN, reason, Some(&client_id), response)
 }
 
-fn oauth_error(error: Denied) -> Response {
+pub(crate) fn oauth_error(error: Denied) -> Response {
     let status = match error.wire.as_str() {
         "owner_sso_required" => StatusCode::UNAUTHORIZED,
         "owner_sso_unavailable" => StatusCode::SERVICE_UNAVAILABLE,

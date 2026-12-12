@@ -64,6 +64,12 @@ fn main() -> Result<(), &'static str> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut addr: SocketAddr = "127.0.0.1:8787".parse()?;
     let raw_args: Vec<String> = std::env::args().collect();
+    if let [_, flag, path] = raw_args.as_slice()
+        && flag == "--check-workflow-store"
+    {
+        herder::workflows::WorkflowRepository::check_store(Path::new(path))?;
+        return Ok(());
+    }
     if raw_args.len() == 2 && raw_args[1] == "--named-lease" {
         let request: herder::application::lease_queue::CompatibilityRequest =
             serde_json::from_reader(std::io::stdin().lock())?;
@@ -131,7 +137,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap()
                     .join(".agent-herder/oauth.json")
             }),
-        format!("{origin}"),
+        origin.clone(),
         format!("{origin}/mcp"),
     );
     // The previous server's public registrations belong only to this issuer and owner store.
@@ -298,6 +304,10 @@ fn write_token_file(path: &Path, token: &str) -> Result<(), Box<dyn std::error::
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "HTTP composition boundary keeps independently owned services explicit"
+)]
 async fn serve_http<H: ServerHandler + 'static>(
     listener: tokio::net::TcpListener,
     address: SocketAddr,
@@ -312,6 +322,7 @@ async fn serve_http<H: ServerHandler + 'static>(
     oauth: Arc<oauth::OAuthService>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let auth_mode = cfg.mode();
+    let workflow_sso = matches!(auth_mode, "oauth" | "none").then(|| oauth.clone());
     let protect = access::prepare(cfg, address, insecure, oauth.clone())?;
     let host = origin
         .split_once("://")
@@ -375,11 +386,14 @@ async fn serve_http<H: ServerHandler + 'static>(
             server.clone(),
             harness.clone(),
         ))
-        .merge(panel::routes(panel::Panel {
-            server: server.clone(),
-            harness,
-            host: node,
-        }));
+        .merge(panel::routes(
+            panel::Panel {
+                server: server.clone(),
+                harness,
+                host: node,
+            },
+            workflow_sso,
+        ));
     if let Some(root) = web {
         if !root.join("index.html").is_file() {
             return Err("web root must contain built index.html".into());

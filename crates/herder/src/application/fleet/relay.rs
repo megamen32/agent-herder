@@ -11,6 +11,41 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelayCallFailure {
+    BeforeAdmission(&'static str),
+    OutcomeUnknown(&'static str),
+}
+
+impl RelayCallFailure {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::BeforeAdmission(code) | Self::OutcomeUnknown(code) => code,
+        }
+    }
+}
+
+fn relay_call_failure(submitted: bool, exec_rejected: bool, code: &'static str) -> RelayCallFailure {
+    if submitted && !exec_rejected {
+        RelayCallFailure::OutcomeUnknown(code)
+    } else {
+        RelayCallFailure::BeforeAdmission(code)
+    }
+}
+
+fn confirms_exec_rejection(request: &Value, response: &Value) -> bool {
+    request["jsonrpc"] == "2.0"
+        && request["method"] == "tools/call"
+        && request.pointer("/params/name").and_then(Value::as_str) == Some("exec")
+        && request["id"].as_u64().is_some()
+        && response["jsonrpc"] == "2.0"
+        && response["id"] == request["id"]
+        && response.get("result").is_none()
+        && response.pointer("/error/code").and_then(Value::as_i64) == Some(-32601)
+        && response.pointer("/error/message").and_then(Value::as_str).is_some()
+}
+
+
 // Not connected to the engine until the managed GPTAdmin route is deployed and proven.
 #[allow(dead_code)]
 struct ManagedDescriptor {
@@ -384,6 +419,16 @@ impl Relay {
         params: Value,
         session: Option<&HeaderValue>,
     ) -> Result<(Value, Option<HeaderValue>), &'static str> {
+        self.rpc_observed(method, params, session, None).await
+    }
+
+    async fn rpc_observed(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<&HeaderValue>,
+        exec_rejected: Option<&mut bool>,
+    ) -> Result<(Value, Option<HeaderValue>), &'static str> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let notification = method.starts_with("notifications/");
         let mut frame = json!({"jsonrpc":"2.0","method":method,"params":params});
@@ -466,6 +511,9 @@ impl Relay {
                     .map_err(|_| "gptadmin_invalid_response")?;
             }
         };
+        if let Some(rejected) = exec_rejected {
+            *rejected = confirms_exec_rejection(&frame, &envelope);
+        }
         if super::is_unknown_tool_response(&envelope) {
             return Err(super::LEGACY_TOOL_REQUIRED);
         }
@@ -482,6 +530,15 @@ impl Relay {
     }
 
     async fn facade(&self, tool: &str, args: Value) -> Result<Value, &'static str> {
+        self.facade_observed(tool, args, None).await
+    }
+
+    async fn facade_observed(
+        &self,
+        tool: &str,
+        args: Value,
+        exec_rejected: Option<&mut bool>,
+    ) -> Result<Value, &'static str> {
         let session = {
             let mut lock = self.initialized.lock().await;
             if lock.is_none() {
@@ -493,10 +550,11 @@ impl Relay {
             lock.clone().flatten()
         };
         let (result, _) = self
-            .rpc(
+            .rpc_observed(
                 "tools/call",
                 json!({"name":tool,"arguments":args}),
                 session.as_ref(),
+                exec_rejected,
             )
             .await?;
         unwrap(result)
@@ -515,6 +573,14 @@ impl Relay {
 
     /// target is taken from the protected peer binding. Only the arguments are user data.
     pub async fn call(&self, target: &str, tool: &str, args: Value) -> Result<Value, &'static str> {
+        self.call_with_admission(target, tool, args).await.map_err(RelayCallFailure::code)
+    }
+
+    pub(crate) async fn call_with_admission(
+        &self, target: &str, tool: &str, args: Value,
+    ) -> Result<Value, RelayCallFailure> {
+        let mut submitted = false;
+        let mut exec_rejected = false;
         let work = async {
             let code = format!(
                 "return await mcp.call({},{},{});",
@@ -523,7 +589,12 @@ impl Relay {
                 args
             );
             let context = self.context().await?;
-            let mut row = self.facade("exec", exec_arguments(code, context)).await?;
+            // A lost response or failed job poll cannot prove absence. Only an
+            // exact rejection of this exec RPC can clear possible admission.
+            submitted = true;
+            let mut row = self
+                .facade_observed("exec", exec_arguments(code, context), Some(&mut exec_rejected))
+                .await?;
             while matches!(
                 row["status"].as_str(),
                 Some("queued" | "running" | "pending" | "waiting")
@@ -541,9 +612,10 @@ impl Relay {
             }
             Ok(row)
         };
-        tokio::time::timeout(Duration::from_secs(30), work)
+        let outcome = tokio::time::timeout(Duration::from_secs(30), work)
             .await
-            .map_err(|_| "gptadmin_deadline")?
+            .unwrap_or(Err("gptadmin_deadline"));
+        outcome.map_err(|code| relay_call_failure(submitted, exec_rejected, code))
     }
 }
 
@@ -677,6 +749,211 @@ mod tests {
         io::{Read, Write},
         net::TcpListener,
     };
+
+    #[test]
+    fn only_a_matching_exec_error_envelope_proves_rejection() {
+        let exec = json!({
+            "jsonrpc": "2.0", "id": 41, "method": "tools/call",
+            "params": {"name": "exec", "arguments": {"code": "fixture"}}
+        });
+        let rejected = json!({
+            "jsonrpc": "2.0", "id": 41,
+            "error": {"code": -32601, "message": "unknown tool exec"}
+        });
+        let mut job = exec.clone();
+        job["params"]["name"] = json!("job");
+        let mut initialize = exec.clone();
+        initialize["method"] = json!("initialize");
+        let mut notification = exec.clone();
+        notification.as_object_mut().unwrap().remove("id");
+        for (case, request, response, expected) in [
+            ("exact exec rejection", exec.clone(), rejected.clone(), true),
+            ("job rejection is after possible dispatch", job, rejected.clone(), false),
+            ("initialization is a different request", initialize, rejected.clone(), false),
+            ("a notification has no response identity", notification, rejected.clone(), false),
+            (
+                "foreign response id", exec.clone(),
+                json!({"jsonrpc":"2.0","id":42,"error":{"code":-32601,"message":"unknown tool exec"}}), false,
+            ),
+            (
+                "string response id", exec.clone(),
+                json!({"jsonrpc":"2.0","id":"41","error":{"code":-32601,"message":"unknown tool exec"}}), false,
+            ),
+            (
+                "missing protocol", exec.clone(),
+                json!({"id":41,"error":{"code":-32601,"message":"unknown tool exec"}}), false,
+            ),
+            (
+                "different RPC error", exec.clone(),
+                json!({"jsonrpc":"2.0","id":41,"error":{"code":-32602,"message":"unknown tool exec"}}), false,
+            ),
+            (
+                "string error code", exec.clone(),
+                json!({"jsonrpc":"2.0","id":41,"error":{"code":"-32601","message":"unknown tool exec"}}), false,
+            ),
+            (
+                "incomplete error object", exec.clone(),
+                json!({"jsonrpc":"2.0","id":41,"error":{"code":-32601}}), false,
+            ),
+            (
+                "result and error cannot prove rejection", exec.clone(),
+                json!({"jsonrpc":"2.0","id":41,"result":null,"error":{"code":-32601,"message":"unknown tool exec"}}), false,
+            ),
+            (
+                "nested result error may follow execution", exec.clone(),
+                json!({"jsonrpc":"2.0","id":41,"result":{"error":{"code":-32601,"message":"unknown child tool"}}}), false,
+            ),
+            (
+                "textual legacy code is not admission proof", exec,
+                json!({"jsonrpc":"2.0","id":41,"result":{"structuredContent":{"code":"legacy_tool_required","message":"unknown tool"}}}), false,
+            ),
+        ] {
+            assert_eq!(confirms_exec_rejection(&request, &response), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn relay_failure_requires_exec_rejection_proof_to_clear_submission() {
+        use RelayCallFailure::*;
+        let legacy = super::super::LEGACY_TOOL_REQUIRED;
+        for (submitted, exec_rejected, code, expected) in [
+            (false, false, "gptadmin_context_missing", BeforeAdmission("gptadmin_context_missing")),
+            (true, false, "gptadmin_unavailable", OutcomeUnknown("gptadmin_unavailable")),
+            (true, false, "gptadmin_deadline", OutcomeUnknown("gptadmin_deadline")),
+            (true, false, legacy, OutcomeUnknown(legacy)),
+            (true, false, "gptadmin_job_identity_missing", OutcomeUnknown("gptadmin_job_identity_missing")),
+            (false, true, legacy, BeforeAdmission(legacy)),
+            (true, true, legacy, BeforeAdmission(legacy)),
+        ] {
+            let actual = relay_call_failure(submitted, exec_rejected, code);
+            assert_eq!(actual, expected);
+            assert_eq!(actual.code(), code);
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_exec_rejection_is_distinct_from_job_nested_error_and_lost_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Reply {
+            Lost,
+            Nested,
+            Job,
+            ForeignId,
+            Rejected,
+        }
+
+        let fixture = tempfile::TempDir::new().unwrap();
+        let legacy = super::super::LEGACY_TOOL_REQUIRED;
+        for (index, reply) in [Reply::Lost, Reply::Nested, Reply::Job, Reply::ForeignId, Reply::Rejected]
+            .into_iter()
+            .enumerate()
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut server = tokio::spawn(async move {
+                let mut requests = Vec::new();
+                let count = if matches!(reply, Reply::Job) { 2 } else { 1 };
+                for step in 0..count {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut bytes = Vec::new();
+                    let mut buffer = [0; 4096];
+                    let head = loop {
+                        let size = socket.read(&mut buffer).await.unwrap();
+                        assert!(size > 0, "fixture request header ended early");
+                        bytes.extend_from_slice(&buffer[..size]);
+                        if let Some(at) = bytes.windows(4).position(|v| v == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let headers = String::from_utf8(bytes[..head].to_vec()).unwrap().to_ascii_lowercase();
+                    let length: usize = headers.lines()
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .unwrap().parse().unwrap();
+                    while bytes.len() < head + length {
+                        let size = socket.read(&mut buffer).await.unwrap();
+                        assert!(size > 0, "fixture request body ended early");
+                        bytes.extend_from_slice(&buffer[..size]);
+                    }
+                    let request: Value = serde_json::from_slice(&bytes[head..head + length]).unwrap();
+                    assert_eq!(request["method"], "tools/call");
+                    let name = if step == 0 { "exec" } else { "job" };
+                    assert_eq!(request["params"]["name"], name);
+                    let id = request["id"].clone();
+                    requests.push(request);
+                    if matches!(reply, Reply::Lost) {
+                        // The request was fully read, then its response is lost.
+                        continue;
+                    }
+                    let response = match (reply, step) {
+                        (Reply::Job, 0) => json!({"jsonrpc":"2.0","id":id,"result":{
+                            "structuredContent":{"status":"queued","job_id":"owned-job","owner_target":"shell:receipt-owner"}
+                        }}),
+                        (Reply::Nested, _) => json!({"jsonrpc":"2.0","id":id,"result":{
+                            "error":{"code":-32601,"message":"unknown child tool"}
+                        }}),
+                        (Reply::ForeignId, _) => json!({"jsonrpc":"2.0","id":99999,
+                            "error":{"code":-32601,"message":"unknown tool exec"}}),
+                        _ => json!({"jsonrpc":"2.0","id":id,
+                            "error":{"code":-32601,"message":"unknown tool"}}),
+                    };
+                    let body = response.to_string();
+                    let wire = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(wire.as_bytes()).await.unwrap();
+                }
+                requests
+            });
+            let mut headers = HeaderMap::new();
+            headers.insert(reqwest::header::AUTHORIZATION, HeaderValue::from_static("Bearer fixture-owner"));
+            let relay = Relay::new(Url::parse(&format!("http://{address}/mcp")).unwrap(), headers).unwrap();
+            // These are cached results of an earlier successful initialization/search.
+            *relay.initialized.lock().await = Some(None);
+            *relay.instruction_context.lock().await = Some("fixture-context".into());
+            let outcome = relay.call_with_admission("mcp:shell:fixture:child", "effect", json!({"fixture":index})).await;
+            let observed = tokio::time::timeout(Duration::from_secs(5), &mut server).await;
+            if observed.is_err() {
+                server.abort();
+                let _ = server.await;
+                panic!("fixture server did not finish its expected requests");
+            }
+            let requests = observed.unwrap().unwrap();
+            std::fs::write(fixture.path().join(format!("requests-{index}.json")), serde_json::to_vec(&requests).unwrap()).unwrap();
+            assert_eq!(requests.iter().filter(|row| row["params"]["name"] == "exec").count(), 1);
+            assert_eq!(requests[0]["params"]["arguments"]["context"], "fixture-context");
+            if matches!(reply, Reply::Job) {
+                assert_eq!(requests[1]["params"]["arguments"], json!({
+                    "id":"owned-job","detail":"full","owner_target":"shell:receipt-owner"
+                }));
+            }
+            let expected = match reply {
+                Reply::Rejected => RelayCallFailure::BeforeAdmission(legacy),
+                Reply::Lost => RelayCallFailure::OutcomeUnknown("gptadmin_unavailable"),
+                _ => RelayCallFailure::OutcomeUnknown(legacy),
+            };
+            assert_eq!(outcome.unwrap_err(), expected, "{reply:?}");
+        }
+    }
+
+
+    #[test]
+    fn relay_failure_classification_keeps_post_submission_uncertainty() {
+        use RelayCallFailure::*;
+        for (submitted, code, expected) in [
+            (false, "gptadmin_deadline", BeforeAdmission("gptadmin_deadline")),
+            (false, "gptadmin_context_missing", BeforeAdmission("gptadmin_context_missing")),
+            (true, "gptadmin_deadline", OutcomeUnknown("gptadmin_deadline")),
+            (true, "gptadmin_rpc_failed", OutcomeUnknown("gptadmin_rpc_failed")),
+            (true, "gptadmin_job_identity_missing", OutcomeUnknown("gptadmin_job_identity_missing")),
+        ] {
+            let failure = relay_call_failure(submitted, false, code);
+            assert_eq!(failure, expected);
+            assert_eq!(failure.code(), code);
+        }
+    }
 
     #[tokio::test]
     async fn workflow_adapter_and_resource_methods_reject_missing_owner_auth() {

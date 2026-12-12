@@ -68,10 +68,10 @@ pub(super) async fn handle(
                     "deniedModels",
                     "fallbackModels",
                 ] {
-                    if r.get(field).is_none() {
-                        if let Some(v) = old["projectRoutes"][k.as_str()].get(field) {
-                            r[field] = v.clone()
-                        }
+                    if r.get(field).is_none()
+                        && let Some(v) = old["projectRoutes"][k.as_str()].get(field)
+                    {
+                        r[field] = v.clone()
                     }
                 }
             }

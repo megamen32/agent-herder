@@ -569,9 +569,10 @@ impl WorkflowApplication {
                         .filter(|call| !results.iter().any(|result| result["id"] == call.id))
                     {
                         let app = self.clone_for_task();
+                        let run_id = id.to_owned();
                         set.spawn(async move {
                             let id = call.id.clone();
-                            (id, app.execute_deepseek_tool(&call, None).await)
+                            (id, app.execute_deepseek_tool(&run_id, &call, None).await)
                         });
                     }
                     while let Some(joined) = set.join_next().await {
@@ -604,7 +605,7 @@ impl WorkflowApplication {
                         .insert(request_key.clone(), MutationOutcome::Started);
                     self.persist_tool_results_checked(id, &parent.key, state, &results)?;
                     self.ensure_deepseek_active(id, &parent.key)?;
-                    let outcome = self.execute_deepseek_tool(&call, Some(&request_key)).await;
+                    let outcome = self.execute_deepseek_tool(id, &call, Some(&request_key)).await;
                     let mutation = match &outcome {
                         Ok(value)
                             if value["effect"] == "unknown"
@@ -657,6 +658,7 @@ impl WorkflowApplication {
 
     async fn execute_deepseek_tool(
         &self,
+        run_id: &str,
         call: &ToolCall,
         request_key: Option<&str>,
     ) -> Result<Value, String> {
@@ -664,7 +666,7 @@ impl WorkflowApplication {
         if let (Some(key), Some(object)) = (request_key, args.as_object_mut()) {
             object.entry("requestKey").or_insert_with(|| json!(key));
         }
-        self.execute_immediate(&PendingCall {
+        self.execute_immediate(run_id, &PendingCall {
             key: request_key.unwrap_or(&call.id).to_owned(),
             kind: call.tool.clone(),
             args,

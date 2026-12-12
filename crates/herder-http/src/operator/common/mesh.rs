@@ -183,10 +183,10 @@ impl Mesh {
             buf.extend_from_slice(&chunk);
             if let Ok(s) = std::str::from_utf8(&buf) {
                 for line in s.lines().filter_map(|l| l.strip_prefix("data:")) {
-                    if let Ok(v) = serde_json::from_str::<Value>(line) {
-                        if v["id"] == id {
-                            return v.get("result").cloned();
-                        }
+                    if let Ok(v) = serde_json::from_str::<Value>(line)
+                        && v["id"] == id
+                    {
+                        return v.get("result").cloned();
                     }
                 }
             }

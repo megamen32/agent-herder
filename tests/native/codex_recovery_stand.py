@@ -339,8 +339,9 @@ def attest_proxies(owner, codex, socket_path):
             children.update((task / "children").read_text().split())
         except FileNotFoundError:
             continue
+    commands = [(Path(f"/proc/{pid}/cmdline").read_bytes().decode().rstrip("\0").split("\0")) for pid in children]
     # Recovery, session, workflow readers and create/control each own a proxy.
-    require(len(children) == 4, f"expected four independent native Codex proxy processes, got {len(children)}")
+    require(len(children) == 4, f"expected four independent native Codex proxy processes, got {len(children)}: {commands!r}")
     command = [str(codex), "app-server", "proxy", "--sock", str(socket_path.resolve(strict=True))]
     for pid in children:
         process = Path(f"/proc/{pid}")
@@ -984,7 +985,7 @@ experimental_bearer_token = "{cold_token}"
             if model == warm:
                 goal = call("thread/goal/get", {"threadId": thread})["goal"]
                 require(goal["status"] == "blocked" and goal["updatedAt"] == failed["completedAt"],
-                        "the fake 429 did not block the goal during the composer turn")
+                        f"the fake 429 did not block the goal during the composer turn: goal={goal!r}, completedAt={failed['completedAt']!r}")
             if model == blocked:
                 goal = call("thread/goal/get", {"threadId": thread})["goal"]
                 require(goal["status"] == "blocked" and goal["createdAt"] < failed["startedAt"],

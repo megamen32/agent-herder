@@ -109,6 +109,7 @@ impl Fixture {
                     name: name.into(),
                     source: source.into(),
                     triggers: None,
+                    expected_revision: None,
                 }),
             )
             .await
@@ -122,6 +123,7 @@ impl Fixture {
                     name: name.into(),
                     args,
                     limits: None,
+                    request_key: None,
                 }),
             )
             .await
