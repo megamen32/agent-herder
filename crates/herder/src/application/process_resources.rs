@@ -167,7 +167,7 @@ impl ProcessResourceApplication {
             Ok(records) => records,
             Err(error) => return Ok(declaration_unavailable(error)),
         };
-        let result = match operation {
+        let operation = match operation {
             Declaration::Set {
                 worktree,
                 scope,
@@ -176,39 +176,47 @@ impl ProcessResourceApplication {
             } => {
                 let declaration_ref =
                     self.declaration_ref(resource_ref, &principal.0, &worktree, &scope);
-                let record = AdvisoryDeclaration {
-                    declaration_ref: declaration_ref.clone(),
+                PreparedDeclaration::Set(AdvisoryDeclaration {
+                    declaration_ref,
                     resource_ref: resource_ref.clone(),
                     principal_ref: principal.0.clone(),
                     worktree,
                     scope,
                     purpose,
                     expires_at,
-                };
-                match declarations
-                    .iter_mut()
-                    .find(|d| d.declaration_ref == declaration_ref)
-                {
-                    Some(existing) => *existing = record.clone(),
-                    None => declarations.push(record.clone()),
-                }
-                json!({"status":"declared","advisory":true,"declaration":record})
+                })
             }
             Declaration::Remove { declaration_ref } => {
-                let index = declarations
-                    .iter()
-                    .position(|d| d.declaration_ref == declaration_ref)
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::NotFound, "declaration not found")
-                    })?;
-                if declarations[index].principal_ref != principal.0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "declaration belongs to another principal",
-                    ));
-                }
+                PreparedDeclaration::Remove { declaration_ref }
+            }
+        };
+        let result = match decide_declaration(principal, operation, &declarations) {
+            DeclarationDecision::Insert(record) => {
+                declarations.push(record.clone());
+                json!({"status":"declared","advisory":true,"declaration":record})
+            }
+            DeclarationDecision::Replace { index, record } => {
+                declarations[index] = record.clone();
+                json!({"status":"declared","advisory":true,"declaration":record})
+            }
+            DeclarationDecision::Remove {
+                index,
+                declaration_ref,
+            } => {
                 declarations.remove(index);
                 json!({"status":"removed","advisory":true,"declaration_ref":declaration_ref})
+            }
+            DeclarationDecision::RejectOtherPrincipal => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "declaration belongs to another principal",
+                ));
+            }
+            DeclarationDecision::NotFound => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "declaration not found",
+                ));
             }
         };
         declarations.sort_by(|a, b| a.declaration_ref.cmp(&b.declaration_ref));
@@ -440,7 +448,7 @@ fn declaration_expiry(expires_at: &str, now_ms: u128) -> Result<ExpiryDecision, 
 
 /// Advisory coordination only. Expiry marks a declaration stale for readers;
 /// it does not acquire, renew, release or authorize any authoritative lease.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AdvisoryDeclaration {
     declaration_ref: String,
@@ -450,6 +458,57 @@ struct AdvisoryDeclaration {
     scope: String,
     purpose: String,
     expires_at: String,
+}
+
+/// A validated Set record or an exact declaration reference to remove.
+enum PreparedDeclaration {
+    Set(AdvisoryDeclaration),
+    Remove { declaration_ref: String },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DeclarationDecision {
+    Insert(AdvisoryDeclaration),
+    Replace {
+        index: usize,
+        record: AdvisoryDeclaration,
+    },
+    Remove {
+        index: usize,
+        declaration_ref: String,
+    },
+    RejectOtherPrincipal,
+    NotFound,
+}
+
+/// Select the advisory mutation from data; canonical ownership is not a grant.
+fn decide_declaration(
+    principal: &PrincipalId,
+    operation: PreparedDeclaration,
+    existing: &[AdvisoryDeclaration],
+) -> DeclarationDecision {
+    match operation {
+        PreparedDeclaration::Set(record) => match existing
+            .iter()
+            .position(|item| item.declaration_ref == record.declaration_ref)
+        {
+            Some(index) => DeclarationDecision::Replace { index, record },
+            None => DeclarationDecision::Insert(record),
+        },
+        PreparedDeclaration::Remove { declaration_ref } => match existing
+            .iter()
+            .position(|item| item.declaration_ref == declaration_ref)
+        {
+            None => DeclarationDecision::NotFound,
+            Some(index) if existing[index].principal_ref != principal.0 => {
+                DeclarationDecision::RejectOtherPrincipal
+            }
+            Some(index) => DeclarationDecision::Remove {
+                index,
+                declaration_ref,
+            },
+        },
+    }
 }
 
 fn write_declarations(dir: &Path, records: &[AdvisoryDeclaration]) -> io::Result<()> {
@@ -586,6 +645,144 @@ mod tests {
     fn value(result: CallToolResult) -> Value {
         assert_ne!(result.is_error, Some(true), "{result:?}");
         result.structured_content.unwrap()
+    }
+
+    #[test]
+    fn declaration_decision_table() {
+        let record = |reference: &str, principal: &str, purpose: &str| AdvisoryDeclaration {
+            declaration_ref: reference.into(),
+            resource_ref: ResourceRef("fixture-resource".into()),
+            principal_ref: principal.into(),
+            worktree: "/fixture/worktree".into(),
+            scope: "src".into(),
+            purpose: purpose.into(),
+            expires_at: "2099-01-01T00:00:00Z".into(),
+        };
+        let alice = record("declaration-alice", "alice", "review");
+        let bob = record("declaration-bob", "bob", "build");
+        let after = record("declaration-after", "carol", "docs");
+        let updated = record("declaration-alice", "alice", "updated purpose");
+        let another = record("declaration-new", "alice", "another scope");
+        let mut expired = alice.clone();
+        expired.expires_at = "2000-01-01T00:00:00Z".into();
+        let remove = |reference: &str| PreparedDeclaration::Remove {
+            declaration_ref: reference.into(),
+        };
+        let cases = [
+            (
+                "new alice set",
+                "alice",
+                PreparedDeclaration::Set(alice.clone()),
+                vec![],
+                DeclarationDecision::Insert(alice.clone()),
+            ),
+            (
+                "same set still replaces and persists",
+                "alice",
+                PreparedDeclaration::Set(alice.clone()),
+                vec![bob.clone(), alice.clone(), after.clone()],
+                DeclarationDecision::Replace {
+                    index: 1,
+                    record: alice.clone(),
+                },
+            ),
+            (
+                "changed purpose replaces exact declaration",
+                "alice",
+                PreparedDeclaration::Set(updated.clone()),
+                vec![bob.clone(), alice.clone(), after.clone()],
+                DeclarationDecision::Replace {
+                    index: 1,
+                    record: updated,
+                },
+            ),
+            (
+                "new reference does not replace caller's other declaration",
+                "alice",
+                PreparedDeclaration::Set(another.clone()),
+                vec![alice.clone(), bob.clone()],
+                DeclarationDecision::Insert(another),
+            ),
+            (
+                "another authorized principal may declare",
+                "bob",
+                PreparedDeclaration::Set(bob.clone()),
+                vec![alice.clone()],
+                DeclarationDecision::Insert(bob.clone()),
+            ),
+            (
+                "owner removes middle item",
+                "alice",
+                remove("declaration-alice"),
+                vec![bob.clone(), alice.clone(), after.clone()],
+                DeclarationDecision::Remove {
+                    index: 1,
+                    declaration_ref: "declaration-alice".into(),
+                },
+            ),
+            (
+                "owner removes first item",
+                "bob",
+                remove("declaration-bob"),
+                vec![bob.clone(), alice.clone()],
+                DeclarationDecision::Remove {
+                    index: 0,
+                    declaration_ref: "declaration-bob".into(),
+                },
+            ),
+            (
+                "foreign principal cannot remove",
+                "bob",
+                remove("declaration-alice"),
+                vec![bob.clone(), alice.clone(), after],
+                DeclarationDecision::RejectOtherPrincipal,
+            ),
+            (
+                "principal prefix is not an owner",
+                "alice-extra",
+                remove("declaration-alice"),
+                vec![alice.clone()],
+                DeclarationDecision::RejectOtherPrincipal,
+            ),
+            (
+                "principal is case sensitive",
+                "Alice",
+                remove("declaration-alice"),
+                vec![alice.clone()],
+                DeclarationDecision::RejectOtherPrincipal,
+            ),
+            (
+                "missing remove from empty store",
+                "alice",
+                remove("missing"),
+                vec![],
+                DeclarationDecision::NotFound,
+            ),
+            (
+                "missing remove from nonempty store",
+                "alice",
+                remove("missing"),
+                vec![alice, bob],
+                DeclarationDecision::NotFound,
+            ),
+            (
+                "owner may remove expired advisory metadata",
+                "alice",
+                remove("declaration-alice"),
+                vec![expired],
+                DeclarationDecision::Remove {
+                    index: 0,
+                    declaration_ref: "declaration-alice".into(),
+                },
+            ),
+        ];
+        for (name, principal, operation, existing, expected) in cases {
+            assert_eq!(
+                decide_declaration(&PrincipalId(principal.into()), operation, &existing),
+                expected,
+                "{name}",
+            );
+        }
     }
 
     #[test]
@@ -819,7 +1016,6 @@ mod tests {
                 declaration_ref: declaration_ref.into(),
             },
         };
-        assert_eq!(f.call("bob", remove.clone()).await.is_error, Some(true));
         assert!(
             claim::read_current(&f.config.resources, &resource(), Authorization::Authorized)
                 .unwrap()
@@ -842,6 +1038,26 @@ mod tests {
             .resources
             .read_owner_bytes(&resource(), Authorization::Authorized)
             .unwrap();
+        let (dir, _) = f
+            .config
+            .resources
+            .read_local_resource_marker(&resource(), Authorization::Authorized)
+            .unwrap();
+        let declarations_before = fs::read(dir.join("declarations.json")).unwrap();
+        let refused = f.call("bob", remove.clone()).await;
+        assert_eq!(refused.is_error, Some(true));
+        assert!(format!("{refused:?}").contains("declaration belongs to another principal"));
+        assert_eq!(
+            f.config
+                .resources
+                .read_owner_bytes(&resource(), Authorization::Authorized)
+                .unwrap(),
+            owner_before,
+        );
+        assert_eq!(
+            fs::read(dir.join("declarations.json")).unwrap(),
+            declarations_before
+        );
         let snapshot = value(
             f.call(
                 "alice",
@@ -871,7 +1087,11 @@ mod tests {
             "system clock unavailable"
         );
         assert_eq!(clock_unavailable["claim"], snapshot["claim"]);
-        value(f.call("alice", remove).await);
+        let removed = value(f.call("alice", remove).await);
+        assert_eq!(removed["status"], "removed");
+        let persisted: Vec<AdvisoryDeclaration> =
+            serde_json::from_slice(&fs::read(dir.join("declarations.json")).unwrap()).unwrap();
+        assert!(persisted.is_empty());
         assert_eq!(
             f.config
                 .resources
