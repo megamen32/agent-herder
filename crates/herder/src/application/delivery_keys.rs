@@ -16,10 +16,42 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::{Duration, Instant},
 };
 
 pub(crate) const CANONICAL_RESUME_PREFIX: &str = "compat-resume:v1:";
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+const INIT_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
+const INIT_LOCK_RETRY: Duration = Duration::from_millis(10);
+
+// Independent owners bootstrap the same resource registry concurrently.
+// Only initialization waits: per-key delivery reservations remain fail-closed
+// and nonblocking. Bound the wait so a genuinely stuck owner cannot stall
+// service startup indefinitely.
+fn lock_initialization(file: &File, timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if !matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        ) {
+            return Err(error);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "delivery key initialization lock timed out",
+            ));
+        }
+        thread::sleep(remaining.min(INIT_LOCK_RETRY));
+    }
+}
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -150,9 +182,7 @@ impl DeliveryKeyRegistry {
         Self::marker(&authority)?;
         let init_path = authority.root.join("delivery-bindings.init.lock");
         let init = private_file(&init_path, true, true)?;
-        if unsafe { libc::flock(init.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        lock_initialization(&init, INIT_LOCK_TIMEOUT)?;
         let actual = fs::symlink_metadata(&init_path)?;
         let pinned = init.metadata()?;
         if (actual.dev(), actual.ino()) != (pinned.dev(), pinned.ino()) {
