@@ -119,7 +119,7 @@ pub fn cloud_wait_session(reference: &str) -> Option<&str> {
         .filter(|session| valid_session(session))
 }
 
-fn valid_session(session: &str) -> bool {
+pub fn valid_session(session: &str) -> bool {
     session
         .strip_prefix("session_")
         .or_else(|| session.strip_prefix("cse_"))
@@ -346,7 +346,12 @@ impl<S: CloudSessionSender> ParentSink for ClaudeWebParent<'_, S> {
         let message = item.payload["message"]
             .as_str()
             .ok_or(ParentSinkError::unknown("invalid_callback"))?;
-        self.send_message(message, &item.request_key).map(Some)
+        let message = if message.starts_with("[herder callback]") {
+            message.to_owned()
+        } else {
+            format!("[herder callback] {message}")
+        };
+        self.send_message(&message, &item.request_key).map(Some)
     }
 }
 
@@ -387,7 +392,10 @@ mod tests {
             message: &str,
             key: &str,
         ) -> Result<Value, ParentSinkError> {
-            assert_eq!((id, message, key), ("session_01fake", "done", "stable"));
+            assert_eq!(
+                (id, message, key),
+                ("session_01fake", "[herder callback] done", "stable")
+            );
             Ok(json!({"ok":true,"session_id":id}))
         }
     }
@@ -416,6 +424,14 @@ mod tests {
     }
 
     #[test]
+    fn explicit_target_validation_accepts_only_supported_cloud_ids() {
+        assert!(valid_session("session_0163HBuECxj9a9oqnEhpxMyH"));
+        assert!(valid_session("cse_01AbC"));
+        assert!(!valid_session("session_bad-target"));
+        assert!(!valid_session("other_01AbC"));
+    }
+
+    #[test]
     fn enrolled_completion_reopens_from_disk_and_retries_the_same_callback() {
         use crate::{
             application::completion::{Admission, CompletionCore},
@@ -430,7 +446,7 @@ mod tests {
                 message: &str,
                 key: &str,
             ) -> Result<Value, ParentSinkError> {
-                assert_eq!((id, message), ("session_test", "done"));
+                assert_eq!((id, message), ("session_test", "[herder callback] done"));
                 let mut keys = self.0.borrow_mut();
                 keys.push(key.into());
                 if keys.len() == 1 {

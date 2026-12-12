@@ -175,6 +175,36 @@ describe("workflow API contract", () => {
     expect(result.activeRuns[0].steps[0].session).toBeUndefined();
     expect(sessionKeyFromHash(new URL(result.activeRuns[0].steps[1].session!.url, "http://localhost").hash)).toBe("codex:thread:7");
   });
+  it.each([
+    ["sleep", "wait"], ["agent.ask", "agent"], ["agent", "agent"],
+    ["trigger", "trigger"], ["phase", "phase"], ["branch", "branch"],
+    ["wait", "wait"], ["retry", "retry"], ["receipt", "receipt"],
+    ["code", "code"], ["http", "code"], ["other", "code"],
+  ])("classifies runtime node %s as %s", async (kind, expected) => {
+    const fetchImpl: typeof fetch = async (input) => {
+      const path = String(input);
+      const payload = path === "/api/workflow-runs"
+        ? { runs: [{ id: "run", state: "waiting", created_at_ms: 1000, updated_at_ms: 1000 }] }
+        : path.endsWith("/graph") ? { graph: { nodes: [{ id: "step", kind, status: "waiting" }] } }
+        : path === "/api/workflow-automations" ? { automations: [] } : { workflows: [] };
+      return new Response(JSON.stringify(payload));
+    };
+    const overview = await createWorkflowClient(fetchImpl).list("run");
+    expect(overview.activeRuns[0].steps[0]).toMatchObject({ id: "step", kind: expected });
+  });
+
+  it.each([".", ".."])("refuses an unaddressable name %s before making a REST request", async (name) => {
+    const calls: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      calls.push(String(input));
+      return new Response(JSON.stringify({ workflow: { name, source: "source", revision: 1, updated_at_ms: 1000 } }));
+    };
+    const client = createWorkflowClient(fetchImpl);
+    await expect(client.createDefinition({ name, source: "source" })).rejects.toThrow("workflow_name_not_addressable");
+    await expect(client.updateDefinition(name, { source: "source", expectedRevision: 1 })).rejects.toThrow("workflow_name_not_addressable");
+    expect(calls).toEqual([]);
+  });
+
   it("uses the backend definition graph rather than guessing calls in strings", async () => {
     const fetchImpl: typeof fetch = async (input) => new Response(JSON.stringify(String(input).endsWith("/graph")
       ? { graph: { revision: 1, nodes: [{ id: "code", kind: "code", label: "TypeScript code" }, ...["agent", "ask", "phase", "wait", "sleep", "retry", "fallback", "branch", "deliver", "callback", "mcp", "http", "browser", "git", "herder", "log", "now", "review", "other"].map((operation) => ({ id: operation, kind: "operation", operation }))] } }
@@ -327,5 +357,11 @@ describe("workflow code and inspection", () => {
     expect(css).toContain("prefers-reduced-motion: reduce");
     expect(main).toContain("{showWorkflows && <WorkflowScreen />}");
     expect(navigation).toContain('label: "Workflows"');
+    const workspaceCss = readFileSync(new URL("../src/web-ui/workspace.css", import.meta.url), "utf8");
+    const mobile = workspaceCss.slice(workspaceCss.lastIndexOf("@media(max-width:900px)"));
+    const domOrder = ["jobs", "workflows", "menu"].sort((a, b) =>
+      navigation.indexOf('id: "' + a + '"') - navigation.indexOf('id: "' + b + '"'));
+    const order = (id: string) => Number(mobile.match(new RegExp("\\.nav-item-" + id + "\\s*\\{[^}]*order:\\s*(\\d+)"))?.[1] ?? 0);
+    expect([...domOrder].sort((a, b) => order(a) - order(b))).toEqual(domOrder);
   });
 });

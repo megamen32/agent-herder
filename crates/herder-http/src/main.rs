@@ -137,7 +137,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap()
                     .join(".agent-herder/oauth.json")
             }),
-        format!("{origin}"),
+        origin.clone(),
         format!("{origin}/mcp"),
     );
     // The previous server's public registrations belong only to this issuer and owner store.
@@ -304,6 +304,10 @@ fn write_token_file(path: &Path, token: &str) -> Result<(), Box<dyn std::error::
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "HTTP composition boundary keeps independently owned services explicit"
+)]
 async fn serve_http<H: ServerHandler + 'static>(
     listener: tokio::net::TcpListener,
     address: SocketAddr,

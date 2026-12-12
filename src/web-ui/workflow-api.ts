@@ -111,7 +111,7 @@ type RuntimeAutomation = { automation_ref: string; workflow: string; enabled: bo
 type RuntimeRun = { id: string; state: WorkflowRunStatus; created_at_ms: number; updated_at_ms: number; metadata?: { workflow?: string } | null; error?: string | null };
 type RuntimeNode = { id: string; kind: string; label?: string; operation?: string; status?: string; session?: { label: string; url: string }; native_session_id?: string; harness?: string; remote?: boolean };
 type RuntimeState = { key: string; value: unknown; secret: boolean; redacted: boolean; revision: number; last_writer_run?: string | null; last_writer_at_ms: number };
-const operationKind = (operation: string): WorkflowStepKind => ({ agent: "agent", ask: "agent", phase: "phase", wait: "wait", sleep: "wait", retry: "retry", fallback: "branch", branch: "branch", deliver: "receipt", callback: "receipt", mcp: "receipt" } as Record<string, WorkflowStepKind>)[operation] ?? "code";
+const operationKind = (operation: string): WorkflowStepKind => ({ trigger: "trigger", agent: "agent", ask: "agent", "agent.ask": "agent", phase: "phase", wait: "wait", sleep: "wait", retry: "retry", fallback: "branch", branch: "branch", receipt: "receipt", deliver: "receipt", callback: "receipt", mcp: "receipt", code: "code" } as Record<string, WorkflowStepKind>)[operation] ?? "code";
 const date = (value: number) => new Date(value).toISOString();
 const definitionView = (value: RuntimeDefinition): WorkflowDefinition => ({ name: value.name, source: value.source, revision: value.revision, updatedAt: date(value.updated_at_ms) });
 const resourceView = ({ mode, status, armedWaits, subscriptionState, target, uri, linkedRun }: WorkflowResourceTriggerState): WorkflowResourceTriggerState => ({
@@ -130,7 +130,7 @@ const runView = (value: RuntimeRun, nodes: RuntimeNode[] = [], state: RuntimeSta
   id: value.id, workflowName: value.metadata?.workflow ?? "", status: value.state, trigger: "Manual / automation",
   startedAt: date(value.created_at_ms), finishedAt: ["completed", "failed", "cancelled", "interrupted"].includes(value.state) ? date(value.updated_at_ms) : undefined,
   error: value.error ?? undefined,
-  steps: nodes.map((node) => ({ id: node.id, kind: (node.kind === "agent.ask" ? "agent" : ["trigger", "phase", "agent", "branch", "wait", "retry", "receipt"].includes(node.kind) ? node.kind : "code") as WorkflowStepKind, label: node.kind, status: (["pending", "running", "waiting", "completed", "failed", "skipped"].includes(node.status ?? "") ? node.status : "unknown") as WorkflowStepStatus, session: node.session ?? (node.remote === false && node.harness && node.native_session_id ? { label: node.native_session_id, url: sessionUrl({ harness: node.harness, id: node.native_session_id }) } : undefined) })),
+  steps: nodes.map((node) => ({ id: node.id, kind: operationKind(node.kind), label: node.kind, status: (["pending", "running", "waiting", "completed", "failed", "skipped"].includes(node.status ?? "") ? node.status : "unknown") as WorkflowStepStatus, session: node.session ?? (node.remote === false && node.harness && node.native_session_id ? { label: node.native_session_id, url: sessionUrl({ harness: node.harness, id: node.native_session_id }) } : undefined) })),
   state: state.map((item) => ({ key: item.key, redactedValue: item.secret || item.redacted || item.secret === undefined || item.redacted === undefined ? "••••••••" : JSON.stringify(item.value) ?? "null", revision: item.revision, lastWriter: item.last_writer_run ?? "—", lastWrittenAt: date(item.last_writer_at_ms) })),
 });
 
@@ -149,7 +149,13 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
     if (body === undefined) throw new Error("Workflow API returned an empty response");
     return body as T;
   };
-  const definitionPath = (name: string) => `/api/workflows/${encodeURIComponent(name)}`;
+  const requireAddressableName = (name: string): void => {
+    if (name === "." || name === "..") throw new Error("workflow_name_not_addressable");
+  };
+  const definitionPath = (name: string) => {
+    requireAddressableName(name);
+    return "/api/workflows/" + encodeURIComponent(name);
+  };
 
   return {
     list: async (selectedRunId) => {
@@ -195,10 +201,13 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
       if (graph.value.graph.revision !== definition.workflow.revision) return { ...definitionView(definition.workflow), graphError: "Graph revision does not match definition" };
       return { ...definitionView(definition.workflow), graph: graph.value.graph.nodes.map((node) => ({ id: node.id, kind: operationKind(node.operation ?? node.kind), label: node.operation ?? node.label ?? node.kind, status: "unknown" })) };
     },
-    createDefinition: async (input) => definitionView((await request<{ workflow: RuntimeDefinition }>("/api/workflows", {
-      method: "POST",
-      body: JSON.stringify(input),
-    })).workflow),
+    createDefinition: async (input) => {
+      requireAddressableName(input.name);
+      return definitionView((await request<{ workflow: RuntimeDefinition }>("/api/workflows", {
+        method: "POST",
+        body: JSON.stringify(input),
+      })).workflow);
+    },
     updateDefinition: async (name, input) => definitionView((await request<{ workflow: RuntimeDefinition }>(definitionPath(name), {
       method: "PUT",
       body: JSON.stringify(input),

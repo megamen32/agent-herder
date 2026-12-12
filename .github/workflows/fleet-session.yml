@@ -99,6 +99,8 @@ jobs:
         env:
           AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
         run: cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core --lib
+      - name: Verify durable receipt reconciliation against the scoped store
+        run: cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core --test scoped_receipt_recovery
       - name: Build the isolated owner bootstrap
         run: cargo build --locked --release --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml --target-dir target-rust-core
       - name: Verify the external MCP door on the built binary

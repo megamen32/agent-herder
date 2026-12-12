@@ -35,12 +35,12 @@ impl ScopedAuthority {
         let mut grants = base.to_vec();
         if let Some(policy) = policy
             && let Ok(Some(grant)) = policy.session_read_grant(&principal.id, &instance, &session)
-                && grant.principal == principal.id
-                    && grant.action == Action::Read
-                    && grant.resource == PrivateResource::Session(session.clone())
-                {
-                    grants.push(grant);
-                }
+            && grant.principal == principal.id
+            && grant.action == Action::Read
+            && grant.resource == PrivateResource::Session(session.clone())
+        {
+            grants.push(grant);
+        }
         identity
             .authorize(&grants, &PrivateResource::Session(session), Action::Read)
             .map_err(|_| GateError::Invalid)?;

@@ -1137,6 +1137,30 @@ impl ScopedAuthority {
     ) -> Result<InterruptDisposition, GateError> {
         authorize_session(identity, grants, b)?;
         let scope = format!("session:{}", b.target_ref);
+        {
+            let (_guard, writer) = self.lock_wait()?;
+            if let crate::application::reconcile::StoredReceipt::Found(receipt) = writer
+                .load_native_receipt(b)
+                .map_err(|_| GateError::Store)?
+            {
+                let existing: Option<(String, String)> = writer
+                    .connection()
+                    .query_row(
+                        "SELECT native_turn_id,state FROM humanstop_interrupts WHERE intent_id=?1 OR (session_ref=?2 AND native_turn_id=?3)",
+                        params![b.intent_id,b.target_ref,receipt.native_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|_| GateError::Store)?;
+                if let Some((turn, state)) = existing {
+                    return Ok(match (turn == receipt.native_id, state.as_str()) {
+                        (true, "acknowledged") => InterruptDisposition::InterruptAcknowledged,
+                        (true, "not_sent") => InterruptDisposition::InterruptNotSent,
+                        _ => InterruptDisposition::InterruptUnknown,
+                    });
+                }
+            }
+        }
         let status = self.stop(identity, grants, &scope, reason, now)?;
         if status == StopDisposition::HeldBeforeHandoff {
             return Ok(InterruptDisposition::HeldBeforeHandoff);
@@ -1200,6 +1224,7 @@ impl ScopedAuthority {
         session: &SessionRef,
         instance: &crate::domain::address::InstanceRef,
         preferred_request_key: &str,
+        require_exact: bool,
     ) -> Result<Option<NativeInterruptBinding>, GateError> {
         let (address, _) = self.resolve_session_read(identity, grants, session, instance)?;
         let (_gate, writer) = self.lock()?;
@@ -1210,12 +1235,12 @@ impl ScopedAuthority {
         let mut statement = writer
             .connection()
             .prepare(
-                "SELECT intent_id,request_key FROM intents WHERE principal=?1 AND target=?2 AND native_receipt IS NOT NULL AND state IN ('dispatching','admitted','unknown','confirmed') ORDER BY CASE WHEN request_key=?3 THEN 0 ELSE 1 END, updated_at DESC, intent_id DESC",
+                "SELECT intent_id,request_key FROM intents WHERE principal=?1 AND target=?2 AND native_receipt IS NOT NULL AND state IN ('dispatching','admitted','unknown','confirmed') AND (?4=0 OR request_key=?3) ORDER BY CASE WHEN request_key=?3 THEN 0 ELSE 1 END, updated_at DESC, intent_id DESC",
             )
             .map_err(|_| GateError::Store)?;
         let rows = statement
             .query_map(
-                params![principal, session.0, preferred_request_key],
+                params![principal, session.0, preferred_request_key, require_exact],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )
             .map_err(|_| GateError::Store)?;

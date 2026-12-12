@@ -522,6 +522,28 @@ fn opencode_failure(error: &serde_json::Value) -> String {
 struct MessageReader(Arc<Mutex<NativeReader>>);
 
 impl ScopedMessageReader for MessageReader {
+    fn supports_native_pagination(&self) -> bool {
+        true
+    }
+    fn read_native_page(
+        &mut self,
+        target: &SessionAddress,
+        cursor: &str,
+    ) -> Result<Option<serde_json::Value>, ()> {
+        let reader = self.0.lock().map_err(|_| ())?.clone();
+        let target = target.clone();
+        let cursor = cursor.to_owned();
+        let messages = thread_block_on(async move {
+            reader
+                .reader
+                .get_session_messages_page(&target, &cursor)
+                .await
+        })
+        .map_err(|_| ())?;
+        Ok(Some(
+            json!({"messages":messages.messages,"next_cursor":messages.next}),
+        ))
+    }
     fn read_message_snapshot(
         &mut self,
         target: &SessionAddress,
@@ -851,6 +873,15 @@ impl OwnerApp {
                 return CallToolResult::structured_error(json!({"code":code,"effect":"none"}));
             }
         };
+        let callbacks = match super::owner_reads::read_store(&self.policy).and_then(|db| {
+            herder::application::completion::outbox_for_child(&db, &canonical.0)
+                .map_err(|_| "scope_unavailable")
+        }) {
+            Ok(callbacks) => callbacks,
+            Err(code) => {
+                return CallToolResult::structured_error(json!({"code":code,"effect":"none"}));
+            }
+        };
         let session = match self
             .reader
             .reader
@@ -905,6 +936,7 @@ impl OwnerApp {
             if after.time.updated != session.time.updated {
                 return CallToolResult::structured(json!({
                     "session_ref": canonical.0,
+                    "callbacks": callbacks,
                     "status": "running",
                     "complete": false,
                     "source": {"kind":"native-session-resource","bounded":true,"changedDuringRead":true}
@@ -923,6 +955,7 @@ impl OwnerApp {
             herder::application::interface_quota::snapshot(provider, model, None, None).await;
         CallToolResult::structured(json!({
             "session_ref": canonical.0,
+            "callbacks": callbacks,
             "status": status,
             "native_session_id": address.native_session_id,
             "lastActivityAt": session.time.updated as i64,
@@ -1023,6 +1056,51 @@ impl ApplicationPort for OwnerApp {
             }
             if let catalog::Request::Session(catalog::Session::Status { session_ref }) = &request {
                 return Some(self.status(identity, session_ref).await);
+            }
+            if let catalog::Request::Session(catalog::Session::Messages {
+                session_ref,
+                cursor: Some(cursor),
+            }) = &request
+                && cursor == "last_assistant"
+            {
+                let (canonical, address, _) = match super::owner_reads::authorize_reference(
+                    identity,
+                    &self.policy,
+                    &self.instance,
+                    session_ref,
+                ) {
+                    Ok(value) => value,
+                    Err(code) => {
+                        return Some(rmcp::model::CallToolResult::structured_error(
+                            json!({"code":code,"effect":"none"}),
+                        ));
+                    }
+                };
+                return Some(
+                    match self.reader.reader.latest_assistant_message(&address).await {
+                        Ok(assistant) => {
+                            if !matches!(
+                                super::owner_reads::authorize_reference(identity, &self.policy, &self.instance, session_ref),
+                                Ok((ref current, ref target, _)) if current == &canonical && target == &address
+                            ) {
+                                return Some(rmcp::model::CallToolResult::structured_error(
+                                    json!({"code":"scope_unavailable","effect":"none"}),
+                                ));
+                            }
+                            let messages: Vec<_> = assistant.into_iter().map(|message| json!({
+                            "id":message.message_id,"role":"assistant","text":message.text,
+                            "time":message.time,"partial":message.partial,"truncated":message.truncated
+                        })).collect();
+                            rmcp::model::CallToolResult::structured(json!({
+                                "session_ref":canonical.0,
+                                "page":{"messages":messages,"next_cursor":null,"complete":true}
+                            }))
+                        }
+                        Err(_) => rmcp::model::CallToolResult::structured_error(
+                            json!({"code":"source_unavailable","effect":"none"}),
+                        ),
+                    },
+                );
             }
             let mut request = request.into_owner_read();
             if let catalog::Request::Session(catalog::Session::Messages { session_ref, .. }) =
@@ -1337,6 +1415,13 @@ pub async fn build(
             .with_caller_session(opened.owner.caller_session.clone()),
     );
     let config = ProcessRuntimeConfig::from_environment()?;
+    let native_exec = super::owner_launch::open_native_exec(
+        opened.owner.native_exec.clone(),
+        config.as_ref(),
+        &policy,
+        &authority,
+        &identity,
+    )?;
     let mut deliver = ScopedDeliverApplication::new(
         authority.clone(),
         instance.clone(),
@@ -1426,6 +1511,7 @@ pub async fn build(
         reader.clone(),
         &instance.instance_id,
         &opened.owner.cwd,
+        native_exec,
     )?;
     workflows.start_tick();
     let app = Arc::new(OwnerApp {

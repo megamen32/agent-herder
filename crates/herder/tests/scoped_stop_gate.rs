@@ -704,9 +704,24 @@ async fn rust_owner_stop_selects_confirmed_receipt_and_deduplicates_interrupt() 
         catalog::Request::Stop(catalog::Stop::Stop {
             session_ref: "issued".into(),
             request_key: "stop-key".into(),
+            expected_delivery_key: None,
         })
     };
-    let first = app.call(&identity(), request()).await.unwrap();
+    // A workflow stop with an unknown exact delivery must not fall back
+    // to the most recent receipt in the same session.
+    let mismatched = app.call(&identity(), catalog::Request::Stop(catalog::Stop::Stop {
+        session_ref: "issued".into(),
+        request_key: "workflow-stop".into(),
+        expected_delivery_key: Some("not-the-owned-delivery".into()),
+    })).await.unwrap();
+    assert_eq!(mismatched.structured_content.as_ref().unwrap()["native_interrupt"],
+        "required_or_reconcile");
+    assert_eq!(interrupt.calls.load(Ordering::SeqCst), 0);
+    let first = app.call(&identity(), catalog::Request::Stop(catalog::Stop::Stop {
+        session_ref: "issued".into(),
+        request_key: "workflow-stop".into(),
+        expected_delivery_key: Some("k".into()),
+    })).await.unwrap();
     assert_eq!(
         first.structured_content.as_ref().unwrap()["native_interrupt"],
         "acknowledged"
@@ -1860,22 +1875,26 @@ struct BlockedCreator {
     instance: InstanceRef,
     ready: mpsc::SyncSender<()>,
     proceed: std::sync::Mutex<mpsc::Receiver<()>>,
+    calls: Arc<AtomicUsize>,
 }
 impl BoundedFreshRootCreate for BlockedCreator {
     fn instance(&self) -> &InstanceRef {
         &self.instance
     }
     fn create_root_bounded(&self, _: &str, _: &str) -> Result<SessionAddress, SubmitError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.ready.send(()).unwrap();
         self.proceed.lock().unwrap().recv().unwrap();
         Ok(address())
     }
 }
 #[test]
-fn fresh_root_is_gated_from_before_native_create_through_atomic_scope_commit() {
+fn stop_during_native_create_prevents_scope_commit_and_never_redispatches() {
     let f = Fixture::new();
     let (ready_tx, ready_rx) = mpsc::sync_channel(0);
     let (go_tx, go_rx) = mpsc::sync_channel(0);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let create_calls = calls.clone();
     let db = f.db.clone();
     let gate = f.gate.clone();
     let creator = std::thread::spawn(move || {
@@ -1888,6 +1907,7 @@ fn fresh_root_is_gated_from_before_native_create_through_atomic_scope_commit() {
                     instance: address().instance,
                     ready: ready_tx,
                     proceed: std::sync::Mutex::new(go_rx),
+                    calls: create_calls,
                 },
                 &Issuer,
                 &Generation,
@@ -1904,25 +1924,103 @@ fn fresh_root_is_gated_from_before_native_create_through_atomic_scope_commit() {
     });
     ready_rx.recv().unwrap();
     let stop_authority = f.authority();
+    let (stop_tx, stop_rx) = mpsc::sync_channel(1);
     let stopper = std::thread::spawn(move || {
-        stop_authority.stop(&identity(), &grants(), "global", "stop", "now")
+        stop_tx
+            .send(stop_authority.stop(&identity(), &grants(), "global", "stop", "now"))
+            .unwrap();
     });
+    // Native creation holds its durable claim, not the global write gate.
+    // Establish STOP before releasing the native reply instead of racing two
+    // threads for the commit gate and accepting whichever happens to win.
+    assert_eq!(
+        stop_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap()
+            .unwrap(),
+        StopDisposition::HeldBeforeHandoff
+    );
+    stopper.join().unwrap();
     let db = Connection::open(&f.db).unwrap();
     let count:i64=db.query_row("SELECT (SELECT count(*) FROM session_bindings)+(SELECT count(*) FROM humanstop_sessions)+(SELECT count(*) FROM humanstop_scopes)",[],|r|r.get(0)).unwrap();
     assert_eq!(count, 0);
     drop(db);
     go_tx.send(()).unwrap();
-    assert_eq!(
-        creator.join().unwrap(),
-        CreateResult::Created(SessionRef("issued".into()))
-    );
+    assert_eq!(creator.join().unwrap(), CreateResult::Unknown);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     let db = Connection::open(&f.db).unwrap();
     let result:(i64,i64,i64)=db.query_row("SELECT (SELECT count(*) FROM session_bindings WHERE session_ref='issued'),(SELECT count(*) FROM humanstop_sessions WHERE session_ref='issued' AND scope_generation='scope-1'),(SELECT count(*) FROM humanstop_scopes WHERE session_ref='issued')",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
-    assert_eq!(result, (1, 1, 2));
+    assert_eq!(result, (0, 0, 0));
+    let state: String = db
+        .query_row(
+            "SELECT state FROM intents WHERE intent_id='create'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "unknown");
+    let held: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM humanstop_holds WHERE scope_ref='global' AND released_at IS NULL)", [], |r| r.get(0)).unwrap();
+    assert!(held);
+    drop(db);
+
+    // Model an authorized release in this private fixture. Even without the
+    // hold, reopening the exact durable key cannot dispatch native create again.
+    let meta = fs::metadata(&f.gate).unwrap();
+    let gate = acquire_pinned(&f.gate, meta.dev(), meta.ino()).unwrap();
+    let writer = Connection::open(&f.db).unwrap();
+    let version: i64 = writer
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    writer
+        .create_scalar_function(
+            "herder_writer_version",
+            0,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            move |_| Ok(version),
+        )
+        .unwrap();
     assert_eq!(
-        stopper.join().unwrap().unwrap(),
-        StopDisposition::HeldBeforeHandoff
+        writer
+            .execute(
+                "UPDATE humanstop_holds SET released_at='later' WHERE scope_ref='global'",
+                []
+            )
+            .unwrap(),
+        1
     );
+    drop(writer);
+    drop(gate);
+    let retry = RefusesBeforeWrite(address().instance, AtomicUsize::new(0));
+    assert_eq!(
+        f.authority()
+            .create_fresh_root(
+                &identity(),
+                &grants(),
+                &retry,
+                &Issuer,
+                &Generation,
+                CreateRequest {
+                    intent_id: "create",
+                    task_id: "create-task",
+                    request_key: "create-key",
+                    specification: "isolated",
+                    now: "now",
+                    retain_until: "later",
+                },
+            )
+            .unwrap(),
+        CreateResult::Existing
+    );
+    assert_eq!(retry.1.load(Ordering::SeqCst), 0);
+    let db = Connection::open(&f.db).unwrap();
+    let state: String = db
+        .query_row(
+            "SELECT state FROM intents WHERE intent_id='create'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "unknown");
 }
 
 #[test]
@@ -2940,7 +3038,7 @@ async fn create_prompt_success_and_unknown_create_are_never_replayed() {
                 "exact prior receipt must be recovered: {second:?}"
             );
         }
-        assert_eq!(creator.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
         assert_eq!(sender.0.load(Ordering::SeqCst), if unknown { 0 } else { 1 });
     }
 }
@@ -4098,13 +4196,17 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                 );
             }
             let conflict=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":{"instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/second","request_key":"key"}}})).await;
-            assert_eq!(conflict["result"]["resultType"], "task", "{conflict}");
-            let conflict_id = conflict["result"]["taskId"].as_str().unwrap();
-            let conflict_status=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":9,"method":"tasks/get","params":{"_meta":meta,"taskId":conflict_id}})).await;
+            assert_eq!(conflict["result"]["resultType"], "complete", "{conflict}");
+            assert_eq!(conflict["result"]["isError"], true);
+            assert!(conflict["result"]["taskId"].is_null());
             assert_eq!(
-                conflict_status["result"]["result"]["structuredContent"]["code"],
-                "idempotency_conflict",
-                "{conflict_status}"
+                conflict["result"]["structuredContent"]["code"], "idempotency_conflict",
+                "{conflict}"
+            );
+            assert_eq!(conflict["result"]["structuredContent"]["effect"], "none");
+            assert_eq!(
+                conflict["result"]["structuredContent"]["retry"],
+                "forbidden"
             );
 
             let original=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":6,"method":"tasks/get","params":{"_meta":meta,"taskId":task}})).await;
@@ -4202,12 +4304,8 @@ async fn native_create_attribution_uses_authenticated_parent_session() {
     assert_eq!(result.is_error, Some(false));
 
     let db = Connection::open(&f.db).unwrap();
-    let callback = herder::application::completion::callback_descriptor(
-        &db,
-        "issued",
-        None,
-    )
-    .unwrap();
+    let callback =
+        herder::application::completion::callback_descriptor(&db, "issued", None).unwrap();
     assert_eq!(callback["parent"], serde_json::to_value(parent).unwrap());
     assert_ne!(callback["reason"], "no_parent", "{callback}");
 }
@@ -4958,7 +5056,7 @@ async fn fresh_create_uses_explicit_trusted_queue_mode_and_never_replays() {
 }
 
 #[tokio::test]
-async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
+async fn direct_queue_delivery_requires_capability_and_deduplicates_across_activity_changes() {
     use herder::{
         application::scoped_stop::mcp_deliver::ScopedDeliverApplication,
         domain::adapter::{
@@ -4969,6 +5067,7 @@ async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
     struct QueueReader {
         inner: FixtureReader,
         busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        authorized: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
     impl NativeSessionReader for QueueReader {
         async fn snapshot(&self, a: &SessionAddress) -> Result<SessionSnapshot, ReadError> {
@@ -4979,6 +5078,11 @@ async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
                 };
             }
             s.capabilities[0].name = "deliver.queue".into();
+            s.capabilities[0].authorized = if self.authorized.load(Ordering::SeqCst) {
+                herder::domain::address::Authorization::Authorized
+            } else {
+                herder::domain::address::Authorization::Denied
+            };
             Ok(s)
         }
         async fn reconcile(&self, r: &NativeReceipt) -> Result<Observation, ReadError> {
@@ -4994,6 +5098,7 @@ async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
             _: &RequestKey,
         ) -> Result<Admission, SubmitError> {
             assert_eq!(p.mode, SendMode::Queue);
+            assert_eq!(p.expected_turn, None);
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(Admission {
                 receipt: NativeReceipt {
@@ -5013,6 +5118,7 @@ async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
     });
     let a = address();
     let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let authorized = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reader = std::sync::Arc::new(QueueReader {
         inner: FixtureReader {
             target: a.clone(),
@@ -5020,6 +5126,7 @@ async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
             db: f.db.clone(),
         },
         busy: busy.clone(),
+        authorized: authorized.clone(),
     });
     let sender = std::sync::Arc::new(Sender(AtomicUsize::new(0)));
     let app = ScopedDeliverApplication::new(
@@ -5046,14 +5153,28 @@ async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
     let denied = app.call(&identity(), req()).await.unwrap();
     assert_eq!(denied.is_error, Some(true));
     assert_eq!(sender.0.load(Ordering::SeqCst), 0);
+    let db = Connection::open(&f.db).unwrap();
+    let intents: i64 = db
+        .query_row(
+            "SELECT count(*) FROM intents WHERE request_key='queue-key'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(intents, 0);
+    drop(db);
+    authorized.store(true, Ordering::SeqCst);
+    // A supported queue is allowed while busy and is not tied to that turn.
+    let first = app.call(&identity(), req()).await.unwrap();
+    assert_eq!(first.is_error, Some(false));
+    assert!(first.structured_content.as_ref().unwrap()["_herder_delivery_task"].is_string());
+    assert_eq!(sender.0.load(Ordering::SeqCst), 1);
     let queue = app.with_delivery_mode(SendMode::Queue).unwrap();
-    let busy_result = queue.call(&identity(), req()).await.unwrap();
-    assert_eq!(busy_result.is_error, Some(true));
-    assert_eq!(sender.0.load(Ordering::SeqCst), 0);
     busy.store(false, Ordering::SeqCst);
-    let first = queue.call(&identity(), req()).await.unwrap();
     let second = queue.call(&identity(), req()).await.unwrap();
     assert_eq!(first.structured_content, second.structured_content);
+    let third = queue.call(&identity(), req()).await.unwrap();
+    assert_eq!(first.structured_content, third.structured_content);
     assert_eq!(sender.0.load(Ordering::SeqCst), 1);
 }
 

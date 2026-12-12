@@ -114,7 +114,13 @@ class CatalogSelection(unittest.TestCase):
             profile = root / "profile.json"
             profile.write_text(json.dumps({"database": str(root / "owner.db")}))
             state = {key: root / key for key in ("config", "current", "dropin")}
-            state["config"].write_text(json.dumps({"sourceSha": old}))
+            previous_binary = root / old / "herder-http"
+            state["config"].write_text(json.dumps({"sourceSha": old, "runtime": "rust-http",
+                                                  "binary": str(previous_binary)}))
+            previous_command = rollout.render_service_command(
+                previous_binary, 18787, [profile], root, rollout.DEFAULT_PUBLIC_ORIGIN,
+            )
+            state["dropin"].write_bytes(previous_command)
             args = Namespace(fleet_dir=root, unit="herder.service", previous_sha=old, sha=new,
                              rollback=False, public_origin=None, port=18787, auth_config=None,
                              owner_profiles=[profile], web_root=root)
@@ -127,12 +133,15 @@ class CatalogSelection(unittest.TestCase):
                 commands.assert_not_called()
             self.assertEqual(json.loads(state["config"].read_text())["sourceSha"], old)
             self.assertFalse(state["current"].exists())
-            self.assertFalse(state["dropin"].exists())
+            self.assertEqual(state["dropin"].read_bytes(), previous_command)
 
             events = []
             store = root / "owner.workflows.json"
 
             def systemctl(command, **_):
+                if "--check-workflow-store" in command:
+                    self.assertEqual(command, [str(previous_binary), "--check-workflow-store", str(store)])
+                    return Mock(returncode=1)
                 if command[-1] == "daemon-reload":
                     return Mock(returncode=0)
                 self.assertEqual(command, ["systemctl", "--user", "start", args.unit])
@@ -150,6 +159,138 @@ class CatalogSelection(unittest.TestCase):
                     rollout.apply(args, Mock(spec=rollout.ResourceLease))
             self.assertEqual(events, ["quiesced", "candidate started", "quiesced"])
             self.assertEqual(json.loads(state["config"].read_text())["sourceSha"], new)
+
+
+    def test_unit_stop_decision_uses_observed_state(self):
+        cases = [
+            ("inactive", "0", "", "loaded", "", True, True),
+            ("failed", "0", "", "loaded", "", True, True),
+            ("active", "42", "/herder.service", "loaded", "", True, True),
+            ("failed", "42", "/herder.service", "loaded", "", True, True),
+            ("failed", "42", "", "loaded", "", True, False),
+            ("active", "0", "", "loaded", "", True, False),
+            ("failed", "0", "", "not-found", "", True, False),
+            ("failed", "0", "", "loaded", "herder.socket", True, False),
+            ("failed", "0", "", "loaded", "", False, False),
+        ]
+        for state, pid, group, loaded, triggered, cgroup_v2, expected in cases:
+            with self.subTest(state=state, pid=pid, group=group, loaded=loaded,
+                              triggered=triggered, cgroup_v2=cgroup_v2):
+                fields = {"ActiveState": state, "MainPID": pid, "ControlGroup": group,
+                          "LoadState": loaded, "TriggeredBy": triggered}
+                self.assertEqual(rollout.unit_may_be_stopped(fields, cgroup_v2), expected)
+
+    def test_failed_unit_without_cgroup_requires_inactive_readback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "cgroup.controllers").touch()
+            failed = "LoadState=loaded\nActiveState=failed\nMainPID=0\nControlGroup=\nTriggeredBy=\n"
+            for state, pid, allowed in [("inactive", "0", True),
+                                        ("failed", "0", False),
+                                        ("inactive", "42", False)]:
+                with self.subTest(state=state, pid=pid):
+                    after = f"LoadState=loaded\nActiveState={state}\nMainPID={pid}\nControlGroup=\n"
+                    with patch.object(rollout.subprocess, "run", side_effect=[
+                        Mock(stdout=failed), Mock(), Mock(stdout=after),
+                    ]) as systemctl:
+                        if allowed:
+                            rollout.quiesce_unit("herder.service", root)
+                        else:
+                            with self.assertRaisesRegex(ValueError, "workflow_writers_not_quiescent"):
+                                rollout.quiesce_unit("herder.service", root)
+                        self.assertEqual(systemctl.call_count, 3)
+                        self.assertEqual(systemctl.call_args_list[1].args[0],
+                                         ["systemctl", "--user", "stop", "herder.service"])
+
+    def test_failed_candidate_profile_does_not_block_restoring_distinct_profile(self):
+        self.assert_distinct_profile_restoration(manual=False)
+
+    def test_manual_rollback_checks_only_its_selected_profile(self):
+        self.assert_distinct_profile_restoration(manual=True)
+
+    def assert_distinct_profile_restoration(self, *, manual):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old, new = "a" * 40, "b" * 40
+            releases = {old: root / old, new: root / new}
+            binaries = {sha: release / "herder-http" for sha, release in releases.items()}
+            profiles = {sha: root / f"{sha[:1]}.json" for sha in releases}
+            stores = {sha: root / f"{sha[:1]}.workflows.json" for sha in releases}
+            legacy = b'{"workflows":[]}'
+            upgraded = b'{"workflows":null,"herder_workflows_v2":{"workflows":[]}}'
+            for sha, profile in profiles.items():
+                profile.write_text(json.dumps({"database": str(root / f"{sha[:1]}.db")}))
+                stores[sha].write_bytes(upgraded if manual and sha == new else legacy)
+            commands = {
+                sha: rollout.render_service_command(binary, 18787, [profiles[sha]], root,
+                                                    rollout.DEFAULT_PUBLIC_ORIGIN)
+                for sha, binary in binaries.items()
+            }
+            configs = {
+                sha: json.dumps({"sourceSha": sha, "runtime": "rust-http",
+                                 "binary": str(binaries[sha]), "unit": "herder.service",
+                                 "port": 18787}).encode()
+                for sha in releases
+            }
+            current, target = (new, old) if manual else (old, new)
+            state = {key: root / key for key in ("config", "current", "dropin")}
+            state["config"].write_bytes(configs[current])
+            state["dropin"].write_bytes(commands[current])
+            state["current"].symlink_to(releases[current])
+            args = Namespace(fleet_dir=root, unit="herder.service", previous_sha=current, sha=target,
+                             rollback=manual, public_origin=None, port=18787, auth_config=None,
+                             owner_profiles=[profiles[target]], web_root=root)
+            probes, started = [], []
+
+            def command(argv, **kwargs):
+                if "--check-workflow-store" in argv:
+                    pair = (Path(argv[0]), Path(argv[2]))
+                    probes.append(pair)
+                    # The older binary is incompatible only with the distinct B store.
+                    return Mock(returncode=int(pair == (binaries[old], stores[new])))
+                if argv == ["systemctl", "--user", "daemon-reload"]:
+                    return Mock(returncode=0)
+                self.assertEqual(argv, ["systemctl", "--user", "start", args.unit])
+                sha = json.loads(state["config"].read_text())["sourceSha"]
+                if not manual and sha == new:
+                    stores[new].write_bytes(upgraded)
+                    raise rollout.subprocess.CalledProcessError(1, argv)
+                started.append(sha)
+                return Mock(returncode=0)
+
+            lease = Mock(
+                spec=rollout.ResourceLease,
+                client_sha="c" * 40,
+                bridge=str(root / "fixture-lease-client"),
+                digest="d" * 64,
+            )
+            with (patch.object(rollout, "paths", return_value=state),
+                  patch.object(rollout, "candidate", return_value=(releases[target], {"binary_sha256": "fixture"})),
+                  patch.object(rollout, "restoration_snapshot",
+                               return_value=(configs[target], commands[target], 18787, rollout.DEFAULT_PUBLIC_ORIGIN)),
+                  patch.object(rollout, "quiesce_unit") as quiesce,
+                  patch.object(rollout, "verify_external_workflow_writers") as writers,
+                  patch.object(rollout.subprocess, "run", side_effect=command),
+                  patch.object(rollout, "active_generation", return_value=(42, "fixture-generation")),
+                  patch.object(rollout, "mcp_ready", return_value=True),
+                  patch.object(rollout.time, "monotonic", return_value=1.0)):
+                if manual:
+                    result = rollout.apply(args, lease)
+                    self.assertEqual((result["state"], result["sha"]), ("completed", old))
+                else:
+                    with self.assertRaises(rollout.subprocess.CalledProcessError):
+                        rollout.apply(args, lease)
+                self.assertEqual(set(quiesce.call_args_list[0].kwargs["stores"]), set(stores.values()))
+                self.assertGreater(len(writers.call_args_list), 0)
+                for call in writers.call_args_list:
+                    self.assertEqual(set(call.args[0]), set(stores.values()))
+            self.assertEqual(started, [old])
+            self.assertEqual(state["config"].read_bytes(), configs[old])
+            self.assertEqual(state["dropin"].read_bytes(), commands[old])
+            self.assertEqual(state["current"].readlink(), releases[old])
+            self.assertEqual(stores[old].read_bytes(), legacy)
+            self.assertEqual(stores[new].read_bytes(), upgraded)
+            self.assertNotIn((binaries[old], stores[new]), probes)
 
     def test_external_legacy_writer_using_store_alias_prevents_cutover(self):
         with tempfile.TemporaryDirectory() as directory:

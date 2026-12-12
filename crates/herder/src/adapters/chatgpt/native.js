@@ -174,12 +174,17 @@ async function chatGptNative(operation, request) {
   };
   const nativeActivity = entry => {
     const status = entry?.async_status;
+    if (status === 4) return 'unknown';
     if (entry?.is_generating === true || ['running', 'pending', 'in_progress'].includes(status) ||
         (Number.isFinite(status) && status !== 0)) return 'busy';
     if (entry?.is_generating === false || status === 0 || ['idle', 'completed'].includes(status)) return 'idle';
     return 'unknown';
   };
   const activity = async (id, detail, inferIdleFromEditor = true) => {
+    if (exact(id) && document.readyState !== 'loading') {
+      const {busy, editor} = surface();
+      if (busy || (editor && inferIdleFromEditor)) return busy ? 'busy' : 'idle';
+    }
     if (nativeActivity(detail) === 'busy') return 'busy';
     const rows = (await list(0, 100)).items.filter(row => row?.id === id);
     if (rows.length > 1) fail('invalid');

@@ -259,7 +259,7 @@ pub const FLAT: &[Flat] = &[
         name: "session_messages",
         tool: "session",
         action: Some("messages"),
-        description: "Read paginated messages for a session.",
+        description: "Read paginated messages for a session; for OpenCode use cursor last_assistant for its latest assistant reply.",
         read_only: true,
     },
     Flat {
@@ -596,6 +596,20 @@ pub const FLAT: &[Flat] = &[
         tool: "workflow",
         action: Some("graph"),
         description: "Read a derived inspection graph for a definition or execution.",
+        read_only: true,
+    },
+    Flat {
+        name: "workflow_resume",
+        tool: "workflow",
+        action: Some("resume"),
+        description: "Resume a failed or cancelled durable workflow run. Reconcile an external effect only with its exact saved call identity and an independently verified successful result.",
+        read_only: false,
+    },
+    Flat {
+        name: "workflow_artifact",
+        tool: "workflow",
+        action: Some("artifact"),
+        description: "Read one artifact produced by a durable workflow run.",
         read_only: true,
     },
     Flat {
@@ -1035,6 +1049,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "workflow_state_set",
     "workflow_state_delete",
     "workflow_graph",
+    "workflow_resume",
+    "workflow_artifact",
     "workflow_block_list",
     "workflow_block_get",
     "workflow_block_save",
@@ -1484,7 +1500,7 @@ catalog! {
     "watch" => Watch(Watch) { read: ["list","status"], mutate: ["pin","unpin","mark_reported"] },
     "export" => Export(Export) { read: ["export"], mutate: [] },
     "automation" => Automation(Automation) { read: ["list", "get", "wait_status"], mutate: ["create", "update", "pause", "delete", "reconcile", "reconcile_process", "cancel_execution"] },
-    "workflow" => Workflow(Workflow) { read: ["list", "get", "status", "revisions", "runs", "automations", "state_list", "graph"], mutate: ["save", "run", "cancel", "trigger", "delete", "automation_update", "state_set", "state_delete"] },
+    "workflow" => Workflow(Workflow) { read: ["list", "get", "status", "revisions", "runs", "automations", "state_list", "graph", "artifact"], mutate: ["save", "run", "cancel", "trigger", "delete", "automation_update", "state_set", "state_delete", "resume"] },
     "workflow_block" => Block(Block) { read: ["list", "get"], mutate: ["save"] },
     "wait" => Wait(Wait) { read: ["await"], mutate: ["register"] },
     "resource" => Resource(Resource) { read: ["list", "get", "status"], mutate: ["register", "update", "claim", "renew", "release", "declare", "bind", "acquire", "heartbeat", "lease_release", "cancel"] },
@@ -1626,6 +1642,8 @@ pub enum Create {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        recover_only: bool,
         cwd: String,
         model: Option<String>,
         #[serde(rename = "reasoningEffort")]
@@ -1685,7 +1703,7 @@ actions!(Deliver {
     Envelope { settings: Option<crate::domain::turn_settings::TurnSettings>, target: DeliveryPeer, sender: DeliveryPeer, input_id: String, message: String, attachments: Option<Vec<InlineAttachment>> },
 });
 actions!(Resume { Resume { session_ref: String, request_key: String } });
-actions!(Stop { Stop { session_ref: String, request_key: String } });
+actions!(Stop { Stop { session_ref: String, request_key: String, #[serde(default, skip_serializing_if = "Option::is_none")] expected_delivery_key: Option<String> } });
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "action",
@@ -1838,6 +1856,9 @@ pub enum ProcessExecution {
         cwd: String,
         deadline_unix_ms: Option<u64>,
         stop_grace_ms: Option<u64>,
+        /// Opt in to the installed local disk budget and terminal scratch lifecycle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scratch: Option<crate::process::scratch::ScratchRequest>,
     },
     /// Observe an existing local process by birth and boot identity. Attachment cannot invent an exit code or ownership of an untracked process tree.
     Attach {
@@ -1916,6 +1937,19 @@ pub enum Workflow {
         instance_ref: Option<String>,
         run_id: String,
     },
+    Resume {
+        instance_ref: Option<String>,
+        run_id: String,
+        source: Option<WorkflowResumeSource>,
+        #[serde(default)]
+        rerun: Vec<String>,
+        reconciliation: Option<WorkflowExternalResolution>,
+    },
+    Artifact {
+        instance_ref: Option<String>,
+        run_id: String,
+        id: String,
+    },
     Cancel {
         instance_ref: Option<String>,
         run_id: String,
@@ -1983,6 +2017,25 @@ pub enum Workflow {
         delivery: String,
         args: serde_json::Value,
     },
+}
+
+/// An authenticated operator attests the successful result of exactly one
+/// previously committed external call, verified outside the workflow.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowExternalResolution {
+    pub key: String,
+    pub revision: u64,
+    pub call_hash: String,
+    pub value: serde_json::Value,
+    pub evidence: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowResumeSource {
+    Same,
+    Latest,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2856,6 +2909,27 @@ mod tests {
                 row.name
             );
         }
+    }
+
+    #[test]
+    fn workflow_resume_and_artifact_dispatch_with_expected_access() {
+        let resume = dispatch(
+            "workflow_resume",
+            json!({"run_id":"run","source":"same","rerun":[]}),
+        )
+        .unwrap();
+        assert_eq!(resume.access, Access::Mutate);
+        assert!(matches!(
+            resume.request,
+            Request::Workflow(Workflow::Resume { .. })
+        ));
+        let artifact =
+            dispatch("workflow_artifact", json!({"run_id":"run","id":"report"})).unwrap();
+        assert_eq!(artifact.access, Access::Read);
+        assert!(matches!(
+            artifact.request,
+            Request::Workflow(Workflow::Artifact { .. })
+        ));
     }
 
     #[test]

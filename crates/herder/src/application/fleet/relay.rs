@@ -11,6 +11,28 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelayCallFailure {
+    BeforeAdmission(&'static str),
+    OutcomeUnknown(&'static str),
+}
+
+impl RelayCallFailure {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::BeforeAdmission(code) | Self::OutcomeUnknown(code) => code,
+        }
+    }
+}
+
+fn relay_call_failure(submitted: bool, code: &'static str) -> RelayCallFailure {
+    if submitted {
+        RelayCallFailure::OutcomeUnknown(code)
+    } else {
+        RelayCallFailure::BeforeAdmission(code)
+    }
+}
+
 // Not connected to the engine until the managed GPTAdmin route is deployed and proven.
 #[allow(dead_code)]
 struct ManagedDescriptor {
@@ -515,6 +537,13 @@ impl Relay {
 
     /// target is taken from the protected peer binding. Only the arguments are user data.
     pub async fn call(&self, target: &str, tool: &str, args: Value) -> Result<Value, &'static str> {
+        self.call_with_admission(target, tool, args).await.map_err(RelayCallFailure::code)
+    }
+
+    pub(crate) async fn call_with_admission(
+        &self, target: &str, tool: &str, args: Value,
+    ) -> Result<Value, RelayCallFailure> {
+        let mut submitted = false;
         let work = async {
             let code = format!(
                 "return await mcp.call({},{},{});",
@@ -523,6 +552,8 @@ impl Relay {
                 args
             );
             let context = self.context().await?;
+            // Once exec may have been sent, a failed response/poll cannot prove absence.
+            submitted = true;
             let mut row = self.facade("exec", exec_arguments(code, context)).await?;
             while matches!(
                 row["status"].as_str(),
@@ -541,9 +572,10 @@ impl Relay {
             }
             Ok(row)
         };
-        tokio::time::timeout(Duration::from_secs(30), work)
+        let outcome = tokio::time::timeout(Duration::from_secs(30), work)
             .await
-            .map_err(|_| "gptadmin_deadline")?
+            .unwrap_or(Err("gptadmin_deadline"));
+        outcome.map_err(|code| relay_call_failure(submitted, code))
     }
 }
 
@@ -677,6 +709,22 @@ mod tests {
         io::{Read, Write},
         net::TcpListener,
     };
+
+    #[test]
+    fn relay_failure_classification_keeps_post_submission_uncertainty() {
+        use RelayCallFailure::*;
+        for (submitted, code, expected) in [
+            (false, "gptadmin_deadline", BeforeAdmission("gptadmin_deadline")),
+            (false, "gptadmin_context_missing", BeforeAdmission("gptadmin_context_missing")),
+            (true, "gptadmin_deadline", OutcomeUnknown("gptadmin_deadline")),
+            (true, "gptadmin_rpc_failed", OutcomeUnknown("gptadmin_rpc_failed")),
+            (true, "gptadmin_job_identity_missing", OutcomeUnknown("gptadmin_job_identity_missing")),
+        ] {
+            let failure = relay_call_failure(submitted, code);
+            assert_eq!(failure, expected);
+            assert_eq!(failure.code(), code);
+        }
+    }
 
     #[tokio::test]
     async fn workflow_adapter_and_resource_methods_reject_missing_owner_auth() {

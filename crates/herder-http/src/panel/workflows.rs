@@ -69,10 +69,18 @@ async fn list(State(panel): State<Panel>) -> Result<Json<Value>, Error> {
     panel.call("workflow_list", json!({})).await.map(Json)
 }
 
+fn require_addressable_name(name: &str) -> Result<(), Error> {
+    if matches!(name, "." | "..") {
+        return Err(super::error(axum::http::StatusCode::BAD_REQUEST, "workflow_name_not_addressable"));
+    }
+    Ok(())
+}
+
 async fn create(
     State(panel): State<Panel>,
     Json(input): Json<SaveWorkflow>,
 ) -> Result<Json<Value>, Error> {
+    require_addressable_name(&input.name)?;
     panel
         .call(
             "workflow_save",
@@ -101,6 +109,7 @@ async fn update(
     Path(name): Path<String>,
     Json(input): Json<UpdateWorkflow>,
 ) -> Result<Json<Value>, Error> {
+    require_addressable_name(&name)?;
     panel
         .call(
             "workflow_save",
@@ -337,6 +346,16 @@ mod tests {
         let guarded = client.get(format!("{base}/guarded/api/workflows")).send().await.unwrap();
         assert_eq!(guarded.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(guarded.json::<Value>().await.unwrap()["error"], "owner_sso_required");
+        for name in [".", ".."] {
+            let rejected = client.post(format!("{base}/api/workflows"))
+                .json(&json!({"name": name, "source": "async function main() { return 1; }"}))
+                .send().await.unwrap();
+            assert_eq!(rejected.status(), StatusCode::BAD_REQUEST, "{name}");
+            assert_eq!(rejected.json::<Value>().await.unwrap()["error"], "workflow_name_not_addressable");
+        }
+        let listing = client.get(format!("{base}/api/workflows")).send().await.unwrap()
+            .json::<Value>().await.unwrap();
+        assert!(listing["workflows"].as_array().unwrap().iter().all(|row| row["name"] != "." && row["name"] != ".."));
         let invalid = client.post(format!("{base}/api/workflows"))
             .json(&json!({"name":"invalid","source":"async function main() { return missingVariable; }"}))
             .send().await.unwrap();
@@ -345,6 +364,13 @@ mod tests {
         assert_eq!(body["error"], "workflow_compile_failed");
         assert!(body["message"].as_str().is_some_and(|message| message.contains("missingVariable")), "{body}");
         server.abort();
+    }
+
+    #[test]
+    fn rest_name_addressability_is_a_data_only_boundary_decision() {
+        for (name, allowed) in [(".", false), ("..", false), ("release", true), ("release.v2", true), ("review/release", true)] {
+            assert_eq!(require_addressable_name(name).is_ok(), allowed, "{name}");
+        }
     }
 
     #[test]

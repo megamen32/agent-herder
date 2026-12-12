@@ -8,7 +8,7 @@ use axum::{
     extract::{Path, Query, Request, State},
     http::StatusCode,
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::Response,
     routing::{get, post},
 };
 use herder::{application::scoped_stop::mcp_task_server::ScopedTaskServer, mcp::catalog};
@@ -276,13 +276,17 @@ async fn message_status(
     }
     Ok(Json(result))
 }
+fn workflow_owner_response(result: Result<(), crate::oauth::Denied>) -> Option<Response> {
+    result.err().map(crate::oauth::oauth_error)
+}
+
 async fn workflow_owner(
     State(oauth): State<Arc<crate::oauth::OAuthService>>,
     request: Request,
     next: Next,
 ) -> Response {
-    if oauth.check_owner(request.headers()).await.is_err() {
-        return error(StatusCode::UNAUTHORIZED, "owner_sso_required").into_response();
+    if let Some(response) = workflow_owner_response(oauth.check_owner(request.headers()).await) {
+        return response;
     }
     next.run(request).await
 }
@@ -321,6 +325,20 @@ pub fn routes(panel: Panel, workflow_sso: Option<Arc<crate::oauth::OAuthService>
 #[cfg(test)]
 mod workflow_access_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn workflow_owner_decision_preserves_required_and_unavailable_codes() {
+        assert!(workflow_owner_response(Ok(())).is_none());
+        for (code, expected) in [
+            ("owner_sso_required", StatusCode::UNAUTHORIZED),
+            ("owner_sso_unavailable", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let response = workflow_owner_response(Err(crate::oauth::Denied::from(code))).unwrap();
+            assert_eq!(response.status(), expected, "{code}");
+            let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error": code}));
+        }
+    }
 
     #[tokio::test]
     async fn workflow_owner_gate_rejects_anonymous_reads_and_mutations() {

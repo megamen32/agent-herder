@@ -1019,7 +1019,7 @@ async fn token(
     request_id.respond("oauth", TOKEN, reason, Some(&client_id), response)
 }
 
-fn oauth_error(error: Denied) -> Response {
+pub(crate) fn oauth_error(error: Denied) -> Response {
     let status = match error.wire.as_str() {
         "owner_sso_required" => StatusCode::UNAUTHORIZED,
         "owner_sso_unavailable" => StatusCode::SERVICE_UNAVAILABLE,

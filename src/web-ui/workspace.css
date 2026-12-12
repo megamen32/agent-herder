@@ -160,6 +160,7 @@ body {
   .oc-app > .codex-navigation .nav-item-search {order:1;}
   .oc-app > .codex-navigation .nav-item-new {order:2;}
   .oc-app > .codex-navigation .nav-item-jobs {order:3;}
+  .oc-app > .codex-navigation .nav-item-workflows {order:3;}
   .oc-app > .codex-navigation .nav-item-menu {order:4;}
   .sessions-pane .session-settings :is(input,select) {font-size:16px;max-width:100%;}
   .sessions-pane .session-quick-chip {font-size:13px;}
