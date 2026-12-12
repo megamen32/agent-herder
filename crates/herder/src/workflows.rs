@@ -15568,11 +15568,16 @@ mod tests {
             assert_eq!(failed.state,JobState::Failed);
             assert_eq!(failed.error.as_deref(),Some(UNCONFIRMED_EXTERNAL_EFFECT));
             assert_eq!(failed.result.unwrap()["pending"],json!([]));
-            let requests=port.requests.lock().unwrap();
-            assert!(!requests.is_empty());
-            assert!(requests.iter().all(|key| key==&format!("wf-cancel:{}:1:agent.ask",job.id)),
-                "only the active child is stopped, always with the same request key");
-            drop(requests);
+            {
+                let requests = port.requests.lock().unwrap();
+                assert!(!requests.is_empty());
+                assert!(
+                    requests
+                        .iter()
+                        .all(|key| key == &format!("wf-cancel:{}:1:agent.ask", job.id)),
+                    "only the active child is stopped, always with the same request key"
+                );
+            }
             assert_eq!(app.resume_run(&job.id,catalog::WorkflowResumeSource::Same,&[]).await.err(),
                 Some("workflow_resume_requires_reconciliation"));
         }
