@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import hashlib
 import http.client
 import json
@@ -125,6 +126,189 @@ def verify_process_selection(manifest: dict, release: Path, generation: tuple[in
     pair.require(process_config_selection(generation[0]) == expected, "live_selection_mismatch")
     pair.require(process_digest(generation[0]) == manifest["binary_sha256"], "live_binary_changed")
     return CHECK["check_process_runtime"](manifest, release)
+
+
+def workflow_stores(command: bytes, binary: Path) -> list[Path]:
+    launch_endpoint(command, binary)
+    stores = []
+    for profile in re.findall(r" --trusted-owner-profile ([^\s]+)", command.decode()):
+        database = Path(json.loads(Path(profile).read_text())["database"])
+        if not database.is_absolute():
+            raise ValueError("workflow_store_rollback_database_invalid")
+        stores.append(database.with_suffix(".workflows.json"))
+    return stores
+
+
+def legacy_workflow_store(environment: bytes, cwd: Path) -> Path:
+    """Use the TypeScript store selection rule on an observed process snapshot."""
+    if len(environment) > 1024 * 1024 or not cwd.is_absolute():
+        raise ValueError("legacy_workflow_store_unverifiable")
+    prefix = b"AGENT_HERDER_WORKFLOW_STATE="
+    values = [entry[len(prefix):] for entry in environment.split(b"\0")
+              if entry.startswith(prefix)]
+    if len(values) > 1:
+        raise ValueError("legacy_workflow_store_unverifiable")
+    root = Path(os.fsdecode(values[0])) if values and values[0] else Path(".herder-workflows")
+    if not root.is_absolute():
+        root = cwd / root
+    return root / "workflows.json"
+
+
+def legacy_generation(status: dict[str, str]) -> tuple[int, str] | None:
+    pid, invocation = status.get("MainPID", ""), status.get("InvocationID", "")
+    if (status.get("LoadState") == "loaded" and status.get("ActiveState") == "active"
+            and pid.isdecimal() and int(pid) > 0 and invocation):
+        return int(pid), invocation
+    return None
+
+
+def legacy_workflow_stores(unit: str, proc: Path = Path("/proc")) -> tuple[list[Path], tuple[int, str]]:
+    before = legacy_generation(unit_status(unit))
+    if before is None:
+        raise ValueError("legacy_workflow_store_unverifiable")
+    process = proc / str(before[0])
+    with (process / "environ").open("rb") as stream:
+        environment = stream.read(1024 * 1024 + 1)
+    store = legacy_workflow_store(environment, (process / "cwd").readlink())
+    # Keep the previous runtime's selected path, including a possible alias.
+    # A missing file is valid; a different process generation is not evidence.
+    if legacy_generation(unit_status(unit)) != before:
+        raise ValueError("legacy_workflow_store_unverifiable")
+    return [store], before
+
+
+def check_rollback_workflows(stores: list[Path], binary: Path | None) -> None:
+    for store in stores:
+        try:
+            value = json.loads(store.read_bytes())
+        except FileNotFoundError:
+            continue
+        if isinstance(value, list) and all(
+            isinstance(row, dict) and row.keys() == {"name", "source", "updatedAt"}
+            and all(isinstance(field, str) for field in row.values()) for row in value
+        ):
+            continue
+        if (binary is not None and isinstance(value, dict) and value.keys() == {"workflows"}
+                and isinstance(value["workflows"], list)
+                and all(isinstance(row, dict) and {"name", "source"} <= row.keys()
+                        and row.keys() <= {"name", "source", "triggers", "builtin"}
+                        for row in value["workflows"])):
+            continue
+        if binary is None or subprocess.run(
+            [str(binary), "--check-workflow-store", str(store)],
+            capture_output=True, timeout=10, check=False,
+        ).returncode:
+            raise ValueError("workflow_store_rollback_incompatible")
+
+
+def unit_may_be_stopped(status: dict[str, str], cgroup_v2: bool) -> bool:
+    """Decide from observed fields; stopping and post-stop proof stay in the adapter."""
+    return (
+        cgroup_v2
+        and status.get("LoadState") == "loaded"
+        and status.get("TriggeredBy") == ""
+        and (
+            bool(status.get("ControlGroup", ""))
+            or (status.get("ActiveState"), status.get("MainPID"))
+            in {("inactive", "0"), ("failed", "0")}
+        )
+    )
+
+
+def unit_status(unit: str) -> dict[str, str]:
+    result = subprocess.run(
+        ["systemctl", "--user", "show", unit, "-p", "LoadState", "-p", "ActiveState",
+         "-p", "MainPID", "-p", "ControlGroup", "-p", "TriggeredBy", "-p", "InvocationID"],
+        capture_output=True, text=True, check=True, timeout=10,
+    )
+    return dict(line.split("=", 1) for line in result.stdout.splitlines())
+
+
+def unit_is_stopped(status: dict[str, str], cgroup_v2: bool) -> bool:
+    return (unit_may_be_stopped(status, cgroup_v2)
+            and (status.get("ActiveState"), status.get("MainPID")) == ("inactive", "0"))
+
+
+def confirm_unit_stopped(unit: str, previous_group: str, cgroup_root: Path = Path("/sys/fs/cgroup")) -> None:
+    after = unit_status(unit)
+    if not unit_is_stopped(after, (cgroup_root / "cgroup.controllers").is_file()):
+        raise ValueError("workflow_writers_not_quiescent")
+    for name in {previous_group, after.get("ControlGroup", "")} - {""}:
+        path = cgroup_root / name.lstrip("/") / "cgroup.events"
+        try:
+            events = path.read_text().splitlines()
+        except FileNotFoundError:
+            # A removed cgroup cannot contain descendants.
+            if path.parent.exists():
+                raise ValueError("workflow_writers_not_quiescent")
+        else:
+            if "populated 0" not in events:
+                raise ValueError("workflow_writers_not_quiescent")
+
+
+def quiesce_unit(unit: str, cgroup_root: Path = Path("/sys/fs/cgroup"), *,
+                 stores: tuple[Path, ...] = (), proc: Path = Path("/proc"),
+                 on_stop: Callable[[str], None] | None = None,
+                 expected_generation: tuple[int, str] | None = None) -> None:
+    before = unit_status(unit)
+    group = before.get("ControlGroup", "")
+    if not unit_may_be_stopped(before, (cgroup_root / "cgroup.controllers").is_file()):
+        raise ValueError("workflow_writers_not_quiescent")
+    if expected_generation is not None and legacy_generation(before) != expected_generation:
+        raise ValueError("legacy_workflow_store_unverifiable")
+    if stores:
+        verify_external_workflow_writers(stores, proc, managed_group=group)
+    if on_stop is not None:
+        on_stop(group)
+    subprocess.run(["systemctl", "--user", "stop", unit], check=True)
+    confirm_unit_stopped(unit, group, cgroup_root)
+
+
+def rollback_quiescence_action(quiesced: bool, stop_attempted: bool, candidate_started: bool) -> str:
+    if candidate_started:
+        return "stop_candidate"
+    if quiesced:
+        return "restore"
+    if stop_attempted:
+        return "confirm_previous_stop"
+    return "unchanged"
+
+
+def verify_external_workflow_writers(stores: list[Path] | tuple[Path, ...], proc: Path = Path("/proc"),
+                                     *, managed_group: str = "") -> None:
+    targets = {store.resolve() for store in stores}
+    identities = set()
+    for target in targets:
+        try:
+            stat = target.stat()
+        except FileNotFoundError:
+            continue
+        identities.add((stat.st_dev, stat.st_ino))
+    for process in proc.iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            if process.stat().st_uid != os.geteuid():
+                continue
+            if managed_group:
+                groups = (process / "cgroup").read_text().splitlines()
+                managed = f"0::{managed_group}"
+                if any(group == managed or group.startswith(managed + "/") for group in groups):
+                    continue
+            environment = (process / "environ").read_bytes().split(b"\0")
+            prefix = b"AGENT_HERDER_WORKFLOW_STATE="
+            override = next((entry[len(prefix):] for entry in environment if entry.startswith(prefix)), b"")
+            root = Path(os.fsdecode(override)) if override else Path(".herder-workflows")
+            if not root.is_absolute():
+                root = (process / "cwd").readlink() / root
+            legacy = root / "workflows.json"
+            if legacy.resolve() in targets:
+                raise ValueError("workflow_writers_not_quiescent")
+            stat = legacy.stat()
+            if (stat.st_dev, stat.st_ino) in identities:
+                raise ValueError("workflow_writers_not_quiescent")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
 
 
 def canonical_origin(value: str) -> str:
@@ -502,15 +686,43 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
         observed_selected = CHECK["check_process_runtime"](manifest, release)
         pair.require(observed_previous == previous_process and observed_selected == selected_process,
                      "process_configuration_changed")
+    stores = workflow_stores(command, binary)
+    previous_binary = Path(current["binary"]) if current.get("runtime") == "rust-http" else None
+    previous_generation = None
+    if previous_binary is not None:
+        if old_dropin is None:
+            raise ValueError("rust_launch_snapshot_invalid")
+        previous_stores = workflow_stores(old_dropin, previous_binary)
+    else:
+        previous_stores, previous_generation = legacy_workflow_stores(args.unit)
+    affected_stores = stores + previous_stores
+    # Refuse known-incompatible targets without taking the running service down.
+    check_rollback_workflows(stores, binary)
+    candidate_started = False
+    stop_attempted = False
+    quiesced = False
+    previous_group = ""
+
+    def record_stop(group: str) -> None:
+        nonlocal stop_attempted, previous_group
+        stop_attempted, previous_group = True, group
+
     try:
+        quiesce_unit(args.unit, stores=tuple(affected_stores), on_stop=record_stop,
+                     expected_generation=previous_generation)
+        quiesced = True
+        verify_external_workflow_writers(affected_stores)
         lease.assert_healthy()
+        check_rollback_workflows(stores, binary)
         write_atomic(state["dropin"], command, 0o600)
         write_atomic(state["config"], config)
         temporary_link = catalog / f".current-rust-{os.getpid()}"
         temporary_link.symlink_to(release)
         os.replace(temporary_link, state["current"])
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-        subprocess.run(shlex.split(args.restart_cmd), check=True)
+        verify_external_workflow_writers(affected_stores)
+        candidate_started = True  # A failed start may still have launched the candidate.
+        subprocess.run(["systemctl", "--user", "start", args.unit], check=True)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             lease.assert_healthy()
@@ -541,6 +753,9 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
             time.sleep(.5)
         raise ValueError("rust_runtime_readback_timeout")
     except Exception:
+        recovery = rollback_quiescence_action(quiesced, stop_attempted, candidate_started)
+        if recovery == "unchanged":
+            raise
         if json.loads(state["config"].read_text()).get("sourceSha") not in (args.previous_sha, args.sha):
             raise RuntimeError("release_cleanup_revision_changed")
         observed_dropin = state["dropin"].read_bytes() if state["dropin"].exists() else None
@@ -550,6 +765,14 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
                 or observed_link not in (old_link, str(release))
                 or (observed_link is None and state["current"].exists())):
             raise RuntimeError("rust_rollback_state_changed")
+        if recovery == "stop_candidate":
+            quiesce_unit(args.unit)
+            verify_external_workflow_writers(affected_stores)
+        elif recovery == "confirm_previous_stop":
+            confirm_unit_stopped(args.unit, previous_group)
+            verify_external_workflow_writers(affected_stores)
+            lease.assert_healthy()
+        check_rollback_workflows(previous_stores, previous_binary)
         if old_dropin is None:
             state["dropin"].unlink(missing_ok=True)
         else:
@@ -561,8 +784,8 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
             os.replace(temporary_link, state["current"])
         else:
             state["current"].unlink(missing_ok=True)
-        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
-        subprocess.run(shlex.split(args.restart_cmd), check=False)
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        subprocess.run(["systemctl", "--user", "start", args.unit], check=True)
         raise
 
 
@@ -596,6 +819,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.restart_cmd is None:
         args.restart_cmd = f"systemctl --user restart {args.unit}"
+    if shlex.split(args.restart_cmd) != ["systemctl", "--user", "restart", args.unit]:
+        raise ValueError("rust_restart_must_use_managed_unit")
     if args.resource != args.unit:
         raise ValueError("resource_unit_mismatch")
     if args.restore_config and not args.same_revision_config:

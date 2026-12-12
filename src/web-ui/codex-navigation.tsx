@@ -1,13 +1,14 @@
 import * as React from "react";
 
 type NavigationProps = {
-  active: "chat" | "jobs" | "statistics" | "machines" | "search" | "projects" | "settings" | "logs";
+  active: "chat" | "jobs" | "workflows" | "statistics" | "machines" | "search" | "projects" | "settings" | "logs";
   chatsOpen: boolean;
   menuOpen: boolean;
   onSettings: () => void;
   onChat: () => void;
   onNew: () => void;
   onJobs: () => void;
+  onWorkflows: () => void;
   onStatistics: () => void;
   onMachines: () => void;
   onSearch: () => void;
@@ -20,6 +21,7 @@ const paths = {
   chat: "M3 10 12 3l9 7v10H15v-6H9v6H3Z",
   new: "M12 5v14M5 12h14",
   jobs: "M8 4H5v17h14V4h-3M8 3h8v4H8ZM8 12h8M8 16h5",
+  workflows: "M5 5h5v5H5ZM14 5h5v5h-5ZM9 15h6v5H9ZM10 7.5h4M16.5 10v3.5H12M7.5 10v3.5H12",
   statistics: "M4 20V12M10 20V4M16 20V9M22 20H2",
   machines: "M3 4h18v12H3ZM8 21h8M12 16v5",
   search: "M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15ZM16 16l5 5",
@@ -31,7 +33,7 @@ const paths = {
 
 // Каждому разделу — свой адрес (?page=<раздел>): ссылку можно открыть в новой
 // вкладке или в отдельном окне, а адресная строка всегда отражает экран.
-const pageHref = (page: "chat" | "projects" | "machines" | "search" | "jobs" | "statistics" | "logs" | "settings"): string => {
+const pageHref = (page: "chat" | "projects" | "machines" | "search" | "jobs" | "workflows" | "statistics" | "logs" | "settings"): string => {
   const url = new URL(window.location.href);
   if (page === "chat") url.searchParams.delete("page"); else url.searchParams.set("page", page);
   url.hash = "";
@@ -46,6 +48,7 @@ export function CodexNavigation(props: NavigationProps) {
     { id: "machines", label: "Машины", action: props.onMachines, href: pageHref("machines") },
     { id: "search", label: "Поиск", action: props.onSearch, href: pageHref("search") },
     { id: "jobs", label: "Запланированные задачи", action: props.onJobs, href: pageHref("jobs") },
+    { id: "workflows", label: "Workflows", action: props.onWorkflows, href: pageHref("workflows") },
     { id: "statistics", label: "Статистика", action: props.onStatistics, href: pageHref("statistics") },
     { id: "logs", label: "Логи", action: props.onLogs, href: pageHref("logs") },
     { id: "settings", label: "Настройки", action: props.onSettings, href: pageHref("settings") },

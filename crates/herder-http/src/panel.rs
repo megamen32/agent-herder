@@ -1,11 +1,14 @@
 mod chats;
 mod events;
 mod rag;
+mod workflows;
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
     http::StatusCode,
+    middleware::{self, Next},
+    response::Response,
     routing::{get, post},
 };
 use herder::{application::scoped_stop::mcp_task_server::ScopedTaskServer, mcp::catalog};
@@ -36,10 +39,13 @@ impl Panel {
         if result.is_error == Some(true) {
             let code = value["code"].as_str().unwrap_or("operation_failed");
             let unknown = code == "outcome_unknown" || value["effect"] == "unknown";
-            return Err((
-                StatusCode::CONFLICT,
-                Json(json!({"error":code,"admissionUnknown":unknown})),
-            ));
+            let mut body = json!({"error": code, "admissionUnknown": unknown});
+            if name == "workflow_save" && code == "workflow_compile_failed"
+                && let Some(message) = value["message"].as_str()
+            {
+                body["message"] = json!(message);
+            }
+            return Err((StatusCode::CONFLICT, Json(body)));
         }
         Ok(value)
     }
@@ -270,7 +276,28 @@ async fn message_status(
     }
     Ok(Json(result))
 }
-pub fn routes(panel: Panel) -> Router {
+fn workflow_owner_response(result: Result<(), crate::oauth::Denied>) -> Option<Response> {
+    result.err().map(crate::oauth::oauth_error)
+}
+
+async fn workflow_owner(
+    State(oauth): State<Arc<crate::oauth::OAuthService>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Some(response) = workflow_owner_response(oauth.check_owner(request.headers()).await) {
+        return response;
+    }
+    next.run(request).await
+}
+
+pub fn routes(panel: Panel, workflow_sso: Option<Arc<crate::oauth::OAuthService>>) -> Router {
+    let workflows = workflows::routes();
+    let workflows = if let Some(oauth) = workflow_sso {
+        workflows.route_layer(middleware::from_fn_with_state(oauth, workflow_owner))
+    } else {
+        workflows
+    };
     Router::new()
         .route(
             "/api/rag/settings",
@@ -290,6 +317,46 @@ pub fn routes(panel: Panel) -> Router {
             "/api/sessions/{harness}/{id}/message-status",
             get(message_status),
         )
+        .merge(workflows)
         .layer(axum::Extension(events::Journal::new()))
         .with_state(panel)
+}
+
+#[cfg(test)]
+mod workflow_access_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn workflow_owner_decision_preserves_required_and_unavailable_codes() {
+        assert!(workflow_owner_response(Ok(())).is_none());
+        for (code, expected) in [
+            ("owner_sso_required", StatusCode::UNAUTHORIZED),
+            ("owner_sso_unavailable", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let response = workflow_owner_response(Err(crate::oauth::Denied::from(code))).unwrap();
+            assert_eq!(response.status(), expected, "{code}");
+            let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error": code}));
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_owner_gate_rejects_anonymous_reads_and_mutations() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = Arc::new(crate::oauth::OAuthService::new(
+            directory.path().join("oauth.json"),
+            "https://agent.example".into(),
+            "https://agent.example/mcp".into(),
+        ));
+        let app = Router::new()
+            .route("/api/workflows", get(|| async { StatusCode::OK }).post(|| async { StatusCode::CREATED }))
+            .route_layer(middleware::from_fn_with_state(service, workflow_owner));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/workflows", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(client.get(&url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(client.post(&url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        server.abort();
+    }
 }

@@ -181,10 +181,9 @@ async fn change(
         .and_then(|h| h.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        && m.trim_start_matches("W/").trim_matches('"') != tag.trim_matches('"')
     {
-        if m.trim_start_matches("W/").trim_matches('"') != tag.trim_matches('"') {
-            return (StatusCode::PRECONDITION_FAILED,Json(json!({"ok":false,"error":"Состояние запретов хуков изменилось в другой вкладке. Обновите раздел и повторите.","current":{"etag":tag}}))).into_response();
-        }
+        return (StatusCode::PRECONDITION_FAILED,Json(json!({"ok":false,"error":"Состояние запретов хуков изменилось в другой вкладке. Обновите раздел и повторите.","current":{"etag":tag}}))).into_response();
     }
     let before = gates(&s);
     for k in ["hooksEnabled", "prohibitionsEnabled"] {
