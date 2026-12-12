@@ -210,6 +210,10 @@ fn browser_send_unconfirmed(
     browser_send_diagnostic(data).filter(|d| d.belongs_to(harness))
 }
 
+fn should_restart(transport_closed: bool, method: &str) -> bool {
+    transport_closed && matches!(method, "getSessionMessages" | "listSessions")
+}
+
 fn protocol_failure(s: &mut State, method: &str) -> AhapError {
     s.poison();
     if matches!(method, "initialize" | "init") {
@@ -510,7 +514,7 @@ impl AhapClient {
         let mut lease = self.checkout(deadline)?;
         let s = lease.state.as_mut().expect("checked out AHAP state");
         if !s.usable {
-            if !s.transport_closed || method != "getSessionMessages" {
+            if !should_restart(s.transport_closed, method) {
                 return Err(AhapError::Unavailable);
             }
             let replacement = Self::open_bounded_startup(
@@ -621,6 +625,40 @@ for line in sys.stdin:
  else:v=[]
  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
 "##;
+    #[test]
+    fn closed_transport_only_restarts_for_safe_reads() {
+        assert!(should_restart(true, "listSessions"));
+        assert!(should_restart(true, "getSessionMessages"));
+        assert!(!should_restart(false, "listSessions"));
+        assert!(!should_restart(true, "sendMessage"));
+    }
+
+    #[test]
+    fn session_list_recovers_after_runner_exit() {
+        let script = SCRIPT.replace(
+            "'getSessionMessages'",
+            "'getSessionMessages','listSessions'",
+        );
+        let script = format!("{script} if m=='listSessions': sys.exit(0)\n");
+        let (_fixture, client) = fixture(&script, Duration::from_secs(2));
+        assert!(client.call("listSessions", json!({})).is_ok());
+        let lease = client
+            .checkout(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(matches!(
+            lease
+                .state
+                .as_ref()
+                .unwrap()
+                .rx
+                .recv_timeout(Duration::from_secs(2)),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        drop(lease);
+        assert!(client.call("listSessions", json!({})).is_err());
+        assert_eq!(client.call("listSessions", json!({})).unwrap(), json!([]));
+    }
+
     #[test]
     fn history_read_recovers_after_idle_runner_exits() {
         let script = format!("{SCRIPT} if m=='getSessionMessages': sys.exit(0)\n");
