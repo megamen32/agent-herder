@@ -33,30 +33,21 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 struct Fixture {
     root: PathBuf,
     db: PathBuf,
     gate: PathBuf,
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
+    _directory: tempfile::TempDir,
 }
 impl Fixture {
     fn new(state: &str, completed: bool) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "herder-receipt-recovery-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
-        fs::create_dir(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("herder-receipt-recovery-")
+            .tempdir()
+            .unwrap();
+        let root = directory.path().to_path_buf();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let db = root.join("state.db");
         let gate = root.join("gate");
@@ -128,7 +119,7 @@ impl Fixture {
         drop(connection);
         drop(pinned);
         drop(file);
-        Self { root, db, gate }
+        Self { root, db, gate, _directory: directory }
     }
     fn authority(&self) -> ScopedAuthority {
         ScopedAuthority::new(self.db.clone(), self.gate.clone(), "authority-1".into()).unwrap()
