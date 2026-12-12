@@ -388,18 +388,20 @@ impl<R: NativeSessionReader + Send + Sync + 'static> TaskReconciler for ScopedRe
 // not reasons to defer the receipt to the next 30-second recovery scan.
 // Retain the existing four-attempt bound, and always take a fresh, fully
 // authorized snapshot and exact native receipt read before committing evidence.
+fn should_retry_receipt_readback(attempt: usize, result: &Result<Reconciliation, GateError>) -> bool {
+    attempt < 3 && matches!(
+        result,
+        Ok(Reconciliation::Unknown | Reconciliation::Pending(_)) | Err(GateError::Busy)
+    )
+}
+
 fn retry_receipt_readback(
     mut observe: impl FnMut() -> Result<Reconciliation, GateError>,
     mut pause: impl FnMut(),
 ) {
     for attempt in 0..4 {
         let result = observe();
-        if attempt == 3
-            || !matches!(
-                result,
-                Ok(Reconciliation::Unknown | Reconciliation::Pending(_)) | Err(GateError::Busy)
-            )
-        {
+        if !should_retry_receipt_readback(attempt, &result) {
             break;
         }
         pause();
@@ -421,6 +423,23 @@ mod retry_tests {
                 native_session_id: "thread".into(),
             },
             native_id: "exact-turn".into(),
+        }
+    }
+
+    #[test]
+    fn retry_policy_distinguishes_transient_from_terminal_results() {
+        let cases = [
+            (Ok(Reconciliation::Unknown), true),
+            (Ok(Reconciliation::Pending(receipt())), true),
+            (Err(GateError::Busy), true),
+            (Ok(Reconciliation::Confirmed(receipt())), false),
+            (Err(GateError::Invalid), false),
+            (Err(GateError::Store), false),
+        ];
+        for (result, retry) in cases {
+            for attempt in 0..4 {
+                assert_eq!(should_retry_receipt_readback(attempt, &result), retry && attempt < 3);
+            }
         }
     }
 

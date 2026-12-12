@@ -321,6 +321,7 @@ async fn workflow_native_exec_revocation_denies_saved_output_and_cancel_without_
             run_id: id.clone(),
             source: None,
             rerun: vec!["build".into()],
+            reconciliation: None,
         }),
     ] {
         let response = app.call(&identity("alice"), request).await.unwrap();
@@ -665,6 +666,7 @@ async fn review_resume_refuses_a_missing_completed_process_output() {
     let resume = app.call(&identity("alice"),
         catalog::Request::Workflow(catalog::Workflow::Resume {
             instance_ref: None, run_id: id.clone(), source: None, rerun: vec![],
+            reconciliation: None,
         })).await.unwrap();
     assert_eq!(resume.is_error, Some(true), "{resume:?}");
     assert_eq!(resume.structured_content.unwrap()["code"], "exec_reconcile_required");

@@ -112,6 +112,8 @@ pub(super) struct NativeFinalization {
     pub state: super::JobState,
     pub error: Option<String>,
     pub result: Option<Value>,
+    #[serde(default)]
+    pub drain_ai: bool,
 }
 
 pub(super) fn has_exec_work(job: &super::JobRecord) -> bool {
@@ -144,6 +146,7 @@ pub(super) fn finish_cancellation(job: &mut super::JobRecord) {
             state,
             error,
             result,
+            ..
         }) = intent
         else {
             job.metadata.as_mut().expect("intent has metadata")["native_finalization"] = value;

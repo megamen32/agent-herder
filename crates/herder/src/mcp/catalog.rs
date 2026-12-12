@@ -539,7 +539,7 @@ pub const FLAT: &[Flat] = &[
         name: "workflow_resume",
         tool: "workflow",
         action: Some("resume"),
-        description: "Resume a failed or cancelled durable workflow run.",
+        description: "Resume a failed or cancelled durable workflow run. Reconcile an external effect only with its exact saved call identity and an independently verified successful result.",
         read_only: false,
     },
     Flat {
@@ -1631,7 +1631,7 @@ actions!(Deliver {
     Envelope { settings: Option<crate::domain::turn_settings::TurnSettings>, target: DeliveryPeer, sender: DeliveryPeer, input_id: String, message: String, attachments: Option<Vec<InlineAttachment>> },
 });
 actions!(Resume { Resume { session_ref: String, request_key: String } });
-actions!(Stop { Stop { session_ref: String, request_key: String } });
+actions!(Stop { Stop { session_ref: String, request_key: String, #[serde(default, skip_serializing_if = "Option::is_none")] expected_delivery_key: Option<String> } });
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "action",
@@ -1869,6 +1869,7 @@ pub enum Workflow {
         source: Option<WorkflowResumeSource>,
         #[serde(default)]
         rerun: Vec<String>,
+        reconciliation: Option<WorkflowExternalResolution>,
     },
     Artifact {
         instance_ref: Option<String>,
@@ -1891,6 +1892,18 @@ pub enum Workflow {
         delivery: String,
         args: serde_json::Value,
     },
+}
+
+/// An authenticated operator attests the successful result of exactly one
+/// previously committed external call, verified outside the workflow.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowExternalResolution {
+    pub key: String,
+    pub revision: u64,
+    pub call_hash: String,
+    pub value: serde_json::Value,
+    pub evidence: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

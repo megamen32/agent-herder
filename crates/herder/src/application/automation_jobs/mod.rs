@@ -84,6 +84,8 @@ pub struct JobRegistry {
     #[cfg(test)]
     fail_next_directory_sync: std::sync::atomic::AtomicBool,
     #[cfg(test)]
+    fail_next_update_load: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
     last_failed_publication: Mutex<Option<Store>>,
 }
 
@@ -106,6 +108,8 @@ impl JobRegistry {
             owned: Mutex::default(),
             #[cfg(test)]
             fail_next_directory_sync: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_next_update_load: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             last_failed_publication: Mutex::new(None),
         };
@@ -423,6 +427,10 @@ impl JobRegistry {
     where
         F: FnOnce(&mut JobRecord),
     {
+        #[cfg(test)]
+        if self.fail_next_update_load.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::other("injected registry load failure"));
+        }
         let (_guard, mut store) = self.load()?;
         let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
             return Ok(None);
@@ -521,6 +529,11 @@ impl JobRegistry {
         let result = job.clone();
         self.persist(&store)?;
         Ok(Some(result))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_update_load(&self) {
+        self.fail_next_update_load.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     #[cfg(test)]
