@@ -312,6 +312,25 @@ impl Drop for Fixture {
     }
 }
 
+// The operator identity is an injected observation, like the runtime observation
+// and restart executor. Pin a real, small fixture file rather than hashing the
+// entire debug test executable inside the production evidence-freshness window.
+fn repair_fixture(
+    config_path: &Path,
+    request: ReconcileRequest,
+    observe: impl Fn(&Value) -> Result<()>,
+    execute: impl FnOnce() -> Result<SystemctlResult>,
+) -> Result<Value> {
+    let operator_path = config_path.parent().unwrap().join("sealed-bridge");
+    super::repair_with(
+        config_path,
+        request,
+        observe,
+        || Ok(pin(&operator_path)),
+        execute,
+    )
+}
+
 fn isolated_test() -> bool {
     // Other test threads can fork while this test holds a lock, extending its lifetime.
     const CHILD: &str = "HERDER_HELD_REPAIR_TEST_CHILD";
@@ -336,7 +355,7 @@ fn held_repair_journals_before_effect_and_preserves_original_binding() {
     let f = Fixture::new();
     let calls = Cell::new(0);
     let original_state = fs::read(f.evidence.parent().unwrap().join("state.json")).unwrap();
-    let reply = repair_with(
+    let reply = repair_fixture(
         &f.config,
         f.request(),
         |_| Ok(()),
@@ -355,12 +374,15 @@ fn held_repair_journals_before_effect_and_preserves_original_binding() {
     assert_eq!(calls.get(), 1);
     assert_eq!(reply["status"], "recorded");
     assert_eq!(reply["bindingResolved"], false);
+    let receipt: RepairReceipt =
+        read_private(Path::new(reply["receiptPath"].as_str().unwrap()), true).unwrap();
+    assert_eq!(receipt.operator, pin(&f.root.join("sealed-bridge")));
     assert_eq!(
         fs::read(f.evidence.parent().unwrap().join("state.json")).unwrap(),
         original_state
     );
     f.assert_binding();
-    let replay = repair_with(
+    let replay = repair_fixture(
         &f.config,
         f.request(),
         |_| panic!("replay must not observe or dispatch"),
@@ -381,7 +403,7 @@ fn held_repair_replay_with_inherited_lock() {
     let mut pipe = [0; 2];
     assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
     let mut child = -1;
-    repair_with(
+    repair_fixture(
         &f.config,
         f.request(),
         |_| Ok(()),
@@ -401,7 +423,7 @@ fn held_repair_replay_with_inherited_lock() {
         },
     )
     .unwrap();
-    let replay = repair_with(
+    let replay = repair_fixture(
         &f.config,
         f.request(),
         |_| panic!("no replay"),
@@ -413,7 +435,7 @@ fn held_repair_replay_with_inherited_lock() {
         libc::close(pipe[0]);
     }
     assert_eq!(replay.unwrap_err().0, "resource_busy");
-    let replay = repair_with(
+    let replay = repair_fixture(
         &f.config,
         f.request(),
         |_| panic!("no replay"),
@@ -427,7 +449,7 @@ fn held_repair_replay_with_inherited_lock() {
 fn attempt_without_ack_is_unknown_and_cannot_be_replayed_or_rekeyed() {
     let mut f = Fixture::new();
     assert_eq!(
-        repair_with(
+        repair_fixture(
             &f.config,
             f.request(),
             |_| Ok(()),
@@ -437,7 +459,7 @@ fn attempt_without_ack_is_unknown_and_cannot_be_replayed_or_rekeyed() {
         .0,
         "fixture_lost_ack"
     );
-    let replay = repair_with(
+    let replay = repair_fixture(
         &f.config,
         f.request(),
         |_| panic!("no replay"),
@@ -451,7 +473,7 @@ fn attempt_without_ack_is_unknown_and_cannot_be_replayed_or_rekeyed() {
     private(&f.evidence, &e);
     f.refresh();
     assert_eq!(
-        repair_with(&f.config, f.request(), |_| Ok(()), || panic!("no new key"))
+        repair_fixture(&f.config, f.request(), |_| Ok(()), || panic!("no new key"))
             .unwrap_err()
             .0,
         "repair_idempotency_conflict"
@@ -463,7 +485,7 @@ fn live_coordinator_busy_lock_and_expired_owner_cannot_authorize_repair() {
     let f = Fixture::new();
     let lock = TargetExecutionLock::try_acquire(&f.authority, &f.resource, AUTH).unwrap();
     assert_eq!(
-        repair_with(&f.config, f.request(), |_| Ok(()), || panic!("busy"))
+        repair_fixture(&f.config, f.request(), |_| Ok(()), || panic!("busy"))
             .unwrap_err()
             .0,
         "resource_busy"
@@ -471,7 +493,7 @@ fn live_coordinator_busy_lock_and_expired_owner_cannot_authorize_repair() {
     drop(lock);
     f.expire();
     assert_eq!(
-        repair_with(&f.config, f.request(), |_| Ok(()), || panic!("expired"))
+        repair_fixture(&f.config, f.request(), |_| Ok(()), || panic!("expired"))
             .unwrap_err()
             .0,
         "lease_expired"
@@ -484,7 +506,7 @@ fn live_coordinator_busy_lock_and_expired_owner_cannot_authorize_repair() {
     private(&f.evidence, &e);
     f.refresh();
     assert_eq!(
-        repair_with(&f.config, f.request(), |_| Ok(()), || panic!("live"))
+        repair_fixture(&f.config, f.request(), |_| Ok(()), || panic!("live"))
             .unwrap_err()
             .0,
         "coordinator_still_live"
@@ -496,7 +518,7 @@ fn live_coordinator_busy_lock_and_expired_owner_cannot_authorize_repair() {
 fn live_lease_is_rechecked_after_durable_intent_before_effect() {
     let f = Fixture::new();
     let observations = Cell::new(0);
-    let error = repair_with(
+    let error = repair_fixture(
         &f.config,
         f.request(),
         |_| {
@@ -512,7 +534,7 @@ fn live_lease_is_rechecked_after_durable_intent_before_effect() {
     assert_eq!(error.0, "lease_expired");
     assert!(f.intent.exists());
     f.assert_binding();
-    let replay = repair_with(
+    let replay = repair_fixture(
         &f.config,
         f.request(),
         |_| panic!("no retry"),
@@ -536,7 +558,7 @@ fn foreign_owner_and_stale_pins_fail_before_any_attempt() {
             _ => private(&f.plan, &json!({"changed":true})),
         }
         assert!(
-            repair_with(
+            repair_fixture(
                 &f.config,
                 f.request(),
                 |_| Ok(()),
@@ -555,7 +577,7 @@ fn partial_attempt_and_foreign_target_are_never_replaced() {
     private(&f.intent, &json!({"partial":true}));
     let before = fs::read(&f.intent).unwrap();
     assert_eq!(
-        repair_with(&f.config, f.request(), |_| Ok(()), || panic!("partial"))
+        repair_fixture(&f.config, f.request(), |_| Ok(()), || panic!("partial"))
             .unwrap_err()
             .0,
         "repair_attempt_unreadable"
@@ -565,7 +587,7 @@ fn partial_attempt_and_foreign_target_are_never_replaced() {
     let mut f = Fixture::new();
     f.request["proof"]["deploymentTarget"]["unit"] = json!("foreign.service");
     assert!(
-        repair_with(
+        repair_fixture(
             &f.config,
             f.request(),
             |_| Ok(()),
@@ -580,7 +602,7 @@ fn partial_attempt_and_foreign_target_are_never_replaced() {
 fn unavailable_runtime_and_short_lease_window_do_not_create_attempts() {
     let f = Fixture::new();
     assert_eq!(
-        repair_with(
+        repair_fixture(
             &f.config,
             f.request(),
             |_| Err(fail("fixture_runtime_changed")),
@@ -605,7 +627,7 @@ fn unavailable_runtime_and_short_lease_window_do_not_create_attempts() {
     ));
     private(&owner_path, &owner);
     assert_eq!(
-        repair_with(&f.config, f.request(), |_| Ok(()), || panic!("short lease"))
+        repair_fixture(&f.config, f.request(), |_| Ok(()), || panic!("short lease"))
             .unwrap_err()
             .0,
         "repair_lease_window_insufficient"
@@ -616,7 +638,7 @@ fn unavailable_runtime_and_short_lease_window_do_not_create_attempts() {
 #[test]
 fn unsuccessful_restart_receipt_never_resolves_or_redispatches() {
     let f = Fixture::new();
-    let reply = repair_with(
+    let reply = repair_fixture(
         &f.config,
         f.request(),
         |_| Ok(()),
@@ -632,7 +654,7 @@ fn unsuccessful_restart_receipt_never_resolves_or_redispatches() {
     assert_eq!(receipt.systemctl.exit_code, Some(1));
     assert_eq!(reply["bindingResolved"], false);
     f.assert_binding();
-    let replay = repair_with(
+    let replay = repair_fixture(
         &f.config,
         f.request(),
         |_| panic!("no retry"),
@@ -646,7 +668,7 @@ fn unsuccessful_restart_receipt_never_resolves_or_redispatches() {
 fn fully_owned_foreign_service_guard_cannot_restart_the_fixed_ts_service() {
     let f = Fixture::with_target("foreign.service");
     let calls = Cell::new(0);
-    let result = repair_with(
+    let result = repair_fixture(
         &f.config,
         f.request(),
         |_| Ok(()),
@@ -657,6 +679,21 @@ fn fully_owned_foreign_service_guard_cannot_restart_the_fixed_ts_service() {
     );
     assert_eq!(result.unwrap_err().0, "repair_target_mismatch");
     assert_eq!(calls.get(), 0);
+    assert!(!f.intent.exists());
+    f.assert_binding();
+}
+
+#[test]
+fn operator_observation_failure_cannot_create_attempt_or_reach_executor() {
+    let f = Fixture::new();
+    let result = super::repair_with(
+        &f.config,
+        f.request(),
+        |_| Ok(()),
+        || Err(fail("fixture_operator_unavailable")),
+        || panic!("missing operator identity must not reach executor"),
+    );
+    assert_eq!(result.unwrap_err().0, "fixture_operator_unavailable");
     assert!(!f.intent.exists());
     f.assert_binding();
 }
