@@ -632,18 +632,14 @@ fn attachments_reach_first_prompt_action_and_envelope_with_exact_replay() {
         let mut different = create.clone();
         different["attachments"][0][field] = json!(change);
         let conflict = wire.call("session_create", different);
-        assert_eq!(conflict["result"]["resultType"], "complete");
-        assert_eq!(conflict["result"]["isError"], true);
-        assert!(conflict["result"]["taskId"].is_null());
-        assert_eq!(
-            conflict["result"]["structuredContent"]["code"],
-            "idempotency_conflict"
-        );
-        assert_eq!(conflict["result"]["structuredContent"]["effect"], "none");
-        assert_eq!(
-            conflict["result"]["structuredContent"]["retry"],
-            "forbidden"
-        );
+        assert_eq!(conflict["result"]["resultType"], "complete", "{conflict}");
+        // Conflicting replays are rejected at admission, before a task exists.
+        assert_eq!(conflict["result"]["isError"], true, "{conflict}");
+        assert!(conflict["result"].get("taskId").is_none(), "{conflict}");
+        let denied = &conflict["result"]["structuredContent"];
+        assert_eq!(denied["code"], "idempotency_conflict", "{conflict}");
+        assert_eq!(denied["effect"], "none", "{conflict}");
+        assert_eq!(denied["retry"], "forbidden", "{conflict}");
         let mut different = action.clone();
         different["attachments"][0][field] = json!(change);
         assert_eq!(

@@ -20,6 +20,7 @@ pub mod mcp_read;
 pub mod mcp_stop;
 pub mod mcp_task;
 pub mod mcp_task_server;
+pub mod message_index;
 pub mod migration_quarantine;
 pub mod process_automation;
 pub mod recovery_handoff;

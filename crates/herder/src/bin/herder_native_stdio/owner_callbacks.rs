@@ -1,7 +1,7 @@
 //! Parent completion delivery runs independently of both the create request and child turn.
 use super::{
     owner_opencode::BoundOwner,
-    owner_reads::{authorize_reference, read_store},
+    owner_reads::{IndexEnrichment, authorize_reference, read_store},
 };
 use herder::{
     application::{
@@ -435,13 +435,50 @@ mod reportable_tests {
 /// every child.
 const FULL_READ_BUDGET: usize = 8;
 
-/// A thread is read in full only when its index stamp moved since the last read.
+const MAX_INDEX_REVISION_RETRIES: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CallbackStamp {
+    native: i64,
+    revision_conflicts: u8,
+    retry_pending: bool,
+}
+
+impl CallbackStamp {
+    fn settled(native: i64) -> Self {
+        Self { native, revision_conflicts: 0, retry_pending: false }
+    }
+}
+
+/// A conflict permits two fresh observations at the same native stamp. Each
+/// consumes the normal scan budget, captures a new revision and reads again.
+fn callback_stamp(
+    previous: Option<CallbackStamp>,
+    native: i64,
+    enrichment: IndexEnrichment,
+) -> CallbackStamp {
+    match enrichment {
+        IndexEnrichment::RevisionConflict => {
+            let conflicts = previous.filter(|seen| seen.native == native)
+                .map_or(0, |seen| seen.revision_conflicts).saturating_add(1);
+            CallbackStamp {
+                native,
+                revision_conflicts: conflicts,
+                retry_pending: conflicts <= MAX_INDEX_REVISION_RETRIES,
+            }
+        }
+        IndexEnrichment::Applied | IndexEnrichment::Unavailable => CallbackStamp::settled(native),
+    }
+}
+
+/// A native stamp can stay unchanged while a bounded index retry is pending.
 fn unchanged<K: std::hash::Hash + Eq>(
-    seen: &HashMap<K, i64>,
+    seen: &HashMap<K, CallbackStamp>,
     child: &K,
     stamp: Option<&i64>,
 ) -> bool {
-    stamp.is_some_and(|stamp| seen.get(child) == Some(stamp))
+    stamp.is_some_and(|stamp| seen.get(child)
+        .is_some_and(|seen| seen.native == *stamp && !seen.retry_pending))
 }
 
 fn callback_recorded(binding: &BoundOwner, child: &str, turn: &str) -> bool {
@@ -460,7 +497,7 @@ fn skip_recorded_before_native_read(native_opencode: bool, recorded: bool) -> bo
     native_opencode && recorded
 }
 
-fn reconcile_seen<K: Eq + std::hash::Hash>(seen: &mut HashMap<K, i64>, current: &HashSet<K>) {
+fn reconcile_seen<K: Eq + std::hash::Hash>(seen: &mut HashMap<K, CallbackStamp>, current: &HashSet<K>) {
     seen.retain(|key, _| current.contains(key));
 }
 
@@ -574,7 +611,7 @@ fn scan_work<A, T>(
 /// sends what this scan accepted.
 fn scan(
     bindings: &[BoundOwner],
-    seen: &mut HashMap<RegistrationKey, i64>,
+    seen: &mut HashMap<RegistrationKey, CallbackStamp>,
     pending: &mut VecDeque<RegistrationKey>,
     kind: ScanKind<'_>,
 ) -> (usize, usize) {
@@ -682,7 +719,7 @@ fn scan(
                 continue;
             }
             let controlled = child_owner.callback_control.is_some();
-            let Some(((child, address), Ok(turns))) = scan_work(
+            let Some(((child, address), Ok(observation))) = scan_work(
                 selected_child,
                 controlled,
                 || {
@@ -707,20 +744,26 @@ fn scan(
                 |(_, address)| child_owner.callback_running(address),
                 |(child, address)| {
                     full_reads += 1;
-                    if controlled
-                        && let Some(stamp) = stamps
+                    let stamp = stamps
                             .get(&target.native_session_id)
-                            .filter(|_| address.native_session_id == target.native_session_id)
-                    {
-                        seen.insert(key, *stamp);
+                            .filter(|_| controlled && address.native_session_id == target.native_session_id)
+                            .copied();
+                    let previous = seen.get(&key).copied();
+                    if let Some(stamp) = stamp {
+                        // Preserve the prior behavior for a failed native read.
+                        seen.insert(key.clone(), CallbackStamp::settled(stamp));
                     }
-                    child_owner.callback_turns(
+                    let observation = child_owner.callback_turns(
                         address,
                         child,
                         completion
                             .as_ref()
                             .map(|callback| callback.turn_id.as_str()),
-                    )
+                    );
+                    if let (Some(stamp), Ok(observed)) = (stamp, &observation) {
+                        seen.insert(key.clone(), callback_stamp(previous, stamp, observed.index_enrichment));
+                    }
+                    observation
                 },
             ) else {
                 continue;
@@ -735,7 +778,7 @@ fn scan(
                     parent.harness, parent.host_id, parent.native_session_id
                 ))
             };
-            let wanted = turns.into_iter().filter(|turn| {
+            let wanted = observation.turns.into_iter().filter(|turn| {
                 !(completion.as_ref().is_some_and(|callback| {
                     callback.turn_id != turn.enrolled_turn || turn.status == "needs_input"
                 }) || (completion.is_none()
@@ -1328,6 +1371,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn callback_stamp_limits_revision_retries_and_resets_on_a_new_native_stamp() {
+        use IndexEnrichment::{Applied, RevisionConflict, Unavailable};
+        let stamp = |native, conflicts, pending| CallbackStamp {
+            native,
+            revision_conflicts: conflicts,
+            retry_pending: pending,
+        };
+        for (previous, native, outcome, expected) in [
+            (None, 7, RevisionConflict, stamp(7, 1, true)),
+            (Some(stamp(7, 0, false)), 7, RevisionConflict, stamp(7, 1, true)),
+            (Some(stamp(7, 1, true)), 7, RevisionConflict, stamp(7, 2, true)),
+            (Some(stamp(7, 2, true)), 7, RevisionConflict, stamp(7, 3, false)),
+            (Some(stamp(7, 3, false)), 7, RevisionConflict, stamp(7, 4, false)),
+            (Some(stamp(7, u8::MAX, false)), 7, RevisionConflict, stamp(7, u8::MAX, false)),
+            (Some(stamp(7, 3, false)), 8, RevisionConflict, stamp(8, 1, true)),
+            (Some(stamp(7, 1, true)), 7, Applied, stamp(7, 0, false)),
+            (Some(stamp(7, 2, true)), 7, Unavailable, stamp(7, 0, false)),
+            (None, 7, Applied, stamp(7, 0, false)),
+            (None, 7, Unavailable, stamp(7, 0, false)),
+        ] {
+            let actual = callback_stamp(previous, native, outcome);
+            assert_eq!(actual, expected, "previous={previous:?}, native={native}, outcome={outcome:?}");
+            let seen = HashMap::from([("child", actual)]);
+            assert_eq!(unchanged(&seen, &"child", Some(&native)), !expected.retry_pending);
+            assert!(!unchanged(&seen, &"child", Some(&(native + 1))));
+            assert!(!unchanged(&seen, &"other", Some(&native)));
+            assert!(!unchanged(&seen, &"child", None));
+        }
+    }
+
+    #[test]
     fn callback_retry_admission_table() {
         use CallbackRetryAdmission::{Allow, Deny, ReadHolds};
         let cases = [
@@ -1444,7 +1518,7 @@ mod tests {
     // END shared causal fixture.
     #[test]
     fn removed_registration_readded_with_same_stamp_is_read_again() {
-        let mut seen = HashMap::from([("child", 7)]);
+        let mut seen = HashMap::from([("child", CallbackStamp::settled(7))]);
         reconcile_seen(&mut seen, &HashSet::new());
         reconcile_seen(&mut seen, &HashSet::from(["child"]));
         let rows = [("child", !unchanged(&seen, &"child", Some(&7)), true)];
@@ -1538,7 +1612,7 @@ mod tests {
             name: None,
         });
         let explicit = key(&row);
-        let seen = HashMap::from([(base.clone(), 7)]);
+        let seen = HashMap::from([(base.clone(), CallbackStamp::settled(7))]);
         assert!(unchanged(&seen, &base, Some(&7)));
         assert!(!unchanged(&seen, &other, Some(&7)));
         assert!(!unchanged(&seen, &explicit, Some(&7)));
@@ -1631,7 +1705,7 @@ mod tests {
         // No index row: the only safe choice is the full read.
         assert!(!unchanged(&seen, &child, None));
         assert!(!unchanged(&seen, &child, Some(&7)));
-        seen.insert(child.clone(), 7);
+        seen.insert(child.clone(), CallbackStamp::settled(7));
         assert!(unchanged(&seen, &child, Some(&7)));
         assert!(!unchanged(&seen, &child, Some(&8)));
         assert!(!unchanged(

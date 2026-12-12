@@ -78,6 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("fresh authority initialization refused".into());
     }
     writer.migrate_search_v4(&pin)?;
+    Writer::open_file(&db)?.migrate_search_v5(&pin)?;
     drop(pin);
     drop(gate);
     let seed = serde_json::json!({"database":db,"gate":gate_path,"generation":generation,"profile_seed":seed_path});

@@ -17,6 +17,11 @@ pub(super) struct ObservedTurn {
     pub failure: Option<String>,
 }
 
+pub(super) struct CallbackObservation {
+    pub turns: Vec<ObservedTurn>,
+    pub index_enrichment: super::owner_reads::IndexEnrichment,
+}
+
 fn observed_native_turn(
     turn: herder::application::scoped_stop::NativeTurn,
 ) -> Option<ObservedTurn> {
@@ -65,25 +70,37 @@ impl BoundOwner {
         target: &SessionAddress,
         session: &SessionRef,
         enrolled_turn: Option<&str>,
-    ) -> Result<Vec<ObservedTurn>, &'static str> {
+    ) -> Result<CallbackObservation, &'static str> {
         let Some(control) = &self.callback_control else {
             let Some(turn) = self
                 .source
                 .callback_turn(&self.identity, session, enrolled_turn)?
             else {
-                return Ok(Vec::new());
+                return Ok(CallbackObservation {
+                    turns: Vec::new(),
+                    index_enrichment: super::owner_reads::IndexEnrichment::Unavailable,
+                });
             };
-            return Ok(observed_native_turn(turn).into_iter().collect());
+            return Ok(CallbackObservation {
+                turns: observed_native_turn(turn).into_iter().collect(),
+                index_enrichment: super::owner_reads::IndexEnrichment::Unavailable,
+            });
         };
         if target.instance != self.instance {
             return Err("child_instance_mismatch");
         }
+        let index_revision = super::owner_reads::observation_revision(
+            &self.identity, &self.policy, session,
+        ).ok();
         let thread = control
             .reader
             .try_lock()
             .map_err(|_| "observation_busy")?
             .read_thread_with_turns(&target.native_session_id)
             .map_err(|_| "terminal_events_unavailable")?;
+        let index_enrichment = super::owner_reads::observe_codex_turns(
+            &self.identity, &self.policy, session, &thread, index_revision.as_ref(),
+        );
         let retries = (|| -> Option<HashSet<String>> {
             let db = super::owner_reads::read_store(&self.policy).ok()?;
             let mut query = db
@@ -104,7 +121,10 @@ impl BoundOwner {
                 .ok()
         })()
         .unwrap_or_default();
-        Ok(terminal_turns(&thread, &retries))
+        Ok(CallbackObservation {
+            turns: terminal_turns(&thread, &retries),
+            index_enrichment,
+        })
     }
 }
 

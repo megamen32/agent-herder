@@ -1,6 +1,7 @@
 //! Session-scoped incremental SQLite full-text indexing.
 //!
-//! The caller supplies the complete searchable text and its `snapshot_id` for
+//! V5 stores share incremental message rows with session_search and last_assistant.
+//! V4 compatibility: the caller supplies the complete searchable text and its `snapshot_id` for
 //! one canonical session identity. The snapshot ID is a revision of the
 //! complete searchable snapshot, not a native pagination cursor. Equal IDs
 //! avoid rewriting an unchanged session; a changed ID replaces only that
@@ -18,6 +19,8 @@ pub enum IndexOutcome {
     Unchanged,
     /// Only the specified session's document and snapshot ID were replaced.
     Updated,
+    /// An opaque source cannot replace an existing normalized observation.
+    Skipped,
 }
 
 /// Completeness of the ACL-visible indexed corpus for a search page.
@@ -78,6 +81,17 @@ pub fn update_session(
         ));
     }
     let session_ref = canonical_session_ref(address)?;
+
+    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version == 5 {
+        return super::messages::update_legacy_snapshot_outcome(
+            connection,
+            &session_ref,
+            snapshot_id,
+            content,
+            content_truncated,
+        );
+    }
 
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let saved_state = transaction
@@ -208,6 +222,40 @@ fn search_page_inner(
         });
     }
 
+    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version == 5 {
+        let (rows, total_hits) = super::messages::global_page(
+            connection,
+            query,
+            &allowed_refs,
+            offset,
+            limit.get(),
+            before_hits,
+        )?;
+        let hits = rows
+            .into_iter()
+            .map(|(session_ref, excerpt)| {
+                let session = serde_json::from_str(&session_ref).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        session_ref.len(),
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
+                Ok(SearchHit { session, excerpt })
+            })
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let next_offset = offset
+            .checked_add(hits.len())
+            .filter(|next| *next < total_hits);
+        return Ok(SearchPage {
+            hits,
+            total_hits,
+            next_offset,
+            coverage,
+        });
+    }
+
     let allowed_json = serde_json::to_string(&allowed_refs)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     let total_hits: i64 = connection.query_row(
@@ -263,7 +311,7 @@ fn search_page_inner(
     })
 }
 
-fn canonical_session_ref(address: &SessionAddress) -> rusqlite::Result<String> {
+pub fn canonical_session_ref(address: &SessionAddress) -> rusqlite::Result<String> {
     if address.instance.node.0.is_empty()
         || address.instance.instance_id.is_empty()
         || address.native_session_id.is_empty()
@@ -276,6 +324,31 @@ fn canonical_session_ref(address: &SessionAddress) -> rusqlite::Result<String> {
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoverageSource { LegacyFts, MessageRows }
+
+fn coverage_source(version: i64) -> CoverageSource {
+    if version == 5 { CoverageSource::MessageRows } else { CoverageSource::LegacyFts }
+}
+
+fn coverage_sql(source: CoverageSource) -> &'static str {
+    match source {
+        CoverageSource::LegacyFts =>
+            "SELECT EXISTS(SELECT 1 FROM json_each(?1) AS allowed \
+             LEFT JOIN session_search_state AS state ON state.session_ref=allowed.value \
+             WHERE state.session_ref IS NULL OR state.content_truncated = 1 \
+                 OR (NOT EXISTS(SELECT 1 FROM session_search_fts AS f WHERE f.session_ref=allowed.value) \
+                     AND NOT (?2=5 AND state.snapshot_id GLOB (?3||'*'))))",
+        CoverageSource::MessageRows =>
+            "SELECT EXISTS(SELECT 1 FROM json_each(?1) AS allowed \
+             LEFT JOIN session_search_state AS state ON state.session_ref=allowed.value \
+             WHERE state.session_ref IS NULL OR state.content_truncated = 1 \
+                 OR CASE WHEN ?2=5 AND state.snapshot_id GLOB (?3||'*') THEN 0 \
+                         ELSE NOT EXISTS(SELECT 1 FROM session_search_messages AS m \
+                             INDEXED BY session_search_message_order WHERE m.session_ref=allowed.value) END)",
+    }
+}
+
 fn has_truncated_allowed_session(
     connection: &Connection,
     allowed_refs: &[String],
@@ -285,12 +358,10 @@ fn has_truncated_allowed_session(
     }
     let allowed_json = serde_json::to_string(allowed_refs)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM json_each(?1) AS allowed \
-         LEFT JOIN session_search_state AS state ON state.session_ref=allowed.value \
-         WHERE state.session_ref IS NULL OR state.content_truncated = 1 \
-            OR NOT EXISTS(SELECT 1 FROM session_search_fts AS f WHERE f.session_ref=allowed.value))",
-        [allowed_json],
+        coverage_sql(coverage_source(version)),
+        params![allowed_json, version, super::messages::COMPLETE_REVISION],
         |row| row.get(0),
     )
 }
@@ -301,6 +372,51 @@ mod tests {
     use crate::domain::address::{InstanceRef, NodeRef, SessionAddress};
     use rusqlite::{Connection, OptionalExtension};
     use std::num::NonZeroUsize;
+
+    #[test]
+    fn coverage_source_selection_is_pure() {
+        for (version, expected) in [(0, super::CoverageSource::LegacyFts), (4, super::CoverageSource::LegacyFts), (5, super::CoverageSource::MessageRows)] {
+            assert_eq!(super::coverage_source(version), expected);
+        }
+    }
+
+    #[test]
+    fn v5_coverage_selects_indexed_message_rows() {
+        let connection = crate::search::messages::test_connection();
+        let coverage = super::coverage_sql(super::coverage_source(5));
+        let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {coverage}")).unwrap();
+        let plan = statement.query_map(rusqlite::params!["[\"session-a\"]", 5, crate::search::messages::COMPLETE_REVISION], |row| row.get::<_, String>(3)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap().join("\n");
+        assert!(
+            plan.lines().any(|step| step.starts_with("SEARCH m USING ")
+                && step.contains("INDEX session_search_message_order ")
+                && step.contains("(session_ref=?)")),
+            "coverage must search message rows by indexed session: {plan}"
+        );
+        // json_each is also a virtual table; reject the actual FTS source.
+        assert!(!coverage.contains("session_search_fts"), "coverage must not read FTS: {coverage}");
+    }
+
+    #[test]
+    fn complete_empty_v5_is_distinct_from_never_observed_coverage() {
+        let mut connection = crate::search::messages::test_connection();
+        let allowed = vec!["session-a".to_owned()];
+        assert!(super::has_truncated_allowed_session(&connection, &allowed).unwrap());
+        crate::search::messages::upsert_complete_messages(&mut connection, "session-a", &[])
+            .unwrap();
+        assert!(!super::has_truncated_allowed_session(&connection, &allowed).unwrap());
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM session_search_fts", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(
+            super::has_truncated_allowed_session(&connection, &["never-observed".into()]).unwrap()
+        );
+        connection.execute("INSERT INTO session_search_state(session_ref,snapshot_id,content_truncated) VALUES('old-v5','messages:opaque-existing-revision',0)", []).unwrap();
+        assert!(super::has_truncated_allowed_session(&connection, &["old-v5".into()]).unwrap());
+    }
 
     #[test]
     fn page_coverage_count_and_hits_share_one_snapshot() {
@@ -738,5 +854,73 @@ mod tests {
         assert_eq!(page.total_hits, 0);
         assert_eq!(page.next_offset, None);
         assert_eq!(page.coverage, super::SearchCoverage::Complete);
+    }
+    #[test]
+    fn v5_global_search_shares_message_rows_and_retains_acl_pagination() {
+        let mut connection = crate::search::messages::test_connection();
+        let own = address("node", "instance", "own");
+        let hidden = address("node", "instance", "hidden");
+        let message = |number, text: &str| crate::search::messages::IndexedMessage {
+            message_id: format!("id-{number}"),
+            message_no: number,
+            role: "assistant".into(),
+            text: text.into(),
+            finished_at: None,
+            timestamp_ms: None,
+            is_final: true,
+        };
+        for session in [&own, &hidden] {
+            crate::search::messages::upsert_complete_messages(
+                &mut connection,
+                &super::canonical_session_ref(session).unwrap(),
+                &[message(1, "alpha first"), message(2, "beta second")],
+            )
+            .unwrap();
+        }
+        let page = super::search_page(
+            &connection,
+            "alpha beta",
+            &[own.clone()],
+            true,
+            0,
+            NonZeroUsize::new(1).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(page.total_hits, 1);
+        assert_eq!(page.hits.len(), 1);
+        assert_eq!(page.hits[0].session, own);
+        assert_eq!(page.next_offset, None);
+        assert_eq!(page.coverage, super::SearchCoverage::Complete);
+        let snapshot_before = saved_snapshot(&connection, &own);
+        assert_eq!(
+            super::update_session(
+                &mut connection,
+                &own,
+                "raw",
+                "obsolete whole transcript",
+                false,
+            )
+            .unwrap(),
+            IndexOutcome::Skipped
+        );
+        assert_eq!(saved_snapshot(&connection, &own), snapshot_before);
+        let retained_page = super::search_page(
+            &connection,
+            "alpha beta",
+            &[own.clone()],
+            true,
+            0,
+            NonZeroUsize::new(1).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(retained_page, page);
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM session_search_messages", [], |row| {
+                    row.get::<_, i64>(0)
+                },)
+                .unwrap(),
+            4
+        );
     }
 }
