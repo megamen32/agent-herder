@@ -574,6 +574,7 @@ fn repair_with(
     config_path: &Path,
     request: ReconcileRequest,
     observe: impl Fn(&Value) -> Result<()>,
+    identify_operator: impl FnOnce() -> Result<FilePin>,
     execute: impl FnOnce() -> Result<SystemctlResult>,
 ) -> Result<Value> {
     if request.version != 1 || request.action != "repair_ts" {
@@ -654,7 +655,7 @@ fn repair_with(
     verify_live(&bridge, &mapping, &request, &context, &guard, &lock)?;
     let plan = verify_repair_plan(&e, &request, &bridge)?;
     observe(&plan)?;
-    let operator = operator_pin()?;
+    let operator = identify_operator()?;
     // Last full pinned-plan and live-owner observations precede the durable attempt.
     verify_sealed_files(config_path, &bridge, &context)?;
     verify_repair_plan(&e, &request, &bridge)?;
@@ -705,7 +706,13 @@ fn repair_with(
     ))
 }
 pub fn repair(config_path: &Path, request: ReconcileRequest) -> Result<Value> {
-    repair_with(config_path, request, observe_runtime, restart_service)
+    repair_with(
+        config_path,
+        request,
+        observe_runtime,
+        operator_pin,
+        restart_service,
+    )
 }
 pub fn serve_once(
     config_path: &Path,
