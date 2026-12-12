@@ -1,0 +1,277 @@
+"""One tiny real staging roundtrip; no authority, service or lease effects."""
+import copy
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import subprocess
+import sys
+import unittest
+from unittest import mock
+from types import SimpleNamespace
+
+def load(name, filename):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(filename))
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    return module
+
+builder = load("pair_builder", "build-rust-http.py")
+checker = load("pair_checker", "check-rust-http.py")
+rollout = load("pair_rollout", "rollout-rust-http.py")
+dev = load("pair_dev", "dev-release.py")
+
+
+class Staging(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        def artifact(name, content):
+            path = self.root / name; path.write_bytes(content); path.chmod(0o500)
+            return path
+        self.http = artifact("http", b"tiny HTTP fixture, never executed")
+        self.worker = artifact("worker", b"tiny worker fixture, never executed")
+        self.marker = artifact("marker.py", b"tiny marker fixture, never executed")
+        self.profile = artifact("owner.json", json.dumps({"owner": {"principal": "owner-a", "node": "node-a"}}).encode())
+        execution = self.root / "executions"; execution.mkdir(mode=0o700)
+        resources = self.root / "resources"; resources.mkdir(mode=0o700)
+        scratch = self.root / ".tmp/expiring"; scratch.mkdir(parents=True, mode=0o700)
+        def identity(path):
+            st = path.stat(); return {"path": str(path), "device": st.st_dev, "inode": st.st_ino}
+        self.config = {"version": 1, "node_ref": "node-a", "worker": str(self.worker),
+                       "execution_root": str(execution), "resources": {
+                           "storage_id": "resource-a", "authority_node": "node-a", "schema": "v1",
+                           "root": str(resources), "route": {"type": "local"}}, "administrators": ["owner-a"],
+                       "scratch_policy": {"version": 1, "policy_ref": "policy-a", "execution_store": identity(execution),
+                                          "scratch_root": identity(scratch), "minimum_available_bytes": 1,
+                                          "max_task_bytes": 1, "max_reserved_bytes": 2, "retention_hours": 24,
+                                          "marker_program": str(self.marker), "marker_sha256": builder.digest(self.marker)}}
+        self.input = self.root / "input.json"
+        self.input.write_text(json.dumps(self.config)); self.input.chmod(0o600)
+        # This fixture owns an already provisioned authority. Deployment does not create it.
+        self.storage = resources / "storage.json"
+        self.storage.write_text(json.dumps({"schema": "v1", "storage_id": "resource-a"}))
+        self.storage.chmod(0o600)
+        self.catalog, self.sha = self.root / "fleet", "a" * 40
+
+    def build(self, **overrides):
+        kwargs = dict(process_worker=self.worker, process_config=self.input,
+                      process_source_sha=self.sha, owner_profiles=[self.profile])
+        kwargs.update(overrides)
+        return builder.build_candidate(self.http, self.catalog, self.sha, 18787, **kwargs)
+
+    def test_roundtrip_pins_pair_and_does_not_provision_state(self):
+        manifest = self.build(); release = self.catalog / "releases" / self.sha
+        self.assertEqual(self.build(), manifest)
+        self.assertEqual(checker.check_candidate(release), manifest)
+        self.assertEqual(rollout.candidate(self.catalog, self.sha), (release, manifest))
+        staged = json.loads((release / "process-config.json").read_text())
+        self.assertEqual(staged, dict(self.config, worker=str(release / "herder_process_worker")))
+        self.assertEqual(json.loads(self.input.read_text()), self.config)
+        for key in ("execution_root",):
+            self.assertEqual(list(Path(self.config[key]).iterdir()), [])
+        self.assertEqual(list(Path(self.config["resources"]["root"]).iterdir()), [self.storage])
+        self.assertEqual(json.loads(self.storage.read_text()), {"schema": "v1", "storage_id": "resource-a"})
+        command = rollout.render_service_command(release / "herder-http", 18787, [self.profile],
+                                                Path("/web"), "https://example.test", Path("/auth"),
+                                                manifest["process_runtime"])
+        self.assertIn(b"ExecStart=/usr/bin/env HERDER_PROCESS_CONFIG=", command)
+        self.assertEqual(rollout.launch_endpoint(command, release / "herder-http", manifest["process_runtime"]),
+                         (18787, "https://example.test"))
+        with self.assertRaises(ValueError):
+            rollout.launch_endpoint(command, release / "herder-http")
+        previous = "b" * 40
+        backup = self.catalog / "rollback" / (self.sha + "-before-" + previous[:8]); backup.mkdir(parents=True)
+        node = {"sourceSha": self.sha, "runtime": "rust-http", "unit": "test.service",
+                "binary": str(release / "herder-http"), "binarySha256": manifest["binary_sha256"], "port": 18787}
+        saved = json.dumps(node).encode()
+        (backup / "node-config.json").write_bytes(saved)
+        (backup / "zzzz-rust-runtime.conf").write_bytes(command)
+        (backup / "current-target").write_text(str(release) + "\n")
+        (self.catalog / "ci-receipts").mkdir()
+        (self.catalog / "ci-receipts" / (previous + ".rust.json")).write_text(json.dumps({
+            "state": "completed", "sha": previous, "backup": str(backup)}))
+        self.assertEqual(rollout.restoration_snapshot(self.catalog, "test.service", previous, self.sha,
+                         release / "herder-http", manifest["binary_sha256"]),
+                         (saved, command, 18787, "https://example.test"))
+        staged["administrators"] = ["foreign"]
+        (release / "process-config.json").chmod(0o600)
+        (release / "process-config.json").write_text(json.dumps(staged))
+        for validate in (lambda: checker.check_candidate(release), lambda: rollout.candidate(self.catalog, self.sha)):
+            with self.assertRaises(ValueError): validate()
+
+    def test_partial_source_or_unknown_state_refused_before_staging(self):
+        for overrides in ({"process_worker": None}, {"owner_profiles": []}, {"process_source_sha": "b" * 40}):
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(ValueError): self.build(**overrides)
+                self.assertFalse(self.catalog.exists())
+        Path(self.config["execution_root"], "foreign").write_text("unidentified")
+        with self.assertRaises(ValueError): self.build()
+        self.assertFalse(self.catalog.exists())
+
+    def test_nofollow_and_bounded_documents(self):
+        link = self.root / "link.json"; link.symlink_to(self.input)
+        with self.assertRaises(ValueError): checker.observe_path(str(link), document=True)
+        large = self.root / "large.json"; large.write_bytes(b" " * (1024 * 1024 + 1))
+        with self.assertRaises(ValueError): checker.observe_path(str(large), document=True)
+        duplicate = self.root / "duplicate.json"; duplicate.write_text('{"a":1,"a":2}')
+        with self.assertRaises(ValueError): checker.observe_path(str(duplicate), document=True)
+
+    def test_actual_process_selection_and_tampered_companion_are_rejected(self):
+        manifest = self.build(); release = self.catalog / "releases" / self.sha
+        selected = manifest["process_runtime"]["config"]
+        with subprocess.Popen([sys.executable, "-I", "-B", "-c", "import sys; sys.stdin.buffer.read(1)"],
+                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              env={"HERDER_PROCESS_CONFIG": selected}) as child:
+            try:
+                # This owns a tiny inert interpreter, not an HTTP/worker stand.
+                observed = dict(manifest, binary_sha256=rollout.process_digest(child.pid))
+                generation = (child.pid, "fixture")
+                self.assertEqual(rollout.process_config_selection(child.pid), selected)
+                self.assertEqual(rollout.verify_process_selection(observed, release, generation)["node_ref"], "node-a")
+                with self.assertRaises(ValueError):
+                    rollout.verify_process_selection({k: v for k, v in observed.items() if k != "process_runtime"},
+                                                     release, generation)
+                worker = release / "herder_process_worker"; worker.chmod(0o600); worker.write_bytes(b"changed")
+                with self.assertRaises(ValueError): rollout.verify_process_selection(observed, release, generation)
+            finally:
+                child.communicate(b"x", timeout=3)
+
+    def test_wrapper_passes_explicit_pair_profiles_and_existing_lease_arguments(self):
+        common = ["--rust-binary", str(self.http), "--catalog", str(self.catalog),
+                  "--process-worker", str(self.worker), "--process-config", str(self.input),
+                  "--process-source-sha", self.sha, "--web-root", "/actual/web",
+                  "--lease-client", "/existing/client", "--lease-client-sha", "b" * 40,
+                  "--lease-client-sha256", "c" * 64]
+        profiles = ["/owner/" + str(n) for n in range(6)]
+        for profile in profiles: common.extend(("--trusted-owner-profile", profile))
+        args = dev.parser().parse_args(common + ["build", "--sha", self.sha])
+        command = dev.build_command(args, self.sha)
+        self.assertIn("--process-config", command)
+        self.assertEqual([command[i + 1] for i, v in enumerate(command) if v == "--trusted-owner-profile"], profiles)
+        promotion = dev.promote_command(args, self.sha, "b" * 40)
+        for flag, value in (("--lease-client", "/existing/client"), ("--lease-client-sha", "b" * 40),
+                            ("--lease-client-sha256", "c" * 64), ("--web-root", "/actual/web"),
+                            ("--resource", args.unit)):
+            self.assertEqual(promotion[promotion.index(flag) + 1], value)
+        self.assertEqual([promotion[i + 1] for i, v in enumerate(promotion) if v == "--trusted-owner-profile"], profiles)
+
+    def test_promote_drop_refusal_and_exact_snapshot_rollback(self):
+        new = self.build(); old_sha = "b" * 40
+        old = builder.build_candidate(self.http, self.catalog, old_sha, 18787)
+        old_release = self.catalog / "releases" / old_sha
+        config, dropin, current = self.catalog / "node-config.json", self.root / "unit.conf", self.catalog / "current"
+        node = {"sourceSha": old_sha, "runtime": "rust-http", "binary": old["binary"],
+                "binarySha256": old["binary_sha256"], "unit": "test.service", "port": 18787}
+        original_config = (json.dumps(node, sort_keys=True) + "\n").encode()
+        original_command = rollout.render_service_command(Path(old["binary"]), 18787, [self.profile],
+                                                           Path("/web"), "https://example.test", Path("/auth"))
+        config.write_bytes(original_config); dropin.write_bytes(original_command); current.symlink_to(old_release)
+        live = {"binary": old["binary"], "generation": (1, "1" * 32), "selection": None}
+        selections = {1: None}
+        commands = []
+        def generation(unit, binary):
+            return live["generation"] if str(binary) == live["binary"] else None
+        def run(command, **kwargs):
+            commands.append(command)
+            if command == ["restart-fixture"]:
+                selected_node = json.loads(config.read_bytes())
+                selected = rollout.pair.parse_launch(dropin.read_bytes(), selected_node["binary"])
+                pid = live["generation"][0] + 1
+                live.update(binary=selected_node["binary"], generation=(pid, str(pid) * 32))
+                selections[pid] = selected["process_config"]
+            return SimpleNamespace(returncode=0)
+        lease = SimpleNamespace(assert_healthy=lambda: None, client_sha=old_sha, bridge="/existing/client", digest="c" * 64)
+        args = SimpleNamespace(fleet_dir=self.catalog, unit="test.service", sha=self.sha, previous_sha=old_sha,
+                               rollback=False, public_origin="https://example.test", port=18787,
+                               owner_profiles=[self.profile], web_root=Path("/web"), auth_config=Path("/auth"),
+                               restart_cmd="restart-fixture")
+        with mock.patch.object(rollout, "paths", return_value={"config": config, "dropin": dropin, "current": current}), \
+             mock.patch.object(rollout, "active_generation", side_effect=generation), \
+             mock.patch.object(rollout, "process_digest", return_value=new["binary_sha256"]), \
+             mock.patch.object(rollout, "process_config_selection", side_effect=lambda pid: selections[pid]), \
+             mock.patch.object(rollout, "mcp_ready", return_value=True), \
+             mock.patch.object(rollout.subprocess, "run", side_effect=run):
+            result = rollout.apply(args, lease)
+            self.assertEqual(result["process_runtime"], new["process_runtime"])
+            promoted = config.read_bytes(), dropin.read_bytes(), os.readlink(current), list(commands)
+            args.sha, args.previous_sha = old_sha, self.sha
+            with self.assertRaisesRegex(ValueError, "enrollment_would_be_dropped"):
+                rollout.apply(args, lease)
+            self.assertEqual((config.read_bytes(), dropin.read_bytes(), os.readlink(current), commands), promoted)
+            args.rollback = True
+            result = rollout.apply(args, lease)
+            self.assertEqual(result["sha"], old_sha)
+            self.assertEqual((config.read_bytes(), dropin.read_bytes(), os.readlink(current)),
+                             (original_config, original_command, str(old_release)))
+            self.assertIsNone(selections[live["generation"][0]])
+
+    def profile_alias(self):
+        actual = self.root / "profile-target"; actual.mkdir(mode=0o700)
+        target = actual / self.profile.name
+        target.write_bytes(self.profile.read_bytes()); target.chmod(0o400)
+        alias = self.root / "profile-alias"; alias.symlink_to(actual, target_is_directory=True)
+        self.profile = alias / target.name
+        return alias, target
+
+    def test_existing_profile_ancestor_alias_keeps_selected_spelling(self):
+        alias, target = self.profile_alias()
+        manifest = self.build(); release = self.catalog / "releases" / self.sha
+        binding = manifest["process_runtime"]["owner_profiles"][0]
+        self.assertEqual(binding["path"], str(self.profile))
+        self.assertEqual(binding["resolved_path"], str(target))
+        self.assertEqual((binding["device"], binding["inode"]), (target.stat().st_dev, target.stat().st_ino))
+        self.assertEqual(binding["links"][0]["path"], str(alias))
+        self.assertEqual(checker.check_candidate(release), manifest)
+        command = rollout.render_service_command(release / "herder-http", 18787, [self.profile], Path("/web"),
+                                                 "https://example.test", Path("/auth"), manifest["process_runtime"])
+        rollout.launch_endpoint(command, release / "herder-http", manifest["process_runtime"])
+        self.assertIn(str(self.profile).encode(), command)
+        with self.assertRaises(ValueError): checker.observe_path(str(self.profile), document=True)
+
+    def test_profile_alias_retarget_replacement_and_same_bytes_target_drift(self):
+        alias, target = self.profile_alias()
+        self.build(); release = self.catalog / "releases" / self.sha
+        saved = self.root / "saved-alias"; alias.rename(saved)
+        alias.symlink_to(target.parent, target_is_directory=True)
+        with self.assertRaises(ValueError): checker.check_candidate(release)
+        alias.unlink(); saved.rename(alias)
+        self.sha = "b" * 40
+        self.build(); release = self.catalog / "releases" / self.sha
+        checker.check_candidate(release)
+        other = self.root / "other-profile-target"; other.mkdir(mode=0o700)
+        (other / target.name).write_bytes(target.read_bytes()); (other / target.name).chmod(0o400)
+        alias.rename(saved); alias.symlink_to(other, target_is_directory=True)
+        with self.assertRaises(ValueError): rollout.candidate(self.catalog, self.sha)
+        alias.unlink(); saved.rename(alias)
+        self.sha = "c" * 40
+        self.build(); release = self.catalog / "releases" / self.sha
+        checker.check_candidate(release)
+        content = target.read_bytes(); target.rename(target.with_name("saved-target"))
+        target.write_bytes(content); target.chmod(0o400)
+        with self.assertRaises(ValueError): checker.check_candidate(release)
+
+    def test_profile_leaf_alias_is_not_adopted(self):
+        leaf = self.root / "leaf-profile.json"; leaf.symlink_to(self.profile)
+        self.profile = leaf
+        with self.assertRaises(ValueError): self.build()
+        self.assertFalse(self.catalog.exists())
+
+    def test_profile_alias_change_during_capture_is_refused(self):
+        alias, target = self.profile_alias()
+        original_observer = checker.observe_path
+        other = self.root / "racing-target"; other.mkdir(mode=0o700)
+        (other / target.name).write_bytes(target.read_bytes()); (other / target.name).chmod(0o400)
+        def racing_observer(path, **kwargs):
+            observed = original_observer(path, **kwargs)
+            alias.unlink(); alias.symlink_to(other, target_is_directory=True)
+            return observed
+        with mock.patch.object(checker, "observe_path", side_effect=racing_observer):
+            with self.assertRaisesRegex(ValueError, "profile_changed_during_read"):
+                checker.observe_profile(str(self.profile))
+
+
+if __name__ == "__main__":
+    unittest.main()
