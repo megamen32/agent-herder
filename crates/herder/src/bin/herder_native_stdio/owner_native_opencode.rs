@@ -307,16 +307,29 @@ struct NativeReader {
 }
 
 impl NativeReader {
-    fn observe_messages(&self, native_session_id: &str, messages: &[OpenCodeMessage]) {
-        let Some((identity, policy)) = &self.index_owner else {
-            return;
-        };
-        let Ok((session, _, _)) = super::owner_reads::authorize_reference(
+    fn observation_revision(
+        &self,
+        native_session_id: &str,
+    ) -> Option<(SessionRef, herder::search::messages::ObservationRevision)> {
+        let (identity, policy) = self.index_owner.as_ref()?;
+        let (session, _, _) = super::owner_reads::authorize_reference(
             identity,
             policy,
             &policy.instance,
             native_session_id,
-        ) else {
+        )
+        .ok()?;
+        let revision = super::owner_reads::observation_revision(identity, policy, &session).ok()?;
+        Some((session, revision))
+    }
+
+    fn observe_messages(
+        &self,
+        stamp: Option<&(SessionRef, herder::search::messages::ObservationRevision)>,
+        messages: &[OpenCodeMessage],
+    ) {
+        let (Some((identity, policy)), Some((session, revision))) = (&self.index_owner, stamp)
+        else {
             return;
         };
         let rows: Vec<_> = messages
@@ -324,7 +337,7 @@ impl NativeReader {
             .filter_map(|message| serde_json::to_value(message).ok())
             .collect();
         let rows = herder::search::observation::message_observations(&rows);
-        super::owner_reads::observe_messages(identity, policy, &session, &rows, false);
+        super::owner_reads::observe_messages_at(identity, policy, session, &rows, false, revision);
     }
 
     fn capability(name: &str, supported: Support) -> Capability {
@@ -431,15 +444,15 @@ impl herder::application::scoped_stop::wait_automation::NativeTurnReader for Nat
         &self,
         target: &SessionAddress,
     ) -> Result<Option<herder::application::scoped_stop::NativeTurn>, ReadError> {
+        let stamp = self.observation_revision(&target.native_session_id);
         let reader = self.reader.clone();
-        let native_session_id = target.native_session_id.clone();
         let target = target.clone();
         let (session, messages) = thread_block_on(async move {
             let session = reader.get_session(&target, "herder-owner-turn").await?;
             let messages = reader.workflow_turn_messages(&target).await?;
             Ok::<_, ReadError>((session, messages))
         })?;
-        self.observe_messages(&native_session_id, &messages.messages);
+        self.observe_messages(stamp.as_ref(), &messages.messages);
         Ok(opencode_native_turn(
             &messages.messages,
             session.time.busy.is_some(),
@@ -452,8 +465,8 @@ impl herder::application::scoped_stop::wait_automation::NativeTurnReader for Nat
         target: &SessionAddress,
         turn_id: &str,
     ) -> Result<Option<herder::application::scoped_stop::NativeTurn>, ReadError> {
+        let stamp = self.observation_revision(&target.native_session_id);
         let reader = self.reader.clone();
-        let native_session_id = target.native_session_id.clone();
         let target = target.clone();
         let enrolled_turn = turn_id.to_owned();
         let (session, messages) = thread_block_on(async move {
@@ -465,7 +478,7 @@ impl herder::application::scoped_stop::wait_automation::NativeTurnReader for Nat
                 .await?;
             Ok::<_, ReadError>((session, messages))
         })?;
-        self.observe_messages(&native_session_id, &messages.messages);
+        self.observe_messages(stamp.as_ref(), &messages.messages);
         Ok(opencode_native_turn(
             &messages.messages,
             session.time.busy.is_some(),
@@ -646,9 +659,10 @@ impl WorkflowCompletionReader for NativeReader {
             instance: self.reader.instance().clone(),
             native_session_id: native_session_id.into(),
         };
+        let stamp = self.observation_revision(native_session_id);
         let messages = thread_block_on(self.reader.workflow_turn_messages(&target));
         if let Ok(page) = &messages {
-            self.observe_messages(native_session_id, &page.messages);
+            self.observe_messages(stamp.as_ref(), &page.messages);
         }
         opencode_observation(messages, turn_id, last_message_id)
     }
@@ -1020,6 +1034,8 @@ impl OwnerApp {
         if *format == catalog::ExportFormat::Common {
             return Err("unsupported_format");
         }
+        let index_revision =
+            super::owner_reads::observation_revision(identity, &self.policy, &canonical).ok();
         let reader = OpenCodeSessionReader::new(self.interrupt.control.connection().clone());
         let (bytes, session) = reader
             .raw_transcript(&address)
@@ -1037,7 +1053,16 @@ impl OwnerApp {
             }
         };
         let raw = json!({"lineage":super::owner_reads::export_lineage(identity,&self.policy,&canonical)?,"source":{"kind":"native-api","location":format!("/api/session/{}/message",address.native_session_id),"format":"json-pages"},"finishedAt":session.time.archived.map(|t|t as i64),"lastActivityAt":session.time.updated as i64,"timestampCoverage":"partial","complete":true});
-        super::owner_reads::observe_transcript(identity, &self.policy, &canonical, &bytes, true);
+        if let Some(expected) = &index_revision {
+            super::owner_reads::observe_transcript_at(
+                identity,
+                &self.policy,
+                &canonical,
+                &bytes,
+                true,
+                expected,
+            );
+        }
         let mut projection = super::transcript_archive::Archive {
             workspace: &self.workspace,
             harness: "opencode",
@@ -1448,6 +1473,13 @@ pub async fn build(
             .with_caller_session(opened.owner.caller_session.clone()),
     );
     let config = ProcessRuntimeConfig::from_environment()?;
+    let native_exec = super::owner_launch::open_native_exec(
+        opened.owner.native_exec.clone(),
+        config.as_ref(),
+        &policy,
+        &authority,
+        &identity,
+    )?;
     let mut deliver = ScopedDeliverApplication::new(
         authority.clone(),
         instance.clone(),
@@ -1537,6 +1569,7 @@ pub async fn build(
         reader.clone(),
         &instance.instance_id,
         &opened.owner.cwd,
+        native_exec,
     )?;
     workflows.start_tick();
     let app = Arc::new(OwnerApp {

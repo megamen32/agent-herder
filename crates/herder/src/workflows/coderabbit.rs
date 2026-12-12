@@ -26,6 +26,39 @@ use tokio::{
 const CONFIG_ENV: &str = "AGENT_HERDER_CODERABBIT_ISOLATED_CONFIG_FILE";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+#[derive(Debug)]
+struct OwnerPolicyError;
+
+impl std::fmt::Display for OwnerPolicyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("signed finding does not match the owner policy and exact head")
+    }
+}
+
+impl std::error::Error for OwnerPolicyError {}
+
+fn validate_owner_policy(
+    policy: &Policy,
+    args: &Value,
+    finding_size: usize,
+) -> std::result::Result<(), OwnerPolicyError> {
+    if policy.valid()
+        && args["repo"] == policy.repository
+        && args["repository_node_id"] == policy.repository_node_id
+        && args["pr"].as_u64() == Some(policy.pr)
+        && args["branch"] == policy.head_ref
+        && args["head_oid"] == policy.expected_head_oid
+        && args["finding"]["body"]
+            .as_str()
+            .is_some_and(|body| !body.is_empty())
+        && finding_size <= MAX_FINDING_BYTES
+    {
+        Ok(())
+    } else {
+        Err(OwnerPolicyError)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OwnerRepair {
@@ -66,17 +99,7 @@ impl OwnerRepair {
     fn policy(&self, args: &Value) -> Result<(Policy, Vec<u8>)> {
         let bytes = private_file(&self.policy_file)?;
         let policy: Policy = serde_json::from_slice(&bytes)?;
-        if !policy.valid()
-            || args["repo"] != policy.repository
-            || args["repository_node_id"] != policy.repository_node_id
-            || args["pr"].as_u64() != Some(policy.pr)
-            || args["branch"] != policy.head_ref
-            || args["head_oid"] != policy.expected_head_oid
-            || args["finding"]["body"].as_str().is_none_or(str::is_empty)
-            || serde_json::to_vec(&args["finding"])?.len() > MAX_FINDING_BYTES
-        {
-            return Err("signed finding does not match the owner policy and exact head".into());
-        }
+        validate_owner_policy(&policy, args, serde_json::to_vec(&args["finding"])?.len())?;
         Ok((policy, bytes))
     }
 
@@ -405,4 +428,96 @@ async fn snapshot(repo: &Path, head: &str) -> Result<(Tree, Vec<BaseFile>)> {
         return Err("unexpected Git snapshot data".into());
     }
     Ok((tree, files))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy() -> Policy {
+        Policy {
+            repository: "owner/repo".into(),
+            repository_node_id: "R_kgDOExample".into(),
+            pr: 7,
+            head_ref: "fix/owner-policy".into(),
+            expected_head_oid: "0123456789abcdef0123456789abcdef01234567".into(),
+            allowed_paths: vec!["src/lib.rs".into()],
+            token_file: "/owner/token".into(),
+        }
+    }
+
+    fn args() -> Value {
+        json!({
+            "repo": "owner/repo",
+            "repository_node_id": "R_kgDOExample",
+            "pr": 7,
+            "branch": "fix/owner-policy",
+            "head_oid": "0123456789abcdef0123456789abcdef01234567",
+            "finding": {"body": "repair this"}
+        })
+    }
+
+    #[test]
+    fn owner_policy_validation_table() {
+        enum Case {
+            ExactMatch,
+            InvalidPolicy,
+            Repository,
+            RepositoryNodeId,
+            PullRequest,
+            PullRequestType,
+            Branch,
+            HeadOid,
+            MissingBody,
+            NonStringBody,
+            EmptyBody,
+            FindingAtLimit,
+            FindingOverLimit,
+        }
+
+        let cases = [
+            (Case::ExactMatch, true),
+            (Case::InvalidPolicy, false),
+            (Case::Repository, false),
+            (Case::RepositoryNodeId, false),
+            (Case::PullRequest, false),
+            (Case::PullRequestType, false),
+            (Case::Branch, false),
+            (Case::HeadOid, false),
+            (Case::MissingBody, false),
+            (Case::NonStringBody, false),
+            (Case::EmptyBody, false),
+            (Case::FindingAtLimit, true),
+            (Case::FindingOverLimit, false),
+        ];
+
+        for (case, accepted) in cases {
+            let mut policy = policy();
+            let mut args = args();
+            let mut finding_size = serde_json::to_vec(&args["finding"]).unwrap().len();
+            match case {
+                Case::ExactMatch => {}
+                Case::InvalidPolicy => policy.allowed_paths.clear(),
+                Case::Repository => args["repo"] = json!("other/repo"),
+                Case::RepositoryNodeId => args["repository_node_id"] = json!("R_other"),
+                Case::PullRequest => args["pr"] = json!(8),
+                Case::PullRequestType => args["pr"] = json!("7"),
+                Case::Branch => args["branch"] = json!("fix/other"),
+                Case::HeadOid => {
+                    args["head_oid"] = json!("abcdef0123456789abcdef0123456789abcdef01")
+                }
+                Case::MissingBody => {
+                    args["finding"].as_object_mut().unwrap().remove("body");
+                }
+                Case::NonStringBody => args["finding"]["body"] = json!(7),
+                Case::EmptyBody => args["finding"]["body"] = json!(""),
+                Case::FindingAtLimit => finding_size = MAX_FINDING_BYTES,
+                Case::FindingOverLimit => finding_size = MAX_FINDING_BYTES + 1,
+            }
+            assert_eq!(
+                validate_owner_policy(&policy, &args, finding_size).is_ok(),
+                accepted
+            );
+        }
+    }
 }

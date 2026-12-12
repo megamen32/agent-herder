@@ -14,12 +14,41 @@ use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const INDEX_OBSERVATION_BUDGET: Duration = Duration::from_millis(250);
+
+/// Share one pending enrichment across short-lived applications of one owner.
+#[derive(Clone, Default)]
+pub struct IndexObservationSlot(Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>);
+
+fn schedule_index_observation(
+    pending: &Mutex<Option<tokio::task::JoinHandle<()>>>,
+    observe: impl FnOnce(Instant) + Send + 'static,
+) {
+    let Ok(mut pending) = pending.try_lock() else {
+        return;
+    };
+    if pending.as_ref().is_some_and(|task| !task.is_finished()) {
+        return;
+    }
+    // At most one queued or running task; its before-I/O revision is captured
+    // only after it starts. Queueing never holds the reader or delays a page.
+    *pending = Some(tokio::task::spawn_blocking(move || {
+        observe(Instant::now() + INDEX_OBSERVATION_BUDGET);
+    }));
+}
 
 /// Trusted composition supplies a reader for exactly the selected instance.
 pub trait ScopedMessageReader: Send {
     fn read_messages(&mut self, address: &SessionAddress) -> Result<Value, ()>;
-    /// Internal bounded completion metadata; never added to public message pages.
-    fn read_index_observation(&mut self, _address: &SessionAddress) -> Result<Option<Value>, ()> {
+    /// Optional completion metadata must respect the shared absolute deadline.
+    /// It is never added to public message pages and may be skipped entirely.
+    fn read_index_observation(
+        &mut self,
+        _address: &SessionAddress,
+        _deadline: Instant,
+    ) -> Result<Option<Value>, ()> {
         Ok(None)
     }
     fn supports_native_pagination(&self) -> bool {
@@ -62,6 +91,84 @@ struct FragmentCursor {
     index: usize,
     offset: usize,
     digest: String,
+}
+
+fn observed_native_page(
+    session: &SessionRef,
+    page: Value,
+    source: Option<&str>,
+    resume: Option<FragmentCursor>,
+    observe: impl FnOnce(&Value),
+) -> Result<Value, ()> {
+    // The observer receives native messages, never client-visible fragments.
+    observe(&page);
+    native_page(session, page, source, resume)
+}
+
+#[cfg(test)]
+mod native_observation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn optional_observation_has_one_pending_slot_and_does_not_queue_repeats() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pending = Mutex::new(None);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let first = Arc::clone(&calls);
+        schedule_index_observation(&pending, move |_| {
+            first.fetch_add(1, Ordering::SeqCst);
+            entered.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(30)).unwrap();
+        });
+        started.await.unwrap();
+        let second = Arc::clone(&calls);
+        schedule_index_observation(&pending, move |_| {
+            second.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        release.send(()).unwrap();
+        let task = pending.lock().unwrap().take().unwrap();
+        task.await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn observation_receives_complete_native_text_before_fragment_presentation() {
+        let session = SessionRef("fixture-session".into());
+        let text = format!("{}tailneedle", "x".repeat(2 * 1024 * 1024));
+        let page = json!({"messages":[{"id":"a","role":"user","text":text}],"next_cursor":null});
+        let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(serde_json::to_vec(&page).unwrap()));
+        let cursor = FragmentCursor {
+            session: session.0.clone(),
+            native: None,
+            index: 0,
+            offset: 0,
+            digest,
+        };
+        let observed = std::cell::RefCell::new(Vec::new());
+        let result = observed_native_page(&session, page, None, Some(cursor), |page| {
+            *observed.borrow_mut() = crate::search::observation::message_observations(
+                page["messages"].as_array().unwrap(),
+            );
+        })
+        .unwrap();
+        assert!(observed.borrow()[0].message.text.ends_with("tailneedle"));
+        assert!(
+            !result["page"]["messages"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("tailneedle")
+        );
+        assert_eq!(result["page"]["messages"][0]["fragment"]["offset"], 0);
+        assert!(
+            result["page"]["next_cursor"]
+                .as_str()
+                .unwrap()
+                .starts_with("message-fragment-v1:")
+        );
+    }
 }
 
 fn native_page(
@@ -138,11 +245,15 @@ fn native_page(
     Ok(json!({"session_ref":session.0,"page":page}))
 }
 impl ScopedMessageReader for CodexReader {
-    fn read_index_observation(&mut self, address: &SessionAddress) -> Result<Option<Value>, ()> {
+    fn read_index_observation(
+        &mut self,
+        address: &SessionAddress,
+        deadline: Instant,
+    ) -> Result<Option<Value>, ()> {
         if self.instance_id() != address.instance.instance_id {
             return Err(());
         }
-        self.read_thread_with_turns(&address.native_session_id)
+        self.read_index_observation_before(&address.native_session_id, deadline)
             .map(Some)
             .map_err(|_| ())
     }
@@ -221,6 +332,7 @@ pub struct ScopedReadApplication<R> {
     instance: InstanceRef,
     grants: Vec<Grant>,
     reader: Arc<Mutex<R>>,
+    index_observation: IndexObservationSlot,
 }
 impl<R> ScopedReadApplication<R> {
     pub fn new(
@@ -234,6 +346,20 @@ impl<R> ScopedReadApplication<R> {
             instance,
             grants,
             reader: Arc::new(Mutex::new(reader)),
+            index_observation: IndexObservationSlot::default(),
+        }
+    }
+
+    pub fn with_index_observation_slot(mut self, slot: IndexObservationSlot) -> Self {
+        self.index_observation = slot;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) async fn finish_index_observation(&self) {
+        let pending = self.index_observation.0.lock().unwrap().take();
+        if let Some(pending) = pending {
+            pending.await.unwrap();
         }
     }
 }
@@ -352,6 +478,10 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                     ));
                 }
             };
+            let index_revision = self
+                .authority
+                .message_observation_revision(identity, &self.grants, &session, &self.instance)
+                .ok();
             if workflow_turn {
                 use crate::workflows::{WorkflowReadError, codex_ask_observation};
                 let reader = Arc::clone(&self.reader);
@@ -372,7 +502,9 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                         None => {
                             let page = reader.read_messages(&address).map_err(|_| WorkflowReadError::ConnectionUnavailable)?;
                             let rows = page["messages"].as_array().map(|rows| crate::search::observation::message_observations(rows)).unwrap_or_default();
-                            let _ = index_authority.observe_message_observations(&index_identity, &index_grants, &session, &index_instance, &rows, page["complete"] == true);
+                            if let Some(expected) = &index_revision {
+                                let _ = index_authority.observe_message_observations_at(&index_identity, &index_grants, &session, &index_instance, &rows, page["complete"] == true, expected);
+                            }
                             json!({"session_ref":session.0,"page":page})
                         },
                     })
@@ -391,6 +523,31 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                 });
             }
             let index_changed = std::cell::Cell::new(false);
+            let observe_rows = |rows: &[crate::search::observation::ObservedMessage], complete| {
+                if let Some(expected) = &index_revision {
+                    index_changed.set(
+                        self.authority
+                            .observe_message_observations_at(
+                                identity,
+                                &self.grants,
+                                &session,
+                                &self.instance,
+                                rows,
+                                complete,
+                                expected,
+                            )
+                            .is_ok_and(|changed| changed > 0),
+                    );
+                }
+            };
+            let observe_page = |page: &Value, complete| {
+                if let Some(rows) = page["messages"].as_array() {
+                    observe_rows(
+                        &crate::search::observation::message_observations(rows),
+                        complete,
+                    );
+                }
+            };
             if let Some(native_cursor) = native_cursor {
                 let result = self.reader.lock().map_err(|_| ()).and_then(|mut reader| {
                     let page = reader
@@ -404,7 +561,9 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                     if current != address {
                         return Err(());
                     }
-                    native_page(&session, page, Some(&native_cursor), None)
+                    observed_native_page(&session, page, Some(&native_cursor), None, |page| {
+                        observe_page(page, false)
+                    })
                 });
                 return Some(match result {
                     Ok(data) => CallToolResult::structured(data),
@@ -431,7 +590,13 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                         return Err(());
                     }
                     let source = fragment.native.clone();
-                    native_page(&session, page, source.as_deref(), Some(fragment))
+                    observed_native_page(
+                        &session,
+                        page,
+                        source.as_deref(),
+                        Some(fragment),
+                        |page| observe_page(page, false),
+                    )
                 });
                 return Some(match result {
                     Ok(data) => CallToolResult::structured(data),
@@ -452,10 +617,9 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                             if !reader.supports_native_pagination() { return Err(()); }
                             let current = self.authority.resolve_session_read(identity, &self.grants, &session, &self.instance).map_err(|_| ())?.0;
                             if current != address { return Err(()); }
-                            return native_page(&session, page.clone(), None, None);
+                            return observed_native_page(&session, page.clone(), None, None, |page| observe_page(page, false));
                         }
-                        let rows = page["messages"].as_array().map(|rows| crate::search::observation::message_observations(rows)).unwrap_or_default();
-                        index_changed.set(self.authority.observe_message_observations(identity, &self.grants, &session, &self.instance, &rows, page["complete"] != false).is_ok_and(|changed| changed > 0));
+                        observe_page(page, page["complete"] != false);
                         return Ok(json!({"session_ref":session.0,"page":page}));
                     }
                     let snapshot = match reader.read_message_snapshot(&address) {
@@ -463,7 +627,8 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                         Err(()) if cursor.is_none() && reader.supports_native_pagination() => {
                             let current = self.authority.resolve_session_read(identity, &self.grants, &session, &self.instance).map_err(|_| ())?.0;
                             if current != address { return Err(()); }
-                            return native_page(&session, initial.ok_or(())?, None, None);
+                            let page = initial.ok_or(())?;
+                            return observed_native_page(&session, page, None, None, |page| observe_page(page, false));
                         }
                         Err(()) => return Err(()),
                     };
@@ -483,14 +648,13 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                     let current = self.authority.resolve_session_read(identity, &self.grants, &session, &self.instance).map_err(|_| ())?.0;
                     if current != address { return Err(()); }
                     let rows = crate::search::observation::message_observations(&messages);
-                    index_changed.set(self.authority.observe_message_observations(identity, &self.grants, &session, &self.instance, &rows, true).is_ok_and(|changed| changed > 0));
+                    observe_rows(&rows, true);
                     Ok(json!({"session_ref":session.0,"page":{"messages":&messages[offset..end],"next_cursor":next,"backwards_cursor":null,"complete":next.is_none()}}))
                     } else if cursor.is_some() {
                         Ok(json!({"code":"unsupported_cursor","effect":"none"}))
                     } else {
                         let page = initial.ok_or(())?;
-                        let rows = page["messages"].as_array().map(|rows| crate::search::observation::message_observations(rows)).unwrap_or_default();
-                        index_changed.set(self.authority.observe_message_observations(identity, &self.grants, &session, &self.instance, &rows, false).is_ok_and(|changed| changed > 0));
+                        observe_page(&page, false);
                         Ok(json!({"session_ref":session.0,"page":page}))
                     }
                 }
@@ -503,20 +667,28 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                         &session,
                         &self.instance,
                     ))
-                && let Ok(Some(thread)) = self
-                    .reader
-                    .lock()
-                    .map_err(|_| ())
-                    .and_then(|mut reader| reader.read_index_observation(&address))
             {
-                let rows = crate::search::observation::codex_turns(&thread);
-                let _ = self.authority.enrich_session_messages(
-                    identity,
-                    &self.grants,
-                    &session,
-                    &self.instance,
-                    &rows,
-                );
+                let reader = Arc::clone(&self.reader);
+                let authority = self.authority.clone();
+                let identity = identity.clone();
+                let grants = self.grants.clone();
+                let instance = self.instance.clone();
+                schedule_index_observation(&self.index_observation.0, move |deadline| {
+                    let observed = (|| {
+                        let mut reader = reader.try_lock().ok()?;
+                        let revision = authority
+                            .message_observation_revision(&identity, &grants, &session, &instance)
+                            .ok()?;
+                        let thread = reader.read_index_observation(&address, deadline).ok()??;
+                        Some((thread, revision))
+                    })();
+                    if let Some((thread, revision)) = observed {
+                        let rows = crate::search::observation::codex_turns(&thread);
+                        let _ = authority.enrich_session_messages_at(
+                            &identity, &grants, &session, &instance, &rows, &revision,
+                        );
+                    }
+                });
             }
             match result {
                 Ok(data) if data.get("code").is_some() => {

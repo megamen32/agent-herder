@@ -550,6 +550,20 @@ pub const FLAT: &[Flat] = &[
         read_only: false,
     },
     Flat {
+        name: "workflow_resume",
+        tool: "workflow",
+        action: Some("resume"),
+        description: "Resume a failed or cancelled durable workflow run.",
+        read_only: false,
+    },
+    Flat {
+        name: "workflow_artifact",
+        tool: "workflow",
+        action: Some("artifact"),
+        description: "Read one artifact produced by a durable workflow run.",
+        read_only: true,
+    },
+    Flat {
         name: "workflow_block_list",
         tool: "workflow_block",
         action: Some("list"),
@@ -979,6 +993,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "workflow_run",
     "workflow_cancel",
     "workflow_trigger",
+    "workflow_resume",
+    "workflow_artifact",
     "workflow_block_list",
     "workflow_block_get",
     "workflow_block_save",
@@ -1428,7 +1444,7 @@ catalog! {
     "watch" => Watch(Watch) { read: ["list","status"], mutate: ["pin","unpin","mark_reported"] },
     "export" => Export(Export) { read: ["export"], mutate: [] },
     "automation" => Automation(Automation) { read: ["list", "get", "wait_status"], mutate: ["create", "update", "pause", "delete", "reconcile", "reconcile_process", "cancel_execution"] },
-    "workflow" => Workflow(Workflow) { read: ["list", "get", "status"], mutate: ["save", "run", "cancel", "trigger"] },
+    "workflow" => Workflow(Workflow) { read: ["list", "get", "status", "artifact"], mutate: ["save", "run", "cancel", "trigger", "resume"] },
     "workflow_block" => Block(Block) { read: ["list", "get"], mutate: ["save"] },
     "wait" => Wait(Wait) { read: ["await"], mutate: ["register"] },
     "resource" => Resource(Resource) { read: ["list", "get", "status"], mutate: ["register", "update", "claim", "renew", "release", "declare", "bind", "acquire", "heartbeat", "lease_release", "cancel"] },
@@ -1826,6 +1842,9 @@ pub enum ProcessExecution {
         cwd: String,
         deadline_unix_ms: Option<u64>,
         stop_grace_ms: Option<u64>,
+        /// Opt in to the installed local disk budget and terminal scratch lifecycle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scratch: Option<crate::process::scratch::ScratchRequest>,
     },
     /// Observe an existing local process by birth and boot identity. Attachment cannot invent an exit code or ownership of an untracked process tree.
     Attach {
@@ -1902,6 +1921,18 @@ pub enum Workflow {
         instance_ref: Option<String>,
         run_id: String,
     },
+    Resume {
+        instance_ref: Option<String>,
+        run_id: String,
+        source: Option<WorkflowResumeSource>,
+        #[serde(default)]
+        rerun: Vec<String>,
+    },
+    Artifact {
+        instance_ref: Option<String>,
+        run_id: String,
+        id: String,
+    },
     Cancel {
         instance_ref: Option<String>,
         run_id: String,
@@ -1918,6 +1949,13 @@ pub enum Workflow {
         delivery: String,
         args: serde_json::Value,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowResumeSource {
+    Same,
+    Latest,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2854,6 +2892,27 @@ mod tests {
                 row.name
             );
         }
+    }
+
+    #[test]
+    fn workflow_resume_and_artifact_dispatch_with_expected_access() {
+        let resume = dispatch(
+            "workflow_resume",
+            json!({"run_id":"run","source":"same","rerun":[]}),
+        )
+        .unwrap();
+        assert_eq!(resume.access, Access::Mutate);
+        assert!(matches!(
+            resume.request,
+            Request::Workflow(Workflow::Resume { .. })
+        ));
+        let artifact =
+            dispatch("workflow_artifact", json!({"run_id":"run","id":"report"})).unwrap();
+        assert_eq!(artifact.access, Access::Read);
+        assert!(matches!(
+            artifact.request,
+            Request::Workflow(Workflow::Artifact { .. })
+        ));
     }
 
     #[test]

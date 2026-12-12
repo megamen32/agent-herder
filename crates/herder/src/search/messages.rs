@@ -29,6 +29,53 @@ pub struct IndexUpdate {
     pub inserted: usize,
     pub updated: usize,
     pub unchanged: usize,
+    pub deleted: usize,
+    pub state_changed: bool,
+}
+
+impl IndexUpdate {
+    pub fn changed(&self) -> usize {
+        (self.inserted + self.updated + self.deleted).max(usize::from(self.state_changed))
+    }
+}
+
+pub(crate) const COMPLETE_REVISION: &str = "messages:v2:complete:";
+const PARTIAL_REVISION: &str = "messages:v2:partial:";
+
+/// A compare token from before native I/O. It is bound to the exact canonical
+/// session and stores the existing opaque revision without altering its format.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservationRevision {
+    session_ref: String,
+    snapshot_id: Option<String>,
+}
+
+pub fn observation_revision(
+    connection: &Connection,
+    session_ref: &str,
+) -> Result<ObservationRevision, Error> {
+    let snapshot_id = connection
+        .query_row(
+            "SELECT snapshot_id FROM session_search_state WHERE session_ref=?1",
+            [session_ref],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(ObservationRevision {
+        session_ref: session_ref.into(),
+        snapshot_id,
+    })
+}
+
+pub fn check_observation_revision(
+    connection: &Connection,
+    session_ref: &str,
+    expected: &ObservationRevision,
+) -> Result<(), Error> {
+    if observation_revision(connection, session_ref)? != *expected {
+        return Err(Error::StaleObservation);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +116,7 @@ pub enum Error {
     InvalidQuery,
     InvalidBounds,
     InvalidMessage,
+    StaleObservation,
     Sqlite(rusqlite::Error),
 }
 
@@ -79,6 +127,7 @@ impl Error {
             Self::InvalidQuery => "invalid_query",
             Self::InvalidBounds => "invalid_arguments",
             Self::InvalidMessage => "invalid_message",
+            Self::StaleObservation => "stale_index_observation",
             Self::Sqlite(_) => "search_index_unavailable",
         }
     }
@@ -140,7 +189,7 @@ pub fn upsert_messages(
     session_ref: &str,
     messages: &[IndexedMessage],
 ) -> Result<IndexUpdate, Error> {
-    upsert(connection, session_ref, messages, false)
+    upsert_observation(connection, session_ref, messages, false, false, None)
 }
 
 /// Apply an authoritative complete observation. Missing IDs and the migrated
@@ -150,7 +199,7 @@ pub fn upsert_complete_messages(
     session_ref: &str,
     messages: &[IndexedMessage],
 ) -> Result<IndexUpdate, Error> {
-    upsert(connection, session_ref, messages, true)
+    upsert_observation(connection, session_ref, messages, true, false, None)
 }
 
 fn validate_messages(session_ref: &str, messages: &[IndexedMessage]) -> Result<(), Error> {
@@ -172,17 +221,36 @@ fn validate_messages(session_ref: &str, messages: &[IndexedMessage]) -> Result<(
     Ok(())
 }
 
-fn upsert(
+pub fn upsert_observation(
     connection: &mut Connection,
     session_ref: &str,
     messages: &[IndexedMessage],
     complete: bool,
+    force_partial: bool,
+    expected: Option<&ObservationRevision>,
 ) -> Result<IndexUpdate, Error> {
     validate_messages(session_ref, messages)?;
-    if !complete && messages.is_empty() {
+    if !complete && messages.is_empty() && !force_partial {
         return Ok(IndexUpdate::default());
     }
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(expected) = expected {
+        check_observation_revision(&transaction, session_ref, expected)?;
+    }
+    let saved: Option<(String, bool)> = transaction
+        .query_row(
+            "SELECT snapshot_id,content_truncated FROM session_search_state WHERE session_ref=?1",
+            [session_ref],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let had_normalized_rows: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_search_messages WHERE session_ref=?1 AND message_no>0)",
+        [session_ref], |row| row.get(0)
+    )?;
+    if !complete && messages.is_empty() && saved.is_none() {
+        return Ok(IndexUpdate::default());
+    }
     let mut stats = IndexUpdate::default();
     for message in messages {
         let is_final = message.is_final && !message.text.trim().is_empty();
@@ -244,22 +312,33 @@ fn upsert(
     if duplicates {
         return Err(Error::InvalidMessage);
     }
-    let saved: Option<bool> = transaction
-        .query_row(
-            "SELECT content_truncated FROM session_search_state WHERE session_ref=?1",
-            [session_ref],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let truncated = !complete && saved.unwrap_or(true);
-    if stats.inserted + stats.updated + deleted > 0 || saved != Some(truncated) {
+    // A legacy or old ambiguous revision cannot establish normalized coverage.
+    // A partial page can retain a full base only when it adds no unseen rows.
+    // Appended native projections may omit reasoning or other intermediate rows.
+    let preserves_full = !force_partial
+        && had_normalized_rows
+        && stats.inserted == 0
+        && saved.as_ref().is_some_and(|(revision, truncated)| {
+            !*truncated && revision.starts_with(COMPLETE_REVISION)
+        });
+    let truncated = !complete && !preserves_full;
+    let prefix = if truncated {
+        PARTIAL_REVISION
+    } else {
+        COMPLETE_REVISION
+    };
+    stats.deleted = deleted;
+    stats.state_changed = saved.as_ref().is_none_or(|(revision, old_truncated)| {
+        *old_truncated != truncated || !revision.starts_with(prefix)
+    });
+    if stats.changed() > 0 {
         // A revision is allocated only after a real change. Reads and repeated
         // identical snapshots preserve it, so existing pagination stays stable.
         transaction.execute(
             "INSERT INTO session_search_state(session_ref,snapshot_id,content_truncated) \
-             VALUES(?1,'messages:'||lower(hex(randomblob(16))),?2) ON CONFLICT(session_ref) \
+             VALUES(?1,?3||lower(hex(randomblob(16))),?2) ON CONFLICT(session_ref) \
              DO UPDATE SET snapshot_id=excluded.snapshot_id,content_truncated=excluded.content_truncated",
-            params![session_ref, truncated])?;
+            params![session_ref, truncated, prefix])?;
     }
     transaction.commit()?;
     Ok(stats)
@@ -267,20 +346,20 @@ fn upsert(
 
 /// Compatibility for opaque native exports in the same corpus. Once messages
 /// are known, an old whole-transcript observation cannot replace their rows.
-pub(crate) fn update_legacy_snapshot(
+pub(crate) fn update_legacy_snapshot_outcome(
     connection: &mut Connection,
     session_ref: &str,
     snapshot_id: &str,
     content: &str,
     truncated: bool,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<super::index::IndexOutcome> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let normalized: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM session_search_messages WHERE session_ref=?1 AND message_no>0)",
         [session_ref], |row| row.get(0))?;
     if normalized {
         transaction.commit()?;
-        return Ok(false);
+        return Ok(super::index::IndexOutcome::Skipped);
     }
     let same: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM session_search_messages m JOIN session_search_state s \
@@ -301,7 +380,23 @@ pub(crate) fn update_legacy_snapshot(
             params![session_ref, snapshot_id, truncated])?;
     }
     transaction.commit()?;
-    Ok(!same)
+    Ok(if same {
+        super::index::IndexOutcome::Unchanged
+    } else {
+        super::index::IndexOutcome::Updated
+    })
+}
+
+#[cfg(test)]
+fn update_legacy_snapshot(
+    connection: &mut Connection,
+    session_ref: &str,
+    snapshot_id: &str,
+    content: &str,
+    truncated: bool,
+) -> rusqlite::Result<bool> {
+    update_legacy_snapshot_outcome(connection, session_ref, snapshot_id, content, truncated)
+        .map(|outcome| outcome == super::index::IndexOutcome::Updated)
 }
 
 pub fn search(
@@ -315,11 +410,12 @@ pub fn search(
         return Err(Error::InvalidBounds);
     }
     let terms = literal_terms(query)?;
-    let query = terms
+    let terms = terms
         .iter()
         .map(|term| quote(term))
-        .collect::<Vec<_>>()
-        .join(" AND ");
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
     let transaction = connection
         .is_autocommit()
         .then(|| rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Deferred))
@@ -333,31 +429,7 @@ pub fn search(
     if !exists {
         return Err(Error::IndexEmpty);
     }
-    let mut candidates = query_messages(connection, session_ref, &query, limit, Tokenizer::Words)?;
-    if terms.iter().all(|term| term.chars().count() >= 3) {
-        candidates.extend(query_messages(
-            connection,
-            session_ref,
-            &query,
-            limit,
-            Tokenizer::Trigrams,
-        )?);
-    }
-    let mut unique: BTreeMap<i64, Candidate> = BTreeMap::new();
-    for candidate in candidates {
-        let replace = unique
-            .get(&candidate.rowid)
-            .is_none_or(|old| candidate.score < old.score);
-        if replace {
-            unique.insert(candidate.rowid, candidate);
-        }
-    }
-    let mut candidates: Vec<_> = unique.into_values().collect();
-    candidates.sort_by(|a, b| {
-        a.score
-            .total_cmp(&b.score)
-            .then(a.message_no.cmp(&b.message_no))
-    });
+    let candidates = query_messages(connection, session_ref, &terms, limit)?;
     let hits = candidates
         .into_iter()
         .take(limit)
@@ -418,7 +490,7 @@ pub fn dated_excerpt(
         let candidate = connection
             .query_row(
                 &format!(
-                    "SELECT bm25({table}),snippet({table},1,char(1),char(2),'…',64) \
+                    "SELECT bm25({table}),m.content \
              FROM {table} JOIN session_search_messages m ON m.rowid={table}.rowid \
              WHERE {table} MATCH ?1 AND m.session_ref=?2 AND m.message_no>0 \
              AND m.role IN ('user','assistant') AND m.timestamp_ms IS NOT NULL \
@@ -435,7 +507,45 @@ pub fn dated_excerpt(
             best = Some(candidate);
         }
     }
-    Ok(best.map(|(_, marked)| bounded_highlight(&marked)))
+    Ok(best.map(|(_, text)| scrubbed_dated_excerpt(&text, query)))
+}
+
+/// Sanitize the complete selected message before cropping or adding markers.
+/// Neither a cropped credential prefix nor inserted markup may defeat scrub.
+fn scrubbed_dated_excerpt(text: &str, query: &str) -> String {
+    let clean = crate::rag::scrub(text);
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return plain_excerpt(&clean);
+    }
+    let lower = clean.to_lowercase();
+    let Some(start) = lower.find(&needle) else {
+        return plain_excerpt(&clean);
+    };
+    let end = start + needle.len();
+    let mut normalized = 0;
+    let mut original_start = None;
+    let mut original_end = None;
+    for (offset, character) in clean.char_indices() {
+        let next = normalized + character.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if normalized <= start && start < next {
+            original_start = Some(offset);
+        }
+        if normalized < end && end <= next {
+            original_end = Some(offset + character.len_utf8());
+            break;
+        }
+        normalized = next;
+    }
+    let (Some(start), Some(end)) = (original_start, original_end) else {
+        return plain_excerpt(&clean);
+    };
+    bounded_highlight(&format!(
+        "{}\u{1}{}\u{2}{}",
+        &clean[..start],
+        &clean[start..end],
+        &clean[end..]
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -454,7 +564,6 @@ impl Tokenizer {
 }
 
 struct Candidate {
-    rowid: i64,
     message_no: u64,
     role: String,
     score: f64,
@@ -464,27 +573,54 @@ struct Candidate {
 fn query_messages(
     connection: &Connection,
     session_ref: &str,
-    query: &str,
+    terms: &[String],
     limit: usize,
-    tokenizer: Tokenizer,
 ) -> rusqlite::Result<Vec<Candidate>> {
-    let table = tokenizer.table();
+    let encoded = serde_json::to_string(terms)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let matching = [Tokenizer::Words, Tokenizer::Trigrams]
+        .into_iter()
+        .enumerate()
+        .map(|(tokenizer, kind)| {
+            let table = kind.table();
+            format!("SELECT m.rowid,m.message_no,m.role,t.term_id,t.term,bm25({table}) AS score,{tokenizer} AS tokenizer \
+                FROM terms t CROSS JOIN {table} f JOIN session_search_messages m ON m.rowid=f.rowid \
+                WHERE {table} MATCH t.term AND m.session_ref=?2 AND m.message_no>0")
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    // Each term may use either tokenizer, but every term must match this same
+    // message. Apply LIMIT only after the intersection, never to individual terms.
     let mut statement = connection.prepare(&format!(
-        "SELECT m.rowid,m.message_no,m.role,bm25({table}),snippet({table},1,char(1),char(2),'…',64) \
-         FROM {table} JOIN session_search_messages m ON m.rowid={table}.rowid \
-         WHERE {table} MATCH ?1 AND m.session_ref=?2 AND m.message_no>0 \
-         ORDER BY bm25({table}),m.message_no LIMIT ?3"))?;
-    statement
-        .query_map(params![query, session_ref, limit as i64], |row| {
-            Ok(Candidate {
-                rowid: row.get(0)?,
-                message_no: row.get(1)?,
-                role: row.get(2)?,
-                score: row.get(3)?,
-                marked: row.get(4)?,
-            })
-        })?
-        .collect()
+        "WITH terms AS (SELECT CAST(key AS INTEGER) AS term_id,value AS term FROM json_each(?1)), \
+         matches AS MATERIALIZED ({matching}), \
+         eligible AS (SELECT rowid FROM matches GROUP BY rowid HAVING count(DISTINCT term_id)=?3), \
+         ranked AS (SELECT *,row_number() OVER (PARTITION BY rowid ORDER BY score,tokenizer,term_id) AS position \
+             FROM matches WHERE rowid IN (SELECT rowid FROM eligible)) \
+         SELECT rowid,message_no,role,score,term,tokenizer FROM ranked WHERE position=1 \
+         ORDER BY score,message_no,rowid LIMIT ?4"))?;
+    let rows = statement
+        .query_map(
+            params![encoded, session_ref, terms.len() as i64, limit as i64],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, u64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, f64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, bool>(5)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter().map(|(rowid, message_no, role, score, term, trigram)| {
+        let table = if trigram { Tokenizer::Trigrams } else { Tokenizer::Words }.table();
+        let marked = connection.query_row(
+            &format!("SELECT snippet({table},1,char(1),char(2),'…',64) FROM {table} WHERE {table} MATCH ?1 AND rowid=?2 AND session_ref=?3"),
+            params![term, rowid, session_ref], |row| row.get(0))?;
+        Ok(Candidate { message_no, role, score, marked })
+    }).collect()
 }
 
 fn neighbors(
@@ -761,6 +897,125 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stale_complete_observation_cannot_remove_a_newer_committed_tail() {
+        let mut connection = test_connection();
+        let first = vec![message(1, "first")];
+        upsert_complete_messages(&mut connection, "session-a", &first).unwrap();
+        let old_read = observation_revision(&connection, "session-a").unwrap();
+        let new_read = old_read.clone();
+        upsert_observation(
+            &mut connection,
+            "session-a",
+            &[message(1, "first"), message(2, "new tail")],
+            true,
+            false,
+            Some(&new_read),
+        )
+        .unwrap();
+        let saved = observation_revision(&connection, "session-a").unwrap();
+        assert!(matches!(
+            upsert_observation(
+                &mut connection,
+                "session-a",
+                &first,
+                true,
+                false,
+                Some(&old_read)
+            ),
+            Err(Error::StaleObservation)
+        ));
+        assert_eq!(
+            observation_revision(&connection, "session-a").unwrap(),
+            saved
+        );
+        assert_eq!(
+            last_assistant(&connection, "session-a")
+                .unwrap()
+                .unwrap()
+                .message_no,
+            2
+        );
+    }
+
+    #[test]
+    fn invalid_observation_keeps_coverage_revision_and_rows_atomic() {
+        let mut connection = test_connection();
+        upsert_complete_messages(
+            &mut connection,
+            "session-a",
+            &[message(1, "first"), message(2, "second")],
+        )
+        .unwrap();
+        let saved = observation_revision(&connection, "session-a").unwrap();
+        let mut collision = message(3, "rollbackmarker");
+        collision.message_no = 2;
+        for rows in [
+            vec![message(3, "duplicate"), message(3, "duplicate")],
+            vec![collision],
+        ] {
+            assert!(matches!(
+                upsert_observation(&mut connection, "session-a", &rows, false, true, None),
+                Err(Error::InvalidMessage)
+            ));
+            assert_eq!(
+                observation_revision(&connection, "session-a").unwrap(),
+                saved
+            );
+            let (count, partial): (i64, bool) = connection.query_row("SELECT (SELECT count(*) FROM session_search_messages WHERE session_ref='session-a'),content_truncated FROM session_search_state WHERE session_ref='session-a'", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+            assert_eq!((count, partial), (2, false));
+            assert!(
+                search(&connection, "session-a", "rollbackmarker", 5, 0)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn partial_normalized_rows_never_inherit_legacy_or_empty_completeness() {
+        for empty_base in [false, true] {
+            let mut connection = test_connection();
+            if empty_base {
+                upsert_complete_messages(&mut connection, "session-a", &[]).unwrap();
+            } else {
+                update_legacy_snapshot(
+                    &mut connection,
+                    "session-a",
+                    "legacy-full",
+                    "legacy text",
+                    false,
+                )
+                .unwrap();
+            }
+            upsert_messages(&mut connection, "session-a", &[message(1, "observed tail")]).unwrap();
+            assert!(connection.query_row("SELECT content_truncated FROM session_search_state WHERE session_ref='session-a'", [], |row| row.get::<_, bool>(0)).unwrap());
+        }
+        let mut connection = test_connection();
+        let rows = [message(1, "known full")];
+        upsert_complete_messages(&mut connection, "session-a", &rows).unwrap();
+        let saved = observation_revision(&connection, "session-a").unwrap();
+        assert_eq!(
+            upsert_messages(&mut connection, "session-a", &rows)
+                .unwrap()
+                .changed(),
+            0
+        );
+        assert_eq!(
+            observation_revision(&connection, "session-a").unwrap(),
+            saved
+        );
+        let first_empty = upsert_complete_messages(&mut connection, "session-a", &[]).unwrap();
+        assert_eq!(first_empty.deleted, 1);
+        assert!(first_empty.changed() > 0);
+        assert_eq!(
+            upsert_complete_messages(&mut connection, "session-a", &[])
+                .unwrap()
+                .changed(),
+            0
+        );
+    }
+
     fn corpus() -> Vec<IndexedMessage> {
         (1..=200).map(|number| {
             let mut item = message(number, &format!("Ordinary fixture text number {number}"));
@@ -796,6 +1051,99 @@ mod tests {
             assert!(hits[0].score.is_finite());
             assert_eq!(hits[0].context.len(), 2);
         }
+    }
+
+    #[test]
+    fn message_terms_combine_word_and_substring_hits_before_limiting() {
+        let mut connection = test_connection();
+        let mut rows = (1..=40)
+            .map(|number| message(number, "go go go go go"))
+            .collect::<Vec<_>>();
+        rows.push(message(41, "go xx_cache_suffix"));
+        rows.push(message(42, "xx_cache_suffix only"));
+        upsert_complete_messages(&mut connection, "session-a", &rows).unwrap();
+        for limit in [1, 5, 20] {
+            let hits = search(&connection, "session-a", "go che_suf", limit, 0).unwrap();
+            assert_eq!(
+                hits.iter().map(|hit| hit.message_no).collect::<Vec<_>>(),
+                [41]
+            );
+        }
+        upsert_complete_messages(
+            &mut connection,
+            "split",
+            &[message(1, "go"), message(2, "xx_cache_suffix")],
+        )
+        .unwrap();
+        assert!(
+            search(&connection, "split", "go che_suf", 5, 0)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn repeated_boolean_terms_do_not_multiply_scored_evidence() {
+        let mut connection = test_connection();
+        upsert_complete_messages(&mut connection, "session-a", &[message(1, "alpha beta")])
+            .unwrap();
+        let count = |query: &str| {
+            let plan = global_plan(query).unwrap();
+            let encoded = serde_json::to_string(&plan.terms).unwrap();
+            connection
+                .query_row(
+                    &format!(
+                        "{} SELECT count(*) FROM candidates",
+                        global_ctes(&plan, true)
+                    ),
+                    params![encoded, "[\"session-a\"]"],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        let single = count("alpha");
+        assert!(single > 0);
+        for repeats in [2, 4, 40] {
+            assert_eq!(count(&vec!["alpha"; repeats].join(" OR ")), single);
+        }
+        assert!(
+            count("alpha OR beta") > single,
+            "distinct positive terms keep evidence"
+        );
+        assert_eq!(
+            count("alpha NOT beta"),
+            0,
+            "negative branches cannot supply evidence"
+        );
+    }
+
+    #[test]
+    fn normalized_dated_excerpt_scrubs_before_highlighting_and_cropping() {
+        let mut connection = test_connection();
+        let synthetic = "fixture_secret_value";
+        let text = format!(
+            "{} password={synthetic} needle retained",
+            "prefix ".repeat(100)
+        );
+        let mut item = message(1, &text);
+        item.timestamp_ms = Some(1500);
+        upsert_complete_messages(&mut connection, "session-a", &[item]).unwrap();
+        let excerpt = dated_excerpt(&connection, "session-a", "needle", Some(1000), Some(2000))
+            .unwrap()
+            .unwrap();
+        assert!(excerpt.contains("‹needle›"), "{excerpt}");
+        assert!(excerpt.contains("[redacted]"), "{excerpt}");
+        assert!(!excerpt.contains(synthetic));
+        assert!(excerpt.chars().count() <= SNIPPET_CHARS);
+        let secret_match =
+            dated_excerpt(&connection, "session-a", synthetic, Some(1000), Some(2000))
+                .unwrap()
+                .unwrap();
+        assert!(!secret_match.contains(synthetic));
+        assert_eq!(
+            scrubbed_dated_excerpt("İstanbul NEEDLE", "needle"),
+            "İstanbul ‹NEEDLE›"
+        );
     }
 
     #[test]
@@ -855,7 +1203,8 @@ mod tests {
             IndexUpdate {
                 inserted: 0,
                 updated: 0,
-                unchanged: 200
+                unchanged: 200,
+                ..IndexUpdate::default()
             }
         );
         assert_eq!(connection.total_changes(), changes);
@@ -1258,6 +1607,16 @@ mod tests {
             &[message(1, "new normalized")],
         )
         .unwrap();
+        let revision = observation_revision(&connection, "session-a").unwrap();
+        assert_eq!(
+            update_legacy_snapshot_outcome(&mut connection, "session-a", "next", "newraw", false)
+                .unwrap(),
+            super::super::index::IndexOutcome::Skipped
+        );
+        assert_eq!(
+            observation_revision(&connection, "session-a").unwrap(),
+            revision
+        );
         assert!(
             !update_legacy_snapshot(&mut connection, "session-a", "next", "newraw", false).unwrap()
         );

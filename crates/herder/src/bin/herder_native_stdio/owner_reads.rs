@@ -301,15 +301,41 @@ pub(super) fn indexed_call(
     Some(result.unwrap_or_else(|code| CallToolResult::structured_error(json!({"code":code,"effect":"none","message":"The session is missing or is not readable in this owner scope."}))))
 }
 
-/// Shared observation boundary: native I/O has already finished, and the same
-/// authority rechecks the exact session under its pinned writer gate.
-pub(super) fn observe_messages(
+/// Capture before native I/O; no writer gate is held while a provider is read.
+pub(super) fn observation_revision(
+    identity: &ConnectionIdentity,
+    policy: &OwnerPolicy,
+    session: &SessionRef,
+) -> ReadResult<herder::search::messages::ObservationRevision> {
+    let grant = session_read_grant(identity, policy, &policy.instance, session)?;
+    let authority = ScopedAuthority::new(
+        policy.db.clone(),
+        policy.gate.clone(),
+        policy.generation.clone(),
+    )
+    .map_err(|_| "scope_unavailable")?;
+    authority
+        .message_observation_revision(identity, &[grant], session, &policy.instance)
+        .map_err(|_| "index_observation_unavailable")
+}
+
+/// Every owner caller captures this revision before reading the native source.
+pub(super) fn observe_messages_at(
     identity: &ConnectionIdentity,
     policy: &OwnerPolicy,
     session: &SessionRef,
     rows: &[herder::search::observation::ObservedMessage],
     complete: bool,
+    expected: &herder::search::messages::ObservationRevision,
 ) {
+    let mut ordered;
+    let rows = if policy.harness == "opencode" {
+        ordered = rows.to_vec();
+        herder::search::observation::chronological_observations(&mut ordered);
+        &ordered[..]
+    } else {
+        rows
+    };
     let _ = (|| {
         let Caller::Principal(principal) = identity.caller() else {
             return None;
@@ -324,13 +350,14 @@ pub(super) fn observe_messages(
         )
         .ok()?;
         authority
-            .observe_message_observations(
+            .observe_message_observations_at(
                 identity,
                 &[grant],
                 session,
                 &policy.instance,
                 rows,
                 complete,
+                expected,
             )
             .ok()
     })();
@@ -363,17 +390,65 @@ pub(super) fn observe_codex_turns(
     })();
 }
 
-pub(super) fn observe_transcript(
+pub(super) fn observe_transcript_at(
     identity: &ConnectionIdentity,
     policy: &OwnerPolicy,
     session: &SessionRef,
     bytes: &[u8],
     complete: bool,
+    expected: &herder::search::messages::ObservationRevision,
 ) {
-    let observed = herder::search::observation::transcript_observation(bytes);
+    let observed =
+        herder::search::observation::transcript_observation_with_truncation(bytes, !complete);
     if observed.recognized {
-        observe_messages(identity, policy, session, &observed.messages, complete);
+        observe_messages_at(
+            identity,
+            policy,
+            session,
+            &observed.messages,
+            complete,
+            expected,
+        );
     }
+}
+
+fn native_messages_with_observation(
+    mut value: Value,
+    accept_envelope: bool,
+) -> ReadResult<(Value, Vec<herder::search::observation::ObservedMessage>)> {
+    let mut evidence = Value::Null;
+    let mut messages = if value.is_array() {
+        value
+    } else if accept_envelope
+        && value["messages"].is_array()
+        && value["index_observations"].is_array()
+    {
+        evidence = value["index_observations"].take();
+        value["messages"].take()
+    } else {
+        return Err("invalid_source_response");
+    };
+    let rows = messages.as_array_mut().ok_or("invalid_source_response")?;
+    if let Some(evidence) = evidence.as_array() {
+        for row in &mut *rows {
+            let Some(id) = row["id"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            let mut matching = evidence
+                .iter()
+                .filter(|item| item["id"].as_str() == Some(id.as_str()));
+            if let Some(item) = matching.next()
+                && matching.next().is_none()
+                && item["metadata"].is_object()
+            {
+                row["_herder_index"] = item["metadata"].clone();
+            }
+        }
+    }
+    let observed = herder::search::observation::message_observations(rows);
+    let public =
+        herder::search::observation::public_page(json!({"messages":messages}))["messages"].take();
+    Ok((public, observed))
 }
 
 pub(super) fn handle(
@@ -427,6 +502,7 @@ pub(super) fn handle(
                 // A raw native blob is not a normalized, provenance-bearing transcript.
                 return Err("unsupported_format");
             }
+            let revision = observation_revision(identity, policy, &canonical).ok();
             let mut raw = native("getRawTranscript", json!({"id":address.native_session_id}))
                 .map_err(|_| "source_unavailable")?;
             validate_raw(&raw)?;
@@ -452,16 +528,26 @@ pub(super) fn handle(
                 options,
             )?;
             if options.observation_only {
-                observe_transcript(
-                    identity,
-                    policy,
-                    &canonical,
-                    &bytes,
-                    raw["complete"] == true,
-                );
+                if let Some(expected) = &revision {
+                    observe_transcript_at(
+                        identity,
+                        policy,
+                        &canonical,
+                        &bytes,
+                        raw["complete"] == true,
+                        expected,
+                    );
+                }
                 return Ok(exported);
             }
-            exported["indexing"] = match ingest(identity, policy, instance, &canonical, &raw) {
+            exported["indexing"] = match ingest(
+                identity,
+                policy,
+                instance,
+                &canonical,
+                &raw,
+                revision.as_ref(),
+            ) {
                 Ok(truncated) => json!({"status":"indexed","content_truncated":truncated}),
                 Err(code) => json!({"status":"not_indexed","code":code}),
             };
@@ -482,20 +568,18 @@ pub(super) fn handle(
             if cursor.is_some() {
                 return Err("unsupported_cursor");
             }
-            let messages = native(
-                "getSessionMessages",
-                json!({"id":address.native_session_id,"limit":200}),
-            )
-            .map_err(|_| "source_unavailable")?;
-            if !messages.is_array() {
-                return Err("invalid_source_response");
+            let revision = observation_revision(identity, policy, &canonical).ok();
+            let include_observation = policy.harness == "chatgpt";
+            let mut params = json!({"id":address.native_session_id,"limit":200});
+            if include_observation {
+                params["includeIndexObservation"] = json!(true);
             }
-            let rows =
-                herder::search::observation::message_observations(messages.as_array().unwrap());
-            observe_messages(identity, policy, &canonical, &rows, false);
             let messages =
-                herder::search::observation::public_page(json!({"messages":messages}))["messages"]
-                    .take();
+                native("getSessionMessages", params).map_err(|_| "source_unavailable")?;
+            let (messages, rows) = native_messages_with_observation(messages, include_observation)?;
+            if let Some(expected) = &revision {
+                observe_messages_at(identity, policy, &canonical, &rows, false, expected);
+            }
             Ok(
                 json!({"session_ref":canonical.0,"requested_reference":session_ref,
                     "reference_kind":if native_reference{"native_session_id"}else{"session_ref"},
@@ -646,9 +730,10 @@ pub(super) fn handle(
                     if &current != address {
                         return Err("scope_unavailable");
                     }
+                    let revision = observation_revision(identity, policy, session)?;
                     let raw = native("getRawTranscript", json!({"id":address.native_session_id}))
                         .map_err(|_| "source_unavailable")?;
-                    ingest(identity, policy, instance, session, &raw)
+                    ingest(identity, policy, instance, session, &raw, Some(&revision))
                 })();
                 match outcome {
                     Ok(truncated) => {
@@ -1878,6 +1963,7 @@ fn ingest(
     instance: &InstanceRef,
     session: &SessionRef,
     raw: &Value,
+    expected: Option<&herder::search::messages::ObservationRevision>,
 ) -> ReadResult<bool> {
     let snapshot = search_snapshot(raw)?;
     let Caller::Principal(principal) = identity.caller() else {
@@ -1895,8 +1981,9 @@ fn ingest(
     .map_err(|_| "scope_unavailable")?;
     // Only the authority may open a fenced writer. It owns the pinned gate,
     // revalidates the exact binding and rejects v3; this facade never migrates.
-    authority
-        .index_transcript_snapshot(
+    let expected = expected.ok_or("index_observation_unavailable")?;
+    let outcome = authority
+        .index_transcript_snapshot_at(
             identity,
             &[grant],
             session,
@@ -1904,8 +1991,12 @@ fn ingest(
             &snapshot.id,
             &snapshot.content,
             snapshot.truncated,
+            expected,
         )
         .map_err(|_| "index_write_unavailable")?;
+    if outcome == herder::search::index::IndexOutcome::Skipped {
+        return Err("normalized_index_preserved");
+    }
     Ok(snapshot.truncated)
 }
 
@@ -2211,6 +2302,204 @@ mod tests {
         value["bytes_base64"] = json!(STANDARD.encode(text.as_bytes()));
         value["complete"] = json!(complete);
         value
+    }
+
+    #[test]
+    fn private_observation_envelope_preserves_completion_without_changing_public_messages() {
+        let legacy = json!([{"id":"answer","role":"assistant","text":"done"}]);
+        let envelope = json!({"messages":legacy,"index_observations":[{"id":"answer","metadata":{"phase":null,"completionStatus":"finished_successfully","endTurn":true}}]});
+        let (public, rows) = native_messages_with_observation(envelope.clone(), true).unwrap();
+        assert_eq!(public, legacy);
+        assert!(rows[0].message.is_final);
+        assert!(native_messages_with_observation(envelope.clone(), false).is_err());
+        let (public, _) = native_messages_with_observation(legacy.clone(), true).unwrap();
+        assert_eq!(public, legacy, "older adapters may ignore the opt-in flag");
+        let mut mismatched = envelope.clone();
+        mismatched["index_observations"][0]["id"] = json!("other");
+        assert!(
+            !native_messages_with_observation(mismatched, true)
+                .unwrap()
+                .1[0]
+                .message
+                .is_final
+        );
+        let mut duplicated = envelope;
+        let duplicate = duplicated["index_observations"][0].clone();
+        duplicated["index_observations"]
+            .as_array_mut()
+            .unwrap()
+            .push(duplicate);
+        assert!(
+            !native_messages_with_observation(duplicated, true)
+                .unwrap()
+                .1[0]
+                .message
+                .is_final
+        );
+    }
+
+    #[test]
+    fn owner_chatgpt_explicitly_requests_evidence_and_returns_a_legacy_message_page() {
+        let mut f = Fixture::new();
+        f.policy.harness = "chatgpt".into();
+        f.own();
+        let request = catalog::Request::Session(catalog::Session::Messages {
+            session_ref: "owned".into(),
+            cursor: None,
+        });
+        let result = payload(f.invoke(request, |method, params| {
+            assert_eq!(method, "getSessionMessages");
+            assert_eq!(params["includeIndexObservation"], true);
+            Ok(json!({"messages":[{"id":"answer","role":"assistant","text":"done"}],"index_observations":[{"id":"answer","metadata":{"completionStatus":"finished_successfully","endTurn":true}}]}))
+        }));
+        assert_eq!(
+            result["page"]["messages"],
+            json!([{"id":"answer","role":"assistant","text":"done"}])
+        );
+        assert!(result["page"].get("index_observations").is_none());
+    }
+
+    #[test]
+    fn skipped_opaque_export_is_not_reported_or_counted_as_indexed() {
+        let f = Fixture::new();
+        let address = f.own();
+        f.index(&[]);
+        let authority = ScopedAuthority::new(
+            f.policy.db.clone(),
+            f.policy.gate.clone(),
+            f.policy.generation.clone(),
+        )
+        .unwrap();
+        {
+            let (gate, writer) = authority.lock_bounded(std::time::Duration::ZERO).unwrap();
+            writer.migrate_search_v5(&gate).unwrap();
+        }
+        {
+            let (_gate, mut writer) = authority.lock_bounded(std::time::Duration::ZERO).unwrap();
+            let key = index::canonical_session_ref(&address).unwrap();
+            herder::search::messages::upsert_messages(
+                writer.connection_mut(),
+                &key,
+                &[herder::search::messages::IndexedMessage {
+                    message_id: "known".into(),
+                    message_no: 1,
+                    role: "user".into(),
+                    text: "normalizedneedle".into(),
+                    finished_at: None,
+                    timestamp_ms: None,
+                    is_final: false,
+                }],
+            )
+            .unwrap();
+        }
+        let exported = payload(
+            f.invoke(export("owned", catalog::ExportFormat::Native), |_, _| {
+                Ok(raw_text("opaque new text", true))
+            }),
+        );
+        assert_eq!(exported["indexing"]["status"], "not_indexed");
+        assert_eq!(exported["indexing"]["code"], "normalized_index_preserved");
+        let refreshed = payload(f.invoke(search("normalizedneedle"), |method, _| {
+            if method == "listSessions" {
+                Ok(json!([]))
+            } else {
+                Ok(raw_text("opaque new text", true))
+            }
+        }));
+        assert_eq!(refreshed["refresh"]["indexed"], 0);
+        assert_eq!(
+            refreshed["refresh"]["failures"][0]["code"],
+            "normalized_index_preserved"
+        );
+    }
+
+    #[test]
+    fn export_captures_revision_before_native_read_and_preserves_a_newer_commit() {
+        let f = Fixture::new();
+        let address = f.own();
+        f.index(&[]);
+        let authority = ScopedAuthority::new(
+            f.policy.db.clone(),
+            f.policy.gate.clone(),
+            f.policy.generation.clone(),
+        )
+        .unwrap();
+        {
+            let (gate, writer) = authority.lock_bounded(std::time::Duration::ZERO).unwrap();
+            writer.migrate_search_v5(&gate).unwrap();
+        }
+        let who = identity("alice");
+        let session = SessionRef("owned".into());
+        let grant = session_read_grant(&who, &f.policy, &f.policy.instance, &session).unwrap();
+        let exported = payload(f.invoke(export("owned", catalog::ExportFormat::Native), |method, _| {
+            assert_eq!(method, "getRawTranscript");
+            // A newer writer wins while the old complete export is being read.
+            authority.observe_transcript(&who, std::slice::from_ref(&grant), &session, &f.policy.instance,
+                br#"[{"id":"a","role":"user","text":"first"},{"id":"b","role":"user","text":"new tail"}]"#, true).unwrap();
+            Ok(raw_text(r#"[{"id":"a","role":"user","text":"first"}]"#, true))
+        }));
+        assert_eq!(exported["indexing"]["status"], "not_indexed");
+        assert_eq!(exported["indexing"]["code"], "index_write_unavailable");
+        let db = Connection::open(&f.policy.db).unwrap();
+        let key = index::canonical_session_ref(&address).unwrap();
+        let saved: String = db.query_row("SELECT content FROM session_search_messages WHERE session_ref=?1 AND message_id='b'", [key], |row| row.get(0)).unwrap();
+        assert_eq!(saved, "new tail");
+    }
+
+    #[test]
+    fn stamped_owner_callbacks_keep_complete_idless_transcripts_and_reject_stale_replacement() {
+        for harness in ["codex", "opencode"] {
+            let mut f = Fixture::new();
+            f.policy.harness = harness.into();
+            let address = f.own();
+            f.index(&[]);
+            let authority = ScopedAuthority::new(
+                f.policy.db.clone(),
+                f.policy.gate.clone(),
+                f.policy.generation.clone(),
+            )
+            .unwrap();
+            {
+                let (gate, writer) = authority.lock_bounded(std::time::Duration::ZERO).unwrap();
+                writer.migrate_search_v5(&gate).unwrap();
+            }
+            let who = identity("alice");
+            let session = SessionRef("owned".into());
+            let first = observation_revision(&who, &f.policy, &session).unwrap();
+            observe_transcript_at(
+                &who,
+                &f.policy,
+                &session,
+                br#"[{"role":"user","text":"first"}]"#,
+                true,
+                &first,
+            );
+            let before_native_read = observation_revision(&who, &f.policy, &session).unwrap();
+            observe_transcript_at(
+                &who,
+                &f.policy,
+                &session,
+                br#"[{"role":"user","text":"first"},{"role":"assistant","text":"new tail"}]"#,
+                true,
+                &before_native_read,
+            );
+            // The old complete callback must not remove the newer idless tail.
+            observe_transcript_at(
+                &who,
+                &f.policy,
+                &session,
+                br#"[{"role":"user","text":"first"}]"#,
+                true,
+                &before_native_read,
+            );
+            let key = index::canonical_session_ref(&address).unwrap();
+            let db = Connection::open(&f.policy.db).unwrap();
+            let count: i64 = db.query_row("SELECT count(*) FROM session_search_messages WHERE session_ref=?1 AND message_no>0", [&key], |row| row.get(0)).unwrap();
+            assert_eq!(count, 2, "{harness}");
+            let (revision, truncated): (String, bool) = db.query_row("SELECT snapshot_id,content_truncated FROM session_search_state WHERE session_ref=?1", [key], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+            assert!(revision.starts_with("messages:v2:complete:"), "{harness}");
+            assert!(!truncated, "{harness}");
+        }
     }
     fn search(query: &str) -> catalog::Request {
         catalog::Request::Search(catalog::Search::Search {
@@ -2771,7 +3060,8 @@ mod tests {
                 &f.policy,
                 &f.policy.instance,
                 &SessionRef("owned".into()),
-                &raw_text("secret", true)
+                &raw_text("secret", true),
+                None,
             )
             .is_err()
         );
@@ -2781,7 +3071,8 @@ mod tests {
                 &f.policy,
                 &wrong,
                 &SessionRef("owned".into()),
-                &raw_text("secret", true)
+                &raw_text("secret", true),
+                None,
             )
             .is_err()
         );

@@ -272,6 +272,18 @@ pub fn deliver_due<S: OutboxStore>(
     mut send: impl FnMut(&OutboxItem) -> Result<Option<Value>, ParentSinkError>,
     mut note: impl FnMut(String),
 ) -> usize {
+    deliver_due_if(store, now, |_, _| true, &mut send, &mut note)
+}
+
+/// As [`deliver_due`], with an admission check performed under the same store
+/// gate immediately before the lease is acquired.
+pub fn deliver_due_if<S: OutboxStore>(
+    store: &S,
+    now: impl Fn() -> u64,
+    mut allowed: impl FnMut(&OutboxItem, &rusqlite::Connection) -> bool,
+    mut send: impl FnMut(&OutboxItem) -> Result<Option<Value>, ParentSinkError>,
+    mut note: impl FnMut(String),
+) -> usize {
     let timeout = std::env::var("HERDER_CALLBACK_FAILURE_MINUTES")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -302,6 +314,9 @@ pub fn deliver_due<S: OutboxStore>(
             parent_stopped: false,
         };
         let lease = store.read(|writer| {
+            if !allowed(&item, writer.connection()) {
+                return None;
+            }
             CompletionCore::new(writer, &now)
                 .acquire_lease(&event, lease_ms)
                 .ok()
@@ -868,6 +883,62 @@ mod tests {
             let writer = Writer::open_file(&self.0).map_err(|_| "unavailable")?;
             Ok(f(writer))
         }
+    }
+
+    #[test]
+    fn denied_admission_preserves_outbox_then_delivers_once() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("outbox.sqlite");
+        drop(Writer::create_file(&path).unwrap());
+        let now = Cell::new(100);
+        let open = || CompletionCore::new(Writer::open_file(&path).unwrap(), || now.get());
+        let event = ChildCompletion {
+            event_id: "admission-fixture".into(),
+            child: SessionRef("cloud-delivery:fixture".into()),
+            parent: Some(SessionRef("claude-web:session_fixture".into())),
+            confirmed: true,
+            parent_stopped: false,
+        };
+        assert_eq!(
+            open()
+                .accept_delivery(
+                    &event,
+                    json!({"kind": "explicit_cloud_delivery", "message": "fixture"}),
+                )
+                .unwrap(),
+            Admission::Accepted
+        );
+        let snapshot = || {
+            let (revision, record) = open().load(&key(&event)).unwrap().unwrap();
+            (revision, serde_json::to_value(record).unwrap())
+        };
+        let before = snapshot();
+        let store = Store(path.clone());
+        let sends = Cell::new(0);
+        let mut send = |_: &OutboxItem| -> Result<Option<Value>, ParentSinkError> {
+            sends.set(sends.get() + 1);
+            Ok(Some(json!({"native_receipt_id": "fixture-receipt"})))
+        };
+        assert_eq!(
+            deliver_due_if(&store, || now.get(), |_, _| false, &mut send, |_| {}),
+            0
+        );
+        assert_eq!(sends.get(), 0);
+        assert_eq!(snapshot(), before);
+        assert_eq!(
+            deliver_due_if(&store, || now.get(), |_, _| true, &mut send, |_| {}),
+            1
+        );
+        assert_eq!(sends.get(), 1);
+        let (_, finished) = snapshot();
+        assert_eq!(finished["attempts"], 1);
+        assert_eq!(finished["finished"], true);
+        assert_eq!(finished["receipt"]["native_receipt_id"], "fixture-receipt");
+        assert_eq!(
+            deliver_due_if(&store, || now.get(), |_, _| true, &mut send, |_| {}),
+            0
+        );
+        assert_eq!(sends.get(), 1);
     }
 
     #[test]

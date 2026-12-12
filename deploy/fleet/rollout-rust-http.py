@@ -11,6 +11,7 @@ from pathlib import Path
 import os
 import shlex
 import re
+import runpy
 import subprocess
 import time
 from urllib.parse import urlsplit
@@ -20,6 +21,8 @@ import sys
 sys.path.insert(0, str(ROOT / "deploy/fleet"))
 from resource_lease import ResourceLease
 import main_guard
+import http_process_pair as pair
+CHECK = runpy.run_path(str(Path(__file__).with_name("check-rust-http.py")))
 
 DEFAULT_PUBLIC_ORIGIN = "https://agent.bezrabotnyi.com"
 DEFAULT_OWNER_PROFILES = [
@@ -58,6 +61,7 @@ def candidate(catalog: Path, sha: str) -> tuple[Path, dict[str, object]]:
         raise ValueError("rust_candidate_invalid")
     if manifest.get("catalog", "legacy") not in ("legacy", "flat"):
         raise ValueError("rust_candidate_catalog_invalid")
+    CHECK["check_process_runtime"](manifest, release)
     return release, manifest
 
 
@@ -83,12 +87,13 @@ def render_service_command(
     web_root: Path,
     public_origin: str,
     auth_config: Path | None = None,
+    process_runtime: dict | None = None,
 ) -> bytes:
     return (
         "[Service]\n"
         "ExecStartPre=\n"
         "ExecStart=\n"
-        f"ExecStart={binary} --listen 127.0.0.1:{port} "
+        f"ExecStart={pair.command_prefix(process_runtime)}{binary} --listen 127.0.0.1:{port} "
         + " ".join(f"--trusted-owner-profile {profile}" for profile in profiles)
         # An explicit auth file keeps the built-in OAuth door from switching itself on.
         + (f" --auth-config {auth_config}" if auth_config is not None else "")
@@ -96,22 +101,30 @@ def render_service_command(
     ).encode()
 
 
-def launch_endpoint(command: bytes, binary: Path) -> tuple[int, str]:
+def launch_endpoint(command: bytes, binary: Path, process_runtime: dict | None = None) -> tuple[int, str]:
     # Only restore the exact drop-in shape emitted by this coordinator.
-    lines = command.decode().splitlines()
-    if len(lines) != 4 or lines[:3] != ["[Service]", "ExecStartPre=", "ExecStart="]:
-        raise ValueError("rust_launch_snapshot_invalid")
-    prefix = f"ExecStart={binary} --listen 127.0.0.1:"
-    match = re.fullmatch(
-        re.escape(prefix) + r"([0-9]+) (?:--trusted-owner-profile [^\s]+ )* *"
-        r"(?:--auth-config [^\s]+ )?--web-root [^\s]+ --public-origin ([^\s]+)", lines[-1]
-    )
-    if not match:
-        raise ValueError("rust_launch_snapshot_invalid")
-    port = int(match[1])
-    if not 0 < port <= 65535:
-        raise ValueError("rust_launch_snapshot_invalid")
-    return port, canonical_origin(match[2])
+    launch = pair.parse_launch(command, str(binary))
+    pair.validate_launch_selection(process_runtime, launch)
+    return launch["port"], canonical_origin(launch["public_origin"])
+
+
+def process_config_selection(pid: int) -> str | None:
+    # Read only this typed selection; never serialize the rest of the environment.
+    with Path(f"/proc/{pid}/environ").open("rb") as stream:
+        raw = stream.read(1024 * 1024 + 1)
+    pair.require(len(raw) <= 1024 * 1024, "process_environment_incomplete")
+    values = [entry.split(b"=", 1)[1] for entry in raw.split(b"\0")
+              if entry.startswith(b"HERDER_PROCESS_CONFIG=")]
+    pair.require(len(values) <= 1, "duplicate_process_selection")
+    return values[0].decode() if values else None
+
+
+def verify_process_selection(manifest: dict, release: Path, generation: tuple[int, str]) -> dict | None:
+    runtime = pair.manifest_pair(manifest, str(release))
+    expected = runtime["config"] if runtime is not None else None
+    pair.require(process_config_selection(generation[0]) == expected, "live_selection_mismatch")
+    pair.require(process_digest(generation[0]) == manifest["binary_sha256"], "live_binary_changed")
+    return CHECK["check_process_runtime"](manifest, release)
 
 
 def canonical_origin(value: str) -> str:
@@ -207,7 +220,8 @@ def restoration_snapshot(catalog: Path, unit: str, previous: str, sha: str,
             or (backup / "current-target").read_text().rstrip("\n") != str(binary.parent)):
         raise ValueError("rollback_snapshot_invalid")
     command = (backup / "zzzz-rust-runtime.conf").read_bytes()
-    port, origin = launch_endpoint(command, binary)
+    release, manifest = candidate(catalog, sha)
+    port, origin = launch_endpoint(command, binary, pair.manifest_pair(manifest, str(release)))
     if port != parsed.get("port"):
         raise ValueError("rollback_snapshot_invalid")
     return config, command, port, origin
@@ -236,6 +250,7 @@ def same_revision(args: argparse.Namespace, lease: ResourceLease) -> dict[str, o
     state = paths(catalog, args.unit)
     release, manifest = candidate(catalog, args.sha)
     binary = release / "herder-http"
+    runtime = pair.manifest_pair(manifest, str(release))
     backup = catalog / "rollback" / ("config-" + args.operation_id)
     receipt_path = backup / "receipt.json"
 
@@ -257,7 +272,7 @@ def same_revision(args: argparse.Namespace, lease: ResourceLease) -> dict[str, o
                 or digest(binary) != args.expected_binary_sha256
                 or manifest["binary_sha256"] != args.expected_binary_sha256):
             raise ValueError("same_revision_identity_changed")
-        port, origin = launch_endpoint(values[1], binary)
+        port, origin = launch_endpoint(values[1], binary, runtime)
         if config.get("port") != port:
             raise ValueError("same_revision_identity_changed")
         return port, origin
@@ -270,6 +285,9 @@ def same_revision(args: argparse.Namespace, lease: ResourceLease) -> dict[str, o
                     and mcp_ready(port, origin, min(3., max(.1, deadline - time.monotonic())),
                                   manifest.get("catalog", "legacy"))
                     and active_generation(args.unit, binary) == generation):
+                if runtime is not None:
+                    verify_process_selection(manifest, release, generation)
+                    pair.require(active_generation(args.unit, binary) == generation, "live_generation_changed")
                 return generation
             time.sleep(.5)
         raise RuntimeError("same_revision_readback_timeout")
@@ -282,6 +300,8 @@ def same_revision(args: argparse.Namespace, lease: ResourceLease) -> dict[str, o
     if (hashes(before) != expected or not generation or generation[1] != args.expected_invocation
             or process_digest(generation[0]) != args.expected_binary_sha256):
         raise ValueError("same_revision_cas_changed")
+    if runtime is not None:
+        verify_process_selection(manifest, release, generation)
     if args.restore_config:
         receipt = json.loads(receipt_path.read_text())
         if (receipt.get("state") != "completed" or receipt.get("sha") != args.sha
@@ -290,7 +310,7 @@ def same_revision(args: argparse.Namespace, lease: ResourceLease) -> dict[str, o
         target = tuple((backup / name).read_bytes() for name in ("node-config.json", "dropin", "current-target"))
         if hashes(target) != receipt.get("beforeHashes"):
             raise ValueError("same_revision_restore_backup_invalid")
-        target_port, target_origin = launch_endpoint(target[1], binary)
+        target_port, target_origin = launch_endpoint(target[1], binary, runtime)
     else:
         if (not args.owner_profiles or args.public_origin is None or args.auth_config is None
                 or args.port is None or args.web_root is None):
@@ -299,8 +319,8 @@ def same_revision(args: argparse.Namespace, lease: ResourceLease) -> dict[str, o
             raise ValueError("rust_auth_config_invalid")
         target_port, target_origin = args.port, canonical_origin(args.public_origin)
         command = render_service_command(binary, target_port, args.owner_profiles, args.web_root,
-                                         target_origin, args.auth_config)
-        launch_endpoint(command, binary)
+                                         target_origin, args.auth_config, runtime)
+        launch_endpoint(command, binary, runtime)
         config = dict(json.loads(before[0]), port=target_port)
         target = ((json.dumps(config, sort_keys=True) + "\n").encode(), command, before[2])
         backup.mkdir(parents=True, mode=0o700, exist_ok=False)
@@ -402,10 +422,28 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
         raise ValueError("rust_candidate_already_current")
     release, manifest = candidate(catalog, args.sha)
     binary = release / "herder-http"
+    runtime = pair.manifest_pair(manifest, str(release))
     old_dropin = state["dropin"].read_bytes() if state["dropin"].exists() else None
     old_link = os.readlink(state["current"]) if state["current"].is_symlink() else None
     if old_link is None and state["current"].exists():
         raise ValueError("rust_current_link_invalid")
+    old_runtime, old_manifest, old_release = None, None, None
+    if current.get("runtime") == "rust-http":
+        old_release, old_manifest = candidate(catalog, args.previous_sha)
+        old_runtime = pair.manifest_pair(old_manifest, str(old_release))
+    paired_transition = runtime is not None or old_runtime is not None
+    old_generation, previous_process = None, None
+    if paired_transition:
+        pair.require(old_manifest is not None and old_dropin is not None, "current_runtime_unverifiable")
+        old_binary = old_release / "herder-http"
+        pair.require(current.get("binary") == str(old_binary)
+                     and current.get("binarySha256") == old_manifest["binary_sha256"]
+                     and state["current"].resolve() == old_release, "current_runtime_identity_changed")
+        launch_endpoint(old_dropin, old_binary, old_runtime)
+        old_generation = active_generation(args.unit, old_binary)
+        pair.require(old_generation is not None, "current_generation_unverifiable")
+        previous_process = verify_process_selection(old_manifest, old_release, old_generation)
+        pair.require(active_generation(args.unit, old_binary) == old_generation, "live_generation_changed")
     if args.rollback:
         config, command, port, public_origin = restoration_snapshot(
             catalog, args.unit, args.previous_sha, args.sha, binary, manifest["binary_sha256"],
@@ -415,7 +453,7 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
         if public_origin is None and current.get("runtime") == "rust-http":
             if old_dropin is None or not isinstance(current.get("binary"), str):
                 raise ValueError("rust_launch_snapshot_invalid")
-            _, public_origin = launch_endpoint(old_dropin, Path(current["binary"]))
+            _, public_origin = launch_endpoint(old_dropin, Path(current["binary"]), old_runtime)
         port = args.port
         # The public origin keeps the built-in OAuth door on; a loopback
         # origin would leave the door unlocked.
@@ -425,13 +463,20 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
             raise ValueError("rust_auth_config_invalid")
         command = render_service_command(
             binary, port, args.owner_profiles or DEFAULT_OWNER_PROFILES, args.web_root, public_origin,
-            auth_config,
+            auth_config, runtime,
         )
-        launch_endpoint(command, binary)
+        launch_endpoint(command, binary, runtime)
+        if paired_transition:
+            pair.require(bool(args.owner_profiles), "explicit_profiles_required")
+            pair.preserve_launch_settings(pair.parse_launch(old_dropin, str(old_binary)),
+                                          pair.parse_launch(command, str(binary)))
         config = (json.dumps({
             "sourceSha": args.sha, "runtime": "rust-http", "binary": str(binary),
             "binarySha256": manifest["binary_sha256"], "unit": args.unit, "port": port,
         }, sort_keys=True) + "\n").encode()
+    if paired_transition:
+        selected_process = CHECK["check_process_runtime"](manifest, release)
+        pair.preserve_authority(previous_process, selected_process, restoring=args.rollback)
     state["dropin"].parent.mkdir(parents=True, exist_ok=True)
     backup = catalog / "rollback" / f"{args.previous_sha}-before-{args.sha[:8]}"
     backup.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -449,6 +494,14 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
         raise ValueError("current_release_changed")
     if state["config"].read_bytes() != old_config:
         raise ValueError("current_release_changed")
+    if paired_transition:
+        pair.require(state["dropin"].read_bytes() == old_dropin
+                     and os.readlink(state["current"]) == old_link
+                     and active_generation(args.unit, old_binary) == old_generation, "current_generation_changed")
+        observed_previous = verify_process_selection(old_manifest, old_release, old_generation)
+        observed_selected = CHECK["check_process_runtime"](manifest, release)
+        pair.require(observed_previous == previous_process and observed_selected == selected_process,
+                     "process_configuration_changed")
     try:
         lease.assert_healthy()
         write_atomic(state["dropin"], command, 0o600)
@@ -464,17 +517,23 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
             generation = active_generation(args.unit, binary)
             if (generation and mcp_ready(port, public_origin, min(3., max(.1, deadline - time.monotonic())), manifest.get("catalog", "legacy"))
                     and active_generation(args.unit, binary) == generation):
+                if paired_transition:
+                    pair.require(verify_process_selection(manifest, release, generation) == selected_process,
+                                 "process_configuration_changed")
                 if state["config"].read_bytes() != config or state["current"].resolve() != release:
                     raise ValueError("current_release_changed")
                 if json.loads(state["config"].read_text()).get("sourceSha") != args.sha:
                     raise ValueError("current_release_changed")
                 if (active_generation(args.unit, binary) != generation
+                        or state["dropin"].read_bytes() != command
                         or state["config"].read_bytes() != config or state["current"].resolve() != release):
                     raise ValueError("rust_runtime_generation_changed")
                 result = {"state": "completed", "runtime": "rust-http", "sha": args.sha,
                           "pid": generation[0], "invocation": generation[1], "mcpReady": True,
                            "binary_sha256": manifest["binary_sha256"], "backup": str(backup),
                            "lease_client": {"sha": lease.client_sha, "path": lease.bridge, "sha256": lease.digest}}
+                if runtime is not None:
+                    result["process_runtime"] = runtime
                 (catalog / "ci-receipts").mkdir(exist_ok=True)
                 write_atomic(catalog / "ci-receipts" / f"{args.sha}.rust.json",
                              (json.dumps(result, indent=2, sort_keys=True) + "\n").encode())

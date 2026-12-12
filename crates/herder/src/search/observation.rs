@@ -18,6 +18,19 @@ pub struct TranscriptObservation {
     pub recognized: bool,
 }
 
+/// OpenCode turn reads are newest first. Only native timestamps prove a reorder;
+/// an un-timestamped projection keeps its provider order unchanged.
+pub fn chronological_observations(rows: &mut [ObservedMessage]) {
+    if rows.iter().all(|row| row.message.timestamp_ms.is_some()) {
+        rows.sort_by(|left, right| {
+            left.message
+                .timestamp_ms
+                .cmp(&right.message.timestamp_ms)
+                .then_with(|| left.message.message_id.cmp(&right.message.message_id))
+        });
+    }
+}
+
 fn native_fields(row: &Value) -> Cow<'_, Value> {
     let value = row.get("payload").unwrap_or(row);
     let Some(metadata) = value["_herder_index"].as_object() else {
@@ -206,10 +219,10 @@ fn message(row: &Value, ordinal: usize) -> Option<IndexedMessage> {
     let explicit_final = value["index_final"] == true
         || (phase == Some("stop") && finished_at.is_some())
         || (finish == Some("stop") && finished_at.is_some())
-        || (phase == Some("final")
+        || (matches!(phase, None | Some("final"))
             && value["completionStatus"] == "finished_successfully"
             && value["endTurn"] == true)
-        || (phase == Some("final")
+        || (matches!(phase, None | Some("final"))
             && value["status"] == "finished_successfully"
             && value["end_turn"] == true);
     let is_final = role == "assistant"
@@ -425,11 +438,22 @@ pub fn transcript(bytes: &[u8]) -> Vec<IndexedMessage> {
 }
 
 pub fn transcript_observation(bytes: &[u8]) -> TranscriptObservation {
+    transcript_observation_with_truncation(bytes, false)
+}
+
+/// A known byte-limited JSONL source may retain complete records before an
+/// unfinished final record. Syntax errors in a full source never authorize a
+/// replacement, and an arbitrary malformed middle record is not a cutoff.
+pub fn transcript_observation_with_truncation(
+    bytes: &[u8],
+    truncated: bool,
+) -> TranscriptObservation {
     let mut rows = Vec::new();
     let mut recognized = false;
     for value in serde_json::Deserializer::from_slice(bytes).into_iter::<Value>() {
         match value {
             Ok(value) => collect_document(&value, &mut rows, &mut recognized),
+            Err(error) if truncated && error.is_eof() && recognized => break,
             Err(_) => {
                 return TranscriptObservation {
                     messages: Vec::new(),
@@ -527,6 +551,90 @@ pub fn transcript_observation(bytes: &[u8]) -> TranscriptObservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_turn_observations_use_native_creation_order_only_when_proven() {
+        let rows = [
+            json!({"id":"a2","role":"assistant","text":"latest","created":4000}),
+            json!({"id":"u2","role":"user","text":"second","created":3000}),
+            json!({"id":"a1","role":"assistant","text":"first answer","created":2000}),
+            json!({"id":"u1","role":"user","text":"first","created":1000}),
+        ];
+        let mut observed = message_observations(&rows);
+        chronological_observations(&mut observed);
+        assert_eq!(
+            observed
+                .iter()
+                .map(|row| row.message.message_id.as_str())
+                .collect::<Vec<_>>(),
+            ["u1", "a1", "u2", "a2"]
+        );
+        let mut unknown = message_observations(&[
+            rows[0].clone(),
+            json!({"id":"unknown","role":"user","text":"unknown"}),
+        ]);
+        chronological_observations(&mut unknown);
+        assert_eq!(
+            unknown
+                .iter()
+                .map(|row| row.message.message_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a2", "unknown"]
+        );
+    }
+
+    #[test]
+    fn known_truncated_jsonl_retains_only_the_valid_prefix() {
+        let source = b"{\"id\":\"a\",\"role\":\"user\",\"text\":\"prefix needle\"}\n{\"id\":\"b\",\"role\":\"assistant\",\"text\":\"unfinished";
+        let partial = transcript_observation_with_truncation(source, true);
+        assert!(partial.recognized);
+        assert_eq!(partial.messages.len(), 1);
+        assert_eq!(partial.messages[0].message.message_id, "a");
+        assert_eq!(partial.messages[0].message.text, "prefix needle");
+        let full = transcript_observation_with_truncation(source, false);
+        assert!(!full.recognized);
+        assert!(full.messages.is_empty());
+        let corrupted = b"{\"id\":\"a\",\"role\":\"user\",\"text\":\"prefix\"}\nnot-json\n";
+        assert!(!transcript_observation_with_truncation(corrupted, true).recognized);
+        assert!(!transcript_observation_with_truncation(b"{\"id\":", true).recognized);
+    }
+
+    #[test]
+    fn completed_chatgpt_without_channel_is_final_but_explicit_intermediate_is_not() {
+        for (phase, expected) in [
+            (None, true),
+            (Some("final"), true),
+            (Some("analysis"), false),
+            (Some("commentary"), false),
+        ] {
+            for camel_case in [false, true] {
+                let mut value = json!({"id":"answer","role":"assistant","text":"finished fixture"});
+                if let Some(phase) = phase {
+                    value["channel"] = json!(phase);
+                }
+                if camel_case {
+                    value["completionStatus"] = json!("finished_successfully");
+                    value["endTurn"] = json!(true);
+                } else {
+                    value["status"] = json!("finished_successfully");
+                    value["end_turn"] = json!(true);
+                }
+                let result = message(&value, 0).unwrap();
+                assert_eq!(
+                    result.is_final, expected,
+                    "phase={phase:?}, camel_case={camel_case}"
+                );
+                assert!(result.finished_at.is_none());
+            }
+        }
+        for value in [
+            json!({"id":"a","role":"assistant","text":"stream","completionStatus":"in_progress","endTurn":false}),
+            json!({"id":"a","role":"assistant","text":"partial","completionStatus":"finished_successfully","endTurn":true,"partial":true}),
+            json!({"id":"a","role":"assistant","text":"tool","completionStatus":"finished_successfully","endTurn":true,"running_tool":true}),
+        ] {
+            assert!(!message(&value, 0).unwrap().is_final);
+        }
+    }
 
     #[test]
     fn terminal_evidence_skips_intermediate_tool_and_streaming_rows() {
@@ -671,3 +779,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "pr275_review_regressions.rs"]
+mod pr275_review_regressions;

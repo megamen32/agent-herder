@@ -15,6 +15,54 @@ impl ScopedAuthority {
         content: &str,
         truncated: bool,
     ) -> Result<index::IndexOutcome, GateError> {
+        self.index_transcript_snapshot_inner(
+            identity,
+            grants,
+            session,
+            instance,
+            snapshot_id,
+            content,
+            truncated,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_transcript_snapshot_at(
+        &self,
+        identity: &ConnectionIdentity,
+        grants: &[Grant],
+        session: &SessionRef,
+        instance: &InstanceRef,
+        snapshot_id: &str,
+        content: &str,
+        truncated: bool,
+        expected: &crate::search::messages::ObservationRevision,
+    ) -> Result<index::IndexOutcome, GateError> {
+        self.index_transcript_snapshot_inner(
+            identity,
+            grants,
+            session,
+            instance,
+            snapshot_id,
+            content,
+            truncated,
+            Some(expected),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn index_transcript_snapshot_inner(
+        &self,
+        identity: &ConnectionIdentity,
+        grants: &[Grant],
+        session: &SessionRef,
+        instance: &InstanceRef,
+        snapshot_id: &str,
+        content: &str,
+        truncated: bool,
+        expected: Option<&crate::search::messages::ObservationRevision>,
+    ) -> Result<index::IndexOutcome, GateError> {
         identity
             .authorize(
                 grants,
@@ -41,30 +89,41 @@ impl ScopedAuthority {
         if !valid || !matches!(version, 4 | 5) {
             return Err(GateError::Invalid);
         }
+        let key = index::canonical_session_ref(&address).map_err(|_| GateError::Store)?;
+        if let Some(expected) = expected {
+            crate::search::messages::check_observation_revision(
+                writer.connection(),
+                &key,
+                expected,
+            )
+            .map_err(|_| GateError::Store)?;
+        }
         if version == 5 {
-            let observed = crate::search::observation::transcript_observation(content.as_bytes());
-            if observed.recognized {
-                // The shared observer rechecks authorization under the same gate.
-                // Release this guard before entering it; native I/O is already over.
-                drop(writer);
-                drop(_gate);
-                return self
-                    .observe_message_observations(
-                        identity,
-                        grants,
-                        session,
-                        instance,
-                        &observed.messages,
-                        !truncated,
-                    )
-                    .map(|changed| {
-                        if changed == 0 {
-                            index::IndexOutcome::Unchanged
-                        } else {
-                            index::IndexOutcome::Updated
-                        }
-                    })
-                    .map_err(|_| GateError::Store);
+            let observed = crate::search::observation::transcript_observation_with_truncation(
+                content.as_bytes(),
+                truncated,
+            );
+            let has_safe_rows =
+                !truncated || observed.messages.iter().any(|row| !row.positional_id);
+            if observed.recognized && has_safe_rows {
+                // ACL, binding, schema and generation were verified while
+                // holding this exact gate. Keep it through the indexed commit.
+                return Self::observe_messages_locked(
+                    &mut writer,
+                    &key,
+                    &observed.messages,
+                    !truncated,
+                    false,
+                    expected,
+                )
+                .map(|changed| {
+                    if changed == 0 {
+                        index::IndexOutcome::Unchanged
+                    } else {
+                        index::IndexOutcome::Updated
+                    }
+                })
+                .map_err(|_| GateError::Store);
             }
         }
         index::update_session(

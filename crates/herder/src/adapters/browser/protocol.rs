@@ -84,6 +84,29 @@ fn session_id(params: &Value) -> Result<&str, RpcError> {
         .ok_or(RpcError::Invalid)
 }
 
+/// Legacy AHAP callers receive the same message array. The owner explicitly
+/// opts into a separate evidence envelope used only for indexing.
+fn message_response(mut messages: Value, include_observation: bool) -> Result<Value, RpcError> {
+    let rows = messages.as_array_mut().ok_or(RpcError::Unavailable)?;
+    let mut evidence = Vec::new();
+    for row in rows {
+        if let Some(row) = row.as_object_mut() {
+            let metadata = row.remove("_herder_index");
+            if include_observation
+                && let (Some(id), Some(metadata)) =
+                    (row.get("id").and_then(Value::as_str), metadata)
+            {
+                evidence.push(json!({"id":id,"metadata":metadata}));
+            }
+        }
+    }
+    if include_observation {
+        Ok(json!({"messages":messages,"index_observations":evidence}))
+    } else {
+        Ok(messages)
+    }
+}
+
 fn native_id<'a>(params: &'a Value, key: &str) -> Result<&'a str, RpcError> {
     params[key]
         .as_str()
@@ -198,6 +221,10 @@ impl Runner {
                 result => result,
             },
             "getSessionMessages" => {
+                let include_observation = match params.get("includeIndexObservation") {
+                    None => false,
+                    Some(value) => value.as_bool().ok_or(RpcError::Invalid)?,
+                };
                 if params
                     .get("limit")
                     .and_then(Value::as_u64)
@@ -212,15 +239,17 @@ impl Runner {
                         .filter(|s| !s.is_empty() && s.len() <= 4096)
                         .ok_or(RpcError::Invalid)?;
                     let id = session_id(params)?;
-                    return match config.provider {
+                    let messages = match config.provider {
                         Provider::Zai => sessions.zai_receipt_messages(config, id, key, size).await,
                         Provider::DeepSeek => Ok(json!([])),
                         Provider::ChatGpt => {
                             sessions.chatgpt_receipt_messages(config, id, key).await
                         }
-                    };
+                    }?;
+                    return message_response(messages, include_observation);
                 }
-                sessions.messages(config, session_id(params)?, size).await
+                let messages = sessions.messages(config, session_id(params)?, size).await?;
+                message_response(messages, include_observation)
             }
             "getRecoveryBoundary" => {
                 sessions
@@ -422,6 +451,23 @@ pub(super) async fn serve(
 mod tests {
     use super::*;
     use crate::adapters::cdp::CdpTargetIdentity;
+
+    #[test]
+    fn legacy_ahap_messages_strip_index_evidence_and_opt_in_uses_a_sidecar() {
+        let legacy = json!([{"id":"answer","role":"assistant","text":"done"}]);
+        let mut internal = legacy.clone();
+        internal[0]["_herder_index"] =
+            json!({"phase":null,"completionStatus":"finished_successfully","endTurn":true});
+        assert_eq!(message_response(internal.clone(), false).unwrap(), legacy);
+        let envelope = message_response(internal, true).unwrap();
+        assert_eq!(envelope["messages"], legacy);
+        assert_eq!(envelope["index_observations"][0]["id"], "answer");
+        assert_eq!(
+            envelope["index_observations"][0]["metadata"]["endTurn"],
+            true
+        );
+        assert_eq!(message_response(json!([]), false).unwrap(), json!([]));
+    }
 
     fn config(provider: Provider) -> Config {
         Config {

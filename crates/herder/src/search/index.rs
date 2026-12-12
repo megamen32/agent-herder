@@ -19,6 +19,8 @@ pub enum IndexOutcome {
     Unchanged,
     /// Only the specified session's document and snapshot ID were replaced.
     Updated,
+    /// An opaque source cannot replace an existing normalized observation.
+    Skipped,
 }
 
 /// Completeness of the ACL-visible indexed corpus for a search page.
@@ -82,20 +84,13 @@ pub fn update_session(
 
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version == 5 {
-        return super::messages::update_legacy_snapshot(
+        return super::messages::update_legacy_snapshot_outcome(
             connection,
             &session_ref,
             snapshot_id,
             content,
             content_truncated,
-        )
-        .map(|changed| {
-            if changed {
-                IndexOutcome::Updated
-            } else {
-                IndexOutcome::Unchanged
-            }
-        });
+        );
     }
 
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -338,12 +333,14 @@ fn has_truncated_allowed_session(
     }
     let allowed_json = serde_json::to_string(allowed_refs)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM json_each(?1) AS allowed \
          LEFT JOIN session_search_state AS state ON state.session_ref=allowed.value \
          WHERE state.session_ref IS NULL OR state.content_truncated = 1 \
-            OR NOT EXISTS(SELECT 1 FROM session_search_fts AS f WHERE f.session_ref=allowed.value))",
-        [allowed_json],
+             OR (NOT EXISTS(SELECT 1 FROM session_search_fts AS f WHERE f.session_ref=allowed.value) \
+                 AND NOT (?2=5 AND state.snapshot_id GLOB (?3||'*'))))",
+        params![allowed_json, version, super::messages::COMPLETE_REVISION],
         |row| row.get(0),
     )
 }
@@ -354,6 +351,28 @@ mod tests {
     use crate::domain::address::{InstanceRef, NodeRef, SessionAddress};
     use rusqlite::{Connection, OptionalExtension};
     use std::num::NonZeroUsize;
+
+    #[test]
+    fn complete_empty_v5_is_distinct_from_never_observed_coverage() {
+        let mut connection = crate::search::messages::test_connection();
+        let allowed = vec!["session-a".to_owned()];
+        assert!(super::has_truncated_allowed_session(&connection, &allowed).unwrap());
+        crate::search::messages::upsert_complete_messages(&mut connection, "session-a", &[])
+            .unwrap();
+        assert!(!super::has_truncated_allowed_session(&connection, &allowed).unwrap());
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM session_search_fts", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(
+            super::has_truncated_allowed_session(&connection, &["never-observed".into()]).unwrap()
+        );
+        connection.execute("INSERT INTO session_search_state(session_ref,snapshot_id,content_truncated) VALUES('old-v5','messages:opaque-existing-revision',0)", []).unwrap();
+        assert!(super::has_truncated_allowed_session(&connection, &["old-v5".into()]).unwrap());
+    }
 
     #[test]
     fn page_coverage_count_and_hits_share_one_snapshot() {

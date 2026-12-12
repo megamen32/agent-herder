@@ -1,0 +1,862 @@
+{
+  "version": 6,
+  "branch": "feat/workflow-native-exec",
+  "base": "bd4093c1b68eb8a40fcbb12291088927e407adfb",
+  "sourceCommit": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2",
+  "validationScope": "Isolated Linux development fixtures under UID/GID 1000 on server-44; production configuration unchanged.",
+  "environment": {
+    "rust": "1.96.1",
+    "node": "22.23.1",
+    "bubblewrap": "0.6.1",
+    "testThreads": 2,
+    "cargoBuildJobs": 4,
+    "privateHomeAndTmp": true,
+    "modelQuotaSpent": false
+  },
+  "currentStatus": "Implementation, full Cargo-through-native-MCP acceptance, final builds/clippy, independent review and native benchmark completed. Publication is PR-only; no merge/deployment.",
+  "currentGates": {
+    "claimFaultRecovery": {
+      "passed": 2,
+      "failed": 0,
+      "variants": [
+        "legacy journal",
+        "sequenced native journal"
+      ],
+      "log": "candidate-claim-final-gates-and-mcp.log"
+    },
+    "clippyAllTargets": {
+      "exitCode": 0,
+      "warningsDenied": true,
+      "log": "candidate-claim-final-gates-and-mcp.log"
+    },
+    "herderBinaries": {
+      "exitCode": 0,
+      "log": "candidate-claim-final-gates-and-mcp.log"
+    },
+    "httpBinaries": {
+      "exitCode": 0,
+      "log": "candidate-claim-final-gates-and-mcp.log"
+    },
+    "fullCargoThroughNativeMcp": {
+      "exitCode": 0,
+      "passed": 1344,
+      "failed": 0,
+      "ignored": 40,
+      "summaryMethod": "Sum of Cargo target summaries with zero filtered tests; excludes the nested exact-test subprocess summary. Two ignored explicit acceptance/benchmark entry points are separately run and pass.",
+      "log": "candidate-claim-final-gates-and-mcp.log",
+      "library": {
+        "passed": 949,
+        "failed": 0,
+        "ignored": 17
+      }
+    },
+    "httpLibraryTests": {
+      "passed": 2,
+      "failed": 0,
+      "log": "candidate-claim-final-gates-and-mcp.log"
+    },
+    "normalRealMcp": {
+      "passed": 2,
+      "failed": 0,
+      "explicitEntryPointsIgnoredInDefaultSuite": 2,
+      "log": "candidate-claim-final-gates-and-mcp.log"
+    },
+    "nativeTargets": {
+      "processIoPassed": 33,
+      "workflowExecPassed": 15,
+      "isolationPassed": 6,
+      "policyPassed": 8,
+      "launcherCompatibilityPassed": 77,
+      "legacyProcessSupervisionPassed": 16,
+      "failed": 0,
+      "log": "candidate-claim-final-gates-and-mcp.log"
+    }
+  },
+  "independentReview": {
+    "provider": "CodeRabbit",
+    "pullRequest": "https://github.com/megamen32/agent-herder/pull/277",
+    "findings": 17,
+    "resolved": 17,
+    "pending": null,
+    "dispositionFile": ".agents/tasks/workflow-native-exec-review.json",
+    "resolution": "All inline threads resolved by CodeRabbit; latest source b0dc812a",
+    "threads": [
+      {
+        "id": "PRRT_kwDOTWliYc7Cug1b",
+        "resolved": true,
+        "resolvedBy": "coderabbitai[bot]",
+        "headSha": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2"
+      },
+      {
+        "id": "PRRT_kwDOTWliYc7Cug1p",
+        "resolved": true,
+        "resolvedBy": "coderabbitai[bot]",
+        "headSha": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2"
+      },
+      {
+        "id": "PRRT_kwDOTWliYc7Cug1w",
+        "resolved": true,
+        "resolvedBy": "coderabbitai[bot]",
+        "headSha": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2"
+      },
+      {
+        "id": "PRRT_kwDOTWliYc7Cug12",
+        "resolved": true,
+        "resolvedBy": "coderabbitai[bot]",
+        "headSha": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2"
+      },
+      {
+        "id": "PRRT_kwDOTWliYc7Cug1_",
+        "resolved": true,
+        "resolvedBy": "coderabbitai[bot]",
+        "headSha": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2"
+      },
+      {
+        "id": "PRRT_kwDOTWliYc7Cug2G",
+        "resolved": true,
+        "resolvedBy": "coderabbitai[bot]",
+        "headSha": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2"
+      },
+      {
+        "id": "PRRT_kwDOTWliYc7Cug2Q",
+        "resolved": true,
+        "resolvedBy": "coderabbitai[bot]",
+        "headSha": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2"
+      },
+      {
+        "id": "PRRT_kwDOTWliYc7Cug2a",
+        "resolved": true,
+        "resolvedBy": "coderabbitai[bot]",
+        "headSha": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2"
+      },
+      {
+        "id": "PRRT_kwDOTWliYc7Cug2k",
+        "resolved": true,
+        "resolvedBy": "coderabbitai[bot]",
+        "headSha": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2"
+      },
+      {
+        "id": "PRRT_kwDOTWliYc7Cug2v",
+        "resolved": true,
+        "resolvedBy": "coderabbitai[bot]",
+        "headSha": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2"
+      },
+      {
+        "id": "PRRT_kwDOTWliYc7Cug24",
+        "resolved": true,
+        "resolvedBy": "coderabbitai[bot]",
+        "headSha": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2"
+      },
+      {
+        "id": "PRRT_kwDOTWliYc7Cug3H",
+        "resolved": true,
+        "resolvedBy": "coderabbitai[bot]",
+        "headSha": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2"
+      },
+      {
+        "id": "PRRT_kwDOTWliYc7Cug3R",
+        "resolved": true,
+        "resolvedBy": "coderabbitai[bot]",
+        "headSha": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2"
+      },
+      {
+        "id": "PRRT_kwDOTWliYc7CuiJT",
+        "resolved": true,
+        "resolvedBy": "coderabbitai[bot]",
+        "headSha": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2"
+      },
+      {
+        "id": "PRRT_kwDOTWliYc7CuiJX",
+        "resolved": true,
+        "resolvedBy": "coderabbitai[bot]",
+        "headSha": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2"
+      },
+      {
+        "id": "PRRT_kwDOTWliYc7Cutes",
+        "resolved": true,
+        "resolvedBy": "coderabbitai[bot]",
+        "headSha": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2"
+      },
+      {
+        "id": "PRRT_kwDOTWliYc7Cute4",
+        "resolved": true,
+        "resolvedBy": "coderabbitai[bot]",
+        "headSha": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2"
+      }
+    ]
+  },
+  "tdd": {
+    "nativeRuntime": "RED before implementation, GREEN after fixes",
+    "workflowLifecycle": "RED before implementation and upstream integration fix, GREEN after fixes",
+    "observation": "Nonzero fixture counts prove receipts use observed values",
+    "jobAliasAuthorization": "RED proved generic job_get bypassed native revocation; GREEN checks get/cancel/list with unchanged registry bytes",
+    "pureWorkflowAccess": "RED before extraction; I/O-free caller/owner/native-instance table and 143 workflow tests GREEN",
+    "privateCreationMask": "RED reproduced native files created with mode 0664 under a service mask of 0002. GREEN verifies mode 0600 for native execution while legacy requests preserve mode 0664.",
+    "reviewRegressionBatch": "13 new RED review regressions on 297619d1; fixes and additional native/MCP cases validated on 13568942/f5b6ea68.",
+    "legacyCapacityRetirement": "RED on f2b23fe9; all 33 native IO tests GREEN on 06053950. Retires confirmed legacy reservations on every existing-runtime admission.",
+    "fixtureKnownNoEffectRegistration": "RED on f2b23fe9; pure retry table and actual two-account/restart fixture GREEN on 06053950. Exact key and arguments are retained; unknown effects are not retried.",
+    "unconfirmedClaimPublication": "RED on 581c2788 for both initial and poll claims after actual rename plus injected directory-sync error. GREEN on b0dc812a with no owner restart, one report, durable cursor, and live-owner non-reclamation control."
+  },
+  "mcpAcceptance": {
+    "fullCargoAcceptance": "passed",
+    "lastCompletedAttempt": {
+      "sourceCommit": "f5b6ea68a72d543bbcf56dc585ed9bb237ecd5c4",
+      "gitExitCode": 0,
+      "cargoExitCode": 101,
+      "elapsedMs": 485017,
+      "libraryPassed": 946,
+      "libraryFailed": 0,
+      "libraryIgnored": 17,
+      "launcherPassed": 76,
+      "launcherFailed": 1,
+      "launcherIgnored": 11,
+      "onlyFailure": "one_core_routes_two_chatgpt_accounts_and_restores_tasks_after_restart: keyed session_register received authority_busy/effect:none",
+      "subsequentTargets": "all passed under --no-fail-fast",
+      "sessionBindings": 0,
+      "adapterHomeEntries": 0,
+      "fixtureDerivedModelCalls": 0,
+      "fixtureDerivedGptadminCalls": 0,
+      "log": "candidate-reviewed-final-gates-and-mcp.log",
+      "label": "Superseded by passing b0dc812a acceptance"
+    },
+    "latestCompletedAttempt": {
+      "sourceCommit": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2",
+      "log": "candidate-claim-final-gates-and-mcp.log",
+      "logSha256": "aff1219ef2125b96de76694cb612c1f9c59690fd676b453b6c1aba7bec21c126",
+      "runId": "job-f66d195e4734bd8dba64c8360a74feae0153bc192d2b603aad8efc606a3d149e",
+      "elapsedMs": 495664,
+      "gitExitCode": 0,
+      "cargoExitCode": 0,
+      "cargoTimedOut": false,
+      "cargoCancelled": false,
+      "cargoTruncated": false,
+      "sessionBindings": 0,
+      "adapterHomeEntries": 0,
+      "fixtureDerived": {
+        "gptadminCalls": 0,
+        "modelCalls": 0
+      },
+      "typescriptGuestBudgetElapsedMs": 116,
+      "summaries": [
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 965 filtered out; finished in 0.01s",
+        "test result: ok. 949 passed; 0 failed; 17 ignored; 0 measured; 0 filtered out; finished in 142.36s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.39s",
+        "test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.26s",
+        "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s",
+        "test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.98s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s",
+        "test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s",
+        "test result: ok. 77 passed; 0 failed; 11 ignored; 0 measured; 0 filtered out; finished in 108.71s",
+        "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.08s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+        "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.09s",
+        "test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.86s",
+        "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.30s",
+        "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s",
+        "test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.99s",
+        "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.84s",
+        "test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 64.47s",
+        "test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.95s",
+        "test result: ok. 47 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 10.78s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.35s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 51.49s",
+        "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s",
+        "test result: ok. 2 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 25.45s",
+        "test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.45s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+      ],
+      "failures": [],
+      "nativeTests": [
+        "test workflows::tests::review_unconfirmed_initial_claim_recovers_without_restarting_owner ... ok",
+        "test workflows::tests::review_unconfirmed_poll_claim_keeps_settlement_and_cursor_without_repeating_effect ... ok",
+        "test one_core_routes_two_chatgpt_accounts_and_restores_tasks_after_restart ... ok",
+        "test sqlite_writer_bindings_control_the_native_mcp_list_and_coverage ... ok",
+        "test review_native_legacy_admission_retires_confirmed_capacity_without_native_traffic ... ok",
+        "test native_mcp_full_git_and_cargo_acceptance ... ignored, explicit real-project MCP acceptance after the normal build gates",
+        "test native_mcp_measure_trivial_command ... ignored, explicit native benchmark after the functional acceptance gates",
+        "test native_mcp_observation_reports_actual_database_and_adapter_home_counts ... ok",
+        "test native_mcp_no_adapter_git_restart_replay_and_tree_cancellation ... ok"
+      ],
+      "executions": [
+        {
+          "elapsedMs": 206,
+          "executionId": "exec-ebf6ae74c4b17ddabfa29ac37104d7305210b366316dfd2c32728edec08c7fb9",
+          "kind": "exec",
+          "outputError": null,
+          "startedAt": "2026-12-11T07:25:24.574+00:00",
+          "state": "completed",
+          "stderrBytes": 0,
+          "stdoutBytes": 0,
+          "timeoutMs": 120000
+        },
+        {
+          "elapsedMs": 490615,
+          "executionId": "exec-b97ded836df12aa47d1fd04fc7097f0cf4b014654e32f95c3a075b5e40eb7d2c",
+          "kind": "exec",
+          "outputError": null,
+          "startedAt": "2026-12-11T07:25:26.603+00:00",
+          "state": "completed",
+          "stderrBytes": 18352,
+          "stdoutBytes": 138686,
+          "timeoutMs": 1800000
+        }
+      ]
+    },
+    "saveRunStatusCancel": true,
+    "realGitAndCargo": true,
+    "restartReusesExecution": true,
+    "markerCopiesAfterReplay": 1,
+    "sameSourceResumeReusesExecution": true,
+    "artifactReadAfterResume": true,
+    "detachedDescendantTerminationConfirmedByBirthIdentity": true,
+    "unrelatedProcessSurvivedCancellation": true,
+    "sessionBindings": 0,
+    "adapterHomeEntries": 0,
+    "integrationCallsFromFixture": {
+      "models": 0,
+      "gptadmin": 0
+    },
+    "countCaveat": "Session bindings and adapter-home entries are measured. Integration call counts follow from the unavailable adapter/no GPTAdmin relay configuration, not packet capture."
+  },
+  "nativeBenchmark": {
+    "adapterHomeEntries": 0,
+    "fixtureDerived": {
+      "externalServiceRequests": 0,
+      "gptadminCalls": 0,
+      "modelCalls": 0,
+      "modelTokens": 0
+    },
+    "measurementNotes": "Command is /usr/bin/true. The guest budget counter records wall elapsed guest replay time, not OS CPU time. metadataJournalJsonBytes measures only serialized metadata.journal, excluding remaining job state/results and process-store inputs, records, receipts and logs. Herder CPU excludes detached workers and compiler children; Herder RSS is its lifetime high-water mark, not total tree memory. Workflow wall includes 500ms status polling and the existing scheduler. Fixture-derived model/service counts describe unavailable Herder host integrations, not measured calls or packets.",
+    "networkPacketsMeasured": false,
+    "samples": [
+      {
+        "admissionToSpawnMs": 789,
+        "executionId": "exec-8a05cb0f7373165bc6b3628a6f7927cb8464bbc2a724360902d5631a38ba3e52",
+        "herderCpuSec": 0.23,
+        "herderPeakRssKiB": 46120,
+        "metadataJournalJsonBytes": 635,
+        "observedWorkflowWallMs": 3626,
+        "processDurationMs": 3,
+        "runId": "job-56012aa6e42b307a96b9b59418e9e7c54d67cdc06cb57ce64bc5a2049115796c",
+        "sample": 0,
+        "stdioMcpRequests": 6,
+        "typescriptGuestBudgetElapsedMs": 27
+      },
+      {
+        "admissionToSpawnMs": 111,
+        "executionId": "exec-68fba4be0b52bd96e81e9ded0b1d82ec6aa990b569a91eb5789f52a3bef1894c",
+        "herderCpuSec": 0.25,
+        "herderPeakRssKiB": 46436,
+        "metadataJournalJsonBytes": 635,
+        "observedWorkflowWallMs": 3249,
+        "processDurationMs": 3,
+        "runId": "job-482b9cb2123f4011f45246b28306bc9802f994bf692de2b19e15899804c1d9d4",
+        "sample": 1,
+        "stdioMcpRequests": 5,
+        "typescriptGuestBudgetElapsedMs": 33
+      },
+      {
+        "admissionToSpawnMs": 360,
+        "executionId": "exec-3cb520521c7da4df71c4b79fb951d3cfaf4739eb66d55187815c1ab0a96563ad",
+        "herderCpuSec": 0.25,
+        "herderPeakRssKiB": 46524,
+        "metadataJournalJsonBytes": 635,
+        "observedWorkflowWallMs": 3779,
+        "processDurationMs": 3,
+        "runId": "job-2a151062a358b171b8a0a548bde92463992ba14c7f0bef4b45563bb3bb382cda",
+        "sample": 2,
+        "stdioMcpRequests": 5,
+        "typescriptGuestBudgetElapsedMs": 27
+      },
+      {
+        "admissionToSpawnMs": 237,
+        "executionId": "exec-e4864bf7a17a7322b761518d4a8cb082b048f45c3f662852f630dc495958d332",
+        "herderCpuSec": 0.26,
+        "herderPeakRssKiB": 46796,
+        "metadataJournalJsonBytes": 635,
+        "observedWorkflowWallMs": 3171,
+        "processDurationMs": 3,
+        "runId": "job-5153b965ddcdf59c6d3b65aba19e9fdd039385df3e7a43c83ca141cd79f071ae",
+        "sample": 3,
+        "stdioMcpRequests": 5,
+        "typescriptGuestBudgetElapsedMs": 27
+      },
+      {
+        "admissionToSpawnMs": 826,
+        "executionId": "exec-425832e95164b15ca6bb24892d65ed0ba19dd4bc1473e228156cdcc221502dbe",
+        "herderCpuSec": 0.30000000000000004,
+        "herderPeakRssKiB": 46824,
+        "metadataJournalJsonBytes": 635,
+        "observedWorkflowWallMs": 4081,
+        "processDurationMs": 3,
+        "runId": "job-87c2940c23e9efa65f63666dbdcb1b44ad51c3d6d1eec937e6bddc8b1166e43a",
+        "sample": 4,
+        "stdioMcpRequests": 6,
+        "typescriptGuestBudgetElapsedMs": 21
+      }
+    ],
+    "sessionBindings": 0,
+    "sourceCommit": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2",
+    "log": "candidate-final-native-benchmark.log",
+    "logSha256": "f789cf3699d81776bd82d1a6086dd48fea004dfbbf6fee7ee8b6a6c6bc803a16",
+    "statistics": {
+      "admissionToSpawnMs": {
+        "min": 111,
+        "median": 360,
+        "max": 826
+      },
+      "observedWorkflowWallMs": {
+        "min": 3171,
+        "median": 3626,
+        "max": 4081
+      },
+      "processDurationMs": {
+        "min": 3,
+        "median": 3,
+        "max": 3
+      },
+      "typescriptGuestBudgetElapsedMs": {
+        "min": 21,
+        "median": 27,
+        "max": 33
+      },
+      "herderCpuSec": {
+        "min": 0.23,
+        "median": 0.25,
+        "max": 0.30000000000000004
+      },
+      "herderPeakRssKiB": {
+        "min": 46120,
+        "median": 46524,
+        "max": 46824
+      },
+      "metadataJournalJsonBytes": {
+        "min": 635,
+        "median": 635,
+        "max": 635
+      },
+      "stdioMcpRequests": {
+        "min": 5,
+        "median": 5,
+        "max": 6
+      }
+    },
+    "command": [
+      "/usr/bin/true"
+    ],
+    "comparisonComplete": false,
+    "aiSessionBaseline": null,
+    "workflowGptadminBaseline": null,
+    "baselineNote": "No comparable historical command measurements available. No model quota spent and no speedup claimed.",
+    "workerCpuMeasured": false,
+    "wholeTreeMemoryMeasured": false
+  },
+  "githubActions": {
+    "runUrl": "https://github.com/megamen32/agent-herder/actions/runs/48735808969",
+    "sourceCommit": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2",
+    "status": "completed: core and Linux/macOS routing passed; separate fake Codex recovery stand failed",
+    "priorReviewedSourceCommit": "1356894288157c7298e9a5c5cbfe6e7b4267d036",
+    "priorRunUrl": "https://github.com/megamen32/agent-herder/actions/runs/48730697535",
+    "priorCoreReleaseMcpDoor": "passed",
+    "priorLinuxRouting": "passed",
+    "priorMacosRouting": "passed",
+    "priorFakeCodexRecoveryStand": "failed with unchanged baseline signature: intent admitted, native turns interrupted/completed, same-owner crash reconciliation timeout",
+    "overallCiGreen": false,
+    "coreReleaseMcpDoor": "passed",
+    "linuxRouting": "passed",
+    "macosRouting": "passed",
+    "fakeCodexRecoveryStand": "failed",
+    "fakeCodexRecoveryJobId": 149815834620,
+    "failureSignature": [
+      "TimeoutError: Codex did not reconcile the crash turn with the same owner",
+      "RuntimeError: Codex did not reconcile the crash turn with the same owner; intent states=['admitted'], native turns=['interrupted', 'completed']"
+    ]
+  },
+  "publication": {
+    "pullRequest": "https://github.com/megamen32/agent-herder/pull/277",
+    "draft": false,
+    "sourceCommit": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2",
+    "mergeOrProductionDeploymentAuthorized": false,
+    "followupPublicationApproval": "Owner explicitly approved both complete files on 2026-12-11 after the disclosed automatic-review block; merge and production deployment remain excluded."
+  },
+  "historicalEvidence": {
+    "label": "Earlier checkpoints retained for provenance; not the current gate status",
+    "version": 5,
+    "gates": {
+      "clippyAllTargets": {
+        "exitCode": 0,
+        "warningsDenied": true,
+        "log": "clippy-umask-final.log"
+      },
+      "allTestTargetsBuild": {
+        "exitCode": 0,
+        "log": "test-build-merged-final.log"
+      },
+      "httpBinariesBuild": {
+        "exitCode": 0,
+        "log": "http-build-umask-final.log"
+      },
+      "workflowLifecycle": {
+        "passed": 25,
+        "failed": 0,
+        "log": "workflow-merge-inflight-green.log"
+      },
+      "legacyFixtureCompatibility": {
+        "passed": 76,
+        "failed": 0,
+        "existingIgnored": 1,
+        "log": "baseline-fixture-contracts-green.log"
+      },
+      "nativeRegressionTargets": {
+        "passed": 66,
+        "failed": 0,
+        "explicitAcceptanceOrBenchmarkIgnored": 2,
+        "log": "native-merged-final.log"
+      },
+      "supportedHostFullFeatureSuite": "pending",
+      "supportedHostFullMcpCargo": "pending: prior full run failed on three launcher fixtures; owner approved their publication and a fresh full run",
+      "independentImplementationAndIntegrationReview": "approved before final authorization follow-ups",
+      "workflowModule": {
+        "passed": 143,
+        "failed": 0,
+        "log": "workflow-access-core-green.log"
+      },
+      "supportedHostNativeAndCallbackTargets": {
+        "sourceCommit": "a1afecb1869475efaef2fe537867170d812435a3",
+        "passed": 67,
+        "failed": 0,
+        "explicitAcceptanceOrBenchmarkIgnored": 2,
+        "log": "candidate-security-and-fixtures.log"
+      },
+      "finalAuthorizationFollowupReview": "pending, including private creation-mask follow-up",
+      "launcherFixtureFollowups": "Reconstructed after scratch pruning; metadata/summary protocol probe passed; supported-host validation pending",
+      "githubPublishedCore": {
+        "sourceCommit": "5ace4b86a09584f81e48299b67eeed8eff2e8171",
+        "runUrl": "https://github.com/megamen32/agent-herder/actions/runs/48614193371",
+        "releaseBuild": true,
+        "libraryPassed": 882,
+        "libraryFailed": 0,
+        "libraryIgnored": 17,
+        "httpPassed": 18,
+        "externalMcpDoor": true,
+        "overallRun": "failure in separate Codex crash-recovery stand",
+        "linuxRouting": true,
+        "macosRouting": true
+      },
+      "nativePrivateCreationMask": {
+        "passed": 26,
+        "failed": 0,
+        "log": "native-umask-green.log"
+      },
+      "legacyProcessSupervisionAfterMask": {
+        "passed": 16,
+        "failed": 0,
+        "log": "process-supervision-umask.log"
+      },
+      "supportedHostPrivateMaskTargets": {
+        "sourceCommit": "5ace4b86a09584f81e48299b67eeed8eff2e8171",
+        "nativeIoPassed": 26,
+        "legacySupervisionPassed": 16,
+        "mcpPassed": 2,
+        "failed": 0,
+        "explicitAcceptanceOrBenchmarkIgnored": 2,
+        "log": "candidate-private-mask-mcp.log"
+      }
+    },
+    "mcpAcceptance": {
+      "saveRunStatusCancel": true,
+      "realGit": true,
+      "restartReusesExecution": true,
+      "markerCount": 1,
+      "observedSessionBindings": 0,
+      "observedAdapterHomeEntries": 0,
+      "unrelatedProcessSurvivedCancellation": true,
+      "fullCargoAcceptance": "failed on three launcher fixtures after all 882 library tests passed",
+      "latestFullProjectAttempt": {
+        "sourceCommit": "5ace4b86a09584f81e48299b67eeed8eff2e8171",
+        "gitExitCode": 0,
+        "cargoExitCode": 101,
+        "testThreads": 2,
+        "elapsedMs": 251631,
+        "timedOut": false,
+        "cancelled": false,
+        "truncated": false,
+        "libraryPassed": 882,
+        "libraryFailed": 0,
+        "libraryIgnored": 17,
+        "launcherPassed": 73,
+        "launcherFailed": 3,
+        "launcherIgnored": 11,
+        "observedSessionBindings": 0,
+        "observedAdapterHomeEntries": 0,
+        "fixtureDerivedModelCalls": 0,
+        "fixtureDerivedGptadminCalls": 0,
+        "log": "candidate-private-mask-full-mcp-t2.log"
+      },
+      "serialHarnessAttempt": {
+        "status": "aborted",
+        "cause": "An existing subprocess fixture waits for an exact READY line; single-thread libtest prefixes that line and prevents the handshake.",
+        "workflowCancelConfirmed": false,
+        "cleanup": "The known outer task was cancelled, then only its birth-identity-verified private systemd execution unit was stopped. The unit was inactive, MainPID was zero and its cgroup had no remaining processes.",
+        "countedAsPassingFullAcceptance": false
+      }
+    },
+    "nativeBenchmark": {
+      "command": [
+        "/usr/bin/true"
+      ],
+      "samples": [
+        {
+          "admissionToSpawnMs": 554,
+          "herderCpuSec": 0.13,
+          "herderPeakRssKiB": 43956,
+          "observedWorkflowWallMs": 3461,
+          "processDurationMs": 203,
+          "sample": 0,
+          "stdioMcpRequests": 6,
+          "typescriptGuestBudgetElapsedMs": 11,
+          "metadataJournalJsonBytes": 612
+        },
+        {
+          "admissionToSpawnMs": 995,
+          "herderCpuSec": 0.12000000000000002,
+          "herderPeakRssKiB": 44152,
+          "observedWorkflowWallMs": 3554,
+          "processDurationMs": 1,
+          "sample": 1,
+          "stdioMcpRequests": 6,
+          "typescriptGuestBudgetElapsedMs": 8,
+          "metadataJournalJsonBytes": 612
+        },
+        {
+          "admissionToSpawnMs": 610,
+          "herderCpuSec": 0.13999999999999996,
+          "herderPeakRssKiB": 44444,
+          "observedWorkflowWallMs": 3430,
+          "processDurationMs": 1,
+          "sample": 2,
+          "stdioMcpRequests": 6,
+          "typescriptGuestBudgetElapsedMs": 11,
+          "metadataJournalJsonBytes": 612
+        },
+        {
+          "admissionToSpawnMs": 31,
+          "herderCpuSec": 0.20000000000000007,
+          "herderPeakRssKiB": 44588,
+          "observedWorkflowWallMs": 3147,
+          "processDurationMs": 1,
+          "sample": 3,
+          "stdioMcpRequests": 5,
+          "typescriptGuestBudgetElapsedMs": 9,
+          "metadataJournalJsonBytes": 612
+        },
+        {
+          "admissionToSpawnMs": 297,
+          "herderCpuSec": 0.13,
+          "herderPeakRssKiB": 44652,
+          "observedWorkflowWallMs": 2679,
+          "processDurationMs": 1,
+          "sample": 4,
+          "stdioMcpRequests": 5,
+          "typescriptGuestBudgetElapsedMs": 11,
+          "metadataJournalJsonBytes": 612
+        }
+      ],
+      "fixtureDerived": {
+        "modelCalls": 0,
+        "modelTokens": 0,
+        "gptadminCalls": 0,
+        "externalServiceRequests": 0
+      },
+      "observedSessionBindings": 0,
+      "networkPacketsMeasured": false,
+      "workerCpuMeasured": false,
+      "wholeTreeMemoryMeasured": false,
+      "measurementNotes": "Herder CPU and RSS describe the server process only. RSS is its lifetime high-water mark. Workflow wall includes scheduler and 500ms status polling. The TypeScript guest budget is elapsed time, not OS CPU. Journal bytes cover only serialized metadata.journal, excluding other registry fields and process artifacts. Integration counts follow from the fixture with no AI adapter or GPTAdmin relay, not packet capture.",
+      "comparisonComplete": false,
+      "aiSessionBaseline": null,
+      "workflowGptadminBaseline": null,
+      "baselineNote": "No comparable historical command measurements were available for this task. No model quota was spent to manufacture a baseline and no speedup is claimed."
+    },
+    "revisionedIntegration": {
+      "commit": "2cd7e06993223d1d757c4c36825406fd475698a6",
+      "log": "candidate-main-integration-green.log",
+      "workflowTests": 173,
+      "nativeWorkflowTests": 11,
+      "normalMcpTests": 2,
+      "clippyExitCode": 0,
+      "herderBinsExitCode": 0,
+      "httpBinsExitCode": 0,
+      "httpTestsExitCode": 0,
+      "ci": "https://github.com/megamen32/agent-herder/actions/runs/48719502072",
+      "ciRecoveryStand": "baseline failure; overall CI is not green"
+    },
+    "remainingRecoveryRegression": {
+      "test": "native_opencode_owner_discovers_and_recovers_an_unregistered_session_once",
+      "reproducedIsolatedHome": true,
+      "networkTrace": "candidate-opencode-network.trace",
+      "fileTrace": "candidate-opencode-files.trace",
+      "observation": "first activated scan gets gate EAGAIN and consumes 30-second cooldown without listing",
+      "pureDecisionRedPending": false,
+      "redCommit": "df901895b6b617314f792d10ec167f63ee2f196d",
+      "pureDecisionRed": "30-second observed interval instead of zero delay to the next normal driver tick",
+      "redLog": "candidate-recovery-cooldown-red.log",
+      "greenPending": true,
+      "supersededBy": "Fixed in d080b0e0; unchanged native OpenCode discovery/restart integration test passes in the full b0dc812a suite."
+    },
+    "legacyNamedStepOrder": {
+      "red": "actual prelude reversed legacy MCP step keys compared to main",
+      "nodeGreen": true,
+      "rustGreenPending": false,
+      "rustGreenCommit": "df901895b6b617314f792d10ec167f63ee2f196d"
+    },
+    "sameSourceResumeMarker": {
+      "realMcpTestAdded": true,
+      "greenPending": false,
+      "greenCommit": "df901895b6b617314f792d10ec167f63ee2f196d",
+      "executionIdentityUnchanged": true,
+      "markerCopies": 1,
+      "sessionBindings": 0,
+      "adapterHomeEntries": 0,
+      "artifactRead": true
+    }
+  },
+  "baselineComparison": {
+    "initialBaseLocal": {
+      "passed": 843,
+      "failed": 10,
+      "ignored": 17
+    },
+    "initialCandidateLocalMcpCargo": {
+      "gitExitCode": 0,
+      "cargoExitCode": 101,
+      "libraryPassed": 852,
+      "libraryFailed": 11,
+      "libraryIgnored": 17,
+      "commonFailures": 10,
+      "extraFailure": "Documented load-sensitive Codex receipt timeout; isolated rerun passed."
+    },
+    "initialBaseSupportedHost": {
+      "passed": 853,
+      "failed": 0,
+      "ignored": 17
+    },
+    "currentBaseSupportedHost": {
+      "commit": "951eca507d0a6eafcba4779e795eb087cdec48ac",
+      "libraryPassed": 869,
+      "libraryFailed": 0,
+      "libraryIgnored": 17,
+      "allTargetsPassed": 1185,
+      "allTargetsFailed": 14,
+      "allTargetsIgnored": 38
+    },
+    "interpretation": "Baseline comparison does not replace the required passing full feature suite. Existing stale fixture expectations are corrected without changing their production contracts.",
+    "githubCodexRecovery": {
+      "baselineCommit": "951eca507d0a6eafcba4779e795eb087cdec48ac",
+      "baselineRunUrl": "https://github.com/megamen32/agent-herder/actions/runs/48595143319",
+      "featureRunUrl": "https://github.com/megamen32/agent-herder/actions/runs/48607135569",
+      "sameFailure": "Codex crash-recovery timeout: admitted intent, interrupted/completed native turns",
+      "interpretation": "Both exact runs exhibit this failure; the complete feature CI is not green.",
+      "latestFeatureRunUrl": "https://github.com/megamen32/agent-herder/actions/runs/48614193371"
+    },
+    "publishedSupportedHostMcpCargo": {
+      "sourceCommit": "a1afecb1869475efaef2fe537867170d812435a3",
+      "gitExitCode": 0,
+      "cargoExitCode": 101,
+      "cargoTimedOut": false,
+      "cargoCancelled": false,
+      "cargoTruncated": false,
+      "elapsedMs": 185218,
+      "libraryPassed": 878,
+      "libraryFailed": 4,
+      "libraryIgnored": 17,
+      "observedSessionBindings": 0,
+      "observedAdapterHomeEntries": 0,
+      "fixtureDerivedModelCalls": 0,
+      "fixtureDerivedGptadminCalls": 0,
+      "failures": [
+        "concurrent_writers_observe_a_single_holder",
+        "owner_disarm_prefers_narrow_scopes_and_matches_possible_works_by_realpath",
+        "owner_disarm_reads_v1_and_fails_closed_except_for_absence",
+        "recovery_handoff_rereads_owner_disarm_in_native_permit"
+      ],
+      "log": "candidate-a1-full-mcp.log"
+    }
+  },
+  "logSha256": {
+    "clippy-merged-final.log": "61e5881400090e6e52ba70c0a4e25af22f79a38fc8ef1d51c8d1a08892ff808b",
+    "test-build-merged-final.log": "15d61857cf4cb7eb18e3aeb9641933b17c1adb2ee652b0563481096da8517f60",
+    "http-build-merged-final.log": "1878070ff21e45ab2d9aae67f2bde68496ade37c8614d9d61cec1087a40ce3dd",
+    "native-merged-final.log": "3ec85fe87b705b15a62fa99f88c801a39ed9d09d0de7b7d0596901ca68e26637",
+    "workflow-merge-inflight-red.log": "b7e39d32dda5200b50e9e1f7519f5d7302e41d7cbf74bf53980a4710364efc35",
+    "workflow-merge-inflight-green.log": "d92af6172ebda762165381f75767b1c3ad09fa1791a300966f1928057e6c0270",
+    "baseline-fixture-contracts-green.log": "e34e1319ebf2820d872639c9fd249e21586237490779d1b5fea8988020e7efee",
+    "workflow-native-mcp-observation-red.log": "9b1cb18a587d2deae008108bbfbb3b809b894122efafd2a48b6dd7b721e779b2",
+    "workflow-native-mcp-observation-green.log": "94f59a20f4d4f4a099fcfef77e92b3ed64013a3be51852e1e02651d5c478ede8",
+    "workflow-shared-owner-red.log": "e49e1f18a39947d26fa95ab889eec543ced8b96054fee0c5a1bc43efb4c735a2",
+    "workflow-shared-owner-green.log": "895fd839eef49cfeeb60bdbb354dac9aac05a6c4a17257b3943941574dbf05f4",
+    "workflow-job-alias-red.log": "8b365897c614b156a8eea10a8a30ea63aa4fe2aae870d39e8c82cafd4133890f",
+    "workflow-job-alias-green.log": "3723dff39f1a64fb5e5bac8fa296b3de143be44d2c5998b58b443adaa4267a8f",
+    "workflow-access-core-red.log": "ea9f6ec4e791969566d71a37322a5d47cfe6b59141813eaa40cc538d4e5ce9ab",
+    "workflow-access-core-green.log": "ea7edf29b43739471b89ee389879083d843bbaadfadc47092b6d5a55b8b20752",
+    "clippy-access-core-final.log": "6695f9e37718b405d2ffeab38a646a3b7e2dae5cb846a4fd478af506cf3a31f0",
+    "http-build-access-core-final.log": "3042ad69d833f45f04c04ec6c414124a25d902dd1335438c768b087a074eb8b6",
+    "native-fixture-final-green.log": "5bbe2cfddc7336c99c87bc22645fedfcc7f5f95c96c8fc8ad281e98c8ac81a05",
+    "codex-fixture-final-green.log": "47e43732e9f799ea1c6f813c69b1a3b811915940d7bd3c28df04f7cadeab56e6",
+    "candidate-security-and-fixtures.log": "51d9e78df7a193bb850b4e4de09defb1cbc33a89f4effb4be768a51c6fc12db6",
+    "candidate-a1-full-mcp.log": "c26ecff89abfb6c6a3bf569f2f5e2509da1176883903294f7c6ffe456a1ba4f4",
+    "native-umask-red.log": "28f12fb5f65823d35b8e5586d91849fa92c63b5ee15fbf01dde95c8a0b62b44e",
+    "native-umask-green.log": "246cbb48faea2f2b7018021a07686ab813d0d892e82c046d2359ee5b5c08a85e",
+    "process-supervision-umask.log": "6071dd0ad15cc68b6b9abbfb9c0cd2c338512f362ec586fc34d8a52c3a6dee97",
+    "clippy-umask-final.log": "1742b0e9732ab59a05e1247e95baecc6152fe4383756b098a02d25a437037ce5",
+    "http-build-umask-final.log": "e3f5ab38b3e4d9897c18bcb61a4c7015ea72be4a99d510beea101f93865d8592",
+    "candidate-private-mask-full-mcp-t2.log": "f7d20c671954d43bf7a33302ea4a6c8348000241442fc7c9a1e0749a1675e536",
+    "candidate-review-red.log": "e2968eebd1db60cc96da6b4b224ea11b75d7cd4be471d2709f109718d46ad7bd",
+    "candidate-review-green1.log": "f5e0baaf38f426f1e2047d7d0bb6b25a3f3384e782d595826c7350e1b607d881",
+    "candidate-review-red2.log": "3207ca88981fda82d110b6351639c3b510346406c3b08159704cb74f5431add0",
+    "candidate-review-green2.log": "eae74dcc9fc6cd763d9bf277dd8fc7af369b06bf5ab6568b9f84bb2645ef4f07",
+    "candidate-reviewed-final-gates-and-mcp.log": "183cbb61b341c7e58f80b78c64477ed453c159e6ce16265c06c77348a20e4433",
+    "candidate-final-regression-red.log": "594693c4c5510de14b5a10e03c3ef0af40eeba897b438ae509e5f9785bd2ebb0",
+    "candidate-claim-sync-red.log": "570c1211ac2fdafd295b4b0bdcab32ac72e3fc009b22f8915bbee710d93423a3",
+    "candidate-claim-recovery-green.log": "df1796ec8dbb6ffe9d958e9f7aea707ef0dc6a411a65e30e146ff8732f35fcc2",
+    "candidate-claim-final-gates-and-mcp.log": "aff1219ef2125b96de76694cb612c1f9c59690fd676b453b6c1aba7bec21c126",
+    "candidate-final-native-benchmark.log": "f789cf3699d81776bd82d1a6086dd48fea004dfbbf6fee7ee8b6a6c6bc803a16"
+  },
+  "latestMainObserved": "bd4093c1b68eb8a40fcbb12291088927e407adfb"
+}

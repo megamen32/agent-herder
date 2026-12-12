@@ -418,6 +418,55 @@ impl CodexReader {
         thread["turns"] = Value::Array(oldest_first(data));
         Ok(thread)
     }
+
+    /// Optional index evidence gets one bounded RPC on the existing connection.
+    /// Reopen, status reads and retries belong to mandatory reads, not enrichment.
+    pub fn read_index_observation_before(
+        &mut self,
+        thread_id: &str,
+        deadline: Instant,
+    ) -> Result<Value, CodexReadError> {
+        if self.shared_connection_closed() {
+            return Err(CodexReadError::Rpc(RpcError::NotRunning));
+        }
+        let timeout = self.timeout;
+        index_turn_summary(
+            thread_id,
+            deadline,
+            Instant::now,
+            |method, params, remaining| {
+                self.connection
+                    .request(method, params, remaining.min(timeout))
+                    .map_err(CodexReadError::from)
+            },
+        )
+    }
+}
+
+fn index_turn_summary(
+    thread_id: &str,
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+    mut request: impl FnMut(&str, Value, Duration) -> Result<Value, CodexReadError>,
+) -> Result<Value, CodexReadError> {
+    let remaining = deadline
+        .checked_duration_since(now())
+        .filter(|value| !value.is_zero())
+        .ok_or(CodexReadError::ReceiptDeadline)?;
+    let turns = request(
+        "thread/turns/list",
+        json!({
+            "threadId":thread_id,"cursor":null,"limit":100,"sortDirection":"desc","itemsView":"summary"
+        }),
+        remaining,
+    )?;
+    if now() >= deadline {
+        return Err(CodexReadError::ReceiptDeadline);
+    }
+    let data = turns["data"].as_array().ok_or_else(|| {
+        CodexReadError::InvalidThreadList("thread/turns/list omitted data".into())
+    })?;
+    Ok(json!({"id":thread_id,"turns":oldest_first(data)}))
 }
 
 /// `thread/turns/list` pages newest first; a thread reads oldest first.
@@ -773,6 +822,63 @@ for line in sys.stdin:
             .map(|turn| turn["id"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(ids, ["old", "mid", "new"]);
+    }
+
+    #[test]
+    fn optional_index_summary_is_one_rpc_with_an_absolute_budget_and_no_late_result() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(250);
+        let clock = std::cell::Cell::new(start);
+        let calls = std::cell::Cell::new(0);
+        let result = index_turn_summary(
+            "thread",
+            deadline,
+            || clock.get(),
+            |method, params, timeout| {
+                calls.set(calls.get() + 1);
+                assert_eq!(method, "thread/turns/list");
+                assert_eq!(params["threadId"], "thread");
+                assert_eq!(params["itemsView"], "summary");
+                assert_eq!(timeout, Duration::from_millis(250));
+                clock.set(start + Duration::from_millis(249));
+                Ok(json!({"data":[{"id":"new"},{"id":"old"}]}))
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(result["turns"], json!([{"id":"old"},{"id":"new"}]));
+        assert!(matches!(
+            index_turn_summary(
+                "thread",
+                deadline,
+                || deadline,
+                |_, _, _| panic!("expired observation cannot issue RPC")
+            ),
+            Err(CodexReadError::ReceiptDeadline)
+        ));
+        clock.set(start);
+        let late = index_turn_summary(
+            "thread",
+            deadline,
+            || clock.get(),
+            |_, _, _| {
+                clock.set(deadline);
+                Ok(json!({"data":[]}))
+            },
+        );
+        assert!(matches!(late, Err(CodexReadError::ReceiptDeadline)));
+        let failed_calls = std::cell::Cell::new(0);
+        let failed = index_turn_summary(
+            "thread",
+            deadline,
+            || start,
+            |_, _, _| {
+                failed_calls.set(failed_calls.get() + 1);
+                Err(CodexReadError::Rpc(RpcError::NotRunning))
+            },
+        );
+        assert!(failed.is_err());
+        assert_eq!(failed_calls.get(), 1, "optional metadata is never retried");
     }
 
     use super::*;

@@ -1,5 +1,6 @@
-//! Parent callbacks typed into a claude.ai chat that is open in the owner's
-//! own browser, driven through a bezbrowser MCP server.
+//! Parent callbacks sent to their exact claude.ai cloud session through the
+//! noninteractive Claude CLI. A configured browser route is only a fallback
+//! for that exact session.
 //!
 //! The module is split the functional way: everything that decides *what* to
 //! do (route lookup, tab choice, composer state, the key sequence, response
@@ -32,11 +33,10 @@
 //! authenticates itself, so Herder holds no browser credential at all.
 //!
 //! A route key may be an exact claude.ai cloud session or a stable project
-//! name. For a project route, Herder finds an open project tab whose URL
-//! contains the calling session id, then caches session-to-project beside its
-//! dedicated tab state. It only inspects that tab: delivery still uses the
-//! inactive tab Herder created and remembered. `"*"` is the final fallback.
-//! Without a match or `"*"`, delivery fails instead of reaching another chat.
+//! name. For a project route, Herder discovers an open project tab whose URL
+//! contains the exact calling session ID and caches that session-to-project
+//! binding beside its dedicated tab state. Browser fallback only accepts an
+//! exact route or that validated binding. A legacy `"*"` route is ignored.
 use super::claude_web_parent::{ClaudeCliCloudSessionSender, ClaudeWebParent, CloudSessionSender};
 use super::completion::ParentSinkError;
 use serde::{Deserialize, Serialize};
@@ -44,13 +44,14 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
 pub const CONFIG_ENV: &str = "HERDER_BROWSER_CHAT_CONFIG";
 const WILDCARD: &str = "*";
-const CLAIM_TTL_MS: u64 = 120_000;
+static WILDCARD_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
+const CLAIM_TTL_MS: u64 = 6 * 60 * 60 * 1_000;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const SENT_POLLS: usize = 10;
 const SENT_POLL_INTERVAL: Duration = Duration::from_millis(300);
@@ -178,11 +179,11 @@ pub fn route_for<'a>(
     routes: &'a BTreeMap<String, ChatRoute>,
     session: &str,
 ) -> Option<&'a ChatRoute> {
-    routes.get(session).or_else(|| routes.get(WILDCARD))
+    routes.get(session)
 }
 
 /// Resolve an exact session, a remembered project, or the one project whose
-/// open tab URL contains the session. `*` is deliberately the last fallback.
+/// open tab URL contains the session. Wildcard routes are never candidates.
 pub fn project_route_for<'a>(
     routes: &'a BTreeMap<String, ChatRoute>,
     session: &str,
@@ -195,6 +196,14 @@ pub fn project_route_for<'a>(
     if let Some((key, route)) = remembered.and_then(|key| routes.get_key_value(key)) {
         return Ok(Some((key, route)));
     }
+    discover_project_route(routes, session, tabs)
+}
+
+fn discover_project_route<'a>(
+    routes: &'a BTreeMap<String, ChatRoute>,
+    session: &str,
+    tabs: &BTreeMap<String, Value>,
+) -> Result<Option<(&'a str, &'a ChatRoute)>, &'static str> {
     let matches = routes
         .iter()
         .filter(|(key, route)| key.as_str() != WILDCARD && route.project)
@@ -208,9 +217,7 @@ pub fn project_route_for<'a>(
         })
         .collect::<Vec<_>>();
     match matches.as_slice() {
-        [] => Ok(routes
-            .get_key_value(WILDCARD)
-            .map(|(key, route)| (key.as_str(), route))),
+        [] => Ok(None),
         [(key, route)] => Ok(Some((key.as_str(), *route))),
         _ => Err("browser_chat_ambiguous_route"),
     }
@@ -260,24 +267,71 @@ fn composer_label_selector(label: &str) -> String {
 /// the route's chat. The owner's tabs are never chosen, even when they show
 /// the same chat, and a tab cannot be told apart by its URL: claude.ai
 /// rewrites every project URL to the last opened thread.
-pub fn dedicated_tab(tabs: &Value, route: &ChatRoute, remembered: Option<u64>) -> Option<u64> {
-    let remembered = remembered?;
-    tabs["tabs"]
+#[derive(Debug, PartialEq, Eq)]
+pub enum TabDecision {
+    UseTab(u64),
+    ReclaimTab(u64),
+    CreateTab,
+    Ambiguous(Vec<u64>),
+}
+
+pub fn dedicated_tab(tabs: &Value, route: &ChatRoute, remembered: Option<u64>) -> TabDecision {
+    let owner = tab_owner(route);
+    let matching = tabs["tabs"]
         .as_array()
         .into_iter()
         .flatten()
-        .any(|tab| {
-            tab["tabId"].as_u64().or_else(|| tab["id"].as_u64()) == Some(remembered)
-                && tab["url"]
-                    .as_str()
-                    .is_some_and(|url| url.starts_with(&route.url_prefix))
+        .filter(|tab| {
+            tab["url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with(&route.url_prefix))
         })
-        .then_some(remembered)
+        .collect::<Vec<_>>();
+    let id = |tab: &Value| tab["tabId"].as_u64().or_else(|| tab["id"].as_u64());
+    if let Some(tab) = matching
+        .iter()
+        .find(|tab| id(tab) == remembered && remembered.is_some())
+    {
+        let label = tab["owner"].as_str().filter(|owner| !owner.is_empty());
+        if label == Some(owner.as_str())
+            || (label.is_none() && !tab["leased"].as_bool().unwrap_or(false))
+        {
+            return TabDecision::UseTab(remembered.unwrap());
+        }
+    }
+    let mut candidates = matching
+        .iter()
+        .filter(|tab| tab["owner"].as_str() == Some(owner.as_str()))
+        .filter_map(|tab| id(tab))
+        .collect::<Vec<_>>();
+    candidates.sort_unstable();
+    candidates.dedup();
+    match candidates.as_slice() {
+        [] => TabDecision::CreateTab,
+        [id] => TabDecision::ReclaimTab(*id),
+        _ => TabDecision::Ambiguous(candidates),
+    }
 }
 
 /// Key of a route's dedicated tab in the tab memory.
 pub fn tab_key(route: &ChatRoute) -> String {
     format!("{} {}", route.browser_id, route.url_prefix)
+}
+
+pub fn tab_owner(route: &ChatRoute) -> String {
+    format!("herder:browser-chat:{}", tab_key(route))
+}
+
+fn pick_ambiguous(candidates: &[u64]) -> Option<u64> {
+    candidates.iter().copied().min()
+}
+
+fn existing_lease_id<'a>(tabs: &'a Value, tab_id: u64, owner: &str) -> Option<&'a str> {
+    tabs["leases"].as_array()?.iter().find(|lease| {
+        lease["tabId"].as_u64() == Some(tab_id) && lease["owner"].as_str() == Some(owner)
+    })?["leaseId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
 }
 
 pub fn lease_from_claim(
@@ -477,7 +531,7 @@ pub fn deliver(
         Err((tab, error)) => return (tab, Err(before_send(error))),
     };
     let outcome = attempt(mcp, &lease, &selector, message, pause);
-    let _ = mcp.call("browser_tab_release", lease_args(&lease));
+    // shortcut: renew on sends only, add a periodic renewal when the sender has a lifecycle loop.
     (
         Some(lease.tab_id),
         outcome.map(|()| receipt(session, &lease)),
@@ -510,30 +564,38 @@ fn open_own_tab(
             json!({"action": "list", "browserId": route.browser_id}),
         )
         .map_err(|error| (remembered, error))?;
-    if let Some(tab_id) = dedicated_tab(&tabs, route, remembered) {
+    let decision = dedicated_tab(&tabs, route, remembered);
+    let chosen = match decision {
+        TabDecision::UseTab(id) | TabDecision::ReclaimTab(id) => Some(id),
+        TabDecision::Ambiguous(ids) => {
+            eprintln!("herder: multiple owned browser chat tabs {ids:?}; using lowest id");
+            pick_ambiguous(&ids)
+        }
+        TabDecision::CreateTab => None,
+    };
+    if let Some(tab_id) = chosen {
+        let owner = tab_owner(route);
+        let mut args = json!({"browserId": route.browser_id, "tabId": tab_id,
+                       "owner": owner, "ttlMs": CLAIM_TTL_MS});
+        if let Some(lease_id) = existing_lease_id(&tabs, tab_id, &owner) {
+            args["leaseId"] = json!(lease_id);
+        }
         let claim = mcp
-            .call(
-                "browser_tab_claim",
-                json!({"browserId": route.browser_id, "tabId": tab_id,
-                       "owner": "herder-callback", "ttlMs": CLAIM_TTL_MS}),
-            )
+            .call("browser_tab_claim", args)
             .map_err(|error| (Some(tab_id), error))?;
         let lease = lease_from_claim(&claim, &route.browser_id, tab_id)
             .map_err(|error| (Some(tab_id), error))?;
         // Chrome may have discarded or be reloading a background tab.
         return match wait_for_composer(mcp, &lease, selector, pause) {
             Ok(()) => Ok(lease),
-            Err(error) => {
-                let _ = mcp.call("browser_tab_release", lease_args(&lease));
-                Err((Some(tab_id), error))
-            }
+            Err(error) => Err((Some(tab_id), error)),
         };
     }
     let created = mcp
         .call(
             "browser_tabs",
             json!({"action": "create", "browserId": route.browser_id, "url": route.url_prefix,
-                   "active": false, "owner": "herder-callback", "ttlMs": CLAIM_TTL_MS}),
+                   "active": false, "owner": tab_owner(route), "ttlMs": CLAIM_TTL_MS}),
         )
         .map_err(|error| (None, error))?;
     let lease = created_lease(&created, &route.browser_id).ok_or((
@@ -542,10 +604,7 @@ fn open_own_tab(
     ))?;
     match wait_for_composer(mcp, &lease, selector, pause) {
         Ok(()) => Ok(lease),
-        Err(error) => {
-            let _ = mcp.call("browser_tab_release", lease_args(&lease));
-            Err((Some(lease.tab_id), error))
-        }
+        Err(error) => Err((Some(lease.tab_id), error)),
     }
 }
 
@@ -793,6 +852,13 @@ impl BrowserMcp for AnyBrowserMcp {
 }
 
 pub fn transport(config: BrowserChatConfig) -> BrowserChatSender<AnyBrowserMcp> {
+    let mut routes = config.routes;
+    if routes.remove(WILDCARD).is_some() && !WILDCARD_WARNING_EMITTED.swap(true, Ordering::Relaxed)
+    {
+        eprintln!(
+            "herder: browser chat wildcard route is deprecated and ignored; configure an exact session or project route"
+        );
+    }
     let tab_file = config.tab_state_file.clone();
     let mcp = match (config.stdio_command, config.endpoint, config.token_file) {
         (Some(command), _, _) => AnyBrowserMcp::Stdio(StdioBrowserMcp {
@@ -807,7 +873,7 @@ pub fn transport(config: BrowserChatConfig) -> BrowserChatSender<AnyBrowserMcp> 
     };
     BrowserChatSender {
         mcp,
-        routes: config.routes,
+        routes,
         tab_file,
     }
 }
@@ -819,15 +885,62 @@ pub struct BrowserChatSender<M> {
     pub tab_file: Option<PathBuf>,
 }
 
-/// The tab memory file: route key to tab id. Unreadable means empty.
-pub fn parse_tab_memory(raw: &str) -> BTreeMap<String, u64> {
-    serde_json::from_str(raw).unwrap_or_default()
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabMemory {
+    tab_id: u64,
+    owner: String,
+    browser_id: String,
 }
 
-fn read_tab_memory(path: &Path) -> BTreeMap<String, u64> {
-    std::fs::read_to_string(path)
-        .map(|raw| parse_tab_memory(&raw))
-        .unwrap_or_default()
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredTab {
+    Legacy(u64),
+    Record(TabMemory),
+}
+
+pub fn parse_tab_memory(raw: &str) -> Result<BTreeMap<String, TabMemory>, serde_json::Error> {
+    let entries: BTreeMap<String, StoredTab> = serde_json::from_str(raw)?;
+    Ok(entries
+        .into_iter()
+        .map(|(key, tab)| {
+            let tab = match tab {
+                StoredTab::Legacy(tab_id) => TabMemory {
+                    tab_id,
+                    owner: String::new(),
+                    browser_id: String::new(),
+                },
+                StoredTab::Record(tab) => tab,
+            };
+            (key, tab)
+        })
+        .collect())
+}
+
+fn read_tab_memory(path: &Path) -> BTreeMap<String, TabMemory> {
+    let result = std::fs::read_to_string(path)
+        .map_err(|error| error.to_string())
+        .and_then(|raw| parse_tab_memory(&raw).map_err(|error| error.to_string()));
+    match result {
+        Ok(memory) => memory,
+        Err(_) if !path.exists() => BTreeMap::new(),
+        Err(error) => {
+            eprintln!(
+                "herder: browser chat tab memory {} unreadable: {error}",
+                path.display()
+            );
+            let mut bad = path.as_os_str().to_owned();
+            bad.push(".bad");
+            if let Err(error) = std::fs::copy(path, PathBuf::from(bad)) {
+                eprintln!(
+                    "herder: browser chat tab memory {} backup failed: {error}",
+                    path.display()
+                );
+            }
+            BTreeMap::new()
+        }
+    }
 }
 
 fn tab_memory_lock_path(path: &Path) -> PathBuf {
@@ -838,7 +951,7 @@ fn tab_memory_lock_path(path: &Path) -> PathBuf {
 
 fn with_tab_memory_lock<T>(
     path: &Path,
-    update: impl FnOnce(&mut BTreeMap<String, u64>) -> T,
+    update: impl FnOnce(&mut BTreeMap<String, TabMemory>) -> T,
 ) -> Option<T> {
     let lock_path = tab_memory_lock_path(path);
     let _guard = match crate::process::storage::lock(&lock_path, true) {
@@ -858,7 +971,23 @@ fn with_tab_memory_lock<T>(
 
 static TAB_WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-fn write_tab_memory(path: &Path, memory: &BTreeMap<String, u64>) {
+fn write_tab_memory(path: &Path, memory: &BTreeMap<String, TabMemory>) {
+    if path.exists()
+        && std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| parse_tab_memory(&raw).ok())
+            .is_none()
+    {
+        let mut bad = path.as_os_str().to_owned();
+        bad.push(".bad");
+        if let Err(error) = std::fs::copy(path, PathBuf::from(bad)) {
+            eprintln!(
+                "herder: browser chat tab memory {} not saved: backup failed: {error}",
+                path.display()
+            );
+            return;
+        }
+    }
     let staged = path.with_extension(format!(
         "{}.{}.{}.tmp",
         path.extension()
@@ -879,14 +1008,32 @@ fn write_tab_memory(path: &Path, memory: &BTreeMap<String, u64>) {
     }
 }
 
-fn remembered_tab(path: &Path, key: &str) -> Option<u64> {
-    with_tab_memory_lock(path, |memory| memory.get(key).copied()).flatten()
+fn remembered_tab(path: &Path, key: &str, route: &ChatRoute) -> Option<u64> {
+    with_tab_memory_lock(path, |memory| {
+        memory
+            .get(key)
+            .filter(|tab| memory_matches_route(tab, route))
+            .map(|tab| tab.tab_id)
+    })
+    .flatten()
 }
 
-fn remember_tab(path: &Path, key: String, tab: Option<u64>) {
+fn memory_matches_route(entry: &TabMemory, route: &ChatRoute) -> bool {
+    (entry.browser_id.is_empty() || entry.browser_id == route.browser_id)
+        && (entry.owner.is_empty() || entry.owner == tab_owner(route))
+}
+
+fn remember_tab(path: &Path, key: String, route: &ChatRoute, tab: Option<u64>) {
     let _ = with_tab_memory_lock(path, |memory| {
         match tab {
-            Some(tab) => memory.insert(key, tab),
+            Some(tab_id) => memory.insert(
+                key,
+                TabMemory {
+                    tab_id,
+                    owner: tab_owner(route),
+                    browser_id: route.browser_id.clone(),
+                },
+            ),
             None => memory.remove(&key),
         };
         write_tab_memory(path, memory);
@@ -900,25 +1047,47 @@ struct RouteBinding {
     url_prefix: String,
 }
 
-fn read_route_memory(path: &Path) -> BTreeMap<String, RouteBinding> {
-    std::fs::read_to_string(route_memory_path(path))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+fn configured_route<'a>(
+    routes: &'a BTreeMap<String, ChatRoute>,
+    session: &str,
+    binding: Option<&RouteBinding>,
+) -> Option<(&'a str, &'a ChatRoute)> {
+    let exact = routes
+        .get_key_value(session)
+        .filter(|(key, _)| key.as_str() != WILDCARD);
+    exact
+        .or_else(|| {
+            let binding = binding.filter(|binding| binding.route != WILDCARD)?;
+            routes.get_key_value(&binding.route).filter(|(_, route)| {
+                route.project
+                    && route.browser_id == binding.browser_id
+                    && route.url_prefix == binding.url_prefix
+            })
+        })
+        .map(|(key, route)| (key.as_str(), route))
+}
+
+fn has_discoverable_project_route(routes: &BTreeMap<String, ChatRoute>) -> bool {
+    routes
+        .iter()
+        .any(|(key, route)| key.as_str() != WILDCARD && route.project)
 }
 
 fn remembered_route(path: &Path, session: &str) -> Option<RouteBinding> {
-    read_route_memory(path).get(session).cloned()
+    read_route_memory_from(&route_memory_path(path)).remove(session)
 }
 
-fn remember_route(path: &Path, session: &str, key: &str, route: &ChatRoute) {
+fn remember_route(
+    path: &Path,
+    session: &str,
+    key: &str,
+    route: &ChatRoute,
+) -> Result<(), ParentSinkError> {
     let path = route_memory_path(path);
     let Ok(Some(_guard)) = crate::process::storage::lock(&tab_memory_lock_path(&path), true) else {
-        eprintln!(
-            "herder: browser chat route memory {} not locked",
-            path.display()
-        );
-        return;
+        return Err(ParentSinkError::unknown(
+            "browser_chat_route_memory_lock_failed",
+        ));
     };
     let mut memory = read_route_memory_from(&path);
     memory.insert(
@@ -934,17 +1103,21 @@ fn remember_route(path: &Path, session: &str, key: &str, route: &ChatRoute) {
         std::process::id(),
         TAB_WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
-    if serde_json::to_vec(&memory)
-        .ok()
-        .and_then(|bytes| std::fs::write(&staged, bytes).ok())
-        .and_then(|()| std::fs::rename(&staged, &path).ok())
-        .is_none()
+    let save_error = || ParentSinkError::unknown("browser_chat_route_memory_write_failed");
+    let bytes = serde_json::to_vec(&memory).map_err(|_| save_error())?;
+    if let Err(error) =
+        std::fs::write(&staged, bytes).and_then(|()| std::fs::rename(&staged, &path))
     {
-        eprintln!(
-            "herder: browser chat route memory {} not saved",
-            path.display()
-        );
+        let _ = std::fs::remove_file(staged);
+        return Err(ParentSinkError {
+            message: format!(
+                "cannot save browser chat route memory {}: {error}",
+                path.display()
+            ),
+            ..save_error()
+        });
     }
+    Ok(())
 }
 
 fn read_route_memory_from(path: &Path) -> BTreeMap<String, RouteBinding> {
@@ -961,26 +1134,61 @@ fn route_memory_path(path: &Path) -> PathBuf {
 }
 
 impl<M: BrowserMcp> BrowserChatSender<M> {
-    pub fn serves(&self, _session: &str) -> bool {
-        !self.routes.is_empty()
+    pub fn serves(&self, session: &str) -> bool {
+        self.callback_route(session).is_some()
+    }
+
+    fn callback_route(&self, session: &str) -> Option<(&str, &ChatRoute)> {
+        configured_route(&self.routes, session, None).or_else(|| {
+            let binding = remembered_route(self.tab_file.as_deref()?, session);
+            configured_route(&self.routes, session, binding.as_ref())
+        })
+    }
+
+    /// Discover and persist a project binding without opening a tab or sending a message.
+    pub fn bootstrap_project_binding(&self, session: &str) -> Result<&str, ParentSinkError> {
+        self.discover_binding(session)?
+            .map(|(key, _)| key)
+            .ok_or_else(|| before_send(ParentSinkError::unknown("browser_chat_no_route")))
+    }
+
+    fn discover_binding(
+        &self,
+        session: &str,
+    ) -> Result<Option<(&str, &ChatRoute)>, ParentSinkError> {
+        if !has_discoverable_project_route(&self.routes) {
+            return Ok(None);
+        }
+        let path = self
+            .tab_file
+            .as_deref()
+            .ok_or_else(|| ParentSinkError::unknown("browser_chat_tab_state_required"))?;
+        let discovered = self.discover_route(session)?;
+        if let Some((key, route)) = discovered {
+            remember_route(path, session, key, route)?;
+        }
+        Ok(discovered)
     }
 
     fn resolve_route(&self, session: &str) -> Result<(&str, &ChatRoute), ParentSinkError> {
-        if let Some(route) = self.routes.get_key_value(session) {
-            return Ok((route.0.as_str(), route.1));
+        if let Some(route) = self.callback_route(session) {
+            return Ok(route);
         }
-        let remembered = self
-            .tab_file
-            .as_deref()
-            .and_then(|path| remembered_route(path, session));
-        if let Some(binding) = &remembered
-            && let Some((key, route)) = self.routes.get_key_value(&binding.route)
-            && route.project
-            && route.browser_id == binding.browser_id
-            && route.url_prefix == binding.url_prefix
+        let (key, route) = self
+            .discover_route(session)
+            .and_then(|route| {
+                route.ok_or_else(|| ParentSinkError::unknown("browser_chat_no_route"))
+            })
+            .map_err(before_send)?;
+        if let Some(path) = &self.tab_file
+            && let Err(error) = remember_route(path, session, key, route)
         {
-            return Ok((key.as_str(), route));
+            eprintln!("herder: {}", error.message);
         }
+        Ok((key, route))
+    }
+
+    fn discover_route(&self, session: &str) -> Result<Option<(&str, &ChatRoute)>, ParentSinkError> {
         let mut tabs = BTreeMap::new();
         for route in self
             .routes
@@ -991,25 +1199,39 @@ impl<M: BrowserMcp> BrowserChatSender<M> {
             if !tabs.contains_key(&route.browser_id) {
                 tabs.insert(
                     route.browser_id.clone(),
-                    self.mcp
-                        .call(
-                            "browser_tabs",
-                            json!({"action": "list", "browserId": route.browser_id}),
-                        )
-                        .map_err(before_send)?,
+                    self.mcp.call(
+                        "browser_tabs",
+                        json!({"action": "list", "browserId": route.browser_id}),
+                    )?,
                 );
             }
         }
-        let resolved = project_route_for(&self.routes, session, None, &tabs)
-            .map_err(ParentSinkError::unknown)
-            .and_then(|route| route.ok_or(ParentSinkError::unknown("browser_chat_no_route")))
-            .map_err(before_send)?;
-        if resolved.0 != WILDCARD
-            && let Some(path) = &self.tab_file
-        {
-            remember_route(path, session, resolved.0, resolved.1);
+        discover_project_route(&self.routes, session, &tabs).map_err(ParentSinkError::unknown)
+    }
+
+    fn send_via_route(
+        &self,
+        route: &ChatRoute,
+        session: &str,
+        message: &str,
+    ) -> Result<Value, ParentSinkError> {
+        let key = tab_key(route);
+        let remembered = self
+            .tab_file
+            .as_deref()
+            .and_then(|path| remembered_tab(path, &key, route));
+        let (tab, outcome) = deliver(
+            &self.mcp,
+            route,
+            session,
+            message,
+            remembered,
+            &std::thread::sleep,
+        );
+        if let (Some(path), Some(tab)) = (&self.tab_file, tab) {
+            remember_tab(path, key, route, Some(tab));
         }
-        Ok(resolved)
+        outcome
     }
 }
 
@@ -1021,34 +1243,32 @@ impl<M: BrowserMcp> CloudSessionSender for BrowserChatSender<M> {
         _input_id: &str,
     ) -> Result<Value, ParentSinkError> {
         let (_, route) = self.resolve_route(session)?;
-        let key = tab_key(route);
-        let remembered = self
-            .tab_file
-            .as_deref()
-            .and_then(|path| remembered_tab(path, &key));
-        let (tab, outcome) = deliver(
-            &self.mcp,
-            route,
-            session,
-            message,
-            remembered,
-            &std::thread::sleep,
-        );
-        if let (Some(path), true) = (&self.tab_file, tab != remembered) {
-            remember_tab(path, key, tab);
-        }
-        outcome
+        self.send_via_route(route, session, message)
     }
 }
 
-/// The cloud callback sender every call site uses: the browser chat for routed
-/// sessions, the Claude CLI for the rest.
-pub struct CloudCallbackSender {
-    pub browser: Option<BrowserChatSender<AnyBrowserMcp>>,
+fn cli_allows_browser_fallback(result: &Result<Value, ParentSinkError>) -> bool {
+    matches!(
+        result,
+        Err(error) if matches!(error.code, "cloud_session_not_found" | "cloud_sender_unreachable")
+    )
+}
+
+fn callback_fallback<'a>(
+    result: &Result<Value, ParentSinkError>,
+    route: Option<&'a ChatRoute>,
+) -> Option<&'a ChatRoute> {
+    route.filter(|_| cli_allows_browser_fallback(result))
+}
+
+/// The cloud callback sender every call site uses: the Claude CLI first, with
+/// browser chat only as a fallback for the same exact session.
+pub struct CloudCallbackSender<M: BrowserMcp = AnyBrowserMcp> {
+    pub browser: Option<BrowserChatSender<M>>,
     pub cli: ClaudeCliCloudSessionSender,
 }
 
-impl Default for CloudCallbackSender {
+impl Default for CloudCallbackSender<AnyBrowserMcp> {
     fn default() -> Self {
         let browser = std::env::var_os(CONFIG_ENV)
             .map(PathBuf::from)
@@ -1075,45 +1295,55 @@ impl Default for CloudCallbackSender {
     }
 }
 
-impl CloudSessionSender for CloudCallbackSender {
+impl<M: BrowserMcp> CloudSessionSender for CloudCallbackSender<M> {
     fn send_message(
         &self,
         session: &str,
         message: &str,
         input_id: &str,
     ) -> Result<Value, ParentSinkError> {
-        match &self.browser {
-            Some(browser) if browser.serves(session) => {
-                browser.send_message(session, message, input_id)
-            }
-            _ => self.cli.send_message(session, message, input_id),
-        }
+        self.send_cli_first(session, message, input_id)
     }
 }
 
-impl CloudCallbackSender {
-    /// Explicit user delivery prefers the noninteractive CLI. The browser is
-    /// only a fallback for an exact configured session, never a wildcard.
+impl<M: BrowserMcp> CloudCallbackSender<M> {
+    fn send_cli_first(
+        &self,
+        session: &str,
+        message: &str,
+        input_id: &str,
+    ) -> Result<Value, ParentSinkError> {
+        let result = self.cli.send_message(session, message, input_id);
+        if let Some(browser) = &self.browser
+            && cli_allows_browser_fallback(&result)
+        {
+            let configured = browser.callback_route(session);
+            let observed_route = match configured {
+                None if browser.tab_file.is_some() => {
+                    browser.discover_binding(session).map_err(before_send)?
+                }
+                route => route,
+            }
+            .map(|(_, route)| route);
+            if let Some(route) = callback_fallback(&result, observed_route) {
+                return browser.send_via_route(route, session, message);
+            }
+        }
+        result
+    }
+
+    /// Explicit delivery uses the same CLI-first policy as callbacks.
     pub fn send_explicit(
         &self,
         session: &str,
         message: &str,
         input_id: &str,
     ) -> Result<Value, ParentSinkError> {
-        match (ClaudeWebParent {
+        (ClaudeWebParent {
             session_id: session,
-            sender: &self.cli,
+            sender: self,
         })
         .send_message(message, input_id)
-        {
-            Err(error) if error.code == "cloud_session_not_found" => match &self.browser {
-                Some(browser) if browser.routes.contains_key(session) => {
-                    browser.send_message(session, message, input_id)
-                }
-                _ => Err(error),
-            },
-            result => result,
-        }
     }
 }
 
@@ -1133,6 +1363,93 @@ mod tests {
         }
     }
 
+    #[test]
+    fn callback_fallback_requires_an_allowed_cli_error_and_a_route() {
+        let route = route();
+        for (code, allowed) in [
+            (None, false),
+            (Some("cloud_session_not_found"), true),
+            (Some("cloud_sender_unreachable"), true),
+            (Some("cloud_send_timeout"), false),
+            (Some("cloud_send_failed"), false),
+            (Some("cloud_send_invalid_receipt"), false),
+            (Some("cloud_send_unconfirmed"), false),
+            (Some("invalid_cloud_session"), false),
+        ] {
+            let result = code.map_or(Ok(json!({"ok":true})), |code| {
+                Err(ParentSinkError::unknown(code))
+            });
+            assert_eq!(cli_allows_browser_fallback(&result), allowed, "{code:?}");
+            for observed in [None, Some(&route)] {
+                assert_eq!(
+                    callback_fallback(&result, observed),
+                    observed.filter(|_| allowed)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn configured_route_requires_a_matching_project_binding_without_an_exact_route() {
+        let project = ChatRoute {
+            project: true,
+            ..route()
+        };
+        let routes = BTreeMap::from([
+            ("telegram".into(), project.clone()),
+            ("session_exact".into(), route()),
+            ("disabled".into(), route()),
+            (WILDCARD.into(), project.clone()),
+        ]);
+        assert!(has_discoverable_project_route(&routes));
+        assert!(!has_discoverable_project_route(&BTreeMap::from([(
+            WILDCARD.into(),
+            project.clone()
+        )])));
+        let binding = RouteBinding {
+            route: "telegram".into(),
+            browser_id: project.browser_id,
+            url_prefix: project.url_prefix,
+        };
+        let wrong_browser = RouteBinding {
+            browser_id: "other-browser".into(),
+            ..binding.clone()
+        };
+        let wrong_url = RouteBinding {
+            url_prefix: "https://claude.ai/other".into(),
+            ..binding.clone()
+        };
+        let missing = RouteBinding {
+            route: "missing".into(),
+            ..binding.clone()
+        };
+        let disabled = RouteBinding {
+            route: "disabled".into(),
+            ..binding.clone()
+        };
+        let wildcard = RouteBinding {
+            route: WILDCARD.into(),
+            ..binding.clone()
+        };
+        for (session, observed, expected) in [
+            ("session_exact", Some(&wrong_browser), Some("session_exact")),
+            ("session_target", None, None),
+            ("session_target", Some(&binding), Some("telegram")),
+            ("session_target", Some(&wrong_browser), None),
+            ("session_target", Some(&wrong_url), None),
+            ("session_target", Some(&missing), None),
+            ("session_target", Some(&disabled), None),
+            ("session_target", Some(&wildcard), None),
+            (WILDCARD, None, None),
+        ] {
+            assert_eq!(
+                configured_route(&routes, session, observed).map(|(key, _)| key),
+                expected,
+                "{session}: {observed:?}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn explicit_delivery_uses_cli_and_preserves_not_found() {
@@ -1145,7 +1462,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let sender = CloudCallbackSender {
+        let sender = CloudCallbackSender::<AnyBrowserMcp> {
             browser: None,
             cli: ClaudeCliCloudSessionSender {
                 executable: script.to_string_lossy().into_owned(),
@@ -1166,6 +1483,206 @@ mod tests {
             "cloud_session_not_found"
         );
         std::fs::remove_file(script).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn callback_cli(found: bool, name: &str) -> ClaudeCliCloudSessionSender {
+        use std::os::unix::fs::PermissionsExt;
+        let script = std::env::temp_dir().join(format!(
+            "herder-callback-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let response = if found {
+            r#"printf '%s' '{"ok":true,"session_id":"session_target"}'"#
+        } else {
+            r#"printf '%s' '{"ok":false,"session_id":"session_target","error":"Request not allowed"}'; exit 1"#
+        };
+        std::fs::write(&script, format!("#!/bin/sh\n{response}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ClaudeCliCloudSessionSender {
+            executable: script.to_string_lossy().into_owned(),
+            config_dir: std::env::temp_dir(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn callback_cli_success_never_touches_the_browser() {
+        let sender = CloudCallbackSender {
+            browser: Some(BrowserChatSender {
+                mcp: Fake::fresh(vec![""]),
+                routes: BTreeMap::from([("session_target".to_owned(), route())]),
+                tab_file: None,
+            }),
+            cli: callback_cli(true, "success"),
+        };
+        assert_eq!(
+            sender
+                .send_message("session_target", "hello", "key")
+                .unwrap()["ok"],
+            true
+        );
+        assert!(sender.browser.as_ref().unwrap().mcp.tools().is_empty());
+        std::fs::remove_file(&sender.cli.executable).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn callback_not_found_uses_an_exact_browser_route() {
+        let sender = CloudCallbackSender {
+            browser: Some(BrowserChatSender {
+                mcp: Fake::fresh(vec![""]),
+                routes: BTreeMap::from([("session_target".to_owned(), route())]),
+                tab_file: None,
+            }),
+            cli: callback_cli(false, "exact-fallback"),
+        };
+        sender
+            .send_message("session_target", "hello", "key")
+            .unwrap();
+        assert!(!sender.browser.as_ref().unwrap().mcp.tools().is_empty());
+        std::fs::remove_file(&sender.cli.executable).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn callback_not_found_uses_an_explicitly_bootstrapped_project_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let tabs = dir.path().join("tabs.json");
+        let project = ChatRoute {
+            project: true,
+            ..route()
+        };
+        let mut sender = CloudCallbackSender {
+            browser: Some(BrowserChatSender {
+                mcp: Fake::fresh(vec![""]),
+                routes: BTreeMap::from([("telegram".to_owned(), project)]),
+                tab_file: Some(tabs.clone()),
+            }),
+            cli: callback_cli(false, "project-fallback"),
+        };
+        let browser = sender.browser.as_mut().unwrap();
+        assert!(!browser.serves("session_target"));
+        assert!(!route_memory_path(&tabs).exists());
+        browser.mcp.owner_tab_url = "https://claude.ai/code/project/chan_1/chat/session_target";
+        assert_eq!(
+            browser.bootstrap_project_binding("session_target").unwrap(),
+            "telegram"
+        );
+        assert_eq!(browser.mcp.tools(), ["browser_tabs"]);
+        assert!(browser.serves("session_target"));
+        // A stored binding works after the discovery tab is gone.
+        browser.mcp.owner_tab_url = "https://claude.ai/code/project/chan_1";
+        sender
+            .send_message("session_target", "hello", "key")
+            .unwrap();
+        let browser = sender.browser.as_ref().unwrap();
+        assert!(
+            browser
+                .mcp
+                .tools()
+                .iter()
+                .any(|tool| tool == "browser_type")
+        );
+        std::fs::remove_file(&sender.cli.executable).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn callback_discovers_only_an_exact_project_session_and_requires_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let tabs = dir.path().join("tabs.json");
+        let sidecar = route_memory_path(&tabs);
+        let project = ChatRoute {
+            project: true,
+            ..route()
+        };
+        let mut sender = CloudCallbackSender {
+            browser: Some(BrowserChatSender {
+                mcp: Fake {
+                    owner_tab_url: "https://claude.ai/code/project/chan_1/chat/session_targetExtra",
+                    ..Fake::fresh(vec![""])
+                },
+                routes: BTreeMap::from([("telegram".to_owned(), project)]),
+                tab_file: Some(tabs.clone()),
+            }),
+            cli: callback_cli(false, "auto-bootstrap"),
+        };
+        let send = |sender: &CloudCallbackSender<Fake>| {
+            sender.send_message("session_target", "hello", "key")
+        };
+        assert_eq!(send(&sender).unwrap_err().code, "cloud_session_not_found");
+        assert!(!sidecar.exists());
+        assert_eq!(
+            sender.browser.as_ref().unwrap().mcp.tools(),
+            ["browser_tabs"]
+        );
+
+        sender.browser.as_mut().unwrap().mcp.owner_tab_url =
+            "https://claude.ai/code/project/chan_1/chat/session_target";
+        // A directory at the sidecar path forces the atomic rename to fail.
+        std::fs::create_dir(&sidecar).unwrap();
+        let error = send(&sender).unwrap_err();
+        assert_eq!(error.code, "cloud_sender_unreachable");
+        assert!(
+            error
+                .message
+                .contains("browser_chat_route_memory_write_failed")
+        );
+        assert_eq!(
+            sender.browser.as_ref().unwrap().mcp.tools(),
+            ["browser_tabs", "browser_tabs"]
+        );
+
+        std::fs::remove_dir(&sidecar).unwrap();
+        send(&sender).unwrap();
+        assert_eq!(
+            remembered_route(&tabs, "session_target").unwrap().route,
+            "telegram"
+        );
+        assert!(
+            sender
+                .browser
+                .as_ref()
+                .unwrap()
+                .mcp
+                .tools()
+                .iter()
+                .any(|tool| tool == "browser_type")
+        );
+        std::fs::remove_file(&sender.cli.executable).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn callback_not_found_with_only_wildcard_fails_without_browser_delivery() {
+        let sender = CloudCallbackSender {
+            browser: Some(BrowserChatSender {
+                mcp: Fake::fresh(vec![""]),
+                routes: BTreeMap::from([(WILDCARD.to_owned(), route())]),
+                tab_file: None,
+            }),
+            cli: callback_cli(false, "wildcard"),
+        };
+        assert_eq!(
+            sender
+                .send_message("session_target", "hello", "key")
+                .unwrap_err()
+                .code,
+            "cloud_session_not_found"
+        );
+        assert!(sender.browser.as_ref().unwrap().mcp.tools().is_empty());
+        std::fs::remove_file(&sender.cli.executable).unwrap();
+    }
+
+    #[test]
+    fn wildcard_is_ignored_when_the_browser_transport_is_built() {
+        let config = parse_config(
+            r#"{"endpoint":"https://b/mcp","token_file":"/t","routes":{"*":{"browser_id":"b","url_prefix":"https://claude.ai/x"}}}"#,
+        )
+        .unwrap();
+        assert!(transport(config).routes.is_empty());
     }
 
     #[test]
@@ -1195,7 +1712,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_route_wins_over_the_wildcard() {
+    fn wildcard_is_not_a_session_route() {
         let other = ChatRoute {
             composer_label: Some("other".into()),
             ..route()
@@ -1205,12 +1722,12 @@ mod tests {
             ("session_a".to_owned(), other.clone()),
         ]);
         assert_eq!(route_for(&routes, "session_a"), Some(&other));
-        assert_eq!(route_for(&routes, "session_b"), Some(&route()));
+        assert_eq!(route_for(&routes, "session_b"), None);
         assert_eq!(route_for(&BTreeMap::new(), "session_b"), None);
     }
 
     #[test]
-    fn project_route_is_discovered_from_the_session_tab_before_wildcard() {
+    fn project_route_is_discovered_from_the_session_tab_without_wildcard_fallback() {
         let tg = ChatRoute {
             project: true,
             url_prefix: "https://claude.ai/code/project/tg".into(),
@@ -1230,7 +1747,7 @@ mod tests {
         );
         assert_eq!(
             project_route_for(&routes, "session_unknown", None, &tabs).unwrap(),
-            Some(("*", &route()))
+            None
         );
     }
 
@@ -1316,7 +1833,7 @@ mod tests {
         )]);
         assert_eq!(
             project_route_for(&routes, "session_x", None, &tabs).unwrap(),
-            Some(("*", &wildcard))
+            None
         );
     }
 
@@ -1369,31 +1886,101 @@ mod tests {
             {"tabId":9,"url":"https://github.com/"},
             {"tabId":8,"url":"https://claude.ai/code/project/chan_1","active":true},
             {"id":5,"url":"https://claude.ai/code/project/chan_1?thread=x"}]});
-        assert_eq!(dedicated_tab(&tabs, &route(), Some(5)), Some(5));
+        assert_eq!(
+            dedicated_tab(&tabs, &route(), Some(5)),
+            TabDecision::UseTab(5)
+        );
         assert_eq!(
             dedicated_tab(&tabs, &route(), None),
-            None,
+            TabDecision::CreateTab,
             "the owner's tab 8 is never picked"
         );
         assert_eq!(
             dedicated_tab(&tabs, &route(), Some(9)),
-            None,
+            TabDecision::CreateTab,
             "navigated away"
         );
-        assert_eq!(dedicated_tab(&tabs, &route(), Some(3)), None, "closed");
+        assert_eq!(
+            dedicated_tab(&tabs, &route(), Some(3)),
+            TabDecision::CreateTab,
+            "closed"
+        );
+        let owner = tab_owner(&route());
+        let owned = json!({"tabs":[
+            {"tabId":8,"url":route().url_prefix,"leased":true,"owner":"other"},
+            {"tabId":5,"url":route().url_prefix,"leased":true,"owner":owner},
+            {"tabId":3,"url":route().url_prefix,"leased":true,"owner":owner}
+        ]});
+        assert_eq!(
+            dedicated_tab(&owned, &route(), Some(8)),
+            TabDecision::Ambiguous(vec![3, 5])
+        );
+        assert_eq!(
+            dedicated_tab(
+                &json!({"tabs":[owned["tabs"][1].clone()]}),
+                &route(),
+                Some(99)
+            ),
+            TabDecision::ReclaimTab(5)
+        );
+        assert_eq!(
+            dedicated_tab(
+                &json!({"tabs":[owned["tabs"][0].clone()]}),
+                &route(),
+                Some(8)
+            ),
+            TabDecision::CreateTab
+        );
     }
 
     #[test]
     fn tab_memory_parses_and_tolerates_garbage() {
-        assert_eq!(
-            parse_tab_memory(r#"{"b u":7}"#),
-            BTreeMap::from([("b u".to_owned(), 7)])
-        );
-        assert!(parse_tab_memory("not json").is_empty());
+        assert_eq!(parse_tab_memory(r#"{"b u":7}"#).unwrap()["b u"].tab_id, 7);
+        assert!(parse_tab_memory("not json").is_err());
         assert_eq!(
             tab_key(&route()),
             "browser https://claude.ai/code/project/chan_1"
         );
+    }
+
+    #[test]
+    fn ambiguous_tab_choice_is_deterministic() {
+        for (candidates, expected) in [(vec![], None), (vec![7], Some(7)), (vec![7, 3, 5], Some(3))]
+        {
+            assert_eq!(pick_ambiguous(&candidates), expected);
+        }
+    }
+
+    #[test]
+    fn tab_memory_route_compatibility() {
+        let route = route();
+        let owner = tab_owner(&route);
+        for (browser_id, entry_owner, expected) in [
+            ("", "", true),
+            ("browser", "", true),
+            (
+                "",
+                "herder:browser-chat:browser https://claude.ai/code/project/chan_1",
+                true,
+            ),
+            ("other", &owner, false),
+            ("browser", "other", false),
+        ] {
+            let entry = TabMemory {
+                tab_id: 1,
+                browser_id: browser_id.to_owned(),
+                owner: entry_owner.to_owned(),
+            };
+            assert_eq!(memory_matches_route(&entry, &route), expected);
+        }
+    }
+
+    #[test]
+    fn renewal_uses_only_our_matching_lease() {
+        let tabs = json!({"leases":[{"tabId": 3, "owner": "other", "leaseId": "wrong"},
+            {"tabId": 3, "owner": "ours", "leaseId": "right"}]});
+        assert_eq!(existing_lease_id(&tabs, 3, "ours"), Some("right"));
+        assert_eq!(existing_lease_id(&tabs, 4, "ours"), None);
     }
 
     #[test]
@@ -1402,14 +1989,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let tabs = dir.join("tabs.json");
         std::fs::write(&tabs, r#"{"project":7}"#).unwrap();
-        remember_route(&tabs, "session_tg", "telegram", &route());
+        remember_route(&tabs, "session_tg", "telegram", &route()).unwrap();
         assert_eq!(
             remembered_route(&tabs, "session_tg").map(|binding| binding.route),
             Some("telegram".into())
         );
         assert_eq!(
             read_tab_memory(&tabs),
-            BTreeMap::from([("project".into(), 7)])
+            parse_tab_memory(r#"{"project":7}"#).unwrap()
         );
         assert_eq!(route_memory_path(&tabs), dir.join("tabs.json.routes.json"));
         let _ = std::fs::remove_dir_all(dir);
@@ -1425,7 +2012,7 @@ mod tests {
             browser_id: "old-browser".into(),
             ..route()
         };
-        remember_route(&tabs, "session_tg", "telegram", &old);
+        remember_route(&tabs, "session_tg", "telegram", &old).unwrap();
         let sender = BrowserChatSender {
             mcp: Fake::new(vec![""]),
             routes: BTreeMap::from([(
@@ -1516,6 +2103,7 @@ mod tests {
         calls: RefCell<Vec<(String, Value)>>,
         composer: RefCell<BTreeMap<u64, Vec<&'static str>>>,
         own_tab: bool,
+        owner_tab_url: &'static str,
         fail: Option<&'static str>,
     }
 
@@ -1529,6 +2117,7 @@ mod tests {
                     (9, own),
                 ])),
                 own_tab: true,
+                owner_tab_url: "https://claude.ai/code/project/chan_1?thread=t",
                 fail: None,
             }
         }
@@ -1570,9 +2159,9 @@ mod tests {
             Ok(match (tool, args["action"].as_str()) {
                 ("browser_tabs", Some("list")) => {
                     let mut tabs = vec![json!({"tabId":4,"active":true,
-                        "url":"https://claude.ai/code/project/chan_1?thread=t"})];
+                        "url":self.owner_tab_url})];
                     if self.own_tab {
-                        tabs.push(json!({"tabId":6,"url":"https://claude.ai/code/project/chan_1?thread=t"}));
+                        tabs.push(json!({"tabId":6,"url":"https://claude.ai/code/project/chan_1/chat/session_target"}));
                     }
                     json!({"tabs": tabs})
                 }
@@ -1699,14 +2288,13 @@ mod tests {
                 "browser_evaluate",
                 "browser_key",
                 "browser_evaluate",
-                "browser_evaluate",
-                "browser_tab_release"
+                "browser_evaluate"
             ]
         );
         let calls = fake.calls.borrow();
         assert!(calls[4].1.get("selector").is_some());
         assert!(calls[6].1.get("selector").is_none());
-        assert_eq!(calls[11].1["leaseId"], "lease");
+        assert_eq!(calls[1].1["owner"], tab_owner(&route()));
         drop(calls);
         assert!(
             !fake.touched(4),
@@ -1729,7 +2317,7 @@ mod tests {
                 (Some("create"), Some(false))
             );
             assert_eq!(typed(&fake.calls_on(9, "browser_type")), vec!["done"]);
-            assert_eq!(fake.calls_on(9, "browser_tab_release").len(), 1);
+            assert_eq!(fake.calls_on(9, "browser_tab_release").len(), 0);
             assert!(
                 fake.calls_on(9, "browser_tabs").is_empty(),
                 "the tab stays open"
@@ -1765,7 +2353,7 @@ mod tests {
         let (tab, outcome) = deliver(&fake, &route(), "session_x", "done", Some(6), &|_| {});
         assert!(outcome.is_err());
         assert_eq!(tab, Some(6));
-        assert_eq!(fake.tools().last().unwrap(), "browser_tab_release");
+        assert!(!fake.tools().contains(&"browser_tab_release".to_owned()));
     }
 
     #[test]
@@ -1808,13 +2396,20 @@ mod tests {
         let _ = std::fs::remove_file(&file);
         let sender = BrowserChatSender {
             mcp: Fake::fresh(vec![""]),
-            routes: BTreeMap::from([("*".to_owned(), route())]),
+            routes: BTreeMap::from([("session_a".to_owned(), route())]),
             tab_file: Some(file.clone()),
         };
         sender.send_message("session_a", "m", "k").unwrap();
         assert_eq!(
             read_tab_memory(&file),
-            BTreeMap::from([(tab_key(&route()), 9)])
+            BTreeMap::from([(
+                tab_key(&route()),
+                TabMemory {
+                    tab_id: 9,
+                    owner: tab_owner(&route()),
+                    browser_id: route().browser_id
+                }
+            )])
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1866,7 +2461,7 @@ mod tests {
         assert_eq!(
             memory
                 .values()
-                .copied()
+                .map(|tab| tab.tab_id)
                 .collect::<std::collections::BTreeSet<_>>(),
             std::collections::BTreeSet::from([9, 10])
         );
@@ -1881,7 +2476,7 @@ mod tests {
             tab_file: None,
         };
         assert!(sender.serves("session_a"));
-        assert!(sender.serves("session_b"));
+        assert!(!sender.serves("session_b"));
         let error = sender.send_message("session_b", "m", "k").unwrap_err();
         assert_eq!(error.code, "cloud_sender_unreachable");
         assert!(error.message.contains("browser_chat_no_route"));

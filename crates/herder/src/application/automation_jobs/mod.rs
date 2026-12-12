@@ -65,9 +65,24 @@ struct Store {
     jobs: Vec<JobRecord>,
 }
 
+#[derive(Debug)]
+struct UnconfirmedPublication(io::Error);
+impl std::fmt::Display for UnconfirmedPublication {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "job publication is visible but durability is unconfirmed: {}", self.0)
+    }
+}
+impl std::error::Error for UnconfirmedPublication {}
+
+pub(crate) fn publication_unconfirmed(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|source| source.is::<UnconfirmedPublication>())
+}
+
 pub struct JobRegistry {
     path: PathBuf,
     owned: Mutex<HashMap<String, File>>,
+    #[cfg(test)]
+    fail_next_directory_sync: std::sync::atomic::AtomicBool,
 }
 
 impl JobRegistry {
@@ -87,12 +102,14 @@ impl JobRegistry {
         let registry = Self {
             path: path.into(),
             owned: Mutex::default(),
+            #[cfg(test)]
+            fail_next_directory_sync: std::sync::atomic::AtomicBool::new(false),
         };
         fs::create_dir_all(registry.path.parent().unwrap_or(Path::new(".")))?;
         let (_guard, mut store) = registry.load()?;
         let mut changed = false;
         for job in store.jobs.iter_mut().filter(|job| !job.state.terminal()) {
-            if job.state == JobState::Queued && durable_queue(job) {
+            if matches!(job.state, JobState::Queued | JobState::Cancelling) && durable_queue(job) {
                 continue;
             }
             let owner = registry.owner_file(&job.id)?;
@@ -236,6 +253,15 @@ impl JobRegistry {
         Ok((job, true))
     }
 
+    /// Release a continuation lease only after its task has stopped. A later
+    /// tick may then reconcile the visible journal rather than leave Running
+    /// pinned to an owner whose checkpoint write failed.
+    pub(crate) fn release_unconfirmed_claim(&self, id: &str) {
+        if let Ok(mut owned) = self.owned.lock() {
+            owned.remove(id);
+        }
+    }
+
     pub fn get(&self, id: &str) -> io::Result<Option<JobRecord>> {
         let (_guard, store) = self.load()?;
         Ok(store.jobs.iter().find(|job| job.id == id).cloned())
@@ -281,6 +307,77 @@ impl JobRegistry {
         Ok(store.jobs.clone())
     }
 
+    /// Claim a journaled workflow continuation before starting any guest code.
+    /// `activate` only changes the durable snapshot. A failed publication releases
+    /// the owner lease because this continuation is proven not to have started.
+    pub(crate) fn claim_workflow(
+        &self,
+        id: &str,
+        activate: impl FnOnce(&mut JobRecord) -> bool,
+    ) -> io::Result<bool> {
+        let (_guard, mut store) = self.load()?;
+        let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
+            return Ok(false);
+        };
+        if job.kind != "workflow"
+            || !matches!(job.state, JobState::Queued | JobState::Waiting | JobState::Interrupted)
+        {
+            return Ok(false);
+        }
+        let mut owned = self.owned.lock().map_err(lock_error)?;
+        let acquired = if owned.contains_key(id) {
+            false
+        } else {
+            let owner = self.owner_file(id)?;
+            match owner.try_lock() {
+                Ok(()) => { owned.insert(id.to_owned(), owner); true }
+                Err(TryLockError::WouldBlock) => return Ok(false),
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        };
+        if !activate(job) {
+            if acquired { owned.remove(id); }
+            return Ok(false);
+        }
+        job.state = JobState::Running;
+        job.updated_at_ms = now_ms();
+        job.error = None;
+        if let Err(error) = self.persist(&store) {
+            owned.remove(id);
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// Reconcile an abandoned claim through the existing owner-file lease. A
+    /// visible Running record alone is not evidence that a guest was started.
+    /// Live owners, including another registry in this process, are never taken
+    /// over. The workflow engine must replay its saved journal before effects.
+    pub(crate) fn recover_unowned_running(&self, id: &str) -> io::Result<Option<JobRecord>> {
+        let (_guard, mut store) = self.load()?;
+        let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
+            return Ok(None);
+        };
+        if job.kind != "workflow" || job.state != JobState::Running {
+            return Ok(None);
+        }
+        let mut owned = self.owned.lock().map_err(lock_error)?;
+        if owned.contains_key(id) { return Ok(None); }
+        let owner = self.owner_file(id)?;
+        match owner.try_lock() {
+            Ok(()) => (),
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        job.state = JobState::Interrupted;
+        job.updated_at_ms = now_ms();
+        job.error = Some("workflow claim has no active owner; recovering its saved journal".into());
+        let result = job.clone();
+        self.persist(&store)?;
+        owned.insert(id.to_owned(), owner);
+        Ok(Some(result))
+    }
+
     /// Record external completion evidence without reopening the job or changing its terminal time.
     pub(crate) fn reconcile_metadata(
         &self,
@@ -301,10 +398,19 @@ impl JobRegistry {
     }
 
     pub fn cancel(&self, id: &str) -> io::Result<Option<JobRecord>> {
-        self.update(id, |job| {
-            if !job.state.terminal() {
+        self.update_allow_interrupted(id, |job| {
+            if !job.state.terminal() || job.state == JobState::Interrupted {
                 job.state = JobState::Cancelling;
                 job.status_message = Some("cancellation requested".into());
+                // An explicit STOP takes precedence over a workflow that is
+                // draining native children before publishing its own outcome.
+                if let Some(metadata) = job
+                    .metadata
+                    .as_mut()
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    metadata.remove("native_finalization");
+                }
             }
         })
     }
@@ -357,6 +463,44 @@ impl JobRegistry {
         })
     }
 
+    /// Reopen a terminal job only after its owning subsystem has validated a durable resume plan.
+    pub(crate) fn reopen<F>(&self, id: &str, change: F) -> io::Result<Option<JobRecord>>
+    where
+        F: FnOnce(&mut JobRecord),
+    {
+        let (_guard, mut store) = self.load()?;
+        let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
+            return Ok(None);
+        };
+        change(job);
+        job.updated_at_ms = now_ms();
+        let result = job.clone();
+        let mut acquired = false;
+        if !result.state.terminal() {
+            let mut owned = self.owned.lock().map_err(lock_error)?;
+            if !owned.contains_key(id) {
+                let owner = self.owner_file(id)?;
+                match owner.try_lock() {
+                    Ok(()) => {
+                        owned.insert(id.to_owned(), owner);
+                        acquired = true;
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        return Err(io::Error::new(io::ErrorKind::WouldBlock, "job is owned"));
+                    }
+                    Err(TryLockError::Error(error)) => return Err(error),
+                }
+            }
+        }
+        if let Err(error) = self.persist(&store) {
+            if acquired {
+                self.owned.lock().map_err(lock_error)?.remove(id);
+            }
+            return Err(error);
+        }
+        Ok(Some(result))
+    }
+
     fn update_allow_interrupted<F>(&self, id: &str, change: F) -> io::Result<Option<JobRecord>>
     where
         F: FnOnce(&mut JobRecord),
@@ -375,8 +519,18 @@ impl JobRegistry {
         Ok(Some(result))
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_next_directory_sync(&self) {
+        self.fail_next_directory_sync
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn persist(&self, store: &Store) -> io::Result<()> {
         let bytes = serde_json::to_vec(store).map_err(invalid_store)?;
+        // Opening can fail even when rename is permitted (e.g. mode 0300).
+        // Establish that capability before publishing a different visible job.
+        #[cfg(unix)]
+        let parent = fs::File::open(self.path.parent().unwrap_or(Path::new(".")))?;
         let temporary = self.path.with_extension("tmp");
         let mut file = OpenOptions::new()
             .create(true)
@@ -385,7 +539,17 @@ impl JobRegistry {
             .open(&temporary)?;
         std::io::Write::write_all(&mut file, &bytes)?;
         file.sync_all()?;
-        fs::rename(temporary, &self.path)
+        fs::rename(temporary, &self.path)?;
+        #[cfg(test)]
+        if self.fail_next_directory_sync.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::other(UnconfirmedPublication(io::Error::other("injected directory sync failure"))));
+        }
+        // Persist the replacement directory entry as well as the file contents.
+        // A saved workflow settlement must precede its guest continuation even
+        // when the node, rather than only the owner process, loses power.
+        #[cfg(unix)]
+        parent.sync_all().map_err(|error| io::Error::other(UnconfirmedPublication(error)))?;
+        Ok(())
     }
 }
 
@@ -417,8 +581,9 @@ impl JobRegistry {
         };
         Some(match result {
             Ok(value) => CallToolResult::structured(value),
-            Err(_) => CallToolResult::structured_error(
-                serde_json::json!({"code":"job_store_unavailable","effect":"none"}),
+            Err(error) => CallToolResult::structured_error(
+                serde_json::json!({"code":"job_store_unavailable",
+                    "effect": if publication_unconfirmed(&error) { "unknown" } else { "none" }}),
             ),
         })
     }
@@ -543,5 +708,133 @@ mod tests {
             JobState::Completed
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_exec_durable_cancellation_requires_process_receipt_after_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("jobs.json");
+        let registry = JobRegistry::open(&path).unwrap();
+        let job = registry.start("workflow", "native-stop", None).unwrap();
+        registry.cancel(&job.id).unwrap();
+        drop(registry);
+        let reopened = JobRegistry::open_with_queued(&path, |job| job.kind == "workflow").unwrap();
+        assert_eq!(
+            reopened.get(&job.id).unwrap().unwrap().state,
+            JobState::Cancelling,
+            "a durable process supervisor must confirm tree completion before cancellation is terminal"
+        );
+    }
+
+    #[test]
+    fn native_exec_terminal_intent_survives_restart_but_explicit_cancel_wins() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("jobs.json");
+        let registry = JobRegistry::open(&path).unwrap();
+        let job = registry
+            .start("workflow", "native-finishing", None)
+            .unwrap();
+        registry
+            .update(&job.id, |job| {
+                job.state = JobState::Cancelling;
+                job.metadata = Some(serde_json::json!({"native_exec_protocol":1,
+                "native_finalization":{"state":"completed","result":"winner"}}));
+            })
+            .unwrap();
+        drop(registry);
+        let registry = JobRegistry::open_with_queued(&path, |job| {
+            job.metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata["native_exec_protocol"] == 1)
+        })
+        .unwrap();
+        let saved = registry.get(&job.id).unwrap().unwrap();
+        assert_eq!(saved.state, JobState::Cancelling);
+        assert_eq!(
+            saved.metadata.as_ref().unwrap()["native_finalization"]["result"],
+            "winner"
+        );
+        let stopped = registry.cancel(&job.id).unwrap().unwrap();
+        assert_eq!(stopped.state, JobState::Cancelling);
+        assert!(
+            stopped
+                .metadata
+                .as_ref()
+                .unwrap()
+                .get("native_finalization")
+                .is_none(),
+            "an explicit STOP must override automatic finalization's result"
+        );
+    }
+
+    #[test]
+    fn reopened_job_reacquires_its_owner_lock() {
+        let root = std::env::temp_dir().join(format!("herder-jobs-reopen-lock-{}", now_ms()));
+        let path = root.join("jobs.json");
+        let registry = JobRegistry::open(&path).unwrap();
+        let job = registry.start("workflow", "resume-lock", None).unwrap();
+        registry
+            .update(&job.id, |job| job.state = JobState::Failed)
+            .unwrap();
+        registry
+            .reopen(&job.id, |job| job.state = JobState::Waiting)
+            .unwrap();
+        let observer = JobRegistry::open(&path).unwrap();
+        assert_eq!(
+            observer.get(&job.id).unwrap().unwrap().state,
+            JobState::Waiting
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reopen_releases_a_new_owner_lock_when_persist_fails() {
+        let root = std::env::temp_dir().join(format!("herder-jobs-reopen-error-{}", now_ms()));
+        let path = root.join("jobs.json");
+        let registry = JobRegistry::open(&path).unwrap();
+        let job = registry.start("workflow", "resume-error", None).unwrap();
+        registry
+            .update(&job.id, |job| job.state = JobState::Failed)
+            .unwrap();
+        fs::create_dir(path.with_extension("tmp")).unwrap();
+        assert!(
+            registry
+                .reopen(&job.id, |job| job.state = JobState::Waiting)
+                .is_err()
+        );
+        fs::remove_dir(path.with_extension("tmp")).unwrap();
+        let observer = JobRegistry::open(&path).unwrap();
+        observer
+            .reopen(&job.id, |job| job.state = JobState::Waiting)
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_stop_post_rename_sync_failure_reports_unknown_effect() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = JobRegistry::open(directory.path().join("jobs.json")).unwrap();
+        let job = registry.start("workflow", "stop-publication-failure", None).unwrap();
+        registry.fail_next_directory_sync();
+        let error = registry.cancel(&job.id).unwrap_err();
+        assert!(publication_unconfirmed(&error));
+        assert_eq!(registry.get(&job.id).unwrap().unwrap().state, JobState::Cancelling);
+    }
+
+    #[test]
+    fn native_job_publication_opens_directory_before_rename() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 { return; }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("jobs.json");
+        let registry = JobRegistry::open(&path).unwrap();
+        registry.start("workflow", "existing", None).unwrap();
+        let before = fs::read(&path).unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let failed = registry.start("workflow", "not-published", None);
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(failed.is_err());
+        assert_eq!(fs::read(path).unwrap(),before, "a directory-open failure must not publish Queued work");
     }
 }

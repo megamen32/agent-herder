@@ -14,7 +14,7 @@ use crate::{
 use rmcp::model::CallToolResult;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 fn failure(code: &'static str) -> CallToolResult {
     let message = match code {
@@ -88,19 +88,28 @@ fn numbered(
     complete: bool,
     enrichment: bool,
 ) -> Vec<IndexedMessage> {
-    let anchors: Vec<_> = rows
+    let known_positions: Vec<_> = rows
         .iter()
         .enumerate()
-        .filter_map(|(offset, row)| {
-            known
-                .get(&row.message_id)
-                .map(|number| i128::from(*number) - offset as i128)
-        })
+        .filter_map(|(offset, row)| known.get(&row.message_id).map(|number| (offset, *number)))
+        .collect();
+    let anchors: Vec<_> = known_positions
+        .iter()
+        .map(|(offset, number)| i128::from(*number) - *offset as i128)
         .collect();
     let anchor = anchors
         .first()
         .copied()
         .filter(|first| anchors.iter().all(|other| other == first));
+    // Omitted reasoning can make known message numbers non-contiguous. A
+    // strictly ordered window ending at the saved maximum still proves where
+    // its new tail belongs; unknown rows before that point remain unassigned.
+    let tail_anchor = known_positions
+        .last()
+        .copied()
+        .filter(|(_, number)| number.checked_add(1) == Some(next))
+        .filter(|_| known_positions.windows(2).all(|pair| pair[0].1 < pair[1].1))
+        .map(|(offset, _)| offset);
     rows.iter()
         .enumerate()
         .filter_map(|(offset, row)| {
@@ -114,6 +123,10 @@ fn numbered(
                 u64::try_from(start + offset as i128)
                     .ok()
                     .filter(|n| *n > 0)
+            } else if let Some(tail) = tail_anchor.filter(|tail| offset > *tail) {
+                u64::try_from(offset - tail - 1)
+                    .ok()
+                    .and_then(|offset| next.checked_add(offset))
             } else if next == 1 {
                 Some((offset + 1) as u64)
             } else {
@@ -191,18 +204,64 @@ fn sparse_numbered(
     Ok((result, next_number > next))
 }
 
-/// JSONL sometimes omits item IDs. Reuse an already indexed native ID for an
-/// identical observed message before falling back to its source position.
+/// A textual match can retain an unambiguous ID, but cannot prove finality.
+/// Reserve native IDs already present in the incoming observation first.
+fn reuse_unique_native_ids(
+    rows: &mut [IndexedMessage],
+    saved: &[(String, String, String)],
+) -> BTreeSet<String> {
+    let reserved: BTreeSet<_> = rows
+        .iter()
+        .filter(|row| !row.message_id.starts_with("position:"))
+        .map(|row| row.message_id.clone())
+        .collect();
+    let mut incoming = BTreeMap::<(String, String), usize>::new();
+    for row in rows
+        .iter()
+        .filter(|row| row.message_id.starts_with("position:"))
+    {
+        *incoming
+            .entry((row.role.clone(), row.text.clone()))
+            .or_default() += 1;
+    }
+    let mut available = BTreeMap::<(String, String), Vec<String>>::new();
+    for (id, role, content) in saved {
+        if !reserved.contains(id) && !id.starts_with("position:") {
+            available
+                .entry((role.clone(), content.clone()))
+                .or_default()
+                .push(id.clone());
+        }
+    }
+    let mut inferred = BTreeSet::new();
+    for row in rows {
+        if !row.message_id.starts_with("position:") {
+            continue;
+        }
+        let key = (row.role.clone(), row.text.clone());
+        if incoming.get(&key) != Some(&1) {
+            continue;
+        }
+        if let Some(ids) = available.get(&key)
+            && let [id] = ids.as_slice()
+        {
+            row.message_id = id.clone();
+            inferred.insert(id.clone());
+        }
+    }
+    inferred
+}
+
 fn reuse_native_ids(
     connection: &Connection,
     session: &str,
     rows: &mut [IndexedMessage],
-) -> Result<(), &'static str> {
+) -> Result<BTreeSet<String>, &'static str> {
     if !rows
         .iter()
         .any(|row| row.message_id.starts_with("position:"))
     {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
     let mut statement = connection.prepare("SELECT message_id,role,content FROM session_search_messages WHERE session_ref=?1 AND message_no>0 ORDER BY message_no,rowid").map_err(|_| "index_unavailable")?;
     let entries = statement
@@ -214,21 +273,10 @@ fn reuse_native_ids(
             ))
         })
         .map_err(|_| "index_unavailable")?;
-    let mut ids: BTreeMap<(String, String), VecDeque<String>> = BTreeMap::new();
-    for entry in entries {
-        let (id, role, content) = entry.map_err(|_| "index_unavailable")?;
-        ids.entry((role, content)).or_default().push_back(id);
-    }
-    for row in rows {
-        if row.message_id.starts_with("position:")
-            && let Some(id) = ids
-                .get_mut(&(row.role.clone(), row.text.clone()))
-                .and_then(VecDeque::pop_front)
-        {
-            row.message_id = id;
-        }
-    }
-    Ok(())
+    let saved = entries
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|_| "index_unavailable")?;
+    Ok(reuse_unique_native_ids(rows, &saved))
 }
 
 impl ScopedAuthority {
@@ -251,7 +299,9 @@ impl ScopedAuthority {
                 positional_id: false,
             })
             .collect();
-        self.observe_messages_inner(identity, grants, session, instance, &rows, complete, false)
+        self.observe_messages_inner(
+            identity, grants, session, instance, &rows, complete, false, None,
+        )
     }
 
     pub fn observe_message_observations(
@@ -263,7 +313,59 @@ impl ScopedAuthority {
         rows: &[observation::ObservedMessage],
         complete: bool,
     ) -> Result<usize, &'static str> {
-        self.observe_messages_inner(identity, grants, session, instance, rows, complete, false)
+        self.observe_messages_inner(
+            identity, grants, session, instance, rows, complete, false, None,
+        )
+    }
+
+    /// Capture the exact index revision before native I/O. Reads do not hold
+    /// the writer gate; the subsequent write compares this token under its gate.
+    pub fn message_observation_revision(
+        &self,
+        identity: &ConnectionIdentity,
+        grants: &[Grant],
+        session: &SessionRef,
+        instance: &InstanceRef,
+    ) -> Result<messages::ObservationRevision, &'static str> {
+        authorize(identity, grants, session)?;
+        let writer = self.read_snapshot().map_err(|_| "index_unavailable")?;
+        writer
+            .connection()
+            .execute_batch("BEGIN DEFERRED")
+            .map_err(|_| "index_unavailable")?;
+        let address = binding(&writer, session, instance, &self.generation)?;
+        let version: i64 = writer
+            .connection()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|_| "index_unavailable")?;
+        if !matches!(version, 4 | 5) {
+            return Err("index_unavailable");
+        }
+        let key = canonical_session_ref(&address).map_err(|_| "index_unavailable")?;
+        messages::observation_revision(writer.connection(), &key).map_err(|error| error.code())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_message_observations_at(
+        &self,
+        identity: &ConnectionIdentity,
+        grants: &[Grant],
+        session: &SessionRef,
+        instance: &InstanceRef,
+        rows: &[observation::ObservedMessage],
+        complete: bool,
+        expected: &messages::ObservationRevision,
+    ) -> Result<usize, &'static str> {
+        self.observe_messages_inner(
+            identity,
+            grants,
+            session,
+            instance,
+            rows,
+            complete,
+            false,
+            Some(expected),
+        )
     }
 
     /// Add terminal metadata from bounded native turns, retaining native IDs.
@@ -285,7 +387,41 @@ impl ScopedAuthority {
                 positional_id: false,
             })
             .collect();
-        self.observe_messages_inner(identity, grants, session, instance, &rows, false, true)
+        self.observe_messages_inner(
+            identity, grants, session, instance, &rows, false, true, None,
+        )
+    }
+
+    /// Commit optional enrichment only if its before-I/O revision still holds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enrich_session_messages_at(
+        &self,
+        identity: &ConnectionIdentity,
+        grants: &[Grant],
+        session: &SessionRef,
+        instance: &InstanceRef,
+        rows: &[IndexedMessage],
+        expected: &messages::ObservationRevision,
+    ) -> Result<usize, &'static str> {
+        let rows: Vec<_> = rows
+            .iter()
+            .cloned()
+            .map(|message| observation::ObservedMessage {
+                message,
+                finality_known: true,
+                positional_id: false,
+            })
+            .collect();
+        self.observe_messages_inner(
+            identity,
+            grants,
+            session,
+            instance,
+            &rows,
+            false,
+            true,
+            Some(expected),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -298,20 +434,36 @@ impl ScopedAuthority {
         rows: &[observation::ObservedMessage],
         complete: bool,
         enrichment: bool,
+        expected: Option<&messages::ObservationRevision>,
     ) -> Result<usize, &'static str> {
         authorize(identity, grants, session)?;
         let (_gate, mut writer) = self.lock().map_err(|_| "index_unavailable")?;
         let address = binding(&writer, session, instance, &self.generation)?;
         v5(writer.connection())?;
         let key = canonical_session_ref(&address).map_err(|_| "index_unavailable")?;
+        Self::observe_messages_locked(&mut writer, &key, rows, complete, enrichment, expected)
+    }
+
+    /// The caller already checked ACL, generation, and exact binding while
+    /// holding this writer's pinned gate. No gate release/reacquire is needed.
+    pub(super) fn observe_messages_locked(
+        writer: &mut Writer,
+        key: &str,
+        rows: &[observation::ObservedMessage],
+        complete: bool,
+        enrichment: bool,
+        expected: Option<&messages::ObservationRevision>,
+    ) -> Result<usize, &'static str> {
         let observed: Vec<_> = rows
             .iter()
             .filter(|row| complete || !row.positional_id)
             .collect();
         let mut rows: Vec<_> = observed.iter().map(|row| row.message.clone()).collect();
-        if complete {
-            reuse_native_ids(writer.connection(), &key, &mut rows)?;
-        }
+        let inferred_ids = if complete {
+            reuse_native_ids(writer.connection(), key, &mut rows)?
+        } else {
+            BTreeSet::new()
+        };
         let unknown_finality: BTreeSet<_> = rows
             .iter()
             .zip(&observed)
@@ -323,17 +475,17 @@ impl ScopedAuthority {
             .map(|row| row.message_id.clone())
             .collect::<Vec<_>>();
         let numbering =
-            messages::numbering(writer.connection(), &key, &ids).map_err(|e| e.code())?;
+            messages::numbering(writer.connection(), key, &ids).map_err(|e| e.code())?;
         let disconnected = !complete
             && numbering.next_message_no > 1
             && numbering.known.is_empty()
             && !rows.is_empty();
         let later =
-            disconnected && !enrichment && later_completed_tail(writer.connection(), &key, &rows)?;
+            disconnected && !enrichment && later_completed_tail(writer.connection(), key, &rows)?;
         let (mut rows, sparse_extension) = if enrichment {
             sparse_numbered(
                 writer.connection(),
-                &key,
+                key,
                 &rows,
                 &numbering.known,
                 numbering.next_message_no,
@@ -361,22 +513,13 @@ impl ScopedAuthority {
                 false,
             )
         };
-        if disconnected || sparse_extension {
-            // This proves only a later observed window, never continuous coverage.
-            writer
-                .connection()
-                .execute(
-                    "UPDATE session_search_state SET content_truncated=1 WHERE session_ref=?1",
-                    [&key],
-                )
-                .map_err(|_| "index_unavailable")?;
-        }
-        if rows.is_empty() && !complete {
-            return Ok(0);
-        }
         // A normalized history page can omit terminal metadata retained by an
         // earlier exact turn observation. Equal native IDs and text preserve it.
         for row in &mut rows {
+            if inferred_ids.contains(&row.message_id) {
+                // Matching text is not proof that this is the completed native item.
+                continue;
+            }
             let saved = writer.connection().query_row(
                 "SELECT role,content,is_final,finished_at,timestamp_ms FROM session_search_messages WHERE session_ref=?1 AND message_id=?2",
                 params![key, row.message_id], |value| Ok((value.get::<_, String>(0)?, value.get::<_, String>(1)?, value.get::<_, bool>(2)?, value.get::<_, Option<String>>(3)?, value.get::<_, Option<i64>>(4)?)),
@@ -393,13 +536,16 @@ impl ScopedAuthority {
                 }
             }
         }
-        let changed = if complete {
-            messages::upsert_complete_messages(writer.connection_mut(), &key, &rows)
-        } else {
-            messages::upsert_messages(writer.connection_mut(), &key, &rows)
-        }
-        .map_err(|e| e.code())?;
-        Ok(changed.inserted + changed.updated)
+        let changed = messages::upsert_observation(
+            writer.connection_mut(),
+            key,
+            &rows,
+            complete,
+            disconnected || sparse_extension,
+            expected,
+        )
+        .map_err(|error| error.code())?;
+        Ok(changed.changed())
     }
 
     pub(crate) fn needs_completion_observation(
@@ -428,7 +574,7 @@ impl ScopedAuthority {
         bytes: &[u8],
         complete: bool,
     ) -> Result<usize, &'static str> {
-        let observed = observation::transcript_observation(bytes);
+        let observed = observation::transcript_observation_with_truncation(bytes, !complete);
         if !observed.recognized {
             return Ok(0);
         }
@@ -568,6 +714,160 @@ mod tests {
     }
 
     #[test]
+    fn inferred_ids_reserve_explicit_ids_and_reject_ambiguous_text() {
+        let saved = |ids: &[&str]| {
+            ids.iter()
+                .map(|id| (id.to_string(), "user".into(), "same".into()))
+                .collect::<Vec<_>>()
+        };
+        for (incoming, existing, expected) in [
+            (vec!["a", "position:2"], vec!["a"], vec!["a", "position:2"]),
+            (vec!["position:1"], vec!["a", "b"], vec!["position:1"]),
+            (
+                vec!["position:1", "position:2"],
+                vec!["a"],
+                vec!["position:1", "position:2"],
+            ),
+            (vec!["position:1"], vec!["a"], vec!["a"]),
+        ] {
+            let mut rows = incoming
+                .iter()
+                .map(|id| {
+                    let mut value = row(id);
+                    value.text = "same".into();
+                    value
+                })
+                .collect::<Vec<_>>();
+            reuse_unique_native_ids(&mut rows, &saved(&existing));
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row.message_id.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn inferred_identity_never_inherits_completion_proof_from_text_alone() {
+        let fixture = Fixture::new();
+        let mut saved = row("native-answer");
+        saved.role = "assistant".into();
+        saved.text = "same".into();
+        saved.is_final = true;
+        fixture
+            .authority
+            .observe_session_messages(
+                &fixture.identity,
+                &fixture.grants,
+                &fixture.session,
+                &fixture.instance,
+                &[saved],
+                true,
+            )
+            .unwrap();
+        fixture
+            .authority
+            .observe_transcript(
+                &fixture.identity,
+                &fixture.grants,
+                &fixture.session,
+                &fixture.instance,
+                br#"[{"role":"assistant","text":"same"}]"#,
+                true,
+            )
+            .unwrap();
+        let result = fixture
+            .authority
+            .indexed_session_call(
+                &fixture.identity,
+                &fixture.grants,
+                &fixture.instance,
+                &fixture.last(),
+            )
+            .unwrap();
+        assert_eq!(payload(result)["code"], "no_completed_assistant");
+    }
+
+    #[test]
+    fn snapshot_deletion_is_reported_once_and_uses_the_checked_writer() {
+        let fixture = Fixture::new();
+        let index = |snapshot, content| {
+            fixture
+                .authority
+                .index_transcript_snapshot(
+                    &fixture.identity,
+                    &fixture.grants,
+                    &fixture.session,
+                    &fixture.instance,
+                    snapshot,
+                    content,
+                    false,
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            index("first", r#"[{"id":"a","role":"user","text":"first"}]"#),
+            crate::search::index::IndexOutcome::Updated
+        );
+        assert_eq!(
+            index("empty", "[]"),
+            crate::search::index::IndexOutcome::Updated
+        );
+        assert_eq!(
+            index("empty-repeat", "[]"),
+            crate::search::index::IndexOutcome::Unchanged
+        );
+    }
+
+    #[test]
+    fn idless_partial_snapshot_uses_legacy_only_until_normalized_rows_exist() {
+        let fixture = Fixture::new();
+        let index = || {
+            fixture
+                .authority
+                .index_transcript_snapshot(
+                    &fixture.identity,
+                    &fixture.grants,
+                    &fixture.session,
+                    &fixture.instance,
+                    "partial",
+                    r#"{"role":"user","text":"prefixneedle"}"#,
+                    true,
+                )
+                .unwrap()
+        };
+        assert_eq!(index(), crate::search::index::IndexOutcome::Updated);
+        {
+            let writer = fixture.authority.read_snapshot().unwrap();
+            let hits: i64 = writer.connection().query_row("SELECT count(*) FROM session_search_fts WHERE session_search_fts MATCH 'prefixneedle'", [], |row| row.get(0)).unwrap();
+            assert_eq!(hits, 1);
+        }
+        fixture
+            .authority
+            .observe_transcript(
+                &fixture.identity,
+                &fixture.grants,
+                &fixture.session,
+                &fixture.instance,
+                br#"[{"id":"a","role":"user","text":"normalized"}]"#,
+                true,
+            )
+            .unwrap();
+        assert_eq!(index(), crate::search::index::IndexOutcome::Skipped);
+        let writer = fixture.authority.read_snapshot().unwrap();
+        let text: String = writer
+            .connection()
+            .query_row(
+                "SELECT content FROM session_search_messages WHERE message_id='a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(text, "normalized");
+    }
+
+    #[test]
     fn rolling_tail_keeps_native_positions_and_disconnected_tail_is_not_appended() {
         let known = BTreeMap::from([("b".into(), 2), ("c".into(), 3)]);
         let rows = numbered(&[row("b"), row("c"), row("d")], &known, 4, false, false);
@@ -581,6 +881,85 @@ mod tests {
             full.iter().map(|r| r.message_no).collect::<Vec<_>>(),
             [1, 2, 3]
         );
+    }
+
+    #[test]
+    fn sparse_partial_window_preserves_reasoning_gaps_and_appends_only_after_latest_anchor() {
+        let known = BTreeMap::from([("u1".into(), 1), ("a1".into(), 3)]);
+        let rows = numbered(
+            &[row("u1"), row("a1"), row("u2"), row("a2")],
+            &known,
+            4,
+            false,
+            false,
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.message_id.as_str(), row.message_no))
+                .collect::<Vec<_>>(),
+            [("u1", 1), ("a1", 3), ("u2", 4), ("a2", 5)]
+        );
+        for (incoming, next) in [
+            (vec![row("u1"), row("a1"), row("new")], 5),
+            (vec![row("a1"), row("u1"), row("new")], 4),
+            (vec![row("new"), row("u1"), row("a1")], 4),
+        ] {
+            let rows = numbered(&incoming, &known, next, false, false);
+            assert!(!rows.iter().any(|row| row.message_id == "new"));
+        }
+    }
+
+    #[test]
+    fn partial_native_turn_after_reasoning_gap_remains_searchable_without_renumbering() {
+        let fixture = Fixture::new();
+        let observe = |rows: &[IndexedMessage], complete| {
+            fixture
+                .authority
+                .observe_session_messages(
+                    &fixture.identity,
+                    &fixture.grants,
+                    &fixture.session,
+                    &fixture.instance,
+                    rows,
+                    complete,
+                )
+                .unwrap()
+        };
+        observe(&[row("u1"), row("reasoning"), row("a1")], true);
+        observe(
+            &[row("u1"), row("a1"), row("needle u2"), row("needle a2")],
+            false,
+        );
+        let result = payload(
+            fixture
+                .authority
+                .indexed_session_call(
+                    &fixture.identity,
+                    &fixture.grants,
+                    &fixture.instance,
+                    &fixture.search(&fixture.session.0),
+                )
+                .unwrap(),
+        );
+        let mut numbers = result["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["message_no"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        numbers.sort_unstable();
+        assert_eq!(numbers, [4, 5]);
+        assert_eq!(result["coverage"], "partial");
+        let writer = fixture.authority.read_snapshot().unwrap();
+        let reasoning: i64 = writer
+            .connection()
+            .query_row(
+                "SELECT message_no FROM session_search_messages WHERE message_id='reasoning'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reasoning, 2);
     }
 
     #[test]
@@ -758,6 +1137,131 @@ mod tests {
     }
     fn payload(result: CallToolResult) -> Value {
         result.structured_content.unwrap()
+    }
+
+    #[tokio::test]
+    async fn stale_native_page_is_returned_without_erasing_a_newer_index_commit() {
+        struct RacingReader {
+            authority: ScopedAuthority,
+            identity: ConnectionIdentity,
+            grants: Vec<Grant>,
+            session: SessionRef,
+            instance: InstanceRef,
+        }
+        impl ScopedMessageReader for RacingReader {
+            fn read_messages(&mut self, _: &SessionAddress) -> Result<Value, ()> {
+                self.authority.observe_transcript(&self.identity, &self.grants, &self.session, &self.instance,
+                    br#"[{"id":"a","role":"user","text":"first"},{"id":"b","role":"user","text":"needle new"}]"#, true).unwrap();
+                Ok(
+                    json!({"messages":[{"id":"a","role":"user","text":"first"}],"next_cursor":null,"complete":true}),
+                )
+            }
+        }
+        let fixture = Fixture::new();
+        let reader = RacingReader {
+            authority: fixture.authority.clone(),
+            identity: fixture.identity.clone(),
+            grants: fixture.grants.clone(),
+            session: fixture.session.clone(),
+            instance: fixture.instance.clone(),
+        };
+        let app = ScopedReadApplication::new(
+            fixture.authority.clone(),
+            fixture.instance.clone(),
+            fixture.grants.clone(),
+            reader,
+        );
+        let page = payload(
+            app.call(
+                &fixture.identity,
+                catalog::Request::Session(catalog::Session::Messages {
+                    session_ref: fixture.session.0.clone(),
+                    cursor: None,
+                }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(page["page"]["messages"].as_array().unwrap().len(), 1);
+        let result = payload(
+            fixture
+                .authority
+                .indexed_session_call(
+                    &fixture.identity,
+                    &fixture.grants,
+                    &fixture.instance,
+                    &fixture.search(&fixture.session.0),
+                )
+                .unwrap(),
+        );
+        assert_eq!(result["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(result["matches"][0]["message_no"], 2);
+    }
+
+    #[tokio::test]
+    async fn native_fallback_and_continuation_observe_partial_messages() {
+        struct PagingReader;
+        impl ScopedMessageReader for PagingReader {
+            fn read_messages(&mut self, _: &SessionAddress) -> Result<Value, ()> {
+                Ok(
+                    json!({"messages":[{"id":"a","role":"user","text":"needle first"}],"next_cursor":"next","complete":false}),
+                )
+            }
+            fn supports_native_pagination(&self) -> bool {
+                true
+            }
+            fn read_message_snapshot(
+                &mut self,
+                _: &SessionAddress,
+            ) -> Result<Option<Vec<Value>>, ()> {
+                Err(())
+            }
+            fn read_native_page(
+                &mut self,
+                _: &SessionAddress,
+                cursor: &str,
+            ) -> Result<Option<Value>, ()> {
+                assert_eq!(cursor, "next");
+                Ok(Some(
+                    json!({"messages":[{"id":"a","role":"user","text":"needle first"},{"id":"b","role":"user","text":"needle second"}],"next_cursor":null,"complete":true}),
+                ))
+            }
+        }
+        let fixture = Fixture::new();
+        let app = ScopedReadApplication::new(
+            fixture.authority.clone(),
+            fixture.instance.clone(),
+            fixture.grants.clone(),
+            PagingReader,
+        );
+        let request = |cursor| {
+            catalog::Request::Session(catalog::Session::Messages {
+                session_ref: fixture.session.0.clone(),
+                cursor,
+            })
+        };
+        let first = payload(app.call(&fixture.identity, request(None)).await.unwrap());
+        let cursor = first["page"]["next_cursor"].as_str().unwrap().to_owned();
+        let second = payload(
+            app.call(&fixture.identity, request(Some(cursor)))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(second["page"]["messages"].as_array().unwrap().len(), 2);
+        let result = payload(
+            fixture
+                .authority
+                .indexed_session_call(
+                    &fixture.identity,
+                    &fixture.grants,
+                    &fixture.instance,
+                    &fixture.search(&fixture.session.0),
+                )
+                .unwrap(),
+        );
+        assert_eq!(result["matches"].as_array().unwrap().len(), 2);
+        assert_eq!(result["coverage"], "partial");
+        assert_eq!(result["numbering"], "observed");
     }
 
     #[tokio::test]
@@ -1110,7 +1614,11 @@ mod tests {
                     json!({"messages":[{"id":"a","turn_id":"t","role":"assistant","text":"done"}],"next_cursor":null,"complete":false}),
                 )
             }
-            fn read_index_observation(&mut self, _: &SessionAddress) -> Result<Option<Value>, ()> {
+            fn read_index_observation(
+                &mut self,
+                _: &SessionAddress,
+                _: std::time::Instant,
+            ) -> Result<Option<Value>, ()> {
                 self.metadata.fetch_add(1, Ordering::Relaxed);
                 Ok(Some(
                     json!({"turns":[{"id":"t","status":"completed","items":[{"id":"a","type":"agentMessage","phase":"final_answer","text":"done"}]}]}),
@@ -1136,7 +1644,9 @@ mod tests {
             })
         };
         let first = payload(app.call(&fixture.identity, read()).await.unwrap());
+        app.finish_index_observation().await;
         let second = payload(app.call(&fixture.identity, read()).await.unwrap());
+        app.finish_index_observation().await;
         assert_eq!(
             first, second,
             "private terminal metadata cannot change public pages"
@@ -1147,5 +1657,140 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert_eq!(metadata.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn ready_page_does_not_wait_for_enrichment_and_late_metadata_cannot_overwrite_a_newer_row()
+     {
+        struct GatedMetadata {
+            entered: Option<tokio::sync::oneshot::Sender<()>>,
+            release: std::sync::mpsc::Receiver<()>,
+            returned: Arc<AtomicUsize>,
+        }
+        impl ScopedMessageReader for GatedMetadata {
+            fn read_messages(&mut self, _: &SessionAddress) -> Result<Value, ()> {
+                Ok(
+                    json!({"messages":[{"id":"a","role":"assistant","text":"old"}],"next_cursor":null,"complete":false}),
+                )
+            }
+            fn read_index_observation(
+                &mut self,
+                _: &SessionAddress,
+                _: std::time::Instant,
+            ) -> Result<Option<Value>, ()> {
+                self.entered.take().unwrap().send(()).unwrap();
+                let released = self
+                    .release
+                    .recv_timeout(std::time::Duration::from_secs(30));
+                self.returned.store(1, Ordering::SeqCst);
+                released.map_err(|_| ())?;
+                Ok(Some(
+                    json!({"turns":[{"id":"t","status":"completed","items":[{"id":"a","type":"agentMessage","phase":"final_answer","text":"old"}]}]}),
+                ))
+            }
+        }
+        struct SecondApplication(Arc<AtomicUsize>);
+        impl ScopedMessageReader for SecondApplication {
+            fn read_messages(&mut self, _: &SessionAddress) -> Result<Value, ()> {
+                Ok(
+                    json!({"messages":[{"id":"a","role":"assistant","text":"old"}],"next_cursor":null,"complete":false}),
+                )
+            }
+            fn read_index_observation(
+                &mut self,
+                _: &SessionAddress,
+                _: std::time::Instant,
+            ) -> Result<Option<Value>, ()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }
+        }
+        let fixture = Fixture::new();
+        let slot = crate::application::scoped_stop::mcp_read::IndexObservationSlot::default();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let returned = Arc::new(AtomicUsize::new(0));
+        let app = ScopedReadApplication::new(
+            fixture.authority.clone(),
+            fixture.instance.clone(),
+            fixture.grants.clone(),
+            GatedMetadata {
+                entered: Some(entered),
+                release: blocked,
+                returned: Arc::clone(&returned),
+            },
+        )
+        .with_index_observation_slot(slot.clone());
+        let page = payload(
+            app.call(
+                &fixture.identity,
+                catalog::Request::Session(catalog::Session::Messages {
+                    session_ref: fixture.session.0.clone(),
+                    cursor: None,
+                }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(page["page"]["messages"][0]["text"], "old");
+        started.await.unwrap();
+        assert_eq!(
+            returned.load(Ordering::SeqCst),
+            0,
+            "a ready page must be returned before optional metadata"
+        );
+        let repeated = Arc::new(AtomicUsize::new(0));
+        let next_app = ScopedReadApplication::new(
+            fixture.authority.clone(),
+            fixture.instance.clone(),
+            fixture.grants.clone(),
+            SecondApplication(Arc::clone(&repeated)),
+        )
+        .with_index_observation_slot(slot);
+        let second = payload(
+            next_app
+                .call(
+                    &fixture.identity,
+                    catalog::Request::Session(catalog::Session::Messages {
+                        session_ref: fixture.session.0.clone(),
+                        cursor: None,
+                    }),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(second, page);
+        let mut newer = row("a");
+        newer.role = "assistant".into();
+        newer.text = "new needle".into();
+        fixture
+            .authority
+            .observe_session_messages(
+                &fixture.identity,
+                &fixture.grants,
+                &fixture.session,
+                &fixture.instance,
+                &[newer],
+                false,
+            )
+            .unwrap();
+        release.send(()).unwrap();
+        app.finish_index_observation().await;
+        next_app.finish_index_observation().await;
+        assert_eq!(
+            repeated.load(Ordering::SeqCst),
+            0,
+            "owner slot must survive application recreation"
+        );
+        let result = payload(
+            app.call(&fixture.identity, fixture.search(&fixture.session.0))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(result["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            payload(app.call(&fixture.identity, fixture.last()).await.unwrap())["code"],
+            "no_completed_assistant"
+        );
     }
 }

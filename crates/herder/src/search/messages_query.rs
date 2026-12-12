@@ -111,7 +111,7 @@ fn emit(expression: &Expression<usize>, scored: bool, clauses: &mut Vec<String>)
             );
             if *operator != Operator::Not {
                 evidence.push_str(&format!(
-                    " UNION ALL SELECT * FROM hits_{right} WHERE session_ref IN (SELECT session_ref FROM set_{current})"
+                    " UNION SELECT * FROM hits_{right} WHERE session_ref IN (SELECT session_ref FROM set_{current})"
                 ));
             }
             (set, evidence)

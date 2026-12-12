@@ -16,6 +16,7 @@ HERDER_CLAUDE_WEB_CONFIG_DIRS=/srv/herder/claude-tg:/srv/herder/claude-default
 ```
 
 `HERDER_CLAUDE_WEB_CONFIG_DIR` remains the single-profile fallback when the
-plural setting is unset. An exact session entry in `HERDER_BROWSER_CHAT_CONFIG`
-may provide a browser fallback; wildcard browser routes are not used for an
-explicit target.
+plural setting is unset. An exact session entry in `HERDER_BROWSER_CHAT_CONFIG`,
+or a project route with a previously discovered session binding, may provide a
+browser fallback when the CLI reports `cloud_session_not_found` or
+`cloud_sender_unreachable`. Legacy wildcard browser routes are ignored.

@@ -566,9 +566,11 @@ mod tests {
         std::path::PathBuf,
         crate::application::target_gate::PinnedTargetGateGuard,
     ) {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("state.db");
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let directory = root.path().canonicalize().unwrap();
+        let path = directory.join("state.db");
         drop(Writer::create_file(&path).unwrap());
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(include_str!("migration_v1_v2.sql"))
@@ -576,7 +578,7 @@ mod tests {
         conn.execute_batch(include_str!("migration_v2_v3.sql"))
             .unwrap();
         drop(conn);
-        let gate_path = root.path().join("gate");
+        let gate_path = directory.join("gate");
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
