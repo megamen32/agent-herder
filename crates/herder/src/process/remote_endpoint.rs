@@ -83,12 +83,12 @@ enum EndpointObservation<'a> {
         boot: &'a EndpointBoot,
     },
     StartPermit {
-        saved: Option<&'a StartPermit>,
+        saved: &'a io::Result<StartPermit>,
         boot: Option<&'a EndpointBoot>,
     },
     Snapshot,
     ReconcilePermit {
-        saved: Option<&'a StartPermit>,
+        saved: &'a io::Result<StartPermit>,
         boot: Option<&'a EndpointBoot>,
     },
     Cancellation {
@@ -115,6 +115,7 @@ enum EndpointDecision {
     PersistOrigin(RemoteHandle),
     Reuse(RemoteHandle),
     ObserveBoot,
+    PropagatePermitReadError,
     PersistPermitAndLaunch,
     ReadStatus,
     ObserveReconcilePermit,
@@ -262,11 +263,15 @@ fn endpoint_transition(
             RemoteAction::Start { handle, permit },
             EndpointObservation::StartPermit { saved, boot },
         ) => {
-            if let Some(previous) = saved {
-                if previous != permit {
-                    return Err(invalid("remote_start_already_attempted"));
+            match saved {
+                Ok(previous) => {
+                    if previous != permit {
+                        return Err(invalid("remote_start_already_attempted"));
+                    }
+                    return Ok(Reuse(handle.clone()));
                 }
-                return Ok(Reuse(handle.clone()));
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return Ok(PropagatePermitReadError),
             }
             let Some(boot) = boot else {
                 return Ok(ObserveBoot);
@@ -288,7 +293,7 @@ fn endpoint_transition(
             RemoteAction::Reconcile { handle },
             EndpointObservation::ReconcilePermit { saved, boot },
         ) => {
-            let Some(permit) = saved else {
+            let Ok(permit) = saved else {
                 return Ok(ReadReconcile);
             };
             let Some(boot) = boot else {
@@ -434,6 +439,7 @@ fn start_endpoint_with(
     config: &RemoteEndpointConfig,
     config_hash: &str,
     request: &RemoteRequest,
+    observe_boot: impl FnOnce() -> io::Result<EndpointBoot>,
     launch: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<RemoteHandle> {
     let RemoteAction::Start { handle, permit } = &request.operation else {
@@ -443,12 +449,9 @@ fn start_endpoint_with(
     let _gate = lock(&dir.join("remote-control.lock"), true)?.expect("blocking lock");
     verify_handle(store, config, handle)?;
     let marker = dir.join("remote-start-permit.json");
-    let saved = match read_json::<StartPermit>(&marker) {
-        Ok(previous) => Some(previous),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
+    let saved = read_json::<StartPermit>(&marker);
     let mut boot = None;
+    let mut observe_boot = Some(observe_boot);
     loop {
         let decision = endpoint_transition(
             None,
@@ -457,14 +460,19 @@ fn start_endpoint_with(
                 config,
                 config_hash,
                 observed: EndpointObservation::StartPermit {
-                    saved: saved.as_ref(),
+                    saved: &saved,
                     boot: boot.as_ref(),
                 },
             },
         )?;
         match decision {
             EndpointDecision::Reuse(handle) => return Ok(handle),
-            EndpointDecision::ObserveBoot => boot = Some(observe_endpoint_boot(config)?),
+            EndpointDecision::ObserveBoot => {
+                boot = Some(observe_boot.take().expect("boot is observed only once")()?);
+            }
+            EndpointDecision::PropagatePermitReadError => {
+                return Err(saved.expect_err("permit read error decision"));
+            }
             EndpointDecision::PersistPermitAndLaunch => {
                 // A failed or unacknowledged launch retains this marker. A
                 // subsequent request may observe it, never repeat the launch.
@@ -501,9 +509,9 @@ fn endpoint_snapshot(
             let path = store
                 .execution_directory(&handle.execution_ref)?
                 .join("remote-start-permit.json");
-            // Reconcile has always ignored all permit-read errors. Start, above,
-            // deliberately distinguishes NotFound from every other read error.
-            let saved = read_json::<StartPermit>(&path).ok();
+            // The rule preserves reconcile's tolerance of every read error,
+            // while start propagates errors other than NotFound.
+            let saved = read_json::<StartPermit>(&path);
             let mut boot = None;
             loop {
                 match endpoint_transition(
@@ -513,7 +521,7 @@ fn endpoint_snapshot(
                         config,
                         config_hash,
                         observed: EndpointObservation::ReconcilePermit {
-                            saved: saved.as_ref(),
+                            saved: &saved,
                             boot: boot.as_ref(),
                         },
                     },
@@ -555,8 +563,13 @@ fn execute(
     let store = ExecutionStore::from_existing_root(&config.execution_root)?;
     let handle = match &request.operation {
         RemoteAction::Prepare { .. } => prepare_endpoint(&store, config, config_hash, request)?,
-        RemoteAction::Start { handle, .. } => {
-            start_endpoint_with(&store, config, config_hash, request, || {
+        RemoteAction::Start { handle, .. } => start_endpoint_with(
+            &store,
+            config,
+            config_hash,
+            request,
+            || observe_endpoint_boot(config),
+            || {
                 store
                     .launch_prepared_with_backend(
                         &handle.execution_ref,
@@ -564,8 +577,8 @@ fn execute(
                         WorkerBackend::SystemdUser,
                     )
                     .map(|_| ())
-            })?
-        }
+            },
+        )?,
         RemoteAction::Cancel { handle } => {
             verify_handle(&store, config, handle)?;
             let cancellation = store.try_cancel_unlaunched(&handle.execution_ref)?;
@@ -743,6 +756,15 @@ mod tests {
             boot_id: "boot-two".into(),
             ..permit.clone()
         };
+        let missing_permit: io::Result<StartPermit> = Err(io::Error::from(io::ErrorKind::NotFound));
+        let corrupt_permit: io::Result<StartPermit> = Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "fixture corrupt permit",
+        ));
+        let denied_permit: io::Result<StartPermit> =
+            Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let saved_permit = Ok(permit.clone());
+        let saved_different_permit = Ok(different_permit.clone());
         let changed_boot_start = request(RemoteAction::Start {
             handle: handle.clone(),
             permit: other_permit,
@@ -1000,11 +1022,11 @@ mod tests {
                 Err("remote_deadline_overflow"),
             ),
             (
-                "new start observes boot",
+                "missing start permit observes boot",
                 None,
                 &start,
                 EndpointObservation::StartPermit {
-                    saved: None,
+                    saved: &missing_permit,
                     boot: None,
                 },
                 Ok(ObserveBoot),
@@ -1014,7 +1036,7 @@ mod tests {
                 None,
                 &start,
                 EndpointObservation::StartPermit {
-                    saved: None,
+                    saved: &missing_permit,
                     boot: Some(&boot),
                 },
                 Ok(PersistPermitAndLaunch),
@@ -1024,7 +1046,7 @@ mod tests {
                 None,
                 &start,
                 EndpointObservation::StartPermit {
-                    saved: None,
+                    saved: &missing_permit,
                     boot: Some(&expired_boot),
                 },
                 Err("remote_start_permit_expired"),
@@ -1034,7 +1056,7 @@ mod tests {
                 None,
                 &start,
                 EndpointObservation::StartPermit {
-                    saved: None,
+                    saved: &missing_permit,
                     boot: Some(&other_boot),
                 },
                 Err("remote_start_permit_expired"),
@@ -1044,7 +1066,7 @@ mod tests {
                 None,
                 &changed_boot_start,
                 EndpointObservation::StartPermit {
-                    saved: None,
+                    saved: &missing_permit,
                     boot: Some(&other_boot),
                 },
                 Err("remote_boot_changed"),
@@ -1054,7 +1076,7 @@ mod tests {
                 None,
                 &start,
                 EndpointObservation::StartPermit {
-                    saved: Some(&permit),
+                    saved: &saved_permit,
                     boot: None,
                 },
                 Ok(Reuse(handle.clone())),
@@ -1064,7 +1086,7 @@ mod tests {
                 None,
                 &start,
                 EndpointObservation::StartPermit {
-                    saved: Some(&permit),
+                    saved: &saved_permit,
                     boot: Some(&expired_boot),
                 },
                 Ok(Reuse(handle.clone())),
@@ -1074,10 +1096,70 @@ mod tests {
                 None,
                 &start,
                 EndpointObservation::StartPermit {
-                    saved: Some(&different_permit),
+                    saved: &saved_different_permit,
                     boot: None,
                 },
                 Err("remote_start_already_attempted"),
+            ),
+            (
+                "corrupt start permit propagates read error",
+                None,
+                &start,
+                EndpointObservation::StartPermit {
+                    saved: &corrupt_permit,
+                    boot: None,
+                },
+                Ok(PropagatePermitReadError),
+            ),
+            (
+                "unreadable start permit propagates read error",
+                None,
+                &start,
+                EndpointObservation::StartPermit {
+                    saved: &denied_permit,
+                    boot: None,
+                },
+                Ok(PropagatePermitReadError),
+            ),
+            (
+                "start read error precedes expiry",
+                None,
+                &start,
+                EndpointObservation::StartPermit {
+                    saved: &corrupt_permit,
+                    boot: Some(&expired_boot),
+                },
+                Ok(PropagatePermitReadError),
+            ),
+            (
+                "corrupt reconcile permit still reconciles",
+                None,
+                &reconcile,
+                EndpointObservation::ReconcilePermit {
+                    saved: &corrupt_permit,
+                    boot: None,
+                },
+                Ok(ReadReconcile),
+            ),
+            (
+                "unreadable reconcile permit still reconciles",
+                None,
+                &reconcile,
+                EndpointObservation::ReconcilePermit {
+                    saved: &denied_permit,
+                    boot: None,
+                },
+                Ok(ReadReconcile),
+            ),
+            (
+                "reconcile read error does not cancel expired permit",
+                None,
+                &reconcile,
+                EndpointObservation::ReconcilePermit {
+                    saved: &corrupt_permit,
+                    boot: Some(&expired_boot),
+                },
+                Ok(ReadReconcile),
             ),
             (
                 "ordinary response status",
@@ -1098,7 +1180,7 @@ mod tests {
                 None,
                 &reconcile,
                 EndpointObservation::ReconcilePermit {
-                    saved: None,
+                    saved: &missing_permit,
                     boot: None,
                 },
                 Ok(ReadReconcile),
@@ -1108,7 +1190,7 @@ mod tests {
                 None,
                 &reconcile,
                 EndpointObservation::ReconcilePermit {
-                    saved: Some(&permit),
+                    saved: &saved_permit,
                     boot: None,
                 },
                 Ok(ObserveBoot),
@@ -1118,7 +1200,7 @@ mod tests {
                 None,
                 &reconcile,
                 EndpointObservation::ReconcilePermit {
-                    saved: Some(&permit),
+                    saved: &saved_permit,
                     boot: Some(&boot),
                 },
                 Ok(ReadReconcile),
@@ -1128,7 +1210,7 @@ mod tests {
                 None,
                 &reconcile,
                 EndpointObservation::ReconcilePermit {
-                    saved: Some(&permit),
+                    saved: &saved_permit,
                     boot: Some(&expired_boot),
                 },
                 Ok(CancelUnlaunchedAndReconcile),
@@ -1138,7 +1220,7 @@ mod tests {
                 None,
                 &reconcile,
                 EndpointObservation::ReconcilePermit {
-                    saved: Some(&permit),
+                    saved: &saved_permit,
                     boot: Some(&other_boot),
                 },
                 Ok(CancelUnlaunchedAndReconcile),
@@ -1196,14 +1278,15 @@ mod tests {
         command.cwd = root.path().canonicalize().unwrap();
         command.deadline_unix_ms = Some(unix_millis().unwrap() + 60_000);
         let record = store.prepare_start(command).unwrap();
-        let boot = capture_process(std::process::id(), &config.node_ref)
-            .unwrap()
-            .boot_id;
-        let boot_ms = super::super::remote_deadline::boot_millis().unwrap();
+        let boot = EndpointBoot {
+            id: "boot-one".into(),
+            milliseconds: 1_000,
+        };
+        let boot_ms = boot.milliseconds;
         let mut handle = handle(&config);
         handle.execution_ref = record.execution_ref.clone();
         handle.command_hash = record.payload_hash.clone();
-        handle.boot_id = boot.clone();
+        handle.boot_id = boot.id.clone();
         handle.deadline_unix_ms = record.request.deadline().unwrap();
         handle.deadline_boot_ms = boot_ms + 60_000;
         let dir = store.execution_directory(&handle.execution_ref).unwrap();
@@ -1216,7 +1299,7 @@ mod tests {
         )
         .unwrap();
         let permit = StartPermit {
-            boot_id: boot,
+            boot_id: boot.id.clone(),
             observed_boot_ms: boot_ms,
             expires_boot_ms: boot_ms + MAX_PERMIT_MS,
         };
@@ -1226,21 +1309,35 @@ mod tests {
         });
         let marker = dir.join("remote-start-permit.json");
         let launches = Cell::new(0);
-        let failed = start_endpoint_with(&store, &config, &config_hash, &start, || {
-            // This effect cannot run until the exact permit is durable.
-            assert_eq!(read_json::<StartPermit>(&marker).unwrap(), permit);
-            launches.set(launches.get() + 1);
-            Err(io::Error::other("fixture lost ACK"))
-        });
+        let failed = start_endpoint_with(
+            &store,
+            &config,
+            &config_hash,
+            &start,
+            || Ok(boot.clone()),
+            || {
+                // This effect cannot run until the exact permit is durable.
+                assert_eq!(read_json::<StartPermit>(&marker).unwrap(), permit);
+                launches.set(launches.get() + 1);
+                Err(io::Error::other("fixture lost ACK"))
+            },
+        );
         assert_eq!(failed.unwrap_err().to_string(), "fixture lost ACK");
         assert_eq!(launches.get(), 1);
         let persisted = std::fs::read(&marker).unwrap();
         drop(store);
         let reopened = ExecutionStore::from_existing_root(&config.execution_root).unwrap();
-        let reused = start_endpoint_with(&reopened, &config, &config_hash, &start, || {
-            launches.set(launches.get() + 1);
-            Ok(())
-        })
+        let reused = start_endpoint_with(
+            &reopened,
+            &config,
+            &config_hash,
+            &start,
+            || panic!("saved permit must not observe boot"),
+            || {
+                launches.set(launches.get() + 1);
+                Ok(())
+            },
+        )
         .unwrap();
         assert_eq!(reused, handle);
         let different = request(RemoteAction::Start {
@@ -1250,10 +1347,17 @@ mod tests {
                 ..permit
             },
         });
-        let rejected = start_endpoint_with(&reopened, &config, &config_hash, &different, || {
-            launches.set(launches.get() + 1);
-            Ok(())
-        });
+        let rejected = start_endpoint_with(
+            &reopened,
+            &config,
+            &config_hash,
+            &different,
+            || panic!("conflicting permit must not observe boot"),
+            || {
+                launches.set(launches.get() + 1);
+                Ok(())
+            },
+        );
         assert_eq!(
             rejected.unwrap_err().to_string(),
             "remote_start_already_attempted"
