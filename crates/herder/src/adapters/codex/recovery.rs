@@ -1216,7 +1216,8 @@ fn prior_retry_input(
             || recovery_failure(prior).is_none()
             || prior["completedAt"]
                 .as_u64()
-                .zip(current["startedAt"].as_u64()).is_none_or(|(a, b)| a > b)
+                .zip(current["startedAt"].as_u64())
+                .is_none_or(|(a, b)| a > b)
         {
             return Ok(None);
         }
@@ -1381,7 +1382,8 @@ fn recovery_failure(turn: &Value) -> Option<RecoveryFailure> {
             if !absent_or_null(turn, "completedAt")
                 && turn["completedAt"]
                     .as_u64()
-                    .zip(turn["startedAt"].as_u64()).is_none_or(|(end, start)| end < start)
+                    .zip(turn["startedAt"].as_u64())
+                    .is_none_or(|(end, start)| end < start)
             {
                 return None;
             }

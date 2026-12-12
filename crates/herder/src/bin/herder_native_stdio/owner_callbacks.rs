@@ -13,7 +13,7 @@ use herder::{
         scoped_stop::ScopedAuthority,
     },
     domain::{
-        address::{SessionAddress, SessionRef},
+        address::{InstanceRef, SessionAddress, SessionRef},
         completion::ChildCompletion,
     },
     mcp::catalog::DeliveryPeer,
@@ -21,10 +21,83 @@ use herder::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Weak,
     time::Duration,
 };
+
+type DirtySession = (InstanceRef, String);
+
+#[derive(Default)]
+struct DirtySessions(HashSet<DirtySession>);
+
+impl DirtySessions {
+    fn mark(&mut self, instance: &InstanceRef, session: &str) {
+        self.0.insert((instance.clone(), session.to_owned()));
+    }
+
+    fn take(&mut self) -> HashSet<DirtySession> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+fn opencode_terminal_session(event: &Value) -> Option<&str> {
+    if matches!(
+        event.get("type")?.as_str()?,
+        "session.execution.succeeded"
+            | "session.execution.failed"
+            | "session.execution.interrupted"
+    ) {
+        event.pointer("/data/sessionID")?.as_str()
+    } else {
+        None
+    }
+}
+
+fn sse_events(buffer: &mut Vec<u8>, chunk: &[u8]) -> Vec<Value> {
+    buffer.extend_from_slice(chunk);
+    let mut events = Vec::new();
+    while let Some((end, separator)) = buffer
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .map(|end| (end, 4))
+        .or_else(|| {
+            buffer
+                .windows(2)
+                .position(|bytes| bytes == b"\n\n")
+                .map(|end| (end, 2))
+        })
+    {
+        let frame: Vec<_> = buffer.drain(..end + separator).collect();
+        let data = String::from_utf8_lossy(&frame)
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(str::trim_start)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Ok(event) = serde_json::from_str(&data) {
+            events.push(event);
+        }
+    }
+    events
+}
+
+#[derive(Clone, Copy)]
+enum ScanKind<'a> {
+    Full,
+    Reactive(&'a HashSet<DirtySession>),
+    Legacy,
+}
+
+fn scan_includes(kind: ScanKind<'_>, owner: &BoundOwner, native_session_id: &str) -> bool {
+    match kind {
+        ScanKind::Full => true,
+        ScanKind::Legacy => owner.callback_events.is_none(),
+        ScanKind::Reactive(dirty) => dirty
+            .iter()
+            .any(|(instance, session)| instance == &owner.instance && session == native_session_id),
+    }
+}
 
 fn now() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
@@ -197,7 +270,7 @@ fn callback_parent_route(
 
 use super::owner_callback_turns::ObservedTurn;
 
-fn cloud_message(name: &str, id: &str, turn: &ObservedTurn) -> String {
+fn cloud_message(harness: &str, name: &str, id: &str, turn: &ObservedTurn) -> String {
     let (outcome, detail) = match turn.status.as_str() {
         "failed" => (
             "failed",
@@ -232,12 +305,49 @@ fn cloud_message(name: &str, id: &str, turn: &ObservedTurn) -> String {
         ),
         _ => ("unknown", turn.status.clone()),
     };
-    format!("[herder callback] Codex {name} ({id}) outcome={outcome}: {detail}")
+    let harness = match harness {
+        "opencode" => "OpenCode",
+        "codex" => "Codex",
+        other => other,
+    };
+    format!("[herder callback] {harness} {name} ({id}) outcome={outcome}: {detail}")
 }
 
 #[cfg(test)]
 mod callback_tests {
     use super::*;
+
+    #[test]
+    fn recorded_callback_is_skipped_before_native_history_read() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE settings(scope TEXT, setting_key TEXT, value_json TEXT);")
+            .unwrap();
+        let child = "session:child";
+        let turn = "enrolled-user";
+        db.execute(
+            "INSERT INTO settings(scope,setting_key,value_json) VALUES (?1,?2,?3)",
+            rusqlite::params![
+                "completion-outbox-v1",
+                completion::outbox_key(child, turn),
+                json!({
+                    "item": {"child":child,"parent":"claude-web:parent","event_id":turn,
+                        "request_key":"callback","payload":{}},
+                    "attempts":0,"ready_at":0,"finished":false,"receipt":null
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        assert!(callback_recorded_in(&db, child, turn));
+        assert!(!callback_recorded_in(&db, child, "another-turn"));
+        assert!(skip_recorded_before_native_read(true, true));
+    }
+
+    #[test]
+    fn codex_recovery_is_not_skipped_for_an_existing_outbox_row() {
+        assert!(!skip_recorded_before_native_read(false, true));
+    }
+
     #[test]
     fn cloud_outcomes() {
         use super::super::owner_callback_turns::terminal_turns;
@@ -254,7 +364,7 @@ mod callback_tests {
         let retries = ["b", "c", "e"].map(str::to_owned).into();
         let outcomes: Vec<_> = terminal_turns(&thread, &retries)
             .iter()
-            .map(|turn| cloud_message("probe", "child", turn))
+            .map(|turn| cloud_message("codex", "probe", "child", turn))
             .collect();
         assert_eq!(
             outcomes,
@@ -267,6 +377,24 @@ mod callback_tests {
                 "[herder callback] Codex probe (child) outcome=interrupted: FAILED (aborted): aborted",
                 "[herder callback] Codex probe (child) outcome=completed: completed without an assistant response",
             ]
+        );
+    }
+
+    #[test]
+    fn cloud_outcome_uses_the_child_harness_label() {
+        let turn = ObservedTurn {
+            turn_id: "turn".into(),
+            enrolled_turn: "turn".into(),
+            status: "failed".into(),
+            title: None,
+            last_assistant: None,
+            cause: None,
+            failure: Some("FAILED (unrecognized_provider): Unknown provider".into()),
+        };
+
+        assert_eq!(
+            cloud_message("opencode", "session", "child", &turn),
+            "[herder callback] OpenCode session (child) outcome=failed: FAILED (unrecognized_provider): Unknown provider"
         );
     }
 }
@@ -308,29 +436,208 @@ mod reportable_tests {
 const FULL_READ_BUDGET: usize = 8;
 
 /// A thread is read in full only when its index stamp moved since the last read.
-fn unchanged(seen: &HashMap<SessionRef, i64>, child: &SessionRef, stamp: Option<&i64>) -> bool {
+fn unchanged<K: std::hash::Hash + Eq>(
+    seen: &HashMap<K, i64>,
+    child: &K,
+    stamp: Option<&i64>,
+) -> bool {
     stamp.is_some_and(|stamp| seen.get(child) == Some(stamp))
+}
+
+fn callback_recorded(binding: &BoundOwner, child: &str, turn: &str) -> bool {
+    let Ok(db) = read_store(&binding.policy) else {
+        return false;
+    };
+    callback_recorded_in(&db, child, turn)
+}
+
+fn callback_recorded_in(db: &rusqlite::Connection, child: &str, turn: &str) -> bool {
+    let key = completion::outbox_key(child, turn);
+    completion::outbox_status(db, &key).is_some()
+}
+
+fn skip_recorded_before_native_read(native_opencode: bool, recorded: bool) -> bool {
+    native_opencode && recorded
+}
+
+fn reconcile_seen<K: Eq + std::hash::Hash>(seen: &mut HashMap<K, i64>, current: &HashSet<K>) {
+    seen.retain(|key, _| current.contains(key));
+}
+
+#[cfg(test)]
+fn select_candidates<K: Clone + Eq + std::hash::Hash>(
+    rows: &[(K, bool, bool)],
+    pending: &mut VecDeque<K>,
+) -> HashSet<K> {
+    select_candidates_with_budget(rows, pending, FULL_READ_BUDGET)
+}
+
+fn select_candidates_with_budget<K: Clone + Eq + std::hash::Hash>(
+    rows: &[(K, bool, bool)],
+    pending: &mut VecDeque<K>,
+    budget: usize,
+) -> HashSet<K> {
+    let eligible: HashSet<_> = rows
+        .iter()
+        .filter(|(_, changed, controlled)| *changed && *controlled)
+        .map(|(key, _, _)| key.clone())
+        .collect();
+    pending.retain(|key| eligible.contains(key));
+    let mut queued: HashSet<_> = pending.iter().cloned().collect();
+    for (key, changed, controlled) in rows {
+        if *changed && *controlled && queued.insert(key.clone()) {
+            pending.push_back(key.clone());
+        }
+    }
+    let mut selected = HashSet::new();
+    for _ in 0..budget {
+        let Some(key) = pending.pop_front() else {
+            break;
+        };
+        selected.insert(key);
+    }
+    selected
+}
+
+fn select_for_scan<K: Clone + Eq + std::hash::Hash>(
+    rows: &[(K, bool, bool)],
+    pending: &mut VecDeque<K>,
+    kind: ScanKind<'_>,
+) -> HashSet<K> {
+    if matches!(kind, ScanKind::Reactive(_)) {
+        return rows
+            .iter()
+            .filter(|(_, changed, controlled)| *changed && *controlled)
+            .map(|(key, _, _)| key.clone())
+            .collect();
+    }
+    let budget = if matches!(kind, ScanKind::Full) {
+        usize::MAX
+    } else {
+        FULL_READ_BUDGET
+    };
+    select_candidates_with_budget(rows, pending, budget)
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct RegistrationKey {
+    db: std::path::PathBuf,
+    generation: String,
+    principal: String,
+    reference: String,
+    native: String,
+    parent: DeliveryPeer,
+    completion: Option<(String, Option<String>)>,
+}
+
+fn registration_key(
+    db: &std::path::Path,
+    generation: &str,
+    principal: &str,
+    child: &TrackedChild,
+) -> RegistrationKey {
+    RegistrationKey {
+        db: db.to_path_buf(),
+        generation: generation.to_owned(),
+        principal: principal.to_owned(),
+        reference: child.reference.clone(),
+        native: child.target.native_session_id.clone(),
+        parent: child.parent.clone(),
+        completion: child
+            .completion
+            .as_ref()
+            .map(|c| (c.turn_id.clone(), c.name.clone())),
+    }
+}
+
+fn scan_work<A, T>(
+    selected: bool,
+    controlled: bool,
+    authorize: impl FnOnce() -> Option<A>,
+    skip: impl FnOnce(&A) -> bool,
+    running: impl FnOnce(&A) -> bool,
+    read: impl FnOnce(&A) -> T,
+) -> Option<(A, T)> {
+    if !selected {
+        return None;
+    }
+    let address = authorize()?;
+    if skip(&address) || (controlled && running(&address)) {
+        return None;
+    }
+    let result = read(&address);
+    Some((address, result))
 }
 
 /// Terminal turns become outbox rows here. Only children with a parent are
 /// tracked and nothing in a tick waits for a parent: the delivery worker
 /// sends what this scan accepted.
-fn scan(bindings: &[BoundOwner], seen: &mut HashMap<SessionRef, i64>) -> (usize, usize) {
+fn scan(
+    bindings: &[BoundOwner],
+    seen: &mut HashMap<RegistrationKey, i64>,
+    pending: &mut VecDeque<RegistrationKey>,
+    kind: ScanKind<'_>,
+) -> (usize, usize) {
     let groups: Vec<_> = bindings
         .iter()
         .filter(|b| b.adapter_available)
-        .filter_map(|b| tracked_children(b).ok().map(|children| (b, children)))
+        .filter_map(|b| {
+            tracked_children(b).ok().map(|children| {
+                let stamps = b.callback_stamps(
+                    &children
+                        .iter()
+                        .filter(|child| scan_includes(kind, b, &child.target.native_session_id))
+                        .map(|child| child.target.native_session_id.clone())
+                        .collect::<Vec<_>>(),
+                );
+                (b, children, stamps)
+            })
+        })
         .collect();
-    let tracked: usize = groups.iter().map(|(_, children)| children.len()).sum();
+    let tracked: usize = groups.iter().map(|(_, children, _)| children.len()).sum();
     let mut edges = std::collections::HashMap::<_, std::collections::HashMap<_, _>>::new();
-    for (binding, children) in &groups {
+    for (binding, children, _) in &groups {
         let parents = edges.entry(binding.policy.principal.0.clone()).or_default();
         for child in children {
             parents.insert(child.target.clone(), child.parent.clone());
         }
     }
+    let current: HashSet<_> = groups
+        .iter()
+        .flat_map(|(binding, children, _)| {
+            children.iter().map(|child| {
+                registration_key(
+                    &binding.policy.db,
+                    &binding.policy.generation,
+                    &binding.policy.principal.0,
+                    child,
+                )
+            })
+        })
+        .collect();
+    if !matches!(kind, ScanKind::Reactive(_)) {
+        reconcile_seen(seen, &current);
+    }
+    let seen_ref = &*seen;
+    let eligible: Vec<_> = groups
+        .iter()
+        .flat_map(|(binding, children, stamps)| {
+            children.iter().map(move |child| {
+                let key = registration_key(
+                    &binding.policy.db,
+                    &binding.policy.generation,
+                    &binding.policy.principal.0,
+                    child,
+                );
+                let changed = scan_includes(kind, binding, &child.target.native_session_id)
+                    && !unchanged(seen_ref, &key, stamps.get(&child.target.native_session_id));
+                (key, changed, binding.callback_control.is_some())
+            })
+        })
+        .collect();
+    let mut selected = select_for_scan(&eligible, pending, kind);
     let mut full_reads = 0usize;
-    for (child_owner, children) in groups {
+    for (child_owner, children, stamps) in groups {
         let policy = &child_owner.policy;
         let Ok(authority) = ScopedAuthority::new(
             policy.db.clone(),
@@ -349,49 +656,73 @@ fn scan(bindings: &[BoundOwner], seen: &mut HashMap<SessionRef, i64>) -> (usize,
                     .map(|callback| (child.reference.clone(), callback.turn_id.clone()))
             })
             .collect();
-        let stamps = child_owner.callback_stamps(
-            &children
-                .iter()
-                .map(|child| child.target.native_session_id.clone())
-                .collect::<Vec<_>>(),
-        );
-        for TrackedChild {
-            reference,
-            parent,
-            target,
-            completion,
-        } in children
-        {
+        for tracked_child in children {
+            let key = registration_key(
+                &policy.db,
+                &policy.generation,
+                &policy.principal.0,
+                &tracked_child,
+            );
+            let included =
+                scan_includes(kind, child_owner, &tracked_child.target.native_session_id);
+            let selected_child = if !included {
+                false
+            } else if child_owner.callback_control.is_some() {
+                selected.remove(&key)
+            } else {
+                true
+            };
+            let TrackedChild {
+                reference,
+                parent,
+                target,
+                completion,
+            } = tracked_child;
             if cyclic(&target, &edges[&policy.principal.0]) {
                 continue;
             }
-            let Ok((child, address, _)) = authorize_reference(
-                &child_owner.identity,
-                policy,
-                &child_owner.instance,
-                &reference,
+            let controlled = child_owner.callback_control.is_some();
+            let Some(((child, address), Ok(turns))) = scan_work(
+                selected_child,
+                controlled,
+                || {
+                    authorize_reference(
+                        &child_owner.identity,
+                        policy,
+                        &child_owner.instance,
+                        &reference,
+                    )
+                    .ok()
+                    .map(|(child, address, _)| (child, address))
+                },
+                |_| {
+                    !controlled
+                        && completion.as_ref().is_some_and(|callback| {
+                            skip_recorded_before_native_read(
+                                true,
+                                callback_recorded(child_owner, &reference, &callback.turn_id),
+                            )
+                        })
+                },
+                |(_, address)| child_owner.callback_running(address),
+                |(child, address)| {
+                    full_reads += 1;
+                    if controlled
+                        && let Some(stamp) = stamps
+                            .get(&target.native_session_id)
+                            .filter(|_| address.native_session_id == target.native_session_id)
+                    {
+                        seen.insert(key, *stamp);
+                    }
+                    child_owner.callback_turns(
+                        address,
+                        child,
+                        completion
+                            .as_ref()
+                            .map(|callback| callback.turn_id.as_str()),
+                    )
+                },
             ) else {
-                continue;
-            };
-            if child_owner.callback_control.is_some() {
-                let stamp = stamps.get(&address.native_session_id);
-                if unchanged(seen, &child, stamp) {
-                    continue;
-                }
-                // A running turn changed the index too; its owner process knows.
-                if child_owner.callback_running(&address) {
-                    continue;
-                }
-                if full_reads >= FULL_READ_BUDGET {
-                    continue;
-                }
-                full_reads += 1;
-                if let Some(stamp) = stamp {
-                    // Taken before the full read: a change during it counts again.
-                    seen.insert(child.clone(), *stamp);
-                }
-            }
-            let Ok(turns) = child_owner.callback_turns(&address, &child) else {
                 continue;
             };
             // A claude.ai parent is addressed by its own sender. Every other
@@ -417,12 +748,17 @@ fn scan(bindings: &[BoundOwner], seen: &mut HashMap<SessionRef, i64>) -> (usize,
                         .and_then(|item| item.name.as_deref())
                         .or(turn.title.as_deref())
                         .unwrap_or("session");
-                    cloud_message(name, &address.native_session_id, &turn)
+                    cloud_message(&target.harness, name, &address.native_session_id, &turn)
                 } else if turn.failure.is_some() || turn.status == "retrying" {
                     format!(
                         "[Herder] Child {} {}",
                         child.0,
-                        cloud_message("session", &address.native_session_id, &turn)
+                        cloud_message(
+                            &target.harness,
+                            "session",
+                            &address.native_session_id,
+                            &turn,
+                        )
                     )
                 } else {
                     render(
@@ -468,6 +804,17 @@ fn send_callback(
 ) -> Result<Option<Value>, ParentSinkError> {
     if let Some(session) = cloud_wait_session(&item.parent.0) {
         let sender = herder::application::browser_chat_parent::CloudCallbackSender::default();
+        if item.payload["kind"] == "explicit_cloud_delivery" {
+            let message = item.payload["message"]
+                .as_str()
+                .ok_or(ParentSinkError::unknown("invalid_callback"))?;
+            return match sender.send_explicit(session, message, &item.request_key) {
+                Err(error) if error.code == "cloud_session_not_found" => {
+                    Ok(Some(json!({"outcome":"cloud_session_not_found"})))
+                }
+                result => result.map(Some),
+            };
+        }
         return ClaudeWebParent {
             session_id: session,
             sender: &sender,
@@ -734,6 +1081,47 @@ async fn ingest_spool(owners: &[BoundOwner]) {
     }
 }
 
+enum CallbackWake {
+    Full,
+    Dirty(DirtySession),
+}
+
+async fn watch_opencode_events(
+    instance: InstanceRef,
+    connection: herder::adapters::opencode::connection::OpenCodeConnection,
+    wake: tokio::sync::mpsc::UnboundedSender<CallbackWake>,
+) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        match connection.subscribe_events().await {
+            Ok(mut response) => {
+                if wake.send(CallbackWake::Full).is_err() {
+                    return;
+                }
+                let mut buffer = Vec::new();
+                while let Ok(Some(chunk)) = response.chunk().await {
+                    backoff = Duration::from_secs(1);
+                    for event in sse_events(&mut buffer, &chunk) {
+                        if let Some(session) = opencode_terminal_session(&event)
+                            && wake
+                                .send(CallbackWake::Dirty((instance.clone(), session.to_owned())))
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+            Err(error) => eprintln!(
+                "OpenCode callback event stream unavailable instance={} cause={error}",
+                instance.instance_id
+            ),
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+}
+
 pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
     let cloud_bindings = bindings.clone();
     tokio::spawn(async move {
@@ -775,12 +1163,79 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
             ingest_spool(&owners).await;
         }
     });
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel();
+    if let Some(owners) = bindings.upgrade() {
+        let mut instances = HashSet::new();
+        for owner in owners.iter().filter(|owner| owner.adapter_available) {
+            let Some(connection) = owner.callback_events.clone() else {
+                continue;
+            };
+            if instances.insert(owner.instance.clone()) {
+                tokio::spawn(watch_opencode_events(
+                    owner.instance.clone(),
+                    connection,
+                    wake_tx.clone(),
+                ));
+            }
+        }
+    }
     let scan_bindings = bindings.clone();
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new((HashMap::new(), VecDeque::new())));
     let mut tick = 0u32;
     tokio::spawn(async move {
+        // Timer-only owners have no watcher clone, so retain the sender here.
+        let _wake_guard = wake_tx;
+        let mut legacy = tokio::time::interval(Duration::from_secs(2));
+        let mut fallback = tokio::time::interval(Duration::from_secs(5 * 60));
         loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            let kind = tokio::select! {
+                _ = legacy.tick() => ScanKind::Legacy,
+                _ = fallback.tick() => ScanKind::Full,
+                wake = wake_rx.recv() => match wake {
+                    Some(CallbackWake::Full) => ScanKind::Full,
+                    Some(CallbackWake::Dirty(first)) => {
+                        let mut dirty = DirtySessions::default();
+                        dirty.mark(&first.0, &first.1);
+                        let mut force_full = false;
+                        while let Ok(wake) = wake_rx.try_recv() {
+                            match wake {
+                                CallbackWake::Full => force_full = true,
+                                CallbackWake::Dirty((instance, session)) => {
+                                    dirty.mark(&instance, &session)
+                                }
+                            }
+                        }
+                        let dirty = dirty.take();
+                        // The set must live through the synchronous scan below.
+                        let Some(owners) = scan_bindings.upgrade() else { break };
+                        let seen = seen.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            let started = std::time::Instant::now();
+                            let Ok(mut seen) = seen.lock() else {
+                                return (0usize, 0usize, Duration::ZERO);
+                            };
+                            let (seen, cursor) = &mut *seen;
+                            let kind = if force_full {
+                                ScanKind::Full
+                            } else {
+                                ScanKind::Reactive(&dirty)
+                            };
+                            let (tracked, full_reads) = scan(&owners, seen, cursor, kind);
+                            (tracked, full_reads, started.elapsed())
+                        }).await;
+                        if let Ok((tracked, full_reads, elapsed)) = result
+                            && tracked > 0
+                        {
+                            eprintln!(
+                                "parent callback event: children={tracked} thread_reads={full_reads} elapsed_ms={}",
+                                elapsed.as_millis()
+                            );
+                        }
+                        continue;
+                    }
+                    None => break,
+                },
+            };
             let Some(owners) = scan_bindings.upgrade() else {
                 break;
             };
@@ -791,7 +1246,8 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
                 let Ok(mut seen) = seen.lock() else {
                     return (0usize, 0usize, Duration::ZERO);
                 };
-                let (tracked, full_reads) = scan(&owners, &mut seen);
+                let (seen, cursor) = &mut *seen;
+                let (tracked, full_reads) = scan(&owners, seen, cursor, kind);
                 (tracked, full_reads, started.elapsed())
             })
             .await
@@ -829,6 +1285,279 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn terminal_opencode_event_selects_its_session() {
+        for kind in [
+            "session.execution.succeeded",
+            "session.execution.failed",
+            "session.execution.interrupted",
+        ] {
+            assert_eq!(
+                opencode_terminal_session(&json!({
+                    "type": kind,
+                    "data": {"sessionID": "ses_child"}
+                })),
+                Some("ses_child")
+            );
+        }
+        assert_eq!(
+            opencode_terminal_session(&json!({
+                "type": "session.step.ended",
+                "data": {"sessionID": "ses_child"}
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn dirty_sessions_are_coalesced_until_taken() {
+        let mut dirty = DirtySessions::default();
+        let instance = InstanceRef {
+            node: herder::domain::address::NodeRef("node".into()),
+            instance_id: "instance".into(),
+        };
+        dirty.mark(&instance, "ses_child");
+        dirty.mark(&instance, "ses_child");
+        dirty.mark(&instance, "ses_other");
+
+        assert_eq!(dirty.take().len(), 2);
+        assert!(dirty.take().is_empty());
+    }
+
+    #[test]
+    fn fragmented_sse_frames_are_parsed_once() {
+        let mut buffer = Vec::new();
+        assert!(
+            sse_events(
+                &mut buffer,
+                b"event: message\r\ndata: {\"type\":\"session.execution."
+            )
+            .is_empty()
+        );
+        let events = sse_events(
+            &mut buffer,
+            b"succeeded\",\"data\":{\"sessionID\":\"ses_child\"}}\r\n\r\n",
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(opencode_terminal_session(&events[0]), Some("ses_child"));
+        assert!(buffer.is_empty());
+    }
+    // BEGIN shared causal fixture: also run unchanged on the extracted parent scan.
+    fn causal_scan(changed: &[bool]) -> (usize, usize, usize) {
+        let auth = Cell::new(0);
+        let control = Cell::new(0);
+        let reads = Cell::new(0);
+        for (index, changed) in changed.iter().copied().enumerate() {
+            let _ = scan_work(
+                changed && index < FULL_READ_BUDGET,
+                true,
+                || {
+                    auth.set(auth.get() + 1);
+                    Some(())
+                },
+                |_| !changed,
+                |_| {
+                    control.set(control.get() + 1);
+                    false
+                },
+                |_| reads.set(reads.get() + 1),
+            );
+        }
+        (auth.get(), control.get(), reads.get())
+    }
+    #[test]
+    fn causal_unchanged_rows_do_no_authorization_or_control_work() {
+        assert_eq!(causal_scan(&[false; 20]), (0, 0, 0));
+    }
+    #[test]
+    fn causal_changed_rows_never_exceed_control_budget() {
+        assert_eq!(causal_scan(&[true; 20]), (8, 8, 8));
+    }
+    // END shared causal fixture.
+    #[test]
+    fn removed_registration_readded_with_same_stamp_is_read_again() {
+        let mut seen = HashMap::from([("child", 7)]);
+        reconcile_seen(&mut seen, &HashSet::new());
+        reconcile_seen(&mut seen, &HashSet::from(["child"]));
+        let rows = [("child", !unchanged(&seen, &"child", Some(&7)), true)];
+        let selected = select_candidates(&rows, &mut VecDeque::new());
+        let auth = Cell::new(0);
+        let reads = Cell::new(0);
+        let _ = scan_work(
+            selected.contains("child"),
+            true,
+            || {
+                auth.set(auth.get() + 1);
+                Some(())
+            },
+            |_| false,
+            |_| false,
+            |_| reads.set(reads.get() + 1),
+        );
+        assert_eq!((auth.get(), reads.get()), (1, 1));
+    }
+
+    #[test]
+    fn pending_registration_that_becomes_unchanged_is_removed() {
+        let mut pending = VecDeque::new();
+        let rows: Vec<_> = (0..9).map(|i| (i, true, true)).collect();
+        select_candidates(&rows, &mut pending);
+        assert_eq!(pending.front(), Some(&8));
+        let rows: Vec<_> = (0..9).map(|i| (i, i != 8, true)).collect();
+        assert!(!select_candidates(&rows, &mut pending).contains(&8));
+        assert!(!pending.contains(&8));
+    }
+
+    #[test]
+    fn controlled_scan_bounds_actual_work_and_eventually_visits_every_row() {
+        let rows: Vec<_> = (0..21).map(|id| (id, true, true)).collect();
+        let mut pending = VecDeque::new();
+        let mut visited = HashSet::new();
+        for _ in 0..3 {
+            let selected = select_candidates(&rows, &mut pending);
+            assert!(selected.len() <= FULL_READ_BUDGET);
+            visited.extend(selected);
+        }
+        assert_eq!(visited.len(), rows.len());
+    }
+
+    #[test]
+    fn fallback_scan_visits_every_changed_row_in_one_pass() {
+        let rows: Vec<_> = (0..21).map(|id| (id, true, true)).collect();
+        assert_eq!(
+            select_candidates_with_budget(&rows, &mut VecDeque::new(), usize::MAX).len(),
+            rows.len()
+        );
+    }
+
+    #[test]
+    fn reactive_scan_does_not_reorder_legacy_pending_children() {
+        let dirty = HashSet::new();
+        let mut pending = VecDeque::from([9, 10]);
+        let selected =
+            select_for_scan(&[(1, true, true)], &mut pending, ScanKind::Reactive(&dirty));
+
+        assert_eq!(selected, HashSet::from([1]));
+        assert_eq!(pending, VecDeque::from([9, 10]));
+    }
+
+    #[test]
+    fn registration_keys_distinguish_same_child_parent_and_completion() {
+        let parent = DeliveryPeer {
+            host_id: "host".into(),
+            harness: "codex".into(),
+            native_session_id: "parent-a".into(),
+        };
+        let mut row = TrackedChild {
+            reference: "ref".into(),
+            target: DeliveryPeer {
+                native_session_id: "native".into(),
+                ..parent.clone()
+            },
+            parent: parent.clone(),
+            completion: None,
+        };
+        let key = |row: &TrackedChild| {
+            registration_key(std::path::Path::new("db"), "generation", "owner", row)
+        };
+        let base = key(&row);
+        row.parent.native_session_id = "parent-b".into();
+        let other = key(&row);
+        row.parent = parent.clone();
+        row.completion = Some(CloudCompletion {
+            sender: parent,
+            turn_id: "turn".into(),
+            name: None,
+        });
+        let explicit = key(&row);
+        let seen = HashMap::from([(base.clone(), 7)]);
+        assert!(unchanged(&seen, &base, Some(&7)));
+        assert!(!unchanged(&seen, &other, Some(&7)));
+        assert!(!unchanged(&seen, &explicit, Some(&7)));
+        let selected = select_candidates(
+            &[(other, true, true), (explicit, true, true)],
+            &mut VecDeque::new(),
+        );
+        assert_eq!(selected.len(), 2);
+    }
+
+    #[test]
+    fn running_or_unauthorized_work_never_counts_as_a_full_read() {
+        let reads = Cell::new(0);
+        assert!(
+            scan_work::<(), ()>(
+                true,
+                true,
+                || None,
+                |_| false,
+                |_| false,
+                |_| reads.set(reads.get() + 1)
+            )
+            .is_none()
+        );
+        assert!(
+            scan_work(
+                true,
+                true,
+                || Some(()),
+                |_| false,
+                |_| true,
+                |_| reads.set(reads.get() + 1)
+            )
+            .is_none()
+        );
+        assert_eq!(reads.get(), 0);
+    }
+    #[test]
+    fn pending_queue_drops_removed_rows_and_moves_failed_rows_behind_waiters() {
+        let rows: Vec<_> = (0..20).map(|i| (i, true, true)).collect();
+        let mut pending = VecDeque::new();
+        let first = select_candidates(&rows, &mut pending);
+        assert!(first.contains(&0));
+        // Simulate denied, invalid and cyclic rows: none completes a read.
+        for id in first {
+            let _ = scan_work::<(), ()>(
+                true,
+                true,
+                || if id % 2 == 0 { None } else { Some(()) },
+                |_| false,
+                |_| true,
+                |_| (),
+            );
+        }
+        let next: Vec<_> = rows.into_iter().filter(|(id, _, _)| *id != 8).collect();
+        let second = select_candidates(&next, &mut pending);
+        assert!(!second.contains(&8));
+        assert!(second.contains(&9));
+        assert!(!second.contains(&0));
+    }
+
+    #[test]
+    fn uncontrolled_adapters_do_not_share_the_controlled_budget() {
+        let reads = Cell::new(0);
+        for _ in 0..16 {
+            let _ = scan_work(
+                true,
+                false,
+                || Some(()),
+                |_| false,
+                |_| panic!("control called"),
+                |_| reads.set(reads.get() + 1),
+            );
+        }
+        assert_eq!(reads.get(), 16);
+    }
+
+    #[test]
+    fn pending_registration_survives_reorder_and_new_arrivals() {
+        let mut pending = VecDeque::new();
+        let first: Vec<_> = (0..16).map(|i| (i, true, true)).collect();
+        assert!(!select_candidates(&first, &mut pending).contains(&8));
+        let second: Vec<_> = (8..24).map(|i| (i, true, true)).collect();
+        assert!(select_candidates(&second, &mut pending).contains(&8));
+    }
     #[test]
     fn a_thread_without_a_stamp_is_always_read_and_a_known_stamp_is_read_once() {
         let child = SessionRef("session:child".into());

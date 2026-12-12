@@ -12,12 +12,14 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::{Instant, timeout_at};
 
+use crate::application::delivery_keys::CANONICAL_RESUME_PREFIX;
 use crate::domain::{
-    adapter::{Admission, DispatchPlan, NativeReceipt, ReadError, RequestKey, SendMode, SubmitError},
+    adapter::{
+        Admission, DispatchPlan, NativeReceipt, ReadError, RequestKey, SendMode, SubmitError,
+    },
     address::SessionAddress,
     recovery::{RecoveryBoundary, RecoveryFailure, RecoveryPermit, RecoveryRoute},
 };
-use crate::application::delivery_keys::CANONICAL_RESUME_PREFIX;
 
 use super::{
     MAX_MESSAGE_BYTES, MAX_REQUEST_KEY_BYTES, OpenCodeSessionControl, WAIT_WAKE_PREFIX,
@@ -96,6 +98,210 @@ struct Observation {
     project_id: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecoveryRefusal {
+    InvalidKey,
+    InvalidInput,
+    ExactModelRequired,
+    InvalidRouteOrPermit,
+    BoundaryChanged,
+    QuotaUnconfirmed,
+    BeforeModelChanged,
+    ModelSelectionUnknown,
+    QuotaBindingChanged,
+    BeforeAdmissionChanged,
+}
+
+impl From<RecoveryRefusal> for SubmitError {
+    fn from(value: RecoveryRefusal) -> Self {
+        match value {
+            RecoveryRefusal::InvalidKey => {
+                definitely_not_sent("invalid OpenCode recovery request key")
+            }
+            RecoveryRefusal::InvalidInput => {
+                definitely_not_sent("invalid OpenCode recovery input or reserve")
+            }
+            RecoveryRefusal::ExactModelRequired => {
+                definitely_not_sent("OpenCode recovery requires an exact model")
+            }
+            RecoveryRefusal::InvalidRouteOrPermit => {
+                definitely_not_sent("OpenCode recovery route or owner permit is invalid")
+            }
+            RecoveryRefusal::BoundaryChanged => {
+                definitely_not_sent("OpenCode recovery boundary is no longer current")
+            }
+            RecoveryRefusal::QuotaUnconfirmed => {
+                definitely_not_sent("OpenCode recovery quota or credential is unconfirmed")
+            }
+            RecoveryRefusal::BeforeModelChanged => {
+                definitely_not_sent("OpenCode recovery changed before model selection")
+            }
+            RecoveryRefusal::ModelSelectionUnknown => {
+                outcome_unknown(None, "OpenCode model selection outcome is unknown")
+            }
+            RecoveryRefusal::QuotaBindingChanged => {
+                definitely_not_sent("OpenCode quota binding changed after model selection")
+            }
+            RecoveryRefusal::BeforeAdmissionChanged => {
+                definitely_not_sent("OpenCode recovery state changed before synthetic admission")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryCheckpoint {
+    Initial,
+    Model,
+    Admission,
+}
+
+#[derive(Clone, Copy)]
+enum QuotaCheckpoint {
+    Before,
+    AfterModel,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct RecoveryPlan {
+    switch: bool,
+    needs_quota: bool,
+}
+
+fn recovery_plan(boundary: &RecoveryBoundary, route: &RecoveryRoute, model: &str) -> RecoveryPlan {
+    let switch = route.provider != boundary.provider || Some(model) != boundary.model.as_deref();
+    RecoveryPlan {
+        switch,
+        // Missing quota evidence alone does not gate an ordinary same-route delivery.
+        needs_quota: switch || boundary.failure == RecoveryFailure::Quota,
+    }
+}
+
+enum RecoveryStepInput<'a> {
+    Input {
+        valid_key: bool,
+        message: &'a str,
+        reserve: u8,
+        route: &'a RecoveryRoute,
+    },
+    Before {
+        boundary: &'a RecoveryBoundary,
+        observed: Option<&'a Observation>,
+    },
+    BeforeModel {
+        boundary: &'a RecoveryBoundary,
+        before: &'a Observation,
+        observed: Option<&'a Observation>,
+    },
+    BeforeAdmission {
+        boundary: &'a RecoveryBoundary,
+        before: &'a Observation,
+        route: &'a RecoveryRoute,
+        model: &'a str,
+        switch: bool,
+        observed: Option<&'a Observation>,
+    },
+    Permission {
+        checkpoint: RecoveryCheckpoint,
+        permitted: bool,
+    },
+    QuotaVerified {
+        checkpoint: QuotaCheckpoint,
+        confirmed: bool,
+    },
+    ModelAck {
+        status: Option<u16>,
+    },
+    Budget {
+        remaining: Duration,
+    },
+}
+
+type RecoveryDecision = Result<(), RecoveryRefusal>;
+
+fn recovery_step(input: RecoveryStepInput<'_>) -> RecoveryDecision {
+    let refusal = match input {
+        RecoveryStepInput::Input {
+            valid_key,
+            message,
+            reserve,
+            route,
+        } => {
+            if !valid_key {
+                Some(RecoveryRefusal::InvalidKey)
+            } else if message.trim().is_empty()
+                || message.len() > MAX_MESSAGE_BYTES
+                || reserve > 100
+            {
+                Some(RecoveryRefusal::InvalidInput)
+            } else if route
+                .model
+                .as_deref()
+                .is_none_or(|model| !valid_model_component(model))
+            {
+                Some(RecoveryRefusal::ExactModelRequired)
+            } else if !valid_model_component(&route.provider) {
+                Some(RecoveryRefusal::InvalidRouteOrPermit)
+            } else {
+                None
+            }
+        }
+        RecoveryStepInput::Before { boundary, observed } => observed
+            .is_none_or(|value| value.boundary != *boundary)
+            .then_some(RecoveryRefusal::BoundaryChanged),
+        RecoveryStepInput::BeforeModel {
+            boundary,
+            before,
+            observed,
+        } => observed
+            .is_none_or(|value| {
+                value.boundary != *boundary
+                    || value.model != before.model
+                    || value.project_id != before.project_id
+            })
+            .then_some(RecoveryRefusal::BeforeModelChanged),
+        RecoveryStepInput::BeforeAdmission {
+            boundary,
+            before,
+            route,
+            model,
+            switch,
+            observed,
+        } => observed
+            .is_none_or(|value| {
+                value.boundary != *boundary
+                    || value.idle_at != before.idle_at
+                    || value.project_id != before.project_id
+                    || value.model.provider != route.provider
+                    || value.model.id != model
+                    || (!switch && value.model != before.model)
+            })
+            .then_some(RecoveryRefusal::BeforeAdmissionChanged),
+        RecoveryStepInput::Permission {
+            checkpoint,
+            permitted,
+        } => (!permitted).then_some(match checkpoint {
+            RecoveryCheckpoint::Initial => RecoveryRefusal::InvalidRouteOrPermit,
+            RecoveryCheckpoint::Model => RecoveryRefusal::BeforeModelChanged,
+            RecoveryCheckpoint::Admission => RecoveryRefusal::BeforeAdmissionChanged,
+        }),
+        RecoveryStepInput::QuotaVerified {
+            checkpoint,
+            confirmed,
+        } => (!confirmed).then_some(match checkpoint {
+            QuotaCheckpoint::Before => RecoveryRefusal::QuotaUnconfirmed,
+            QuotaCheckpoint::AfterModel => RecoveryRefusal::QuotaBindingChanged,
+        }),
+        RecoveryStepInput::ModelAck { status } => {
+            (status != Some(204)).then_some(RecoveryRefusal::ModelSelectionUnknown)
+        }
+        RecoveryStepInput::Budget { remaining } => remaining
+            .is_zero()
+            .then_some(RecoveryRefusal::BeforeAdmissionChanged),
+    };
+    refusal.map_or(Ok(()), Err)
+}
+
 impl OpenCodeSessionControl {
     pub async fn read_recovery_boundary(
         &self,
@@ -119,113 +325,121 @@ impl OpenCodeSessionControl {
     ) -> Result<Admission, SubmitError> {
         self.check_recovery_target(target).map_err(read_refusal)?;
         let sid = target.native_session_id.as_str();
-        let id = recovery_id(sid, &key.0)
-            .ok_or_else(|| definitely_not_sent("invalid OpenCode recovery request key"))?;
-        if message.trim().is_empty() || message.len() > MAX_MESSAGE_BYTES || permit.reserve > 100 {
-            return Err(definitely_not_sent(
-                "invalid OpenCode recovery input or reserve",
-            ));
-        }
-        let model = route
-            .model
-            .as_deref()
-            .filter(|model| valid_model_component(model))
-            .ok_or_else(|| definitely_not_sent("OpenCode recovery requires an exact model"))?;
-        if !valid_model_component(&route.provider) || !(permit.still_allowed)() {
-            return Err(definitely_not_sent(
-                "OpenCode recovery route or owner permit is invalid",
-            ));
-        }
+        let id = recovery_id(sid, &key.0);
+        recovery_step(RecoveryStepInput::Input {
+            valid_key: id.is_some(),
+            message,
+            reserve: permit.reserve,
+            route,
+        })?;
+        let id = id.expect("validated recovery request key");
+        let model = route.model.as_deref().expect("validated recovery model");
+        recovery_step(RecoveryStepInput::Permission {
+            checkpoint: RecoveryCheckpoint::Initial,
+            permitted: (permit.still_allowed)(),
+        })?;
         let deadline = self.recovery_deadline();
-        let switch =
-            route.provider != boundary.provider || Some(model) != boundary.model.as_deref();
-        // A terminal provider.quota (402/429) is affirmative exhaustion evidence.
-        // A missing meter alone never gates an ordinary same-route delivery.
-        let needs_quota = switch || boundary.failure == RecoveryFailure::Quota;
+        let plan = recovery_plan(boundary, route, model);
         let before = self
             .recovery_observation(target, None, deadline)
             .await
-            .map_err(read_refusal)?
-            .filter(|value| value.boundary == *boundary)
-            .ok_or_else(|| {
-                definitely_not_sent("OpenCode recovery boundary is no longer current")
-            })?;
+            .map_err(read_refusal)?;
+        recovery_step(RecoveryStepInput::Before {
+            boundary,
+            observed: before.as_ref(),
+        })?;
+        let before = before.expect("validated recovery observation");
+        let confirmed = self
+            .verify_recovery_quota(
+                &permit,
+                route,
+                model,
+                &boundary.cwd,
+                plan.needs_quota,
+                deadline,
+            )
+            .await;
+        recovery_step(RecoveryStepInput::QuotaVerified {
+            checkpoint: QuotaCheckpoint::Before,
+            confirmed,
+        })?;
 
-        if !self
-            .verify_recovery_quota(&permit, route, model, &boundary.cwd, needs_quota, deadline)
-            .await
-        {
-            return Err(definitely_not_sent(
-                "OpenCode recovery quota or credential is unconfirmed",
-            ));
-        }
-
-        let previous = switch.then_some(&before.model);
+        let previous = plan.switch.then_some(&before.model);
         let base = session_path(sid);
-        if switch {
-            // Model selection and synthetic enqueue are separate native operations.
-            // Screen for activity again before either operation and verify the audit
-            // frame before using the changed selection.
-            if self
+        if plan.switch {
+            // Keep each permission observation after the preceding gate: callbacks
+            // must not run when an earlier state observation already refused.
+            let observed = self
                 .recovery_observation(target, None, deadline)
                 .await
-                .map_err(read_refusal)?
-                .is_none_or(|value| {
-                    value.boundary != *boundary
-                        || value.model != before.model
-                        || value.project_id != before.project_id
-                })
-                || !(permit.still_allowed)()
-                || !quota_still_available(&permit)
-            {
-                return Err(definitely_not_sent(
-                    "OpenCode recovery changed before model selection",
-                ));
-            }
+                .map_err(read_refusal)?;
+            recovery_step(RecoveryStepInput::BeforeModel {
+                boundary,
+                before: &before,
+                observed: observed.as_ref(),
+            })?;
+            recovery_step(RecoveryStepInput::Permission {
+                checkpoint: RecoveryCheckpoint::Model,
+                permitted: (permit.still_allowed)(),
+            })?;
+            recovery_step(RecoveryStepInput::Permission {
+                checkpoint: RecoveryCheckpoint::Model,
+                permitted: quota_still_available(&permit),
+            })?;
             let request = self
                 .connection()
                 .request(READ_ID, Method::POST, &format!("{base}/model"))
                 .map_err(|_| definitely_not_sent("could not build OpenCode model selection"))?
                 .json(&json!({"model": {"providerID": route.provider, "id": model}}));
             let switched = timeout_at(deadline, request.send()).await;
-            if !matches!(switched, Ok(Ok(response)) if response.status() == StatusCode::NO_CONTENT)
-            {
-                return Err(outcome_unknown(
-                    None,
-                    "OpenCode model selection outcome is unknown",
-                ));
-            }
-            if !self
-                .verify_recovery_quota(&permit, route, model, &boundary.cwd, needs_quota, deadline)
-                .await
-            {
-                return Err(definitely_not_sent(
-                    "OpenCode quota binding changed after model selection",
-                ));
-            }
+            let status = switched
+                .ok()
+                .and_then(Result::ok)
+                .map(|response| response.status().as_u16());
+            recovery_step(RecoveryStepInput::ModelAck { status })?;
+            let confirmed = self
+                .verify_recovery_quota(
+                    &permit,
+                    route,
+                    model,
+                    &boundary.cwd,
+                    plan.needs_quota,
+                    deadline,
+                )
+                .await;
+            recovery_step(RecoveryStepInput::QuotaVerified {
+                checkpoint: QuotaCheckpoint::AfterModel,
+                confirmed,
+            })?;
         }
 
         let ready = self
             .recovery_observation(target, previous, deadline)
             .await
             .map_err(read_refusal)?;
-        if ready.is_none_or(|value| {
-            value.boundary != *boundary
-                || value.idle_at != before.idle_at
-                || value.project_id != before.project_id
-                || value.model.provider != route.provider
-                || value.model.id != model
-                || (!switch && value.model != before.model)
-        }) || !(permit.still_allowed)()
-            || !quota_still_available(&permit)
-            || Instant::now() >= deadline
-        {
-            return Err(definitely_not_sent(
-                "OpenCode recovery state changed before synthetic admission",
-            ));
-        }
+        recovery_step(RecoveryStepInput::BeforeAdmission {
+            boundary,
+            before: &before,
+            route,
+            model,
+            switch: plan.switch,
+            observed: ready.as_ref(),
+        })?;
+        recovery_step(RecoveryStepInput::Permission {
+            checkpoint: RecoveryCheckpoint::Admission,
+            permitted: (permit.still_allowed)(),
+        })?;
+        recovery_step(RecoveryStepInput::Permission {
+            checkpoint: RecoveryCheckpoint::Admission,
+            permitted: quota_still_available(&permit),
+        })?;
+        // Read the same monotonic clock at the original final boundary. Passing
+        // Duration retains sub-millisecond precision without a clock in the core.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        recovery_step(RecoveryStepInput::Budget { remaining })?;
 
-        self.submit_synthetic(target, message, key, id, deadline).await
+        self.submit_synthetic(target, message, key, id, deadline)
+            .await
     }
 
     /// Admit automatic continuation through the synthetic queue, bypassing user prompt hooks.
@@ -236,7 +450,9 @@ impl OpenCodeSessionControl {
         key: &RequestKey,
     ) -> Result<Admission, SubmitError> {
         if plan.mode != SendMode::Queue {
-            return Err(definitely_not_sent("OpenCode automatic continuation requires synthetic queue"));
+            return Err(definitely_not_sent(
+                "OpenCode automatic continuation requires synthetic queue",
+            ));
         }
         if message.trim().is_empty() || message.len() > MAX_MESSAGE_BYTES {
             return Err(definitely_not_sent("invalid OpenCode continuation input"));
@@ -250,11 +466,16 @@ impl OpenCodeSessionControl {
             .await
             .ok()
             .and_then(Result::ok)
-            .ok_or_else(|| definitely_not_sent("OpenCode synthetic queue capability is unconfirmed"))?;
+            .ok_or_else(|| {
+                definitely_not_sent("OpenCode synthetic queue capability is unconfirmed")
+            })?;
         if !api.has_synthetic_queue {
-            return Err(definitely_not_sent("OpenCode synthetic route is unavailable"));
+            return Err(definitely_not_sent(
+                "OpenCode synthetic route is unavailable",
+            ));
         }
-        self.submit_synthetic(target, message, key, id, deadline).await
+        self.submit_synthetic(target, message, key, id, deadline)
+            .await
     }
 
     async fn submit_synthetic(
@@ -268,7 +489,11 @@ impl OpenCodeSessionControl {
         let sid = target.native_session_id.as_str();
         let request = self
             .connection()
-            .request(READ_ID, Method::POST, &format!("{}/synthetic", session_path(sid)))
+            .request(
+                READ_ID,
+                Method::POST,
+                &format!("{}/synthetic", session_path(sid)),
+            )
             .map_err(|_| definitely_not_sent("could not build OpenCode synthetic input"))?
             .json(&json!({
                 "id": id,
@@ -286,10 +511,13 @@ impl OpenCodeSessionControl {
         let wire = timeout_at(deadline, async {
             let response = request.send().await.map_err(|_| unconfirmed())?;
             match response.status() {
-                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
-                    Err(definitely_not_sent("OpenCode synthetic route or target is unavailable"))
-                }
-                StatusCode::OK => response.json::<Envelope<Value>>().await.map_err(|_| unconfirmed()),
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => Err(definitely_not_sent(
+                    "OpenCode synthetic route or target is unavailable",
+                )),
+                StatusCode::OK => response
+                    .json::<Envelope<Value>>()
+                    .await
+                    .map_err(|_| unconfirmed()),
                 _ => Err(unconfirmed()),
             }
         })
@@ -862,6 +1090,589 @@ fn read_refusal(error: ReadError) -> SubmitError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn recovery_gate_observation() -> Observation {
+        Observation {
+            boundary: RecoveryBoundary {
+                turn_id: "turn".into(),
+                input_item_id: "input".into(),
+                cwd: "/fixture".into(),
+                provider: "fixture".into(),
+                model: Some("main".into()),
+                started_at_ms: 100,
+                failure: RecoveryFailure::Interrupted,
+                ancestors: Vec::new(),
+            },
+            model: ModelRef {
+                provider: "fixture".into(),
+                id: "main".into(),
+                variant: None,
+            },
+            idle_at: Some(200),
+            project_id: "project".into(),
+        }
+    }
+
+    #[test]
+    fn recovery_gate_input_table() {
+        let route = |provider: &str, model: Option<&str>| RecoveryRoute {
+            provider: provider.into(),
+            model: model.map(str::to_owned),
+        };
+        let maximum_model = "я".repeat(256);
+        let oversized_model = format!("{maximum_model}x");
+        for (name, valid_key, message, reserve, route, expected) in [
+            (
+                "valid",
+                true,
+                "resume".to_owned(),
+                50,
+                route("fixture", Some("main")),
+                Ok(()),
+            ),
+            (
+                "bad-key",
+                false,
+                "resume".into(),
+                50,
+                route("fixture", Some("main")),
+                Err(RecoveryRefusal::InvalidKey),
+            ),
+            (
+                "key-first",
+                false,
+                "".into(),
+                101,
+                route("", None),
+                Err(RecoveryRefusal::InvalidKey),
+            ),
+            (
+                "empty",
+                true,
+                "".into(),
+                50,
+                route("fixture", Some("main")),
+                Err(RecoveryRefusal::InvalidInput),
+            ),
+            (
+                "whitespace",
+                true,
+                " \n\t".into(),
+                50,
+                route("fixture", Some("main")),
+                Err(RecoveryRefusal::InvalidInput),
+            ),
+            (
+                "maximum-message",
+                true,
+                "x".repeat(MAX_MESSAGE_BYTES),
+                50,
+                route("fixture", Some("main")),
+                Ok(()),
+            ),
+            (
+                "oversized-message",
+                true,
+                "x".repeat(MAX_MESSAGE_BYTES + 1),
+                50,
+                route("fixture", Some("main")),
+                Err(RecoveryRefusal::InvalidInput),
+            ),
+            (
+                "maximum-reserve",
+                true,
+                "resume".into(),
+                100,
+                route("fixture", Some("main")),
+                Ok(()),
+            ),
+            (
+                "oversized-reserve",
+                true,
+                "resume".into(),
+                101,
+                route("fixture", Some("main")),
+                Err(RecoveryRefusal::InvalidInput),
+            ),
+            (
+                "missing-model",
+                true,
+                "resume".into(),
+                50,
+                route("fixture", None),
+                Err(RecoveryRefusal::ExactModelRequired),
+            ),
+            (
+                "empty-model",
+                true,
+                "resume".into(),
+                50,
+                route("fixture", Some("")),
+                Err(RecoveryRefusal::ExactModelRequired),
+            ),
+            (
+                "maximum-model-bytes",
+                true,
+                "resume".into(),
+                50,
+                route("fixture", Some(&maximum_model)),
+                Ok(()),
+            ),
+            (
+                "oversized-model-bytes",
+                true,
+                "resume".into(),
+                50,
+                route("fixture", Some(&oversized_model)),
+                Err(RecoveryRefusal::ExactModelRequired),
+            ),
+            (
+                "model-whitespace",
+                true,
+                "resume".into(),
+                50,
+                route("fixture", Some("a\u{2003}b")),
+                Err(RecoveryRefusal::ExactModelRequired),
+            ),
+            (
+                "model-control",
+                true,
+                "resume".into(),
+                50,
+                route("fixture", Some("a\u{0001}b")),
+                Err(RecoveryRefusal::ExactModelRequired),
+            ),
+            (
+                "empty-provider",
+                true,
+                "resume".into(),
+                50,
+                route("", Some("main")),
+                Err(RecoveryRefusal::InvalidRouteOrPermit),
+            ),
+            (
+                "provider-whitespace",
+                true,
+                "resume".into(),
+                50,
+                route("bad provider", Some("main")),
+                Err(RecoveryRefusal::InvalidRouteOrPermit),
+            ),
+            (
+                "provider-control",
+                true,
+                "resume".into(),
+                50,
+                route("bad\nprovider", Some("main")),
+                Err(RecoveryRefusal::InvalidRouteOrPermit),
+            ),
+            (
+                "input-before-model",
+                true,
+                "".into(),
+                50,
+                route("", None),
+                Err(RecoveryRefusal::InvalidInput),
+            ),
+            (
+                "model-before-provider",
+                true,
+                "resume".into(),
+                50,
+                route("", None),
+                Err(RecoveryRefusal::ExactModelRequired),
+            ),
+        ] {
+            assert_eq!(
+                recovery_step(RecoveryStepInput::Input {
+                    valid_key,
+                    message: &message,
+                    reserve,
+                    route: &route,
+                }),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_gate_plan_table() {
+        for (name, provider, target_model, boundary_model, failure, expected) in [
+            (
+                "same",
+                "fixture",
+                "main",
+                Some("main"),
+                RecoveryFailure::Interrupted,
+                RecoveryPlan {
+                    switch: false,
+                    needs_quota: false,
+                },
+            ),
+            (
+                "same-quota",
+                "fixture",
+                "main",
+                Some("main"),
+                RecoveryFailure::Quota,
+                RecoveryPlan {
+                    switch: false,
+                    needs_quota: true,
+                },
+            ),
+            (
+                "same-overloaded",
+                "fixture",
+                "main",
+                Some("main"),
+                RecoveryFailure::Overloaded,
+                RecoveryPlan {
+                    switch: false,
+                    needs_quota: false,
+                },
+            ),
+            (
+                "new-provider",
+                "other",
+                "main",
+                Some("main"),
+                RecoveryFailure::Interrupted,
+                RecoveryPlan {
+                    switch: true,
+                    needs_quota: true,
+                },
+            ),
+            (
+                "new-model",
+                "fixture",
+                "next",
+                Some("main"),
+                RecoveryFailure::Interrupted,
+                RecoveryPlan {
+                    switch: true,
+                    needs_quota: true,
+                },
+            ),
+            (
+                "absent-source-model",
+                "fixture",
+                "main",
+                None,
+                RecoveryFailure::Interrupted,
+                RecoveryPlan {
+                    switch: true,
+                    needs_quota: true,
+                },
+            ),
+        ] {
+            let mut boundary = recovery_gate_observation().boundary;
+            boundary.model = boundary_model.map(str::to_owned);
+            boundary.failure = failure;
+            let route = RecoveryRoute {
+                provider: provider.into(),
+                model: Some(target_model.into()),
+            };
+            assert_eq!(
+                recovery_plan(&boundary, &route, target_model),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_gate_boundary_table() {
+        for (name, expected) in [
+            ("exact", Ok(())),
+            ("missing", Err(RecoveryRefusal::BoundaryChanged)),
+            ("turn", Err(RecoveryRefusal::BoundaryChanged)),
+            ("cwd", Err(RecoveryRefusal::BoundaryChanged)),
+            ("ancestors", Err(RecoveryRefusal::BoundaryChanged)),
+        ] {
+            let before = recovery_gate_observation();
+            let mut observed = recovery_gate_observation();
+            match name {
+                "turn" => observed.boundary.turn_id = "other".into(),
+                "cwd" => observed.boundary.cwd = "/other".into(),
+                "ancestors" => {
+                    observed
+                        .boundary
+                        .ancestors
+                        .push(crate::domain::recovery::RecoveryAncestor {
+                            address: SessionAddress {
+                                instance: InstanceRef {
+                                    node: NodeRef("node".into()),
+                                    instance_id: "instance".into(),
+                                },
+                                native_session_id: "session".into(),
+                            },
+                            cwd: "/ancestor".into(),
+                            turn_id: "ancestor".into(),
+                        })
+                }
+                _ => {}
+            }
+            assert_eq!(
+                recovery_step(RecoveryStepInput::Before {
+                    boundary: &before.boundary,
+                    observed: (name != "missing").then_some(&observed),
+                }),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_gate_before_model_table() {
+        for (name, expected) in [
+            ("exact", Ok(())),
+            ("missing", Err(RecoveryRefusal::BeforeModelChanged)),
+            ("boundary", Err(RecoveryRefusal::BeforeModelChanged)),
+            ("model-id", Err(RecoveryRefusal::BeforeModelChanged)),
+            ("model-provider", Err(RecoveryRefusal::BeforeModelChanged)),
+            (
+                "variant-none-is-not-default",
+                Err(RecoveryRefusal::BeforeModelChanged),
+            ),
+            ("project", Err(RecoveryRefusal::BeforeModelChanged)),
+            ("idle-only", Ok(())),
+        ] {
+            let before = recovery_gate_observation();
+            let mut observed = recovery_gate_observation();
+            match name {
+                "boundary" => observed.boundary.turn_id = "other".into(),
+                "model-id" => observed.model.id = "other".into(),
+                "model-provider" => observed.model.provider = "other".into(),
+                "variant-none-is-not-default" => observed.model.variant = Some("default".into()),
+                "project" => observed.project_id = "other".into(),
+                "idle-only" => observed.idle_at = Some(999),
+                _ => {}
+            }
+            assert_eq!(
+                recovery_step(RecoveryStepInput::BeforeModel {
+                    boundary: &before.boundary,
+                    before: &before,
+                    observed: (name != "missing").then_some(&observed),
+                }),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_gate_before_admission_table() {
+        for (name, switch, expected) in [
+            ("same-exact", false, Ok(())),
+            ("switched-exact", true, Ok(())),
+            (
+                "missing",
+                false,
+                Err(RecoveryRefusal::BeforeAdmissionChanged),
+            ),
+            (
+                "boundary",
+                false,
+                Err(RecoveryRefusal::BeforeAdmissionChanged),
+            ),
+            ("idle", false, Err(RecoveryRefusal::BeforeAdmissionChanged)),
+            (
+                "project",
+                false,
+                Err(RecoveryRefusal::BeforeAdmissionChanged),
+            ),
+            (
+                "provider",
+                false,
+                Err(RecoveryRefusal::BeforeAdmissionChanged),
+            ),
+            ("model", false, Err(RecoveryRefusal::BeforeAdmissionChanged)),
+            (
+                "same-route-variant",
+                false,
+                Err(RecoveryRefusal::BeforeAdmissionChanged),
+            ),
+            ("switched-variant", true, Ok(())),
+            (
+                "switched-idle",
+                true,
+                Err(RecoveryRefusal::BeforeAdmissionChanged),
+            ),
+        ] {
+            let before = recovery_gate_observation();
+            let mut observed = recovery_gate_observation();
+            let model = if switch { "next" } else { "main" };
+            let route = RecoveryRoute {
+                provider: "fixture".into(),
+                model: Some(model.into()),
+            };
+            observed.model.id = model.into();
+            match name {
+                "boundary" => observed.boundary.turn_id = "other".into(),
+                "idle" | "switched-idle" => observed.idle_at = Some(999),
+                "project" => observed.project_id = "other".into(),
+                "provider" => observed.model.provider = "other".into(),
+                "model" => observed.model.id = "other".into(),
+                "same-route-variant" | "switched-variant" => {
+                    observed.model.variant = Some("default".into())
+                }
+                _ => {}
+            }
+            assert_eq!(
+                recovery_step(RecoveryStepInput::BeforeAdmission {
+                    boundary: &before.boundary,
+                    before: &before,
+                    route: &route,
+                    model,
+                    switch,
+                    observed: (name != "missing").then_some(&observed),
+                }),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_gate_permission_and_quota_table() {
+        for (checkpoint, refusal) in [
+            (
+                RecoveryCheckpoint::Initial,
+                RecoveryRefusal::InvalidRouteOrPermit,
+            ),
+            (
+                RecoveryCheckpoint::Model,
+                RecoveryRefusal::BeforeModelChanged,
+            ),
+            (
+                RecoveryCheckpoint::Admission,
+                RecoveryRefusal::BeforeAdmissionChanged,
+            ),
+        ] {
+            for (permitted, expected) in [(true, Ok(())), (false, Err(refusal))] {
+                assert_eq!(
+                    recovery_step(RecoveryStepInput::Permission {
+                        checkpoint,
+                        permitted
+                    }),
+                    expected
+                );
+            }
+        }
+        for (checkpoint, refusal) in [
+            (QuotaCheckpoint::Before, RecoveryRefusal::QuotaUnconfirmed),
+            (
+                QuotaCheckpoint::AfterModel,
+                RecoveryRefusal::QuotaBindingChanged,
+            ),
+        ] {
+            for (confirmed, expected) in [(true, Ok(())), (false, Err(refusal))] {
+                assert_eq!(
+                    recovery_step(RecoveryStepInput::QuotaVerified {
+                        checkpoint,
+                        confirmed
+                    }),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_gate_ack_and_budget_table() {
+        for (status, expected) in [
+            (Some(204), Ok(())),
+            (Some(200), Err(RecoveryRefusal::ModelSelectionUnknown)),
+            (Some(500), Err(RecoveryRefusal::ModelSelectionUnknown)),
+            (None, Err(RecoveryRefusal::ModelSelectionUnknown)),
+        ] {
+            assert_eq!(
+                recovery_step(RecoveryStepInput::ModelAck { status }),
+                expected
+            );
+        }
+        for (remaining, expected) in [
+            (Duration::ZERO, Err(RecoveryRefusal::BeforeAdmissionChanged)),
+            (Duration::from_nanos(1), Ok(())),
+            (Duration::from_millis(1), Ok(())),
+        ] {
+            assert_eq!(
+                recovery_step(RecoveryStepInput::Budget { remaining }),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_gate_refusal_mapping_table() {
+        for (refusal, message, unknown) in [
+            (
+                RecoveryRefusal::InvalidKey,
+                "invalid OpenCode recovery request key",
+                false,
+            ),
+            (
+                RecoveryRefusal::InvalidInput,
+                "invalid OpenCode recovery input or reserve",
+                false,
+            ),
+            (
+                RecoveryRefusal::ExactModelRequired,
+                "OpenCode recovery requires an exact model",
+                false,
+            ),
+            (
+                RecoveryRefusal::InvalidRouteOrPermit,
+                "OpenCode recovery route or owner permit is invalid",
+                false,
+            ),
+            (
+                RecoveryRefusal::BoundaryChanged,
+                "OpenCode recovery boundary is no longer current",
+                false,
+            ),
+            (
+                RecoveryRefusal::QuotaUnconfirmed,
+                "OpenCode recovery quota or credential is unconfirmed",
+                false,
+            ),
+            (
+                RecoveryRefusal::BeforeModelChanged,
+                "OpenCode recovery changed before model selection",
+                false,
+            ),
+            (
+                RecoveryRefusal::ModelSelectionUnknown,
+                "OpenCode model selection outcome is unknown",
+                true,
+            ),
+            (
+                RecoveryRefusal::QuotaBindingChanged,
+                "OpenCode quota binding changed after model selection",
+                false,
+            ),
+            (
+                RecoveryRefusal::BeforeAdmissionChanged,
+                "OpenCode recovery state changed before synthetic admission",
+                false,
+            ),
+        ] {
+            let expected = if unknown {
+                SubmitError::OutcomeUnknown {
+                    receipt: None,
+                    reason: message.to_owned(),
+                }
+            } else {
+                SubmitError::DefinitelyNotSent {
+                    reason: message.to_owned(),
+                }
+            };
+            assert_eq!(SubmitError::from(refusal), expected);
+        }
+    }
+
     use crate::{
         adapters::opencode::connection::OpenCodeConnection,
         config::Profile,
@@ -1197,6 +2008,7 @@ mod tests {
     }
 
     struct RecoveryWire {
+        directory: String,
         ack: Ack,
         projection: Projection,
         submitted: Option<Value>,
@@ -1219,7 +2031,11 @@ mod tests {
             }
             let base = session_path(SESSION);
             let payload = match (method, path.strip_prefix(&base)) {
-                ("GET", Some("")) => session_wire(None, None),
+                ("GET", Some("")) => {
+                    let mut session = session_wire(None, None);
+                    session["location"]["directory"] = self.directory.clone().into();
+                    session
+                }
                 ("GET", Some("/form" | "/permission")) => json!([]),
                 ("GET", Some(suffix)) if suffix.starts_with("/message?") => json!([input()]),
                 ("GET", Some("/inbox")) => match self.projection {
@@ -1324,9 +2140,11 @@ mod tests {
     #[tokio::test]
     async fn unknown_synthetic_ack_is_reconciled_by_exact_reads_without_replay() {
         for ack in [Ack::Lost, Ack::Conflicting] {
+            let directory = tempfile::TempDir::new().unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = format!("http://{}", listener.local_addr().unwrap());
             let state = Arc::new(Mutex::new(RecoveryWire {
+                directory: "/tmp/recovery-fixture".into(),
                 ack,
                 projection: Projection::Pending,
                 submitted: None,
@@ -1349,8 +2167,8 @@ mod tests {
                 target.instance.clone(),
                 &Profile {
                     endpoint: Some(endpoint),
-                    runtime_cwd: "/tmp".into(),
-                    worktree_root: "/tmp".into(),
+                    runtime_cwd: directory.path().to_path_buf(),
+                    worktree_root: directory.path().to_path_buf(),
                     secret_ref: None,
                 },
                 None,
@@ -1451,6 +2269,7 @@ mod tests {
                 )]
             );
             server.abort();
+            let _ = server.await;
         }
     }
 }

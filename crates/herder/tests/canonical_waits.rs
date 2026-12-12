@@ -214,6 +214,8 @@ impl Native {
         *self.turn.lock().unwrap() = Some(NativeTurn {
             turn_id: id.into(),
             status,
+            last_assistant: None,
+            failure: None,
         });
     }
 }
@@ -356,6 +358,8 @@ impl Owner {
             turn: Mutex::new(Some(NativeTurn {
                 turn_id: format!("turn-{label}"),
                 status: NativeTurnStatus::Running,
+                last_assistant: None,
+                failure: None,
             })),
             reads: AtomicUsize::new(0),
             submits: AtomicUsize::new(0),
@@ -875,14 +879,20 @@ async fn unsupported_continuation_refuses_new_rules_before_native_reads_and_bloc
     assert_eq!(child.native.reads.load(Ordering::SeqCst), 0);
     blocked.reconcile_registered(&identity()).await;
     let saved = get(&blocked, &id).await;
-    assert_eq!(saved["status"], "armed");
+    assert_eq!(saved["status"], "failed");
     assert_eq!(saved["automatic_continuation"], false);
     assert_eq!(
         saved["wait"]["detail"],
         "automatic_continuation_unsupported"
     );
+    assert!(saved["wait"]["completed_at"].is_string());
+    assert!(saved["instruction"].is_null());
+    blocked.reconcile_registered(&identity()).await;
+    assert_eq!(get(&blocked, &id).await, saved);
     let retry = call(&blocked, parent.timer("before-downgrade", past())).await;
-    assert_eq!(saved, retry);
+    assert_eq!(retry["code"], "automatic_continuation_unsupported");
+    assert_eq!(retry["effect"], "none");
+    assert_eq!(get(&blocked, &id).await, saved);
     let listed = call(
         &blocked,
         catalog::Automation::List {

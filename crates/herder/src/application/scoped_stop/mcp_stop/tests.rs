@@ -20,6 +20,7 @@ use std::{
     fs,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -252,7 +253,11 @@ impl Fixture {
             .collect()
     }
 }
-async fn stop(app: &ScopedStopApplication, caller: &str, key: &str) -> Value {
+async fn stop<C: BoundedNativeInterrupt + Send + Sync + 'static>(
+    app: &ScopedStopApplication<C>,
+    caller: &str,
+    key: &str,
+) -> Value {
     let request = catalog::Request::Stop(catalog::Stop::Stop {
         session_ref: "s".into(),
         request_key: key.into(),
@@ -312,6 +317,81 @@ async fn browser_interrupt_uses_latest_input_and_replays_its_receipt_after_resta
         );
         assert_eq!(f.calls().len(), 1);
     }
+}
+
+struct AckInterrupt(AtomicUsize);
+impl BoundedNativeInterrupt for AckInterrupt {
+    fn interrupt_exact(&self, _: &SessionAddress, _: &str) -> InterruptAttempt {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        InterruptAttempt::Interrupted
+    }
+}
+
+#[tokio::test]
+async fn local_interrupt_replay_reads_the_result_before_reapplying_the_hold() {
+    let f = Fixture::new("codex");
+    f.input("delivery", "owner", Some("turn-id"), true);
+    let control = Arc::new(AckInterrupt(AtomicUsize::new(0)));
+    let authority = ScopedAuthority::new(
+        f.dir.join("state.db"),
+        f.dir.join("gate"),
+        "authority".into(),
+    )
+    .unwrap();
+    let grants = vec![Grant {
+        principal: PrincipalId("owner".into()),
+        resource: PrivateResource::Session(SessionRef("s".into())),
+        action: Action::Write,
+    }];
+    let binding = ReceiptBinding {
+        intent_id: "intent-delivery",
+        principal: "owner",
+        target_ref: "s",
+        request_key: "delivery",
+        address: &f.address,
+    };
+    assert_eq!(
+        authority
+            .stop_session_and_interrupt(
+                &identity("owner"),
+                &grants,
+                &binding,
+                "test",
+                "first",
+                control.as_ref(),
+            )
+            .unwrap(),
+        InterruptDisposition::InterruptAcknowledged
+    );
+    f.writer()
+        .connection()
+        .execute("UPDATE humanstop_holds SET released_at='later'", [])
+        .unwrap();
+
+    assert_eq!(
+        authority
+            .stop_session_and_interrupt(
+                &identity("owner"),
+                &grants,
+                &binding,
+                "test",
+                "second",
+                control.as_ref(),
+            )
+            .unwrap(),
+        InterruptDisposition::InterruptAcknowledged
+    );
+    assert_eq!(control.0.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        f.writer()
+            .connection()
+            .query_row("SELECT released_at FROM humanstop_holds", [], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .unwrap()
+            .as_deref(),
+        Some("later")
+    );
 }
 
 #[tokio::test]

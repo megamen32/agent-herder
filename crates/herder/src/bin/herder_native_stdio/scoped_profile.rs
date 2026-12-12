@@ -41,6 +41,9 @@ pub struct FleetPeerProfile {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnerProfile {
+    /// Privileged local process capability. Absent profiles cannot use exec().
+    #[serde(default)]
+    pub native_exec: Option<herder::workflows::native_policy::NativeExecConfig>,
     #[serde(
         default = "default_owner_request_limit",
         deserialize_with = "owner_request_limit"
@@ -612,6 +615,7 @@ pub struct OpenedOwner {
     pub authority: ScopedAuthority,
     pub owner: OwnerProfile,
     pub database: PathBuf,
+    pub legacy_workflow_owner: bool,
     pub gate: PathBuf,
     pub generation: String,
 }
@@ -734,7 +738,9 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
             if owner.ahap_script.is_none()
                 && owner.ahap_base_url.is_none()
                 && owner.ahap_env.is_empty() => {}
-        "chatgpt" | "deepseek" | "zai" if owner.ahap_script.is_none() => validate_native_browser(&owner)?,
+        "chatgpt" | "deepseek" | "zai" if owner.ahap_script.is_none() => {
+            validate_native_browser(&owner)?
+        }
         "opencode" if owner.ahap_script.is_none() && owner.ahap_base_url.is_some() => {
             trusted_executable(&owner.executable)?;
             let url = reqwest::Url::parse(owner.ahap_base_url.as_deref().ok_or_else(invalid)?)?;
@@ -834,6 +840,7 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
     }
     Ok(OpenedOwner {
         authority,
+        legacy_workflow_owner: owner.has_native_codex_binding(),
         owner,
         database: profile.database,
         gate: profile.gate,
@@ -987,7 +994,8 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile), Box<dyn std::
         authority = authority.with_caller_session(owner.caller_session.clone());
     }
     if let Some(owner) = &p.owner
-        && ((matches!(owner.kind.as_str(), "chatgpt" | "deepseek" | "zai") && owner.ahap_script.is_none())
+        && ((matches!(owner.kind.as_str(), "chatgpt" | "deepseek" | "zai")
+            && owner.ahap_script.is_none())
             || (owner.kind == "codex"
                 && owner.fresh_remote_codex_authority
                 && owner.ahap_script.is_some()))
@@ -1016,6 +1024,7 @@ mod enrollment_tests {
     use herder::application::scoped_stop::enroll::ExistingSessionApproval;
     fn owner() -> OwnerProfile {
         OwnerProfile {
+            native_exec: None,
             request_limit: default_owner_request_limit(),
             fleet_peers: Vec::new(),
             codex_metadata_inventory: false,
@@ -1090,19 +1099,9 @@ mod enrollment_tests {
 
     #[test]
     fn userio_binding_accepts_exact_protected_profile() {
-        use std::{
-            fs,
-            os::unix::fs::PermissionsExt,
-            time::{SystemTime, UNIX_EPOCH},
-        };
-        let path = std::env::temp_dir().join(format!(
-            "herder-userio-token-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("token");
         fs::write(&path, "userio-secret-token").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let mut env = BTreeMap::from([
@@ -1138,19 +1137,9 @@ mod enrollment_tests {
 
     #[test]
     fn bezbrowser_binding_accepts_only_a_private_absolute_config() {
-        use std::{
-            fs,
-            os::unix::fs::PermissionsExt,
-            time::{SystemTime, UNIX_EPOCH},
-        };
-        let path = std::env::temp_dir().join(format!(
-            "herder-bezbrowser-config-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.json");
         fs::write(&path, "{}").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let env = BTreeMap::from([
@@ -1171,19 +1160,9 @@ mod enrollment_tests {
 
     #[test]
     fn userio_binding_rejects_unsafe_transport_and_credentials() {
-        use std::{
-            fs,
-            os::unix::fs::PermissionsExt,
-            time::{SystemTime, UNIX_EPOCH},
-        };
-        let path = std::env::temp_dir().join(format!(
-            "herder-userio-token-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("token");
         fs::write(&path, "userio-secret-token").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let base = BTreeMap::from([

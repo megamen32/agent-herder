@@ -298,6 +298,32 @@ impl OpenCodeConnection {
             timeout: self.request_timeout,
         })
     }
+
+    /// Open the instance-wide event stream. Unlike bounded operations, this
+    /// request intentionally has no response timeout; callers own reconnects.
+    pub async fn subscribe_events(&self) -> Result<reqwest::Response, OpenCodeConnectionError> {
+        let url = self
+            .endpoint
+            .join("api/event")
+            .map_err(|_| OpenCodeConnectionError::InvalidEndpoint)?;
+        let mut request = self.client.get(url);
+        if let Some(auth) = &self.auth {
+            request = request.basic_auth(&auth.username, Some(&auth.password));
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|_| OpenCodeConnectionError::Transport)?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            return Err(OpenCodeConnectionError::Unauthorized);
+        }
+        if !response.status().is_success() {
+            return Err(OpenCodeConnectionError::HttpStatus(
+                response.status().as_u16(),
+            ));
+        }
+        Ok(response)
+    }
 }
 
 /// Transport outcome for one correlated native request. A timeout or an

@@ -1,12 +1,13 @@
 """Loopback native API for the Rust owner's recovery and restart test."""
 import json
+import os
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 
-session_id = "ses_Interrupted"
+session_id = os.environ.get("HERDER_FAKE_SESSION_ID", "ses_Interrupted")
 base = "/api/session/" + session_id
 started = int(time.time() * 1000) - 1000
 session = {
@@ -59,6 +60,40 @@ class Handler(BaseHTTPRequestHandler):
         if path == base + "/inbox":
             return self.reply({"data": inbox})
         if path == base + "/message":
+            if Path("assistant-only").exists() and query.get("type") == ["user"]:
+                return self.reply({"code": "user_message_unavailable"}, 503)
+            if Path("partial-message-history").exists():
+                return self.reply({"data": [{"type": "user", "id": "partial-user", "text": "work", "time": {"created": started}},
+                                             {"type": "assistant", "id": "partial-answer", "time": {"created": started + 1}}]})
+            if Path("foreign-message-history").exists():
+                return self.reply({"data": [{"type": "user", "id": "foreign", "sessionID": "ses_Other",
+                                             "text": "not this session", "time": {"created": started}}]})
+            if Path("assistant-history").exists() and query.get("type") == ["assistant"]:
+                return self.reply({"data": [{"type": "user", "id": "msg_Noise", "text": "not an answer", "time": {"created": started + 21}},
+                                            {"type": "assistant", "id": "msg_Answer",
+                                             "content": [{"type": "text", "text": "fixture answer"}],
+                                             "time": {"created": started + 20}}]})
+            if Path("large-stream-history").exists():
+                index = int(query.get("cursor", ["0"])[0])
+                return self.reply({"data": [{"type": "user", "id": f"stream-{index}",
+                                             "text": "x" * (1024 * 1024),
+                                             "time": {"created": started + index}}],
+                                   "cursor": {"next": str(index + 1) if index < 19 else None}})
+            if Path("oversized-history").exists():
+                return self.reply({"data": [{"type": "user", "id": "oversized", "text": "x" * (16 * 1024 * 1024 + 1),
+                                             "time": {"created": started}}], "cursor": {"next": "changed" if Path("history-changed").exists() else None}})
+            if Path("oversized-paged-history").exists():
+                second = query.get("cursor") == ["huge-page-2"]
+                return self.reply({"data": [{"type": "user", "id": "huge-2" if second else "huge-1",
+                                             "text": "x" * (16 * 1024 * 1024 + 1) if second else "first",
+                                             "time": {"created": started}}],
+                                   "cursor": {"next": None if second else "huge-page-2"}})
+            if Path("large-history").exists():
+                offset = 100 if query.get("cursor") == ["history-page-2"] else 0
+                suffix = "changed" if Path("history-changed").exists() else "stable"
+                rows = [{"type": "user", "id": f"msg_{i}", "text": f"{suffix}-{i}",
+                         "time": {"created": started + i}} for i in range(offset, min(offset + 100, 101))]
+                return self.reply({"data": rows, "cursor": {"next": "history-page-2" if offset == 0 else None, "previous": None}})
             return self.reply({"data": [{"type": "user", "id": "msg_Input",
                                          "text": "fixture work", "time": {"created": started + 10}}]})
         if path.startswith(base + "/message/"):

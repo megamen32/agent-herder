@@ -93,9 +93,9 @@ impl ReleaseOwner {
                 || process.boot_id.len() > 256
                 || process.boot_id.chars().any(char::is_control)
                 || process.start_ticks == 0)
-            {
-                return Err(invalid());
-            }
+        {
+            return Err(invalid());
+        }
         Ok(())
     }
 }
@@ -716,9 +716,11 @@ impl Bridge {
         if let Some(binding) =
             claim::read_execution_binding(&self.authority, &mapping.resource_ref, AUTH)
                 .map_err(unavailable)?
-            && binding.resolved_receipt.is_none() && !self.stale_binding_recoverable(mapping)? {
-                return Ok(true);
-            }
+            && binding.resolved_receipt.is_none()
+            && !self.stale_binding_recoverable(mapping)?
+        {
+            return Ok(true);
+        }
         self.execution_lock_held(mapping)
     }
 
