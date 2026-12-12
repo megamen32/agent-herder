@@ -17,7 +17,7 @@ use herder::{
             create_prompt::FreshSessionGrantPolicy,
             mcp_create::ScopedCreateApplication,
             mcp_deliver::ScopedDeliverApplication,
-            mcp_read::{ScopedMessageReader, ScopedReadApplication},
+            mcp_read::{IndexObservationSlot, ScopedMessageReader, ScopedReadApplication},
             mcp_stop::ScopedStopApplication,
             mcp_task_server::{ScopedCreateResolver, ScopedTaskServer},
             process_automation::ProcessAutomationApplication,
@@ -647,7 +647,12 @@ pub(super) fn open_native_exec(
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)?;
     let metadata = file.metadata()?;
-    if !private_config_file(metadata.is_file(), metadata.nlink(), metadata.mode(), metadata.len()) {
+    if !private_config_file(
+        metadata.is_file(),
+        metadata.nlink(),
+        metadata.mode(),
+        metadata.len(),
+    ) {
         return Err(io::Error::other(
             "exec_not_authorized: process configuration must be a private regular file",
         ));
@@ -827,6 +832,17 @@ impl NativeSessionReader for OwnerNativeReader {
 }
 struct SharedRead(Arc<Mutex<CodexReader>>);
 impl ScopedMessageReader for SharedRead {
+    fn read_index_observation(
+        &mut self,
+        address: &SessionAddress,
+        deadline: std::time::Instant,
+    ) -> Result<Option<serde_json::Value>, ()> {
+        ScopedMessageReader::read_index_observation(
+            &mut *self.0.try_lock().map_err(|_| ())?,
+            address,
+            deadline,
+        )
+    }
     fn read_message_snapshot(
         &mut self,
         a: &SessionAddress,
@@ -979,6 +995,7 @@ struct OwnerApp {
     grants: Vec<Grant>,
     policy: Arc<OwnerPolicy>,
     messages: Arc<Mutex<CodexReader>>,
+    index_observation: IndexObservationSlot,
     reader: Arc<OwnerNativeReader>,
     create: Arc<dyn ApplicationPort>,
     deliver: Arc<dyn ApplicationPort>,
@@ -1012,6 +1029,11 @@ impl ApplicationPort for OwnerApp {
                 );
             }
             let mut request = request.into_owner_read();
+            if let Some(result) =
+                super::owner_reads::indexed_call(identity, &request, &self.policy, &self.instance)
+            {
+                return Some(result);
+            }
             if let catalog::Request::Session(catalog::Session::Messages { session_ref, .. }) =
                 &mut request
             {
@@ -1077,10 +1099,18 @@ impl ApplicationPort for OwnerApp {
                     _ => None,
                 };
                 let read_request = match &request {
-                    catalog::Request::JobList(input) => catalog::Request::JobList(catalog::JobList { instance_ref: input.instance_ref.clone(), limit: None }),
+                    catalog::Request::JobList(input) => {
+                        catalog::Request::JobList(catalog::JobList {
+                            instance_ref: input.instance_ref.clone(),
+                            limit: None,
+                        })
+                    }
                     _ => request.clone(),
                 };
-                let workflow_response = self.workflows.call_jobs(identity, read_request.clone()).await?;
+                let workflow_response = self
+                    .workflows
+                    .call_jobs(identity, read_request.clone())
+                    .await?;
                 let workflow_value = workflow_response.structured_content.as_ref();
                 if !matches!(&request, catalog::Request::JobList(_)) {
                     // A miss alone permits routing to the legacy owner registry.
@@ -1096,11 +1126,14 @@ impl ApplicationPort for OwnerApp {
                         let response = jobs.call(identity, read_request).await?;
                         if let Some(limit) = list_limit
                             && response.is_error != Some(true)
-                            && let (Some(owner), Some(workflows)) = (response.structured_content.as_ref(), workflow_value)
+                            && let (Some(owner), Some(workflows)) =
+                                (response.structured_content.as_ref(), workflow_value)
                         {
-                            return Some(rmcp::model::CallToolResult::structured(serde_json::json!({
-                                "jobs": combined_job_list(&owner["jobs"], &workflows["jobs"], limit)
-                            })));
+                            return Some(rmcp::model::CallToolResult::structured(
+                                serde_json::json!({
+                                    "jobs": combined_job_list(&owner["jobs"], &workflows["jobs"], limit)
+                                }),
+                            ));
                         }
                         Some(response)
                     }
@@ -1200,6 +1233,12 @@ impl ApplicationPort for OwnerApp {
                     if *format == catalog::ExportFormat::Common {
                         return Err("unsupported_format");
                     }
+                    let index_revision = super::owner_reads::observation_revision(
+                        identity,
+                        &self.policy,
+                        &canonical,
+                    )
+                    .ok();
                     let thread = self
                         .interrupt
                         .create
@@ -1233,6 +1272,16 @@ impl ApplicationPort for OwnerApp {
                         _ => "unknown",
                     };
                     let raw = json!({"lineage":super::owner_reads::export_lineage(identity,&self.policy,&canonical)?,"source":{"kind":"native-file","location":path,"format":"jsonl"},"complete":true,"timestampCoverage":"native","currentTask":thread["currentTask"],"lastActivityAt":thread["updatedAt"].as_i64().and_then(|s|s.checked_mul(1000))});
+                    if let Some(expected) = &index_revision {
+                        super::owner_reads::observe_transcript_at(
+                            identity,
+                            &self.policy,
+                            &canonical,
+                            &bytes,
+                            true,
+                            expected,
+                        );
+                    }
                     let mut result = super::transcript_archive::Archive {
                         workspace: &self.workspace,
                         harness: "codex",
@@ -1504,6 +1553,7 @@ impl ApplicationPort for OwnerApp {
                             grants,
                             SharedRead(self.messages.clone()),
                         )
+                        .with_index_observation_slot(self.index_observation.clone())
                         .call(identity, request)
                         .await
                     }
@@ -1536,14 +1586,26 @@ fn private_config_file(regular: bool, links: u64, mode: u32, bytes: u64) -> bool
     regular && links == 1 && mode & 0o077 == 0 && bytes <= 65_536
 }
 
-fn combined_job_list(owner: &serde_json::Value, workflows: &serde_json::Value, limit: Option<u32>) -> serde_json::Value {
+fn combined_job_list(
+    owner: &serde_json::Value,
+    workflows: &serde_json::Value,
+    limit: Option<u32>,
+) -> serde_json::Value {
     let mut records = std::collections::BTreeMap::new();
-    for record in [owner,workflows].into_iter().filter_map(serde_json::Value::as_array).flatten() {
-        if let Some(id) = record["id"].as_str() { records.insert(id,record.clone()); }
+    for record in [owner, workflows]
+        .into_iter()
+        .filter_map(serde_json::Value::as_array)
+        .flatten()
+    {
+        if let Some(id) = record["id"].as_str() {
+            records.insert(id, record.clone());
+        }
     }
     let mut records: Vec<_> = records.into_values().collect();
     records.sort_by_key(|record| std::cmp::Reverse(record["created_at_ms"].as_u64().unwrap_or(0)));
-    if let Some(limit) = limit { records.truncate(limit as usize); }
+    if let Some(limit) = limit {
+        records.truncate(limit as usize);
+    }
     serde_json::json!(records)
 }
 
@@ -1553,26 +1615,46 @@ mod native_boundary_tests {
 
     #[test]
     fn native_config_boundary_decisions_are_pure() {
-        for (owner,mode,directory,index,expected) in [(1001,0o700,true,1,true),(0,0o755,true,1,true),
-            (1002,0o700,true,1,false),(1001,0o770,true,1,false),(1001,0o600,false,1,false),(1001,0o600,false,0,true)] {
-            assert_eq!(trusted_config_ancestor(owner,mode,directory,index,1001),expected);
+        for (owner, mode, directory, index, expected) in [
+            (1001, 0o700, true, 1, true),
+            (0, 0o755, true, 1, true),
+            (1002, 0o700, true, 1, false),
+            (1001, 0o770, true, 1, false),
+            (1001, 0o600, false, 1, false),
+            (1001, 0o600, false, 0, true),
+        ] {
+            assert_eq!(
+                trusted_config_ancestor(owner, mode, directory, index, 1001),
+                expected
+            );
         }
-        for (regular,links,mode,bytes,expected) in [(true,1,0o600,65_536,true),(true,1,0o600,65_537,false),
-            (true,2,0o600,10,false),(false,1,0o600,10,false),(true,1,0o644,10,false)] {
-            assert_eq!(private_config_file(regular,links,mode,bytes),expected);
+        for (regular, links, mode, bytes, expected) in [
+            (true, 1, 0o600, 65_536, true),
+            (true, 1, 0o600, 65_537, false),
+            (true, 2, 0o600, 10, false),
+            (false, 1, 0o600, 10, false),
+            (true, 1, 0o644, 10, false),
+        ] {
+            assert_eq!(private_config_file(regular, links, mode, bytes), expected);
         }
     }
 
     #[test]
     fn native_job_alias_merge_preserves_both_registries_and_applies_one_limit() {
-        let owner=serde_json::json!([{"id":"legacy","created_at_ms":1},{"id":"shared","created_at_ms":2}]);
-        let workflow=serde_json::json!([{"id":"native","created_at_ms":3},{"id":"shared","created_at_ms":2,"workflow":true}]);
-        let all=combined_job_list(&owner,&workflow,None);
-        assert_eq!(all.as_array().unwrap().len(),3);
-        assert_eq!(all[0]["id"],"native");
-        assert_eq!(all[1]["workflow"],true);
-        assert_eq!(combined_job_list(&owner,&workflow,Some(1)),serde_json::json!([all[0]]));
-        assert_eq!(combined_job_list(&owner,&workflow,Some(0)),serde_json::json!([]));
+        let owner = serde_json::json!([{"id":"legacy","created_at_ms":1},{"id":"shared","created_at_ms":2}]);
+        let workflow = serde_json::json!([{"id":"native","created_at_ms":3},{"id":"shared","created_at_ms":2,"workflow":true}]);
+        let all = combined_job_list(&owner, &workflow, None);
+        assert_eq!(all.as_array().unwrap().len(), 3);
+        assert_eq!(all[0]["id"], "native");
+        assert_eq!(all[1]["workflow"], true);
+        assert_eq!(
+            combined_job_list(&owner, &workflow, Some(1)),
+            serde_json::json!([all[0]])
+        );
+        assert_eq!(
+            combined_job_list(&owner, &workflow, Some(0)),
+            serde_json::json!([])
+        );
     }
 }
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
@@ -1915,6 +1997,7 @@ fn build_owner(
         grants: grants.clone(),
         policy: policy.clone(),
         messages,
+        index_observation: IndexObservationSlot::default(),
         reader,
         create: create.clone(),
         deliver,

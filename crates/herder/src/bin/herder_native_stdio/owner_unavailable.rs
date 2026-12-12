@@ -83,6 +83,13 @@ struct App {
     refuse: Arc<RefuseNative>,
     reason: String,
 }
+pub(super) fn message_page_complete(harness: &str, page: &serde_json::Value) -> bool {
+    match page.get("complete").and_then(serde_json::Value::as_bool) {
+        Some(complete) => complete,
+        None => harness == "qoder" && page["partial"] == false,
+    }
+}
+
 fn export_failure_reason<'a>(code: &str, startup_reason: &'a str) -> Option<&'a str> {
     (code == "owner_adapter_unavailable").then_some(startup_reason)
 }
@@ -94,6 +101,14 @@ impl ApplicationPort for App {
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             let request = request.into_owner_read();
+            if let Some(result) = super::owner_reads::indexed_call(
+                identity,
+                &request,
+                &self.policy,
+                &self.policy.instance,
+            ) {
+                return Some(result);
+            }
             if matches!(
                 &request,
                 catalog::Request::Workflow(_) | catalog::Request::Block(_)
@@ -101,8 +116,12 @@ impl ApplicationPort for App {
             {
                 return workflows.call(identity, request).await;
             }
-            if matches!(&request, catalog::Request::JobGet(_) | catalog::Request::JobCancel(_) | catalog::Request::JobList(_))
-                && let Some(workflows) = &self.workflows
+            if matches!(
+                &request,
+                catalog::Request::JobGet(_)
+                    | catalog::Request::JobCancel(_)
+                    | catalog::Request::JobList(_)
+            ) && let Some(workflows) = &self.workflows
             {
                 return workflows.call_jobs(identity, request).await;
             }
@@ -126,12 +145,24 @@ impl ApplicationPort for App {
                 ) {
                     Err(code) => Err(code),
                     Ok(_) if cursor.is_some() => Err("unsupported_cursor"),
-                    Ok((reference, address, _)) => reader
-                        .lock()
-                        .map_err(|_| ())
-                        .and_then(|mut r| r.read_messages(&address))
-                        .map(|page| json!({"session_ref":reference.0,"page":page}))
-                        .map_err(|_| "source_unavailable"),
+                    Ok((reference, address, _)) => {
+                        let revision = super::owner_reads::observation_revision(
+                            identity,
+                            &self.policy,
+                            &reference,
+                        )
+                        .ok();
+                        reader.lock().map_err(|_| ())
+                            .and_then(|mut reader| reader.read_messages(&address))
+                            .map(|page| {
+                                let rows = page["messages"].as_array().map(|rows| herder::search::observation::message_observations(rows)).unwrap_or_default();
+                                if let Some(expected) = &revision {
+                                    super::owner_reads::observe_messages_at(identity, &self.policy, &reference, &rows, message_page_complete(&self.policy.harness, &page), expected);
+                                }
+                                json!({"session_ref":reference.0,"page":herder::search::observation::public_page(page)})
+                            })
+                            .map_err(|_| "source_unavailable")
+                    }
                 };
                 return Some(match result {
                     Ok(data) => CallToolResult::structured(data),
@@ -328,7 +359,24 @@ pub(super) fn build_with_reason(
 
 #[cfg(test)]
 mod export_diagnostic_tests {
-    use super::export_failure_reason;
+    use super::{export_failure_reason, message_page_complete};
+    use serde_json::json;
+
+    #[test]
+    fn native_message_completeness_requires_explicit_source_evidence() {
+        for (harness, page, expected) in [
+            ("qoder", json!({"partial":false}), true),
+            ("qoder", json!({"partial":true}), false),
+            ("qoder", json!({}), false),
+            ("external", json!({}), false),
+            ("external", json!({"partial":false}), false),
+            ("external", json!({"complete":true}), true),
+            ("qoder", json!({"complete":false,"partial":false}), false),
+            ("qoder", json!({"complete":true}), true),
+        ] {
+            assert_eq!(message_page_complete(harness, &page), expected, "{harness}: {page}");
+        }
+    }
 
     #[test]
     fn auth_failure_hides_startup_diagnostic() {

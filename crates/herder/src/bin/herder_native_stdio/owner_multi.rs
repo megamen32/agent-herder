@@ -72,7 +72,10 @@ impl herder::mcp::transport::ApplicationPort for FleetPort {
                     (owner.by_session(session_ref).ok()?, Access::Read)
                 }
                 Request::Session(
-                    Session::Status { session_ref } | Session::Messages { session_ref, .. },
+                    Session::Status { session_ref }
+                    | Session::Messages { session_ref, .. }
+                    | Session::Search { session_ref, .. }
+                    | Session::LastAssistant { session_ref },
                 ) => (owner.by_session(session_ref).ok()?, Access::Read),
                 _ => return None,
             };
