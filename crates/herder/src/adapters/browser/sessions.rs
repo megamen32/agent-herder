@@ -1174,13 +1174,17 @@ impl Sessions {
                         let expected = target;
                         let drafts = self.drafts.clone();
                         let key = key.to_owned();
-                        let _ = timeout_at(
+                        let saved = timeout_at(
                             reopen,
                             tokio::task::spawn_blocking(move || {
                                 drafts.retarget(&key, &expected, &reopened_target)
                             }),
                         )
                         .await;
+                        // A timeout leaves the blocking write in flight. Only a known failure permits cleanup.
+                        if matches!(saved, Ok(Ok(Err(_)))) && let Some((_, page)) = self.writer.take() {
+                            let _ = timeout_at(reopen, page.close_created()).await;
+                        }
                     }
                 } else {
                     self.writer = Some((remote, fresh));

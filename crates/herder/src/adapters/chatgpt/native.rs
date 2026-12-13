@@ -69,8 +69,10 @@ impl ChatGptReader {
             "download" => DOWNLOAD,
             _ => COMPOSER,
         };
-        let gate = if self.cdp.is_bezbrowser() && super::throttle::provider_read(op) {
-            match super::throttle::acquire(&self.cdp.identity().browser_context_id).await { Some(file) => Some(file), None => return super::throttle::denied(op) }
+        let gate = if self.cdp.is_bezbrowser() && super::throttle::needs_gate(op, !args["recovery"].is_null()) {
+            let file = super::throttle::acquire(&self.cdp.identity().browser_context_id).await;
+            if file.is_none() { if op != "click" { return Err(ChatGptReadError::InvalidResponse); } args["gateDenied"] = json!(true); }
+            file
         } else { None };
         args["op"] = json!(op);
         args["scope"] = json!(&self.account_scope);

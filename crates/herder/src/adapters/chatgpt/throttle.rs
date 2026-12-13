@@ -5,12 +5,8 @@ use std::{
     time::SystemTime,
 };
 
-pub(super) fn denied(op: &str) -> Result<serde_json::Value, super::ChatGptReadError> {
-    if op == "click" {
-        Ok(serde_json::Value::Bool(false))
-    } else {
-        Err(super::ChatGptReadError::InvalidResponse)
-    }
+pub(super) fn needs_gate(op: &str, recovery: bool) -> bool {
+    provider_read(op) && (op != "click" || recovery)
 }
 
 pub(super) fn provider_read(op: &str) -> bool {
@@ -113,11 +109,9 @@ mod tests {
             assert!(provider_read(op));
         }
         assert!(!provider_read("clearDraft"));
-        assert_eq!(denied("click"), Ok(serde_json::Value::Bool(false)));
-        assert_eq!(
-            denied("read"),
-            Err(super::super::ChatGptReadError::InvalidResponse)
-        );
+        assert!(needs_gate("click", true));
+        assert!(!needs_gate("click", false));
+        assert!(needs_gate("receipt", false));
     }
 
     #[tokio::test]
