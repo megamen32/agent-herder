@@ -58,6 +58,8 @@
     "integrations/zcode/agent-herder-autopilot/README.md",
     "docs/assets/agent-herder-animated.svg",
     "docs/autopilot.md",
+    "docs/dev-instance.md",
+    "docs/rust-http-auth.md",
     "docs/codex-hooks.json",
     "README.md",
     "README.ru.md",
