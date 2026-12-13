@@ -636,13 +636,7 @@ impl Sessions {
                     Some(remote) => self.activity(config, remote, draft.target_id.as_deref()).await?,
                     None => local_activity(&draft),
                 };
-                Ok(session(
-                    config,
-                    id,
-                    &draft.title,
-                    activity,
-                    draft.remote_id.as_deref(),
-                ))
+                Ok(session(config, id, &draft.title, activity, draft.remote_id.as_deref()))
             }
         }
     }
@@ -919,6 +913,9 @@ impl Sessions {
         id: &str,
         target: &str,
     ) -> Result<Value, RpcError> {
+        if self.anchor.target() == target && self.anchor.on_route(config.provider, remote).await? {
+            return self.anchor.messages(remote, id, 200).await;
+        }
         if let Some((route, page)) = self.writer.as_mut()
             && route == remote
             && page.target() == target

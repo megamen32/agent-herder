@@ -6,6 +6,21 @@ fn missing_anchor(error: &ChatGptReadError) -> bool {
     matches!(error, ChatGptReadError::Cdp(CdpError::TabNotFound))
 }
 
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Bind(String, String),
+    Reset(BrowserSubmitError, bool),
+    Uncertain,
+}
+
+fn outcome(result: Result<(String, String), BrowserSubmitError>, armed: bool, cleared: bool) -> Outcome {
+    match result {
+        Ok((remote, message)) if valid_route(&remote) && valid_label(&message) => Outcome::Bind(remote, message),
+        Err(error @ (BrowserSubmitError::BeforeSend | BrowserSubmitError::Refused(_))) => Outcome::Reset(error, armed && !cleared),
+        _ => Outcome::Uncertain,
+    }
+}
+
 pub(super) enum Slot {
     Fresh,
     Reserved(String),
@@ -54,21 +69,22 @@ impl Sessions {
         submitted: Result<(String, String), BrowserSubmitError>,
     ) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Refused, Unknown};
-        match submitted {
-            Ok((remote, message)) if valid_route(&remote) && valid_label(&message) => {
+        let cleared = armed && matches!(submitted, Err(BeforeSend | Refused(_))) && self.anchor.clear_home_draft(text).await;
+        match outcome(submitted, armed, cleared) {
+            Outcome::Bind(remote, message) => {
                 self.anchor_slot = Slot::Reader;
                 self.drafts.bind(key, &remote, &message, self.anchor.target()).map_err(|_| Unknown)?;
                 Ok(message)
             }
-            Err(error @ (BeforeSend | Refused(_))) => {
-                if armed && !self.anchor.clear_home_draft(text).await {
+            Outcome::Reset(error, discard) => {
+                if discard {
                     self.anchor_slot = Slot::Reader;
                     super::reservation::discard(&mut self.anchor).await;
                 }
                 self.drafts.reset(key).map_err(|_| Unknown)?;
                 Err(error)
             }
-            _ => {
+            Outcome::Uncertain => {
                 self.anchor_slot = Slot::Reader;
                 let ticket = self.drafts.get(key).ok().and_then(|d| d.chatgpt_attempt?.ticket);
                 if let Some(ticket) = ticket
@@ -129,6 +145,15 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_clean_refusal_can_reuse_an_armed_slot() {
+        use BrowserSubmitError::{BeforeSend, Unknown};
+        for (armed, cleared, discard) in [(false, false, false), (true, false, true), (true, true, false)] {
+            assert_eq!(outcome(Err(BeforeSend), armed, cleared), Outcome::Reset(BeforeSend, discard));
+            assert_eq!(outcome(Err(Unknown), armed, cleared), Outcome::Uncertain);
+        }
+    }
 
     #[test]
     fn missing_anchor_requires_an_explicit_missing_tab() {
