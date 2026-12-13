@@ -41,6 +41,18 @@ fn decision(owner: Option<&str>, r: &Value) -> &'static str {
     }
 }
 
+fn accepted(mut row: Value, at: &str) -> Value {
+    row.as_object_mut()
+        .expect("validated session")
+        .remove("deliveryPending");
+    row["state"] = json!("active");
+    row["attempts"] = json!(0);
+    row["acceptedAt"] = json!(at);
+    row["updatedAt"] = json!(at);
+    row["admissionPhase"] = json!("accepted_pending");
+    row
+}
+
 fn save(dir: &Path, file: &Value) -> std::io::Result<()> {
     let tmp = dir.join(".launcher-new");
     let mut out = File::options()
@@ -115,10 +127,7 @@ fn run(
                 return Err("UNKNOWN: invalid receipt".into());
             }
             let r = &mut file["sessions"][i];
-            r.as_object_mut().unwrap().remove("deliveryPending");
-            r["acceptedAt"] = json!(now());
-            r["updatedAt"] = r["acceptedAt"].clone();
-            r["admissionPhase"] = json!("accepted_pending");
+            *r = accepted(r.take(), &now());
             save(dir, &file)?;
             event["receipt"] = json!("accepted");
         }
@@ -159,6 +168,17 @@ pub fn execute(args: &[String]) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receipt_resets_retry_budget_but_blocks_another_dispatch() {
+        let pending = json!({"deliveryPending":true,"attempts":1,"state":"recovering",
+            "recoveryCause":"process.disconnected","recoveryTurnId":"turn"});
+        let row = accepted(pending, "2026-12-13T10:00:00.000Z");
+        assert_eq!(row["attempts"], 0);
+        assert_eq!(row["state"], "active");
+        assert_eq!(row["recoveryTurnId"], "turn");
+        assert_eq!(decision(Some("rust"), &row), "accepted");
+    }
 
     #[test]
     fn cutover_defaults_to_ts_and_never_replays_uncertain_work() {

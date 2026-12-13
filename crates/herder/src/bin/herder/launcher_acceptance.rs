@@ -5,15 +5,20 @@ use std::process::Command;
 #[test]
 #[ignore = "requires a built herder and a private copy of a TS fixture"]
 fn isolated_restart() {
-    let dir = std::env::var("LAUNCHER_FIXTURE").unwrap();
+    let seed = std::path::PathBuf::from(std::env::var("LAUNCHER_FIXTURE").unwrap());
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path().to_str().unwrap();
+    let registry = scratch.path().join("unfinished.json");
+    std::fs::copy(seed.join("unfinished.json"), &registry).unwrap();
+    std::fs::write(scratch.path().join(".isolated-launcher"), []).unwrap();
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = provider.local_addr().unwrap().port().to_string();
     println!("test provider: {port}");
     let command = |action: &str, rust: bool| {
         let mut cmd = Command::new(std::env::var("LAUNCHER_BIN").unwrap());
         cmd.env_clear()
-            .env("HOME", &dir)
-            .args(["launcher", action, &dir]);
+            .env("HOME", dir)
+            .args(["launcher", action, dir]);
         if rust {
             cmd.env("AGENT_HERDER_LAUNCHER_OWNER", "rust");
         }
@@ -40,6 +45,14 @@ fn isolated_restart() {
     }
     drop(socket);
     assert_eq!(child.wait().unwrap().success(), confirmed);
+    if confirmed {
+        let file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+        let r = &file["sessions"][0];
+        assert_eq!(r["state"], "active");
+        assert_eq!(r["attempts"], 0);
+        assert_eq!(r["admissionPhase"], "accepted_pending");
+    }
     assert_eq!(command("run", true).status().unwrap().success(), confirmed);
     assert_eq!(
         command("rollback", false).status().unwrap().success(),
