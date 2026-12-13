@@ -47,6 +47,7 @@ pub enum NormalizeError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatGptReadError {
+    ComposerPreflight(crate::adapters::browser::Refusal),
     Cdp(CdpError),
     TargetCreate(CdpCreateError),
     WrongOrigin,
@@ -278,7 +279,7 @@ impl ChatGptReader {
             self.submit_message(None, text)
                 .await
                 .map_err(|error| match error {
-                    BrowserSubmitError::BeforeSend => ChatGptSendError::Preflight,
+                    BrowserSubmitError::BeforeSend | BrowserSubmitError::Refused(_) => ChatGptSendError::Preflight,
                     BrowserSubmitError::Unknown => ChatGptSendError::ResponseNotObserved {
                         conversation_id: None,
                     },

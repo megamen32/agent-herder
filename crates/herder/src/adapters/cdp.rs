@@ -39,6 +39,7 @@ impl CdpTargetIdentity {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CdpError {
+    TabNotFound,
     InvalidIdentity,
     InvalidEndpoint,
     Connect,

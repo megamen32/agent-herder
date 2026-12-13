@@ -308,7 +308,8 @@ impl Runner {
                         result["admitted"] = Value::Bool(true);
                         "accepted"
                     }
-                    Err(BrowserSubmitError::BeforeSend) => {
+                    Err(error @ (BrowserSubmitError::BeforeSend | BrowserSubmitError::Refused(_))) => {
+                        result["reason"] = json!(error.refusal_reason());
                         result["ok"] = Value::Bool(false);
                         result["notSubmitted"] = Value::Bool(true);
                         "not_submitted"

@@ -1,4 +1,10 @@
 const useChatGptComposer = (() => {
+const baselineBlocker = (available, empty, clean, unsettled) => {
+  if (!available) return 'editor_unavailable';
+  if (!empty) return 'draft_present';
+  if (!clean) return 'attachments_pending';
+  return unsettled ? 'attempt_pending' : null;
+};
 const attachmentPreflightDecision = ({sameAttempt, outsideSend, contextValid, ready, expired}) => {
   if (sameAttempt !== true) return 'refuse';
   if (outsideSend === true) return 'unknown';
@@ -253,13 +259,15 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
       location.assign('/c/' + encodeURIComponent(id));
       return true;
     }
-    if (!editor || !empty(editor) || !clean(form) || unsettled(target, editor)) fail('preflight');
-    if (!await ensureChatMode(target === null)) fail('preflight');
-    if (recovery && !await recoveryMatches()) fail('preflight');
+    const blocker = baselineBlocker(Boolean(editor), editor && empty(editor),
+      editor && clean(form), editor && unsettled(target, editor));
+    if (blocker) fail('preflight', blocker);
+    if (!await ensureChatMode(target === null)) fail('preflight', 'mode_unavailable');
+    if (recovery && !await recoveryMatches()) fail('preflight', 'recovery_changed');
     const users = id === null ? [] : await userTail(id);
     const before = id === null ? await inventory() : null;
     if (controls(id).editor !== editor || !empty(editor) || !clean(form) || unsettled(id, editor) ||
-        (id === null && !globalThis.navigation)) fail('preflight');
+        (id === null && !globalThis.navigation)) fail('preflight', 'context_changed');
     globalThis[witnessKey]?.navigation?.abort();
     globalThis[witnessKey]?.listeners?.abort();
     globalThis[witnessKey] = {ticket: request.ticket, editor, target: id, scope: request.scope,
@@ -538,5 +546,5 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   } finally {
     if (witness.confirmed || witness.interrupted) witness.navigation?.abort();
   }
-}, {attachmentPreflightDecision, uploadReservationDecision});
+}, {baselineBlocker, attachmentPreflightDecision, uploadReservationDecision});
 })();

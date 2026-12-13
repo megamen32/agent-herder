@@ -1143,7 +1143,7 @@ impl AhapOpenCode {
                 || result.get("admission").and_then(Value::as_str) == Some("not_submitted"))
         {
             return Err(SubmitError::DefinitelyNotSent {
-                reason: "native adapter reports no admission".into(),
+                reason: result["reason"].as_str().and_then(crate::error::safe_refusal_reason).unwrap_or("native_not_submitted").into(),
             });
         }
         let id = result

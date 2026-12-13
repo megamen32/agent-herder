@@ -569,6 +569,7 @@ async fn call_mcp_blocking(
 }
 
 fn map_mcp_error(error: crate::application::completion::ParentSinkError) -> CdpError {
+    if error.code == "browser_chat_tool_error" && error.message == "TAB_NOT_FOUND" { return CdpError::TabNotFound; }
     if error.code == "browser_chat_tool_error" && error.message == "ROUTE_MISMATCH" { return CdpError::InvalidIdentity; }
     match error.code {
         "browser_chat_transport_unknown" | "browser_chat_timeout" => {

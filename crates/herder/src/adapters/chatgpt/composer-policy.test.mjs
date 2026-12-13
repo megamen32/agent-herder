@@ -7,6 +7,16 @@ import {runInNewContext} from 'node:vm';
 const source = await readFile(new URL('composer.js', import.meta.url), 'utf8');
 const composer = runInNewContext('(() => {\n' + source + '\nreturn useChatGptComposer;\n})()', Object.create(null));
 
+test('baseline identifies the first blocker without exposing composer content', () => {
+  for (const [facts, expected] of [
+    [[false, false, false, false], 'editor_unavailable'],
+    [[true, false, true, false], 'draft_present'],
+    [[true, true, false, false], 'attachments_pending'],
+    [[true, true, true, true], 'attempt_pending'],
+    [[true, true, true, false], null],
+  ]) assert.equal(composer.baselineBlocker(...facts), expected);
+});
+
 const ready = {sameAttempt: true, outsideSend: false, contextValid: true, ready: true, expired: false};
 for (const [name, overrides, expected] of [
   ['ready', {}, 'ready'],

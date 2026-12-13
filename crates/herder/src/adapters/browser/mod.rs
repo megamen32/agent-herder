@@ -3,6 +3,8 @@
 #[cfg(unix)]
 mod drafts;
 mod extension;
+mod refusal;
+pub use refusal::Refusal;
 mod tab_choice;
 #[cfg(unix)]
 #[path = "drafts/tab_memory.rs"]
@@ -30,6 +32,7 @@ pub const BROWSER_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserSubmitError {
     BeforeSend,
+    Refused(Refusal),
     Unknown,
 }
 
