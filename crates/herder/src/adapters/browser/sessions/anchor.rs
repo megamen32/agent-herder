@@ -6,6 +6,11 @@ fn missing_anchor(error: &ChatGptReadError) -> bool {
 }
 
 impl Sessions {
+    pub(in crate::adapters::browser) async fn open_read_only(config: &Config) -> Result<Self, RpcError> {
+        let anchor = super::super::tab_open::existing_anchor(config).await?;
+        Self::with_anchor(config, anchor)
+    }
+
     // Only an explicit create can replace a vanished anchor. No draft or input exists yet.
     pub(super) async fn verify_create_anchor(&mut self, config: &Config) -> Result<(), RpcError> {
         if let Page::ChatGpt(page) = &mut self.anchor

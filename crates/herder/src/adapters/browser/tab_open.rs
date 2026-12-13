@@ -2,6 +2,14 @@ use super::{Config, page::call_mcp, port::Page, protocol::RpcError, tab_choice::
 use serde_json::{Value, json};
 
 pub(super) async fn open(config: &Config, intent: Intent<'_>) -> Result<Page, RpcError> {
+    resolve(config, intent, true).await
+}
+
+pub(super) async fn existing_anchor(config: &Config) -> Result<Page, RpcError> {
+    resolve(config, Intent::Anchor, false).await
+}
+
+async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool) -> Result<Page, RpcError> {
     let mcp = config.bezbrowser.clone().ok_or(RpcError::Unavailable)?;
     let browser = config.browser_id.as_deref().ok_or(RpcError::Unavailable)?;
     let namespace = config.bezbrowser_namespace.as_deref().ok_or(RpcError::Unavailable)?;
@@ -29,11 +37,22 @@ pub(super) async fn open(config: &Config, intent: Intent<'_>) -> Result<Page, Rp
     }).collect();
     let scope = Scope { browser, origin: config.provider.origin(), owner: &route_key };
     let choice = resolve_tab(&intent, &scope, remembered, &facts);
+    if !allow_create && choice == TabChoice::Create {
+        let id = existing_home(&facts, &scope, remembered, labels).ok_or(RpcError::Unavailable)?;
+        let mut page = Page::verified_bezbrowser(config, Some(&format!("bezbrowser-tab-{id}"))).await?;
+        let location = page.connection().location().await;
+        if !location.is_ok_and(|v| v["href"] == "https://chatgpt.com/") {
+            page.release().await;
+            return Err(RpcError::Identity);
+        }
+        page.connection().mark_reusable();
+        return Ok(page);
+    }
     let target = match choice { TabChoice::Exact(id) | TabChoice::Claim(id) => Some(format!("bezbrowser-tab-{id}")), TabChoice::Create => None, TabChoice::Reject => return Err(RpcError::Identity) };
     let expected = match &choice { TabChoice::Exact(id) | TabChoice::Claim(id) => { let tab = tabs.iter().find(|tab| tab["tabId"].as_u64().or_else(|| tab["id"].as_u64()) == Some(*id)).ok_or(RpcError::Unavailable)?; Some(json!({"windowId":tab["windowId"].as_u64().ok_or(RpcError::Unavailable)?,"routeKey":route_key})) }, _ => None };
     let expected_window = expected.as_ref().and_then(|v| v["windowId"].as_u64());
     let (mut page, created) = match Page::verified_bezbrowser_owner(config, target.as_deref(), Some(owner), expected).await {
-        Err(RpcError::Missing) if target.is_some() => (Page::verified_bezbrowser_owner(config, None, Some(owner), None).await?, true),
+        Err(RpcError::Missing) if allow_create && target.is_some() => (Page::verified_bezbrowser_owner(config, None, Some(owner), None).await?, true),
         result => (result?, target.is_none()),
     };
     if let Intent::Conversation(id) = intent && created && let Err(error) = page.open_conversation(id).await {
@@ -84,8 +103,23 @@ pub(super) async fn open(config: &Config, intent: Intent<'_>) -> Result<Page, Rp
     Ok(page)
 }
 
+fn existing_home(tabs: &[TabFact<'_>], scope: &Scope<'_>, remembered: Option<u64>, labels: bool) -> Option<u64> {
+    if labels { return None; }
+    let mut homes = tabs.iter().filter(|t| t.browser == scope.browser && t.origin == scope.origin && t.path == "/" && !t.leased);
+    let first = homes.next()?;
+    (homes.next().is_none() && remembered.is_none_or(|id| id == first.id)).then_some(first.id)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_reader_requires_a_unique_unleased_home() {
+        let scope = Scope { browser: "b", origin: "https://chatgpt.com", owner: "key" };
+        for (leased, labels, remembered, expected) in [(false,false,None,Some(9)),(true,false,None,None),(false,true,None,None),(false,false,Some(4),None)] {
+            let tab = TabFact { browser: "b", origin: scope.origin, path: "/", id: 9, owner: None, leased };
+            assert_eq!(existing_home(&[tab], &scope, remembered, labels), expected);
+        }
+    }
     use super::*;
     use crate::{adapters::{browser::{sessions::Sessions, Provider}, cdp::CdpTargetIdentity}, application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError}};
     use std::sync::{Arc, Mutex};

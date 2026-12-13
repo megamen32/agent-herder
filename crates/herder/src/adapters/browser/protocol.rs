@@ -68,28 +68,7 @@ fn session_id(params: &Value) -> Result<&str, RpcError> {
         .ok_or(RpcError::Invalid)
 }
 
-/// Legacy AHAP callers receive the same message array. The owner explicitly
-/// opts into a separate evidence envelope used only for indexing.
-fn message_response(mut messages: Value, include_observation: bool) -> Result<Value, RpcError> {
-    let rows = messages.as_array_mut().ok_or(RpcError::Unavailable)?;
-    let mut evidence = Vec::new();
-    for row in rows {
-        if let Some(row) = row.as_object_mut() {
-            let metadata = row.remove("_herder_index");
-            if include_observation
-                && let (Some(id), Some(metadata)) =
-                    (row.get("id").and_then(Value::as_str), metadata)
-            {
-                evidence.push(json!({"id":id,"metadata":metadata}));
-            }
-        }
-    }
-    if include_observation {
-        Ok(json!({"messages":messages,"index_observations":evidence}))
-    } else {
-        Ok(messages)
-    }
-}
+use methods::message_response;
 
 fn native_id<'a>(params: &'a Value, key: &str) -> Result<&'a str, RpcError> {
     params[key]
@@ -149,6 +128,7 @@ fn send_options(
 struct Runner {
     config: Config,
     initialized: bool,
+    ready: bool,
     sessions: Option<Sessions>,
 }
 
@@ -178,11 +158,22 @@ impl Runner {
             return Err(RpcError::Unsupported);
         }
         if method == "init" {
-            if self.sessions.is_some() {
+            if self.ready {
                 return Err(RpcError::Protocol);
             }
-            self.sessions = Some(Sessions::open(config).await?);
+            if config.provider != Provider::ChatGpt || config.bezbrowser.is_none() {
+                self.sessions = Some(Sessions::open(config).await?);
+            }
+            self.ready = true;
             return Ok(Value::Null);
+        }
+        if !self.ready { return Err(RpcError::Protocol); }
+        if self.sessions.is_none() {
+            self.sessions = Some(if matches!(method, "createSession" | "sendMessage" | "archiveSession") {
+                Sessions::open(config).await?
+            } else {
+                Sessions::open_read_only(config).await?
+            });
         }
         let sessions = self.sessions.as_mut().ok_or(RpcError::Protocol)?;
         match method {
@@ -358,6 +349,7 @@ pub(super) async fn serve(
     let mut runner = Runner {
         config,
         initialized: false,
+        ready: false,
         sessions: None,
     };
     let mut line = Vec::new();
