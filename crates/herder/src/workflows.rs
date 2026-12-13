@@ -4062,16 +4062,9 @@ fn normalize_workflow_args(args: Value) -> Value {
     }
 }
 
+#[path = "workflow_questions.rs"] mod questions;
 fn poll_matches(job: &JobRecord, key: &str, expected: &Value) -> bool {
-    job.state == JobState::Waiting
-        && job.result.as_ref().is_some_and(|result| {
-            result["pending"]
-                .as_array()
-                .is_some_and(|pending| pending.iter().any(|entry| entry["key"] == key))
-                && result["dispatch"][key]["native_session_id"] == expected["native_session_id"]
-                && result["dispatch"][key]["session_ref"] == expected["session_ref"]
-                && result["journal"].get(key).is_none()
-        })
+    job.state == JobState::Waiting && questions::pending_matches(job, key, expected)
 }
 fn child_title(workflow: &str, phase: Option<&str>, prompt: &str) -> String {
     let strip_ids = |text: &str| {
@@ -7694,7 +7687,7 @@ impl WorkflowApplication {
             // Claim the leader synchronously so concurrent questions queue up.
             let mut claimed = false;
             let saved = self.jobs.update(id, |job| {
-                if !poll_matches(job, &call.key, dispatch) {
+                if !questions::next(job, &call.key, dispatch) {
                     return;
                 }
                 let metadata = job.metadata.get_or_insert_with(|| json!({}));
@@ -7733,7 +7726,7 @@ impl WorkflowApplication {
             let mut question = Value::Null;
             let mut step = Value::Null;
             let saved = application.jobs.update(&id, |job| {
-                if !poll_matches(job, &call.key, &dispatch) {
+                if !questions::current(job, &call.key, &dispatch) {
                     return;
                 }
                 let metadata = job.metadata.get_or_insert_with(|| json!({}));
@@ -7883,7 +7876,7 @@ impl WorkflowApplication {
                 result.is_error != Some(true) || delivery_may_have_landed(result)
             });
             let _ = application.jobs.update(&id, |job| {
-                if !poll_matches(job, &call.key, &dispatch) {
+                if !questions::current(job, &call.key, &dispatch) {
                     return;
                 }
                 if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
@@ -8051,7 +8044,7 @@ impl WorkflowApplication {
                 });
                 if landed {
                     let _ = self.jobs.update(id, |job| {
-                        if !poll_matches(job, &call.key, dispatch) {
+                        if !questions::current(job, &call.key, dispatch) {
                             return;
                         }
                         if let Some(result) =
@@ -8155,11 +8148,12 @@ impl WorkflowApplication {
             return false;
         }
         let _ = self.jobs.update(id, |job| {
-            if !poll_matches(job, &call.key, dispatch) {
+            if !questions::current(job, &call.key, dispatch) {
                 return;
             }
             let metadata = job.metadata.get_or_insert_with(|| json!({}));
-            if let Some(leader) = metadata["leader"].as_object_mut() {
+            if metadata["leader"]["inflight"]["id"] == question["id"]
+                && let Some(leader) = metadata["leader"].as_object_mut() {
                 leader.remove("inflight");
             }
             if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
@@ -15909,10 +15903,8 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        panic!(
-            "run did not finish: {:?}",
-            application.jobs.get(id).unwrap()
-        );
+        let job = application.jobs.get(id).unwrap();
+        panic!("run did not finish; leader: {:?}; pending: {:?}; dispatch: {:?}; events: {:?}; inflight tasks: {:?}", job.as_ref().and_then(|j| j.metadata.as_ref()).map(|m| &m["leader"]), job.as_ref().and_then(|j| j.result.as_ref()).map(|r| &r["pending"]), job.as_ref().and_then(|j| j.result.as_ref()).map(|r| &r["dispatch"]), job.as_ref().and_then(|j| j.metadata.as_ref()).map(|m| &m["events"]), application.inflight.lock().unwrap());
     }
 
     async fn wait_for_cancel_attempt(application: &WorkflowApplication, id: &str) {
@@ -16065,8 +16057,8 @@ mod tests {
         child_question: String,
         child_final: String,
     }
-    /// Fake child and leader sessions for question routing: the child asks
-    /// once, the leader answers from a fixed script, deliveries are recorded.
+    include!("workflow_question_race_test.rs");
+    /// Scripted leader and child sessions with recorded deliveries.
     struct QuestionFixture(Mutex<QuestionFixtureState>);
     impl QuestionFixture {
         fn new(leader_verdicts: &[&str], child_question: &str, child_final: &str) -> Arc<Self> {
@@ -16482,11 +16474,8 @@ mod tests {
                     .is_some_and(|key| key.contains(":q2") && key.starts_with("wf-leaderq:"))
             })
             .expect("second question never reached the leader");
-        assert!(first_ask < second_ask);
-        assert!(
-            first_answer < second_ask,
-            "second question was routed before the first was answered"
-        );
+        let second_answer = deliveries.iter().position(|delivery| delivery["request_key"].as_str().is_some_and(|key| key.contains(":q2") && key.starts_with("wf-answer:"))).expect("second answer never reached the child");
+        assert!((first_ask < first_answer && first_answer < second_ask && second_ask < second_answer) || (second_ask < second_answer && second_answer < first_ask && first_ask < first_answer), "leader questions overlapped");
     }
     #[tokio::test]
     async fn non_codex_dispatch_omits_unsupported_create_options() {

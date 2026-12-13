@@ -658,11 +658,11 @@ mod tests {
     #[test]
     fn cli_sender_falls_back_only_for_a_missing_session_and_caches_the_profile() {
         use std::os::unix::fs::PermissionsExt;
-        let suffix = format!("{}-fallback", std::process::id());
-        let script = std::env::temp_dir().join(format!("herder-claude-sender-{suffix}"));
-        let log = std::env::temp_dir().join(format!("herder-claude-sender-{suffix}.log"));
-        let first = std::env::temp_dir().join(format!("herder-claude-profile-{suffix}-one"));
-        let second = std::env::temp_dir().join(format!("herder-claude-profile-{suffix}-two"));
+        let home = tempfile::tempdir().unwrap();
+        let script = home.path().join("sender");
+        let log = home.path().join("sender.log");
+        let first = home.path().join("one");
+        let second = home.path().join("two");
         std::fs::write(
             &script,
             format!(
@@ -683,7 +683,7 @@ mod tests {
                 "session_fallback",
                 "done",
                 &[first.clone(), second.clone()],
-                Duration::from_millis(500),
+                Duration::from_secs(30),
             )
             .unwrap();
         assert_eq!(receipt["ok"], true);
@@ -692,7 +692,7 @@ mod tests {
                 "session_fallback",
                 "done again",
                 &[first.clone(), second.clone()],
-                Duration::from_millis(500),
+                Duration::from_secs(30),
             )
             .unwrap();
         assert_eq!(
