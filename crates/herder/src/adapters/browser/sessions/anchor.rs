@@ -27,48 +27,24 @@ impl Slot {
 }
 
 impl Sessions {
-    /// A restarted worker can have a conversation tab but no home tab.
-    pub(in crate::adapters::browser) async fn open_existing_send(config: &Config, id: &str) -> Result<Self, RpcError> {
-        use super::{DraftState, SessionId};
-        let draft;
-        let (remote, target) = match config.provider.parse_id(id)? {
-            SessionId::Remote(remote) => (remote, None),
-            SessionId::Draft(key) => {
-                draft = Self::store(config).get(&key).map_err(stored_error)?;
-                if draft.state != DraftState::Admitted { return Err(RpcError::Unavailable); }
-                (draft.remote_id.as_deref().ok_or(RpcError::Identity)?, draft.target_id.as_deref())
-            }
-        };
-        let mut page = match target {
-            Some(target) => Page::attach(config, target).await?,
-            None => tab_open::open(config, Intent::Conversation(remote)).await?,
-        };
-        if !matches!(page.on_route(config.provider, remote).await, Ok(true)) {
-            page.release().await;
-            return Err(RpcError::Identity);
-        }
-        page.connection().mark_reusable();
-        Self::with_anchor(config, page)
-    }
-
     pub(super) async fn reserve_draft(&mut self, config: &Config, title: &str) -> Result<Draft, RpcError> {
         if config.bezbrowser.is_none() || !matches!(self.anchor, Page::ChatGpt(_)) {
             return self.drafts.create(title).map_err(stored_error);
         }
         if matches!(self.anchor_slot, Slot::Fresh) {
-            let draft = self.drafts.create(title).map_err(stored_error)?;
+            let draft = super::reservation::reserve(config, &self.drafts, title, &mut self.anchor).await?;
             self.anchor_slot = Slot::Reserved(draft.id.clone());
             return Ok(draft);
         }
-        let page = tab_open::open(config, Intent::Fresh).await?;
-        match self.drafts.create(title) {
+        let mut page = tab_open::open(config, Intent::Fresh).await?;
+        match super::reservation::reserve(config, &self.drafts, title, &mut page).await {
             Ok(draft) => {
                 self.reserved.insert(draft.id.clone(), page);
                 Ok(draft)
             }
             Err(error) => {
                 page.close_created().await;
-                Err(stored_error(error))
+                Err(error)
             }
         }
     }
@@ -85,7 +61,10 @@ impl Sessions {
                 Ok(message)
             }
             Err(error @ (BeforeSend | Refused(_))) => {
-                if armed { let _ = self.anchor.clear_home_draft(text).await; }
+                if armed && !self.anchor.clear_home_draft(text).await {
+                    self.anchor_slot = Slot::Reader;
+                    super::reservation::discard(&mut self.anchor).await;
+                }
                 self.drafts.reset(key).map_err(|_| Unknown)?;
                 Err(error)
             }

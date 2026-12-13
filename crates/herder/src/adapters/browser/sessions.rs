@@ -1,5 +1,6 @@
 mod archive;
 mod anchor;
+mod reservation;
 #[cfg(test)]
 mod tab_regression;
 use super::{
@@ -370,7 +371,7 @@ impl Sessions {
     }
 
     pub(super) async fn close(mut self) {
-        for (_, page) in self.reserved.drain() { page.close_created().await; }
+        for (_, page) in self.reserved.drain() { page.release().await; }
         let _ = self.wait_retired_releases(Instant::now()+CLEANUP_BUDGET).await;
         if let Some((_, page)) = self.writer {
             page.release().await;
@@ -1046,6 +1047,8 @@ impl Sessions {
             return Ok(&mut self.anchor);
         }
         let mut page = None;
+        let bound = self.saved_target(config, remote)?;
+        let target = target.or(bound.as_deref());
         if let Some(target) = target.filter(|t| *t != self.anchor.target())
             && let Ok(mut attached) = Page::attach(config, target).await
         {
@@ -1186,8 +1189,8 @@ impl Sessions {
             }
             Err(error @ (BeforeSend | BrowserSubmitError::Refused(_))) => {
                 if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
-                    if armed.get() { let _ = fresh.clear_home_draft(text).await; }
-                    self.reserved.insert(key.to_owned(), fresh);
+                    if !armed.get() || fresh.clear_home_draft(text).await { self.reserved.insert(key.to_owned(), fresh); }
+                    else { fresh.close_created().await; }
                 } else { fresh.close_created().await; }
                 self.drafts.reset(key).map_err(|_| Unknown)?;
                 if config.bezbrowser.is_none() && should_clear_home_draft(config.provider, armed.get()) {
@@ -1251,6 +1254,7 @@ impl Sessions {
                 draft = self.drafts.get(&key).map_err(|_| BeforeSend)?;
                 match (&draft.state, draft.remote_id.as_deref()) {
                     (DraftState::Pending, None) if recovery.is_none() => {
+                        self.restore_if_needed(config, &key).await.map_err(|_| BeforeSend)?;
                         return self.first(config, deadline, &key, input, text, files).await;
                     }
                     (DraftState::Admitted, Some(remote)) => (remote, draft.target_id.as_deref()),

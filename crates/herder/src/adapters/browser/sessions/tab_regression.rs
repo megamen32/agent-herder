@@ -50,17 +50,18 @@ async fn cold_send_uses_bound_conversation_without_home_or_new_tab() {
     let route = DraftStore::target_binding("chatgpt", &config.scope, "fixture", "node", "instance", &format!("conversation/{REMOTE}"));
     let browser = Arc::new(Conversation(AtomicUsize::new(0), format!("chatgpt:{route}")));
     config.bezbrowser = Some(browser.clone());
+    let mut labelled = Sessions::for_request(&config, REMOTE, true).await.unwrap();
+    assert_eq!(labelled.send(&config, REMOTE, "by-route", "hello", &[], None).await.unwrap(), "receipt");
+    labelled.close().await;
     let store = Sessions::store(&config);
     let draft = store.create("fixture").unwrap();
     store.begin(&draft.id).unwrap();
     store.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-404").unwrap();
     let id = config.provider.public_draft(&draft);
-    for session in [id.as_str(), REMOTE] {
-        let mut sessions = Sessions::open_existing_send(&config, session).await.unwrap();
-        assert_eq!(sessions.send(&config, session, "followup", "hello", &[], None).await.unwrap(), "receipt");
-        sessions.close().await;
-    }
-    assert!(Sessions::open_existing_send(&config, "another").await.is_err());
+    let mut sessions = Sessions::for_request(&config, &id, true).await.unwrap();
+    assert_eq!(sessions.send(&config, &id, "followup", "hello", &[], None).await.unwrap(), "receipt");
+    sessions.close().await;
+    assert!(Sessions::for_request(&config, "another", true).await.is_err());
     assert_eq!(browser.0.load(Ordering::SeqCst), 2);
 }
 
@@ -75,7 +76,7 @@ impl BrowserMcp for Browser {
             "browser_tab_claim" => json!({"lease":{"leaseId":"lease-claim"}}),
             "browser_cdp" if args["method"] == "Runtime.evaluate" => {
                 let expr = args["params"]["expression"].as_str().unwrap();
-                let value = if expr.contains("herder.chatgpt.activity") {
+                let value = if expr.contains("herder.reserved") { json!(true) } else if expr.contains("herder.chatgpt.activity") {
                     json!({"origin":"https://chatgpt.com","scope":"a".repeat(64),"value":{"id":REMOTE,"activity":"unknown"}})
                 } else if expr.contains("location.pathname") {
                     json!({"origin":"https://chatgpt.com","path":"/","href":"https://chatgpt.com/"})
@@ -164,7 +165,23 @@ async fn confirmed_anchor_send_keeps_the_same_target_without_cleanup_tabs() {
     sessions.finish_anchor(&draft.id, poll_deadline(), "hello", true,
         Ok((REMOTE.into(), "message".into()))).await.unwrap();
     assert_eq!(sessions.drafts.get(&draft.id).unwrap().target_id.as_deref(), Some("bezbrowser-tab-1"));
+    assert_eq!(sessions.saved_target(&config, REMOTE).unwrap().as_deref(), Some("bezbrowser-tab-1"));
     assert!(!sessions.anchor_slot.matches(&draft.id));
+    assert_eq!(browser.0.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn restart_recovers_only_the_reserved_blank_without_creating() {
+    let home = tempfile::tempdir().unwrap();
+    let browser = Arc::new(Browser::default());
+    let config = config(home.path(), browser.clone());
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    sessions.create(&config, "fixture").await.unwrap();
+    let draft = sessions.drafts.list().unwrap().pop().unwrap();
+    sessions.close().await;
+    let resumed = Sessions::for_request(&config, &draft.id, true).await.unwrap();
+    assert!(resumed.anchor_slot.matches(&draft.id));
+    assert_eq!(resumed.anchor.target(), "bezbrowser-tab-1");
     assert_eq!(browser.0.load(Ordering::SeqCst), 1);
 }
 

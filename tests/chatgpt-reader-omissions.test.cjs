@@ -7,7 +7,7 @@ const native = fs.readFileSync(path.join(dir, 'native.js'), 'utf8');
 const generator = native.slice(native.indexOf('  function* newestFirst('), native.indexOf('  const partText ='));
 const fail = () => { throw new Error('invalid mapping'); };
 const newestFirst = new Function('fail', `${generator}; return newestFirst;`)(fail);
-const read = new Function(fs.readFileSync(path.join(dir, 'read.js'), 'utf8') + '\nreturn readChatGpt;')();
+const read = new Function('return ' + fs.readFileSync(path.join(dir, 'read.js'), 'utf8'))();
 const deps = data => ({ conversation: async () => data, newestFirst, messageText: m => m.text,
   publicMessage: m => !!m && m.author.role === 'user', filesOf: () => [], sameAccount: async () => true, fail });
 const item = id => ({id, author: {role: 'user'}, text: '/autopilot off'});
