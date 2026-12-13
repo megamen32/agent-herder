@@ -34,6 +34,7 @@ fn main() -> io::Result<()> {
         let frame: Value = serde_json::from_str(&line?)?;
         let Some(id) = frame.get("id") else { continue };
         let result = match frame["method"].as_str() {
+            Some("session/list") => json!({"sessions":[{"sessionId":"a","cwd":"/fixture"}]}),
             Some("initialize") => {
                 json!({"codexHome":home,"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"list":{}}}})
             }

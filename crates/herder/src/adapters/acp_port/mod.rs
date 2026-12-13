@@ -13,7 +13,7 @@ fn methods(caps: &Value, permissions: bool) -> Vec<&'static str> {
         names.push("respondPermission");
     }
     if caps["sessionCapabilities"]["list"].is_object() {
-        names.push("listSessions");
+        names.extend(["listSessions", "getSession"]);
     }
     if caps["loadSession"] == true {
         names.extend(["resumeSession", "getSessionMessages"]);
@@ -66,6 +66,7 @@ fn native<'a>(prefix: &str, id: &'a str) -> Option<&'a str> {
 fn request(method: &str, id: &str, p: &Params, cwd: &str, config: bool) -> Option<(&'static str, Value)> {
     let opts = p.options.as_ref().unwrap_or(&Value::Null);
     Some(match method {
+        "getSession" => ("session/list", json!({})),
         "listSessions" => {
             ("session/list", if opts["cwd"].is_string() { json!({"cwd":opts["cwd"]}) } else { json!({}) })
         }
@@ -99,6 +100,13 @@ fn sessions(result: &Value, prefix: &str, harness: &str, host: &str, opts: &Valu
         }
     }
     Some(Value::Array(rows))
+}
+
+fn lookup(rows: &Value, id: &str, partial: bool) -> Option<Value> {
+    if partial { return None; }
+    let mut matches = rows.as_array()?.iter().filter(|row| row["id"] == id);
+    let row = matches.next().cloned().unwrap_or_default();
+    matches.next().is_none().then_some(row)
 }
 
 fn update(rows: &mut Vec<Value>, id: &str, p: &Value) {

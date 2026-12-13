@@ -32,13 +32,27 @@ pub struct Journal {
     pub owner: Backend,
     pub phase: Phase,
     pub cursor: u64,
+    #[serde(default)]
+    pub delivered: BTreeMap<String, std::collections::BTreeSet<String>>,
     pub aliases: BTreeMap<String, String>,
     pub sessions: BTreeMap<String, String>,
     pub receipts: BTreeMap<String, String>,
     pub pending: Option<String>,
 }
 
+pub fn session_owner(j: &Journal, session: &str, generation: u64) -> Option<Backend> {
+    (j.phase == Phase::Active
+        && j.generation == generation
+        && j.pending.is_none()
+        && j.aliases.contains_key(session))
+    .then_some(j.owner)
+}
+
 pub enum Step {
+    Delivered {
+        native: String,
+        message: String,
+    },
     FreshReader,
     ReaderExited,
     RejectedReaderExited,
@@ -119,6 +133,14 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
         return Err(denied());
     }
     match (current.phase, action) {
+        (Phase::Active, Observe(Delivered { native, message }))
+            if current.aliases.get(&native) == Some(&native) && !message.trim().is_empty() =>
+        {
+            if !next.delivered.entry(native).or_default().insert(message) {
+                return Err(denied());
+            }
+            next.cursor = current.cursor.checked_add(1).ok_or_else(denied)?;
+        }
         (Phase::Draining, Observe(FreshReader)) if current.generation == 0 && current.revision == 0 => {
             next.phase = Phase::Stopped;
         }
@@ -233,6 +255,7 @@ impl Store {
                 owner: Backend::Ts,
                 phase: Phase::Draining,
                 cursor: 0,
+                delivered: BTreeMap::new(),
                 pending: None,
                 aliases: BTreeMap::new(),
                 sessions: BTreeMap::new(),

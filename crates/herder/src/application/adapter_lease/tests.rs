@@ -45,11 +45,7 @@ fn crash_does_not_authorize_another_start() {
     let initial = lease.load().unwrap();
     let stopping = lease.lifecycle(&initial, || Ok(QUIET)).unwrap();
     let stopped = lease.lifecycle(&stopping, || Ok(EXIT)).unwrap();
-    fs::write(
-        dir.path().join("snapshot"),
-        serde_json::to_vec(&stopped).unwrap(),
-    )
-    .unwrap();
+    fs::write(dir.path().join("snapshot"), serde_json::to_vec(&stopped).unwrap()).unwrap();
     let race = || {
         Command::new(std::env::current_exe().unwrap())
             .args([
@@ -70,10 +66,7 @@ fn crash_does_not_authorize_another_start() {
     let out = io::BufReader::new(child.stdout.take().unwrap());
     assert!(out.lines().any(|line| line.unwrap().ends_with("locked")));
     assert_eq!(
-        lease
-            .start(&stopped, Rust, |_| panic!())
-            .unwrap_err()
-            .kind(),
+        lease.start(&stopped, Rust, |_| panic!()).unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
     child.stdin.take().unwrap().write_all(b"!").unwrap();
@@ -130,6 +123,7 @@ fn transition_guards_and_recovery() {
         owner: Ts,
         phase: Phase::Active,
         cursor: 9,
+        delivered: BTreeMap::new(),
         pending: None,
         sessions: BTreeMap::new(),
         receipts: BTreeMap::new(),
@@ -159,9 +153,37 @@ fn transition_guards_and_recovery() {
         })
     };
     j = decide(&j, &j, bind("native")).unwrap();
+    assert_eq!(session_owner(&j, "native", 7), Some(Ts));
+    assert_eq!(session_owner(&j, "draft", 7), Some(Ts));
+    assert_eq!(session_owner(&j, "other", 7), None);
+    assert_eq!(session_owner(&j, "native", 6), None);
+    let seen = decide(
+        &j,
+        &j,
+        Observe(Delivered {
+            native: "native".into(),
+            message: "m".into(),
+        }),
+    )
+    .unwrap();
+    assert_eq!(seen.cursor, j.cursor + 1);
+    assert!(
+        decide(
+            &seen,
+            &seen,
+            Observe(Delivered {
+                native: "native".into(),
+                message: "m".into()
+            })
+        )
+        .is_err()
+    );
+    let draining = decide(&seen, &seen, Observe(Drain)).unwrap();
+    assert_eq!(session_owner(&draining, "native", 7), None);
     assert!(decide(&j, &j, bind("other")).is_err());
     let pending = decide(&j, &j, Send("draft".into(), "id".into())).unwrap();
     assert_eq!(pending.sessions["id"], "native");
+    assert_eq!(session_owner(&pending, "native", 7), None);
     assert!(decide(&pending, &pending, Lifecycle).is_err());
     assert!(decide(&pending, &pending, History).is_ok());
     assert!(decide(&j, &j, History).is_err());

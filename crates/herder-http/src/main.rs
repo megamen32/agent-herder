@@ -9,6 +9,8 @@ use axum::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use herder::local_owner;
 mod access;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod adapter_profile;
 mod auth_trace;
 mod hooks;
 mod oauth;
@@ -64,6 +66,9 @@ fn main() -> Result<(), &'static str> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut addr: SocketAddr = "127.0.0.1:8787".parse()?;
     let raw_args: Vec<String> = std::env::args().collect();
+    if let [_, flag, path] = raw_args.as_slice() && flag == "--isolated-adapter-profile" {
+        return Ok(adapter_profile::serve(Path::new(path)).await?);
+    }
     if let [_, flag, path] = raw_args.as_slice()
         && flag == "--check-workflow-store"
     {

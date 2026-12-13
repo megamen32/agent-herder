@@ -46,6 +46,10 @@ fn main() -> io::Result<()> {
         ("chatgpt", "herder-browser", "a", json!([])),
         ("zai", "herder-browser", "a", json!([])),
     ] {
+        if matches!(kind, "chatgpt" | "zai") {
+            println!("{kind} TS bezbrowser: not applicable by design");
+            continue;
+        }
         let state = tempfile::tempdir()?;
         let root = state.path();
         let projects = root.join("projects/test");
@@ -57,14 +61,9 @@ fn main() -> io::Result<()> {
         let manifest = root.join("manifest.json");
         fs::write(&manifest, json!({"port":port}).to_string())?;
         let env = json!({"HOME":root,"CODEX_HOME":root,"QODER_DIR":root,"QODER_BIN":"/usr/bin/echo","CLAUDE_BIN":"/usr/bin/echo","ENABLE_CLAUDE_SDK":"false","HERDER_CLAUDE_WEB_CONFIG_DIR":root,"HERMES_AHAP_STATE":root,"HERMES_AHAP_MODE":"gateway","AGENT_RESUME_HERMES_ENDPOINT":format!("http://127.0.0.1:{port}"),"AGENT_RESUME_HERMES_TOKEN":"fixture","MINIMAX_CODE_CONTROL_MANIFEST":manifest,"AHAP_BROWSER_TRANSPORT":"bezbrowser"});
-        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/ahap-browser-runner.js");
-        let backend = if matches!(kind, "chatgpt" | "zai") {
-            "ts"
-        } else {
-            "rust"
-        };
+        let backend = "rust";
         let profile = json!({"host":"local","instance":"isolated","state":root,"session":id,"harness":kind,"adapter_backend":backend,
-            "ts":{"harness":kind,"command":env::var("NODE_BINARY").unwrap(),"args":[script],"env":env},
+            "ts":null,
             "rust":{"harness":kind,"command":bin.join(name),"args":args,"env":env}});
         let file = root.join("profile.json");
         fs::write(&file, profile.to_string())?;

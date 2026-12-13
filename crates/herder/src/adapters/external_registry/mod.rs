@@ -217,6 +217,11 @@ impl PendingReader {
 }
 
 impl Connected {
+    #[cfg(unix)]
+    pub fn stop_verified(self) -> std::io::Result<()> {
+        self.0.stop_verified()
+    }
+
     /// A missing method, null lookup or dead process never delegates to TS.
     pub fn call(&self, method: &str, params: Value) -> Result<Value, AhapError> {
         if method == "init" {
