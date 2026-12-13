@@ -20,6 +20,8 @@ const LIMIT: Duration = Duration::from_secs(5);
 const MAX_SAFE: u64 = (1 << 53) - 1;
 const MAX_BYTES: usize = 16 << 20;
 const AGENT: &str = "zcode-agent";
+#[path = "queue_decision.rs"]
+mod decision;
 
 #[derive(Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -531,15 +533,9 @@ impl QueueSubscription {
             }
             receipt
         } else {
-            if !allow_send {
+            if let Some(status) = decision::blocked(allow_send, expected_revision, &self.snapshot) {
                 return Ok(QueueOutcome {
-                    status: QueueStatus::NotSubmitted,
-                    state: self.state(),
-                });
-            }
-            if self.snapshot.revision != expected_revision {
-                return Ok(QueueOutcome {
-                    status: QueueStatus::StaleNoWrite,
+                    status,
                     state: self.state(),
                 });
             }
@@ -591,18 +587,7 @@ impl QueueSubscription {
             .snapshot()
             .await
             .map_err(|_| Error::OutcomeUnknown)?;
-        let status = match ack["status"].as_str() {
-            Some("stale") => QueueStatus::StaleNoWrite,
-            Some("accepted" | "duplicate")
-                if fresh.log_epoch == base.log_epoch
-                    && fresh.queue.auto_drain
-                    && fresh.revision >= base.revision
-                    && number(&ack["revisionAtDecision"]).is_ok_and(|r| r <= fresh.revision) =>
-            {
-                QueueStatus::Accepted
-            }
-            _ => return Err(Error::OutcomeUnknown),
-        };
+        let status = decision::readback(&ack, base, &fresh)?;
         self.snapshot = fresh;
         Ok(QueueOutcome {
             status,
