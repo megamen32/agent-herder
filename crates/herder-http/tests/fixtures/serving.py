@@ -27,6 +27,7 @@ profile.write_text(json.dumps({"database": str(root/"state.db"), "gate": str(roo
     "ahap_env": {"AHAP_BROWSER_PAGE_ID": "fixture"}}}))
 sensitive = ["private-fixture-cookie-marker"]
 transcript = []
+measurement_windows = []
 artifact = os.getenv("HX_HTTP_EVIDENCE")
 
 
@@ -86,6 +87,19 @@ def launcher(config, extra=(), sso=False, stderr=None):
             child_stdout.seek(0)
             child_stderr.seek(0)
             out, err = child_stdout.read(), child_stderr.read()
+            starts = {}
+            elapsed = []
+            for entry in err.splitlines():
+                if entry.startswith("herder_owner_admission "):
+                    event = json.loads(entry.removeprefix("herder_owner_admission "))
+                    if event.get("event") == "start":
+                        starts[event["request"]] = event["started_at_ms"]
+                    elif event.get("event") == "end" and event["request"] in starts:
+                        start = starts[event["request"]]
+                        for label, lo, hi in measurement_windows:
+                            if lo <= start <= hi:
+                                elapsed.append((label, event["elapsed_ms"]))
+            print(f"BACKEND_OWNER_WAIT_MS {elapsed}", flush=True)
             record(line + "\n" + out + err)
             if stderr is not None:
                 stderr.extend(err.splitlines())
@@ -169,11 +183,35 @@ def serving():
         assert tool(base,"discover_nodes",{})["nodes"][0]["node_ref"]=="http-node"
         assert tool(base,"session_list",{})["sessions"] == []
         ref = tool(base, "session_create", create)["create"]["session_ref"]
+        older_ref = tool(base, "session_create", {**create, "request_key": "http-create-old", "prompt": "older"})["create"]["session_ref"]
+        assert older_ref != ref, "synthetic sessions must have distinct identities"
+        start_wall = time.time_ns() // 1_000_000
+        started = time.monotonic()
+        listing = tool(base, "session_list", {})
+        native_ms = round((time.monotonic() - started) * 1000, 1)
+        measurement_windows.append(("native", start_wall, time.time_ns() // 1_000_000))
+        assert len(listing["sessions"]) == 2
+        def chat_page(query):
+            start_wall = time.time_ns() // 1_000_000
+            started = time.monotonic()
+            page = curl(base, "/api/fleet/chats?" + query, "populated panel page", 200)
+            measurement_windows.append((query, start_wall, time.time_ns() // 1_000_000))
+            return page, round((time.monotonic() - started) * 1000, 1)
+        recent, recent_ms = chat_page("scope=recent&limit=1")
+        assert [row["id"] for row in recent["sessions"]] == ["http-session"]
+        assert recent["nextCursor"] is None
+        first, first_ms = chat_page("scope=all&sort=title&limit=1")
+        assert [row["id"] for row in first["sessions"]] == ["http-session"]
+        assert first["nextCursor"]
+        second, second_ms = chat_page("scope=all&sort=title&limit=1&cursor=" + urllib.parse.quote(first["nextCursor"], safe=""))
+        assert [row["id"] for row in second["sessions"]] == ["http-session-2"]
+        assert second["nextCursor"] is None
+        print(f"POPULATED_LIST_MS native={native_ms} recent_http={recent_ms} all_page1_http={first_ms} all_page2_http={second_ms}", flush=True)
         ctx = tool(base,"session_context",{"session_ref":ref})
         assert ctx["address"]["native_session_id"]=="http-session"
         tool(base, "deliver_message", {"session_ref":ref,"mode":"queue","message":"second","request_key":"http-send"})
-        rows = curl(base,"/api/sessions?quick=1&status=idle&limit=1","panel list",200)
-        assert rows["total"] == 1 and rows["sessions"][0]["title"]=="HTTP fixture session"
+        rows = curl(base,"/api/sessions?quick=1&status=idle&limit=2","panel list",200)
+        assert rows["total"] == 2 and {row["id"] for row in rows["sessions"]} == {"http-session", "http-session-2"}
         prefix = "/api/sessions/chatgpt/http-session/"
         sent = curl(base,prefix+"message","panel send",200,data={"message":"third","inputId":"panel-3","mode":"queue","humanRequested":True})
         assert sent["admitted"]
