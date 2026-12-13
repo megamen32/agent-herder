@@ -146,7 +146,7 @@ fn default_harness() -> String {
 }
 
 pub fn claim(row: &mut Row, now_ms: i64) -> bool {
-    if row.state != State::Scheduled || !parse(&row.next_at).is_some_and(|due| due <= now_ms) {
+    if row.state != State::Scheduled || parse(&row.next_at).is_none_or(|due| due > now_ms) {
         return false;
     }
     let Some(sequence) = row.sequence.checked_add(1) else {
@@ -165,10 +165,11 @@ pub fn preflight(row: &mut Row, observation: Observation, now_ms: i64) {
     let hourly = parse(&row.next_at)
         .zip(parse(&row.activated_at))
         .is_some_and(|(due, activated)| due > activated.saturating_add(120 * 60_000));
-    if observation == Observation::Busy && hourly {
-        if let Some(activated) = parse(&row.activated_at) {
-            row.next_at = format_time(next_at(activated, now_ms));
-        }
+    if observation == Observation::Busy
+        && hourly
+        && let Some(activated) = parse(&row.activated_at)
+    {
+        row.next_at = format_time(next_at(activated, now_ms));
     }
     row.reason = Some(format!(
         "preflight: {}",
