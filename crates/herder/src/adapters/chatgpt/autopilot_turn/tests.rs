@@ -154,6 +154,25 @@ fn first_review_uses_last_final_in_supplied_pre_command_history() {
     );
 }
 #[test]
+fn first_review_skips_unfinished_later_answer() {
+    let messages = [
+        assistant("a"),
+        user("u"),
+        message("b", Role::Assistant, Some("in_progress"), Some(false)),
+    ];
+    assert_eq!(
+        classify(&messages, Status::Ended, None, 5, 0),
+        Turn::Completed {
+            assistant_id: "a".into(),
+            text_fingerprint: "hello world".into(),
+        }
+    );
+    assert_eq!(
+        classify(&messages, Status::Ended, Some("u"), 5, 0),
+        Turn::Waiting
+    );
+}
+#[test]
 fn missing_end_turn_waits() {
     assert_eq!(
         classify(

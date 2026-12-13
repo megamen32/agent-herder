@@ -93,7 +93,7 @@ pub fn detect_commands(
     ))
 }
 
-fn latest_result(messages: &[NormalizedMessage]) -> Option<NormalizedMessage> {
+pub(super) fn latest_result(messages: &[NormalizedMessage]) -> Option<NormalizedMessage> {
     messages
         .iter()
         .rev()

@@ -56,8 +56,12 @@ pub fn classify_turn(
     if status == Status::Running {
         return Turn::Waiting;
     }
-    let answer = candidates.iter().rev().find(|m| m.role == Role::Assistant);
-    match answer {
+    let answer = if expected_user.is_none() {
+        super::autopilot_commands::latest_result(candidates)
+    } else {
+        candidates.iter().rev().find(|m| m.role == Role::Assistant).cloned()
+    };
+    match answer.as_ref() {
         Some(m)
             if matches!(
                 m.completion_status.as_deref(),
