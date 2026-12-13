@@ -66,5 +66,11 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
   }
   messages.sort((a, b) => b.order - a.order);
   if (!await sameAccount()) fail('account');
-  return {id, messages: messages.map(item => item.message), omitted: count === 180 || messages.length !== count || traversed === 1024};
+  let contiguous = 0;
+  for (const item of [...messages].reverse()) {
+    if (item.order !== contiguous) break;
+    contiguous++;
+  }
+  return {id, messages: messages.map(item => item.message), omitted: count === 180 || messages.length !== count || traversed === 1024,
+    contiguous_tail_start: contiguous ? messages[messages.length - contiguous].message.id : null};
 }

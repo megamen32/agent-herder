@@ -1,6 +1,7 @@
 //! Instance-bound AHAP v0.1 JSON-RPC over stdio.
 //! Mutations are never retried: a write, timeout or disconnect can leave an
 //! unknown outcome. Transport errors are not evidence of native non-admission.
+mod shutdown;
 use crate::{domain::adapter::BrowserSendDiagnostic, error::browser_send_diagnostic};
 use serde_json::{Value, json};
 use std::{
@@ -15,7 +16,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-
 const MAX_FRAME: u64 = 4 * 1024 * 1024;
 #[derive(Debug)]
 pub enum AhapError {

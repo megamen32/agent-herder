@@ -6,11 +6,18 @@ use std::collections::HashSet;
 fn autopilot_snapshot_completeness_requires_flag_and_cursor() {
     use crate::adapters::chatgpt::passive::{ConversationSnapshot, snapshot_complete};
     let messages = vec![user("boundary", "hi"), user("next", "/autopilot")];
-    assert!(snapshot_complete(Some(false), Some("boundary"), &messages));
-    assert!(!snapshot_complete(Some(true), Some("boundary"), &messages));
-    assert!(!snapshot_complete(Some(false), Some("missing"), &messages));
-    assert!(!snapshot_complete(None, Some("boundary"), &messages));
-    let snapshot = ConversationSnapshot { messages, omitted: Some(false) };
+    for (omitted, tail, cursor, expected) in [
+        (Some(false), None, Some("boundary"), true),
+        (Some(true), Some("boundary"), Some("boundary"), true),
+        (Some(true), Some("next"), Some("boundary"), false),
+        (Some(true), None, Some("boundary"), false),
+        (None, Some("boundary"), Some("boundary"), false),
+        (Some(false), None, Some("missing"), false),
+        (Some(true), Some("boundary"), Some(""), false),
+    ] {
+        assert_eq!(snapshot_complete(omitted, tail, cursor, &messages), expected);
+    }
+    let snapshot = ConversationSnapshot { messages, omitted: Some(false), contiguous_tail_start: None };
     let initial = apply(&record(), &[user("boundary", "hi")]);
     assert!(apply_complete_snapshot(&initial, &snapshot, &HashSet::new()).is_ok());
     let incomplete = ConversationSnapshot { omitted: Some(true), ..snapshot };
@@ -39,8 +46,14 @@ async fn autopilot_retry_with_source_leader_and_deleted_workflow() {
     assert_eq!(edge.admit(&start).unwrap(), first);
     app.workflows.delete("sample", selected.revision).unwrap();
     let successor = app.workflows.save_source("sample", source, Some(0)).unwrap();
+    assert!(edge.admit(&start).is_err());
     let next = edge::WorkflowEdge { application: &app, selected: successor, profile: "p", chat: "c" };
     assert!(next.admit(&start).is_err());
+    let mut new_start = start.clone();
+    new_start.command_id = "new".into();
+    new_start.manual_key = manual_key("p", "c", "new");
+    next.admit(&new_start).unwrap();
+    assert!(edge.admit(&new_start).is_err());
 }
 
 #[test]
@@ -196,6 +209,9 @@ fn autopilot_off_cancels_only_earlier_starts() {
     );
     assert!(after.active.as_ref().unwrap().off_requested);
     assert_eq!(after.queue.len(), 1);
+    let active_key = after.active.as_ref().unwrap().start.manual_key.clone();
+    let (_, action) = off::deliver_off(&after, crate::adapters::chatgpt::autopilot_loop::State::new(active_key, 0));
+    assert!(matches!(action, crate::adapters::chatgpt::autopilot_loop::Action::Stop { .. }));
     let after = apply(
         &after,
         &[user("b", "/autopilot"), user("off2", "/autopilot off")],
