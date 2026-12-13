@@ -307,7 +307,6 @@ fn immediate_admission_decision(
         ImmediateAdmissionDecision::Dispatch
     }
 }
-
 fn immediate_effect_intents(job: &JobRecord) -> BTreeMap<String, String> {
     let mut intents = job.metadata.as_ref().and_then(|metadata| {
         serde_json::from_value::<BTreeMap<String, String>>(metadata["immediate_effect_intents"].clone()).ok()
@@ -327,20 +326,16 @@ fn immediate_effect_intents(job: &JobRecord) -> BTreeMap<String, String> {
     }
     intents
 }
-
 fn unresolved_immediate_effect(job: &JobRecord, journal: &Journal) -> bool {
-    immediate_effect_intents(job).keys().any(|key| {
-        journal.get(key).is_none_or(unconfirmed_external_effect)
-    })
+    let receipts = job.metadata.as_ref().and_then(|metadata| serde_json::from_value::<Journal>(metadata["immediate_confirmed_receipts"].clone()).ok()).unwrap_or_default();
+    immediate_receipts::unresolved(&immediate_effect_intents(job), &receipts, journal)
 }
-
 fn immediate_requires_reconciliation(job: &JobRecord) -> bool {
     let journal = [job.result.as_ref(), job.metadata.as_ref()].into_iter().flatten()
         .find_map(|snapshot| serde_json::from_value::<Journal>(snapshot["journal"].clone()).ok())
         .unwrap_or_default();
     journal_has_unconfirmed_effect(&journal) || unresolved_immediate_effect(job, &journal)
 }
-
 fn mark_immediate_reconciliation(job: &mut JobRecord) {
     let intents = immediate_effect_intents(job);
     job.error = Some(UNCONFIRMED_EXTERNAL_EFFECT.into());
@@ -357,7 +352,6 @@ fn mark_immediate_reconciliation(job: &mut JobRecord) {
         drain_ai: true,
     });
 }
-
 // Merge against the latest durable run, not the pre-dispatch observation.
 // Existing receipts, pending children and dispatch identities are authoritative.
 fn immediate_intent_snapshot(
@@ -439,18 +433,15 @@ fn immediate_receipt_journal(
     }
     Some(journal)
 }
-
 struct ImmediateEffectClaim {
     inflight: Arc<Mutex<BTreeMap<String, String>>>,
     key: String,
 }
-
 impl Drop for ImmediateEffectClaim {
     fn drop(&mut self) {
         self.inflight.lock().expect("workflow dispatch state is not poisoned").remove(&self.key);
     }
 }
-
 enum ImmediateStart {
     Claimed(ImmediateEffectClaim),
     NotAdmitted,
@@ -2761,13 +2752,14 @@ pub fn bezbrowser_wait_inbox() -> BlockDefinition {
 bezbrowser.waitInbox = async (target: string, browserId: string) => await wait({ kind: "mcpResource", target, uri: `bezbrowser://chat/inbox/${encodeURIComponent(browserId)}` });"#.into(),
     }
 }
-
+#[path = "workflow_http_policy.rs"] mod http_policy;
+#[path = "workflow_event_merge.rs"] mod event_merge;
+#[path = "workflow_immediate_receipts.rs"] mod immediate_receipts;
 const HTTP_REQUEST_LIMIT: usize = 1024 * 1024;
 const HTTP_RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 const HTTP_RETRY_LIMIT: u64 = 3;
 const HTTP_REDIRECT_LIMIT: u64 = 10;
 const HTTP_TIMEOUT_LIMIT_MS: u64 = 120_000;
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WorkflowHttpRequest {
@@ -2788,7 +2780,6 @@ struct WorkflowHttpRequest {
     redirects: Option<u64>,
     max_response_bytes: Option<usize>,
 }
-
 fn default_http_method() -> String {
     "GET".into()
 }
@@ -3121,6 +3112,7 @@ async fn execute_http_request(
         .unwrap_or_else(|_| Err("HTTP request timed out".to_owned()))
         .map_err(|error| http_failure_outcome(error, possible_mutation.load(Ordering::Relaxed)));
         match result {
+            Ok(response) if http_policy::uncertain_response(response.status, possible_mutation.load(Ordering::Relaxed)) => return Err(UNCONFIRMED_EXTERNAL_EFFECT.to_owned()),
             Ok(response)
                 if attempt < retries
                     && (response.status == 429 || response.status >= 500) => {}
@@ -3235,13 +3227,11 @@ async fn execute_http_attempt(
     }
     Err("HTTP redirect limit reached".into())
 }
-
 fn same_origin(left: &reqwest::Url, right: &reqwest::Url) -> bool {
     left.scheme() == right.scheme()
         && left.host_str() == right.host_str()
         && left.port_or_known_default() == right.port_or_known_default()
 }
-
 fn parse_set_cookie(header: &str) -> Option<(String, String)> {
     let pair = header.split(';').next()?;
     let (name, value) = pair.split_once('=')?;
@@ -4965,6 +4955,8 @@ impl WorkflowApplication {
                 let job = current;
                 changed = true;
                 let mut next = job.metadata.clone().unwrap_or_else(|| json!({}));
+                let receipts = serde_json::from_value::<Journal>(next["immediate_confirmed_receipts"].clone()).unwrap_or_default();
+                next["immediate_confirmed_receipts"] = json!(immediate_receipts::merge_confirmed(&immediate_effect_intents(job), &receipts, &reconciled));
                 next["source"] = json!(source);
                 next["journal"] = json!(kept);
                 next["pending"] = json!([]);
@@ -4995,6 +4987,7 @@ impl WorkflowApplication {
                     next["external_reconciliation"] = json!([]);
                     next["events"] = metadata["events"].clone();
                 }
+                metadata["immediate_confirmed_receipts"] = next["immediate_confirmed_receipts"].clone();
                 job.result = Some(next);
                 job.state = JobState::Waiting;
                 job.error = None;
@@ -6298,7 +6291,7 @@ impl WorkflowApplication {
     }
 
     async fn persist_immediate_receipt(
-        &self, id: &str, call: &PendingCall, answer: &JournalValue,
+        &self, id: &str, call: &PendingCall, answer: &JournalValue, events: &[Value],
     ) -> Option<Journal> {
         loop {
             #[cfg(test)]
@@ -6316,6 +6309,10 @@ impl WorkflowApplication {
                 result["journal"] = json!(journal);
                 let metadata = job.metadata.get_or_insert_with(|| json!({}));
                 metadata["journal"] = json!(journal);
+                let receipts = serde_json::from_value::<Journal>(metadata["immediate_confirmed_receipts"].clone()).unwrap_or_default();
+                let intents = serde_json::from_value::<BTreeMap<String, String>>(metadata["immediate_effect_intents"].clone()).unwrap_or_default();
+                metadata["immediate_confirmed_receipts"] = json!(immediate_receipts::merge_confirmed(&intents, &receipts, &journal));
+                metadata["events"] = json!(event_merge::merge_events(metadata["events"].as_array().map_or(&[], Vec::as_slice), events));
                 stored = Some(journal);
             });
             match saved {
@@ -6512,6 +6509,7 @@ impl WorkflowApplication {
             let immediate_intents = immediate_effect_intents(job);
             if !immediate_intents.is_empty() {
                 metadata["immediate_effect_intents"] = json!(immediate_intents);
+                immediate_receipts::retain_receipts(&mut metadata, job.metadata.as_ref().unwrap_or(&Value::Null), &immediate_intents);
             }
             for key in [
                 "github",
@@ -6955,7 +6953,7 @@ impl WorkflowApplication {
                                     Err(error) => JournalValue::Err { ok: false, error, rev: 0, issued_rev: 0 },
                                 };
                                 if guarded {
-                                    let stored = self.persist_immediate_receipt(&id, call, &value).await;
+                                    let stored = self.persist_immediate_receipt(&id, call, &value, &events).await;
                                     drop(immediate_claim);
                                     let Some(stored) = stored else {
                                         if self.is_cancelling(&id) { self.cancel(&id); }
@@ -7225,6 +7223,7 @@ impl WorkflowApplication {
                 } else {
                     None
                 };
+                let mutation = !matches!(request.method.to_ascii_uppercase().as_str(), "GET" | "HEAD" | "OPTIONS");
                 let response = execute_http_request(
                     request,
                     |secret_ref| self.resolve_secret_ref(&identity, &origin, secret_ref),
@@ -7235,6 +7234,7 @@ impl WorkflowApplication {
                     return Err(format!("HTTP request failed with status {}", response.status));
                 }
                 self.project_http_response(run_id, &call.key, capture_origin, response)
+                    .map_err(|error| http_failure_outcome(error, mutation))
             }
             "browser" => {
                 let target = call.args["target"]

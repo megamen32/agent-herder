@@ -1053,16 +1053,6 @@ impl OwnerApp {
             }
         };
         let raw = json!({"lineage":super::owner_reads::export_lineage(identity,&self.policy,&canonical)?,"source":{"kind":"native-api","location":format!("/api/session/{}/message",address.native_session_id),"format":"json-pages"},"finishedAt":session.time.archived.map(|t|t as i64),"lastActivityAt":session.time.updated as i64,"timestampCoverage":"partial","complete":true});
-        if let Some(expected) = &index_revision {
-            super::owner_reads::observe_transcript_at(
-                identity,
-                &self.policy,
-                &canonical,
-                &bytes,
-                true,
-                expected,
-            );
-        }
         let mut projection = super::transcript_archive::Archive {
             workspace: &self.workspace,
             harness: "opencode",
@@ -1071,6 +1061,9 @@ impl OwnerApp {
             session_ref: &canonical.0,
         }
         .save(&bytes, &raw, status, options)?;
+        if !options.observation_only && let Some(expected) = &index_revision {
+            super::owner_reads::observe_transcript_at(identity, &self.policy, &canonical, &bytes, true, expected);
+        }
         if options.observation_only {
             let (provider, model) = session
                 .model

@@ -570,16 +570,6 @@ pub(super) fn handle(
                 options,
             )?;
             if options.observation_only {
-                if let Some(expected) = &revision {
-                    observe_transcript_at(
-                        identity,
-                        policy,
-                        &canonical,
-                        &bytes,
-                        raw["complete"] == true,
-                        expected,
-                    );
-                }
                 return Ok(exported);
             }
             exported["indexing"] = match ingest(
