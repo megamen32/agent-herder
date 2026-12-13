@@ -67,6 +67,7 @@ pub mod application {
     pub mod launcher_identity;
     pub mod launcher_judge;
     pub mod launcher_models;
+    pub mod launcher_mutation;
     pub mod launcher_observation;
     pub mod launcher_plan;
     pub mod launcher_quota;
