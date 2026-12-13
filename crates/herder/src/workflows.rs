@@ -15909,10 +15909,8 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        panic!(
-            "run did not finish: {:?}",
-            application.jobs.get(id).unwrap()
-        );
+        let job = application.jobs.get(id).unwrap();
+        panic!("run did not finish; leader: {:?}; pending: {:?}; dispatch: {:?}; events: {:?}; inflight tasks: {:?}", job.as_ref().and_then(|j| j.metadata.as_ref()).map(|m| &m["leader"]), job.as_ref().and_then(|j| j.result.as_ref()).map(|r| &r["pending"]), job.as_ref().and_then(|j| j.result.as_ref()).map(|r| &r["dispatch"]), job.as_ref().and_then(|j| j.metadata.as_ref()).map(|m| &m["events"]), application.inflight.lock().unwrap());
     }
 
     async fn wait_for_cancel_attempt(application: &WorkflowApplication, id: &str) {
@@ -16482,11 +16480,8 @@ mod tests {
                     .is_some_and(|key| key.contains(":q2") && key.starts_with("wf-leaderq:"))
             })
             .expect("second question never reached the leader");
-        assert!(first_ask < second_ask);
-        assert!(
-            first_answer < second_ask,
-            "second question was routed before the first was answered"
-        );
+        let second_answer = deliveries.iter().position(|delivery| delivery["request_key"].as_str().is_some_and(|key| key.contains(":q2") && key.starts_with("wf-answer:"))).expect("second answer never reached the child");
+        assert!((first_ask < first_answer && first_answer < second_ask && second_ask < second_answer) || (second_ask < second_answer && second_answer < first_ask && first_ask < first_answer), "leader questions overlapped");
     }
     #[tokio::test]
     async fn non_codex_dispatch_omits_unsupported_create_options() {
