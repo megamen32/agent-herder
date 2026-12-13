@@ -6,6 +6,31 @@ fn missing_anchor(error: &ChatGptReadError) -> bool {
 }
 
 impl Sessions {
+    /// A restarted worker can have a conversation tab but no home tab.
+    pub(in crate::adapters::browser) async fn open_existing_send(config: &Config, id: &str) -> Result<Self, RpcError> {
+        use super::{DraftState, SessionId, stored_error};
+        use super::super::{tab_choice::Intent, tab_open};
+        let draft;
+        let (remote, target) = match config.provider.parse_id(id)? {
+            SessionId::Remote(remote) => (remote, None),
+            SessionId::Draft(key) => {
+                draft = Self::store(config).get(&key).map_err(stored_error)?;
+                if draft.state != DraftState::Admitted { return Err(RpcError::Unavailable); }
+                (draft.remote_id.as_deref().ok_or(RpcError::Identity)?, draft.target_id.as_deref())
+            }
+        };
+        let mut page = match target {
+            Some(target) => Page::attach(config, target).await?,
+            None => tab_open::open(config, Intent::Conversation(remote)).await?,
+        };
+        if !matches!(page.on_route(config.provider, remote).await, Ok(true)) {
+            page.release().await;
+            return Err(RpcError::Identity);
+        }
+        page.connection().mark_reusable();
+        Self::with_anchor(config, page)
+    }
+
     pub(super) fn store(config: &Config) -> super::DraftStore {
         use super::DraftStore;
         let identity = &config.identity;

@@ -444,7 +444,10 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   if (request.op === 'click') {
     if (witness?.ticket === request.ticket && witness?.outsideSend) return 'unknown';
     if (recovery) {
-      const matches = !request.gateDenied && await recoveryMatches().catch(() => false);
+      const matches = !request.gateDenied && await recoveryMatches().catch(error => {
+        if (error?.status === 429) throw error;
+        return false;
+      });
       if (witness?.ticket === request.ticket && witness?.outsideSend) return 'unknown';
       const {editor} = controls(id);
       if (request.gateDenied && (!prepared(editor) || witness.interrupted || witness.draftChanged || draft(editor) !== text)) return 'unknown';

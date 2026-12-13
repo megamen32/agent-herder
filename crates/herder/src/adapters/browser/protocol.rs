@@ -58,7 +58,7 @@ fn capabilities(config: &Config) -> Value {
             "maxAttachments":crate::domain::attachment::MAX_ATTACHMENTS,"maxAttachmentBytes":super::MAX_ATTACHMENT_BYTES}}})
 }
 
-use methods::limit;
+use methods::{limit, message_response};
 pub(super) use methods::stored_error;
 
 fn session_id(params: &Value) -> Result<&str, RpcError> {
@@ -67,8 +67,6 @@ fn session_id(params: &Value) -> Result<&str, RpcError> {
         .filter(|id| !id.is_empty() && id.len() <= 512)
         .ok_or(RpcError::Invalid)
 }
-
-use methods::message_response;
 
 fn native_id<'a>(params: &'a Value, key: &str) -> Result<&'a str, RpcError> {
     params[key]
@@ -193,7 +191,9 @@ impl Runner {
                 return self.sessions.as_mut().ok_or(RpcError::Protocol)?.list(config, limit).await;
         }
         if self.sessions.is_none() && method != "createSession" {
-            self.sessions = Some(Sessions::open_read_only(config).await?);
+            self.sessions = Some(if method == "sendMessage" {
+                Sessions::open_existing_send(config, session_id(params)?).await?
+            } else { Sessions::open_read_only(config).await? });
         }
         if method == "createSession" {
             let options = &params["options"];

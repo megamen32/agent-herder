@@ -7,6 +7,51 @@ const REMOTE: &str = "c0010000-0000-4000-8000-000000000001";
 #[derive(Default)]
 struct Browser(AtomicUsize);
 
+#[tokio::test]
+async fn cold_send_uses_bound_conversation_without_home_or_new_tab() {
+    struct Conversation(AtomicUsize);
+    impl BrowserMcp for Conversation {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            let value = match tool {
+                "browser_tab_claim" => {
+                    assert_eq!(args["tabId"], 404);
+                    json!({"lease":{"leaseId":"claim"}})
+                }
+                "browser_tab_release" => Value::Null,
+                "browser_cdp" if args["method"] == "Runtime.evaluate" => {
+                    let expr = args["params"]["expression"].as_str().unwrap();
+                    if expr.contains("__herderCdpInsertTextTicket") && !expr.starts_with("/* herder.chatgpt.") {
+                        return Ok(json!({"result":{"value":true}}));
+                    }
+                    let mut value = json!({"origin":"https://chatgpt.com","scope":"a".repeat(64),
+                        "href":format!("https://chatgpt.com/c/{REMOTE}"),"path":format!("/c/{REMOTE}")});
+                    value["value"] = if expr.contains("herder.chatgpt.baseline") { json!([]) }
+                        else if expr.contains("herder.chatgpt.click") { self.0.fetch_add(1,Ordering::SeqCst); json!(true) }
+                        else if expr.contains("herder.chatgpt.receipt") { json!({"id":REMOTE,"messageId":"receipt"}) }
+                        else { json!(true) };
+                    json!({"result":{"value":value}})
+                }
+                "browser_cdp" => json!({"result":{"value":true}}),
+                _ => panic!("unexpected browser operation: {tool}"),
+            };
+            Ok(value)
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut config = config(home.path(), Arc::new(Browser::default()));
+    let browser = Arc::new(Conversation(AtomicUsize::new(0)));
+    config.bezbrowser = Some(browser.clone());
+    let store = Sessions::store(&config);
+    let draft = store.create("fixture").unwrap();
+    store.begin(&draft.id).unwrap();
+    store.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-404").unwrap();
+    let id = config.provider.public_draft(&draft);
+    let mut sessions = Sessions::open_existing_send(&config, &id).await.unwrap();
+    assert_eq!(sessions.send(&config, &id, "followup", "hello", &[], None).await.unwrap(), "receipt");
+    sessions.close().await;
+    assert_eq!(browser.0.load(Ordering::SeqCst), 1);
+}
+
 impl BrowserMcp for Browser {
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
         Ok(match tool {
