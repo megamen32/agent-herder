@@ -61,7 +61,7 @@ impl State {
     }
 }
 
-async fn run(mut child: Child, stop: oneshot::Receiver<()>, seconds: u64) -> Result<String, Fault> {
+pub(crate) async fn run(mut child: Child, stop: oneshot::Receiver<()>, seconds: u64) -> Result<String, Fault> {
     let mut bytes = vec![];
     let wait = async {
         if let Some(pipe) = child.stdout.take() {

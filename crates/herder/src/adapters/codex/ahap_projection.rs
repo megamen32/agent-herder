@@ -15,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+pub mod cli;
 mod history;
 mod lifecycle;
 use history::*;
