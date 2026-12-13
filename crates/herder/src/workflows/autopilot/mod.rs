@@ -46,6 +46,15 @@ pub struct CasToken {
     pub lifetime: Option<u64>,
 }
 
+fn retry_matches(metadata: &serde_json::Value, args: &serde_json::Value, lifetime: Option<u64>) -> bool {
+    let same_lifetime = match lifetime {
+        None => metadata["definition_lifetime"].is_null(),
+        Some(deleted) => metadata["definition_lifetime"].as_u64() == Some(deleted)
+            || metadata["definition_revision"].as_u64().is_some_and(|revision| revision > deleted),
+    };
+    same_lifetime && metadata["args"] == *args && metadata["requested_cpu_limit_ms"].is_null()
+}
+
 pub fn cas_decision(expected: CasToken, current: CasToken) -> Option<u64> {
     (expected == current).then(|| current.revision.checked_add(1)).flatten()
 }
