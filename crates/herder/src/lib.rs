@@ -63,6 +63,7 @@ pub mod application {
     pub mod launcher_context;
     pub mod launcher_identity;
     pub mod launcher_models;
+    pub mod launcher_observation;
     pub mod launcher_plan;
     pub mod launcher_quota;
     pub mod launcher_read;
