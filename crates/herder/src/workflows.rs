@@ -32,7 +32,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod deepseek;
+mod deepseek; mod leader_claim;
 mod remote_opencode;
 pub mod native_exec;
 pub mod native_policy;
@@ -7734,6 +7734,7 @@ impl WorkflowApplication {
             let mut step = Value::Null;
             let saved = application.jobs.update(&id, |job| {
                 if !poll_matches(job, &call.key, &dispatch) {
+                    leader_claim::release(&mut job.metadata, &call.key, &dispatch["question"]["id"]);
                     return;
                 }
                 let metadata = job.metadata.get_or_insert_with(|| json!({}));
