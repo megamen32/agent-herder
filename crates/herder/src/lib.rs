@@ -26,6 +26,7 @@ pub mod adapters {
     }
     pub mod chatgpt;
     pub mod deepseek;
+    pub mod external_registry;
     pub mod zai;
     pub mod zcode {
         pub mod app_server;
