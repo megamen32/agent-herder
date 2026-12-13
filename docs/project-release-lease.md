@@ -68,7 +68,7 @@ prepared PR separately from a merged or deployed result.
 A terminal lifecycle report inventories only that Git project and records a
 durable integration responsibility in the existing lease ledger. Only when all
 registered participants ended does it register one bounded continuation through
-existing resume_after. A stable request ID and a bounded startup replay recover
+existing wait_register. A stable request ID and a bounded startup replay recover
 a crash before registration. Human-stop remains authoritative; a confirmed
 manual StopAgent never immediately wakes the stopped session.
 

@@ -1,7 +1,7 @@
 //! ChatGPT operations on one account and Chrome target, and offline transcript projection.
 
 pub mod answer_ready;
-pub mod answer_ready_edge; pub mod autopilot_commands; pub mod autopilot_turn;
+pub mod answer_ready_edge; pub mod autopilot_commands; pub mod autopilot_review; pub mod autopilot_turn;
 mod native; pub mod passive;
 
 use serde::{Deserialize, Serialize};

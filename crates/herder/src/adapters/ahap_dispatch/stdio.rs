@@ -2,30 +2,34 @@ use super::connection::{Connection, Delivery, Input, Observation, Step};
 use super::*;
 use std::io::{self, BufRead, Read, Write};
 
-pub(super) const MAX: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX: u64 = 4 * 1024 * 1024;
 
 /// One connection. The supervisor owns the deadline and process lifetime.
 pub fn serve(
     profile: &Profile<'_>,
-    mut input: impl BufRead,
+    input: impl BufRead,
     output: impl Write,
     mut invoke: impl FnMut(&Call) -> Result<Value, Fault>,
 ) -> io::Result<()> {
-    let frames = std::iter::from_fn(|| {
-        let mut line = Vec::new();
-        match input.by_ref().take(MAX + 1).read_until(b'\n', &mut line) {
-            Ok(0) => None,
-            Ok(_) => Some(Ok(Input::Request(line))),
-            Err(e) => Some(Err(e)),
-        }
-    });
     serve_stream(
         profile,
         Delivery::from_setting(std::env::var("AHAP_EVENT_DELIVERY").ok().as_deref()),
-        frames,
+        frames(input),
         output,
         |call| Observation::Reply(invoke(call)),
     )
+}
+
+pub(crate) fn frames(mut input: impl BufRead) -> impl Iterator<Item = io::Result<Input>> {
+    std::iter::from_fn(move || {
+        let mut line = Vec::new();
+        match input.by_ref().take(MAX + 1).read_until(b'\n', &mut line) {
+            Ok(0) => None,
+            Ok(n) if n > MAX as usize => Some(Err(io::ErrorKind::InvalidData.into())),
+            Ok(_) => Some(Ok(Input::Request(line))),
+            Err(e) => Some(Err(e)),
+        }
+    })
 }
 
 /// Event-capable profiles multiplex bounded stdin frames and provider events
@@ -51,17 +55,21 @@ pub fn serve_stream(
                 connection.complete(profile, id, call, observation)
             }
         };
-        let mut bytes = serde_json::to_vec(&frame)?;
-        if bytes.len() >= MAX as usize {
-            let id = frame.get("id").cloned().ok_or(io::ErrorKind::InvalidData)?;
-            bytes = serde_json::to_vec(&reply(id, Err(fault(-32001, "Frame too large"))))?;
-        }
-        output.write_all(&bytes)?;
-        output.write_all(b"\n")?;
-        output.flush()?;
+        write_frame(&mut output, frame)?;
         if connection.closed() {
             return Ok(());
         }
     }
     Ok(())
+}
+
+pub(crate) fn write_frame(mut output: impl Write, frame: Value) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(&frame)?;
+    if bytes.len() >= MAX as usize {
+        let id = frame.get("id").cloned().ok_or(io::ErrorKind::InvalidData)?;
+        bytes = serde_json::to_vec(&reply(id, Err(fault(-32001, "Frame too large"))))?;
+    }
+    output.write_all(&bytes)?;
+    output.write_all(b"\n")?;
+    output.flush()
 }

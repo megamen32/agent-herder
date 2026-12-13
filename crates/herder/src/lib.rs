@@ -8,11 +8,14 @@ pub mod adapters {
     pub mod browser;
     pub mod cdp;
     pub mod claude;
+    pub mod qoder;
+    pub mod qoder_port;
     pub mod codex {
         pub mod connection;
         pub mod control;
         pub mod create;
         pub mod inventory;
+        pub mod ahap_projection;
         #[cfg(target_os = "linux")]
         pub mod isolated_worker;
         pub mod read;
@@ -37,6 +40,8 @@ pub mod adapters {
     }
 }
 pub mod application {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub mod adapter_lease;
     pub mod automation_jobs;
     pub mod browser_chat_parent;
     pub(crate) mod browser_mcp;

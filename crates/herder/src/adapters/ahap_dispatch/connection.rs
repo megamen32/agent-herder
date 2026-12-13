@@ -85,30 +85,30 @@ impl Events {
     }
 }
 
-pub(super) struct Connection {
+pub(crate) struct Connection {
     phase: Phase,
     events: Events,
 }
 
-pub(super) enum Step {
+pub(crate) enum Step {
     Emit(Value),
     Invoke(Value, Call),
     Ignore,
 }
 
 impl Connection {
-    pub(super) fn new(mode: Delivery) -> Self {
+    pub(crate) fn new(mode: Delivery) -> Self {
         Self {
             phase: Phase::New,
             events: Events::new(mode),
         }
     }
 
-    pub(super) fn closed(&self) -> bool {
+    pub(crate) fn closed(&self) -> bool {
         self.phase == Phase::Failed
     }
 
-    pub(super) fn step(&mut self, profile: &Profile<'_>, input: Input) -> Step {
+    pub(crate) fn step(&mut self, profile: &Profile<'_>, input: Input) -> Step {
         if self.closed() {
             return Step::Ignore;
         }
@@ -142,7 +142,7 @@ impl Connection {
         Step::Emit(reply(id, result))
     }
 
-    pub(super) fn complete(
+    pub(crate) fn complete(
         &mut self,
         profile: &Profile<'_>,
         id: Value,
