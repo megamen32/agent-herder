@@ -23,7 +23,7 @@ profile = root / "owner.json"
 profile.write_text(json.dumps({"database": str(root/"state.db"), "gate": str(root/"gate"),
     "generation": "generation", "owner": {"kind": "chatgpt", "principal": "test-owner",
     "node": "http-node", "instance": "fixture", "code_home": directory, "cwd": directory,
-    "executable": str(Path("/usr/bin/python3").resolve()), "ahap_script": str(root/"adapter.py"),
+    "executable": str(root/"peer"), "ahap_script": str(root/"peer"),
     "ahap_env": {"AHAP_BROWSER_PAGE_ID": "fixture"}}}))
 sensitive = ["private-fixture-cookie-marker"]
 transcript = []
@@ -87,19 +87,8 @@ def launcher(config, extra=(), sso=False, stderr=None):
             child_stdout.seek(0)
             child_stderr.seek(0)
             out, err = child_stdout.read(), child_stderr.read()
-            starts = {}
-            elapsed = []
-            for entry in err.splitlines():
-                if entry.startswith("herder_owner_admission "):
-                    event = json.loads(entry.removeprefix("herder_owner_admission "))
-                    if event.get("event") == "start":
-                        starts[event["request"]] = event["started_at_ms"]
-                    elif event.get("event") == "end" and event["request"] in starts:
-                        start = starts[event["request"]]
-                        for label, lo, hi in measurement_windows:
-                            if lo <= start <= hi:
-                                elapsed.append((label, event["elapsed_ms"]))
-            print(f"BACKEND_OWNER_WAIT_MS {elapsed}", flush=True)
+            if measurement_windows:
+                subprocess.run([root/"peer", "--timings", json.dumps(measurement_windows)], input=err, text=True, check=True)
             record(line + "\n" + out + err)
             if stderr is not None:
                 stderr.extend(err.splitlines())
@@ -185,6 +174,11 @@ def serving():
         ref = tool(base, "session_create", create)["create"]["session_ref"]
         older_ref = tool(base, "session_create", {**create, "request_key": "http-create-old", "prompt": "older"})["create"]["session_ref"]
         assert older_ref != ref, "synthetic sessions must have distinct identities"
+        older_details = curl(base, "/api/sessions/chatgpt/http-session-2/details?limit=100", "older isolated history", 200)
+        assert all(m["text"] != "first" for m in older_details["messages"]), "foreign session history"
+        assert [m["text"] for m in older_details["messages"]] == ["older", "Fixture reply to older"]
+        current = curl(base, "/api/sessions/chatgpt/http-session/details?limit=100", "current isolated history", 200)
+        assert [m["text"] for m in current["messages"]] == ["first", "Fixture reply to first"]
         start_wall = time.time_ns() // 1_000_000
         started = time.monotonic()
         listing = tool(base, "session_list", {})
