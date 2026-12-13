@@ -160,7 +160,7 @@ pub fn apply_complete_snapshot(
     snapshot: &crate::adapters::chatgpt::passive::ConversationSnapshot,
     own_ids: &HashSet<String>,
 ) -> Result<ChatRecord, DetectionError> {
-    let complete = crate::adapters::chatgpt::passive::snapshot_complete(snapshot.omitted, record.cursor.as_deref(), &snapshot.messages);
+    let complete = crate::adapters::chatgpt::passive::snapshot_complete(snapshot.omitted, snapshot.contiguous_tail_start.as_deref(), record.cursor.as_deref(), &snapshot.messages);
     apply_complete_messages(record, &snapshot.messages, own_ids, complete)
 }
 

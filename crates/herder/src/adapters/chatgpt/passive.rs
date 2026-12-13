@@ -217,6 +217,7 @@ pub struct PassiveReader {
 pub struct ConversationSnapshot {
     pub messages: Vec<super::NormalizedMessage>,
     pub omitted: Option<bool>,
+    pub contiguous_tail_start: Option<String>,
 }
 impl ChatGptReader {
     pub async fn read_conversation_snapshot(&mut self, id: &str) -> Result<ConversationSnapshot, ChatGptReadError> {
@@ -226,13 +227,21 @@ impl ChatGptReader {
             return Err(ChatGptReadError::Normalize(super::NormalizeError::ConversationMismatch));
         }
         let omitted = value["omitted"].as_bool();
+        let contiguous_tail_start = value["contiguous_tail_start"].as_str().map(str::to_owned);
         let messages = serde_json::from_value(value["messages"].take())
             .map_err(|_| ChatGptReadError::InvalidResponse)?;
-        Ok(ConversationSnapshot { messages, omitted })
+        Ok(ConversationSnapshot { messages, omitted, contiguous_tail_start })
     }
 }
-pub fn snapshot_complete(omitted: Option<bool>, cursor: Option<&str>, messages: &[super::NormalizedMessage]) -> bool {
-    omitted == Some(false) && cursor.is_some_and(|id| id.is_empty() || messages.iter().any(|message| message.id == id))
+pub fn snapshot_complete(omitted: Option<bool>, tail: Option<&str>, cursor: Option<&str>, messages: &[super::NormalizedMessage]) -> bool {
+    let Some(cursor) = cursor else { return false };
+    if cursor.is_empty() { return omitted == Some(false); }
+    let Some(index) = messages.iter().position(|message| message.id == cursor) else { return false };
+    match omitted {
+        Some(false) => true,
+        Some(true) => tail.and_then(|id| messages.iter().position(|message| message.id == id)).is_some_and(|start| start <= index),
+        None => false,
+    }
 }
 impl PassiveReader {
     pub async fn read_conversation(

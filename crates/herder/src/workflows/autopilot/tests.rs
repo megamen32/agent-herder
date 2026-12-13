@@ -6,11 +6,18 @@ use std::collections::HashSet;
 fn autopilot_snapshot_completeness_requires_flag_and_cursor() {
     use crate::adapters::chatgpt::passive::{ConversationSnapshot, snapshot_complete};
     let messages = vec![user("boundary", "hi"), user("next", "/autopilot")];
-    assert!(snapshot_complete(Some(false), Some("boundary"), &messages));
-    assert!(!snapshot_complete(Some(true), Some("boundary"), &messages));
-    assert!(!snapshot_complete(Some(false), Some("missing"), &messages));
-    assert!(!snapshot_complete(None, Some("boundary"), &messages));
-    let snapshot = ConversationSnapshot { messages, omitted: Some(false) };
+    for (omitted, tail, cursor, expected) in [
+        (Some(false), None, Some("boundary"), true),
+        (Some(true), Some("boundary"), Some("boundary"), true),
+        (Some(true), Some("next"), Some("boundary"), false),
+        (Some(true), None, Some("boundary"), false),
+        (None, Some("boundary"), Some("boundary"), false),
+        (Some(false), None, Some("missing"), false),
+        (Some(true), Some("boundary"), Some(""), false),
+    ] {
+        assert_eq!(snapshot_complete(omitted, tail, cursor, &messages), expected);
+    }
+    let snapshot = ConversationSnapshot { messages, omitted: Some(false), contiguous_tail_start: None };
     let initial = apply(&record(), &[user("boundary", "hi")]);
     assert!(apply_complete_snapshot(&initial, &snapshot, &HashSet::new()).is_ok());
     let incomplete = ConversationSnapshot { omitted: Some(true), ..snapshot };
