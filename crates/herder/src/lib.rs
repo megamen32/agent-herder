@@ -15,6 +15,7 @@ pub mod adapters {
         pub mod read;
     }
     pub mod qoder_port;
+    pub mod acp_port;
     pub mod hermes_port;
     pub mod codex {
         pub mod connection;
