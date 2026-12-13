@@ -21,6 +21,14 @@ pub(super) fn baseline_error(error: ChatGptReadError) -> BrowserSubmitError {
     })
 }
 
+pub(super) fn native_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 pub(super) fn check_id(id: &str) -> Result<(), ChatGptReadError> {
     super::native::native_id(id)
         .then_some(())

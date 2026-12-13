@@ -1,5 +1,7 @@
 mod archive;
 mod anchor;
+#[cfg(test)]
+mod tab_regression;
 use super::{
     BrowserActivity, BrowserAttachment, BrowserSubmitError, Config, Provider, RecoveryInput,
     drafts::{ChatGptAttempt, Draft, DraftState, DraftStore},
@@ -349,6 +351,10 @@ pub(super) struct Sessions {
 impl Sessions {
     pub(super) async fn open(config: &Config) -> Result<Self, RpcError> {
         let anchor = Page::anchor(config).await?;
+        Self::with_anchor(config, anchor)
+    }
+
+    fn with_anchor(config: &Config, anchor: Page) -> Result<Self, RpcError> {
         let drafts = DraftStore::new(
             &config.home,
             config.provider.name(),
@@ -641,25 +647,7 @@ impl Sessions {
                 self.anchor.verify_scope(config).await?;
                 let draft = self.drafts.get(&key).map_err(stored_error)?;
                 let activity = match &draft.remote_id {
-                    Some(remote) => {
-                        let observed = self
-                            .activity(config, remote, draft.target_id.as_deref())
-                            .await?;
-                        if observed == BrowserActivity::Unknown
-                            && config.provider == Provider::ChatGpt
-                            && draft.state == DraftState::Admitted
-                        {
-                            self.reopen_for_activity(
-                                config,
-                                &key,
-                                remote,
-                                draft.target_id.as_deref(),
-                            )
-                            .await
-                        } else {
-                            observed
-                        }
-                    }
+                    Some(remote) => self.activity(config, remote, draft.target_id.as_deref()).await?,
                     None => local_activity(&draft),
                 };
                 Ok(session(
@@ -1046,37 +1034,6 @@ impl Sessions {
         result
     }
 
-    /// The chat's Herder tab is gone (closed by a person or by cleanup), and the
-    /// conversation API alone does not say whether a turn runs. Reopen the chat
-    /// in a Herder tab, read its activity there, and remember the tab so later
-    /// owner processes find it.
-    async fn reopen_for_activity(
-        &mut self,
-        config: &Config,
-        key: &str,
-        remote: &str,
-        stored: Option<&str>,
-    ) -> BrowserActivity {
-        let anchor = self.anchor.target().to_owned();
-        let (target, activity) = match self.writer_for(config, remote, None).await {
-            Ok(page) => {
-                let target = page.target().to_owned();
-                let activity = page
-                    .activity(remote)
-                    .await
-                    .unwrap_or(BrowserActivity::Unknown);
-                (target, activity)
-            }
-            Err(_) => return BrowserActivity::Unknown,
-        };
-        if target != anchor
-            && let Some(expected) = stored
-        {
-            let _ = self.drafts.retarget(key, expected, &target);
-        }
-        activity
-    }
-
     /// Never navigate a pinned or reattached tab. Only a newly created private
     /// working tab can be opened on an off-screen conversation.
     async fn writer_for(
@@ -1217,13 +1174,17 @@ impl Sessions {
                         let expected = target;
                         let drafts = self.drafts.clone();
                         let key = key.to_owned();
-                        let _ = timeout_at(
+                        let saved = timeout_at(
                             reopen,
                             tokio::task::spawn_blocking(move || {
                                 drafts.retarget(&key, &expected, &reopened_target)
                             }),
                         )
                         .await;
+                        // A timeout leaves the blocking write in flight. Only a known failure permits cleanup.
+                        if matches!(saved, Ok(Ok(Err(_)))) && let Some((_, page)) = self.writer.take() {
+                            let _ = timeout_at(reopen, page.close_created()).await;
+                        }
                     }
                 } else {
                     self.writer = Some((remote, fresh));
@@ -1316,6 +1277,10 @@ impl Sessions {
     }
 }
 
+fn retry_cleanup(attempt: usize, cleared: bool) -> bool {
+    attempt == 0 && !cleared
+}
+
 /// A Send from a background ChatGPT tab can leave the sent text as the shared
 /// home draft in every tab of the profile. Remove it in a short-lived tab of
 /// Herder's own; a draft with any other text is left alone. The tab that sent
@@ -1325,7 +1290,11 @@ async fn clear_home_draft(config: &Config, text: &str, cleanup: Instant) {
         return;
     };
     if let Ok(Ok(mut page)) = timeout_at(clear, Page::create(config)).await {
-        let _ = timeout_at(clear, page.clear_home_draft(text)).await;
+        // Never carry text-only evidence into another send or another document.
+        for attempt in 0..2 {
+            let Ok(cleared) = timeout_at(clear, page.clear_home_draft(text)).await else { break };
+            if !retry_cleanup(attempt, cleared) { break; }
+        }
         let _ = timeout_at(close, page.close_created()).await;
     }
 }
