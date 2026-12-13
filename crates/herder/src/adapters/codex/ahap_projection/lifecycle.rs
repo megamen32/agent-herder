@@ -3,6 +3,8 @@ use super::*;
 use crate::adapters::ahap_contract::{CreateSessionOptions, NativeSessionSettings};
 use serde::Deserialize;
 use std::time::Instant;
+mod quota;
+mod turns;
 
 #[cfg(test)]
 mod tests;
@@ -193,10 +195,17 @@ impl Edge<'_> {
 }
 
 pub(super) fn run(conn: &mut CodexConnection, owner: &mut Owner, host: &str, call: &Call) -> Reply {
+    let home = conn.code_home().to_owned();
     let deadline = Instant::now() + TIMEOUT;
     observe(owner, conn.take_notifications());
     let mut send = |method: &str, args: Value| {
         let result = (|| {
+            if matches!(method, "thread/start" | "thread/resume" | "turn/start" | "turn/steer") {
+                quota::check(call, method, || {
+                    let remaining = deadline.checked_duration_since(Instant::now())?;
+                    conn.request("account/rateLimits/read", json!({}), remaining).ok()
+                })?;
+            }
             let remaining = deadline.checked_duration_since(Instant::now()).ok_or(BAD)?;
             let ack = conn.request(method, args, remaining).map_err(|_| BAD)?;
             if method == "thread/settings/update" {
@@ -214,19 +223,22 @@ pub(super) fn run(conn: &mut CodexConnection, owner: &mut Owner, host: &str, cal
         })();
         (result, conn.take_notifications())
     };
-    execute(
-        Edge { send: &mut send, owner },
-        host,
-        call,
-        &chrono::Utc::now().to_rfc3339(),
-    )
+    let edge = Edge { send: &mut send, owner };
+    if matches!(call.method(),
+        "sendMessage" | "sendActiveMessage" | "stopTurn" | "resumeSession"
+        | "getMessageAdmission" | "getCoordinationMessageAdmission"
+    ) {
+        return turns::run(edge, &home, call);
+    }
+    execute(edge, host, call, &chrono::Utc::now().to_rfc3339())
 }
 
 fn execute(mut e: Edge<'_>, host: &str, call: &Call, now: &str) -> Reply {
     let o = call.params.options.as_ref().unwrap_or(&Value::Null);
     let method = call.method();
     if method == "createSession" {
-        let s = e.rpc("thread/start", start(o)?).map_err(|_| unknown(""))?;
+        let s = e.rpc("thread/start", start(o)?)
+            .map_err(|err| if err.data.is_some() { err } else { unknown("") })?;
         let id = s["thread"]["id"].as_str().unwrap_or_default();
         let out = created(&s, o, host).map_err(|_| unknown(id))?;
         if let Some(m) = mode(&s) {
