@@ -47,9 +47,9 @@ fn config(home: &std::path::Path, browser: Arc<Browser>) -> Config {
 }
 
 #[test]
-fn failed_cleanup_preserves_the_original_attempt() {
-    for (cleared, expected) in [(false, Some("original")), (true, None)] {
-        assert_eq!(super::remaining_cleanup("original", cleared).as_deref(), expected);
+fn cleanup_retries_only_within_the_same_attempt() {
+    for (attempt, cleared, expected) in [(0,false,true),(0,true,false),(1,false,false)] {
+        assert_eq!(super::retry_cleanup(attempt, cleared), expected);
     }
 }
 

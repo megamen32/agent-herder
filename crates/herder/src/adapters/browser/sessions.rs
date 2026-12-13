@@ -341,7 +341,6 @@ impl AnswerReadyState {
 /// Retired hint targets remain owned until their cleanup receipt is confirmed.
 /// Created conversations retain their native route in the existing draft store.
 pub(super) struct Sessions {
-    pending_cleanup: Option<String>,
     anchor: Page,
     writer: Option<(String, Page)>,
     drafts: DraftStore,
@@ -383,7 +382,6 @@ impl Sessions {
         };
         Ok(Self {
             anchor,
-            pending_cleanup: None,
             drafts,
             writer: None,
             answer_ready: None,
@@ -1110,10 +1108,6 @@ impl Sessions {
             }
         };
         let target = fresh.target().to_owned();
-        if let Some(owned) = self.pending_cleanup.as_deref() {
-            let cleared = timeout_at(deadline, fresh.clear_home_draft(owned)).await.unwrap_or(false);
-            self.pending_cleanup = remaining_cleanup(owned, cleared);
-        }
         // Set only after the attempt is durably armed; a later read error must
         // never be mistaken for "nothing could have been sent".
         let armed = std::cell::Cell::new(false);
@@ -1166,7 +1160,7 @@ impl Sessions {
                     let cleanup =
                         (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
                     let _ = timeout_at(cleanup, fresh.close_created()).await;
-                    self.pending_cleanup = clear_home_draft(config, text, cleanup).await;
+                    clear_home_draft(config, text, cleanup).await;
                     // Reopen the chat in a fresh tab that loads the cleaned
                     // state, so Stop and the next send find it at once.
                     let reopen =
@@ -1202,7 +1196,7 @@ impl Sessions {
                     // and chat reopen fail. Nothing was sent, so remove it.
                     let cleanup =
                         (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
-                    self.pending_cleanup = clear_home_draft(config, text, cleanup).await;
+                    clear_home_draft(config, text, cleanup).await;
                 }
                 Err(error)
             }
@@ -1279,24 +1273,26 @@ impl Sessions {
     }
 }
 
-fn remaining_cleanup(owned: &str, cleared: bool) -> Option<String> {
-    (!cleared).then(|| owned.to_owned())
+fn retry_cleanup(attempt: usize, cleared: bool) -> bool {
+    attempt == 0 && !cleared
 }
 
 /// A Send from a background ChatGPT tab can leave the sent text as the shared
 /// home draft in every tab of the profile. Remove it in a short-lived tab of
 /// Herder's own; a draft with any other text is left alone. The tab that sent
 /// must already be closed, or it writes the stale draft back.
-async fn clear_home_draft(config: &Config, text: &str, cleanup: Instant) -> Option<String> {
+async fn clear_home_draft(config: &Config, text: &str, cleanup: Instant) {
     let Some((clear, close)) = draft_cleanup_deadlines(Instant::now(), cleanup) else {
-        return Some(text.to_owned());
+        return;
     };
     if let Ok(Ok(mut page)) = timeout_at(clear, Page::create(config)).await {
-        let cleared = timeout_at(clear, page.clear_home_draft(text)).await.unwrap_or(false);
+        // Never carry text-only evidence into another send or another document.
+        for attempt in 0..2 {
+            let Ok(cleared) = timeout_at(clear, page.clear_home_draft(text)).await else { break };
+            if !retry_cleanup(attempt, cleared) { break; }
+        }
         let _ = timeout_at(close, page.close_created()).await;
-        if cleared { return None; }
     }
-    Some(text.to_owned())
 }
 
 fn draft_cleanup_deadlines(now: Instant, cleanup: Instant) -> Option<(Instant, Instant)> {

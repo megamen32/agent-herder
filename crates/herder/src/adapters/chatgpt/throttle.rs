@@ -5,6 +5,14 @@ use std::{
     time::SystemTime,
 };
 
+pub(super) fn denied(op: &str) -> Result<serde_json::Value, super::ChatGptReadError> {
+    if op == "click" {
+        Ok(serde_json::Value::Bool(false))
+    } else {
+        Err(super::ChatGptReadError::InvalidResponse)
+    }
+}
+
 pub(super) fn provider_read(op: &str) -> bool {
     matches!(
         op,
@@ -105,6 +113,11 @@ mod tests {
             assert!(provider_read(op));
         }
         assert!(!provider_read("clearDraft"));
+        assert_eq!(denied("click"), Ok(serde_json::Value::Bool(false)));
+        assert_eq!(
+            denied("read"),
+            Err(super::super::ChatGptReadError::InvalidResponse)
+        );
     }
 
     #[tokio::test]
