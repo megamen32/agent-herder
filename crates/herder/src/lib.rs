@@ -9,6 +9,8 @@ pub mod adapters {
     pub mod cdp;
     pub mod claude;
     pub mod qoder;
+    pub mod fast_agent;
+    pub mod fast_agent_port;
     pub mod qoder_port;
     pub mod codex {
         pub mod connection;
