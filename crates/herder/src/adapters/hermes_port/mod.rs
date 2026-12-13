@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{env, io, path::PathBuf, time::Duration};
 mod job;
+mod watchdog;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use job::Job;
 const ERR: Fault = Fault {
