@@ -29,9 +29,16 @@ fn crash_does_not_authorize_another_start() {
         let lease = Store::new(dir, "host", "account").unwrap();
         let stopped = serde_json::from_slice(&fs::read(dir.join("snapshot")).unwrap()).unwrap();
         // Die inside spawn, before returning a result or unlocking explicitly.
-        assert!(lease.start(&stopped, Rust, |_| process::exit(42)).is_err());
-        assert_eq!(lease.load().unwrap().phase, Phase::Starting);
-        process::exit(43);
+        lease
+            .start(&stopped, Rust, |_| {
+                use io::{Read, Write};
+                io::stdout().write_all(b"locked\n")?;
+                io::stdout().flush()?;
+                io::stdin().read_exact(&mut [0])?;
+                process::exit(42)
+            })
+            .unwrap();
+        unreachable!();
     }
     let dir = tempfile::tempdir().unwrap();
     let lease = Store::new(dir.path(), "host", "account").unwrap();
@@ -52,18 +59,31 @@ fn crash_does_not_authorize_another_start() {
                     .unwrap(),
             ])
             .env(CHILD, dir.path())
+            .arg("--nocapture")
+            .stdin(process::Stdio::piped())
+            .stdout(process::Stdio::piped())
             .spawn()
             .unwrap()
     };
-    let mut codes = [race(), race()].map(|mut child| child.wait().unwrap().code().unwrap());
-    codes.sort();
-    assert_eq!(codes, [42, 43]);
+    use io::{BufRead, Write};
+    let mut child = race();
+    let out = io::BufReader::new(child.stdout.take().unwrap());
+    assert!(out.lines().any(|line| line.unwrap().ends_with("locked")));
+    assert_eq!(
+        lease
+            .start(&stopped, Rust, |_| panic!())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    child.stdin.take().unwrap().write_all(b"!").unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(42));
     let lease = Store::new(dir.path(), "host", "account").unwrap();
     let starting = lease.load().unwrap();
     assert!(lease.start(&starting, Ts, |_| panic!()).is_err());
-    let recovering = lease.apply(&starting, Drain).unwrap();
-    let stopping = lease.apply(&recovering, QUIET).unwrap();
-    let stopped = lease.apply(&stopping, EXIT).unwrap();
+    let recovering = lease.lifecycle(&starting, || Ok(Drain)).unwrap();
+    let stopping = lease.lifecycle(&recovering, || Ok(QUIET)).unwrap();
+    let stopped = lease.lifecycle(&stopping, || Ok(EXIT)).unwrap();
     let restarted = lease.start(&stopped, Rust, |_| Ok(())).unwrap();
     let active = lease.lifecycle(&restarted, || Ok(READY)).unwrap();
     assert!(
@@ -72,21 +92,20 @@ fn crash_does_not_authorize_another_start() {
             .is_err()
     );
     let pending = lease.load().unwrap();
-    assert!(lease.apply(&pending, Drain).is_err());
+    assert!(lease.lifecycle(&pending, || Ok(Drain)).is_err());
     let settled = lease
-        .apply(
-            &pending,
-            Reconciled {
+        .lifecycle(&pending, || {
+            Ok(Reconciled {
                 input: "input".into(),
                 receipt: "seen".into(),
-            },
-        )
+            })
+        })
         .unwrap();
-    let draining = lease.apply(&settled, Drain).unwrap();
-    let stopping = lease.apply(&draining, QUIET).unwrap();
-    let stopped = lease.apply(&stopping, EXIT).unwrap();
+    let draining = lease.lifecycle(&settled, || Ok(Drain)).unwrap();
+    let stopping = lease.lifecycle(&draining, || Ok(QUIET)).unwrap();
+    let stopped = lease.lifecycle(&stopping, || Ok(EXIT)).unwrap();
     let rollback = lease.start(&stopped, Ts, |_| Ok(())).unwrap();
-    let current = lease.apply(&rollback, READY).unwrap();
+    let current = lease.lifecycle(&rollback, || Ok(READY)).unwrap();
     assert_eq!(current.generation, 3);
     assert_eq!(current.receipts["input"], "seen");
     assert!(lease.event(&active, || panic!()).is_err());
@@ -107,6 +126,7 @@ fn transition_guards_and_recovery() {
     let mut j = Journal {
         resource: "p".into(),
         generation: 7,
+        revision: 0,
         owner: Ts,
         phase: Phase::Active,
         cursor: 9,
@@ -116,7 +136,6 @@ fn transition_guards_and_recovery() {
         aliases: BTreeMap::new(),
     };
     assert!(decide(&j, &j, Event).is_ok());
-    assert!(decide(&j, &j, Lifecycle).is_err());
     let bind = |id: &str| {
         Observe(Bind {
             native: id.into(),
@@ -127,6 +146,14 @@ fn transition_guards_and_recovery() {
     assert!(decide(&j, &j, bind("other")).is_err());
     let pending = decide(&j, &j, Send("draft".into(), "id".into())).unwrap();
     assert_eq!(pending.sessions["id"], "native");
+    let absent = decide(
+        &pending,
+        &pending,
+        Observe(ConfirmedAbsent { input: "id".into() }),
+    )
+    .unwrap();
+    assert!(absent.pending.is_none() && absent.sessions.is_empty());
+    assert!(decide(&absent, &j, Event).is_err());
     for action in [
         Observe(Drain),
         Event,

@@ -27,6 +27,7 @@ pub enum Phase {
 pub struct Journal {
     resource: String,
     pub generation: u64,
+    revision: u64,
     pub owner: Backend,
     pub phase: Phase,
     pub cursor: u64,
@@ -37,6 +38,10 @@ pub struct Journal {
 }
 
 pub enum Step {
+    /// Native history has definitively excluded delivery, not merely timed out.
+    ConfirmedAbsent {
+        input: String,
+    },
     Drain,
     Drained {
         turn_idle: bool,
@@ -72,7 +77,6 @@ enum Action {
     Start(Backend),
     Send(String, String),
     Event,
-    Lifecycle,
 }
 
 fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<Journal> {
@@ -83,7 +87,15 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
         return Err(denied());
     }
     let mut next = current.clone();
+    next.revision = current.revision.checked_add(1).ok_or_else(denied)?;
     if let Some(id) = &current.pending {
+        if let Observe(ConfirmedAbsent { input }) = &action
+            && input == id
+        {
+            next.sessions.remove(id);
+            next.pending = None;
+            return Ok(next);
+        }
         if let Observe(Reconciled { input, receipt }) = action
             && id == &input
             && !receipt.trim().is_empty()
@@ -164,7 +176,6 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
             next.pending = Some(input);
         }
         (Phase::Active, Event) => (),
-        (Phase::Stopping | Phase::Starting | Phase::Draining, Lifecycle) => (),
         _ => return Err(denied()),
     }
     Ok(next)
@@ -176,23 +187,25 @@ pub struct Store {
 }
 
 impl Store {
-    /// Pass the canonical native account, never the CLI/SDK route name.
+    /// Use a pre-provisioned, durable lease directory and canonical native account.
     pub fn new(dir: &Path, host: &str, profile: &str) -> io::Result<Self> {
+        let dir = dir.canonicalize()?;
         Ok(Self {
-            dir: dir.into(),
+            dir,
             resource: key(host, profile)?,
         })
     }
 
     fn locked<T>(&self, f: impl FnOnce(Journal) -> io::Result<T>) -> io::Result<T> {
         let lock = lease_queue::open_lock(&self.dir, &self.resource)?;
-        lock.lock()?;
+        lock.try_lock().map_err(io::Error::from)?;
         let path = self.dir.join(&self.resource);
         let journal: Journal = match fs::File::open(path) {
             Ok(file) => serde_json::from_reader(file)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Journal {
                 resource: self.resource.clone(),
                 generation: 0,
+                revision: 0,
                 owner: Backend::Ts,
                 phase: Phase::Draining,
                 cursor: 0,
@@ -214,16 +227,28 @@ impl Store {
         serde_json::to_writer(&mut file, journal)?;
         file.as_file().sync_all()?;
         file.persist(self.dir.join(&self.resource))?;
-        fs::File::open(&self.dir)?.sync_all()
+        fs::File::open(&self.dir)?.sync_all().map_err(|e| {
+            io::Error::other(format!(
+                "journal published; durability unknown, reload and reconcile: {e}"
+            ))
+        })
     }
 
     pub fn load(&self) -> io::Result<Journal> {
         self.locked(Ok)
     }
 
-    pub fn apply(&self, expected: &Journal, step: Step) -> io::Result<Journal> {
+    /// Observe native state inside the fence. A pending send only permits history lookup.
+    pub fn lifecycle(
+        &self,
+        expected: &Journal,
+        observe: impl FnOnce() -> io::Result<Step>,
+    ) -> io::Result<Journal> {
         self.locked(|old| {
-            let next = decide(&old, expected, Action::Observe(step))?;
+            if &old != expected {
+                return Err(io::Error::other("stale observation"));
+            }
+            let next = decide(&old, expected, Action::Observe(observe()?))?;
             self.save(&next)?;
             Ok(next)
         })
@@ -265,20 +290,6 @@ impl Store {
             )?;
             self.save(&settled)?;
             Ok(settled)
-        })
-    }
-
-    /// Run one drain, shutdown or readiness operation against the fenced process.
-    pub fn lifecycle(
-        &self,
-        expected: &Journal,
-        observe: impl FnOnce() -> io::Result<Step>,
-    ) -> io::Result<Journal> {
-        self.locked(|old| {
-            decide(&old, expected, Action::Lifecycle)?;
-            let next = decide(&old, expected, Action::Observe(observe()?))?;
-            self.save(&next)?;
-            Ok(next)
         })
     }
 
