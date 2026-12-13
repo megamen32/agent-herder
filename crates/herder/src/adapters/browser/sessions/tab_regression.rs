@@ -62,7 +62,7 @@ async fn repeated_unknown_get_never_creates_tabs() {
     let mut sessions = Sessions::open(&config).await.unwrap();
     let draft = sessions.drafts.create("fixture").unwrap();
     sessions.drafts.begin(&draft.id).unwrap();
-    sessions.drafts.bind(&draft.id, REMOTE, "input", sessions.anchor.target()).unwrap();
+    sessions.drafts.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-404").unwrap();
     let id = config.provider.public_draft(&draft);
     let before = browser.0.load(Ordering::SeqCst);
     for _ in 0..100 { sessions.get(&config, &id).await.unwrap(); }

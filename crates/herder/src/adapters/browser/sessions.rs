@@ -343,7 +343,7 @@ impl AnswerReadyState {
 /// Retired hint targets remain owned until their cleanup receipt is confirmed.
 /// Created conversations retain their native route in the existing draft store.
 pub(super) struct Sessions {
-    anchor: Page,
+    anchor: Option<Page>,
     created_tabs: usize,
     writer: Option<(String, Page)>,
     drafts: DraftStore,
@@ -353,7 +353,7 @@ pub(super) struct Sessions {
 
 impl Sessions {
     pub(super) async fn open(config: &Config) -> Result<Self, RpcError> {
-        let anchor = Page::anchor(config).await?;
+        let anchor = if config.bezbrowser.is_some() { None } else { Some(Page::anchor(config).await?) };
         let drafts = DraftStore::new(
             &config.home,
             config.provider.name(),
@@ -381,7 +381,7 @@ impl Sessions {
         };
         Ok(Self {
             anchor,
-            created_tabs: usize::from(config.bezbrowser.is_some()),
+            created_tabs: 0,
             drafts,
             writer: None,
             answer_ready: None,
@@ -394,7 +394,7 @@ impl Sessions {
         if let Some((_, page)) = self.writer {
             page.release().await;
         }
-        self.anchor.close_created().await;
+        if let Some(anchor) = self.anchor { anchor.close_created().await; }
     }
 
     async fn release_writer(&mut self) {
@@ -462,7 +462,7 @@ impl Sessions {
         }
         let page = match &mut self.writer {
             Some((route, page)) if route == id => page,
-            _ => &mut self.anchor,
+            _ => self.anchor.as_mut()?,
         };
         let lease = page.owned_hint_lease(std::time::Instant::now())?;
         Some(AnswerReadyBinding {
@@ -473,7 +473,8 @@ impl Sessions {
     }
 
     pub(super) async fn create(&mut self, config: &Config, title: &str) -> Result<Value, RpcError> {
-        self.anchor.verify_scope(config).await?;
+        self.ensure_anchor(config).await?;
+        self.anchor.as_mut().ok_or(RpcError::Unavailable)?.verify_scope(config).await?;
         let draft = self.drafts.create(title).map_err(stored_error)?;
         Ok(session(
             config,
@@ -485,7 +486,7 @@ impl Sessions {
     }
 
     pub(super) async fn list(&mut self, config: &Config, limit: usize) -> Result<Value, RpcError> {
-        let native = self.anchor.list(limit).await?;
+        let native = self.anchor.as_mut().ok_or(RpcError::Unavailable)?.list(limit).await?;
         let drafts = self.drafts.list().map_err(stored_error)?;
         let bound: HashSet<_> = drafts
             .iter()
@@ -584,7 +585,7 @@ impl Sessions {
                     // supplies Idle, text, completion or a cancellation result.
                     let page = match &mut self.writer {
                         Some((route,page)) if route==id => page,
-                        _ => &mut self.anchor,
+                        _ => self.anchor.as_mut().ok_or(RpcError::Unavailable)?,
                     };
                     let rechecked = page.activity(id).await.ok();
                     return Ok(native_hint_recheck_status(status, rechecked));
@@ -609,9 +610,12 @@ impl Sessions {
                 result => return result,
             }
         }
-        let status = self.anchor.activity(id).await?;
+        let status = match self.anchor.as_mut() {
+            Some(anchor) => anchor.activity(id).await?,
+            None => BrowserActivity::Unknown,
+        };
         if status == BrowserActivity::Unknown
-            && let Some(target) = target.filter(|t| *t != self.anchor.target())
+            && let Some(target) = target.filter(|t| self.anchor.as_ref().is_none_or(|anchor| *t != anchor.target()))
             && let Ok(mut page) = Page::attach(config, target).await
         {
             match page.on_route(config.provider, id).await {
@@ -644,7 +648,7 @@ impl Sessions {
                 Ok(session(config, id, remote, activity, Some(remote)))
             }
             SessionId::Draft(key) => {
-                self.anchor.verify_scope(config).await?;
+                if let Some(anchor) = self.anchor.as_mut() { anchor.verify_scope(config).await?; }
                 let draft = self.drafts.get(&key).map_err(stored_error)?;
                 let activity = match &draft.remote_id {
                     Some(remote) => {
@@ -678,7 +682,7 @@ impl Sessions {
                 if let Some(remote) = &draft.remote_id {
                     return self.messages_for_remote(remote, id, limit).await;
                 }
-                self.anchor.verify_scope(config).await?;
+                self.anchor.as_mut().ok_or(RpcError::Unavailable)?.verify_scope(config).await?;
                 match draft.state {
                     DraftState::Pending => Ok(json!([])),
                     _ => Err(RpcError::Unavailable),
@@ -700,7 +704,7 @@ impl Sessions {
             let (_, page) = self.writer.as_mut().ok_or(RpcError::Unavailable)?;
             page.messages(remote, session, limit).await
         } else {
-            self.anchor.messages(remote, session, limit).await
+            self.anchor.as_mut().ok_or(RpcError::Unavailable)?.messages(remote, session, limit).await
         }
     }
 
@@ -713,7 +717,7 @@ impl Sessions {
         let remote = match config.provider.parse_id(id)? {
             SessionId::Remote(remote) => remote,
             SessionId::Draft(key) => {
-                self.anchor.verify_scope(config).await?;
+                self.anchor.as_mut().ok_or(RpcError::Unavailable)?.verify_scope(config).await?;
                 draft = self.drafts.get(&key).map_err(stored_error)?;
                 let (DraftState::Admitted, Some(remote)) =
                     (draft.state, draft.remote_id.as_deref())
@@ -723,11 +727,11 @@ impl Sessions {
                 remote
             }
         };
-        let mut value = self.anchor.recovery_boundary(remote).await?;
+        let mut value = self.anchor.as_mut().ok_or(RpcError::Unavailable)?.recovery_boundary(remote).await?;
         if value.is_null() {
             return Ok(value);
         }
-        let messages = self.anchor.messages(remote, id, 200).await?;
+        let messages = self.anchor.as_mut().ok_or(RpcError::Unavailable)?.messages(remote, id, 200).await?;
         let input = value["inputItemId"].as_str().ok_or(RpcError::Unavailable)?;
         let exact_parent = messages.as_array().is_some_and(|rows| {
             rows.iter().any(|row| {
@@ -757,7 +761,7 @@ impl Sessions {
         let Some(attempt) = draft.zai_attempt.filter(|a| a.matches(input)) else {
             return Ok(json!([]));
         };
-        self.anchor.verify_scope(config).await?;
+        self.anchor.as_mut().ok_or(RpcError::Unavailable)?.verify_scope(config).await?;
         let (remote, message) = match (draft.remote_id, draft.first_message) {
             (Some(remote), Some(message)) => (remote, message),
             (None, None) if matches!(draft.state, DraftState::Sending | DraftState::Uncertain) => {
@@ -785,7 +789,7 @@ impl Sessions {
             }
             _ => return Err(RpcError::Unavailable),
         };
-        let mut rows = self.anchor.messages(&remote, id, limit).await?;
+        let mut rows = self.anchor.as_mut().ok_or(RpcError::Unavailable)?.messages(&remote, id, limit).await?;
         let matched = rows.as_array_mut().ok_or(RpcError::Unavailable)?;
         matched.retain(|row| {
             row["role"] == "user"
@@ -812,7 +816,7 @@ impl Sessions {
             let Some((remote, _)) = self.bound_route(Provider::ChatGpt, id)? else {
                 return Ok(json!([]));
             };
-            let Page::ChatGpt(page) = &mut self.anchor else {
+            let Some(Page::ChatGpt(page)) = &mut self.anchor else {
                 return Err(RpcError::Identity);
             };
             let Some(message) = page.recovery_receipt(&remote, input).await? else {
@@ -984,7 +988,7 @@ impl Sessions {
         let (remote, _) = self
             .bound_route(config.provider, id)?
             .ok_or(RpcError::Missing)?;
-        self.anchor.attachment(&remote, message, file).await
+        self.anchor.as_mut().ok_or(RpcError::Unavailable)?.attachment(&remote, message, file).await
     }
 
     pub(super) async fn cancel(
@@ -993,7 +997,7 @@ impl Sessions {
         id: &str,
         input: &str,
     ) -> Result<bool, RpcError> {
-        self.anchor.verify_scope(config).await?;
+        self.anchor.as_mut().ok_or(RpcError::Unavailable)?.verify_scope(config).await?;
         let Some((remote, saved_target)) = self.bound_route(config.provider, id)? else {
             return Ok(false);
         };
@@ -1012,10 +1016,10 @@ impl Sessions {
                 Err(error) => return Err(error),
             }
         }
-        if self.anchor.on_route(config.provider, &remote).await? {
-            return self.anchor.cancel(&remote, input).await;
+        if self.anchor.as_mut().ok_or(RpcError::Unavailable)?.on_route(config.provider, &remote).await? {
+            return self.anchor.as_mut().ok_or(RpcError::Unavailable)?.cancel(&remote, input).await;
         }
-        if let Some(target) = saved_target.filter(|t| t != self.anchor.target())
+        if let Some(target) = saved_target.filter(|t| self.anchor.as_ref().is_none_or(|anchor| t != anchor.target()))
             && let Ok(mut page) = Page::attach(config, &target).await
         {
             match page.on_route(config.provider, &remote).await {
@@ -1031,7 +1035,7 @@ impl Sessions {
                 }
             }
         }
-        let target = self.anchor.existing_target(config, &remote).await?;
+        let target = self.anchor.as_mut().ok_or(RpcError::Unavailable)?.existing_target(config, &remote).await?;
         let mut page = Page::attach(config, &target).await?;
         let result = page.cancel(&remote, input).await;
         page.release().await;
@@ -1061,11 +1065,11 @@ impl Sessions {
                 Err(error) => return Err(error),
             }
         }
-        if self.anchor.on_route(config.provider, remote).await? {
-            return Ok(&mut self.anchor);
+        if self.anchor.as_mut().ok_or(RpcError::Unavailable)?.on_route(config.provider, remote).await? {
+            return self.anchor.as_mut().ok_or(RpcError::Unavailable);
         }
         let mut page = None;
-        if let Some(target) = target.filter(|t| *t != self.anchor.target())
+        if let Some(target) = target.filter(|t| self.anchor.as_ref().is_none_or(|anchor| *t != anchor.target()))
             && let Ok(mut attached) = Page::attach(config, target).await
         {
             match attached.on_route(config.provider, remote).await {
@@ -1246,7 +1250,8 @@ impl Sessions {
             return Err(BeforeSend);
         }
         let session = config.provider.parse_id(id).map_err(|_| BeforeSend)?;
-        self.anchor
+        self.ensure_anchor(config).await.map_err(|error| if error == RpcError::TabLimit { BrowserSubmitError::TabLimit } else { BeforeSend })?;
+        self.anchor.as_mut().ok_or(BeforeSend)?
             .verify_scope(config)
             .await
             .map_err(|_| BeforeSend)?;
@@ -1280,6 +1285,14 @@ impl Sessions {
     fn reserve_tab(&mut self) -> Result<(), RpcError> {
         self.created_tabs =
             super::tab_budget::reserve(self.created_tabs).ok_or(RpcError::TabLimit)?;
+        Ok(())
+    }
+
+    async fn ensure_anchor(&mut self, config: &Config) -> Result<(), RpcError> {
+        if self.anchor.is_none() {
+            self.reserve_tab()?;
+            self.anchor = Some(Page::anchor(config).await?);
+        }
         Ok(())
     }
 
