@@ -155,6 +155,15 @@ pub fn apply_complete_messages(
     apply_messages(record, messages, own_ids)
 }
 
+pub fn apply_complete_snapshot(
+    record: &ChatRecord,
+    snapshot: &crate::adapters::chatgpt::passive::ConversationSnapshot,
+    own_ids: &HashSet<String>,
+) -> Result<ChatRecord, DetectionError> {
+    let complete = crate::adapters::chatgpt::passive::snapshot_complete(snapshot.omitted, record.cursor.as_deref(), &snapshot.messages);
+    apply_complete_messages(record, &snapshot.messages, own_ids, complete)
+}
+
 pub fn claim_next(record: &ChatRecord) -> Option<ChatRecord> {
     if record.active.is_some() || record.queue.is_empty() {
         return None;

@@ -151,6 +151,13 @@ impl ChatGptReader {
         &mut self,
         id: &str,
     ) -> Result<Vec<NormalizedMessage>, ChatGptReadError> {
+        Ok(self.read_conversation_snapshot(id).await?.messages)
+    }
+
+    pub async fn read_conversation_snapshot(
+        &mut self,
+        id: &str,
+    ) -> Result<super::passive::ConversationSnapshot, ChatGptReadError> {
         check_id(id)?;
         let mut value = self.native("read", json!({"id": id})).await?;
         if value["id"].as_str() != Some(id) {
@@ -158,8 +165,10 @@ impl ChatGptReader {
                 NormalizeError::ConversationMismatch,
             ));
         }
-        serde_json::from_value(value["messages"].take())
-            .map_err(|_| ChatGptReadError::InvalidResponse)
+        let omitted = value["omitted"].as_bool();
+        let messages = serde_json::from_value(value["messages"].take())
+            .map_err(|_| ChatGptReadError::InvalidResponse)?;
+        Ok(super::passive::ConversationSnapshot { messages, omitted })
     }
 
     pub async fn session_activity(

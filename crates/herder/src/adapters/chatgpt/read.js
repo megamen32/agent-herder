@@ -65,5 +65,5 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
   }
   messages.sort((a, b) => b.order - a.order);
   if (!await sameAccount()) fail('account');
-  return {id, messages: messages.map(item => item.message)};
+  return {id, messages: messages.map(item => item.message), omitted: count === 180 || messages.length !== count || (data.messages?.length ?? Object.keys(data.mapping ?? {}).length) >= 1024};
 }

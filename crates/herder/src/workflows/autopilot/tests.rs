@@ -3,6 +3,22 @@ use crate::adapters::chatgpt::{NormalizedMessage, Role};
 use std::collections::HashSet;
 
 #[test]
+fn autopilot_snapshot_completeness_requires_flag_and_cursor() {
+    use crate::adapters::chatgpt::passive::{ConversationSnapshot, snapshot_complete};
+    let messages = vec![user("boundary", "hi"), user("next", "/autopilot")];
+    assert!(snapshot_complete(Some(false), Some("boundary"), &messages));
+    assert!(!snapshot_complete(Some(true), Some("boundary"), &messages));
+    assert!(!snapshot_complete(Some(false), Some("missing"), &messages));
+    assert!(!snapshot_complete(None, Some("boundary"), &messages));
+    let snapshot = ConversationSnapshot { messages, omitted: Some(false) };
+    let initial = apply(&record(), &[user("boundary", "hi")]);
+    assert!(apply_complete_snapshot(&initial, &snapshot, &HashSet::new()).is_ok());
+    let incomplete = ConversationSnapshot { omitted: Some(true), ..snapshot };
+    assert!(apply_complete_snapshot(&initial, &incomplete, &HashSet::new()).is_err());
+    assert!(apply_complete_snapshot(&record(), &incomplete, &HashSet::new()).is_ok());
+}
+
+#[test]
 fn autopilot_retry_decision_checks_lifetime_not_derived_leader() {
     let args = serde_json::json!({"x":1});
     let meta = serde_json::json!({"args":args,"requested_cpu_limit_ms":null,"leader":{"session_ref":"derived"},"definition_revision":1,"definition_lifetime":null});
