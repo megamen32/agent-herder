@@ -63,6 +63,7 @@ pub mod application {
     pub mod human_request;
     pub mod interface_quota;
     pub mod launcher_admission;
+    pub mod launcher_cold;
     pub mod launcher_context;
     pub mod launcher_facade;
     pub mod launcher_identity;
