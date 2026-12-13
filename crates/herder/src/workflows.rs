@@ -4062,16 +4062,9 @@ fn normalize_workflow_args(args: Value) -> Value {
     }
 }
 
+#[path = "workflow_questions.rs"] mod questions;
 fn poll_matches(job: &JobRecord, key: &str, expected: &Value) -> bool {
-    job.state == JobState::Waiting
-        && job.result.as_ref().is_some_and(|result| {
-            result["pending"]
-                .as_array()
-                .is_some_and(|pending| pending.iter().any(|entry| entry["key"] == key))
-                && result["dispatch"][key]["native_session_id"] == expected["native_session_id"]
-                && result["dispatch"][key]["session_ref"] == expected["session_ref"]
-                && result["journal"].get(key).is_none()
-        })
+    job.state == JobState::Waiting && questions::pending_matches(job, key, expected)
 }
 fn child_title(workflow: &str, phase: Option<&str>, prompt: &str) -> String {
     let strip_ids = |text: &str| {
@@ -7694,7 +7687,7 @@ impl WorkflowApplication {
             // Claim the leader synchronously so concurrent questions queue up.
             let mut claimed = false;
             let saved = self.jobs.update(id, |job| {
-                if !poll_matches(job, &call.key, dispatch) {
+                if !questions::next(job, &call.key, dispatch) {
                     return;
                 }
                 let metadata = job.metadata.get_or_insert_with(|| json!({}));
@@ -7733,7 +7726,7 @@ impl WorkflowApplication {
             let mut question = Value::Null;
             let mut step = Value::Null;
             let saved = application.jobs.update(&id, |job| {
-                if !poll_matches(job, &call.key, &dispatch) {
+                if !questions::current(job, &call.key, &dispatch) {
                     return;
                 }
                 let metadata = job.metadata.get_or_insert_with(|| json!({}));
@@ -7883,7 +7876,7 @@ impl WorkflowApplication {
                 result.is_error != Some(true) || delivery_may_have_landed(result)
             });
             let _ = application.jobs.update(&id, |job| {
-                if !poll_matches(job, &call.key, &dispatch) {
+                if !questions::current(job, &call.key, &dispatch) {
                     return;
                 }
                 if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
@@ -8051,7 +8044,7 @@ impl WorkflowApplication {
                 });
                 if landed {
                     let _ = self.jobs.update(id, |job| {
-                        if !poll_matches(job, &call.key, dispatch) {
+                        if !questions::current(job, &call.key, dispatch) {
                             return;
                         }
                         if let Some(result) =
@@ -8155,11 +8148,12 @@ impl WorkflowApplication {
             return false;
         }
         let _ = self.jobs.update(id, |job| {
-            if !poll_matches(job, &call.key, dispatch) {
+            if !questions::current(job, &call.key, dispatch) {
                 return;
             }
             let metadata = job.metadata.get_or_insert_with(|| json!({}));
-            if let Some(leader) = metadata["leader"].as_object_mut() {
+            if metadata["leader"]["inflight"]["id"] == question["id"]
+                && let Some(leader) = metadata["leader"].as_object_mut() {
                 leader.remove("inflight");
             }
             if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
@@ -16065,8 +16059,8 @@ mod tests {
         child_question: String,
         child_final: String,
     }
-    /// Fake child and leader sessions for question routing: the child asks
-    /// once, the leader answers from a fixed script, deliveries are recorded.
+    include!("workflow_question_race_test.rs");
+    /// Scripted leader and child sessions with recorded deliveries.
     struct QuestionFixture(Mutex<QuestionFixtureState>);
     impl QuestionFixture {
         fn new(leader_verdicts: &[&str], child_question: &str, child_final: &str) -> Arc<Self> {
