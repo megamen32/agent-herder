@@ -15,7 +15,6 @@ use rmcp::model::CallToolResult;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-
 fn failure(code: &'static str) -> CallToolResult {
     let message = match code {
         "session_unavailable" => "The session is missing or is not readable in this owner scope.",
@@ -31,7 +30,6 @@ fn failure(code: &'static str) -> CallToolResult {
     };
     CallToolResult::structured_error(json!({"code":code,"effect":"none","message":message}))
 }
-
 fn authorize(
     identity: &ConnectionIdentity,
     grants: &[Grant],
@@ -45,7 +43,6 @@ fn authorize(
         )
         .map_err(|_| "session_unavailable")
 }
-
 fn binding(
     writer: &Writer,
     session: &SessionRef,
@@ -68,7 +65,6 @@ fn binding(
     }
     Ok(address)
 }
-
 fn v5(connection: &Connection) -> Result<(), &'static str> {
     let version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -78,7 +74,6 @@ fn v5(connection: &Connection) -> Result<(), &'static str> {
     }
     Ok(())
 }
-
 /// Assign observed positions without appending an unrelated or older partial
 /// window after newer cached messages. A complete snapshot supplies true order.
 fn numbered(
@@ -208,17 +203,17 @@ fn sparse_numbered(
 /// Reserve native IDs already present in the incoming observation first.
 fn reuse_unique_native_ids(
     rows: &mut [IndexedMessage],
+    positional: &[bool],
     saved: &[(String, String, String)],
 ) -> BTreeSet<String> {
     let reserved: BTreeSet<_> = rows
         .iter()
-        .filter(|row| !row.message_id.starts_with("position:"))
-        .map(|row| row.message_id.clone())
+        .zip(positional)
+        .filter(|(_, positional)| !**positional)
+        .map(|(row, _)| row.message_id.clone())
         .collect();
     let mut incoming = BTreeMap::<(String, String), usize>::new();
-    for row in rows
-        .iter()
-        .filter(|row| row.message_id.starts_with("position:"))
+    for (row, _) in rows.iter().zip(positional).filter(|(_, positional)| **positional)
     {
         *incoming
             .entry((row.role.clone(), row.text.clone()))
@@ -226,7 +221,7 @@ fn reuse_unique_native_ids(
     }
     let mut available = BTreeMap::<(String, String), Vec<String>>::new();
     for (id, role, content) in saved {
-        if !reserved.contains(id) && !id.starts_with("position:") {
+        if !reserved.contains(id) {
             available
                 .entry((role.clone(), content.clone()))
                 .or_default()
@@ -234,8 +229,8 @@ fn reuse_unique_native_ids(
         }
     }
     let mut inferred = BTreeSet::new();
-    for row in rows {
-        if !row.message_id.starts_with("position:") {
+    for (row, positional) in rows.iter_mut().zip(positional) {
+        if !positional {
             continue;
         }
         let key = (row.role.clone(), row.text.clone());
@@ -256,11 +251,9 @@ fn reuse_native_ids(
     connection: &Connection,
     session: &str,
     rows: &mut [IndexedMessage],
+    positional: &[bool],
 ) -> Result<BTreeSet<String>, &'static str> {
-    if !rows
-        .iter()
-        .any(|row| row.message_id.starts_with("position:"))
-    {
+    if !positional.iter().any(|value| *value) {
         return Ok(BTreeSet::new());
     }
     let mut statement = connection.prepare("SELECT message_id,role,content FROM session_search_messages WHERE session_ref=?1 AND message_no>0 ORDER BY message_no,rowid").map_err(|_| "index_unavailable")?;
@@ -276,7 +269,7 @@ fn reuse_native_ids(
     let saved = entries
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|_| "index_unavailable")?;
-    Ok(reuse_unique_native_ids(rows, &saved))
+    Ok(reuse_unique_native_ids(rows, positional, &saved))
 }
 
 impl ScopedAuthority {
@@ -441,7 +434,7 @@ impl ScopedAuthority {
         let address = binding(&writer, session, instance, &self.generation)?;
         v5(writer.connection())?;
         let key = canonical_session_ref(&address).map_err(|_| "index_unavailable")?;
-        Self::observe_messages_locked(&mut writer, &key, rows, complete, enrichment, expected)
+        Self::observe_messages_locked(&mut writer, &key, rows, complete, enrichment, expected).map(|result| result.changed())
     }
 
     /// The caller already checked ACL, generation, and exact binding while
@@ -453,14 +446,15 @@ impl ScopedAuthority {
         complete: bool,
         enrichment: bool,
         expected: Option<&messages::ObservationRevision>,
-    ) -> Result<usize, &'static str> {
+    ) -> Result<messages::IndexUpdate, &'static str> {
         let observed: Vec<_> = rows
             .iter()
             .filter(|row| complete || !row.positional_id)
             .collect();
+        let discarded = observed.len() < rows.len();
         let mut rows: Vec<_> = observed.iter().map(|row| row.message.clone()).collect();
         let inferred_ids = if complete {
-            reuse_native_ids(writer.connection(), key, &mut rows)?
+            reuse_native_ids(writer.connection(), key, &mut rows, &observed.iter().map(|row| row.positional_id).collect::<Vec<_>>())?
         } else {
             BTreeSet::new()
         };
@@ -554,11 +548,11 @@ impl ScopedAuthority {
             key,
             &rows,
             complete,
-            disconnected || sparse_extension,
+            disconnected || sparse_extension || discarded,
             expected,
         )
         .map_err(|error| error.code())?;
-        Ok(changed.changed())
+        Ok(changed)
     }
 
     pub(crate) fn needs_completion_observation(
@@ -707,7 +701,6 @@ mod tests {
     use std::{
         fs,
         os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-        path::PathBuf,
         sync::{
             Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
@@ -751,7 +744,8 @@ mod tests {
                     value
                 })
                 .collect::<Vec<_>>();
-            reuse_unique_native_ids(&mut rows, &saved(&existing));
+            let positional: Vec<_> = incoming.iter().map(|id| id.starts_with("position:")).collect();
+            reuse_unique_native_ids(&mut rows, &positional, &saved(&existing));
             assert_eq!(
                 rows.iter()
                     .map(|row| row.message_id.as_str())
@@ -759,6 +753,11 @@ mod tests {
                 expected
             );
         }
+        let mut rows = vec![row("position:native"), row("position:2")];
+        for row in &mut rows { row.text = "same".into(); }
+        reuse_unique_native_ids(&mut rows, &[false, true], &saved(&["position:native", "position:saved"]));
+        assert_eq!(rows[0].message_id, "position:native");
+        assert_eq!(rows[1].message_id, "position:saved");
     }
 
     #[test]
@@ -1012,30 +1011,18 @@ mod tests {
         }
     }
     struct Fixture {
-        root: PathBuf,
+        root: tempfile::TempDir,
         authority: ScopedAuthority,
         instance: InstanceRef,
         identity: ConnectionIdentity,
         session: SessionRef,
         grants: Vec<Grant>,
     }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
-        }
-    }
     impl Fixture {
         fn new() -> Self {
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let root = std::env::temp_dir().join(format!(
-                "herder-message-index-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir(&root).unwrap();
-            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-            let db = root.join("state.db");
-            let gate = root.join("gate");
+            let root = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+            let db = root.path().join("state.db");
+            let gate = root.path().join("gate");
             drop(Writer::create_file(&db).unwrap());
             let connection = Connection::open(&db).unwrap();
             connection
@@ -1619,7 +1606,7 @@ mod tests {
                 &[first.clone(), second.clone()],
             )
             .unwrap();
-        let db = Connection::open(fixture.root.join("state.db")).unwrap();
+        let db = Connection::open(fixture.root.path().join("state.db")).unwrap();
         let saved_order = || {
             db.prepare(
                 "SELECT message_id,message_no FROM session_search_messages \
@@ -1700,7 +1687,7 @@ mod tests {
             };
             let result = observe(&window, false);
             assert!(result.is_ok(), "confirmed rows remain usable: {result:?}");
-            let db = Connection::open(fixture.root.join("state.db")).unwrap();
+            let db = Connection::open(fixture.root.path().join("state.db")).unwrap();
             let saved = db
                 .prepare(
                     "SELECT message_id,message_no,content FROM session_search_messages \
@@ -1764,7 +1751,7 @@ mod tests {
             &[user, second], false,
         );
         assert!(result.is_ok(), "a native ordered page must restore the omitted user: {result:?}");
-        let db = Connection::open(fixture.root.join("state.db")).unwrap();
+        let db = Connection::open(fixture.root.path().join("state.db")).unwrap();
         let saved: Vec<(String, u64)> = db.prepare(
             "SELECT message_id,message_no FROM session_search_messages WHERE message_id IN ('a1','u2','a2') ORDER BY message_no",
         ).unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();

@@ -165,6 +165,8 @@ class RustRolloutAcceptanceTests(unittest.TestCase):
         }).start()
         self.run = patch.object(ROLLOUT_MODULE.subprocess, "run").start()
         self.quiesce = patch.object(ROLLOUT_MODULE, "quiesce_unit").start()
+        patch.object(ROLLOUT_MODULE, "legacy_workflow_stores",
+                     return_value=([self.root / "legacy" / "workflows.json"], (42, "fixture"))).start()
         patch.object(ROLLOUT_MODULE, "verify_external_workflow_writers").start()
         self.generation = patch.object(ROLLOUT_MODULE, "active_generation", return_value=(15, "new")).start()
         self.probe = patch.object(ROLLOUT_MODULE, "mcp_ready", return_value=True).start()

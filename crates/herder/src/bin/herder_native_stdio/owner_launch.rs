@@ -1272,16 +1272,6 @@ impl ApplicationPort for OwnerApp {
                         _ => "unknown",
                     };
                     let raw = json!({"lineage":super::owner_reads::export_lineage(identity,&self.policy,&canonical)?,"source":{"kind":"native-file","location":path,"format":"jsonl"},"complete":true,"timestampCoverage":"native","currentTask":thread["currentTask"],"lastActivityAt":thread["updatedAt"].as_i64().and_then(|s|s.checked_mul(1000))});
-                    if let Some(expected) = &index_revision {
-                        super::owner_reads::observe_transcript_at(
-                            identity,
-                            &self.policy,
-                            &canonical,
-                            &bytes,
-                            true,
-                            expected,
-                        );
-                    }
                     let mut result = super::transcript_archive::Archive {
                         workspace: &self.workspace,
                         harness: "codex",
@@ -1290,6 +1280,9 @@ impl ApplicationPort for OwnerApp {
                         session_ref: &canonical.0,
                     }
                     .save(&bytes, &raw, status, options)?;
+                    if !options.observation_only && let Some(expected) = &index_revision {
+                        super::owner_reads::observe_transcript_at(identity, &self.policy, &canonical, &bytes, true, expected);
+                    }
                     if options.observation_only {
                         result["ownerCwd"] = thread["cwd"].clone();
                     }

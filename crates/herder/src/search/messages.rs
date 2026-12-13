@@ -11,6 +11,8 @@ mod query;
 
 #[path = "messages_order.rs"]
 mod order;
+#[path = "messages_phrase.rs"]
+mod phrase;
 
 #[cfg(test)]
 #[path = "postreview_storage_tests.rs"]
@@ -576,7 +578,7 @@ pub fn dated_excerpt(
     from_ms: Option<i64>,
     to_ms: Option<i64>,
 ) -> rusqlite::Result<Option<String>> {
-    literal_terms(query).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    if !phrase::valid_phrase(query) { return Err(rusqlite::Error::InvalidQuery); }
     let expression = quote(query.trim());
     let mut best: Option<(f64, String)> = None;
     for tokenizer in [Tokenizer::Words, Tokenizer::Trigrams] {
@@ -603,7 +605,6 @@ pub fn dated_excerpt(
     }
     Ok(best.map(|(_, text)| scrubbed_dated_excerpt(&text, query)))
 }
-
 /// Sanitize the complete selected message before cropping or adding markers.
 /// Neither a cropped credential prefix nor inserted markup may defeat scrub.
 fn scrubbed_dated_excerpt(text: &str, query: &str) -> String {
@@ -781,7 +782,6 @@ fn literal_terms(query: &str) -> Result<Vec<&str>, Error> {
     }
     Ok(terms)
 }
-
 fn quote(term: &str) -> String {
     format!("\"{}\"", term.replace('"', "\"\""))
 }

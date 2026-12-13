@@ -16,5 +16,9 @@ export function automationUpdate(
 }
 
 export function shouldRestoreSessionLink(page: string): boolean {
-  return page !== "workflows";
+  return page === "chat";
+}
+export function scheduleFailure(automation: WorkflowAutomation, requestedEnabled: boolean): string | undefined {
+  return requestedEnabled && automation.trigger.kind === "cron" && !automation.nextRunAt
+    ? automation.diagnostic : undefined;
 }

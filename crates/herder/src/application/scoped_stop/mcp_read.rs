@@ -112,9 +112,10 @@ fn observed_native_page(
     resume: Option<FragmentCursor>,
     observe: impl FnOnce(&Value),
 ) -> Result<Value, ()> {
-    // The observer receives native messages, never client-visible fragments.
+    let result = native_page(session, page.clone(), source, resume)?;
+    // The observer receives native messages only after cursor validation.
     observe(&page);
-    native_page(session, page, source, resume)
+    Ok(result)
 }
 
 fn native_page(
@@ -752,5 +753,15 @@ mod native_observation_tests {
                 .unwrap()
                 .starts_with("message-fragment-v1:")
         );
+    }
+
+    #[test]
+    fn stale_fragment_does_not_observe_changed_native_page() {
+        let session = SessionRef("fixture-session".into());
+        let page = json!({"messages":[{"id":"a","role":"user","text":"changed"}],"next_cursor":null});
+        let cursor = FragmentCursor { session: session.0.clone(), native: None, index: 0, offset: 0, digest: "stale".into() };
+        let observed = std::cell::Cell::new(false);
+        assert!(observed_native_page(&session, page, None, Some(cursor), |_| observed.set(true)).is_err());
+        assert!(!observed.get());
     }
 }
