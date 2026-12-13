@@ -103,27 +103,34 @@ fn seed(root: &Path) {
         }),
         None,
     );
-    ScopedAuthority::new(db, gate, "generation".into())
-        .unwrap()
-        .register_existing(
-            &who,
-            &[Grant {
-                principal,
-                action: Action::Write,
-                resource: PrivateResource::Resource(format!(
-                    "instance:{}",
-                    serde_json::to_string(&probe.0).unwrap()
-                )),
-            }],
-            &probe,
-            RegistrationRequest {
-                native_session_id: "ses_Live",
-                workspace: None,
-                request_key: "register-fixture",
-                now: "now",
-            },
-        )
-        .unwrap();
+    let authority = ScopedAuthority::new(db, gate, "generation".into()).unwrap();
+    for i in 0..51 {
+        let native = if i == 0 {
+            "ses_Live".to_owned()
+        } else {
+            format!("ses_Page{i}")
+        };
+        authority
+            .register_existing(
+                &who,
+                &[Grant {
+                    principal: principal.clone(),
+                    action: Action::Write,
+                    resource: PrivateResource::Resource(format!(
+                        "instance:{}",
+                        serde_json::to_string(&probe.0).unwrap()
+                    )),
+                }],
+                &probe,
+                RegistrationRequest {
+                    native_session_id: &native,
+                    workspace: None,
+                    request_key: &format!("register-fixture-{i}"),
+                    now: "now",
+                },
+            )
+            .unwrap();
+    }
 }
 
 async fn api(
@@ -138,9 +145,21 @@ async fn api(
         }
         "/api/session" => match mode.load(Ordering::SeqCst) {
             1 => return (StatusCode::UNAUTHORIZED, Json(json!({}))),
-            _ => json!({"data":[row],"cursor":{}}),
+            _ => {
+                let mut data = vec![row.clone()];
+                for i in 1..51 {
+                    let mut r = row.clone();
+                    r["id"] = json!(format!("ses_Page{i}"));
+                    data.push(r);
+                }
+                json!({"data":data,"cursor":{}})
+            }
         },
-        "/api/session/ses_Live" => json!({"data":row}),
+        path if path.starts_with("/api/session/ses_") && !path[13..].contains('/') => {
+            let mut r = row;
+            r["id"] = json!(path.rsplit('/').next().unwrap());
+            json!({"data":r})
+        }
         _ => json!({"data":[],"cursor":{}}),
     };
     (StatusCode::OK, Json(body))
@@ -205,6 +224,12 @@ async fn secondary_and_transport() {
     };
     let warm = list().await;
     assert_eq!(warm["sessions"][0]["hostId"], "secondary", "{warm}");
+    assert_eq!(warm["total"], 51);
+    let last = warm["sessions"][50]["id"].as_str().unwrap();
+    let last_details = reqwest::get(format!("{base}/opencode/{last}/details"))
+        .await
+        .unwrap();
+    assert_eq!(last_details.status(), 200);
     let details = format!("{base}/opencode/ses_Live/details?hostId=secondary");
     let opened = reqwest::get(&details)
         .await
@@ -215,11 +240,10 @@ async fn secondary_and_transport() {
     mode.store(1, Ordering::SeqCst);
     let denied = list().await;
     mode.store(0, Ordering::SeqCst);
-    assert_eq!(list().await["sessions"][0]["id"], "ses_Live");
+    assert_eq!(list().await["total"], 51);
     native.abort();
     let _ = native.await;
     let stale = list().await;
-    eprintln!("opened={opened} denied={denied} stale={stale}");
     assert_eq!(opened["session"]["hostId"], "secondary");
     assert_eq!(denied["sessions"], json!([]));
     assert_eq!(stale["sessions"], warm["sessions"]);

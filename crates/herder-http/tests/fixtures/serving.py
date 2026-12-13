@@ -451,6 +451,9 @@ def oauth_lock():
         watch(headers, "revoke", status, "token_revoked", client["client_id"])
 
         with launcher(None) as unlocked:
+            for path in ("/api/sessions", "/api/fleet/chats", "/api/sessions/chatgpt/http-session/details", "/api/sessions/chatgpt/http-session/message-status?inputId=test"):
+                assert request("GET", path, host)[0] == 401, path
+            assert request("POST", "/api/sessions/chatgpt/http-session/message", host)[0] == 401
             for path in ("/api/models", "/api/events", "/api/fleet/hosts"):
                 unlocked_status, _, unlocked_body = http_call(unlocked, "GET", path)
                 locked_status, _, locked_body = request("GET", path, (("Host", "agent.bezrabotnyi.com"),))

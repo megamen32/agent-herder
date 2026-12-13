@@ -54,7 +54,7 @@ struct State {
 
 #[derive(Clone)]
 pub struct Source {
-    instance: String,
+    pub(super) instance: String,
     pub(super) host: String,
     pub(super) harness: String,
     pub(super) server: Arc<ScopedTaskServer>,
@@ -93,14 +93,23 @@ impl Source {
     }
 
     async fn read(&self) -> Result<Snapshot, &'static str> {
-        let request =
-            catalog::dispatch("session_list", json!({})).map_err(|_| "invalid_request")?;
-        let reply = self.server.panel_call(request).await.ok_or("unsupported")?;
-        let value = reply.structured_content.unwrap_or(Value::Null);
-        if reply.is_error == Some(true) {
-            return Err(failure(&value));
+        let mut args = json!({});
+        let mut rows = vec![];
+        for _ in 0..42 {
+            let request = catalog::dispatch("session_list", args).map_err(|_| "invalid_request")?;
+            let reply = self.server.panel_call(request).await.ok_or("unsupported")?;
+            let value = reply.structured_content.unwrap_or(Value::Null);
+            if reply.is_error == Some(true) {
+                return Err(failure(&value));
+            }
+            let (page, partial, warming) = project(&value, &self.harness, &self.host);
+            rows.extend(page?);
+            let Some(cursor) = value["next_cursor"].as_str() else {
+                return Ok((Ok(rows), partial, warming));
+            };
+            args = json!({"cursor":cursor});
         }
-        Ok(project(&value, &self.harness, &self.host))
+        Err("invalid_cursor")
     }
 
     // Both endpoints share one admitted refresh. A late success warms the next request.

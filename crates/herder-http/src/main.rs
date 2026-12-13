@@ -438,6 +438,7 @@ async fn serve_http<H: ServerHandler + 'static>(
                 host: node,
             },
             workflow_sso,
+            auth_mode == "oauth",
         ));
     if let Some(root) = web {
         if !root.join("index.html").is_file() {
