@@ -1,0 +1,16 @@
+# Full-path patterns; * matches any sequence including directory separators.
+*.lock
+*lock.json
+*lock.yaml
+*lock.yml
+vendor/*
+*/vendor/*
+generated/*
+*/generated/*
+*.generated.*
+*.gen.*
+*.md
+*.json
+*.snap
+*.snapshot
+*__snapshots__/*
