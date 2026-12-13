@@ -33,6 +33,7 @@ use std::{
 };
 
 mod deepseek;
+mod remote_opencode;
 pub mod native_exec;
 pub mod native_policy;
 #[cfg(test)]
@@ -3592,6 +3593,8 @@ fn remote_answer(
     last_message_id: Option<&str>,
     turn_id: Option<&str>,
 ) -> Result<Option<WorkflowCompletion>, String> {
+    let (mut status, mut messages) = (status.clone(), messages.clone());
+    remote_opencode::normalize(&mut status, &mut messages, turn_id);
     if let Some(failure) = status.get("failure").filter(|failure| !failure.is_null()) {
         return Err(failure
             .as_str()
