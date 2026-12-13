@@ -709,19 +709,33 @@ async fn rust_owner_stop_selects_confirmed_receipt_and_deduplicates_interrupt() 
     };
     // A workflow stop with an unknown exact delivery must not fall back
     // to the most recent receipt in the same session.
-    let mismatched = app.call(&identity(), catalog::Request::Stop(catalog::Stop::Stop {
-        session_ref: "issued".into(),
-        request_key: "workflow-stop".into(),
-        expected_delivery_key: Some("not-the-owned-delivery".into()),
-    })).await.unwrap();
-    assert_eq!(mismatched.structured_content.as_ref().unwrap()["native_interrupt"],
-        "required_or_reconcile");
+    let mismatched = app
+        .call(
+            &identity(),
+            catalog::Request::Stop(catalog::Stop::Stop {
+                session_ref: "issued".into(),
+                request_key: "workflow-stop".into(),
+                expected_delivery_key: Some("not-the-owned-delivery".into()),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        mismatched.structured_content.as_ref().unwrap()["native_interrupt"],
+        "required_or_reconcile"
+    );
     assert_eq!(interrupt.calls.load(Ordering::SeqCst), 0);
-    let first = app.call(&identity(), catalog::Request::Stop(catalog::Stop::Stop {
-        session_ref: "issued".into(),
-        request_key: "workflow-stop".into(),
-        expected_delivery_key: Some("k".into()),
-    })).await.unwrap();
+    let first = app
+        .call(
+            &identity(),
+            catalog::Request::Stop(catalog::Stop::Stop {
+                session_ref: "issued".into(),
+                request_key: "workflow-stop".into(),
+                expected_delivery_key: Some("k".into()),
+            }),
+        )
+        .await
+        .unwrap();
     assert_eq!(
         first.structured_content.as_ref().unwrap()["native_interrupt"],
         "acknowledged"
@@ -2191,7 +2205,7 @@ fn definitely_not_sent_is_durable_and_allows_a_new_key() {
             &control,
         )
         .unwrap();
-    assert_eq!(outcome, DurableDispatch::DefinitelyNotSent);
+    assert_eq!(outcome, DurableDispatch::DefinitelyNotSent(None));
     let db = Connection::open(&f.db).unwrap();
     let (state, diagnostic): (String, Option<String>) = db.query_row("SELECT i.state,t.result_json FROM intents i JOIN tasks t ON t.task_id=i.task_id WHERE i.intent_id=?1", [old.intent_id], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
     assert_eq!(
@@ -2245,7 +2259,7 @@ fn definitely_not_sent_is_durable_and_allows_a_new_key() {
                 &control
             )
             .unwrap(),
-        DurableDispatch::DefinitelyNotSent
+        DurableDispatch::DefinitelyNotSent(None)
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
@@ -3238,7 +3252,7 @@ async fn mcp_delivery_task_persists_terminal_result_and_requires_exact_read_gran
                             &control
                         )
                         .unwrap(),
-                    DurableDispatch::DefinitelyNotSent
+                    DurableDispatch::DefinitelyNotSent(None)
                 );
             }
             "unknown" => {
@@ -3894,7 +3908,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                     reason: "lost".into(),
                 }),
                 "not_sent" => Err(SubmitError::DefinitelyNotSent {
-                    reason: "private diagnostic".into(),
+                    reason: "missing_send_message".into(),
                 }),
                 _ => Ok(Admission {
                     receipt: NativeReceipt {
@@ -4108,6 +4122,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                 "unknown_delivery" => assert_eq!(data["prompt"]["effect"], "unknown"),
                 "not_sent" => {
                     assert_eq!(data["prompt"]["code"], "adapter_refused");
+                    assert_eq!(data["prompt"]["reason"], "missing_send_message");
                     assert!(!data.to_string().contains("private diagnostic"));
                 }
                 _ => assert_eq!(data["prompt"]["outcome"], "confirmed"),
@@ -4147,6 +4162,10 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                     "{replay}"
                 );
                 assert_eq!(
+                    replay["result"]["result"]["structuredContent"]["prompt"]["reason"],
+                    "missing_send_message"
+                );
+                assert_eq!(
                     replay["result"]["result"]["structuredContent"]["create"]["session_ref"],
                     "issued"
                 );
@@ -4183,6 +4202,10 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                     projected["result"]["result"]["structuredContent"]["prompt"]["code"],
                     "adapter_refused",
                     "{projected}"
+                );
+                assert_eq!(
+                    projected["result"]["result"]["structuredContent"]["prompt"]["reason"],
+                    "missing_send_message"
                 );
             }
 

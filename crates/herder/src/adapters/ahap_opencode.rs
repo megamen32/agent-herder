@@ -11,7 +11,7 @@ use crate::{
     },
     application::{
         scoped_stop::{
-            BoundedFreshRootCreate, BoundedNativeHandoff,
+            BoundedFreshRootCreate, BoundedNativeHandoff, GateError,
             session_recovery::{RecoveryListing, RecoveryPage},
         },
         target::RegistryUnavailable,
@@ -34,6 +34,56 @@ use crate::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{borrow::Cow, path::PathBuf, sync::Arc};
+
+fn attachment_capability_reason(
+    harness: &str,
+    transport: Option<&str>,
+    methods: [bool; 4],
+    advertised: bool,
+) -> Option<&'static str> {
+    if !matches!(harness, "chatgpt" | "deepseek" | "zai") {
+        return Some("unsupported_harness");
+    }
+    if !matches!(
+        transport,
+        Some("direct-cdp" | "herder-extension" | "bezbrowser")
+    ) {
+        return Some("unsupported_transport");
+    }
+    for (present, reason) in methods.into_iter().zip([
+        "missing_init",
+        "missing_send_message",
+        "missing_get_session",
+        "missing_get_session_messages",
+    ]) {
+        if !present {
+            return Some(reason);
+        }
+    }
+    if !advertised {
+        return Some("attachments_not_advertised");
+    }
+    None
+}
+
+fn handoff_request_refusal(
+    ready: bool,
+    target_matches: bool,
+    empty: bool,
+    valid_key: bool,
+) -> Option<&'static str> {
+    if !ready {
+        Some("mutation_not_ready")
+    } else if !target_matches {
+        Some("target_mismatch")
+    } else if empty {
+        Some("empty_payload")
+    } else if !valid_key {
+        Some("invalid_request_key")
+    } else {
+        None
+    }
+}
 
 #[derive(Clone)]
 pub struct AhapOpenCode {
@@ -966,13 +1016,20 @@ impl BoundedNativeHandoff for AhapOpenCode {
     }
 
     fn supports_attachments(&self) -> bool {
-        let caps = self.capabilities();
-        self.native_browser()
-            && self.mutation_ready()
-            && caps
+        self.attachment_refusal_reason().is_none()
+    }
+
+    fn attachment_refusal_reason(&self) -> Option<&'static str> {
+        attachment_capability_reason(
+            &self.policy.harness,
+            self.capabilities()["nativeProtocol"].as_str(),
+            ["init", "sendMessage", "getSession", "getSessionMessages"]
+                .map(|method| self.client.supports(method)),
+            self.capabilities()
                 .pointer("/browserFeatures/attachments")
                 .and_then(Value::as_bool)
-                == Some(true)
+                == Some(true),
+        )
     }
 
     fn submit_bounded(
@@ -990,14 +1047,25 @@ impl BoundedNativeHandoff for AhapOpenCode {
         payload: SendPayload<'_>,
         key: &RequestKey,
     ) -> Result<Admission, SubmitError> {
-        if !self.mutation_ready()
-            || !self.matches(&plan.target)
-            || payload.is_empty()
-            || self.check_attachment_support(payload).is_err()
-            || !valid_native_id(&key.0)
-        {
+        if let Err(error) = self.check_attachment_support(payload) {
             return Err(SubmitError::DefinitelyNotSent {
-                reason: "invalid AHAP delivery request".into(),
+                reason: match error {
+                    GateError::AttachmentsUnsupported(reason) => reason,
+                    GateError::InvalidAttachments(_) => "attachment_caption_required",
+                    GateError::SettingsUnsupported => "turn_settings_unsupported",
+                    _ => "attachment_check_refused",
+                }
+                .into(),
+            });
+        }
+        if let Some(reason) = handoff_request_refusal(
+            self.mutation_ready(),
+            self.matches(&plan.target),
+            payload.is_empty(),
+            valid_native_id(&key.0),
+        ) {
+            return Err(SubmitError::DefinitelyNotSent {
+                reason: reason.into(),
             });
         }
         if self.automatic_delivery
@@ -1269,6 +1337,89 @@ mod tests {
         os::unix::fs::PermissionsExt,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn automatic_handoff_attachment_capability_reasons() {
+        let cases = [
+            ("chatgpt", Some("bezbrowser"), [true; 4], true, None),
+            (
+                "opencode",
+                Some("bezbrowser"),
+                [true; 4],
+                true,
+                Some("unsupported_harness"),
+            ),
+            (
+                "chatgpt",
+                Some("other"),
+                [true; 4],
+                true,
+                Some("unsupported_transport"),
+            ),
+            (
+                "chatgpt",
+                Some("bezbrowser"),
+                [false, true, true, true],
+                true,
+                Some("missing_init"),
+            ),
+            (
+                "chatgpt",
+                Some("bezbrowser"),
+                [true, false, true, true],
+                true,
+                Some("missing_send_message"),
+            ),
+            (
+                "chatgpt",
+                Some("bezbrowser"),
+                [true, true, false, true],
+                true,
+                Some("missing_get_session"),
+            ),
+            (
+                "chatgpt",
+                Some("bezbrowser"),
+                [true, true, true, false],
+                true,
+                Some("missing_get_session_messages"),
+            ),
+            (
+                "chatgpt",
+                Some("bezbrowser"),
+                [true; 4],
+                false,
+                Some("attachments_not_advertised"),
+            ),
+        ];
+        let attachment = crate::domain::attachment::InlineAttachment {
+            name: "handoff.txt".into(),
+            mime_type: "text/plain".into(),
+            data_base64: "aGk=".into(),
+        };
+        let files = [attachment];
+        let payload = SendPayload::new("handoff", &files).unwrap();
+        assert_eq!(payload.attachments().len(), 1);
+        for (harness, transport, methods, advertised, expected) in cases {
+            assert_eq!(
+                attachment_capability_reason(harness, transport, methods, advertised),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn handoff_request_refusal_rules() {
+        for (ready, target, empty, key, expected) in [
+            (true, true, false, true, None),
+            (false, true, false, true, Some("mutation_not_ready")),
+            (true, false, false, true, Some("target_mismatch")),
+            (true, true, true, true, Some("empty_payload")),
+            (true, true, false, false, Some("invalid_request_key")),
+        ] {
+            assert_eq!(handoff_request_refusal(ready, target, empty, key), expected);
+        }
+    }
 
     #[test]
     fn accepts_actual_codex_to_session_terminal_projection_without_synthetic_true_flag() {

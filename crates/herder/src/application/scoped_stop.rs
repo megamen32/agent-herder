@@ -76,6 +76,10 @@ pub trait BoundedNativeHandoff {
         false
     }
 
+    fn attachment_refusal_reason(&self) -> Option<&'static str> {
+        (!self.supports_attachments()).then_some("adapter_does_not_support_attachments")
+    }
+
     fn requires_attachment_caption(&self) -> bool {
         false
     }
@@ -105,8 +109,8 @@ pub trait BoundedNativeHandoff {
         if payload.attachments().is_empty() {
             return Ok(());
         }
-        if !self.supports_attachments() {
-            return Err(GateError::AttachmentsUnsupported);
+        if let Some(reason) = self.attachment_refusal_reason() {
+            return Err(GateError::AttachmentsUnsupported(reason));
         }
         if self.requires_attachment_caption()
             && !crate::domain::attachment::has_browser_caption(payload.text)
@@ -139,6 +143,10 @@ pub trait BoundedNativeHandoff {
         self.submit_bounded(plan, payload.text, key)
     }
 }
+
+#[cfg(test)]
+#[path = "scoped_stop/attachment_handoff_tests.rs"]
+mod attachment_handoff_tests;
 
 /// An exact, bounded interrupt for the known native turn. Failure, including a
 /// timeout or lost reply, is UNKNOWN and never confirms cancellation.
@@ -263,7 +271,7 @@ pub enum GateError {
     Busy,
     Invalid,
     InvalidAttachments(&'static str),
-    AttachmentsUnsupported,
+    AttachmentsUnsupported(&'static str),
     SettingsUnsupported,
     IdempotencyConflict,
     Store,
@@ -1032,7 +1040,9 @@ impl ScopedAuthority {
                 return Err(GateError::Store);
             }
             tx.commit().map_err(|_| GateError::Store)?;
-            return Ok(DurableDispatch::DefinitelyNotSent);
+            return Ok(DurableDispatch::DefinitelyNotSent(
+                crate::error::safe_refusal_reason(reason),
+            ));
         }
         if let Err(SubmitError::BrowserOutcomeUnknown(diagnostic)) = &outcome {
             let raw = serde_json::json!({"browser_diagnostic": diagnostic}).to_string();

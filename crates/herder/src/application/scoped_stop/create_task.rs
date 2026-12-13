@@ -262,11 +262,18 @@ impl ScopedAuthority {
             CreatePromptOutcome::CreatePending | CreatePromptOutcome::CreateQueued => {
                 ("working", None, None, None)
             }
-            CreatePromptOutcome::CreateQueueFailed { code, effect } => (
+            CreatePromptOutcome::CreateQueueFailed {
+                code,
+                effect,
+                reason,
+            } => (
                 "completed",
                 None,
                 None,
-                Some(result(json!({"code":code,"effect":effect}), true)?),
+                Some(result(
+                    json!({"code":code,"effect":effect,"reason":reason}),
+                    true,
+                )?),
             ),
             CreatePromptOutcome::CreateUnknown => (
                 "completed",
@@ -329,14 +336,14 @@ impl ScopedAuthority {
                     )?),
                 )
             }
-            CreatePromptOutcome::DeliveryDefinitelyNotSent { session } => {
+            CreatePromptOutcome::DeliveryDefinitelyNotSent { session, reason } => {
                 let s = session.0;
                 (
                     "completed",
                     Some(s.clone()),
                     None,
                     Some(result(
-                        json!({"create":{"effect":"confirmed","session_ref":s},"prompt":{"code":"adapter_refused","effect":"none","retry":"forbidden"}}),
+                        json!({"create":{"effect":"confirmed","session_ref":s},"prompt":{"code":"adapter_refused","reason":reason,"effect":"none","retry":"forbidden"}}),
                         true,
                     )?),
                 )

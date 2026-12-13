@@ -1209,7 +1209,9 @@ mod tests {
             Some(GateError::Unavailable),
             Some(GateError::Invalid),
             Some(GateError::InvalidAttachments("invalid")),
-            Some(GateError::AttachmentsUnsupported),
+            Some(GateError::AttachmentsUnsupported(
+                "adapter_does_not_support_attachments",
+            )),
             Some(GateError::SettingsUnsupported),
             Some(GateError::IdempotencyConflict),
             Some(GateError::Store),

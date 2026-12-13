@@ -322,6 +322,9 @@ impl<C: BoundedNativeHandoff> BoundedNativeHandoff for KeyBoundHandoff<'_, C> {
     fn supports_attachments(&self) -> bool {
         self.inner.supports_attachments()
     }
+    fn attachment_refusal_reason(&self) -> Option<&'static str> {
+        self.inner.attachment_refusal_reason()
+    }
     fn requires_attachment_caption(&self) -> bool {
         self.inner.requires_attachment_caption()
     }
@@ -829,7 +832,7 @@ where
                     None => Ok(match result {
                         Err(crate::application::target::TargetError::Busy) => "busy",
                         Err(crate::application::target::TargetError::Store) => "unknown",
-                        Ok(crate::application::reconcile::DurableDispatch::DefinitelyNotSent) => {
+                        Ok(crate::application::reconcile::DurableDispatch::DefinitelyNotSent(_)) => {
                             "refused:not_sent"
                         }
                         Err(error) => {
@@ -879,9 +882,11 @@ where
                 Ok(Err(GateError::SettingsUnsupported)) => Some(CallToolResult::structured_error(
                     json!({"code":"turn_settings_unsupported","effect":"none"}),
                 )),
-                Ok(Err(GateError::AttachmentsUnsupported)) => Some(
-                    CallToolResult::structured_error(json!(Diagnostic::attachments_unsupported())),
-                ),
+                Ok(Err(GateError::AttachmentsUnsupported(reason))) => {
+                    Some(CallToolResult::structured_error(json!(
+                        Diagnostic::attachments_unsupported(reason)
+                    )))
+                }
                 // The operation may already have reached the native adapter.
                 // Name the durable receipt so the caller reconciles instead of
                 // resubmitting a message that may already be delivered.
@@ -926,7 +931,7 @@ fn refusal_reason(error: &crate::application::target::TargetError) -> &'static s
                 _ => "refused:session_not_ready",
             }
         }
-        E::AttachmentsUnsupported => "refused:attachments_unsupported",
+        E::AttachmentsUnsupported(_) => "refused:attachments_unsupported",
         E::InvalidAttachments(_) => "refused:invalid_attachments",
         E::Conflict => "refused:conflict",
         E::Busy => "refused:busy",

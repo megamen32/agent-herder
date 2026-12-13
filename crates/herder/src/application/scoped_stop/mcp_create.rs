@@ -29,6 +29,7 @@ fn input_error(
 ) -> CallToolResult {
     let diagnostic = crate::error::Diagnostic {
         code,
+        reason: None,
         field: Some(field),
         received: Some(issue),
         expected: Some(vec![expected]),
@@ -581,6 +582,7 @@ where
                         return record(CreatePromptOutcome::CreateQueueFailed {
                             code: "clock_unavailable",
                             effect: "none",
+                            reason: None,
                         });
                     }
                     Err(_) => return Err(GateError::Unavailable),
@@ -612,6 +614,7 @@ where
                     return record(CreatePromptOutcome::CreateQueueFailed {
                         code,
                         effect: "none",
+                        reason: None,
                     });
                 }
                 let runtime = tokio::runtime::Builder::new_current_thread()
@@ -646,15 +649,25 @@ where
                 )) {
                     Ok(outcome) => outcome,
                     Err(error) if queued => {
-                        let (code, effect) = match error {
-                            GateError::InvalidAttachments(_) => ("invalid_attachments", "none"),
-                            GateError::SettingsUnsupported => ("turn_settings_unsupported", "none"),
-                            GateError::AttachmentsUnsupported => {
-                                ("attachments_unsupported", "none")
+                        let (code, effect, reason) = match error {
+                            GateError::InvalidAttachments(reason) => {
+                                ("invalid_attachments", "none", Some(reason))
                             }
-                            _ => ("create_outcome_unknown", "unknown"),
+                            GateError::SettingsUnsupported => (
+                                "turn_settings_unsupported",
+                                "none",
+                                Some("turn_settings_unsupported"),
+                            ),
+                            GateError::AttachmentsUnsupported(reason) => {
+                                ("attachments_unsupported", "none", Some(reason))
+                            }
+                            _ => ("create_outcome_unknown", "unknown", None),
                         };
-                        return record(CreatePromptOutcome::CreateQueueFailed { code, effect });
+                        return record(CreatePromptOutcome::CreateQueueFailed {
+                            code,
+                            effect,
+                            reason,
+                        });
                     }
                     Err(error) => return Err(error),
                 };
@@ -723,9 +736,11 @@ where
                 Ok(Err(GateError::SettingsUnsupported)) => Some(CallToolResult::structured_error(
                     json!({"code":"turn_settings_unsupported","effect":"none"}),
                 )),
-                Ok(Err(GateError::AttachmentsUnsupported)) => Some(
-                    CallToolResult::structured_error(json!(Diagnostic::attachments_unsupported())),
-                ),
+                Ok(Err(GateError::AttachmentsUnsupported(reason))) => {
+                    Some(CallToolResult::structured_error(json!(
+                        Diagnostic::attachments_unsupported(reason)
+                    )))
+                }
                 Ok(Err(GateError::IdempotencyConflict)) => Some(CallToolResult::structured_error(
                     json!({"code":"idempotency_conflict","effect":"none","retry":"forbidden"}),
                 )),
