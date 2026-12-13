@@ -129,7 +129,7 @@ async fn panel(production: bool) {
         .inspect(|s| eprintln!("{s}"))
         .find(|s| s.starts_with("herder-http: listening on "))
         .expect("fixture did not start");
-    let drain = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         for line in logs {
             eprintln!("{line}");
         }
@@ -195,8 +195,6 @@ async fn panel(production: bool) {
         );
         assert!(herder::cli::launcher::claim_panel(&state, None).is_ok());
         task.abort();
-        drop(server);
-        drain.join().unwrap();
         return;
     }
     let models = reqwest::get(format!("http://{addr}/api/models?harness=chatgpt"))
@@ -207,6 +205,4 @@ async fn panel(production: bool) {
         let models: serde_json::Value = models.json().await.unwrap();
         assert!(models["models"].is_array());
     }
-    drop(server);
-    drain.join().unwrap();
 }
