@@ -14,6 +14,10 @@ export function controlMethods(adapter: ControlPort, capabilities: { cancelTurn?
 
 export function controlRequest(method: ControlMethod, params: Record<string, unknown>, allowedModels?: readonly string[]): Request {
   if (method === "listActiveSessions") return { method, args: [] };
+  if (method === "respondPermission" && params.sessionId !== undefined) {
+    if (params.id !== undefined && params.sessionId !== params.id) throw new AhapReadError(-32602, "conflicting session IDs");
+    params = { ...params, id: params.sessionId };
+  }
   if (!validSessionId(params.id)) throw new AhapReadError(-32602, "valid session id required");
   if (method === "stopTurn") return { method: "cancelTurn", args: [params.id] };
   if (method === "getPermissionState") return { method, args: [params.id] };

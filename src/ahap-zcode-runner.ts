@@ -1,5 +1,7 @@
 import { writeAhapFrame, AHAP_MAX_FRAME_BYTES, legacyReadMethods, legacyRead, AhapReadError, adapterFailureContext, type LegacyReadPort } from "./ahap-legacy-read.js";
 import { createInterface } from "node:readline";
+import { connectionLines, extraMutation, extraSurface, type ExtraPort } from "./ahap-surface.js";
+import { controlMethods, controlRequest, runControl, type ControlPort } from "./ahap-control.js";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -25,7 +27,7 @@ const MAX_FRAME_BYTES = 4 * 1024 * 1024;
  * native protocol and deliberately exposes only the bounded create, Queue and
  * exact read methods needed by the new core. */
 export async function serveZcodeAhap(
-  adapter: ZcodeAhapPort,
+  adapter: ZcodeAhapPort & ExtraPort & ControlPort,
   input: Readable = process.stdin,
   output: Writable = process.stdout,
 ): Promise<void> {
@@ -38,7 +40,9 @@ export async function serveZcodeAhap(
   const error = (id: RpcId | null, code: number, message: string, data?: unknown) =>
     write({ jsonrpc: "2.0", id, error: { code, message, ...(data === undefined ? {} : { data }) } });
 
-  for await (const line of lines) {
+  const extra = extraSurface(adapter, "zcode", output);
+  const controls = controlMethods(adapter, adapter.controlCapabilities ?? {});
+  for await (const line of connectionLines(lines, extra.close)) {
     if (!line.trim() || stopped) continue;
     if (Buffer.byteLength(line, "utf8") + 1 > AHAP_MAX_FRAME_BYTES) {
       error(null, -32600, "request exceeds AHAP frame limit");
@@ -69,7 +73,8 @@ export async function serveZcodeAhap(
         capabilities: { deliveryModes: ["queue", "sync", "steer"],
           nativeAutomaticContinuation: coldQueueSupported() ? ZCODE_COLD_CONTINUATION : "unsupported-no-idle-admission-v1",
           methods: [...new Set([...METHODS, ...legacyReadMethods(adapter), ...(typeof adapter.archiveSession === "function" ? ["archiveSession"] : []),
-            ...(coldQueueSupported() ? ["getQueuedContinuationState"] : [])])], controlCapabilities: CONTROL_CAPABILITIES },
+            ...controls, ...extra.methods, ...(coldQueueSupported() ? ["getQueuedContinuationState"] : [])])],
+          controlCapabilities: { ...CONTROL_CAPABILITIES, ...extra.capabilities, cancelTurn: controls.includes("stopTurn"), modelSwitch: controls.includes("changeModel") } },
       } });
       continue;
     }
@@ -138,17 +143,18 @@ export async function serveZcodeAhap(
           }
           result = await adapter.getSessionMessages(params.id, params.limit as number | undefined);
           break;
-        default:
-          error(id, -32601, "method not implemented");
-          continue;
+        case "stopTurn": case "respondPermission": case "getPermissionState": case "changeModel": case "listActiveSessions":
+          if (!controls.includes(request.method)) { error(id, -32601, "method not implemented"); continue; }
+          result = await runControl(adapter, controlRequest(request.method, params)); break;
+        default: result = await extra.call(request.method, params);
       }
       write({ jsonrpc: "2.0", id, result: result ?? null });
     } catch (cause) {
       if (cause instanceof AhapReadError) {
-        error(id, cause.code, cause.message, cause.code === -32001 ? adapterFailureContext(request.method, request.method === "sendMessage" || request.method === "createSession" || request.method === "archiveSession") : undefined);
+        error(id, cause.code, cause.message, cause.code === -32001 ? adapterFailureContext(request.method, extraMutation(request.method)) : undefined);
         continue;
       }
-      const mutation = request.method === "createSession" || request.method === "sendMessage" || request.method === "archiveSession";
+      const mutation = extraMutation(request.method);
       error(id, -32000, "ZCode adapter call failed", { ...adapterFailureContext(request.method, mutation),
         ...(!mutation && cause instanceof ZcodeTranscriptReadError ? { diagnostic: cause.diagnostic } : {}) });
     }

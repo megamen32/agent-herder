@@ -4,6 +4,29 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn exact_protocol_coverage() {
+        let spec = include_str!("../../../../../docs/external-adapter-protocol.md");
+        let rows = spec.split_once("## Methods (HarnessAdapter)").unwrap().1;
+        let mut expected: Vec<_> = rows
+            .split_once("## Events")
+            .unwrap()
+            .0
+            .lines()
+            .filter_map(|line| line.strip_prefix("| `")?.split_once('`').map(|p| p.0))
+            .collect();
+        let mut actual: Vec<_> = METHODS.iter().map(|&(_, rpc)| rpc).collect();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert!(!expected.is_empty());
+        assert_eq!(actual, expected);
+        assert_eq!(actual.iter().collect::<HashSet<_>>().len(), actual.len());
+        for &(tool, rpc) in METHODS {
+            assert_eq!(method(tool), Some(rpc));
+            assert_eq!(tool_names(&[rpc.into()]), ["ahap_list_adapters", tool]);
+        }
+    }
+
+    #[test]
     fn config_validation() {
         assert!(parse_config(r#"{"adapters":[]}"#).is_ok());
         assert!(parse_config(r#"{"adapters":[{"instance_id":"a","harness":"h","executable":"relative","cwd":"/"}]}"#).is_err());
@@ -104,6 +127,67 @@ pub fn parse_config(input: &str) -> Result<Config, String> {
 }
 
 const METHODS: &[(&str, &str)] = &[
+    ("ahap_init", "init"),
+    ("ahap_is_ready", "isReady"),
+    ("ahap_get_execution_profile", "getExecutionProfile"),
+    ("ahap_read_completion_state", "readCompletionState"),
+    ("ahap_validate_turn_model", "validateTurnModel"),
+    (
+        "ahap_get_session_snapshot_receipt",
+        "getSessionSnapshotReceipt",
+    ),
+    ("ahap_find_named_sessions", "findNamedSessions"),
+    (
+        "ahap_get_native_workspace_directory",
+        "getNativeWorkspaceDirectory",
+    ),
+    ("ahap_get_parent", "getParent"),
+    ("ahap_list_children", "listChildren"),
+    (
+        "ahap_get_coordination_active_turn_id",
+        "getCoordinationActiveTurnId",
+    ),
+    (
+        "ahap_get_coordination_message_admission",
+        "getCoordinationMessageAdmission",
+    ),
+    ("ahap_get_message_admission", "getMessageAdmission"),
+    ("ahap_get_session_settings", "getSessionSettings"),
+    ("ahap_get_service_tier", "getServiceTier"),
+    ("ahap_get_transcript", "getTranscript"),
+    ("ahap_get_raw_transcript", "getRawTranscript"),
+    ("ahap_get_codex_history_page", "getCodexHistoryPage"),
+    ("ahap_get_session_messages_page", "getSessionMessagesPage"),
+    ("ahap_get_first_user_message", "getFirstUserMessage"),
+    ("ahap_get_native_message_linkage", "getNativeMessageLinkage"),
+    ("ahap_read_model_catalog", "readModelCatalog"),
+    ("ahap_invalidate_history", "invalidateHistory"),
+    ("ahap_rename_session", "renameSession"),
+    ("ahap_send_active_message", "sendActiveMessage"),
+    ("ahap_stop_session", "stopSession"),
+    ("ahap_cancel_turn", "cancelTurn"),
+    ("ahap_detach", "detach"),
+    ("ahap_terminate", "terminate"),
+    ("ahap_archive_session", "archiveSession"),
+    ("ahap_unarchive_session", "unarchiveSession"),
+    ("ahap_compact_session", "compactSession"),
+    ("ahap_recover", "recover"),
+    ("ahap_fork_session", "forkSession"),
+    ("ahap_resume_session", "resumeSession"),
+    ("ahap_set_permissions", "setPermissions"),
+    ("ahap_set_service_tier", "setServiceTier"),
+    ("ahap_set_session_pinned", "setSessionPinned"),
+    ("ahap_subscribe_events", "subscribeEvents"),
+    ("ahap_poll_events", "pollEvents"),
+    ("ahap_list_projects", "listProjects"),
+    (
+        "ahap_create_session_with_options",
+        "createSessionWithOptions",
+    ),
+    (
+        "ahap_get_queued_continuation_state",
+        "getQueuedContinuationState",
+    ),
     ("ahap_list_sessions", "listSessions"),
     ("ahap_get_session", "getSession"),
     ("ahap_get_messages", "getSessionMessages"),

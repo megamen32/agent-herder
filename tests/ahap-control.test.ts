@@ -51,6 +51,8 @@ describe("AHAP controls", () => {
     expect(controlMethods({}, {})).toEqual([]);
   });
   it("validates and maps arguments without losing remember", () => {
+    expect(controlRequest("respondPermission", { sessionId: "s", permissionId: "p", response: "deny" }).args).toEqual(["s", "p", "deny", undefined]);
+    expect(() => controlRequest("respondPermission", { id: "s", sessionId: "t", permissionId: "p", response: "allow" })).toThrow();
     expect(controlRequest("respondPermission", { id: "s", permissionId: "p", response: "allow", remember: true })).toEqual({ method: "respondPermission", args: ["s", "p", "allow", true] });
     expect(controlRequest("listActiveSessions", {})).toEqual({ method: "listActiveSessions", args: [] });
     expect(() => controlRequest("changeModel", { id: "s", model: "" })).toThrow();

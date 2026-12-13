@@ -1,5 +1,6 @@
 import { writeAhapFrame, AHAP_MAX_FRAME_BYTES, legacyReadMethods, legacyRead, AhapReadError, adapterFailureContext, type LegacyReadPort } from "./ahap-legacy-read.js";
-import { controlMethods, controlMutation, controlRequest, runControl, type ControlPort } from "./ahap-control.js";
+import { controlMethods, controlRequest, runControl, type ControlPort } from "./ahap-control.js";
+import { connectionLines, extraMutation, extraSurface, type ExtraPort } from "./ahap-surface.js";
 import { createInterface } from "node:readline";
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -12,7 +13,7 @@ import type {
   SendMessageResult,
 } from "./types/index.js";
 
-type OpenCodePort = Pick<OpenCodeAdapter,
+type OpenCodePort = ExtraPort & Pick<OpenCodeAdapter,
   "init" | "createSession" | "sendMessage" | "getSession" | "getSessionMessages"> & Partial<Pick<OpenCodeAdapter, "archiveSession" | "resumeSession" | "recover" | "controlCapabilities">> & LegacyReadPort & ControlPort;
 
 type RpcId = string | number;
@@ -46,7 +47,8 @@ export async function serveOpenCodeAhap(
   const error = (id: RpcId | null, code: number, message: string, data?: unknown) =>
     write({ jsonrpc: "2.0", id, error: { code, message, ...(data === undefined ? {} : { data }) } });
 
-  for await (const line of lines) {
+  const extra = extraSurface(adapter, family, output, instanceModel);
+  for await (const line of connectionLines(lines, extra.close)) {
     if (!line.trim() || stopped) continue;
     if (Buffer.byteLength(line, "utf8") + 1 > AHAP_MAX_FRAME_BYTES) { error(null, -32600, "Request exceeds 4 MiB AHAP frame limit; reduce input size"); continue; }
     let request: RpcRequest;
@@ -85,6 +87,7 @@ export async function serveOpenCodeAhap(
             ...METHODS,
             ...legacyReadMethods(adapter),
             ...controls,
+            ...extra.methods,
             ...(family === "v2" && typeof adapter.archiveSession === "function" ? ["archiveSession"] : []),
             ...(canResume ? ["resumeSession"] : []),
             ...(canRecover ? ["recover"] : []),
@@ -97,7 +100,7 @@ export async function serveOpenCodeAhap(
             // the user prompt hook and leaving a concurrent turn uninterrupted.
             nativeAutomaticContinuation: "synthetic-queue-v1",
           } : {}),
-          controlCapabilities: { ...CONTROL_CAPABILITIES, resume: canResume, recover: canRecover, cancelTurn: controls.includes("stopTurn"), modelSwitch: controls.includes("changeModel") },
+          controlCapabilities: { ...CONTROL_CAPABILITIES, ...extra.capabilities, resume: canResume, recover: canRecover, cancelTurn: controls.includes("stopTurn"), modelSwitch: controls.includes("changeModel") },
         },
       } });
       continue;
@@ -223,16 +226,15 @@ export async function serveOpenCodeAhap(
           break;
         }
         default:
-          error(id, -32601, "method not implemented");
-          continue;
+          result = await extra.call(request.method, params);
       }
       write({ jsonrpc: "2.0", id, result: result ?? null });
     } catch (cause) {
       if (cause instanceof AhapReadError) {
-        error(id, cause.code, cause.message, cause.code === -32001 ? adapterFailureContext(request.method, request.method === "sendMessage" || request.method === "createSession") : undefined);
+        error(id, cause.code, cause.message, cause.code === -32001 ? adapterFailureContext(request.method, extraMutation(request.method)) : undefined);
         continue;
       }
-      const mutation = request.method === "createSession" || request.method === "sendMessage" || request.method === "archiveSession" || controlMutation(request.method);
+      const mutation = extraMutation(request.method);
       error(id, -32000, "OpenCode adapter call failed", adapterFailureContext(request.method, mutation));
     }
   }

@@ -28,7 +28,7 @@ but the protocol is general: any language can implement it.
 {"jsonrpc":"2.0","id":"req_1","method":"listSessions","params":{"options":{}}}
 
 // Response (adapter -> supervisor)
-{"jsonrpc":"2.0","id":"req_1","result":{"sessions":[...]}}
+{"jsonrpc":"2.0","id":"req_1","result":[...]}
 
 // Error response
 {"jsonrpc":"2.0","id":"req_1","error":{"code":-32603,"message":"not implemented"}}
@@ -56,37 +56,97 @@ but the protocol is general: any language can implement it.
 5. On supervisor shutdown, it sends `shutdown` and waits up to 5 s before
    SIGTERM.
 
-## Methods (subset of HarnessAdapter)
+## Methods (HarnessAdapter)
 
-The full method list mirrors `HarnessAdapter` in `src/types/common.ts`.
-Each method that the adapter implements takes the same JSON shape as the
-TS interface. Methods the adapter does NOT implement simply never appear
-in `initialize.result.capabilities`, and the supervisor returns the same
-"not supported" error as for any in-process adapter that lacks them.
+`initialize({ahapVersion:"0.1",harness}) → {harness,name,capabilities:{methods:string[],…}}`
+and `shutdown({}) → null` are mandatory connection messages, once per process,
+owned by the supervisor, not callable adapter tools. `init` runs once before use.
+Only advertise usable operations in `methods`. Required (R) means required by
+the TS interface; optional (O) includes extensions. A partial driver must omit
+unsupported methods, even required TS stubs, and reject them with -32601.
+Metadata properties are not RPCs. Parameter lists denote **objects**; omitted
+types are strings, `?` means optional on input, nullable on output. `id` is the
+exact native session ID (also for TS `sessionId`). Named DTOs refer to
+`src/types/common.ts`. For legacy `respondPermission` callers `sessionId` is
+accepted as an alias of `id`; conflicting IDs are invalid. Proxies must never
+substitute session keys from other instances. Promises unwrap, void becomes null.
+AbortSignal and callbacks are local resources, never JSON. `read` is observational; `once`
+is a non-idempotent mutation: submit once, never replay on timeout, disconnect
+or unknown outcome. Preserve inputId for reconciliation, not automatic retry.
+`local` is idempotent registration or initialization per connection.
 
-| Method | Direction | Notes |
-|---|---|---|
-| `initialize` | req | First call. Returns capabilities + harness + name. |
-| `init` | req | Optional. Called once after `initialize`. |
-| `listSessions` | req | Returns `AgentSession[]`. |
-| `listActiveSessions` | req | Optional. |
-| `getSession` | req | `(id) => AgentSession \| null`. |
-| `findNamedSessions` | req | Optional. |
-| `getSessionMessages` | req | `(id, limit?) => SessionMessageView[] \| null`. |
-| `sendMessage` | req | `(id, options) => SendMessageResult`. |
-| `sendActiveMessage` | req | Optional. |
-| `stopTurn` | req | Optional. `(id) => ControlResult`. |
-| `createSession` | req | Optional. |
-| `renameSession` | req | Optional. |
-| `setPermissions` | req | Optional. |
-| `respondPermission` | req | Optional. |
-| `getPermissionState` | req | Optional. |
-| `listModels` | req | Optional. |
-| `changeModel` | req | Optional. |
-| `subscribeEvents` | req | Bidirectional: the call itself is a notification
-   registration. Adapter starts emitting `event` notifications afterwards.
-   Unsubscribe happens on `shutdown`. |
-| `shutdown` | req | Clean exit. Adapter should `process.exit(0)`. |
+| Method | Params | Result | TS | Semantics |
+|---|---|---|---|---|
+| `init` | — | null | R | local |
+| `isReady` | — | boolean | O | read |
+| `getExecutionProfile` | — | string dictionary | O | read |
+| `readCompletionState` | id | CodexTurnState? | O | read |
+| `validateTurnModel` | model | null | O | read |
+| `listSessions` | options?:ListSessionsOptions | AgentSession[] | R | read |
+| `listActiveSessions` | — | AgentSession[] | O | read |
+| `getSessionSnapshotReceipt` | — | SessionSnapshotReceipt | O | read |
+| `findNamedSessions` | name, cwd | AgentSession[] | O | read |
+| `getSession` | id, options?:{includeMetrics?:boolean} | AgentSession? | R | read |
+| `getNativeWorkspaceDirectory` | id | {hostId,harness,sessionId,cwd}? | O | read |
+| `getParent` | id | AgentSession? | O | read |
+| `listChildren` | id | AgentSession[] | O | read |
+| `getCoordinationActiveTurnId` | id | string? | O | read |
+| `getCoordinationMessageAdmission` | id, inputId | MessageAdmissionResult | O | read |
+| `getMessageAdmission` | id, inputId, cwd? | MessageAdmissionResult | O | read |
+| `getPermissionState` | id | HarnessPermissionState? | O | read |
+| `getSessionSettings` | id | NativeSessionSettings | O | read |
+| `getServiceTier` | id | SessionServiceTierState | O | read |
+| `getTranscript` | id | string? | O | read |
+| `getRawTranscript` | id | {bytes_base64,complete:boolean,source,timestampCoverage,limitations?}? | O | read |
+| `getCodexHistoryPage` | id, limit:number, cursor? | CodexHistoryPage? | O | read |
+| `getSessionMessages` | id, limit?:number | SessionMessageView[]? | O | read |
+| `getSessionMessagesPage` | id, limit?:number | SessionMessageHistoryPage? | O | read |
+| `getFirstUserMessage` | id | SessionMessageView? | O | read |
+| `getNativeMessageLinkage` | id | {latestUserId?,finalAssistantId?,finalAssistantNativeParentMessageId?}? | O | read |
+| `readModelCatalog` | forceRefresh?:boolean | ModelObservation | O | read |
+| `listModels` | — | string[] | O | read |
+| `invalidateHistory` | id | null | O | once |
+| `createSession` | options:CreateSessionOptions | AgentSession | O | once |
+| `renameSession` | id, options:{title} | SessionRenameOutcome | O | once |
+| `sendMessage` | id, options:SendMessageOptions | SendMessageResult | R | once |
+| `sendActiveMessage` | id, options:SendMessageOptions | ControlResult | O | once |
+| `stopSession` | id, inputId? | ControlResult | R | once |
+| `cancelTurn` | id, inputId? | ControlResult | O | once |
+| `stopTurn` | id | ControlResult (turn cancellation alias) | O | once |
+| `detach` | id | ControlResult | O | once |
+| `terminate` | id | ControlResult | O | once |
+| `archiveSession` | id | ControlResult | O | once |
+| `unarchiveSession` | id | ControlResult | O | once |
+| `compactSession` | id, options:CompactSessionOptions | ControlResult | O | once |
+| `recover` | id, message? | ControlResult | O | once |
+| `forkSession` | id, message? | ControlResult | O | once |
+| `resumeSession` | id | {ok:boolean,error?,notSubmitted?:boolean,nonRetryable?:boolean,admitted?:boolean,quotaBlock?} | O | once |
+| `respondPermission` | id, permissionId, response:allow/deny, remember?:boolean | {ok:boolean,error?} | R | once |
+| `setPermissions` | id, options:SetPermissionsOptions | {ok:boolean,error?} | R | once |
+| `setServiceTier` | id, tier:normal/fast | SessionServiceTierResult | O | once |
+| `changeModel` | id, model | ControlResult | O | once |
+| `setSessionPinned` | id, pinned:boolean | ControlResult | O | once |
+| `subscribeEvents` | — | null | O | local |
+| `pollEvents` | — | {events:HarnessEvent[],dropped:number} | O | once |
+| `listProjects` | — | project array | O | read |
+| `createSessionWithOptions` | options:CreateSessionOptions | AgentSession | O | once |
+| `getQueuedContinuationState` | id | AgentSession? | O | read |
+
+`pollEvents` is a pull extension for supervisors without a notification sink.
+Subscribe first, then drain the bounded connection queue; `dropped` counts
+lost events since the last drain. Re-subscribing does not add another listener.
+Direct clients use notifications instead. `herder_ahap_mcp` sets
+`AHAP_EVENT_DELIVERY=poll`: queue events instead of writing unsolicited
+notifications. A polling adapter should advertise both methods. The TS
+runners retain the newest 64 events up to 48 KiB each in this mode.
+Shutdown/EOF releases the listener. `sendActiveMessage` requires a stable
+`options.inputId` and a message; queue/start are not active-turn modes.
+The TS active-turn route accepts optional `queue:false`, `steer:true`,
+`activeTurnOnly:true`, model, task settings and `origin:"automation"` where
+supported. It rejects internal delivery claims, attachments and human bypass
+fields. OpenCode automation must use the existing synthetic queue instead.
+Claude SDK's legacy `cancelTurn` additionally requires `inputMessageId` (UUID)
+and returns `{sessionId,inputMessageId,cancelled}`; it is not `stopTurn`.
 
 ## Events (notifications)
 
@@ -103,15 +163,16 @@ listener (supervisor, permission-control notice-bridge, UI event bus).
 | `turn.completed` | A model turn finished. |
 | `turn.failed` | A model turn failed. |
 | `message.updated` | A message was appended or edited. |
-| `permission.requested` | The harness is asking the user to allow an
-   action. |
+| `permission.requested` | The harness is asking the user to allow an action. |
 | `permission.resolved` | A permission request was answered. |
 | `model.changed` | The chat's model was changed. |
 | `process.connected` | Adapter successfully connected to its backend. |
 | `process.disconnected` | Adapter lost its backend. |
 
-Every notification carries `params.harness`, `params.sessionId?`,
-`params.at?`, and an optional `params.data` object.
+Notifications carry `params: HarnessEvent` with required `kind` and `harness`,
+optional strings `sessionId`, `at`, `nativeType`, `messageId`, `permissionId`,
+optional `status: AgentStatus`, `completionState: CodexTurnState` and optional
+`data` object. There is no request id or acknowledgement.
 
 ## Error codes
 
@@ -168,7 +229,7 @@ claude; minimax-code keeps its dedicated Phase A port). It advertises only
 routed to it keeps control and delivery on its builtin adapter surface until
 the Go port implements them.
 
-## Runtime split semantics (how the supervisor wires an external adapter)
+## Legacy TypeScript split semantics (not the AHAP MCP bridge)
 
 Two wiring points apply the same split:
 

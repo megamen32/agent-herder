@@ -1,5 +1,6 @@
 import { writeAhapFrame, AHAP_MAX_FRAME_BYTES, legacyReadMethods, legacyRead, AhapReadError, adapterFailureContext, type LegacyReadPort } from "./ahap-legacy-read.js";
-import { controlMethods, controlMutation, controlRequest, runControl, type ControlPort } from "./ahap-control.js";
+import { controlMethods, controlRequest, runControl, type ControlPort } from "./ahap-control.js";
+import { connectionLines, extraMutation, extraSurface, sessionReadArgs, type ExtraPort } from "./ahap-surface.js";
 import { realpath, stat } from "node:fs/promises";
 import { efforts } from "./effort-tier-policy.js";
 import { createInterface } from "node:readline";
@@ -28,7 +29,7 @@ const QUOTA_DENIAL_REASONS = new Set([
 /** AHAP v0.1 facade over the existing CI/legacy CodexAppServerAdapter. It owns no
  * native protocol; delivery and receipts remain owned by the legacy adapter. */
 export async function serveCodexAhap(
-  adapter: CodexAhapPort,
+  adapter: CodexAhapPort & ExtraPort,
   input: Readable = process.stdin,
   output: Writable = process.stdout,
   instanceModel?: string,
@@ -48,7 +49,8 @@ export async function serveCodexAhap(
   const error = (id: RpcId | null, code: number, message: string, data?: unknown) =>
     write({ jsonrpc: "2.0", id, error: { code, message, ...(data === undefined ? {} : { data }) } });
 
-  for await (const line of lines) {
+  const extra = extraSurface(adapter, "codex", output, instanceModel, allowedModels);
+  for await (const line of connectionLines(lines, extra.close)) {
     if (!line.trim() || stopped) continue;
     if (Buffer.byteLength(line, "utf8") + 1 > AHAP_MAX_FRAME_BYTES) {
       error(null, -32600, "request exceeds AHAP frame limit");
@@ -76,8 +78,8 @@ export async function serveCodexAhap(
       initialized = true;
       write({ jsonrpc: "2.0", id, result: {
         harness: "codex", name: "Codex legacy adapter via AHAP",
-        capabilities: { deliveryModes: ["queue", "sync", "steer"], methods: [...new Set([...METHODS, ...legacyReadMethods(adapter), ...controls, ...(typeof adapter.archiveSession === "function" ? ["archiveSession"] : [])])],
-          controlCapabilities: { ...CONTROL_CAPABILITIES, cancelTurn: controls.includes("stopTurn"), modelSwitch: controls.includes("changeModel") } },
+        capabilities: { deliveryModes: ["queue", "sync", "steer"], methods: [...new Set([...METHODS, ...legacyReadMethods(adapter), ...controls, ...extra.methods, ...(typeof adapter.archiveSession === "function" ? ["archiveSession"] : [])])],
+          controlCapabilities: { ...CONTROL_CAPABILITIES, ...extra.capabilities, cancelTurn: controls.includes("stopTurn"), modelSwitch: controls.includes("changeModel") } },
       } });
       continue;
     }
@@ -160,7 +162,7 @@ export async function serveCodexAhap(
           break;
         case "getSession":
           if (!validSessionId(params.id)) { error(id, -32602, "getSession requires a valid session id"); continue; }
-          result = await adapter.getSession(params.id);
+          result = await adapter.getSession(...sessionReadArgs(params));
           break;
         case "getSessionMessages":
           if (!validSessionId(params.id) || (params.limit !== undefined
@@ -171,8 +173,7 @@ export async function serveCodexAhap(
           result = await adapter.getSessionMessages(params.id, params.limit as number | undefined);
           break;
         default:
-          error(id, -32601, "method not implemented");
-          continue;
+          result = await extra.call(request.method, params);
       }
       write({ jsonrpc: "2.0", id, result: result ?? null });
     } catch (cause) {
@@ -187,10 +188,10 @@ export async function serveCodexAhap(
         continue;
       }
       if (cause instanceof AhapReadError) {
-        error(id, cause.code, cause.message, cause.code === -32001 ? adapterFailureContext(request.method, request.method === "sendMessage" || request.method === "createSession") : undefined);
+        error(id, cause.code, cause.message, cause.code === -32001 ? adapterFailureContext(request.method, extraMutation(request.method)) : undefined);
         continue;
       }
-      const mutation = request.method === "createSessionWithOptions" || request.method === "createSession" || request.method === "sendMessage" || request.method === "archiveSession" || controlMutation(request.method);
+      const mutation = extraMutation(request.method);
       error(id, -32000, "Codex adapter call failed", adapterFailureContext(request.method, mutation));
     }
   }
