@@ -44,11 +44,7 @@ pub(super) fn native_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-fn check_id(id: &str) -> Result<(), ChatGptReadError> {
-    native_id(id)
-        .then_some(())
-        .ok_or(ChatGptReadError::InvalidResponse)
-}
+use super::read_error::{baseline_error, check_id, upload_refusal_is_before_send};
 
 fn upload_descriptors(files: &[BrowserAttachment]) -> Result<Value, BrowserSubmitError> {
     files
@@ -70,10 +66,6 @@ fn upload_descriptors(files: &[BrowserAttachment]) -> Result<Value, BrowserSubmi
         })
         .collect::<Result<Vec<_>, _>>()
         .map(Value::Array)
-}
-
-fn upload_refusal_is_before_send(release: Option<&Value>) -> bool {
-    matches!(release, Some(Value::Bool(_)))
 }
 
 impl ChatGptReader {
@@ -447,10 +439,7 @@ impl ChatGptReader {
         let value = self
             .native("baseline", args.clone())
             .await
-            .map_err(|error| Refused(match error {
-                ChatGptReadError::ComposerPreflight(reason) => reason,
-                _ => Refusal::Baseline,
-            }))?;
+            .map_err(baseline_error)?;
         let before: Vec<String> = serde_json::from_value(value).map_err(|_| Refused(Refusal::Baseline))?;
         if before.len() > 180
             || before.iter().any(|id| !native_id(id))

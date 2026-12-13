@@ -1,4 +1,17 @@
 use super::BrowserSubmitError;
+use crate::{adapters::cdp::CdpError, application::completion::ParentSinkError};
+
+pub(super) fn map_mcp_error(error: ParentSinkError) -> CdpError {
+    match (error.code, error.message.as_str()) {
+        ("browser_chat_tool_error", "TAB_NOT_FOUND") => CdpError::TabNotFound,
+        ("browser_chat_tool_error", "ROUTE_MISMATCH") => CdpError::InvalidIdentity,
+        ("browser_chat_transport_unknown" | "browser_chat_timeout", _) => {
+            CdpError::OutcomeUnknown { request_id: 0 }
+        }
+        ("browser_chat_unreachable", _) => CdpError::Connect,
+        _ => CdpError::Protocol,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -59,6 +72,36 @@ impl BrowserSubmitError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tab_loss_is_only_a_structured_tool_error() {
+        use super::{CdpError, ParentSinkError, map_mcp_error};
+        for (code, message, expected) in [
+            (
+                "browser_chat_tool_error",
+                "TAB_NOT_FOUND",
+                CdpError::TabNotFound,
+            ),
+            (
+                "browser_chat_rpc_error",
+                "TAB_NOT_FOUND",
+                CdpError::Protocol,
+            ),
+            (
+                "browser_chat_tool_error",
+                "ROUTE_MISMATCH",
+                CdpError::InvalidIdentity,
+            ),
+        ] {
+            assert_eq!(
+                map_mcp_error(ParentSinkError {
+                    code,
+                    message: message.into(),
+                    retry_at: None
+                }),
+                expected
+            );
+        }
+    }
     use super::{BrowserSubmitError::*, Refusal::*};
 
     #[test]

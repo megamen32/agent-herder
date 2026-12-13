@@ -7,6 +7,13 @@ import {runInNewContext} from 'node:vm';
 const source = await readFile(new URL('composer.js', import.meta.url), 'utf8');
 const composer = runInNewContext('(() => {\n' + source + '\nreturn useChatGptComposer;\n})()', Object.create(null));
 
+test('a fresh home editor can appear before its busy control settles', () => {
+  for (const [home, editor, busy, wait] of [
+    [true, true, true, true], [true, true, false, false],
+    [false, true, true, false], [false, false, false, true],
+  ]) assert.equal(composer.waitForComposer(home, {editor, busy}), wait);
+});
+
 test('baseline identifies the first blocker without exposing composer content', () => {
   for (const [facts, expected] of [
     [[false, false, false, false], 'editor_unavailable'],

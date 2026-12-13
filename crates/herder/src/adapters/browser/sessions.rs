@@ -294,12 +294,7 @@ fn local_activity(draft: &Draft) -> BrowserActivity {
     }
 }
 
-fn stored_error(error: std::io::Error) -> RpcError {
-    match error.kind() {
-        std::io::ErrorKind::NotFound => RpcError::Missing,
-        _ => RpcError::Unavailable,
-    }
-}
+use super::protocol::stored_error;
 
 fn native_hint_recheck_status(
     initial: BrowserActivity,

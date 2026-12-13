@@ -58,16 +58,8 @@ fn capabilities(config: &Config) -> Value {
             "maxAttachments":crate::domain::attachment::MAX_ATTACHMENTS,"maxAttachmentBytes":super::MAX_ATTACHMENT_BYTES}}})
 }
 
-fn limit(value: Option<&Value>, default: usize, cap: usize) -> Result<usize, RpcError> {
-    match value {
-        None => Ok(default),
-        Some(v) => v
-            .as_u64()
-            .filter(|n| *n > 0)
-            .map(|n| n.min(cap as u64) as usize)
-            .ok_or(RpcError::Invalid),
-    }
-}
+use methods::limit;
+pub(super) use methods::stored_error;
 
 fn session_id(params: &Value) -> Result<&str, RpcError> {
     params["id"]

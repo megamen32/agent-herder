@@ -1,4 +1,5 @@
 const useChatGptComposer = (() => {
+const waitForComposer = (home, {editor, busy}) => !editor || (home && busy);
 const baselineBlocker = (available, empty, clean, unsettled) => {
   if (!available) return 'editor_unavailable';
   if (!empty) return 'draft_present';
@@ -249,7 +250,7 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   if (request.op === 'open' || request.op === 'baseline') {
     const target = request.op === 'open' ? null : id;
     // A background-created target may still be hydrating its composer.
-    for (let i = 0; i < 120 && exact(target) && !surface().editor; ++i) await pause(100);
+    for (let i = 0; i < 120 && exact(target) && waitForComposer(target === null, surface()); ++i) await pause(100);
     const {editor, form} = controls(target);
     // Opening navigates a Herder tab and sends nothing. The site keeps a home
     // text draft across navigation, so leftover text must not block it;
@@ -546,5 +547,5 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   } finally {
     if (witness.confirmed || witness.interrupted) witness.navigation?.abort();
   }
-}, {baselineBlocker, attachmentPreflightDecision, uploadReservationDecision});
+}, {waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision});
 })();

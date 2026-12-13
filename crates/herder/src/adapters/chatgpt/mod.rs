@@ -45,17 +45,8 @@ pub enum NormalizeError {
     ContextTooLarge,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChatGptReadError {
-    ComposerPreflight(crate::adapters::browser::Refusal),
-    Cdp(CdpError),
-    TargetCreate(CdpCreateError),
-    WrongOrigin,
-    AccountMismatch,
-    ProviderStatus(u16),
-    InvalidResponse,
-    Normalize(NormalizeError),
-}
+mod read_error;
+pub use read_error::ChatGptReadError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatGptSendError {
