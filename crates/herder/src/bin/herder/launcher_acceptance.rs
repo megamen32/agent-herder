@@ -5,12 +5,26 @@ use std::process::Command;
 #[test]
 #[ignore = "requires a built herder and a private copy of a TS fixture"]
 fn isolated_restart() {
+    restart(false);
+}
+
+#[test]
+#[ignore = "requires built herder and synthetic registry"]
+fn production_restart() {
+    restart(true);
+}
+
+fn restart(production: bool) {
+    use std::os::unix::fs::PermissionsExt;
     let seed = std::path::PathBuf::from(std::env::var("LAUNCHER_FIXTURE").unwrap());
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path().to_str().unwrap();
     let registry = scratch.path().join("unfinished.json");
     std::fs::copy(seed.join("unfinished.json"), &registry).unwrap();
-    std::fs::write(scratch.path().join(".isolated-launcher"), []).unwrap();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if !production {
+        std::fs::write(scratch.path().join(".isolated-launcher"), []).unwrap();
+    }
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = provider.local_addr().unwrap().port().to_string();
     println!("test provider: {port}");
@@ -19,6 +33,9 @@ fn isolated_restart() {
         cmd.env_clear()
             .env("HOME", dir)
             .args(["launcher", action, dir]);
+        if production && (rust || action == "rollback") {
+            cmd.env("AGENT_HERDER_PRODUCTION_OWNER", "rust");
+        }
         if rust {
             cmd.env("AGENT_HERDER_LAUNCHER_OWNER", "rust");
         }
@@ -54,10 +71,24 @@ fn isolated_restart() {
         assert_eq!(r["admissionPhase"], "accepted_pending");
     }
     assert_eq!(command("run", true).status().unwrap().success(), confirmed);
+    if production {
+        assert!(
+            scratch
+                .path()
+                .join("unfinished.json.lock.lock/rust-owner")
+                .exists()
+        );
+    }
     assert_eq!(
         command("rollback", false).status().unwrap().success(),
         confirmed
     );
+    if production {
+        assert_eq!(
+            scratch.path().join("unfinished.json.lock.lock").exists(),
+            !confirmed
+        );
+    }
     provider.set_nonblocking(true).unwrap();
     assert_eq!(
         provider.accept().unwrap_err().kind(),

@@ -19,6 +19,8 @@ mod oidc;
 mod operator;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod panel;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod preflight;
 use herder_http::fleet_api;
 use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::{
@@ -66,8 +68,15 @@ fn main() -> Result<(), &'static str> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut addr: SocketAddr = "127.0.0.1:8787".parse()?;
     let raw_args: Vec<String> = std::env::args().collect();
-    if let [_, flag, path] = raw_args.as_slice() && flag == "--isolated-adapter-profile" {
-        return Ok(adapter_profile::serve(Path::new(path)).await?);
+    if let [_, flag, path] = raw_args.as_slice()
+        && matches!(
+            flag.as_str(),
+            "--isolated-adapter-profile" | "--production-adapter-profile"
+        )
+    {
+        return Ok(
+            adapter_profile::serve(Path::new(path), flag == "--production-adapter-profile").await?,
+        );
     }
     if let [_, flag, path] = raw_args.as_slice()
         && flag == "--check-workflow-store"
@@ -78,7 +87,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if raw_args.len() == 2 && raw_args[1] == "--named-lease" {
         let request: herder::application::lease_queue::CompatibilityRequest =
             serde_json::from_reader(std::io::stdin().lock())?;
-        println!("{}", herder::application::lease_queue::compatibility(request));
+        println!(
+            "{}",
+            herder::application::lease_queue::compatibility(request)
+        );
         return Ok(());
     }
     let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
@@ -201,12 +213,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             accepts_opencode_caller,
             server.clone(),
             server,
+            vec![],
             oauth.clone(),
         )
         .await;
     }
 
-    let (handler, server) = local_owner::owner_multi::build_http(profiles).await?;
+    let (handler, server, readers) = local_owner::owner_multi::build_http(profiles).await?;
     serve_http(
         listener,
         address,
@@ -218,6 +231,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         accepts_opencode_caller,
         handler,
         server,
+        readers,
         oauth,
     )
     .await
@@ -324,6 +338,7 @@ async fn serve_http<H: ServerHandler + 'static>(
     accepts_opencode_caller: bool,
     backend: Arc<H>,
     server: Arc<herder::application::scoped_stop::mcp_task_server::ScopedTaskServer>,
+    readers: Vec<preflight::Reader>,
     oauth: Arc<oauth::OAuthService>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let auth_mode = cfg.mode();
@@ -384,6 +399,7 @@ async fn serve_http<H: ServerHandler + 'static>(
     });
     let mut routes = Router::new()
         .nest_service("/mcp", service)
+        .merge(preflight::routes(fleet.clone(), readers))
         .merge(fleet_api::cabinet(fleet))
         .merge(operator::routes(
             home,
@@ -470,6 +486,14 @@ async fn serve_http<H: ServerHandler + 'static>(
                 }
             }
         }));
+    let protected = if address.ip().is_loopback() {
+        protected.route(
+            "/health",
+            axum::routing::get(|| async { axum::Json(serde_json::json!({"ok":true})) }),
+        )
+    } else {
+        protected
+    };
     let app = protected
         .merge(oauth.routes())
         .merge(hooks::router(hooks::HookState {
