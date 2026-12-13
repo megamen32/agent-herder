@@ -21,6 +21,7 @@ pub enum Phase {
     Starting,
     Reading,
     Active,
+    PanelActive,
     Failed,
 }
 
@@ -49,6 +50,10 @@ pub fn session_owner(j: &Journal, session: &str, generation: u64) -> Option<Back
 }
 
 pub enum Step {
+    /// Trusted in-process binding, not a standalone single-session AHAP reader.
+    PanelBound,
+    /// The HTTP runtime, background tasks and native handles have exited.
+    PanelExited,
     Delivered {
         native: String,
         message: String,
@@ -133,6 +138,12 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
         return Err(denied());
     }
     match (current.phase, action) {
+        (Phase::Starting, Observe(PanelBound)) if current.owner == Backend::Rust => {
+            next.phase = Phase::PanelActive;
+        }
+        (Phase::Starting | Phase::PanelActive, Observe(PanelExited)) if current.owner == Backend::Rust => {
+            next.phase = Phase::Stopped;
+        }
         (Phase::Active, Observe(Delivered { native, message }))
             if current.aliases.get(&native) == Some(&native) && !message.trim().is_empty() =>
         {
@@ -148,6 +159,7 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
         (Phase::Starting, Observe(RejectedReaderExited)) => next.phase = Phase::Stopped,
         (
             Phase::Active
+            | Phase::PanelActive
             | Phase::Reading
             | Phase::Starting
             | Phase::Stopping
