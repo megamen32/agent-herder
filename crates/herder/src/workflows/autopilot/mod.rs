@@ -39,6 +39,17 @@ pub struct ChatRecord {
     pub queue: Vec<Start>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CasToken {
+    pub revision: u64,
+    pub existed: bool,
+    pub lifetime: Option<u64>,
+}
+
+pub fn cas_decision(expected: CasToken, current: CasToken) -> Option<u64> {
+    (expected == current).then(|| current.revision.checked_add(1)).flatten()
+}
+
 impl ChatRecord {
     pub fn new(profile: &str, chat: &str) -> Self {
         Self {
@@ -153,11 +164,11 @@ pub fn claim_next(record: &ChatRecord) -> Option<ChatRecord> {
 /// atomically and reuse the exact saved start arguments on admission retries.
 pub trait DiscoveryEdge {
     type Error;
-    fn load(&self, profile: &str, chat: &str) -> Result<ChatRecord, Self::Error>;
+    fn load(&self, profile: &str, chat: &str) -> Result<(ChatRecord, CasToken), Self::Error>;
     fn compare_and_set(
         &self,
         record: &ChatRecord,
-        expected_version: u64,
+        expected_version: CasToken,
     ) -> Result<bool, Self::Error>;
     fn admit(&self, start: &Start) -> Result<String, Self::Error>;
 }

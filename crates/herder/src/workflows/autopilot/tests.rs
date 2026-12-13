@@ -3,6 +3,30 @@ use crate::adapters::chatgpt::{NormalizedMessage, Role};
 use std::collections::HashSet;
 
 #[test]
+fn autopilot_cas_token_distinguishes_deletion_and_workflow_lifetime() {
+    let live = CasToken { revision: 4, existed: true, lifetime: None };
+    let deleted = CasToken { existed: false, ..live };
+    assert_eq!(cas_decision(live, deleted), None);
+    assert_eq!(cas_decision(deleted, deleted), Some(5));
+    assert_eq!(cas_decision(live, CasToken { revision: 5, ..live }), None);
+    assert_eq!(cas_decision(live, CasToken { lifetime: Some(3), ..live }), None);
+}
+
+#[tokio::test]
+async fn autopilot_retry_after_definition_change_returns_same_job() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = crate::workflows::WorkflowApplication::open(&tmp.path().join("owner.db")).unwrap();
+    let selected = app.workflows.save_source("sample", "async function main() { return 1; }", Some(0)).unwrap();
+    let edge = edge::WorkflowEdge { application: &app, selected: selected.clone(), profile: "p", chat: "c" };
+    let start = apply(&apply(&record(), &[user("boundary", "hi")]), &[user("boundary", "hi"), user("a", "/autopilot")]).queue.remove(0);
+    let first = edge.admit(&start).unwrap();
+    app.workflows.save_source("sample", "async function main() { return 2; }", Some(selected.revision)).unwrap();
+    assert_eq!(edge.admit(&start).unwrap(), first);
+    let mut other = start.clone(); other.command_id = "other".into(); other.manual_key = manual_key("p", "c", "other");
+    assert!(edge.admit(&other).is_err());
+}
+
+#[test]
 fn autopilot_incomplete_tail_never_advances_past_a_possible_off() {
     let first = apply(&record(), &[user("boundary", "hi")]);
     let tail = [user("boundary", "hi"), user("b", "/autopilot")];
@@ -18,9 +42,10 @@ fn autopilot_repository_cas_rejects_stale_record() {
     let repository = crate::workflows::WorkflowRepository::open(tmp.path().join("workflows.json")).unwrap();
     let mut record = record();
     record.version = 1;
-    assert!(edge::save_chat(&repository, "autopilot", &record, 0).unwrap());
-    assert!(!edge::save_chat(&repository, "autopilot", &record, 0).unwrap());
-    assert_eq!(edge::load_chat(&repository, "autopilot", "p", "c").unwrap(), record);
+    let (_, token) = edge::load_chat(&repository, "autopilot", "p", "c", None).unwrap();
+    assert!(edge::save_chat(&repository, "autopilot", &record, token, None).unwrap());
+    assert!(!edge::save_chat(&repository, "autopilot", &record, token, None).unwrap());
+    assert_eq!(edge::load_chat(&repository, "autopilot", "p", "c", None).unwrap().0, record);
 }
 
 #[test]
@@ -28,16 +53,39 @@ fn autopilot_recreate_deleted_chat_preserves_revision_fence() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = crate::workflows::WorkflowRepository::open(tmp.path().join("workflows.json")).unwrap();
     let first = apply(&record(), &[user("old", "hello")]);
-    assert!(edge::save_chat(&repo, "autopilot", &first, 0).unwrap());
+    let (_, initial) = edge::load_chat(&repo, "autopilot", "p", "c", None).unwrap();
+    assert!(edge::save_chat(&repo, "autopilot", &first, initial, None).unwrap());
+    let (_, stale) = edge::load_chat(&repo, "autopilot", "p", "c", None).unwrap();
     let key = repo.list_state("autopilot").unwrap()[0].key.clone();
     repo.delete_state("autopilot", &key, first.version).unwrap();
-    let fresh = edge::load_chat(&repo, "autopilot", "p", "c").unwrap();
+    let (fresh, absent) = edge::load_chat(&repo, "autopilot", "p", "c", None).unwrap();
     assert_eq!(fresh.version, first.version);
     assert!(fresh.cursor.is_none());
     let recreated = apply(&fresh, &[user("new", "hello")]);
-    assert!(edge::save_chat(&repo, "autopilot", &recreated, fresh.version).unwrap());
-    assert_eq!(edge::load_chat(&repo, "autopilot", "p", "c").unwrap(), recreated);
-    assert!(!edge::save_chat(&repo, "autopilot", &first, 0).unwrap());
+    assert!(!edge::save_chat(&repo, "autopilot", &recreated, stale, None).unwrap());
+    assert!(edge::save_chat(&repo, "autopilot", &recreated, absent, None).unwrap());
+    assert_eq!(edge::load_chat(&repo, "autopilot", "p", "c", None).unwrap().0, recreated);
+    assert!(!edge::save_chat(&repo, "autopilot", &first, initial, None).unwrap());
+}
+
+#[test]
+fn autopilot_deleted_workflow_state_is_not_inherited() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = crate::workflows::WorkflowRepository::open(tmp.path().join("workflows.json")).unwrap();
+    let selected = repo.save_source("sample", "async function main() { return 1; }", Some(0)).unwrap();
+    let (_, initial) = edge::load_chat(&repo, "sample", "p", "c", Some(selected.revision)).unwrap();
+    let old = apply(&record(), &[user("old", "secret")]);
+    assert!(edge::save_chat(&repo, "sample", &old, initial, Some(selected.revision)).unwrap());
+    let (_, stale) = edge::load_chat(&repo, "sample", "p", "c", Some(selected.revision)).unwrap();
+    repo.delete("sample", selected.revision).unwrap();
+    let successor = repo.save_source("sample", "async function main() { return 1; }", Some(0)).unwrap();
+    assert!(edge::load_chat(&repo, "sample", "p", "c", Some(selected.revision)).is_err());
+    let (fresh, token) = edge::load_chat(&repo, "sample", "p", "c", Some(successor.revision)).unwrap();
+    assert!(fresh.cursor.is_none());
+    assert_ne!(stale.lifetime, token.lifetime);
+    let next = apply(&fresh, &[user("new", "hello")]);
+    assert!(!edge::save_chat(&repo, "sample", &next, stale, Some(successor.revision)).unwrap());
+    assert!(edge::save_chat(&repo, "sample", &next, token, Some(successor.revision)).unwrap());
 }
 
 #[test]
