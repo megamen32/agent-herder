@@ -46,6 +46,15 @@ pub struct CasToken {
     pub lifetime: Option<u64>,
 }
 
+fn retry_matches(metadata: &serde_json::Value, args: &serde_json::Value, lifetime: Option<u64>) -> bool {
+    let same_lifetime = match lifetime {
+        None => metadata["definition_lifetime"].is_null(),
+        Some(deleted) => metadata["definition_lifetime"].as_u64() == Some(deleted)
+            || metadata["definition_revision"].as_u64().is_some_and(|revision| revision > deleted),
+    };
+    same_lifetime && metadata["args"] == *args && metadata["requested_cpu_limit_ms"].is_null()
+}
+
 pub fn cas_decision(expected: CasToken, current: CasToken) -> Option<u64> {
     (expected == current).then(|| current.revision.checked_add(1)).flatten()
 }
@@ -144,6 +153,15 @@ pub fn apply_complete_messages(
         return Err(DetectionError::BoundaryLost);
     }
     apply_messages(record, messages, own_ids)
+}
+
+pub fn apply_complete_snapshot(
+    record: &ChatRecord,
+    snapshot: &crate::adapters::chatgpt::passive::ConversationSnapshot,
+    own_ids: &HashSet<String>,
+) -> Result<ChatRecord, DetectionError> {
+    let complete = crate::adapters::chatgpt::passive::snapshot_complete(snapshot.omitted, record.cursor.as_deref(), &snapshot.messages);
+    apply_complete_messages(record, &snapshot.messages, own_ids, complete)
 }
 
 pub fn claim_next(record: &ChatRecord) -> Option<ChatRecord> {

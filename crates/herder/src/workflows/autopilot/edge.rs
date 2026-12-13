@@ -32,7 +32,8 @@ impl DiscoveryEdge for WorkflowEdge<'_> {
         let request_key = format!("{}:manual:{}", self.selected.name, crate::workflows::digest(start.manual_key.as_bytes()));
         if let Some(job) = self.application.jobs.list()?.into_iter().find(|job| job.kind == "workflow" && job.request_key == request_key) {
             let metadata = job.metadata.as_ref().ok_or_else(|| io::Error::other("workflow_request_key_conflict"))?;
-            if metadata["args"] != args || !metadata["requested_cpu_limit_ms"].is_null() || !metadata["leader"].is_null() {
+            let lifetime = self.application.workflows.read()?.deleted_workflow_revisions.get(&self.selected.name).copied();
+            if !super::retry_matches(metadata, &args, lifetime) {
                 return Err(io::Error::other("workflow_request_key_conflict"));
             }
             return Ok(job.id);
