@@ -51,6 +51,7 @@ pub struct Checks<'a> {
     pub adapter: Option<&'a str>,
     /// Availability of the requested method, independent of other methods.
     pub supported: bool,
+    pub can_read_permissions: bool,
     pub fork: Option<ForkChecks<'a>>,
     pub reply: Option<ReplyChecks<'a>>,
 }
@@ -105,7 +106,7 @@ pub fn plan<'a>(c: Call<'a>, checks: &Checks) -> Plan<'a> {
     } = c.op
     {
         let Some(r) = checks.reply.as_ref().filter(|r| {
-            if checks.supported {
+            if checks.can_read_permissions {
                 exact(c, r.first_read) && r.first_read["target"]["hostId"] == host
             } else {
                 r.first_read["hostId"] == host
@@ -113,8 +114,11 @@ pub fn plan<'a>(c: Call<'a>, checks: &Checks) -> Plan<'a> {
         }) else {
             return fail("The native permission session no longer matches the selected host.");
         };
-        if !checks.supported {
+        if !checks.can_read_permissions {
             return fail("Typed native permission state is unavailable.");
+        }
+        if !checks.supported {
+            return fail("Native permission response is unavailable.");
         }
         let Ok(state) = r.locked_state else {
             return fail("Could not verify the current native permission state.");
@@ -138,7 +142,7 @@ pub fn plan<'a>(c: Call<'a>, checks: &Checks) -> Plan<'a> {
             return fail("The permission request is no longer pending for this native session.");
         }
     }
-    if checks.supported {
+    if checks.supported && (!matches!(c.op, Mode(_)) || checks.can_read_permissions) {
         return match c.op {
             Fork { human: true, .. } => ReleaseStopThenInvoke(c),
             Mode(input) => {
@@ -272,7 +276,9 @@ pub fn read_result(c: Call, mut result: Value) -> Value {
                 result["refreshing"] = json!(false);
                 if let Some(rows) = result["models"].as_array_mut() {
                     for row in rows {
-                        *row = row["id"].take();
+                        if let Some(id) = row.get_mut("id").filter(|id| id.is_string()) {
+                            *row = id.take();
+                        }
                     }
                 }
             }

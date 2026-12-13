@@ -32,6 +32,11 @@ fn forwards_original_arguments_and_preserves_receipts() {
         assert_eq!(plan(call(op), &yes), Invoke(call(op)));
     }
     let mode = json!({"hostId":"host","inputId":"one","expectedCurrentMode":"ask","mode":"auto"});
+    assert!(matches!(plan(call(Mode(&mode)),&yes),Return(v) if v["state"]=="not_attempted"));
+    let yes = Checks {
+        can_read_permissions: true,
+        ..yes
+    };
     assert_eq!(
         plan(call(Mode(&mode)), &yes),
         SetModeOnce(
@@ -196,6 +201,7 @@ fn permission_requires_exact_fresh_pending_request_and_never_replays() {
             &Checks {
                 adapter: Some("A"),
                 supported: true,
+                can_read_permissions: true,
                 reply: Some(ReplyChecks {
                     first_read: &first,
                     locked_state: Ok(state),
@@ -230,6 +236,11 @@ fn permission_requires_exact_fresh_pending_request_and_never_replays() {
 
 #[test]
 fn catalog_preserves_selected_model_and_metadata() {
+    let cache = json!({"models":["m",{"id":"other"}],"observedAtMs":1});
+    assert_eq!(
+        read_result(call(Models), cache)["models"],
+        json!(["m", "other"])
+    );
     let id = "zai/GLM-5.3-Flash$high";
     assert_eq!(
         read_result(
