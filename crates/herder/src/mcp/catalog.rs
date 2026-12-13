@@ -620,6 +620,13 @@ pub const FLAT: &[Flat] = &[
         read_only: false,
     },
     Flat {
+        name: "workflow_answer",
+        tool: "workflow",
+        action: Some("answer"),
+        description: "Answer one question of a workflow run that is waiting for the human.",
+        read_only: false,
+    },
+    Flat {
         name: "workflow_artifact",
         tool: "workflow",
         action: Some("artifact"),
@@ -1066,6 +1073,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "workflow_state_delete",
     "workflow_graph",
     "workflow_resume",
+    "workflow_answer",
     "workflow_artifact",
     "workflow_block_list",
     "workflow_block_get",
@@ -1516,7 +1524,7 @@ catalog! {
     "watch" => Watch(Watch) { read: ["list","status"], mutate: ["pin","unpin","mark_reported"] },
     "export" => Export(Export) { read: ["export"], mutate: [] },
     "automation" => Automation(Automation) { read: ["list", "get", "wait_status"], mutate: ["create", "update", "pause", "delete", "reconcile", "reconcile_process", "cancel_execution"] },
-    "workflow" => Workflow(Workflow) { read: ["list", "get", "status", "revisions", "runs", "automations", "state_list", "graph", "artifact"], mutate: ["save", "run", "cancel", "trigger", "delete", "automation_update", "state_set", "state_delete", "resume"] },
+    "workflow" => Workflow(Workflow) { read: ["list", "get", "status", "revisions", "runs", "automations", "state_list", "graph", "artifact"], mutate: ["save", "run", "cancel", "trigger", "delete", "automation_update", "state_set", "state_delete", "resume", "answer"] },
     "workflow_block" => Block(Block) { read: ["list", "get"], mutate: ["save"] },
     "wait" => Wait(Wait) { read: ["await"], mutate: ["register"] },
     "resource" => Resource(Resource) { read: ["list", "get", "status"], mutate: ["register", "update", "claim", "renew", "release", "declare", "bind", "acquire", "heartbeat", "lease_release", "cancel"] },
@@ -1989,6 +1997,9 @@ pub enum Workflow {
         name: String,
         args: serde_json::Value,
         limits: Option<WorkflowLimits>,
+        /// Per-run leader session that answers child questions: {session_ref}
+        /// or {instance?, model?, cwd?, prompt}; falls back to `export const leader`.
+        leader: Option<serde_json::Value>,
         request_key: Option<String>,
     },
     Status {
@@ -2002,6 +2013,12 @@ pub enum Workflow {
         #[serde(default)]
         rerun: Vec<String>,
         reconciliation: Option<WorkflowExternalResolution>,
+    },
+    Answer {
+        instance_ref: Option<String>,
+        run_id: String,
+        question_id: String,
+        text: String,
     },
     Artifact {
         instance_ref: Option<String>,

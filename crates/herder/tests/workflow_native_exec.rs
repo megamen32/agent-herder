@@ -123,6 +123,7 @@ impl Fixture {
                     name: name.into(),
                     args,
                     limits: None,
+                    leader: None,
                     request_key: None,
                 }),
             )
