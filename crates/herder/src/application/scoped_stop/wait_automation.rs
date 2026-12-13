@@ -256,7 +256,7 @@ impl WaitAutomationApplication {
         Ok(supported)
     }
 
-    async fn require_automatic_continuation(&self, session_ref: &str) -> Result<()> {
+    pub(crate) async fn require_automatic_continuation(&self, session_ref: &str) -> Result<()> {
         if cloud_wait_session(session_ref).is_none()
             && !self.refresh_automatic_continuation().await?
         {
@@ -1485,7 +1485,7 @@ impl WaitAutomationApplication {
         Ok(value)
     }
 
-    fn wait_status_current(
+    pub(crate) fn wait_status_current(
         &self,
         identity: &ConnectionIdentity,
         native: &str,

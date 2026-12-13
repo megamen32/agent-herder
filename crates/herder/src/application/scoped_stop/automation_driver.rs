@@ -10,6 +10,9 @@ use std::{
 
 pub const MAX_AUTOMATION_OWNERS: usize = 64;
 
+/// A coalescing wake for durable work shared across the HTTP owner's profiles.
+pub(crate) static RECONCILE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// An idle scan is only a hint. It never takes the authority's exclusive gate
 /// and never opens a writer. A stale positive is revalidated by the ordinary
 /// reconciliation gates; a stale negative only delays a later scan.
@@ -111,7 +114,7 @@ pub fn start_until_shutdown(
             tokio::select! {
                 biased;
                 _ = &mut shutdown => break,
-                _ = interval.tick() => {}
+                _ = interval.tick() => RECONCILE.notify_one(),
             }
             let mut alive = false;
             for (owner, running) in &mut slots {
