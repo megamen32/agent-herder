@@ -8,6 +8,49 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Window = (String, u64, u64);
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curl_requires_success_status_and_json() {
+        assert_eq!(
+            parse_http(true, b"{\n\"ok\":true}\n200").unwrap(),
+            json!({"ok":true})
+        );
+        for (success, bytes) in [
+            (false, "{}\n200"),
+            (true, "{}\n503"),
+            (true, "{\n200"),
+            (true, "{}"),
+        ] {
+            assert!(parse_http(success, bytes.as_bytes()).is_err(), "{bytes}");
+        }
+    }
+
+    #[test]
+    fn mcp_requires_a_successful_structured_result() {
+        for result in [
+            json!({"structuredContent":{"ok":true}}),
+            json!({"isError":false,"structuredContent":{"ok":true}}),
+        ] {
+            assert_eq!(
+                parse_mcp(&json!({"result":result})).unwrap(),
+                json!({"ok":true})
+            );
+        }
+        for response in [
+            json!({"result":{"isError":true,"structuredContent":{}}}),
+            json!({"result":{"isError":"false","structuredContent":{}}}),
+            json!({"error":{},"result":{"structuredContent":{}}}),
+            json!({"result":{}}),
+            json!({"result":{"structuredContent":null}}),
+        ] {
+            assert!(parse_mcp(&response).is_err(), "{response}");
+        }
+    }
+}
+
 fn request(url: &str, tool: Option<(&str, Value)>) -> Result<Value> {
     let mut curl = Command::new("curl");
     curl.args([
@@ -43,19 +86,39 @@ fn request(url: &str, tool: Option<(&str, Value)>) -> Result<Value> {
         ]);
     }
     let output = curl.arg(url).output()?;
-    assert!(output.status.success(), "curl failed: {}", output.status);
-    let (body, status) = std::str::from_utf8(&output.stdout)?
+    parse_http(output.status.success(), &output.stdout).map_err(|e| format!("{url}: {e}").into())
+}
+
+fn parse_http(success: bool, bytes: &[u8]) -> Result<Value> {
+    if !success {
+        return Err("curl failed".into());
+    }
+    let (body, status) = std::str::from_utf8(bytes)?
         .rsplit_once('\n')
         .ok_or("missing status")?;
-    assert_eq!(status, "200", "{url}");
+    if status != "200" {
+        return Err(format!("unexpected HTTP status {status}").into());
+    }
     Ok(serde_json::from_str(body)?)
 }
 
 fn tool(base: &str, name: &str, args: Value) -> Result<Value> {
     let response = request(&format!("{base}/mcp"), Some((name, args)))?;
-    assert_ne!(response["result"]["isError"], true, "{name}");
+    parse_mcp(&response).map_err(|e| format!("{name}: {e}").into())
+}
+
+fn parse_mcp(response: &Value) -> Result<Value> {
+    if response.get("error").is_some()
+        || !matches!(
+            response["result"].get("isError"),
+            None | Some(Value::Bool(false))
+        )
+    {
+        return Err("MCP tool error".into());
+    }
     Ok(response["result"]
         .get("structuredContent")
+        .filter(|value| value.is_object())
         .ok_or("missing MCP result")?
         .clone())
 }

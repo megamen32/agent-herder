@@ -13,6 +13,8 @@
 - Screenshots are reproducible temporary artifacts under `/srv/agent-scratch/.tmp/expiring/bezharness-ui-browser`, marked for expiry. No live service or access settings were changed.
 ## History isolation follow-up — 2026-12-14
 
+- Response parsing review: a loopback HTTP 200 with MCP `isError: true` and structured content caused a panic before extraction. The same probe now returns `session_create: MCP tool error` with exit 1. Both pure parser tables passed; Chrome history, cursor pagination and resume passed in 8.70 s. Review event only.
+
 - Rust HTTP driver: the launcher failed at the new exercise command before implementation. The same isolated Chrome scenario passed in 8.71 s after moving second-session creation, history reads, page requests, cursor encoding and measurement windows into Rust. Native/recent/page one/page two measured 110.7/33.0/37.3/33.2 ms; corresponding owner spans 23/22/26/23 ms. No new owner assignment.
 
 - Final observation-check extraction: the public checker accepted a missing current reference before the change and rejected the same input afterwards. Four I/O-free tests passed, including valid HTTP and Chrome observations and six invalid variants. The isolated Chrome launcher passed in 8.80 s with history, send/reply, pagination and resume. This was a review event, not an additional owner assignment.
