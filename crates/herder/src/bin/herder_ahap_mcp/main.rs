@@ -1,7 +1,7 @@
 mod core;
 
 use herder::adapters::ahap::{AhapClient, AhapConfig, AhapError};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     io::{self, BufRead, Write},
@@ -11,8 +11,12 @@ use std::{
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let config_path = match args.next() {
+        Some(flag) if flag == "--contract" && args.next().is_none() => {
+            println!("{}", herder::adapters::ahap_contract::contract_document());
+            return Ok(());
+        }
         Some(flag) if flag == "--config" => args.next().ok_or("--config needs a path")?,
-        Some(_) => return Err("usage: herder_ahap_mcp [--config PATH]".into()),
+        Some(_) => return Err("usage: herder_ahap_mcp [--contract | --config PATH]".into()),
         None => std::env::var("HERDER_AHAP_MCP_CONFIG")?,
     };
     if args.next().is_some() {
@@ -56,7 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     })
                     .collect();
                 let tools: Vec<Value> = core::tool_names(&methods).iter().map(|name| {
-                    let schema = if *name == "ahap_list_adapters" { json!({"type":"object","properties":{}}) } else { json!({"type":"object","properties":{"instance_id":{"type":"string","description":"Configured adapter instance"}},"required":["instance_id"],"additionalProperties":true}) };
+                    let schema = core::input_schema(name);
                     json!({"name":name,"description":format!("Call {name} on an AHAP adapter; pass AHAP parameters as additional fields"),"inputSchema":schema})
                 }).collect();
                 json!({"result":{"tools":tools}})

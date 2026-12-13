@@ -4,35 +4,61 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn exact_protocol_coverage() {
-        let spec = include_str!("../../../../../docs/external-adapter-protocol.md");
-        let rows = spec.split_once("## Methods (HarnessAdapter)").unwrap().1;
-        let mut expected: Vec<_> = rows
+    fn every_documented_method_is_discoverable_and_routable() {
+        use herder::adapters::ahap_contract::{by_name, METHODS};
+        let doc = include_str!("../../../../../docs/external-adapter-protocol.md");
+        let table = doc
+            .split_once("## Methods (HarnessAdapter)")
+            .unwrap()
+            .1
             .split_once("## Events")
             .unwrap()
-            .0
-            .lines()
-            .filter_map(|line| line.strip_prefix("| `")?.split_once('`').map(|p| p.0))
-            .collect();
-        let mut actual: Vec<_> = METHODS.iter().map(|m| m.name).collect();
-        expected.sort_unstable();
-        actual.sort_unstable();
-        assert!(!expected.is_empty());
-        assert_eq!(actual, expected);
-        assert_eq!(actual.iter().collect::<HashSet<_>>().len(), actual.len());
-        for spec in METHODS {
-            assert_eq!(method(spec.tool), Some(spec.name));
+            .0;
+        let mut seen = HashSet::new();
+        for row in table.lines().filter(|l| l.starts_with("| `")) {
+            let cols: Vec<_> = row.split('|').map(str::trim).collect();
+            let name = cols[1].trim_matches('`');
+            assert!(seen.insert(name));
+            let spec = by_name(name).unwrap();
             assert_eq!(
-                tool_names(&[spec.name.into()]),
+                tool_names(&[name.into()]),
                 ["ahap_list_adapters", spec.tool]
             );
+            assert_eq!(method(spec.tool), Some(name));
+            assert_eq!(
+                input_schema(spec.tool)["properties"]["instance_id"]["type"],
+                "string"
+            );
+            assert_eq!(
+                spec.requirement == herder::adapters::ahap_contract::Requirement::Required,
+                cols[4] == "R"
+            );
+            assert_eq!(
+                spec.effect,
+                match cols[5] {
+                    "read" => herder::adapters::ahap_contract::Effect::Read,
+                    "once" => herder::adapters::ahap_contract::Effect::Mutation,
+                    "local" => herder::adapters::ahap_contract::Effect::Connection,
+                    _ => panic!("{row}"),
+                }
+            );
         }
+        assert_eq!(seen.len(), METHODS.len());
+        let schema = input_schema("ahap_send_message");
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        assert!(!validator.is_valid(&json!({"instance_id":"a","id":"s","options":{}})));
+        assert!(
+            validator.is_valid(&json!({"instance_id":"a","id":"s","options":{"message":"hello"}}))
+        );
     }
 
     #[test]
     fn config_validation() {
         assert!(parse_config(r#"{"adapters":[]}"#).is_ok());
-        assert!(parse_config(r#"{"adapters":[{"instance_id":"a","harness":"h","executable":"relative","cwd":"/"}]}"#).is_err());
+        assert!(parse_config(
+            r#"{"adapters":[{"instance_id":"a","harness":"h","executable":"relative","cwd":"/"}]}"#
+        )
+        .is_err());
         assert!(parse_config(r#"{"adapters":[{"instance_id":"a","harness":"h","executable":"/x","cwd":"/"},{"instance_id":"a","harness":"h","executable":"/x","cwd":"/"}]}"#).is_err());
     }
 
@@ -66,12 +92,10 @@ mod tests {
         assert_eq!(tool_result(Ok(json!({"ok":true})))["isError"], false);
         let result = tool_result(Err("OutcomeUnknown: do not retry".into()));
         assert_eq!(result["isError"], true);
-        assert!(
-            result["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("OutcomeUnknown")
-        );
+        assert!(result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("OutcomeUnknown"));
     }
 
     #[test]
@@ -81,7 +105,7 @@ mod tests {
     }
 }
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
@@ -132,6 +156,24 @@ pub fn parse_config(input: &str) -> Result<Config, String> {
 use herder::adapters::ahap_contract::METHODS;
 pub fn method(name: &str) -> Option<&'static str> {
     herder::adapters::ahap_contract::by_tool(name).map(|spec| spec.name)
+}
+
+pub fn input_schema(tool: &str) -> Value {
+    let Some(spec) = herder::adapters::ahap_contract::by_tool(tool) else {
+        return json!({"type":"object","properties":{}});
+    };
+    let mut schema = spec.params_schema();
+    schema["properties"]["instance_id"] =
+        json!({"type":"string","minLength":1,"description":"Configured adapter instance"});
+    schema
+        .as_object_mut()
+        .unwrap()
+        .entry("required")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .unwrap()
+        .push(json!("instance_id"));
+    schema
 }
 
 pub fn tool_names(methods: &[String]) -> Vec<&'static str> {
