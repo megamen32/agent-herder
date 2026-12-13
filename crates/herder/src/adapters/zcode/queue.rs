@@ -8,11 +8,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::HashMap, path::Path, time::{Duration, SystemTime, UNIX_EPOCH}};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "delivery.rs"]
+pub mod delivery;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -48,6 +47,7 @@ struct Snapshot {
 #[derive(Deserialize)]
 struct Control {
     phase: String,
+    #[serde(flatten)] extra: Value,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
