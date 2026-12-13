@@ -10,7 +10,7 @@ import {
   type WorkflowStep,
 } from "./workflow-api.js";
 import { declaredSteps } from "./workflow-inspection.js";
-import { automationUpdate, type WorkflowAutomationAction } from "./workflow-policy.js";
+import { automationUpdate, scheduleFailure, type WorkflowAutomationAction } from "./workflow-policy.js";
 import "./workflow-screen.css";
 
 type WorkflowSection = "definitions" | "automations" | "executions" | "active";
@@ -229,6 +229,7 @@ export function WorkflowWorkspace({
         <header><div><span>{automation.trigger.kind === "resource" ? "Ресурс" : automation.trigger.kind}</span><h4>{automation.trigger.kind === "resource" ? `Ресурс · ${automation.trigger.label}` : automation.trigger.label}</h4></div><button type="button" role="switch" aria-checked={automation.enabled} aria-label={`${automation.enabled ? "Выключить" : "Включить"} ${automation.workflowName}`} disabled={busy} onClick={() => onToggleAutomation?.(automation)}><span /></button></header>
         <p><strong>{automation.workflowName}</strong><span>{automation.enabled ? "Включена" : "Выключена"} · ревизия {automation.revision}</span></p>
         <ResourceTriggerFacts automation={automation} />
+        {automation.diagnostic && <p role="alert">{automation.diagnostic}</p>}
         {automationUpdate(automation, "enableSchedule") && <button type="button" disabled={busy} onClick={() => onEnableAutomationSchedule?.(automation)}>Включить расписание</button>}
         <footer><span>Обновлено {formatDate(automation.updatedAt)}</span>{automation.nextRunAt && <span>Следующий запуск {formatDate(automation.nextRunAt)}</span>}</footer>
       </article>)}</div>}
@@ -302,7 +303,10 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
       setSelectedExecution((current) => [...next.activeRuns, ...next.executions].find((run) => run.id === current?.id) ?? next.activeRuns[0] ?? next.executions[0]);
       const selectedName = definition?.name && next.definitions.some((item) => item.name === definition.name) ? definition.name : next.definitions[0]?.name;
       if (version === selectionVersion.current) {
-        if (selectedName) await openDefinition(selectedName); else { setDefinition(undefined); setDraftName(""); setDraftSource(""); }
+        if (selectedName) {
+          try { await openDefinition(selectedName); }
+          catch (cause) { setDefinition(undefined); setOperationError(cause instanceof Error ? cause.message : "Не удалось открыть workflow"); }
+        } else { setDefinition(undefined); setDraftName(""); setDraftSource(""); }
       }
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Не удалось загрузить workflows"); }
     finally { setLoading(false); }
@@ -361,8 +365,10 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
     const update = automationUpdate(automation, action);
     if (!update) return;
     void operate(async () => {
-      await client.setAutomationEnabled(automation.id, update);
+      const result = await client.setAutomationEnabled(automation.id, update);
       setOverview(await client.list());
+      const failure = scheduleFailure(result, update.enabled);
+      if (failure) throw new Error(failure);
     });
   };
   const inspectExecution = async (execution: WorkflowExecution) => {

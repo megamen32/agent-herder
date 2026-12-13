@@ -1,6 +1,7 @@
 //! Derived search data uses the same fenced authority as session resolution.
 use super::*;
 use crate::{application::target::SessionRegistry, domain::address::InstanceRef, search::index};
+#[path = "index_outcome.rs"] mod outcome;
 
 impl ScopedAuthority {
     /// Index an observed transcript only for an exactly bound, readable session.
@@ -140,13 +141,7 @@ impl ScopedAuthority {
                     false,
                     expected,
                 )
-                .map(|changed| {
-                    if changed == 0 {
-                        index::IndexOutcome::Unchanged
-                    } else {
-                        index::IndexOutcome::Updated
-                    }
-                })
+                .map(|changed| outcome::snapshot_outcome(observed.messages.len(), &changed))
                 .map_err(|_| GateError::Store);
             }
         }

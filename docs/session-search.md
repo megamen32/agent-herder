@@ -86,7 +86,8 @@ observation replaces the legacy row with message rows. Temporary legacy data is 
 migration bridge inside the same corpus, not a second search service.
 
 Fresh owner bootstrap provisions schema v5. An existing v4 owner can be upgraded
-through the maintenance command built from this revision:
+through the maintenance command built from this revision. Stop the running v4
+owner before migrating, and start a v5-capable build only after migration succeeds:
 
 ```sh
 cargo run --locked --manifest-path crates/herder/Cargo.toml \

@@ -289,7 +289,7 @@ describe("workflow API contract", () => {
     const fetchImpl: typeof fetch = async (input, init) => {
       calls.push({ url: String(input), init });
       const workflow = { name: definition.name, source: definition.source, revision: 4, updated_at_ms: 1000 };
-      const automation = { automation_ref: "automation-review", workflow: "review-release", trigger: { cron: "daily" }, revision: 2, updated_at_ms: 1000, enabled: true };
+      const automation = { automation_ref: "automation-review", workflow: "review-release", trigger: { cron: "daily" }, revision: 2, updated_at_ms: 1000, enabled: true, diagnostic: "invalid cron" };
       return new Response(JSON.stringify({ workflows: [], automations: [], runs: [], workflow, automation, graph: { nodes: [] }, run_id: "run", status: "queued", run: { id: "run", state: "queued", metadata: { workflow: "review-release" }, created_at_ms: 1000 } }), { status: 200, headers: { "content-type": "application/json" } });
     };
     const client = createWorkflowClient(fetchImpl);
@@ -299,7 +299,7 @@ describe("workflow API contract", () => {
     await client.createDefinition({ name: "review-release", source: "phase('Review')" });
     await client.updateDefinition("review-release", { source: "phase('Ship')", expectedRevision: 4 });
     await client.deleteDefinition("review-release", 4);
-    await client.setAutomationEnabled("automation-review", { enabled: true, expectedRevision: 2 });
+    expect((await client.setAutomationEnabled("automation-review", { enabled: true, expectedRevision: 2 })).diagnostic).toBe("invalid cron");
     await client.run("review-release", { branch: "main" }, "attempt-1");
 
     expect(calls.map(({ url, init }) => ({ url, method: init?.method ?? "GET", body: init?.body }))).toEqual([

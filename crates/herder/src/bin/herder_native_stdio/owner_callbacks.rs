@@ -3,6 +3,9 @@ use super::{
     owner_opencode::BoundOwner,
     owner_reads::{IndexEnrichment, authorize_reference, read_store},
 };
+#[path = "owner_callbacks/retry.rs"]
+mod retry;
+use retry::{CallbackStamp, busy_stamp, callback_stamp, unchanged};
 use herder::{
     application::{
         claude_web_parent::{ClaudeWebParent, CloudCompletion, cloud_wait_session, is_claude_web},
@@ -435,52 +438,6 @@ mod reportable_tests {
 /// every child.
 const FULL_READ_BUDGET: usize = 8;
 
-const MAX_INDEX_REVISION_RETRIES: u8 = 2;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CallbackStamp {
-    native: i64,
-    revision_conflicts: u8,
-    retry_pending: bool,
-}
-
-impl CallbackStamp {
-    fn settled(native: i64) -> Self {
-        Self { native, revision_conflicts: 0, retry_pending: false }
-    }
-}
-
-/// A conflict permits two fresh observations at the same native stamp. Each
-/// consumes the normal scan budget, captures a new revision and reads again.
-fn callback_stamp(
-    previous: Option<CallbackStamp>,
-    native: i64,
-    enrichment: IndexEnrichment,
-) -> CallbackStamp {
-    match enrichment {
-        IndexEnrichment::RevisionConflict => {
-            let conflicts = previous.filter(|seen| seen.native == native)
-                .map_or(0, |seen| seen.revision_conflicts).saturating_add(1);
-            CallbackStamp {
-                native,
-                revision_conflicts: conflicts,
-                retry_pending: conflicts <= MAX_INDEX_REVISION_RETRIES,
-            }
-        }
-        IndexEnrichment::Applied | IndexEnrichment::Unavailable => CallbackStamp::settled(native),
-    }
-}
-
-/// A native stamp can stay unchanged while a bounded index retry is pending.
-fn unchanged<K: std::hash::Hash + Eq>(
-    seen: &HashMap<K, CallbackStamp>,
-    child: &K,
-    stamp: Option<&i64>,
-) -> bool {
-    stamp.is_some_and(|stamp| seen.get(child)
-        .is_some_and(|seen| seen.native == *stamp && !seen.retry_pending))
-}
-
 fn callback_recorded(binding: &BoundOwner, child: &str, turn: &str) -> bool {
     let Ok(db) = read_store(&binding.policy) else {
         return false;
@@ -762,6 +719,8 @@ fn scan(
                     );
                     if let (Some(stamp), Ok(observed)) = (stamp, &observation) {
                         seen.insert(key.clone(), callback_stamp(previous, stamp, observed.index_enrichment));
+                    } else if let (Some(stamp), Err("observation_busy")) = (stamp, &observation) {
+                        seen.insert(key.clone(), busy_stamp(previous, stamp));
                     }
                     observation
                 },
@@ -1376,6 +1335,7 @@ mod tests {
         let stamp = |native, conflicts, pending| CallbackStamp {
             native,
             revision_conflicts: conflicts,
+            busy_attempts: 0,
             retry_pending: pending,
         };
         for (previous, native, outcome, expected) in [

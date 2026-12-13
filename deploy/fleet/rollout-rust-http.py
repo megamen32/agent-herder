@@ -151,7 +151,7 @@ def legacy_workflow_store(environment: bytes, cwd: Path) -> Path:
     root = Path(os.fsdecode(values[0])) if values and values[0] else Path(".herder-workflows")
     if not root.is_absolute():
         root = cwd / root
-    return root / "workflows.json"
+    return Path(os.path.normpath(root / "workflows.json"))
 
 
 def legacy_generation(status: dict[str, str]) -> tuple[int, str] | None:

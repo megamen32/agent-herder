@@ -1016,7 +1016,7 @@ def registration_authority(pin, bundle):
             pinned = db.execute(
                 "SELECT generation, gate_device, gate_inode, database_device, database_inode "
                 "FROM humanstop_authority WHERE singleton=1").fetchone()
-            if version != 4 or pinned != identity:
+            if version not in (4, 5) or pinned != identity:
                 raise ValueError("registration authority identity does not match bootstrap seed")
             for table in ("intents", "session_bindings", "humanstop_sessions"):
                 if db.execute("SELECT 1 FROM " + table + " LIMIT 1").fetchone():

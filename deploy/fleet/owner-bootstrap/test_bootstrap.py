@@ -9,6 +9,7 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import importlib.util
 
 
 def snapshot(root):
@@ -66,6 +67,14 @@ def main():
         assert seed["gate"] == str(authority / "gate")
         assert seed["profile_seed"] == str(authority / "seed.json")
         assert json.loads(Path(seed["profile_seed"]).read_text()) == seed
+        spec = importlib.util.spec_from_file_location("candidate", Path(__file__).parents[1] / "process-leases-candidate.py")
+        candidate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(candidate)
+        pin = {"path": seed["profile_seed"], "sha256": candidate.digest(Path(seed["profile_seed"]))}
+        selected, identity = candidate.registration_authority(pin, root / "unrelated-bundle")
+        assert selected == {key: seed[key] for key in ("database", "gate", "generation")}
+        assert identity["database_inode"] == Path(seed["database"]).stat().st_ino
+        assert identity["gate_inode"] == Path(seed["gate"]).stat().st_ino
         assert stat.S_IMODE(authority.stat().st_mode) == 0o700
         assert all(stat.S_IMODE(p.stat().st_mode) == 0o600
                    for p in authority.iterdir() if p.is_file())

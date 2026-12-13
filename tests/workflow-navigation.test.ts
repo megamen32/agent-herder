@@ -40,7 +40,7 @@ function navigationFixture() {
         }
       } }, resolution, values.activeKey, page,
       // Inject the pure decision; workflow-policy tests cover that decision separately.
-      (currentPage: string) => currentPage !== "workflows",
+      (currentPage: string) => currentPage === "chat",
       set("remoteSelection"), (hash: string) => { values.hash = hash; writes.push(hash); },
       set("deepLinkKey"), set("activeKey"), set("mobileView"));
     },
@@ -69,6 +69,14 @@ describe("Workflows keeps ownership of its page during session-list refresh", ()
     expect(fixture.values.remoteSelection).toEqual(fixture.address);
     expect(fixture.writes).toEqual([fixture.key]);
     expect(fixture.values.mobileView).toBe("chat");
+  });
+  it.each(["jobs", "statistics"])("does not restore chat when navigating to %s", page => {
+    const fixture = navigationFixture();
+    const resolution = { kind: "remote", address: fixture.address };
+    fixture.render("chat", resolution);
+    fixture.render(page, resolution);
+    expect(fixture.values.remoteSelection).toBeUndefined();
+    expect(fixture.writes).toEqual([fixture.key]);
   });
 
   it("preserves local session resolution on the chat page", () => {
