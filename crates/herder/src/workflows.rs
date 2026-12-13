@@ -447,7 +447,6 @@ enum ImmediateStart {
     NotAdmitted,
     Reconcile,
 }
-
 fn external_reconciliation_bindings(id: &str, journal: &Value, result: Option<&Value>) -> Value {
     let Ok(journal) = serde_json::from_value::<Journal>(journal.clone()) else {
         return json!([]);
@@ -6506,6 +6505,7 @@ impl WorkflowApplication {
             if matches!(job.state, JobState::Cancelling | JobState::Cancelled) {
                 return;
             }
+            metadata["events"] = json!(event_merge::merge_events(job.metadata.as_ref().and_then(|old| old["events"].as_array()).map_or(&[], Vec::as_slice), metadata["events"].as_array().map_or(&[], Vec::as_slice)));
             let immediate_intents = immediate_effect_intents(job);
             if !immediate_intents.is_empty() {
                 metadata["immediate_effect_intents"] = json!(immediate_intents);
