@@ -90,31 +90,17 @@ pub fn parse_config(input: &str) -> Result<Config, String> {
     Ok(config)
 }
 
-const METHODS: &[(&str, &str)] = &[
-    ("ahap_list_sessions", "listSessions"),
-    ("ahap_get_session", "getSession"),
-    ("ahap_get_messages", "getSessionMessages"),
-    ("ahap_send_message", "sendMessage"),
-    ("ahap_stop_turn", "stopTurn"),
-    ("ahap_create_session", "createSession"),
-    ("ahap_list_models", "listModels"),
-    ("ahap_respond_permission", "respondPermission"),
-];
-
 pub fn method(name: &str) -> Option<&'static str> {
-    METHODS
-        .iter()
-        .find(|(tool, _)| *tool == name)
-        .map(|(_, method)| *method)
+    herder::adapters::ahap_contract::by_tool(name).map(|spec| spec.name)
 }
 
 pub fn tool_names(methods: &[String]) -> Vec<&'static str> {
     std::iter::once("ahap_list_adapters")
         .chain(
-            METHODS
+            herder::adapters::ahap_contract::METHODS
                 .iter()
-                .filter(|(_, m)| methods.iter().any(|x| x == m))
-                .map(|(n, _)| *n),
+                .filter(|spec| methods.iter().any(|x| x == spec.name))
+                .map(|spec| spec.tool),
         )
         .collect()
 }
