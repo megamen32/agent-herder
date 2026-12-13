@@ -90,16 +90,18 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
-    struct Fake { calls: Mutex<Vec<(String, Value)>>, legacy: bool, invalidated: bool }
+    struct Fake { calls: Mutex<Vec<(String, Value)>>, legacy: bool, invalidated: bool, fail_after_claim: Option<&'static str> }
     impl BrowserMcp for Fake {
         fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
             let mut calls = self.calls.lock().unwrap();
             calls.push((tool.into(), args.clone()));
+            let claimed = calls.iter().any(|(t, _)| t == "browser_tab_claim");
+            if claimed && self.fail_after_claim == Some("list") && tool == "browser_tabs" && args["action"] == "list" { return Err(ParentSinkError::unknown("fixture")); }
             Ok(match tool {
                 "browser_tabs" if args["action"] == "list" => {
                     let created = calls.iter().any(|(t, a)| t == "browser_tabs" && a["action"] == "create");
                     let key = calls.iter().find(|(t, _)| t == "browser_tab_label_set").map(|(_, a)| a["routeKey"].clone());
-                    let mut result = json!({"browserId":"profile","tabs":if created { vec![json!({"tabId":9,"windowId":7,"url":"https://chatgpt.com/","routeKey":if self.invalidated { None } else { key }})] } else { vec![] },"leases":[]});
+                    let mut result = json!({"browserId":"profile","tabs":if created { vec![json!({"tabId":9,"windowId":if claimed && self.fail_after_claim == Some("window") { 8 } else { 7 },"url":if claimed && self.fail_after_claim == Some("path") { "https://chatgpt.com/c/other" } else { "https://chatgpt.com/" },"routeKey":if self.invalidated || (claimed && self.fail_after_claim == Some("label")) { None } else { key }})] } else { vec![] },"leases":[]});
                     if !self.legacy { result["routeLabelsVersion"] = json!(1); } result
                 }
                 "browser_tabs" if args["action"] == "create" => json!({"tab":{"tabId":9},"lease":{"leaseId":"lease"},"sessionId":"session"}),
@@ -143,6 +145,24 @@ mod tests {
             assert_eq!(calls.iter().filter(|(t, a)| t == "browser_tabs" && a["action"] == "create").count(), 2);
             assert!(!calls.iter().any(|(t, _)| t == "browser_tab_claim"));
             if legacy { assert!(!calls.iter().any(|(t, _)| t == "browser_tab_label_set")); }
+        }
+    }
+
+    #[tokio::test]
+    async fn conditional_claim_failures_release_without_closing() {
+        for failure in ["list", "window", "path", "label"] {
+            let home = tempfile::tempdir().unwrap();
+            let fake = Arc::new(Fake { fail_after_claim: Some(failure), ..Default::default() });
+            let config = Config { provider: Provider::ChatGpt, identity: CdpTargetIdentity { node_id:"node".into(), instance_id:"instance".into(), browser_context_id:"profile".into(), target_id:"bezbrowser-anchor".into() }, endpoint:"https://chatgpt.com".into(), scope:"a".repeat(64), origin_port:None, extension:None, browser_id:Some("profile".into()), bezbrowser_namespace:Some("binding".into()), bezbrowser_legacy_namespace:None, bezbrowser:Some(fake.clone()), home:home.path().into(), cwd:home.path().into() };
+            Sessions::open(&config).await.unwrap().close().await;
+            assert!(Sessions::open(&config).await.is_err(), "{failure}");
+            let calls = fake.calls.lock().unwrap();
+            assert_eq!(calls.iter().filter(|(tool, _)| tool == "browser_tab_release").count(), 2, "{failure}");
+            assert!(!calls.iter().any(|(tool, args)| tool == "browser_tabs" && args["action"] == "close"), "{failure}");
+            let claim = calls.iter().find(|(tool, _)| tool == "browser_tab_claim").unwrap();
+            assert_eq!(claim.1["expectedRoute"]["windowId"], 7);
+            assert!(claim.1["expectedRoute"]["routeKey"].is_string());
+            assert!(claim.1.get("leaseId").is_none() && claim.1.get("force").is_none());
         }
     }
 }
