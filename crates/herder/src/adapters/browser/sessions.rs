@@ -342,6 +342,7 @@ impl AnswerReadyState {
 /// Created conversations retain their native route in the existing draft store.
 pub(super) struct Sessions {
     anchor: Page,
+    anchor_slot: anchor::Slot,
     writer: Option<(String, Page)>,
     reserved: std::collections::HashMap<String, Page>,
     drafts: DraftStore,
@@ -355,9 +356,10 @@ impl Sessions {
         Self::with_anchor(config, anchor)
     }
 
-    fn with_anchor(config: &Config, anchor: Page) -> Result<Self, RpcError> {
+    fn with_anchor(config: &Config, mut anchor: Page) -> Result<Self, RpcError> {
         let drafts = Self::store(config);
         Ok(Self {
+            anchor_slot: anchor::Slot::new(config, &mut anchor),
             anchor,
             drafts,
             writer: None,
@@ -453,13 +455,7 @@ impl Sessions {
 
     pub(super) async fn create(&mut self, config: &Config, title: &str) -> Result<Value, RpcError> {
         self.verify_create_anchor(config).await?;
-        let draft = if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
-            let page = super::tab_open::open(config, super::tab_choice::Intent::Fresh).await?;
-            match self.drafts.create(title) {
-                Ok(draft) => { self.reserved.insert(draft.id.clone(), page); draft }
-                Err(error) => { page.close_created().await; return Err(stored_error(error)); }
-            }
-        } else { self.drafts.create(title).map_err(stored_error)? };
+        let draft = self.reserve_draft(config, title).await?;
         Ok(session(
             config,
             &config.provider.public_draft(&draft),
@@ -1089,21 +1085,23 @@ impl Sessions {
         use BrowserSubmitError::{BeforeSend, Unknown};
         // A reserved draft stays uncertain across a crash or a missing receipt.
         self.drafts.begin(key).map_err(|_| Unknown)?;
-        let reserved = if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
-            self.reserved.remove(key).ok_or(RpcError::Missing)
-        } else { Page::create(config).await };
-        let mut fresh = match reserved {
+        let use_anchor = self.anchor_slot.matches(key);
+        let reserved = if use_anchor { Ok(None) } else if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
+            self.reserved.remove(key).map(Some).ok_or(RpcError::Missing)
+        } else { Page::create(config).await.map(Some) };
+        let mut owned = match reserved {
             Ok(page) => page,
             Err(_) => {
                 self.drafts.reset(key).map_err(|_| Unknown)?;
                 return Err(BrowserSubmitError::Refused(super::Refusal::Page));
             }
         };
+        let fresh = owned.as_mut().unwrap_or(&mut self.anchor);
         let target = fresh.target().to_owned();
         // Set only after the attempt is durably armed; a later read error must
         // never be mistaken for "nothing could have been sent".
         let armed = std::cell::Cell::new(false);
-        let submitted = match &mut fresh {
+        let submitted = match &mut *fresh {
             Page::Zai(page) => {
                 let target = page.identity().target_id.clone();
                 page.submit_with_ticket(None, text, files, |ticket| {
@@ -1136,6 +1134,9 @@ impl Sessions {
                     Err(BeforeSend)
                 }
             }),
+        };
+        let Some(mut fresh) = owned else {
+            return self.finish_anchor(key, deadline, text, armed.get(), submitted).await;
         };
         match submitted {
             Ok((remote, message)) if valid_route(&remote) && super::valid_label(&message) => {

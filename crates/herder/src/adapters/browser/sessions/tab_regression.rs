@@ -78,17 +78,37 @@ async fn repeated_unknown_get_never_creates_tabs() {
 }
 
 #[tokio::test]
-async fn explicit_create_reserves_its_writer_and_list_preserves_local_drafts() {
+async fn cold_create_and_first_send_use_one_tab_and_list_preserves_local_drafts() {
     let home = tempfile::tempdir().unwrap();
     let browser = Arc::new(Browser::default());
     let config = config(home.path(), browser.clone());
     let mut sessions = Sessions::open(&config).await.unwrap();
     sessions.create(&config, "fixture").await.unwrap();
     let draft = sessions.drafts.list().unwrap().pop().unwrap();
-    assert_eq!(sessions.reserved[&draft.id].target(), "bezbrowser-tab-2");
+    assert!(sessions.anchor_slot.matches(&draft.id));
+    assert_eq!(browser.0.load(Ordering::SeqCst), 1);
     assert_eq!(sessions.list(&config, 10).await.unwrap().as_array().unwrap().len(), 1);
     let _ = sessions.send(&config, &config.provider.public_draft(&draft), "input", "hello", &[], None).await;
+    assert_eq!(browser.0.load(Ordering::SeqCst), 1);
+    sessions.create(&config, "second").await.unwrap();
     assert_eq!(browser.0.load(Ordering::SeqCst), 2);
+    assert_eq!(sessions.reserved.len(), 1);
+}
+
+#[tokio::test]
+async fn confirmed_anchor_send_keeps_the_same_target_without_cleanup_tabs() {
+    let home = tempfile::tempdir().unwrap();
+    let browser = Arc::new(Browser::default());
+    let config = config(home.path(), browser.clone());
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    sessions.create(&config, "fixture").await.unwrap();
+    let draft = sessions.drafts.list().unwrap().pop().unwrap();
+    sessions.drafts.begin(&draft.id).unwrap();
+    sessions.finish_anchor(&draft.id, poll_deadline(), "hello", true,
+        Ok((REMOTE.into(), "message".into()))).await.unwrap();
+    assert_eq!(sessions.drafts.get(&draft.id).unwrap().target_id.as_deref(), Some("bezbrowser-tab-1"));
+    assert!(!sessions.anchor_slot.matches(&draft.id));
+    assert_eq!(browser.0.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

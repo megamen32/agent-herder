@@ -1,11 +1,86 @@
-use super::{Config, Page, RpcError, Sessions};
+use super::{BrowserSubmitError, Config, Draft, Page, RpcError, Sessions, stored_error, valid_route};
+use crate::adapters::browser::{tab_choice::Intent, tab_open, valid_label};
 use crate::adapters::{cdp::CdpError, chatgpt::ChatGptReadError};
 
 fn missing_anchor(error: &ChatGptReadError) -> bool {
     matches!(error, ChatGptReadError::Cdp(CdpError::TabNotFound))
 }
 
+pub(super) enum Slot {
+    Fresh,
+    Reserved(String),
+    Reader,
+}
+
+impl Slot {
+    pub(super) fn new(config: &Config, page: &mut Page) -> Self {
+        if config.bezbrowser.is_some() && matches!(page, Page::ChatGpt(_)) && page.connection().owns_target() {
+            Self::Fresh
+        } else {
+            Self::Reader
+        }
+    }
+
+    pub(super) fn matches(&self, key: &str) -> bool {
+        matches!(self, Self::Reserved(id) if id == key)
+    }
+}
+
 impl Sessions {
+    pub(super) async fn reserve_draft(&mut self, config: &Config, title: &str) -> Result<Draft, RpcError> {
+        if config.bezbrowser.is_none() || !matches!(self.anchor, Page::ChatGpt(_)) {
+            return self.drafts.create(title).map_err(stored_error);
+        }
+        if matches!(self.anchor_slot, Slot::Fresh) {
+            let draft = self.drafts.create(title).map_err(stored_error)?;
+            self.anchor_slot = Slot::Reserved(draft.id.clone());
+            return Ok(draft);
+        }
+        let page = tab_open::open(config, Intent::Fresh).await?;
+        match self.drafts.create(title) {
+            Ok(draft) => {
+                self.reserved.insert(draft.id.clone(), page);
+                Ok(draft)
+            }
+            Err(error) => {
+                page.close_created().await;
+                Err(stored_error(error))
+            }
+        }
+    }
+
+    pub(super) async fn finish_anchor(
+        &mut self, key: &str, deadline: super::Instant, text: &str, armed: bool,
+        submitted: Result<(String, String), BrowserSubmitError>,
+    ) -> Result<String, BrowserSubmitError> {
+        use BrowserSubmitError::{BeforeSend, Refused, Unknown};
+        match submitted {
+            Ok((remote, message)) if valid_route(&remote) && valid_label(&message) => {
+                self.anchor_slot = Slot::Reader;
+                self.drafts.bind(key, &remote, &message, self.anchor.target()).map_err(|_| Unknown)?;
+                Ok(message)
+            }
+            Err(error @ (BeforeSend | Refused(_))) => {
+                if armed { let _ = self.anchor.clear_home_draft(text).await; }
+                self.drafts.reset(key).map_err(|_| Unknown)?;
+                Err(error)
+            }
+            _ => {
+                self.anchor_slot = Slot::Reader;
+                let ticket = self.drafts.get(key).ok().and_then(|d| d.chatgpt_attempt?.ticket);
+                if let Some(ticket) = ticket
+                    && let Ok(Some(remote)) = self.anchor.first_send_route(&ticket, deadline).await
+                    && valid_route(&remote)
+                {
+                    let _ = self.drafts.uncertain_chatgpt(key, &remote);
+                } else {
+                    let _ = self.drafts.uncertain(key);
+                }
+                Err(Unknown)
+            }
+        }
+    }
+
     pub(super) fn store(config: &Config) -> super::DraftStore {
         use super::DraftStore;
         let identity = &config.identity;
@@ -36,6 +111,7 @@ impl Sessions {
             match page.verify_account_pin().await {
                 Err(error) if missing_anchor(&error) => {
                     self.anchor = Page::anchor(config).await?;
+                    self.anchor_slot = Slot::new(config, &mut self.anchor);
                     return Ok(());
                 }
                 Err(error) => return Err(error.into()),
