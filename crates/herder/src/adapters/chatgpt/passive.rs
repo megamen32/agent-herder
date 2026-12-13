@@ -126,6 +126,25 @@ mod tests {
             assert_eq!(read_account_pin(pin), "abcdef");
         }
     }
+    #[test]
+    fn read_errors_are_classified() {
+        assert_eq!(
+            classify_read_error(&ChatGptReadError::WrongOrigin),
+            PassiveError::AccountChanged
+        );
+        assert_eq!(
+            classify_read_error(&ChatGptReadError::AccountMismatch),
+            PassiveError::AccountChanged
+        );
+        assert_eq!(
+            classify_read_error(&ChatGptReadError::InvalidResponse),
+            PassiveError::Transport
+        );
+        assert_eq!(
+            classify_read_error(&ChatGptReadError::ProviderStatus(500)),
+            PassiveError::Transport
+        );
+    }
 }
 // Read-only discovery of an existing ChatGPT page. No creation or navigation.
 use super::{ChatGptReadError, ChatGptReader};
@@ -176,11 +195,36 @@ pub fn select_target(
     Ok(Some(target.id.clone()))
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum PassiveError {
     Transport,
     Duplicate,
     AccountChanged,
+}
+fn classify_read_error(error: &ChatGptReadError) -> PassiveError {
+    match error {
+        ChatGptReadError::AccountMismatch | ChatGptReadError::WrongOrigin => {
+            PassiveError::AccountChanged
+        }
+        _ => PassiveError::Transport,
+    }
+}
+pub struct PassiveReader {
+    reader: ChatGptReader,
+    conversation: String,
+}
+impl PassiveReader {
+    pub async fn read_conversation(
+        &mut self,
+    ) -> Result<Vec<super::NormalizedMessage>, PassiveError> {
+        self.reader
+            .read_conversation(&self.conversation)
+            .await
+            .map_err(|error| classify_read_error(&error))
+    }
+    pub async fn close(self) {
+        self.reader.close().await;
+    }
 }
 fn read_account_pin(account: &str) -> String {
     account.to_ascii_lowercase()
@@ -193,7 +237,7 @@ pub async fn observe(
     browser_id: &str,
     conversation: &str,
     account: &str,
-) -> Result<Option<ChatGptReader>, PassiveError> {
+) -> Result<Option<PassiveReader>, PassiveError> {
     let browser = browser_id.to_owned();
     let transport = mcp.clone();
     let tabs = tokio::task::spawn_blocking(move || {
@@ -262,16 +306,10 @@ pub async fn observe(
     }
     if let Err(error) = reader.verify_account_pin().await {
         reader.close().await;
-        return Err(
-            if matches!(
-                error,
-                ChatGptReadError::AccountMismatch | ChatGptReadError::WrongOrigin
-            ) {
-                PassiveError::AccountChanged
-            } else {
-                PassiveError::Transport
-            },
-        );
+        return Err(classify_read_error(&error));
     }
-    Ok(Some(reader))
+    Ok(Some(PassiveReader {
+        reader,
+        conversation: conversation.into(),
+    }))
 }
