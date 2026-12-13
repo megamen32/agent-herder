@@ -13,6 +13,7 @@ pub mod adapters {
     pub mod fast_agent_port;
     pub mod qoder_port;
     pub mod acp_port;
+    pub mod hermes_port;
     pub mod codex {
         pub mod connection;
         pub mod control;
@@ -68,6 +69,7 @@ pub mod application {
     pub mod launcher_identity;
     pub mod launcher_judge;
     pub mod launcher_models;
+    pub mod launcher_mutation;
     pub mod launcher_observation;
     pub mod launcher_plan;
     pub mod launcher_quota;
