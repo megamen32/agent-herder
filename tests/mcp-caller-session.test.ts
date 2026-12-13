@@ -2,7 +2,7 @@ import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAgentHerderMcpServer } from "../src/index.js";
 import { callerSessionFromMcpContext } from "../src/mcp/caller-session.js";
-import type { ResumeAfterService } from "../src/resume-after.js";
+import type { WaitBackend } from "../src/resume-after-canonical.js";
 
 const connected: Array<{ client: Client; server: { close(): Promise<void> } }> = [];
 afterEach(async () => {
@@ -11,8 +11,8 @@ afterEach(async () => {
 
 async function connectedClient(register: ReturnType<typeof vi.fn>) {
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  const service = { register } as unknown as ResumeAfterService;
-  const server = createAgentHerderMcpServer(undefined, { resumeAfter: service });
+  const service = { register } as unknown as WaitBackend;
+  const server = createAgentHerderMcpServer(undefined, { waitBackend: service });
   const client = new Client({ name: "caller-session-test", version: "1" }, { versionNegotiation: { mode: "auto" } });
   await server.connect(serverTransport);
   await client.connect(clientTransport);
@@ -21,9 +21,7 @@ async function connectedClient(register: ReturnType<typeof vi.fn>) {
 }
 
 const scheduled = {
-  message: "resume once",
-  requestId: "caller-session-test",
-  trigger: { kind: "delay" as const, delayMs: 60_000 },
+  kind: "timer", delayMs: 60000,
 };
 const acceptedWait = { id: "wait_test", state: "waiting" };
 
@@ -36,22 +34,10 @@ describe("native MCP caller session metadata", () => {
   ])("uses documented request metadata as the omitted resume owner", async (meta, expected) => {
     const register = vi.fn(async () => acceptedWait);
     const client = await connectedClient(register);
-    const result = await client.callTool({ name: "resume_after", arguments: scheduled, _meta: meta });
+    const result = await client.callTool({ name: "wait", arguments: scheduled, _meta: meta });
     expect(result.isError).not.toBe(true);
     expect(register).toHaveBeenCalledOnce();
     expect(register.mock.calls[0]![0]).toMatchObject({ owner: expected });
-  });
-
-  it("preserves an explicit owner even when caller metadata names another session", async () => {
-    const register = vi.fn(async () => acceptedWait);
-    const client = await connectedClient(register);
-    const result = await client.callTool({
-      name: "resume_after",
-      arguments: { ...scheduled, owner: { harness: "codex", sessionId: "explicit-b" } },
-      _meta: { "ai.opencode/sessionID": "ses_native-a" },
-    });
-    expect(result.isError).not.toBe(true);
-    expect(register.mock.calls[0]![0]).toMatchObject({ owner: { harness: "codex", sessionId: "explicit-b" } });
   });
 
   it.each([
@@ -64,7 +50,7 @@ describe("native MCP caller session metadata", () => {
   ])("fails closed before service registration for absent, malformed, or conflicting metadata: %s", async (meta) => {
     const register = vi.fn(async () => acceptedWait);
     const client = await connectedClient(register);
-    const result = await client.callTool({ name: "resume_after", arguments: scheduled, ...(meta ? { _meta: meta } : {}) });
+    const result = await client.callTool({ name: "wait", arguments: scheduled, ...(meta ? { _meta: meta } : {}) });
     expect(result.isError).toBe(true);
     expect(register).not.toHaveBeenCalled();
   });

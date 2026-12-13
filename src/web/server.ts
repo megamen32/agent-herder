@@ -66,7 +66,7 @@ import { createMiniMaxQuotaPreflight } from "../automation/minimax-quota-preflig
 import { healthModelForHarness, normalizeHealthExecution } from "../health-remediation.js";
 import { convertHermesExport } from "../hermes-conversion.js";
 import { AgentResumeClient, type ResumeReceipt, type ResumeTransportRequest } from "../resume-transport.js";
-import type { ResumeAfterBackend, ResumeAfterWait } from "../resume-after.js";
+import type { WaitBackend, WaitRecord } from "../resume-after-canonical.js";
 import type { CadenceSchedule, CadenceScheduler } from "../cadence-scheduler.js";
 import { ChoiceRegistry, ChoiceRegistryLockUnavailableError, type PendingChoice } from "../autopilot/choice-registry.js";
 import { AutopilotPolicyRevisionConflictError, AutopilotPolicyStore } from "../autopilot/policy-store.js";
@@ -186,7 +186,7 @@ export interface WebDependencies {
   /** Ordered per-project harness routes with their durable attempt log. */
   projectLaunchDispatch?: ProjectLaunchDispatcher;
   choiceQuery?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>;
-  /** Cancels the still-waiting resume_after wake bound to an answered HumanRequest. */
+  /** Cancels the still-waiting wait_register wake bound to an answered HumanRequest. */
   humanRequestJoin?: (requestId: string, reason: string) => Promise<number>;
   autopilotPolicyStore?: AutopilotPolicyStore;
   autopilotSessionStore?: AutopilotSessionStore;
@@ -215,7 +215,7 @@ export interface WebDependencies {
   sessionObservationIntervalMs?: number;
   jobs?: HerderJobRegistry;
   /** Read/control the process-owned one-shot scheduled wakes. */
-  resumeAfter?: ResumeAfterBackend;
+  waitBackend?: WaitBackend;
   /** Read/control the process-owned repeating exact-session cadence. */
   cadence?: CadenceScheduler;
   /** Reuse the process-owned canonical delivery core across HTTP and MCP ingress. */
@@ -275,11 +275,11 @@ function scheduledTaskMessage(message: string): string {
 
 async function scheduledTaskView(
   kind: ScheduledTaskKind,
-  row: CadenceSchedule | ResumeAfterWait,
+  row: CadenceSchedule | WaitRecord,
   supervisor: SessionSupervisor,
 ): Promise<ScheduledTaskView> {
   const cadenceRow = kind === "cadence" ? row as CadenceSchedule : undefined;
-  const resumeRow = kind === "resume-after" ? row as ResumeAfterWait : undefined;
+  const resumeRow = kind === "resume-after" ? row as WaitRecord : undefined;
   // Cadence rows created before the harness field was introduced are Codex
   // rows. Do not fall through to the resume-after owner when projecting one
   // of those legacy cadence records: that hides the whole source behind an
@@ -317,7 +317,7 @@ async function scheduledTaskView(
 
 async function readScheduledTaskViews(
   cadence: CadenceScheduler | undefined,
-  resumeAfter: ResumeAfterBackend | undefined,
+  waitBackend: WaitBackend | undefined,
   supervisor: SessionSupervisor,
 ): Promise<{ tasks: ScheduledTaskView[]; errors: Array<{ source: ScheduledTaskKind; error: string }> }> {
   const tasks: ScheduledTaskView[] = [];
@@ -329,9 +329,9 @@ async function readScheduledTaskViews(
       errors.push({ source: "cadence", error: error instanceof Error ? error.message : String(error) });
     }
   }
-  if (resumeAfter) {
+  if (waitBackend) {
     try {
-      for (const row of await resumeAfter.list()) tasks.push(await scheduledTaskView("resume-after", row, supervisor));
+      for (const row of await waitBackend.list()) tasks.push(await scheduledTaskView("resume-after", row, supervisor));
     } catch (error) {
       errors.push({ source: "resume-after", error: error instanceof Error ? error.message : String(error) });
     }
@@ -1211,7 +1211,7 @@ export function createWebServer(dependencies: WebDependencies): Server {
       // checks the owner of the request itself.
       if (await settingsApi(request, response)) return;
       if (await rag.handleHttp(request, response, async (harness, id) => (await dependencies.adapters.get(harness)?.getSession(id)) || undefined)) return;
-      await route(request, response, supervisor, dependencies.adapters, dependencies.humanRequests, dependencies.projectLaunchDispatch, mcpNodeHandler, dependencies.adapterRegistry, mcpAuthToken, dependencies.allowOwnerLoopbackMcp === true, dependencies.choiceRegistry, selectedResume, dependencies.humanResume, manualChoiceResume, dependencies.choiceQuery, dependencies.autopilotSessionStore, dependencies.autopilotPolicyStore, dependencies.sessionAutostartStore, dependencies.automationLaunchPolicyStore, sessionVisualizer, dependencies.jobs, dependencies.herderEvents, userMessageDelivery, dependencies.autoCompactService, dependencies.autoCompactStore, sessionImages, dependencies.backgroundAutopilotStop, dependencies.integratorRuntime, dependencies.scopedSupervisorFactory, noticeplaceHealthObserver, launchHealthPlans, dependencies.automationDisarmStore, dependencies.automationDisarmTransport, dependencies.noticeAnswerFetch, dependencies.composerTranscriber, dependencies.sessionQueueControl, dependencies.mcpOAuthTokenStore, dependencies.humanRequestJoin, dependencies.projectIntegrationWake, dependencies.chatCommands, dependencies.canonicalRuntimeStatus, dependencies.resumeAfter, dependencies.cadence, dependencies.canonicalClient);
+      await route(request, response, supervisor, dependencies.adapters, dependencies.humanRequests, dependencies.projectLaunchDispatch, mcpNodeHandler, dependencies.adapterRegistry, mcpAuthToken, dependencies.allowOwnerLoopbackMcp === true, dependencies.choiceRegistry, selectedResume, dependencies.humanResume, manualChoiceResume, dependencies.choiceQuery, dependencies.autopilotSessionStore, dependencies.autopilotPolicyStore, dependencies.sessionAutostartStore, dependencies.automationLaunchPolicyStore, sessionVisualizer, dependencies.jobs, dependencies.herderEvents, userMessageDelivery, dependencies.autoCompactService, dependencies.autoCompactStore, sessionImages, dependencies.backgroundAutopilotStop, dependencies.integratorRuntime, dependencies.scopedSupervisorFactory, noticeplaceHealthObserver, launchHealthPlans, dependencies.automationDisarmStore, dependencies.automationDisarmTransport, dependencies.noticeAnswerFetch, dependencies.composerTranscriber, dependencies.sessionQueueControl, dependencies.mcpOAuthTokenStore, dependencies.humanRequestJoin, dependencies.projectIntegrationWake, dependencies.chatCommands, dependencies.canonicalRuntimeStatus, dependencies.waitBackend, dependencies.cadence, dependencies.canonicalClient);
     } catch (err) {
       // A cancelled/streaming response cannot receive a second JSON status.
       // Re-throwing from this async listener would terminate the singleton.
@@ -1668,7 +1668,7 @@ export async function computeModelLaunchVerdicts(input: {
   return Object.fromEntries(entries);
 }
 
-async function route(request: IncomingMessage, response: ServerResponse, supervisor: SessionSupervisor, adapters: Map<string, HarnessAdapter>, humanRequests?: HumanRequestRegistry, projectLaunchDispatch?: ProjectLaunchDispatcher, mcpNodeHandler?: NodeMcpRequestHandler, adapterRegistry?: AdapterRegistry, mcpAuthToken?: string, allowOwnerLoopbackMcp=false, choiceRegistry?: ChoiceRegistry, choiceResume?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, humanResume?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, choiceManualResume?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, choiceQuery?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, autopilotSessionStore?: AutopilotSessionStore, autopilotPolicyStore?: AutopilotPolicyStore, sessionAutostartStore?: SessionAutostartStore, automationLaunchPolicyStore?: AutomationLaunchPolicyStore, sessionVisualizer?: (details: SessionDetails) => Promise<string>, jobs?: HerderJobRegistry, events?: HerderEventBus, userMessageDelivery?: UserMessageDelivery, autoCompactService?: AutoCompactService, autoCompactStore?: AutoCompactStore, sessionImages?: SessionImageStore, backgroundAutopilotStop?: BackgroundAutopilotStop, integratorRuntime?: Pick<IntegratorFleetRuntime, "adapterForSession">, scopedSupervisorFactory?: (adapters: Map<string, HarnessAdapter>) => SessionSupervisor, noticeplaceHealthObserver?: NoticeplaceHealthObserver, launchHealthPlans?: LaunchHealthPlans, automationDisarmStore?: AutomationDisarmStore, automationDisarmTransport?: FleetDisarmTransport, noticeAnswerFetch?: typeof fetch, composerTranscriber?: ComposerTranscriber, sessionQueueControl?: SessionQueueControlGateway, mcpOAuthTokenStore?: McpOAuthTokenStore, humanRequestJoin?: (requestId: string, reason: string) => Promise<number>, projectIntegrationWake?: IntegrationWake, chatCommands?: ChatCommandPipeline, canonicalRuntimeStatus?: CanonicalRuntimeStatusSource, resumeAfter?: ResumeAfterBackend, cadence?: CadenceScheduler, canonicalClient?: CanonicalAutomationClient): Promise<void> {
+async function route(request: IncomingMessage, response: ServerResponse, supervisor: SessionSupervisor, adapters: Map<string, HarnessAdapter>, humanRequests?: HumanRequestRegistry, projectLaunchDispatch?: ProjectLaunchDispatcher, mcpNodeHandler?: NodeMcpRequestHandler, adapterRegistry?: AdapterRegistry, mcpAuthToken?: string, allowOwnerLoopbackMcp=false, choiceRegistry?: ChoiceRegistry, choiceResume?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, humanResume?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, choiceManualResume?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, choiceQuery?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, autopilotSessionStore?: AutopilotSessionStore, autopilotPolicyStore?: AutopilotPolicyStore, sessionAutostartStore?: SessionAutostartStore, automationLaunchPolicyStore?: AutomationLaunchPolicyStore, sessionVisualizer?: (details: SessionDetails) => Promise<string>, jobs?: HerderJobRegistry, events?: HerderEventBus, userMessageDelivery?: UserMessageDelivery, autoCompactService?: AutoCompactService, autoCompactStore?: AutoCompactStore, sessionImages?: SessionImageStore, backgroundAutopilotStop?: BackgroundAutopilotStop, integratorRuntime?: Pick<IntegratorFleetRuntime, "adapterForSession">, scopedSupervisorFactory?: (adapters: Map<string, HarnessAdapter>) => SessionSupervisor, noticeplaceHealthObserver?: NoticeplaceHealthObserver, launchHealthPlans?: LaunchHealthPlans, automationDisarmStore?: AutomationDisarmStore, automationDisarmTransport?: FleetDisarmTransport, noticeAnswerFetch?: typeof fetch, composerTranscriber?: ComposerTranscriber, sessionQueueControl?: SessionQueueControlGateway, mcpOAuthTokenStore?: McpOAuthTokenStore, humanRequestJoin?: (requestId: string, reason: string) => Promise<number>, projectIntegrationWake?: IntegrationWake, chatCommands?: ChatCommandPipeline, canonicalRuntimeStatus?: CanonicalRuntimeStatusSource, waitBackend?: WaitBackend, cadence?: CadenceScheduler, canonicalClient?: CanonicalAutomationClient): Promise<void> {
   const url = new URL(request.url || "/", "http://localhost");
   if (await handleMcpOAuthRequest(request, response, { store: mcpOAuthTokenStore })) return;
   if (await handleMcpConnectionRequest(request, response, { configured: !!mcpAuthToken, enabled: !!mcpNodeHandler })) return;
@@ -3500,13 +3500,13 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
   }
 
   if (request.method === "GET" && url.pathname === "/api/scheduled-tasks") {
-    if (!cadence && !resumeAfter) return sendJson(response, 503, { error: "Scheduled task authorities are disabled" });
-    const projection = await readScheduledTaskViews(cadence, resumeAfter, supervisor);
+    if (!cadence && !waitBackend) return sendJson(response, 503, { error: "Scheduled task authorities are disabled" });
+    const projection = await readScheduledTaskViews(cadence, waitBackend, supervisor);
     response.setHeader("cache-control", "no-store");
     return sendJson(response, 200, {
       tasks: projection.tasks,
       errors: projection.errors,
-      sources: { cadence: Boolean(cadence), resumeAfter: Boolean(resumeAfter) },
+      sources: { cadence: Boolean(cadence), resumeAfter: Boolean(waitBackend) },
       generatedAt: new Date().toISOString(),
     });
   }
@@ -3528,12 +3528,12 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
         return sendJson(response, 409, { error: error instanceof Error ? error.message : String(error) });
       }
     }
-    if (!resumeAfter) return sendJson(response, 503, { error: "Resume-after authority is disabled" });
+    if (!waitBackend) return sendJson(response, 503, { error: "Resume-after authority is disabled" });
     if (action !== "cancel") return sendJson(response, 400, { error: "Resume-after action must be cancel" });
     try {
-      const row = await resumeAfter.get(id);
+      const row = await waitBackend.get(id);
       if (!row) return sendJson(response, 404, { error: "Scheduled wake not found" });
-      const updated = await resumeAfter.cancel(id, row.owner);
+      const updated = await waitBackend.cancel(id, row.owner);
       return updated
         ? sendJson(response, 200, { task: await scheduledTaskView("resume-after", updated, supervisor) })
         : sendJson(response, 404, { error: "Scheduled wake not found" });

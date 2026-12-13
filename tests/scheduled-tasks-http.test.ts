@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createWebServer } from "../src/web/server.js";
 import type { CadenceSchedule, CadenceScheduler } from "../src/cadence-scheduler.js";
-import type { ResumeAfterBackend, ResumeAfterWait } from "../src/resume-after.js";
+import type { WaitBackend, WaitRecord } from "../src/resume-after-canonical.js";
 
 const servers: Array<ReturnType<typeof createWebServer>> = [];
 
@@ -30,7 +30,7 @@ describe("scheduled task web surface", () => {
       state: "scheduled",
       sequence: 0,
     };
-    const waitRow: ResumeAfterWait = {
+    const waitRow: WaitRecord = {
       id: "wait_1234567890abcdef1234567890abcdef",
       owner: { harness: "opencode", sessionId: "session-wait" },
       dependencies: [],
@@ -49,7 +49,7 @@ describe("scheduled task web surface", () => {
       list: vi.fn(async () => [waitRow]),
       get: vi.fn(async (id: string) => id === waitRow.id ? waitRow : null),
       cancel: vi.fn(async () => ({ ...waitRow, state: "cancelled" })),
-    } as unknown as ResumeAfterBackend;
+    } as unknown as WaitBackend;
     const supervisor = {
       getSession: vi.fn(async (harness: string, sessionId: string) => ({ id: sessionId, harness, title: "Fixture " + sessionId, cwd: "/tmp/project" })),
     } as any;
@@ -59,7 +59,7 @@ describe("scheduled task web surface", () => {
       supervisor,
       sessionObservationManagedExternally: true,
       cadence,
-      resumeAfter,
+      waitBackend: resumeAfter,
     }));
 
     const listed = await fetch(base + "/api/scheduled-tasks");

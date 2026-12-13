@@ -4,7 +4,7 @@ import { hostname } from "node:os";
 import path from "node:path";
 import type { CanonicalAutomationClient } from "./canonical-herder.js";
 import { readCanonicalPinnedJson, readCanonicalPrivateBytes } from "./canonical-herder.js";
-import type { ResumeAfterWait } from "./resume-after.js";
+import type { WaitRecord } from "./resume-after-canonical.js";
 
 type ObjectValue = Record<string, unknown>;
 const record = (value: unknown): ObjectValue => {
@@ -31,7 +31,7 @@ function settled(wait: ObjectValue): boolean {
 
 export interface RetainedResumeAfter {
   epoch: string;
-  waits: ResumeAfterWait[];
+  waits: WaitRecord[];
   ready: boolean;
   blockers: string[];
 }
@@ -54,7 +54,7 @@ export async function readRetainedResumeAfter(client: CanonicalAutomationClient)
   }
   const names = await fs.readdir(config.directory);
   const expected: string[] = [];
-  const waits: ResumeAfterWait[] = [];
+  const waits: WaitRecord[] = [];
   const blockers: string[] = [];
   for (const value of snapshot.records) {
     const row = record(value);
@@ -76,7 +76,7 @@ export async function readRetainedResumeAfter(client: CanonicalAutomationClient)
     if (!settled(wait)) blockers.push(row.id);
     waits.push({ ...wait, migration: {
       epoch: client.epoch, retained: true, dispatchBlocked: true, recordSha256: row.sha256,
-    } } as unknown as ResumeAfterWait);
+    } } as unknown as WaitRecord);
   }
   if (JSON.stringify(names.sort()) !== JSON.stringify(expected.sort())) throw new Error("canonical_retained_inventory_changed");
   const after = await fs.lstat(config.directory);

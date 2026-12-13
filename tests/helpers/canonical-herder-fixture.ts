@@ -5,15 +5,14 @@ import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
 import type { CanonicalHerderConfig } from "../../src/canonical-herder.js";
-import type { ResumeAfterWait } from "../../src/resume-after.js";
-
+import type { WaitRecord } from "../../src/resume-after-canonical.js";
 type ObjectValue = Record<string, any>;
 const execute = promisify(execFile);
 export const sha256 = (value: string | Buffer): string => createHash("sha256").update(value).digest("hex");
 const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 let executableDigest: Promise<string> | undefined;
 
-export async function canonicalFixture(waits: ResumeAfterWait[] = [], epoch = "migration-test-1") {
+export async function canonicalFixture(waits: WaitRecord[] = [], epoch = "migration-test-1") {
   const root = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), "herder-canonical-wait-")));
   await fs.chmod(root, 0o700);
   const directory = path.join(root, "legacy-waits");
@@ -119,7 +118,8 @@ export class CanonicalCoreFixture {
       }
       return copy(row);
     }
-    if (tool !== "automation_create") throw new Error("unexpected canonical tool");
+    if (tool !== "wait_register") throw new Error("unexpected canonical tool");
+    args = { ...args, rule: copy({ ...args.kind, kind: args.kind.kind === "scheduled" ? "timer" : "session_completion", wake_message: args.wake_message }) };
     const key = JSON.stringify([args.session_ref, args.request_key]);
     const previous = this.keys.get(key);
     if (previous) {
@@ -129,7 +129,7 @@ export class CanonicalCoreFixture {
     }
     const owner = this.bindings.get(args.session_ref);
     if (!owner) throw new Error("owner_not_registered");
-    const rule = copy(args.rule);
+    const rule = args.rule;
     const due = rule.kind === "timer" ? rule.trigger.kind === "delay" ? this.now + rule.trigger.delay_ms : Date.parse(rule.trigger.at) : null;
     const ref = "wait-rule:" + sha256(key);
     const row = {
