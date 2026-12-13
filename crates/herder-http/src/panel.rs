@@ -223,6 +223,7 @@ async fn models(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Detail {
+    #[serde(alias = "runtimeHostId")]
     host_id: Option<String>,
     limit: Option<usize>,
     cursor: Option<String>,

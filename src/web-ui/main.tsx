@@ -1250,7 +1250,7 @@ function App() {
     const base = `/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/details`;
     const runtimeHostId = resolveDetailHost(sessionCatalogRef.current, harness, id, directory.localHostId);
     setDetailsError(undefined);
-    if(hydrateFull){setDetailsVerified(false);if(directory.scope&&directory.localHostId){void viewCache.get<SessionDetails>(directory.scope,{hostId:directory.localHostId,harness,nativeSessionId:id}).then(r=>{if(r&&r.value.session?.id===id&&r.value.session?.harness===harness&&detailsReadGateRef.current.isCurrent(requestId)&&!liveLoaded){setDetails({...r.value,messages:normalizeSessionMessages(r.value.messages)});setCachedDetails(true);setDetailsLoading(false);}});}}
+    if(hydrateFull){setDetailsVerified(false);if(directory.scope&&runtimeHostId){void viewCache.get<SessionDetails>(directory.scope,{hostId:runtimeHostId,harness,nativeSessionId:id}).then(r=>{if(r&&r.value.session?.hostId===runtimeHostId&&r.value.session.id===id&&r.value.session.harness===harness&&detailsReadGateRef.current.isCurrent(requestId)&&!liveLoaded){setDetails({...r.value,messages:normalizeSessionMessages(r.value.messages)});setCachedDetails(true);setDetailsLoading(false);}});}}
     let liveLoaded=false;
     // Фоновое обновление по событию (hydrateFull=false) приходит постоянно, пока
     // активны сессии. Раньше оно гасило details и включало detailsLoading, поэтому
@@ -1262,7 +1262,7 @@ function App() {
       setDetailsHydrating(false);
       setLatestTimingMs(undefined);
       setHydrateTimingMs(undefined);
-      setDetails((current) => current && keyOf(current.session) === key ? current : null);
+      setDetails((current) => current && runtimeHostId && current.session.hostId === runtimeHostId && keyOf(current.session) === key ? current : null);
     }
     try {
       const latestStartedAt = performance.now();
@@ -1271,10 +1271,10 @@ function App() {
       if (!detailsReadGateRef.current.isCurrent(requestId)) return;
       if(latest.session?.id!==id||latest.session?.harness!==harness||(runtimeHostId!==undefined&&latest.session?.hostId!==runtimeHostId))throw new Error('Не удалось подтвердить выбранную сессию');
       liveLoaded=true;setCachedDetails(false);setDetailsVerified(true);
-      if(directory.scope&&directory.localHostId)void viewCache.put(directory.scope,{hostId:directory.localHostId,harness,nativeSessionId:id},latest);
+      if(directory.scope&&latest.session.hostId)void viewCache.put(directory.scope,{hostId:latest.session.hostId,harness,nativeSessionId:id},latest);
       setLatestTimingMs(performance.now() - latestStartedAt);
       setDetails((current) => {
-        if (hydrateFull || !current || keyOf(current.session) !== key) return latest;
+        if (hydrateFull || !current || current.session.hostId !== latest.session.hostId || keyOf(current.session) !== key) return latest;
         const messages = new Map(current.messages.map((message) => [message.id, message]));
         for (const message of latest.messages) messages.set(message.id, message);
         return { ...current, ...latest, children: latest.children ?? current.children, messages: [...messages.values()].slice(-50) };
@@ -1291,7 +1291,7 @@ function App() {
       if(full.session?.id!==id||full.session?.harness!==harness||(runtimeHostId!==undefined&&full.session?.hostId!==runtimeHostId))throw new Error('Не удалось подтвердить выбранную сессию');
       setDetails(full);
       setDetailsFullVerified(true);
-      if(directory.scope&&directory.localHostId)void viewCache.put(directory.scope,{hostId:directory.localHostId,harness,nativeSessionId:id},full);
+      if(directory.scope&&full.session.hostId)void viewCache.put(directory.scope,{hostId:full.session.hostId,harness,nativeSessionId:id},full);
     } catch (error) {
       if (!detailsReadGateRef.current.isCurrent(requestId)) return;
       setDetailsError(pendingLookup&&!liveLoaded?'Определяю машину сессии. Часть списка ещё не загружена.':(error as Error).message);
@@ -2151,7 +2151,7 @@ function App() {
     const priorHost = outboxRef.current.find(entry => entry.inputId === inputId)?.hostId;
     const keyed = harnessAdapters.find(adapter => adapter.id === harness)?.capabilities?.stableInputIdRequired;
     const selectedHost = detailsVerified && details?.session.harness === harness && details.session.id === id ? details.session.hostId : undefined;
-    const hostId = priorHost ?? (keyed ? selectedHost ?? resolveDetailHost(sessionCatalogRef.current, harness, id, directory.localHostId) : undefined);
+    const hostId = priorHost ?? selectedHost ?? resolveDetailHost(sessionCatalogRef.current, harness, id, directory.localHostId);
     const next = appendOutboxEntry(outboxRef.current, { inputId, sessionKey, ...(hostId && { hostId }), text, images, mode, createdAt: Date.now(), status: "ready" });
     outboxRef.current = next;
     setOutbox(next);

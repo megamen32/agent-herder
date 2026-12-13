@@ -5,6 +5,21 @@ use tokio::sync::{Mutex, watch};
 type Rows = Vec<Value>;
 type Read = Result<Rows, &'static str>;
 type Snapshot = (Read, bool, bool);
+
+#[derive(Debug, PartialEq)]
+enum Refresh {
+    Replace,
+    Keep,
+    Clear,
+}
+
+fn refresh(result: &Snapshot) -> Refresh {
+    match result {
+        (Ok(_), false, _) => Refresh::Replace,
+        (Err(code), _, _) if transient(code) => Refresh::Keep,
+        _ => Refresh::Clear,
+    }
+}
 type Observation<'a> = (&'a str, Read, Option<(u128, Rows)>);
 
 pub(super) struct Listing {
@@ -117,12 +132,16 @@ impl Source {
                             .await
                             .unwrap_or_else(|e| (Err(e), false, false));
                         let mut state = source.state.lock().await;
-                        match &result {
-                            (Ok(rows), false, _) => {
-                                state.cache = Some((Instant::now(), rows.clone()))
+                        match refresh(&result) {
+                            Refresh::Replace => {
+                                state.cache = result
+                                    .0
+                                    .as_ref()
+                                    .ok()
+                                    .map(|rows| (Instant::now(), rows.clone()))
                             }
-                            (Err(code), _, _) if transient(code) => (),
-                            _ => state.cache = None,
+                            Refresh::Keep => (),
+                            Refresh::Clear => state.cache = None,
                         }
                         tx.send_replace(Some(result));
                         state.pending = None;
@@ -198,6 +217,19 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_policy() {
+        for (result, expected) in [
+            ((Ok(vec![]), false, false), Refresh::Replace),
+            ((Err("session_list_transport"), false, false), Refresh::Keep),
+            ((Err("owner_refused"), false, false), Refresh::Clear),
+            ((Ok(vec![json!(1)]), true, false), Refresh::Clear),
+            ((Ok(vec![]), true, true), Refresh::Clear),
+        ] {
+            assert_eq!(refresh(&result), expected);
+        }
+    }
 
     #[test]
     fn snapshot_is_panel_only() {

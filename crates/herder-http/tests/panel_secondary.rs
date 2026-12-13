@@ -267,6 +267,14 @@ async fn secondary_and_transport() {
         .await
         .unwrap();
     assert_eq!(last_details.status(), 200);
+    let wrong = client
+        .get(format!(
+            "{base}/opencode/{last}/details?runtimeHostId=primary"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 404);
     let details = format!("{base}/opencode/ses_Live/details?hostId=secondary");
     let opened = client
         .get(&details)
