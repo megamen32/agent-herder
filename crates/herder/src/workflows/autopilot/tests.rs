@@ -3,6 +3,55 @@ use crate::adapters::chatgpt::{NormalizedMessage, Role};
 use std::collections::HashSet;
 
 #[test]
+fn autopilot_truncated_preceding_history_blocks_start() {
+    use crate::adapters::chatgpt::passive::ConversationSnapshot;
+    let initial = apply(&record(), &[user("boundary", "hi")]);
+    let snapshot = ConversationSnapshot { messages: vec![user("boundary", "hi"), user("next", "/autopilot")], omitted: Some(true), contiguous_tail_start: Some("boundary".into()) };
+    let next = apply_complete_snapshot(&initial, &snapshot, &HashSet::new()).unwrap();
+    assert_eq!(next.cursor.as_deref(), Some("next"));
+    assert_eq!(next.queue[0].blocked_reason.as_deref(), Some("Предыдущая история переписки усечена"));
+}
+
+#[test]
+fn autopilot_blocked_head_stays_queued() {
+    let initial = apply(&record(), &[user("boundary", "hi")]);
+    let blocked = apply(&initial, &[user("boundary", "hi"), user("first", "/autopilot"), user("second", "/autopilot")]);
+    assert!(blocked.queue[0].blocked_reason.is_some());
+    assert_eq!(claim_next(&blocked), None);
+    let mut unblocked = blocked.clone();
+    unblocked.queue[0].blocked_reason = None;
+    let claimed = claim_next(&unblocked).unwrap();
+    assert_eq!(claimed.active.unwrap().start.command_id, "first");
+    assert_eq!(claimed.queue.len(), 1);
+}
+
+#[test]
+fn autopilot_role_reservation_is_atomic_with_chat_cas() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = crate::workflows::WorkflowRepository::open(tmp.path().join("workflows.json")).unwrap();
+    let reserve = |chat: &str, worker: &str| {
+        let (mut record, token) = edge::load_chat(&repo, "autopilot", "p", chat, None).unwrap();
+        let start = Start { command_id: "a".into(), manual_key: manual_key("p", chat, "a"), hint: None, preceding: vec![], previous_answer: None, blocked_reason: None };
+        record.active = Some(Active { start, off_requested: false, run_id: None });
+        record.roles = Some(roles::Reservation { worker: worker.into(), summarizer: "s".into(), leader: "l".into() });
+        record.version += 1;
+        (record, token)
+    };
+    let (a, a_token) = reserve("a", "w");
+    let (b, b_token) = reserve("b", "w");
+    assert!(edge::save_chat(&repo, "autopilot", &a, a_token, None).unwrap());
+    assert!(!edge::save_chat(&repo, "autopilot", &b, b_token, None).unwrap());
+    assert!(edge::load_chat(&repo, "autopilot", "p", "b", None).unwrap().0.roles.is_none());
+    let mut released = a.clone();
+    released.roles = None;
+    released.active = None;
+    released.version += 1;
+    let (_, token) = edge::load_chat(&repo, "autopilot", "p", "a", None).unwrap();
+    assert!(edge::save_chat(&repo, "autopilot", &released, token, None).unwrap());
+    assert!(edge::save_chat(&repo, "autopilot", &b, b_token, None).unwrap());
+}
+
+#[test]
 fn autopilot_snapshot_completeness_requires_flag_and_cursor() {
     use crate::adapters::chatgpt::passive::{ConversationSnapshot, snapshot_complete};
     let messages = vec![user("boundary", "hi"), user("next", "/autopilot")];
@@ -197,7 +246,7 @@ fn autopilot_first_boundary_and_two_ticks() {
 #[test]
 fn autopilot_off_cancels_only_earlier_starts() {
     let first = apply(&record(), &[user("boundary", "hi")]);
-    let mut active = apply(&first, &[user("boundary", "hi"), user("a", "/autopilot")]);
+    let mut active = apply(&first, &[user("boundary", "hi"), answer("answer"), user("a", "/autopilot")]);
     active = claim_next(&active).unwrap();
     let after = apply(
         &active,
@@ -258,7 +307,7 @@ fn autopilot_boundary_loss_and_own_delivery() {
 fn autopilot_admission_retry_keeps_key_and_arguments() {
     let r = apply(
         &apply(&record(), &[user("x", "hi")]),
-        &[user("x", "hi"), user("a", "/autopilot test")],
+        &[user("x", "hi"), answer("answer"), user("a", "/autopilot test")],
     );
     let claimed = claim_next(&r).unwrap();
     assert_eq!(claim_next(&claimed), None);

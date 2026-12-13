@@ -53,8 +53,18 @@ fn accepted(mut row: Value, at: &str) -> Value {
     row
 }
 
-fn save(dir: &Path, file: &Value) -> std::io::Result<()> {
-    persist(dir, "unfinished.json", file)
+fn registry_name(dir: &Path) -> Result<&'static str, std::io::Error> {
+    if dir.join(".isolated-launcher").is_file() {
+        return Ok("unfinished.json");
+    }
+    match (
+        dir.join("unfinished.json").try_exists()?,
+        dir.join("unfinished-sessions.json").try_exists()?,
+    ) {
+        (true, true) => Err(std::io::Error::other("ambiguous launcher registries")),
+        (false, true) => Ok("unfinished-sessions.json"),
+        _ => Ok("unfinished.json"),
+    }
 }
 
 fn persist(dir: &Path, name: &str, file: &Value) -> std::io::Result<()> {
@@ -81,7 +91,8 @@ fn run(
     port: Option<u16>,
     owner: Option<&str>,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    let mut file: Value = serde_json::from_slice(&fs::read(dir.join("unfinished.json"))?)?;
+    let registry = registry_name(dir)?;
+    let mut file: Value = serde_json::from_slice(&fs::read(dir.join(registry))?)?;
     let imported = Registry::import(file.clone())?.into_file();
     if imported["sessions"] != file["sessions"] {
         return Err("normalize registry with TS before cutover".into());
@@ -121,7 +132,7 @@ fn run(
             r["attempts"] = json!(1);
             r["state"] = json!("recovering");
             r["updatedAt"] = json!(now());
-            save(dir, &file)?;
+            persist(dir, registry, &file)?;
             writeln!(socket, "{request}")?;
             let mut reply = [0; 9];
             socket
@@ -132,7 +143,7 @@ fn run(
             }
             let r = &mut file["sessions"][i];
             *r = accepted(r.take(), &now());
-            save(dir, &file)?;
+            persist(dir, registry, &file)?;
             event["receipt"] = json!("accepted");
         }
     }
@@ -169,12 +180,38 @@ fn next_generation(previous: Option<&Value>, owner: &str) -> Result<u64, &'stati
     }
 }
 
-fn production(
+/// Held across the whole HTTP runtime. The CLI and the panel share the
+/// generation, the cross-process lock and the persistent TS exclusion fence.
+pub struct PanelLauncher {
+    _guard: File,
+    pub generation: u64,
+    pub registry: std::path::PathBuf,
+}
+
+pub fn claim_panel(
+    dir: &Path,
+    configured: Option<&str>,
+) -> Result<PanelLauncher, Box<dyn std::error::Error>> {
+    let owner = production_owner(Some("rust"), configured, "run")?;
+    if dir.join(".isolated-launcher").try_exists()? {
+        return Err("cannot claim isolated launcher in panel".into());
+    }
+    let path = dir.join(registry_name(dir)?);
+    let expected = std::env::var_os("AGENT_HERDER_UNFINISHED_SESSION_STORE")
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| dir.join("unfinished-sessions.json"));
+    if expected != path || !path.symlink_metadata()?.is_file() {
+        return Err("launcher registry does not match configured TS store".into());
+    }
+    claim(dir, "run", owner)
+}
+
+fn claim(
     dir: &Path,
     action: &str,
-    port: Option<u16>,
     owner: &str,
-) -> Result<Value, Box<dyn std::error::Error>> {
+) -> Result<PanelLauncher, Box<dyn std::error::Error>> {
     use std::os::unix::fs::MetadataExt;
     let guard = File::open(dir)?;
     if !dir.is_absolute() || guard.metadata()?.mode() & 0o077 != 0 {
@@ -188,7 +225,8 @@ fn production(
         Err(e) => return Err(e.into()),
     };
     let generation = next_generation(previous.as_ref(), owner)?;
-    let lock = dir.join("unfinished.json.lock.lock");
+    let registry = registry_name(dir)?;
+    let lock = dir.join(format!("{registry}.lock.lock"));
     let fence = lock.join("rust-owner");
     // proper-lockfile can reclaim an empty lock after 30s. Keep it nonempty
     // between invocations, including after UNKNOWN, until explicit rollback.
@@ -198,6 +236,7 @@ fn production(
         {
             return Err("launcher fence mismatch".into());
         }
+        run(dir, action, None, Some(owner))?;
     } else {
         if action == "rollback" {
             return Err("no Rust owner to roll back".into());
@@ -218,12 +257,32 @@ fn production(
         File::open(&lock)?.sync_all()?;
         persist(dir, name, &json!({"owner":owner,"generation":generation}))?;
     }
+    Ok(PanelLauncher {
+        _guard: guard,
+        generation,
+        registry: dir.join(registry),
+    })
+}
+
+fn production(
+    dir: &Path,
+    action: &str,
+    port: Option<u16>,
+    owner: &str,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let lease = claim(dir, action, owner)?;
+    let generation = lease.generation;
     let mut result = run(dir, action, port, Some(owner))?;
     if action == "rollback" {
-        persist(dir, name, &json!({"owner":owner,"generation":generation}))?;
-        fs::remove_file(fence)?;
+        let lock = lease.registry.with_extension("json.lock.lock");
+        persist(
+            dir,
+            ".launcher-owner.json",
+            &json!({"owner":owner,"generation":generation}),
+        )?;
+        fs::remove_file(lock.join("rust-owner"))?;
         fs::remove_dir(lock)?;
-        guard.sync_all()?;
+        lease._guard.sync_all()?;
     }
     result["generation"] = json!(generation);
     result["owner"] = json!(owner);

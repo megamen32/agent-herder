@@ -37,6 +37,8 @@ pub struct ChatRecord {
     pub last_answer: Option<NormalizedMessage>,
     pub active: Option<Active>,
     pub queue: Vec<Start>,
+    #[serde(default)]
+    pub roles: Option<roles::Reservation>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +71,7 @@ impl ChatRecord {
             last_answer: None,
             active: None,
             queue: Vec::new(),
+            roles: None,
         }
     }
 }
@@ -161,11 +164,17 @@ pub fn apply_complete_snapshot(
     own_ids: &HashSet<String>,
 ) -> Result<ChatRecord, DetectionError> {
     let complete = crate::adapters::chatgpt::passive::snapshot_complete(snapshot.omitted, snapshot.contiguous_tail_start.as_deref(), record.cursor.as_deref(), &snapshot.messages);
-    apply_complete_messages(record, &snapshot.messages, own_ids, complete)
+    let mut next = apply_complete_messages(record, &snapshot.messages, own_ids, complete)?;
+    if snapshot.omitted != Some(false) && record.cursor.is_some() {
+        for start in next.queue.iter_mut().filter(|start| !record.queue.iter().any(|old| old.manual_key == start.manual_key)) {
+            start.blocked_reason = Some("Предыдущая история переписки усечена".into());
+        }
+    }
+    Ok(next)
 }
 
 pub fn claim_next(record: &ChatRecord) -> Option<ChatRecord> {
-    if record.active.is_some() || record.queue.is_empty() {
+    if record.active.is_some() || record.queue.first().is_none_or(|start| start.blocked_reason.is_some()) {
         return None;
     }
     let mut next = record.clone();
