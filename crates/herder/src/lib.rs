@@ -3,6 +3,7 @@ pub mod pr_patch;
 pub mod adapters {
     pub mod ahap;
     pub mod ahap_contract;
+    pub mod ahap_dispatch;
     pub mod ahap_opencode;
     pub mod browser;
     pub mod cdp;
@@ -52,6 +53,7 @@ pub mod application {
     pub mod interface_quota;
     pub mod launcher_admission;
     pub mod launcher_identity;
+    pub mod launcher_settings;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod lease_queue;
     pub mod list;

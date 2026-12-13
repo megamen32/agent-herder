@@ -53,6 +53,7 @@ impl FreshSessionGrantPolicy for NoAdditionalGrant {
 fn grant_diagnostic(code: &'static str) -> Diagnostic {
     Diagnostic {
         code,
+        reason: None,
         field: Some("session_ref"),
         received: None,
         expected: Some(vec![
@@ -75,6 +76,7 @@ pub enum CreatePromptOutcome {
     CreateQueueFailed {
         code: &'static str,
         effect: &'static str,
+        reason: Option<&'static str>,
     },
     Conflict,
     /// Create succeeded; delivery may have happened or may be blocked.
@@ -87,6 +89,7 @@ pub enum CreatePromptOutcome {
     },
     DeliveryDefinitelyNotSent {
         session: SessionRef,
+        reason: Option<&'static str>,
     },
     DeliveryNotSent {
         session: SessionRef,
@@ -416,6 +419,11 @@ where
             {
                 return Ok(Some(CreatePromptOutcome::DeliveryDefinitelyNotSent {
                     session: session.clone(),
+                    reason: value
+                        .get("reason")
+                        .or_else(|| value.pointer("/structuredContent/reason"))
+                        .and_then(|v| v.as_str())
+                        .and_then(crate::error::safe_refusal_reason),
                 }));
             }
         }
@@ -487,13 +495,13 @@ where
             receipt,
             recovered: false,
         },
-        Ok(DurableDispatch::DefinitelyNotSent) => {
-            CreatePromptOutcome::DeliveryDefinitelyNotSent { session }
+        Ok(DurableDispatch::DefinitelyNotSent(reason)) => {
+            CreatePromptOutcome::DeliveryDefinitelyNotSent { session, reason }
         }
-        Err(crate::application::target::TargetError::AttachmentsUnsupported) => {
+        Err(crate::application::target::TargetError::AttachmentsUnsupported(reason)) => {
             CreatePromptOutcome::DeliveryNotSent {
                 session,
-                diagnostic: Diagnostic::attachments_unsupported(),
+                diagnostic: Diagnostic::attachments_unsupported(reason),
             }
         }
         Err(crate::application::target::TargetError::InvalidAttachments(reason)) => {
