@@ -12,6 +12,8 @@
 
 ## Proposed
 
+- [ ] Review the existing npm dependency audit findings reported by `npm ci` (5 moderate, 11 high, 2 critical) and update affected dependencies after assessing impact.
+
 - [ ] Перенести AHAP-раннеры на Rust: припаркованные изменения TypeScript не проходят архитектурный запрет на новые и увеличенные файлы в `src/`; сохранить обработку событий и отсутствие повторов мутаций.
 
 - [ ] **Установить семантический автопилот Codex после автопродолжателя и проверить его на рабочем сервере.**
