@@ -105,6 +105,7 @@ mod tests {
             select_target(&[good.clone(), good], &expected),
             Err(SelectError::Duplicate)
         );
+        assert_eq!(select_target(&[tab("1", "p", "https://chatgpt.com/c/abc"), tab("2", "p", "https://chatgpt.com/c/abc?x=1")], &expected), Ok(Some("1".into())));
         let mut changed = tab("1", "p", "https://chatgpt.com/c/abc");
         changed.account = "other".into();
         assert_eq!(
@@ -186,8 +187,9 @@ pub fn select_target(
     let Some(target) = matched.next() else {
         return Ok(None);
     };
-    if matched.next().is_some() {
-        return Err(SelectError::Duplicate);
+    let mut urls = std::collections::HashSet::from([target.url.as_str()]);
+    for other in matched {
+        if !urls.insert(&other.url) { return Err(SelectError::Duplicate); }
     }
     if target.account != request.account {
         return Err(SelectError::AccountChanged);
