@@ -10,6 +10,8 @@ mod port;
 mod protocol;
 #[cfg(unix)]
 mod sessions;
+#[cfg(unix)]
+mod tab_budget;
 
 use crate::adapters::cdp::CdpTargetIdentity;
 pub use crate::domain::attachment::{
@@ -25,6 +27,7 @@ pub const BROWSER_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 pub enum BrowserSubmitError {
     BeforeSend,
     Unknown,
+    TabLimit,
 }
 
 /// The failed response and its user input on the current conversation branch.

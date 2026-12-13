@@ -344,6 +344,7 @@ impl AnswerReadyState {
 /// Created conversations retain their native route in the existing draft store.
 pub(super) struct Sessions {
     anchor: Page,
+    created_tabs: usize,
     writer: Option<(String, Page)>,
     drafts: DraftStore,
     answer_ready: Option<AnswerReadyState>,
@@ -380,6 +381,7 @@ impl Sessions {
         };
         Ok(Self {
             anchor,
+            created_tabs: usize::from(config.bezbrowser.is_some()),
             drafts,
             writer: None,
             answer_ready: None,
@@ -646,23 +648,9 @@ impl Sessions {
                 let draft = self.drafts.get(&key).map_err(stored_error)?;
                 let activity = match &draft.remote_id {
                     Some(remote) => {
-                        let observed = self
+                        self
                             .activity(config, remote, draft.target_id.as_deref())
-                            .await?;
-                        if observed == BrowserActivity::Unknown
-                            && config.provider == Provider::ChatGpt
-                            && draft.state == DraftState::Admitted
-                        {
-                            self.reopen_for_activity(
-                                config,
-                                &key,
-                                remote,
-                                draft.target_id.as_deref(),
-                            )
-                            .await
-                        } else {
-                            observed
-                        }
+                            .await?
                     }
                     None => local_activity(&draft),
                 };
@@ -1050,37 +1038,6 @@ impl Sessions {
         result
     }
 
-    /// The chat's Herder tab is gone (closed by a person or by cleanup), and the
-    /// conversation API alone does not say whether a turn runs. Reopen the chat
-    /// in a Herder tab, read its activity there, and remember the tab so later
-    /// owner processes find it.
-    async fn reopen_for_activity(
-        &mut self,
-        config: &Config,
-        key: &str,
-        remote: &str,
-        stored: Option<&str>,
-    ) -> BrowserActivity {
-        let anchor = self.anchor.target().to_owned();
-        let (target, activity) = match self.writer_for(config, remote, None).await {
-            Ok(page) => {
-                let target = page.target().to_owned();
-                let activity = page
-                    .activity(remote)
-                    .await
-                    .unwrap_or(BrowserActivity::Unknown);
-                (target, activity)
-            }
-            Err(_) => return BrowserActivity::Unknown,
-        };
-        if target != anchor
-            && let Some(expected) = stored
-        {
-            let _ = self.drafts.retarget(key, expected, &target);
-        }
-        activity
-    }
-
     /// Never navigate a pinned or reattached tab. Only a newly created private
     /// working tab can be opened on an off-screen conversation.
     async fn writer_for(
@@ -1123,6 +1080,7 @@ impl Sessions {
         let page = match page {
             Some(page) => page,
             None => {
+                self.reserve_tab()?;
                 let mut fresh = Page::create(config).await?;
                 if let Err(error) = fresh.open_conversation(remote).await {
                     fresh.close_created().await;
@@ -1144,7 +1102,8 @@ impl Sessions {
         text: &str,
         files: &[BrowserAttachment],
     ) -> Result<String, BrowserSubmitError> {
-        use BrowserSubmitError::{BeforeSend, Unknown};
+        use BrowserSubmitError::{BeforeSend, TabLimit, Unknown};
+        self.reserve_tab().map_err(|_| TabLimit)?;
         // A reserved draft stays uncertain across a crash or a missing receipt.
         self.drafts.begin(key).map_err(|_| Unknown)?;
         let mut fresh = match Page::create(config).await {
@@ -1207,7 +1166,7 @@ impl Sessions {
                     let cleanup =
                         (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
                     let _ = timeout_at(cleanup, fresh.close_created()).await;
-                    clear_home_draft(config, text, cleanup).await;
+                    self.clear_home_draft(config, text, cleanup).await;
                     // Reopen the chat in a fresh tab that loads the cleaned
                     // state, so Stop and the next send find it at once.
                     let reopen =
@@ -1243,7 +1202,7 @@ impl Sessions {
                     // and chat reopen fail. Nothing was sent, so remove it.
                     let cleanup =
                         (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
-                    clear_home_draft(config, text, cleanup).await;
+                    self.clear_home_draft(config, text, cleanup).await;
                 }
                 Err(BeforeSend)
             }
@@ -1309,7 +1268,7 @@ impl Sessions {
         let writer = self
             .writer_for(config, remote, target)
             .await
-            .map_err(|_| BeforeSend)?;
+            .map_err(|error| if error == RpcError::TabLimit { BrowserSubmitError::TabLimit } else { BeforeSend })?;
         let (confirmed, message) = writer
             .submit(Some(remote), text, files, recovery, input)
             .await?;
@@ -1318,19 +1277,23 @@ impl Sessions {
         }
         Ok(message)
     }
-}
+    fn reserve_tab(&mut self) -> Result<(), RpcError> {
+        self.created_tabs =
+            super::tab_budget::reserve(self.created_tabs).ok_or(RpcError::TabLimit)?;
+        Ok(())
+    }
 
-/// A Send from a background ChatGPT tab can leave the sent text as the shared
-/// home draft in every tab of the profile. Remove it in a short-lived tab of
-/// Herder's own; a draft with any other text is left alone. The tab that sent
-/// must already be closed, or it writes the stale draft back.
-async fn clear_home_draft(config: &Config, text: &str, cleanup: Instant) {
-    let Some((clear, close)) = draft_cleanup_deadlines(Instant::now(), cleanup) else {
-        return;
-    };
-    if let Ok(Ok(mut page)) = timeout_at(clear, Page::create(config)).await {
-        let _ = timeout_at(clear, page.clear_home_draft(text)).await;
-        let _ = timeout_at(close, page.close_created()).await;
+    async fn clear_home_draft(&mut self, config: &Config, text: &str, cleanup: Instant) {
+        let Some((clear, close)) = draft_cleanup_deadlines(Instant::now(), cleanup) else {
+            return;
+        };
+        if self.reserve_tab().is_err() {
+            return;
+        }
+        if let Ok(Ok(mut page)) = timeout_at(clear, Page::create(config)).await {
+            let _ = timeout_at(clear, page.clear_home_draft(text)).await;
+            let _ = timeout_at(close, page.close_created()).await;
+        }
     }
 }
 
@@ -1347,6 +1310,8 @@ fn should_close_unknown_target(provider: Provider) -> bool {
     provider == Provider::ChatGpt
 }
 
+#[cfg(test)]
+mod tab_regression;
 #[cfg(test)]
 mod tests {
     use super::*;

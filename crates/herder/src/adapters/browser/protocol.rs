@@ -28,6 +28,7 @@ pub(super) enum RpcError {
     Identity,
     Missing,
     Unavailable,
+    TabLimit,
     TooLarge,
     Parse,
 }
@@ -42,6 +43,7 @@ impl RpcError {
             Self::Identity => (-32000, "provider, account or target identity mismatch"),
             Self::Missing => (-32000, "browser session not found"),
             Self::Unavailable => (-32000, "scoped browser operation unavailable"),
+            Self::TabLimit => (-32000, "browser tab creation limit reached for this client process"),
             Self::TooLarge => (-32001, "AHAP frame exceeds 4 MiB"),
         };
         json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
@@ -315,9 +317,10 @@ impl Runner {
                         result["admitted"] = Value::Bool(true);
                         "accepted"
                     }
-                    Err(BrowserSubmitError::BeforeSend) => {
+                    Err(error @ (BrowserSubmitError::BeforeSend | BrowserSubmitError::TabLimit)) => {
                         result["ok"] = Value::Bool(false);
                         result["notSubmitted"] = Value::Bool(true);
+                        if error == BrowserSubmitError::TabLimit { result["error"] = json!("browser tab creation limit reached for this client process"); }
                         "not_submitted"
                     }
                     Err(BrowserSubmitError::Unknown) => {
