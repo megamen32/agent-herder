@@ -49,7 +49,6 @@ fn prompt_unknown(record: &Record) -> bool {
                 == Some("unknown")
     })
 }
-
 /// A legacy aggregate sometimes omitted its child when the prompt ACK was
 /// lost. Recover that relationship only from the unique durable create receipt
 /// for this exact root and the original deterministic prompt identifiers.
@@ -127,7 +126,6 @@ fn linked_delivery(
     ).map_err(|_| GateError::Store)?;
     Ok(exact.then_some(child))
 }
-
 fn recover_root_session(
     connection: &Connection,
     principal: &PrincipalId,
@@ -173,7 +171,6 @@ fn recover_root_session(
     ).map_err(|_| GateError::Store)?;
     Ok(valid.then_some(receipt.session_ref))
 }
-
 fn confirmed_child_matches(
     connection: &Connection,
     principal: &PrincipalId,
@@ -222,7 +219,6 @@ fn random_task_id() -> Result<String, GateError> {
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
     ))
 }
-
 fn queue_process() -> Result<&'static str, GateError> {
     static PROCESS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     if let Some(id) = PROCESS.get() {
@@ -262,11 +258,18 @@ impl ScopedAuthority {
             CreatePromptOutcome::CreatePending | CreatePromptOutcome::CreateQueued => {
                 ("working", None, None, None)
             }
-            CreatePromptOutcome::CreateQueueFailed { code, effect } => (
+            CreatePromptOutcome::CreateQueueFailed {
+                code,
+                effect,
+                reason,
+            } => (
                 "completed",
                 None,
                 None,
-                Some(result(json!({"code":code,"effect":effect}), true)?),
+                Some(result(
+                    json!({"code":code,"effect":effect,"reason":reason}),
+                    true,
+                )?),
             ),
             CreatePromptOutcome::CreateUnknown => (
                 "completed",
@@ -329,14 +332,14 @@ impl ScopedAuthority {
                     )?),
                 )
             }
-            CreatePromptOutcome::DeliveryDefinitelyNotSent { session } => {
+            CreatePromptOutcome::DeliveryDefinitelyNotSent { session, reason } => {
                 let s = session.0;
                 (
                     "completed",
                     Some(s.clone()),
                     None,
                     Some(result(
-                        json!({"create":{"effect":"confirmed","session_ref":s},"prompt":{"code":"adapter_refused","effect":"none","retry":"forbidden"}}),
+                        json!({"create":{"effect":"confirmed","session_ref":s},"prompt":{"code":"adapter_refused","reason":reason,"effect":"none","retry":"forbidden"}}),
                         true,
                     )?),
                 )
@@ -676,7 +679,6 @@ impl ScopedAuthority {
         ))))
     }
 }
-
 impl ScopedAuthority {
     /// The notification state of the caller's own create, for the answer a
     /// client reads while the task itself is still working.
@@ -720,7 +722,6 @@ impl ScopedAuthority {
         })
     }
 }
-
 impl ScopedAuthority {
     /// The child session of the caller's own create, once it exists. Its
     /// first turn may still be running.
@@ -758,7 +759,6 @@ impl ScopedAuthority {
         record.session_ref
     }
 }
-
 impl ScopedAuthority {
     /// Resolve a working or terminal UNKNOWN aggregate to its exact delivery.
     /// The task grant resolver still independently authorizes session read.
