@@ -9,12 +9,20 @@ struct Browser(AtomicUsize);
 
 #[tokio::test]
 async fn cold_send_uses_bound_conversation_without_home_or_new_tab() {
-    struct Conversation(AtomicUsize);
+    struct Conversation(AtomicUsize, String);
     impl BrowserMcp for Conversation {
         fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
             let value = match tool {
+                "browser_tabs" if args["action"] == "list" => json!({
+                    "browserId":"fixture", "routeLabelsVersion":1, "leases":[],
+                    "tabs":[{"tabId":404,"windowId":7,"routeKey":self.1,
+                        "url":format!("https://chatgpt.com/c/{REMOTE}")}]
+                }),
                 "browser_tab_claim" => {
                     assert_eq!(args["tabId"], 404);
+                    if let Some(expected) = args.get("expectedRoute") {
+                        assert_eq!(expected, &json!({"windowId":7,"routeKey":self.1}));
+                    }
                     json!({"lease":{"leaseId":"claim"}})
                 }
                 "browser_tab_release" => Value::Null,
@@ -39,17 +47,21 @@ async fn cold_send_uses_bound_conversation_without_home_or_new_tab() {
     }
     let home = tempfile::tempdir().unwrap();
     let mut config = config(home.path(), Arc::new(Browser::default()));
-    let browser = Arc::new(Conversation(AtomicUsize::new(0)));
+    let route = DraftStore::target_binding("chatgpt", &config.scope, "fixture", "node", "instance", &format!("conversation/{REMOTE}"));
+    let browser = Arc::new(Conversation(AtomicUsize::new(0), format!("chatgpt:{route}")));
     config.bezbrowser = Some(browser.clone());
     let store = Sessions::store(&config);
     let draft = store.create("fixture").unwrap();
     store.begin(&draft.id).unwrap();
     store.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-404").unwrap();
     let id = config.provider.public_draft(&draft);
-    let mut sessions = Sessions::open_existing_send(&config, &id).await.unwrap();
-    assert_eq!(sessions.send(&config, &id, "followup", "hello", &[], None).await.unwrap(), "receipt");
-    sessions.close().await;
-    assert_eq!(browser.0.load(Ordering::SeqCst), 1);
+    for session in [id.as_str(), REMOTE] {
+        let mut sessions = Sessions::open_existing_send(&config, session).await.unwrap();
+        assert_eq!(sessions.send(&config, session, "followup", "hello", &[], None).await.unwrap(), "receipt");
+        sessions.close().await;
+    }
+    assert!(Sessions::open_existing_send(&config, "another").await.is_err());
+    assert_eq!(browser.0.load(Ordering::SeqCst), 2);
 }
 
 impl BrowserMcp for Browser {

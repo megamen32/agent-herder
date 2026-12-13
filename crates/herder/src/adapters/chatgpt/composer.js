@@ -444,13 +444,22 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   if (request.op === 'click') {
     if (witness?.ticket === request.ticket && witness?.outsideSend) return 'unknown';
     if (recovery) {
+      let limited;
       const matches = !request.gateDenied && await recoveryMatches().catch(error => {
-        if (error?.status === 429) throw error;
+        if (error?.status === 429) limited = error;
         return false;
       });
+      if (limited || request.gateDenied) {
+        const {editor} = controls(id);
+        const owned = prepared(editor) && !witness.outsideSend && !witness.interrupted &&
+          !witness.draftChanged && draft(editor) === text;
+        if (owned && document.activeElement === editor) document.execCommand('undo');
+        const beforeClick = !!owned && !witness.outsideSend && !witness.clicked && !witness.interrupted;
+        if (limited) throw Object.assign(limited, {beforeClick});
+        return beforeClick ? false : 'unknown';
+      }
       if (witness?.ticket === request.ticket && witness?.outsideSend) return 'unknown';
       const {editor} = controls(id);
-      if (request.gateDenied && (!prepared(editor) || witness.interrupted || witness.draftChanged || draft(editor) !== text)) return 'unknown';
       if (!matches || witness?.draftChanged) {
         if (prepared(editor) && !witness.draftChanged && draft(editor) === text &&
             document.activeElement === editor) document.execCommand('undo');
