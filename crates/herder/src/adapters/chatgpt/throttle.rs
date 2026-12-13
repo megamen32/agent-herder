@@ -8,7 +8,15 @@ use std::{
 pub(super) fn provider_read(op: &str) -> bool {
     matches!(
         op,
-        "list" | "read" | "activity" | "recovery" | "baseline" | "download" | "witness"
+        "list"
+            | "read"
+            | "activity"
+            | "recovery"
+            | "baseline"
+            | "download"
+            | "receipt"
+            | "cancel"
+            | "click"
     )
 }
 
@@ -36,7 +44,7 @@ fn now() -> u64 {
 }
 
 // AHAP workers are separate processes. Keep the lock across the provider call.
-pub(super) fn acquire(scope: &str) -> Option<File> {
+pub(super) async fn acquire(profile: &str) -> Option<File> {
     #[cfg(test)]
     let root = {
         thread_local! { static HOME: tempfile::TempDir = tempfile::tempdir().unwrap(); }
@@ -44,10 +52,12 @@ pub(super) fn acquire(scope: &str) -> Option<File> {
     };
     #[cfg(not(test))]
     let root = std::path::PathBuf::from(std::env::var_os("HOME")?);
-    if scope.len() != 64 || !scope.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let path = root.join(format!(".herder-read-{scope}"));
+    use sha2::{Digest, Sha256};
+    let key: String = Sha256::digest(profile.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let path = root.join(format!(".herder-read-{key}"));
     let mut file = File::options()
         .read(true)
         .write(true)
@@ -56,7 +66,16 @@ pub(super) fn acquire(scope: &str) -> Option<File> {
         .mode(0o600)
         .open(path)
         .ok()?;
-    file.try_lock().ok()?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await
+            }
+            Err(_) => return None,
+        }
+    }
     let mut text = String::new();
     file.read_to_string(&mut text).ok()?;
     let until = if text.is_empty() {
@@ -80,21 +99,28 @@ mod tests {
     #[test]
     fn provider_reads_include_attachment_lookup() {
         for op in [
-            "list", "activity", "read", "recovery", "download", "baseline", "witness",
+            "list", "activity", "read", "recovery", "download", "baseline", "receipt", "cancel",
+            "click",
         ] {
             assert!(provider_read(op));
         }
         assert!(!provider_read("clearDraft"));
     }
 
-    #[test]
-    fn cooldown_survives_unlock_and_does_not_block_another_account() {
+    #[tokio::test]
+    async fn cooldown_survives_unlock_and_does_not_block_another_account() {
         let scope = "a".repeat(64);
-        let gate = acquire(&scope).unwrap();
-        assert!(acquire(&scope).is_none());
+        let gate = acquire(&scope).await.unwrap();
+        let next = acquire(&scope);
+        tokio::pin!(next);
+        tokio::select! {
+            biased;
+            _ = &mut next => panic!("second read entered while locked"),
+            _ = std::future::ready(()) => {}
+        }
         block(gate, Some("1200")).unwrap();
-        assert!(acquire(&scope).is_none());
-        assert!(acquire(&"b".repeat(64)).is_some());
+        assert!(next.await.is_none());
+        assert!(acquire(&"b".repeat(64)).await.is_some());
     }
 
     #[test]

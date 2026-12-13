@@ -1111,7 +1111,7 @@ impl Sessions {
         };
         let target = fresh.target().to_owned();
         if let Some(owned) = self.pending_cleanup.as_deref() {
-            let cleared = fresh.clear_home_draft(owned).await;
+            let cleared = timeout_at(deadline, fresh.clear_home_draft(owned)).await.unwrap_or(false);
             self.pending_cleanup = remaining_cleanup(owned, cleared);
         }
         // Set only after the attempt is durably armed; a later read error must
