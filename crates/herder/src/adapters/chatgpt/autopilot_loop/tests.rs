@@ -124,3 +124,33 @@ fn fifth_correction_still_allows_final_review() {
     assert!(matches!(a, Action::RequestReview { .. }));
     assert!(matches!(verdict(s, "last", Verdict::Continue("again".into()), 21).1, Action::Stop { .. }));
 }
+
+#[test]
+fn confirmation_during_pause_does_not_double_count_pause_time() {
+    let (s, _) = result(state(), "1", "first", 1);
+    let (s, _) = verdict(s, "1", Verdict::Continue("fix".into()), 2);
+    let (s, _) = result(s, "2", "second", 3);
+    let (s, _) = verdict(s, "2", Verdict::Blocked("help".into()), 10);
+    let s = confirm(s, "1", 20);
+    let (s, _) = advance(s, Event::HumanInput { at: 30 });
+    assert_eq!(s.last_progress_at, 30);
+    assert_eq!(s.correction_count, 1);
+}
+
+#[test]
+fn start_blocked_resumes_on_human_input() {
+    let (s, a) = advance(state(), Event::StartBlocked { reason: "no result".into(), at: 10 });
+    assert_eq!(a, Action::NotifyPaused { reason: "no result".into() });
+    assert_eq!(s.phase, Phase::Paused { reason: "no result".into() });
+    assert_eq!(s.pause_deadline, Some(10 + PAUSE_SECONDS));
+    let (s, a) = advance(s, Event::HumanInput { at: 20 });
+    assert_eq!(a, Action::Noop);
+    assert_eq!(s.phase, Phase::Waiting);
+    assert_eq!(s.correction_count, 0);
+}
+
+#[test]
+fn start_blocked_pause_expires() {
+    let (s, _) = advance(state(), Event::StartBlocked { reason: "no goal".into(), at: 10 });
+    assert!(matches!(advance(s, Event::PauseExpired { at: 10 + PAUSE_SECONDS }).1, Action::Stop { .. }));
+}

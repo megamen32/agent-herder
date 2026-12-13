@@ -43,6 +43,7 @@ impl State {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
+    StartBlocked { reason: String, at: u64 },
     ResultCompleted { id: String, fingerprint: String, at: u64 },
     VerdictReceived { result_id: String, verdict: Verdict, at: u64 },
     CorrectionConfirmed { result_id: String, at: u64 },
@@ -79,6 +80,13 @@ fn stop(mut state: State, reason: &str) -> (State, Action) {
     (state, Action::Stop { reason })
 }
 
+fn pause(mut state: State, reason: String, at: u64) -> (State, Action) {
+    state.phase = Phase::Paused { reason: reason.clone() };
+    state.pause_started_at = Some(at);
+    state.pause_deadline = Some(at.saturating_add(PAUSE_SECONDS));
+    (state, Action::NotifyPaused { reason })
+}
+
 pub fn advance(mut state: State, event: Event) -> (State, Action) {
     if matches!(state.phase, Phase::Stopped { .. }) {
         return (state, Action::Noop);
@@ -92,10 +100,14 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
                 return stop(state, "pause expired");
             }
             if let Some(started) = state.pause_started_at.take() {
-                state.last_progress_at = state.last_progress_at.saturating_add(at.saturating_sub(started));
+                state.last_progress_at = state.last_progress_at.saturating_add(at.saturating_sub(started.max(state.last_progress_at)));
             }
             state.pause_deadline = None;
             state.phase = Phase::Waiting;
+        }
+        Event::StartBlocked { reason, at } if matches!(state.phase, Phase::Waiting) => {
+            state.last_progress_at = at;
+            return pause(state, reason, at);
         }
         Event::ResultCompleted { id, fingerprint, at } if matches!(state.phase, Phase::Waiting) => {
             if state.results.iter().any(|(seen, _)| *seen == id) { return (state, Action::Noop); }
@@ -114,10 +126,7 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
             match verdict {
                 Verdict::Done => return stop(state, "done"),
                 Verdict::Blocked(reason) => {
-                    state.phase = Phase::Paused { reason: reason.clone() };
-                    state.pause_started_at = Some(at);
-                    state.pause_deadline = Some(at.saturating_add(PAUSE_SECONDS));
-                    return (state, Action::NotifyPaused { reason });
+                    return pause(state, reason, at);
                 }
                 Verdict::Continue(text) => {
                     if state.correction_count >= 5 { return stop(state, "correction limit reached"); }
