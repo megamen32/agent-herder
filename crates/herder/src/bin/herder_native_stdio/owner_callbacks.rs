@@ -1237,8 +1237,8 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
                 wake = wake_rx.recv() => match wake {
                     Some(CallbackWake::Full) => ScanKind::Full,
                     Some(CallbackWake::Dirty(first)) => {
-                        let mut dirty = DirtySessions::default();
-                        dirty.mark(&first.0, &first.1);
+                        super::outboxes::SESSION_CHANGED.notify_one();
+                        let mut dirty = DirtySessions(HashSet::from([first]));
                         let mut force_full = false;
                         while let Ok(wake) = wake_rx.try_recv() {
                             match wake {

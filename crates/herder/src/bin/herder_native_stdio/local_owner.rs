@@ -44,6 +44,7 @@ mod owner_callback_turns;
 
 #[path = "owner_callbacks.rs"]
 mod owner_callbacks;
+mod outboxes;
 
 #[path = "transcript_archive.rs"]
 mod transcript_archive;
@@ -83,6 +84,7 @@ pub async fn server(
     automation_driver::start(vec![binding.driver_owner()])?;
     let bindings = Arc::new(vec![binding]);
     configure_callback_delivery(&bindings, message_prefix);
+    outboxes::start(Arc::downgrade(&bindings));
     owner_callbacks::start(Arc::downgrade(&bindings));
     Ok((bindings[0].server.clone(), bindings))
 }

@@ -186,7 +186,7 @@ pub(super) fn observation(bytes: &[u8], raw: &Value, status: &str) -> Value {
         .rev()
         .find(|(_, _, role, _)| role == "assistant");
     let state = herder::application::scoped_stop::watchlist::classify(status, records.event);
-    json!({"status":state,"failure":records.failure,"provider":records.provider,"model":records.model.as_deref().or_else(||raw["model"].as_str()),"event":records.event,"finishedAt":raw["finishedAt"].as_i64().or(records.finished),"lastActivityAt":records.activity.or_else(||raw["lastActivityAt"].as_i64()),
+    json!({"status":state,"runtimeStatus":status,"runtimeUpdatedAt":raw["lastActivityAt"],"failure":records.failure,"provider":records.provider,"model":records.model.as_deref().or_else(||raw["model"].as_str()),"event":records.event,"finishedAt":raw["finishedAt"].as_i64().or(records.finished),"lastActivityAt":records.activity.or_else(||raw["lastActivityAt"].as_i64()),
         "assistant":last.map(|(_,_,_,s)|herder::application::scoped_stop::watchlist::excerpt(s,160)),
         "counts":{"messages":messages,"toolCalls":records.tools,"errors":records.errors}})
 }
