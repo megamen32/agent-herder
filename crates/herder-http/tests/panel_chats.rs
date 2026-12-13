@@ -80,7 +80,9 @@ async fn mounted_chats_returns_query_projection() {
             .unwrap(),
     );
     let mut line = String::new();
-    BufReader::new(server.0.stderr.take().unwrap())
+    // Admission logs continue after startup; dropping the pipe panics the worker.
+    let mut stderr = BufReader::new(server.0.stderr.take().unwrap());
+    stderr
         .read_line(&mut line)
         .unwrap();
     let addr = line
