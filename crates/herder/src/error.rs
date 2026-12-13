@@ -40,6 +40,8 @@ pub struct Diagnostic {
     pub retry: Retry,
     pub receipt_ref: Option<String>,
     pub diagnostic_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
 }
 
 fn mode_name(mode: SendMode) -> &'static str {
@@ -50,10 +52,66 @@ fn mode_name(mode: SendMode) -> &'static str {
     }
 }
 
+pub(crate) fn safe_refusal_reason(reason: &str) -> Option<&'static str> {
+    match reason {
+        "unsupported_harness" => Some("unsupported_harness"),
+        "unsupported_transport" => Some("unsupported_transport"),
+        "missing_init" => Some("missing_init"),
+        "missing_send_message" => Some("missing_send_message"),
+        "missing_get_session" => Some("missing_get_session"),
+        "missing_get_session_messages" => Some("missing_get_session_messages"),
+        "attachments_not_advertised" => Some("attachments_not_advertised"),
+        "adapter_does_not_support_attachments" => Some("adapter_does_not_support_attachments"),
+        "attachment_caption_required" => Some("attachment_caption_required"),
+        "turn_settings_unsupported" => Some("turn_settings_unsupported"),
+        "attachment_check_refused" => Some("attachment_check_refused"),
+        "mutation_not_ready" => Some("mutation_not_ready"),
+        "target_mismatch" => Some("target_mismatch"),
+        "empty_payload" => Some("empty_payload"),
+        "invalid_request_key" => Some("invalid_request_key"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod refusal_reason_tests {
+    use super::*;
+
+    #[test]
+    fn refusal_diagnostics_only_expose_known_rules() {
+        for reason in [
+            "unsupported_harness",
+            "unsupported_transport",
+            "missing_init",
+            "missing_send_message",
+            "missing_get_session",
+            "missing_get_session_messages",
+            "attachments_not_advertised",
+            "adapter_does_not_support_attachments",
+            "attachment_caption_required",
+            "turn_settings_unsupported",
+            "attachment_check_refused",
+            "mutation_not_ready",
+            "target_mismatch",
+            "empty_payload",
+            "invalid_request_key",
+        ] {
+            assert_eq!(safe_refusal_reason(reason), Some(reason));
+            let receipt = serde_json::json!(Diagnostic::attachments_unsupported(
+                safe_refusal_reason(reason).unwrap()
+            ));
+            assert_eq!(receipt["reason"], reason);
+            assert_eq!(receipt["effect"], "none");
+        }
+        assert_eq!(safe_refusal_reason("sensitive user data"), None);
+    }
+}
+
 impl Diagnostic {
     pub(crate) fn invalid_attachments(reason: &'static str) -> Self {
         Self {
             code: "invalid_attachments",
+            reason: Some(reason),
             field: Some("attachments"),
             received: Some(reason),
             expected: None,
@@ -65,9 +123,10 @@ impl Diagnostic {
         }
     }
 
-    pub(crate) fn attachments_unsupported() -> Self {
+    pub(crate) fn attachments_unsupported(reason: &'static str) -> Self {
         Self {
             code: "attachments_unsupported",
+            reason: Some(reason),
             field: Some("attachments"),
             received: None,
             expected: Some(vec!["a native browser adapter with attachment support"]),
@@ -96,6 +155,7 @@ impl Diagnostic {
         };
         Self {
             code: "unsupported_mode",
+            reason: None,
             field: Some("mode"),
             received: Some(mode_name(received)),
             expected: Some(expected),
@@ -112,6 +172,7 @@ impl Diagnostic {
     pub fn reply_to_conflict(_target: &str, _reply_to: &str) -> Self {
         Self {
             code: "reply_to_conflict",
+            reason: None,
             field: Some("reply_to"),
             received: Some("[REDACTED]"),
             expected: Some(vec![
@@ -130,6 +191,7 @@ impl Diagnostic {
     pub fn scope_busy() -> Self {
         Self {
             code: "scope_busy",
+            reason: None,
             field: None,
             received: None,
             expected: Some(vec!["the canonical instance gate to be released"]),
@@ -147,6 +209,7 @@ impl Diagnostic {
     pub fn create_unknown(receipt_ref: Option<String>) -> Self {
         Self {
             code: "create_outcome_unknown",
+            reason: None,
             field: None,
             received: None,
             expected: Some(vec!["the same request to recover the created session"]),
@@ -167,6 +230,7 @@ impl Diagnostic {
         };
         Self {
             code: "outcome_unknown",
+            reason: None,
             field: None,
             received: None,
             expected: None,
