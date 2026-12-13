@@ -51,7 +51,7 @@ use std::{
 pub const CONFIG_ENV: &str = "HERDER_BROWSER_CHAT_CONFIG";
 const WILDCARD: &str = "*";
 static WILDCARD_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
-const CLAIM_TTL_MS: u64 = 6 * 60 * 60 * 1_000;
+const CLAIM_TTL_MS: u64 = 5 * 60 * 1_000;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const SENT_POLLS: usize = 10;
 const SENT_POLL_INTERVAL: Duration = Duration::from_millis(300);
@@ -536,7 +536,7 @@ pub fn deliver(
         Err((tab, error)) => return (tab, Err(before_send(error))),
     };
     let outcome = attempt(mcp, &lease, &selector, message, pause);
-    // shortcut: renew on sends only, add a periodic renewal when the sender has a lifecycle loop.
+    let _ = mcp.call("browser_tab_release", lease_args(&lease));
     (
         Some(lease.tab_id),
         outcome.map(|()| receipt(session, &lease)),
@@ -593,7 +593,10 @@ fn open_own_tab(
         // Chrome may have discarded or be reloading a background tab.
         return match wait_for_composer(mcp, &lease, selector, pause) {
             Ok(()) => Ok(lease),
-            Err(error) => Err((Some(tab_id), error)),
+            Err(error) => {
+                let _ = mcp.call("browser_tab_release", lease_args(&lease));
+                Err((Some(tab_id), error))
+            }
         };
     }
     let created = mcp
@@ -609,7 +612,10 @@ fn open_own_tab(
     ))?;
     match wait_for_composer(mcp, &lease, selector, pause) {
         Ok(()) => Ok(lease),
-        Err(error) => Err((Some(lease.tab_id), error)),
+        Err(error) => {
+            let _ = mcp.call("browser_tab_release", lease_args(&lease));
+            Err((Some(lease.tab_id), error))
+        }
     }
 }
 
@@ -2293,7 +2299,8 @@ mod tests {
                 "browser_evaluate",
                 "browser_key",
                 "browser_evaluate",
-                "browser_evaluate"
+                "browser_evaluate",
+                "browser_tab_release"
             ]
         );
         let calls = fake.calls.borrow();
@@ -2322,7 +2329,7 @@ mod tests {
                 (Some("create"), Some(false))
             );
             assert_eq!(typed(&fake.calls_on(9, "browser_type")), vec!["done"]);
-            assert_eq!(fake.calls_on(9, "browser_tab_release").len(), 0);
+            assert_eq!(fake.calls_on(9, "browser_tab_release").len(), 1);
             assert!(
                 fake.calls_on(9, "browser_tabs").is_empty(),
                 "the tab stays open"
@@ -2358,7 +2365,26 @@ mod tests {
         let (tab, outcome) = deliver(&fake, &route(), "session_x", "done", Some(6), &|_| {});
         assert!(outcome.is_err());
         assert_eq!(tab, Some(6));
-        assert!(!fake.tools().contains(&"browser_tab_release".to_owned()));
+        assert_eq!(fake.calls_on(6, "browser_tab_release").len(), 1);
+    }
+
+    #[test]
+    fn composer_timeout_releases_the_lease_and_keeps_the_tab() {
+        let fake = Fake::new(vec!["<missing>"]);
+        let (tab, outcome) = deliver(&fake, &route(), "session_x", "done", Some(6), &|_| {});
+        assert!(outcome.is_err());
+        assert_eq!(tab, Some(6));
+        assert_eq!(fake.calls_on(6, "browser_tab_release").len(), 1);
+    }
+
+    #[test]
+    fn release_failure_does_not_change_successful_delivery() {
+        let mut fake = Fake::new(vec![""]);
+        fake.fail = Some("browser_tab_release");
+        let (tab, outcome) = deliver(&fake, &route(), "session_x", "done", Some(6), &|_| {});
+        assert_eq!(tab, Some(6));
+        assert!(outcome.is_ok());
+        assert_eq!(fake.calls_on(6, "browser_key").len(), 1);
     }
 
     #[test]
