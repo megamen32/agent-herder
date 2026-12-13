@@ -5365,6 +5365,7 @@ impl WorkflowApplication {
                     .map(|(worker, _)| worker);
                 let fresh;
                 let mut dispatch = &result["dispatch"][&call.key];
+                if dispatch["question"].is_object() { continue; } // A parked question owns this child turn.
                 if let Some(error) = wall_timeout(call, dispatch) {
                     {
                         let inflight = self
@@ -16066,7 +16067,6 @@ mod tests {
         child_final: String,
     }
     /// Fake child and leader sessions for question routing: the child asks
-    /// once, the leader answers from a fixed script, deliveries are recorded.
     struct QuestionFixture(Mutex<QuestionFixtureState>);
     impl QuestionFixture {
         fn new(leader_verdicts: &[&str], child_question: &str, child_final: &str) -> Arc<Self> {
@@ -16114,6 +16114,7 @@ mod tests {
                         ..
                     }) => {
                         if request_key.starts_with("wf-answer:") {
+                            state.leader_verdicts.pop_front();
                             if let Some(read) = state.reads.get_mut(&fixture_key(&session_ref)) {
                                 read.1 = true;
                             }
@@ -16139,13 +16140,13 @@ mod tests {
         fn completion(
             &self,
             native: &str,
-            _: Option<&str>,
+            last: Option<&str>,
         ) -> Result<Option<WorkflowCompletion>, String> {
             let mut state = self.0.lock().unwrap();
             if native.contains("leader") {
                 return Ok(state
                     .leader_verdicts
-                    .pop_front()
+                    .front().cloned()
                     .map(|text| WorkflowCompletion {
                         message_id: format!("leader-{}", state.requests.len()),
                         text,
@@ -16155,8 +16156,7 @@ mod tests {
                 .reads
                 .entry(fixture_key(native))
                 .or_insert((false, false));
-            if !read.0 {
-                read.0 = true;
+            if !read.1 && last != Some("child-question") {
                 return Ok(Some(WorkflowCompletion {
                     message_id: "child-question".into(),
                     text: state.child_question.clone(),
