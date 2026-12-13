@@ -87,7 +87,8 @@ mod tests {
         let store = TabMemory::new(home.path(), &"a".repeat(64), "binding".into());
         let dir = store.directory(true).unwrap();
         let entries: BTreeMap<_, _> = (0..900).map(|i| (format!("conversation/{i:040}"), i)).collect();
-        std::fs::write(store.dir.join("tabs-binding.json"), serde_json::to_vec(&entries).unwrap()).unwrap();
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(store.dir.join("tabs-binding.json")).unwrap();
+        file.write_all(&serde_json::to_vec(&entries).unwrap()).unwrap();
         drop(dir);
         store.remember_tab("conversation/new", 42).unwrap();
         assert_eq!(store.remembered_tab("conversation/new").unwrap(), Some(42));
