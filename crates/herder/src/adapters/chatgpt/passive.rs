@@ -213,12 +213,33 @@ pub struct PassiveReader {
     reader: ChatGptReader,
     conversation: String,
 }
+#[derive(Clone, Debug)]
+pub struct ConversationSnapshot {
+    pub messages: Vec<super::NormalizedMessage>,
+    pub omitted: Option<bool>,
+}
+impl ChatGptReader {
+    pub async fn read_conversation_snapshot(&mut self, id: &str) -> Result<ConversationSnapshot, ChatGptReadError> {
+        super::native::check_id(id)?;
+        let mut value = self.native("read", json!({"id": id})).await?;
+        if value["id"].as_str() != Some(id) {
+            return Err(ChatGptReadError::Normalize(super::NormalizeError::ConversationMismatch));
+        }
+        let omitted = value["omitted"].as_bool();
+        let messages = serde_json::from_value(value["messages"].take())
+            .map_err(|_| ChatGptReadError::InvalidResponse)?;
+        Ok(ConversationSnapshot { messages, omitted })
+    }
+}
+pub fn snapshot_complete(omitted: Option<bool>, cursor: Option<&str>, messages: &[super::NormalizedMessage]) -> bool {
+    omitted == Some(false) && cursor.is_some_and(|id| id.is_empty() || messages.iter().any(|message| message.id == id))
+}
 impl PassiveReader {
     pub async fn read_conversation(
         &mut self,
-    ) -> Result<Vec<super::NormalizedMessage>, PassiveError> {
+    ) -> Result<ConversationSnapshot, PassiveError> {
         self.reader
-            .read_conversation(&self.conversation)
+            .read_conversation_snapshot(&self.conversation)
             .await
             .map_err(|error| classify_read_error(&error))
     }

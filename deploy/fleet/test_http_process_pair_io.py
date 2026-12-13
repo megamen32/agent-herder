@@ -139,12 +139,10 @@ class Staging(unittest.TestCase):
             finally:
                 child.communicate(b"x", timeout=3)
 
-    def test_wrapper_passes_explicit_pair_profiles_and_existing_lease_arguments(self):
+    def test_wrapper_passes_explicit_pair_profiles_and_web_root(self):
         common = ["--rust-binary", str(self.http), "--catalog", str(self.catalog),
                   "--process-worker", str(self.worker), "--process-config", str(self.input),
-                  "--process-source-sha", self.sha, "--web-root", "/actual/web",
-                  "--lease-client", "/existing/client", "--lease-client-sha", "b" * 40,
-                  "--lease-client-sha256", "c" * 64]
+                  "--process-source-sha", self.sha, "--web-root", "/actual/web"]
         profiles = ["/owner/" + str(n) for n in range(6)]
         for profile in profiles: common.extend(("--trusted-owner-profile", profile))
         args = dev.parser().parse_args(common + ["build", "--sha", self.sha])
@@ -152,8 +150,7 @@ class Staging(unittest.TestCase):
         self.assertIn("--process-config", command)
         self.assertEqual([command[i + 1] for i, v in enumerate(command) if v == "--trusted-owner-profile"], profiles)
         promotion = dev.promote_command(args, self.sha, "b" * 40)
-        for flag, value in (("--lease-client", "/existing/client"), ("--lease-client-sha", "b" * 40),
-                            ("--lease-client-sha256", "c" * 64), ("--web-root", "/actual/web"),
+        for flag, value in (("--web-root", "/actual/web"),
                             ("--resource", args.unit)):
             self.assertEqual(promotion[promotion.index(flag) + 1], value)
         self.assertEqual([promotion[i + 1] for i, v in enumerate(promotion) if v == "--trusted-owner-profile"], profiles)
@@ -176,14 +173,14 @@ class Staging(unittest.TestCase):
             return live["generation"] if str(binary) == live["binary"] else None
         def run(command, **kwargs):
             commands.append(command)
-            if command == ["restart-fixture"]:
+            if command == ["systemctl", "--user", "start", args.unit]:
+                # The real launch point: the unit comes up with the drop-in just written.
                 selected_node = json.loads(config.read_bytes())
                 selected = rollout.pair.parse_launch(dropin.read_bytes(), selected_node["binary"])
                 pid = live["generation"][0] + 1
                 live.update(binary=selected_node["binary"], generation=(pid, str(pid) * 32))
                 selections[pid] = selected["process_config"]
             return SimpleNamespace(returncode=0)
-        lease = SimpleNamespace(assert_healthy=lambda: None, client_sha=old_sha, bridge="/existing/client", digest="c" * 64)
         args = SimpleNamespace(fleet_dir=self.catalog, unit="test.service", sha=self.sha, previous_sha=old_sha,
                                rollback=False, public_origin="https://example.test", port=18787,
                                owner_profiles=[self.profile], web_root=Path("/web"), auth_config=Path("/auth"),
@@ -192,17 +189,18 @@ class Staging(unittest.TestCase):
              mock.patch.object(rollout, "active_generation", side_effect=generation), \
              mock.patch.object(rollout, "process_digest", return_value=new["binary_sha256"]), \
              mock.patch.object(rollout, "process_config_selection", side_effect=lambda pid: selections[pid]), \
+             mock.patch.object(rollout, "quiesce_unit"), \
              mock.patch.object(rollout, "mcp_ready", return_value=True), \
              mock.patch.object(rollout.subprocess, "run", side_effect=run):
-            result = rollout.apply(args, lease)
+            result = rollout.apply(args, mock.Mock())
             self.assertEqual(result["process_runtime"], new["process_runtime"])
             promoted = config.read_bytes(), dropin.read_bytes(), os.readlink(current), list(commands)
             args.sha, args.previous_sha = old_sha, self.sha
             with self.assertRaisesRegex(ValueError, "enrollment_would_be_dropped"):
-                rollout.apply(args, lease)
+                rollout.apply(args, mock.Mock())
             self.assertEqual((config.read_bytes(), dropin.read_bytes(), os.readlink(current), commands), promoted)
             args.rollback = True
-            result = rollout.apply(args, lease)
+            result = rollout.apply(args, mock.Mock())
             self.assertEqual(result["sha"], old_sha)
             self.assertEqual((config.read_bytes(), dropin.read_bytes(), os.readlink(current)),
                              (original_config, original_command, str(old_release)))

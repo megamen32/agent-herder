@@ -3,6 +3,47 @@ use crate::adapters::chatgpt::{NormalizedMessage, Role};
 use std::collections::HashSet;
 
 #[test]
+fn autopilot_snapshot_completeness_requires_flag_and_cursor() {
+    use crate::adapters::chatgpt::passive::{ConversationSnapshot, snapshot_complete};
+    let messages = vec![user("boundary", "hi"), user("next", "/autopilot")];
+    assert!(snapshot_complete(Some(false), Some("boundary"), &messages));
+    assert!(!snapshot_complete(Some(true), Some("boundary"), &messages));
+    assert!(!snapshot_complete(Some(false), Some("missing"), &messages));
+    assert!(!snapshot_complete(None, Some("boundary"), &messages));
+    let snapshot = ConversationSnapshot { messages, omitted: Some(false) };
+    let initial = apply(&record(), &[user("boundary", "hi")]);
+    assert!(apply_complete_snapshot(&initial, &snapshot, &HashSet::new()).is_ok());
+    let incomplete = ConversationSnapshot { omitted: Some(true), ..snapshot };
+    assert!(apply_complete_snapshot(&initial, &incomplete, &HashSet::new()).is_err());
+    assert!(apply_complete_snapshot(&record(), &incomplete, &HashSet::new()).is_ok());
+}
+
+#[test]
+fn autopilot_retry_decision_checks_lifetime_not_derived_leader() {
+    let args = serde_json::json!({"x":1});
+    let meta = serde_json::json!({"args":args,"requested_cpu_limit_ms":null,"leader":{"session_ref":"derived"},"definition_revision":1,"definition_lifetime":null});
+    assert!(retry_matches(&meta, &args, None));
+    assert!(!retry_matches(&meta, &args, Some(1)));
+    assert!(!retry_matches(&meta, &serde_json::json!({"x":2}), None));
+}
+
+#[tokio::test]
+async fn autopilot_retry_with_source_leader_and_deleted_workflow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = crate::workflows::WorkflowApplication::open(&tmp.path().join("owner.db")).unwrap();
+    let source = "export const leader = { session_ref: 'test-leader' }; export default async function main() { return 1; }";
+    let selected = app.workflows.save_source("sample", source, Some(0)).unwrap();
+    let edge = edge::WorkflowEdge { application: &app, selected: selected.clone(), profile: "p", chat: "c" };
+    let start = apply(&apply(&record(), &[user("boundary", "hi")]), &[user("boundary", "hi"), user("a", "/autopilot")]).queue.remove(0);
+    let first = edge.admit(&start).unwrap();
+    assert_eq!(edge.admit(&start).unwrap(), first);
+    app.workflows.delete("sample", selected.revision).unwrap();
+    let successor = app.workflows.save_source("sample", source, Some(0)).unwrap();
+    let next = edge::WorkflowEdge { application: &app, selected: successor, profile: "p", chat: "c" };
+    assert!(next.admit(&start).is_err());
+}
+
+#[test]
 fn autopilot_cas_token_distinguishes_deletion_and_workflow_lifetime() {
     let live = CasToken { revision: 4, existed: true, lifetime: None };
     let deleted = CasToken { existed: false, ..live };
