@@ -1,4 +1,5 @@
 import { writeAhapFrame, AHAP_MAX_FRAME_BYTES, legacyReadMethods, legacyRead, AhapReadError, adapterFailureContext, type LegacyReadPort } from "./ahap-legacy-read.js";
+import { controlMethods, controlRequest, runControl, type ControlPort } from "./ahap-control.js";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import type { Readable, Writable } from "node:stream";
@@ -20,7 +21,7 @@ import type { AgentSession, SessionMessageView } from "./types/index.js";
 
 type RpcId = string | number;
 type RpcRequest = { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: unknown };
-type BrowserAdapterPort = Pick<BrowserChatAdapter,
+type BrowserAdapterPort = ControlPort & Partial<Pick<BrowserChatAdapter, "controlCapabilities">> & Pick<BrowserChatAdapter,
   "init" | "listSessions" | "getSession" | "getSessionMessages" | "sendMessage" | "createSession">
   & Partial<Pick<BrowserChatAdapter, "archiveSession" | "supportsArchive">> & LegacyReadPort & { readonly type: string; readonly name: string; readonly browserFeatures: unknown; readonly addressedReadsVerifyPinnedScope?: true; getAccountScope(): string | undefined; getOwnedPageNamespace?(): string | undefined; verifyPinnedAccountScope?(): Promise<void>; prepareCanaryObservation?(nativeSessionId: string): Promise<BrowserCanaryViewReceipt>; getCanaryViewReceipt?(): unknown; closeCanaryObservation?(): Promise<{ page_id?: number; closed: boolean }>; readCanaryObservation?(nativeSessionId: string): Promise<BrowserCanaryObservation>; close?(): void | Promise<void> };
 
@@ -121,6 +122,7 @@ export async function serveBrowserChatAhap(
     throw new Error("AHAP_CHATGPT_ACCOUNT_SCOPE must be a pinned SHA-256 account scope");
   }
   const lines = createInterface({ input, crlfDelay: Infinity });
+  const controls = controlMethods(adapter, adapter.controlCapabilities ?? {}).filter(method => method === "stopTurn" || method === "changeModel");
   lines.once("close", () => adapter.close?.());
   let initialized = false;
   let accountVerified = false;
@@ -170,7 +172,8 @@ export async function serveBrowserChatAhap(
       initialized = true;
       write({ jsonrpc: "2.0", id, result: {
         harness: adapter.type, name: adapter.name,
-        capabilities: { deliveryModes: ["queue"], methods: [...new Set([...METHODS, ...(adapter.archiveSession && adapter.supportsArchive?.() !== false ? ["archiveSession"] : []), ...legacyReadMethods(adapter).filter(method => method !== "listProjects" || (adapter.browserFeatures as {projects?:boolean} | undefined)?.projects !== false)])], controlCapabilities: CONTROL_CAPABILITIES, browserFeatures: adapter.browserFeatures },
+        capabilities: { deliveryModes: ["queue"], methods: [...new Set([...METHODS, ...controls, ...(adapter.archiveSession && adapter.supportsArchive?.() !== false ? ["archiveSession"] : []), ...legacyReadMethods(adapter).filter(method => method !== "listProjects" || (adapter.browserFeatures as {projects?:boolean} | undefined)?.projects !== false)])],
+          controlCapabilities: { ...CONTROL_CAPABILITIES, cancelTurn: controls.includes("stopTurn"), modelSwitch: controls.includes("changeModel") }, browserFeatures: adapter.browserFeatures },
       } });
       continue;
     }
@@ -186,6 +189,10 @@ export async function serveBrowserChatAhap(
     try {
       let result: unknown;
       switch (request.method) {
+        case "stopTurn": case "changeModel":
+          if (!controls.includes(request.method)) { error(id, -32601, "method not implemented"); continue; }
+          await assertCurrentAccount();
+          result = await runControl(adapter, controlRequest(request.method, params)); break;
         case "init":
           accountVerified = false;
           if (adapter.verifyPinnedAccountScope) {

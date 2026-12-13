@@ -12,6 +12,19 @@ mod tests {
 
     #[test]
     fn calls_and_capabilities() {
+        for (tool, operation) in [
+            ("ahap_stop_turn", "stopTurn"),
+            ("ahap_respond_permission", "respondPermission"),
+            ("ahap_get_permission_state", "getPermissionState"),
+            ("ahap_change_model", "changeModel"),
+            ("ahap_list_active_sessions", "listActiveSessions"),
+        ] {
+            assert_eq!(method(tool), Some(operation));
+            assert_eq!(
+                tool_names(&[operation.into()]),
+                vec!["ahap_list_adapters", tool]
+            );
+        }
         assert_eq!(method("ahap_get_messages"), Some("getSessionMessages"));
         assert_eq!(method("ahap_unknown"), None);
         let names = tool_names(&["getSessionMessages".into()]);
@@ -99,6 +112,9 @@ const METHODS: &[(&str, &str)] = &[
     ("ahap_create_session", "createSession"),
     ("ahap_list_models", "listModels"),
     ("ahap_respond_permission", "respondPermission"),
+    ("ahap_get_permission_state", "getPermissionState"),
+    ("ahap_change_model", "changeModel"),
+    ("ahap_list_active_sessions", "listActiveSessions"),
 ];
 
 pub fn method(name: &str) -> Option<&'static str> {

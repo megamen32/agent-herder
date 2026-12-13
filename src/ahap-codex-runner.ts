@@ -1,4 +1,5 @@
 import { writeAhapFrame, AHAP_MAX_FRAME_BYTES, legacyReadMethods, legacyRead, AhapReadError, adapterFailureContext, type LegacyReadPort } from "./ahap-legacy-read.js";
+import { controlMethods, controlMutation, controlRequest, runControl, type ControlPort } from "./ahap-control.js";
 import { realpath, stat } from "node:fs/promises";
 import { efforts } from "./effort-tier-policy.js";
 import { createInterface } from "node:readline";
@@ -11,7 +12,7 @@ import { CodexAppServerAdapter } from "./adapters/codex-app-server.js";
 
 type RpcId = string | number;
 interface RpcRequest { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: unknown }
-type CodexAhapPort = Pick<CodexAppServerAdapter, "init" | "createSession" | "sendMessage" | "getSession" | "getSessionMessages" | "dispose" | "getSessionSettings"> & Partial<Pick<CodexAppServerAdapter, "archiveSession">> & LegacyReadPort;
+type CodexAhapPort = Pick<CodexAppServerAdapter, "init" | "createSession" | "sendMessage" | "getSession" | "getSessionMessages" | "dispose" | "getSessionSettings"> & Partial<Pick<CodexAppServerAdapter, "archiveSession" | "controlCapabilities">> & LegacyReadPort & ControlPort;
 
 const METHODS = ["init", "createSession", "createSessionWithOptions", "sendMessage", "getSession", "getSessionMessages"];
 const CONTROL_CAPABILITIES = {
@@ -40,6 +41,7 @@ export async function serveCodexAhap(
     throw new Error("invalid protected Codex model policy");
   }
   const lines = createInterface({ input, crlfDelay: Infinity });
+  const controls = controlMethods(adapter, adapter.controlCapabilities ?? {});
   let initialized = false;
   let stopped = false;
   const write = (value: unknown) => writeAhapFrame(output, value);
@@ -74,7 +76,8 @@ export async function serveCodexAhap(
       initialized = true;
       write({ jsonrpc: "2.0", id, result: {
         harness: "codex", name: "Codex legacy adapter via AHAP",
-        capabilities: { deliveryModes: ["queue", "sync", "steer"], methods: [...new Set([...METHODS, ...legacyReadMethods(adapter), ...(typeof adapter.archiveSession === "function" ? ["archiveSession"] : [])])], controlCapabilities: CONTROL_CAPABILITIES },
+        capabilities: { deliveryModes: ["queue", "sync", "steer"], methods: [...new Set([...METHODS, ...legacyReadMethods(adapter), ...controls, ...(typeof adapter.archiveSession === "function" ? ["archiveSession"] : [])])],
+          controlCapabilities: { ...CONTROL_CAPABILITIES, cancelTurn: controls.includes("stopTurn"), modelSwitch: controls.includes("changeModel") } },
       } });
       continue;
     }
@@ -90,6 +93,9 @@ export async function serveCodexAhap(
     try {
       let result: unknown;
       switch (request.method) {
+        case "stopTurn": case "respondPermission": case "getPermissionState": case "changeModel": case "listActiveSessions":
+          if (!controls.includes(request.method)) { error(id, -32601, "method not implemented"); continue; }
+          result = await runControl(adapter, controlRequest(request.method, params, allowedModels ?? (instanceModel ? [instanceModel] : undefined))); break;
         case "init":
           await adapter.init(); result = null; break;
         case "createSession":
@@ -184,7 +190,7 @@ export async function serveCodexAhap(
         error(id, cause.code, cause.message, cause.code === -32001 ? adapterFailureContext(request.method, request.method === "sendMessage" || request.method === "createSession") : undefined);
         continue;
       }
-      const mutation = request.method === "createSessionWithOptions" || request.method === "createSession" || request.method === "sendMessage" || request.method === "archiveSession";
+      const mutation = request.method === "createSessionWithOptions" || request.method === "createSession" || request.method === "sendMessage" || request.method === "archiveSession" || controlMutation(request.method);
       error(id, -32000, "Codex adapter call failed", adapterFailureContext(request.method, mutation));
     }
   }
