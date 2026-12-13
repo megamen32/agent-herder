@@ -4,7 +4,9 @@ import type { Readable, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { ClaudeSDKAdapter } from "./adapters/claude-sdk.js";
-import { AHAP_MAX_FRAME_BYTES, AhapReadError, legacyRead, writeAhapFrame } from "./ahap-legacy-read.js";
+import { AHAP_MAX_FRAME_BYTES, AhapReadError, adapterFailureContext, legacyRead, writeAhapFrame } from "./ahap-legacy-read.js";
+import { controlRequest, runControl } from "./ahap-control.js";
+import { extraMutation, extraSurface } from "./ahap-surface.js";
 
 const target = z.object({ id: z.string().uuid() });
 const createOptions = z.object({
@@ -20,27 +22,30 @@ const input = z.object({
 }).strict();
 const methods = ["init", "listSessions", "getSession", "getRawTranscript", "getSessionMessages",
   "createSession", "sendMessage", "getCoordinationActiveTurnId", "cancelTurn", "stopSession",
-  "resumeSession", "getPermissionState", "respondPermission"];
+  "resumeSession", "getPermissionState", "respondPermission", "changeModel"];
 
 export async function serveClaudeAhap(adapter: ClaudeSDKAdapter, stdin: Readable, stdout: Writable) {
   let initialized = false;
   const lines = createInterface({ input: stdin, crlfDelay: Infinity });
+  const extra = extraSurface(adapter, "claude", stdout);
   try {
     for await (const line of lines) {
       let id: number | string | null = null;
+      let method = "";
       try {
         if (Buffer.byteLength(line) + 1 > AHAP_MAX_FRAME_BYTES) throw new AhapReadError(-32600, "Frame too large");
         const request = z.object({ jsonrpc: z.literal("2.0"), id: z.union([z.number(), z.string()]),
           method: z.string(), params: z.record(z.string(), z.unknown()).optional() }).parse(JSON.parse(line));
         id = request.id;
+        method = request.method;
         const params = request.params ?? {};
         let result: unknown;
         if (request.method === "initialize") {
           if (initialized || params.harness !== "claude" || params.ahapVersion !== "0.1") throw new AhapReadError(-32602, "Expected Claude AHAP 0.1");
           initialized = true;
           result = { harness: "claude", name: adapter.name, capabilities: {
-            nativeProtocol: "claude-agent-sdk", methods, deliveryModes: ["queue", "steer"],
-            controlCapabilities: { ...adapter.controlCapabilities, cancelTurn: true },
+            nativeProtocol: "claude-agent-sdk", methods: [...methods, ...extra.methods], deliveryModes: ["queue", "steer"],
+            controlCapabilities: { ...adapter.controlCapabilities, cancelTurn: true, modelSwitch: true },
           } };
         } else if (!initialized) throw new AhapReadError(-32600, "Initialize first");
         else switch (request.method) {
@@ -68,20 +73,21 @@ export async function serveClaudeAhap(adapter: ClaudeSDKAdapter, stdin: Readable
           }
           case "stopSession": result = await adapter.stopSession(target.parse(params).id); break;
           case "resumeSession": result = await adapter.resumeSession(target.parse(params).id); break;
-          case "getPermissionState": result = await adapter.getPermissionState(target.parse(params).id); break;
-          case "respondPermission": {
-            const p = target.extend({ permissionId: z.string(), response: z.enum(["allow", "deny"]) }).parse(params);
-            result = await adapter.respondPermission(p.id, p.permissionId, p.response); break;
+          case "getPermissionState": case "changeModel": case "respondPermission": {
+            const call = controlRequest(request.method, params);
+            target.parse({ id: call.args[0] });
+            result = await runControl(adapter, call); break;
           }
-          default: throw new AhapReadError(-32601, "Unknown Claude adapter method");
+          default: result = await extra.call(request.method, params);
         }
         writeAhapFrame(stdout, { jsonrpc: "2.0", id, result: result ?? null });
       } catch (error) {
         const code = error instanceof AhapReadError ? error.code : error instanceof SyntaxError ? -32700 : error instanceof z.ZodError ? -32602 : -32000;
-        writeAhapFrame(stdout, { jsonrpc: "2.0", id, error: { code, message: error instanceof AhapReadError ? error.message : "Claude adapter request failed" } });
+        writeAhapFrame(stdout, { jsonrpc: "2.0", id, error: { code, message: error instanceof AhapReadError ? error.message : "Claude adapter request failed",
+          ...((code === -32000 || code === -32001) && extraMutation(method) ? { data: adapterFailureContext(method, true) } : {}) } });
       }
     }
-  } finally { lines.close(); await adapter.dispose(); }
+  } finally { extra.close(); lines.close(); await adapter.dispose(); }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

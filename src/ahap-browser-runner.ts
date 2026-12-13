@@ -1,4 +1,6 @@
 import { writeAhapFrame, AHAP_MAX_FRAME_BYTES, legacyReadMethods, legacyRead, AhapReadError, adapterFailureContext, type LegacyReadPort } from "./ahap-legacy-read.js";
+import { controlMethods, controlRequest, runControl, type ControlPort } from "./ahap-control.js";
+import { connectionLines, extraMutation, extraSurface, type ExtraPort } from "./ahap-surface.js";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import type { Readable, Writable } from "node:stream";
@@ -20,7 +22,7 @@ import type { AgentSession, SessionMessageView } from "./types/index.js";
 
 type RpcId = string | number;
 type RpcRequest = { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: unknown };
-type BrowserAdapterPort = Pick<BrowserChatAdapter,
+type BrowserAdapterPort = ControlPort & Partial<Pick<BrowserChatAdapter, "controlCapabilities">> & Pick<BrowserChatAdapter,
   "init" | "listSessions" | "getSession" | "getSessionMessages" | "sendMessage" | "createSession">
   & Partial<Pick<BrowserChatAdapter, "archiveSession" | "supportsArchive">> & LegacyReadPort & { readonly type: string; readonly name: string; readonly browserFeatures: unknown; readonly addressedReadsVerifyPinnedScope?: true; getAccountScope(): string | undefined; getOwnedPageNamespace?(): string | undefined; verifyPinnedAccountScope?(): Promise<void>; prepareCanaryObservation?(nativeSessionId: string): Promise<BrowserCanaryViewReceipt>; getCanaryViewReceipt?(): unknown; closeCanaryObservation?(): Promise<{ page_id?: number; closed: boolean }>; readCanaryObservation?(nativeSessionId: string): Promise<BrowserCanaryObservation>; close?(): void | Promise<void> };
 
@@ -112,7 +114,7 @@ function transportReceiptContext(cause: unknown) {
 
 /** Run the bounded browser BrowserChatAdapter surface over AHAP v0.1 stdio. */
 export async function serveBrowserChatAhap(
-  adapter: BrowserAdapterPort,
+  adapter: BrowserAdapterPort & ExtraPort,
   input: Readable = process.stdin,
   output: Writable = process.stdout,
   expectedAccountScope = process.env.AHAP_BROWSER_ACCOUNT_SCOPE ?? process.env.AHAP_CHATGPT_ACCOUNT_SCOPE,
@@ -121,6 +123,7 @@ export async function serveBrowserChatAhap(
     throw new Error("AHAP_CHATGPT_ACCOUNT_SCOPE must be a pinned SHA-256 account scope");
   }
   const lines = createInterface({ input, crlfDelay: Infinity });
+  const controls = controlMethods(adapter, adapter.controlCapabilities ?? {}).filter(method => method === "stopTurn" || method === "changeModel");
   lines.once("close", () => adapter.close?.());
   let initialized = false;
   let accountVerified = false;
@@ -145,7 +148,8 @@ export async function serveBrowserChatAhap(
     else await assertCurrentAccount();
   };
 
-  for await (const line of lines) {
+  const extra = extraSurface(adapter, "browser", output);
+  for await (const line of connectionLines(lines, extra.close)) {
     if (!line.trim() || stopped) continue;
     if (Buffer.byteLength(line, "utf8") + 1 > AHAP_MAX_FRAME_BYTES) { error(null, -32600, "Request exceeds 4 MiB AHAP frame limit; reduce input size"); continue; }
     let request: RpcRequest;
@@ -170,7 +174,8 @@ export async function serveBrowserChatAhap(
       initialized = true;
       write({ jsonrpc: "2.0", id, result: {
         harness: adapter.type, name: adapter.name,
-        capabilities: { deliveryModes: ["queue"], methods: [...new Set([...METHODS, ...(adapter.archiveSession && adapter.supportsArchive?.() !== false ? ["archiveSession"] : []), ...legacyReadMethods(adapter).filter(method => method !== "listProjects" || (adapter.browserFeatures as {projects?:boolean} | undefined)?.projects !== false)])], controlCapabilities: CONTROL_CAPABILITIES, browserFeatures: adapter.browserFeatures },
+        capabilities: { deliveryModes: ["queue"], methods: [...new Set([...METHODS, ...controls, ...extra.methods, ...(adapter.archiveSession && adapter.supportsArchive?.() !== false ? ["archiveSession"] : []), ...legacyReadMethods(adapter).filter(method => method !== "listProjects" || (adapter.browserFeatures as {projects?:boolean} | undefined)?.projects !== false)])],
+          controlCapabilities: { ...CONTROL_CAPABILITIES, ...extra.capabilities, cancelTurn: controls.includes("stopTurn"), modelSwitch: controls.includes("changeModel") }, browserFeatures: adapter.browserFeatures },
       } });
       continue;
     }
@@ -186,6 +191,10 @@ export async function serveBrowserChatAhap(
     try {
       let result: unknown;
       switch (request.method) {
+        case "stopTurn": case "changeModel":
+          if (!controls.includes(request.method)) { error(id, -32601, "method not implemented"); continue; }
+          await assertCurrentAccount();
+          result = await runControl(adapter, controlRequest(request.method, params)); break;
         case "init":
           accountVerified = false;
           if (adapter.verifyPinnedAccountScope) {
@@ -254,7 +263,11 @@ export async function serveBrowserChatAhap(
           if (!isCreateOptions(params.options)) { error(id, -32602, "createSession requires a name and absolute cwd"); continue; }
           result = await adapter.createSession(params.options);
           break;
-        default: error(id, -32601, "method not implemented"); continue;
+        default:
+          if (!extra.methods.includes(request.method)) { error(id, -32601, "method not implemented"); continue; }
+          await assertCurrentAccount();
+          result = await extra.call(request.method, params);
+          await assertCurrentAccount();
       }
       write({ jsonrpc: "2.0", id, result: result ?? null });
     } catch (cause) {
@@ -270,12 +283,11 @@ export async function serveBrowserChatAhap(
         if (request.method === "sendMessage") {
           error(id, cause.code, "Browser adapter call failed", sendFailureContext(cause));
         } else {
-          error(id, cause.code, cause.message, cause.code === -32001 ? adapterFailureContext(request.method, request.method === "createSession") : undefined);
+          error(id, cause.code, cause.message, cause.code === -32001 ? adapterFailureContext(request.method, extraMutation(request.method)) : undefined);
         }
         continue;
       }
-      const mutation = request.method === "sendMessage" || request.method === "createSession"
-        || request.method === "archiveSession" || request.method === "stopTurn" || request.method === "changeModel";
+      const mutation = extraMutation(request.method);
       error(id, -32000, "Browser adapter call failed", request.method === "sendMessage"
         ? sendFailureContext(cause) : { ...adapterFailureContext(request.method, mutation), ...transportReceiptContext(cause) });
     }

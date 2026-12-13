@@ -77,7 +77,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 executable: a.executable.clone(),
                                 args: a.args.clone(),
                                 cwd: a.cwd.clone(),
-                                env: a.env.clone().into_iter().collect(),
+                                env: a
+                                    .env
+                                    .iter()
+                                    .filter(|(k, _)| k.as_str() != "AHAP_EVENT_DELIVERY")
+                                    .map(|(k, v)| (k.clone(), v.clone()))
+                                    .chain([("AHAP_EVENT_DELIVERY".into(), "poll".into())])
+                                    .collect(),
                                 timeout: Duration::from_secs(30),
                             };
                             match AhapClient::open_lazy_init(options) {
