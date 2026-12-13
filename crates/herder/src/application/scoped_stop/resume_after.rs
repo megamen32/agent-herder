@@ -79,6 +79,7 @@ pub(super) fn deadline(now: u64, trigger: &TimerTrigger) -> Result<u64> {
             now.checked_add(*delay_ms).ok_or("invalid_timer")?
         }
         TimerTrigger::Delay { .. } => return Err("invalid_timer"),
+        TimerTrigger::Slot { at_ms, .. } => *at_ms,
         TimerTrigger::At { at } => {
             // Chrono also accepts a space, lowercase separators and leap seconds.
             let bytes = at.as_bytes();
@@ -147,6 +148,74 @@ impl<'a> Wait<'a> {
                 }
             }
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum Slot {
+    Send,
+    Defer,
+    Skip,
+}
+
+fn slot(now: u64, due: u64, grace: Option<u64>, busy: bool) -> Slot {
+    match grace {
+        Some(ms) if busy || now.saturating_sub(due) >= ms => Slot::Skip,
+        _ if busy => Slot::Defer,
+        _ => Slot::Send,
+    }
+}
+
+impl super::WaitAutomationApplication {
+    pub(super) async fn timer_ready(
+        &self,
+        rule: &WaitRule,
+        revision: u64,
+        state: &mut WaitState,
+    ) -> Result<bool> {
+        if !Wait::snapshot(rule, state).ready(super::now_ms()?) {
+            return Ok(false);
+        }
+        let AutomationRule::Timer {
+            trigger: TimerTrigger::Slot { at_ms, grace_ms },
+            ..
+        } = &rule.rule
+        else {
+            return Ok(true);
+        };
+        let turn = self.source.turn(&rule.target).await?;
+        match slot(
+            super::now_ms()?,
+            *at_ms,
+            *grace_ms,
+            turn.is_some_and(|t| !t.status.terminal()),
+        ) {
+            Slot::Send => Ok(true),
+            Slot::Defer => Ok(false),
+            Slot::Skip => {
+                state.cancel("slot_skipped");
+                self.state_cas(rule, revision, state)?;
+                Ok(false)
+            }
+        }
+    }
+}
+
+#[test]
+fn cadence_slot_policy() {
+    assert_eq!(
+        deadline(
+            1,
+            &TimerTrigger::Slot {
+                at_ms: 10,
+                grace_ms: None
+            }
+        ),
+        Ok(10)
+    );
+    assert_eq!(slot(10, 10, None, true), Slot::Defer);
+    assert_eq!(slot(10, 10, Some(60_000), true), Slot::Skip);
+    assert_eq!(slot(60_009, 10, Some(60_000), false), Slot::Send);
+    assert_eq!(slot(60_010, 10, Some(60_000), false), Slot::Skip);
 }
 
 impl WaitState {
@@ -305,24 +374,6 @@ pub trait Delivery {
 mod tests {
     use super::super::{NativeOwner, SessionProof};
     use super::*;
-
-    #[test]
-    fn question_timeout_cannot_become_a_late_wake() {
-        let at = "2030-01-01T00:00:00Z";
-        for (expiry, ok) in [
-            (at, true),
-            ("2030-01-01T03:00:00.000+03:00", true),
-            ("invalid", false),
-            ("2030-01-02T00:00:00Z", false),
-        ] {
-            let rule:AutomationRule=serde_json::from_value(serde_json::json!({"kind":"timer","trigger":{"kind":"at","at":at},"wake_message":"inspect","binding":{"human_request_id":"q","expires_at":expiry}})).unwrap();
-            assert_eq!(validate_binding(&rule).is_ok(), ok);
-            if ok {
-                assert!(!expired(&rule, 1893455999999).unwrap());
-                assert!(expired(&rule, 1893456000000).unwrap());
-            }
-        }
-    }
 
     #[test]
     fn canonical_snapshot_preserves_cas_and_stop_generation() {
@@ -536,3 +587,7 @@ mod tests {
         assert_eq!(deadline(1, &TimerTrigger::Delay { delay_ms: 1 }), Ok(2));
     }
 }
+
+#[cfg(test)]
+#[path = "wait_binding_tests.rs"]
+mod wait_binding_tests;

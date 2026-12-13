@@ -602,9 +602,9 @@ mod workflow_reader_tests {
     fn codex_workflow_read_timeout_is_reported() {
         let home = tempfile::tempdir().unwrap();
         let executable = home.path().join("codex");
-        fs::write(&executable, "#!/usr/bin/python3\nimport json, os, sys, time\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n if r['method'] == 'initialize': print(json.dumps({'id':r['id'],'result':{'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}}), flush=True)\n else: time.sleep(2)\n").unwrap();
+        fs::write(&executable, "#!/usr/bin/python3\nimport json, os, sys\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n if r['method'] == 'initialize': print(json.dumps({'id':r['id'],'result':{'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}}), flush=True)\n else: sys.stdin.read()\n").unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let messages = CodexReader::open(
+        let mut messages = CodexReader::open(
             CodexInstance {
                 instance_id: "test".into(),
                 executable,
@@ -612,10 +612,10 @@ mod workflow_reader_tests {
                 cwd: home.path().into(),
                 socket_path: None,
             },
-            Duration::from_millis(300),
+            Duration::from_secs(30),
         )
         .unwrap();
-        let reader = CodexWorkflowReader {
+        messages.set_test_timeout(Duration::from_millis(300)); let reader = CodexWorkflowReader {
             messages: Arc::new(Mutex::new(messages)),
             control: None,
         };

@@ -1967,6 +1967,7 @@ pub struct ProcessLeaseBinding {
 pub enum TimerTrigger {
     Delay { delay_ms: u64 },
     At { at: String },
+    Slot { at_ms: u64, grace_ms: Option<u64> },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

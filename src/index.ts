@@ -102,9 +102,6 @@ import { createCanonicalAutomationClient, type CanonicalAutomationClient } from 
 import { CanonicalBrowserActions } from "./adapters/canonical-browser-actions.js";
 import { SessionImageStore } from "./session-images.js";
 import type { WaitBackend } from "./resume-after-canonical.js";
-import type { CadenceScheduler } from "./cadence-scheduler.js";
-import { createCadenceRuntime } from "./cadence-runtime.js";
-import { registerCadenceTools } from "./mcp/cadence-tools.js";
 import { registerHumanRequestTools } from "./mcp/human-request-tools.js";
 import { createPermissionNoticeObserver } from "./permission-control/notice-bridge.js";
 import { createNativeUserInputNoticeObserver } from "./human-request/native-user-input-notice.js";
@@ -740,7 +737,6 @@ function registerTools(
   humanResumeQuery?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>,
   inventorySupervisor?: SessionSupervisor,
   waitBackend?: WaitBackend,
-  cadence?: CadenceScheduler,
   userMessageDelivery?: UserMessageDelivery,
   trustedMeshIngress?: ReturnType<typeof trustedMeshIngressFromMcpAuthInfo>,
   sessionQueueControl?: SessionQueueControlGateway,
@@ -767,7 +763,6 @@ function registerTools(
   });
   registerWaitTool(server, waitBackend);
   registerWorkflowTools(server, { service: workflowService });
-  registerCadenceTools(server, cadence);
 
   // ChatGPT supplies no routable conversation identity in MCP metadata, so
   // wake/callback there works only through an explicit validated binding.
@@ -866,7 +861,6 @@ export interface AgentHerderMcpServerOptions {
   waitBackend?: WaitBackend;
   canonicalClient?: CanonicalAutomationClient;
   workflowService?: WorkflowService;
-  cadence?: CadenceScheduler;
   /** Shared domain events; transport sessions are never used as durable state. */
   events?: HerderEventBus;
   /** Enable direct resource notifications for long-lived transports such as stdio. */
@@ -1009,7 +1003,6 @@ export function createAgentHerderMcpServer(cdpChatDriver?: CdpChatDriver, option
     options.humanResumeQuery,
     options.inventorySupervisor,
     options.waitBackend,
-    options.cadence,
     options.userMessageDelivery,
     options.trustedMeshIngress,
     options.sessionQueueControl,
@@ -1281,11 +1274,6 @@ async function main() {
   });
   const waits = canonicalClient && new CanonicalWaitClient(canonicalClient);
   if (waits) await resumePendingProjectIntegrations(input => waits.register(input));
-  const cadence = createCadenceRuntime(adapters, processSupervisor, join(autopilotStateDir, "cadence.json"));
-  const stopCadence = process.env.AGENT_HERDER_CADENCE_OWNER === "rust"
-    ? () => {}
-    : cadence.start(error => console.error("[agent-herder] cadence:", error));
-  process.once("exit", stopCadence);
   const stopAutoCompact = autoCompactService.start();
   process.once("exit", stopAutoCompact);
   const stopProcessObservation = processSupervisor.startObservation(Number(process.env.AGENT_HERDER_SESSION_OBSERVATION_INTERVAL_MS || 5_000));
@@ -1506,7 +1494,7 @@ async function main() {
   // human-answer and project-launch consumer.
   const sharedMcpServerOptions = {
     cdpAccountArchive, cdpHistoryArchive, events: herderEvents, humanResume, humanResumeQuery,
-    inventorySupervisor: processSupervisor, userMessageDelivery, waitBackend: waits, canonicalClient, cadence,
+    inventorySupervisor: processSupervisor, userMessageDelivery, waitBackend: waits, canonicalClient,
     sessionQueueControl, workflowService,
   };
   const createHttpMcpServer = (context?: { authInfo?: unknown }) => createAgentHerderMcpServer(cdpChatDriver, {
@@ -1521,7 +1509,6 @@ async function main() {
   let shuttingDown = false;
   const shutdown = () => {
     if (shuttingDown) return; shuttingDown = true;
-    stopCadence();
     stopUnfinishedSessionLauncher(); stopProcessObservation(); stopAutoCompact(); stopCompletionNoticeSweeper();
     for (const stop of stopNativeTurnObservers) stop();
     userMessageDelivery.close();
@@ -1582,7 +1569,6 @@ async function main() {
       autoCompactService,
       autoCompactStore,
       waitBackend: waits,
-      cadence,
       automationLaunchPolicyStore,
       autopilotSweepIntervalMs: Number(process.env.AGENT_HERDER_AUTOPILOT_SWEEP_INTERVAL_MS || 30_000),
     });

@@ -6,6 +6,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+pub mod connection;
 mod decode;
 pub mod stdio;
 

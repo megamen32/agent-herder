@@ -69,12 +69,6 @@ const families: readonly Family[] = [
     { value: "update", tool: "coordination_note_update" },
     { value: "delete", tool: "coordination_note_delete" },
   ] },
-  { name: "cadence", selector: "action", choices: [
-    { value: "schedule", tool: "cadence_schedule" },
-    { value: "status", tool: "cadence_status" },
-    { value: "pause", tool: "cadence_control", keepSelector: true },
-    { value: "complete", tool: "cadence_control", keepSelector: true },
-  ] },
   { name: "human_request", selector: "action", choices: [
     { value: "create", tool: "human_request_create" },
     { value: "resolve", tool: "human_request_resolve" },

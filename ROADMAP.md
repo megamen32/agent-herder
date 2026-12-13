@@ -1,5 +1,7 @@
 # Roadmap
 
+- [ ] Rollout: [import legacy cadence rows](docs/cadence-scheduler.md) on each owner and verify the first wait receipt before retiring the fenced store.
+
 ## Active P0 — Agent Herder: unified process leases and native resume (handoff 2026-11-15)
 
 - [ ] **Закончить внедрение единого Herder (`resource` + `automation`), без standalone Agent Resume scheduler.** Автопродление lease вне LLM, durable process receipt и ровно одно возобновление исходной сессии. **Полный handoff:** [`docs/implementation/process-leases-handoff-20261115.md`](docs/implementation/process-leases-handoff-20261115.md). [Архитектурный план](https://chatgpt.com/space/page_835ee164266081918e5e4297ac92a2a3).

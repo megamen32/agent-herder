@@ -30,6 +30,10 @@ pub enum WaitKind {
     Timer {
         delay_ms: u64,
     },
+    Slot {
+        at_ms: u64,
+        grace_ms: Option<u64>,
+    },
     Cron {
         expression: String,
         timezone: String,

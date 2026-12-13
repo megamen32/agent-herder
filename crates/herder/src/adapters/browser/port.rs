@@ -52,12 +52,13 @@ impl Page {
                 PageConnection::anchor(link.clone(), config.identity.clone()),
                 false,
             )),
+            None if config.bezbrowser.is_some() && matches!(config.provider, Provider::ChatGpt) => super::tab_open::open(config, super::tab_choice::Intent::Anchor).await,
             None if config.bezbrowser.is_some() => Self::verified_bezbrowser(config, None).await,
             None => Self::attach(config, &config.identity.target_id).await,
         }
     }
 
-    fn from_extension(config: &Config, transport: PageConnection, created: bool) -> Self {
+    pub(super) fn from_extension(config: &Config, transport: PageConnection, created: bool) -> Self {
         let scope = &config.scope;
         match config.provider {
             Provider::ChatGpt => {
@@ -70,7 +71,10 @@ impl Page {
         }
     }
 
-    async fn verified_bezbrowser(config: &Config, target: Option<&str>) -> Result<Self, RpcError> {
+    pub(super) async fn verified_bezbrowser(config: &Config, target: Option<&str>) -> Result<Self, RpcError> {
+        Self::verified_bezbrowser_owner(config, target, None, None).await
+    }
+    pub(super) async fn verified_bezbrowser_owner(config: &Config, target: Option<&str>, owner: Option<&str>, expected: Option<Value>) -> Result<Self, RpcError> {
         let mcp = config.bezbrowser.clone().ok_or(RpcError::Unavailable)?;
         let browser_id = config.browser_id.clone().ok_or(RpcError::Unavailable)?;
         let connection = PageConnection::claim_bezbrowser(
@@ -79,12 +83,13 @@ impl Page {
             config.identity.clone(),
             target,
             config.provider.origin(),
+            owner, expected,
         )
         .await
-        .map_err(|_| RpcError::Unavailable)?;
-        let mut page = Self::from_extension(config, connection, target.is_none());
+        .map_err(|error| if matches!(error, crate::adapters::cdp::CdpError::InvalidIdentity) { RpcError::Missing } else { RpcError::Unavailable })?;
+        let created = connection.owns_target(); let mut page = Self::from_extension(config, connection, created);
         if let Err(error) = page.verify_scope(config).await {
-            if target.is_some() {
+            if !created {
                 page.release().await;
             } else {
                 page.close_created().await;
@@ -201,7 +206,7 @@ impl Page {
         }
     }
 
-    fn connection(&mut self) -> &mut PageConnection {
+    pub(super) fn connection(&mut self) -> &mut PageConnection {
         match self {
             Self::ChatGpt(page) => page.connection_mut(),
             Self::DeepSeek(page) => page.connection_mut(),

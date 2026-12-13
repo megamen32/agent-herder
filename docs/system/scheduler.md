@@ -7,9 +7,10 @@
 | Путь | Владелец выполнения и сохранения |
 | --- | --- |
 | Одноразовое ожидание | `wait_register` сохраняет таймер или зависимость от точных ходов у Rust-владельца. Без него локального таймера нет. [Импорт и откат](../resume-after.md) · [Исполнитель](../../crates/herder/src/application/scoped_stop/wait_automation.rs) |
-| Cadence | TS-процесс ведёт cadence.json под межпроцессным lock с fsync файла и каталога. До отправки сохраняет dispatching и ключ слота. Sweep берёт только scheduled. Зависший после рестарта dispatching остаётся без автоматического повтора. Шаги — 15 минут в первый час, 30 во второй и затем часовые слоты в :45. Просроченные часовые слоты пропускаются. [Cadence](../../src/cadence-scheduler.ts) · [Адаптация](../../src/cadence-runtime.ts) · [Запуск](../../src/index.ts) |
 
-Cadence и автоматические отправки через SessionSupervisor учитывают process waits. Rust проверяет точный ход зависимости, права, привязки, эпохи HumanStop и карантин миграции. Scoped disarm учитывает каталог и ключ работы. Его читают пути автоматической отправки TS, семантического автопилота Rust и Rust recovery. Покрытие всех вариантов Rust waits общим disarm требует отдельной проверки. Панель отображает состояния владельцев и вызывает их операции управления. [Process waits](../../src/process-wait-gate.ts) · [Допуск TS](../../src/session-supervisor.ts) · [Проверки Rust waits](../../crates/herder/src/application/scoped_stop/wait_automation.rs) · [Disarm](../../src/automation-disarm/guard.ts) · [Панель](../../src/web/server.ts)
+Автоматические отправки через SessionSupervisor учитывают process waits. Rust проверяет точный ход зависимости, права, привязки, эпохи HumanStop и карантин миграции. Scoped disarm учитывает каталог и ключ работы. Его читают пути автоматической отправки TS, семантического автопилота Rust и Rust recovery. Покрытие всех вариантов Rust waits общим disarm требует отдельной проверки. Панель отображает состояния владельцев и вызывает их операции управления. [Process waits](../../src/process-wait-gate.ts) · [Допуск TS](../../src/session-supervisor.ts) · [Проверки Rust waits](../../crates/herder/src/application/scoped_stop/wait_automation.rs) · [Disarm](../../src/automation-disarm/guard.ts) · [Панель](../../src/web/server.ts)
+
+Повторные пробуждения: [рецепт и перенос](../cadence-scheduler.md).
 
 **Live.** Владелец wait по узлам, разбор зависшего cadence dispatching и результат пробуждения в нативном чате здесь не проверялись.
 
@@ -35,7 +36,7 @@ Cadence и автоматические отправки через SessionSuper
 
 ## Ресурсы
 
-- Из Rust waits подходят точный ход, tombstone, CAS ревизии, проверка циклов и восстановление исходного intent. Из cadence — правила слота и сохраняемый ключ. [Waits](../../crates/herder/src/application/scoped_stop/wait_automation.rs) · [Источники](../../crates/herder/src/application/scoped_stop/wait_sources.rs) · [Cadence](../../src/cadence-scheduler.ts)
+- Из Rust waits подходят точный ход, tombstone, CAS ревизии, проверка циклов и восстановление исходного intent. Из cadence — правила слота и сохраняемый ключ. [Waits](../../crates/herder/src/application/scoped_stop/wait_automation.rs) · [Источники](../../crates/herder/src/application/scoped_stop/wait_sources.rs) · [Cadence](../cadence-scheduler.md)
 - Из outbox подходит раздельная фиксация готовности и исхода. По ключу слота можно искать квитанцию для зависшего cadence, когда адаптер предоставляет такой readback. [Сверка квитанций](../../crates/herder/src/application/scoped_stop/task_reconcile.rs)
 
 ## Спецификация
@@ -51,5 +52,5 @@ Cadence и автоматические отправки через SessionSuper
 ## План и приёмка
 
 1. Для Rust создать таймер и зависимость, потерять ACK, перезапустить владельца и предъявить другой завершённый ход. Сохраняется прежний intent, повторных отправок нет, ожидание открывается по исходному ходу. Проверить stop-эпоху, CAS и недоступный источник. [Канонические waits](../../crates/herder/tests/canonical_waits.rs)
-2. Для cadence проверить границы фаз, занятый часовой слот, pause во время отправки и рестарт в dispatching. Просроченный эффект не догоняется, pause и квитанция сохраняются. [Cadence](../../tests/cadence-scheduler.test.ts)
+2. Для cadence проверить границы фаз, занятый часовой слот, pause во время отправки и рестарт в dispatching. Просроченный эффект не догоняется, pause и квитанция сохраняются. [Cadence](../../crates/herder/src/application/cadence.rs)
 3. Проверить сбой канонической привязки, отображение недоступного источника и точечный disarm двух соседних работ. [Выбор пути](../../crates/herder/tests/wait_registration.rs) · [Панель](../../tests/scheduled-tasks-http.test.ts) · [Disarm](../../tests/automation-disarm-chokepoint.test.ts)

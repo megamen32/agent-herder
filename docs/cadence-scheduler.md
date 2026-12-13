@@ -1,28 +1,56 @@
-# Exact session cadence
+# Exact-session wakes via workflow
 
-The process-owned Herder runtime exposes three MCP tools:
+The [saved recipe](../crates/herder/workflows/cadence.json) is a `workflow_save`
+argument object. It runs once per slot, resolves the native session on the
+owner, registers one absolute `wait_register` slot, sleeps until the deadline
+and reads `automation_get`. Only a matching confirmation or a proven skip
+starts the next run. There is no per-session cron or scheduler daemon.
 
-- `cadence_schedule({sessionId, requestId, message?, harness?})` activates a durable schedule for an existing session. The session ID must be the native ID of the thread being continued. `harness` names the harness that owns the session and defaults to `codex`; `chatgpt` schedules a wake for one ChatGPT chat. Reuse the same request ID when retrying an uncertain registration.
-- `cadence_status({scheduleId?})` reads schedules, activation, next deadline, sequence, stable delivery input ID and the last native result.
-- `cadence_control({scheduleId, sessionId, action: "pause" | "complete"})` stops that schedule. The continuation must call `complete` when its goal is achieved and `pause` on explicit pause. Herder cannot infer business completion from a turn ending.
+## Cutover
 
-The first wake is 15 minutes after activation. During the first hour the delay is 15 minutes; during the second hour it is 30 minutes, with wakes at the hour boundaries. After the two-hour wake, the next wake is the next clock minute `:45` in Europe/Moscow, then `:45` every hour. The first clock anchor can be less than 60 minutes after the two-hour wake. Moscow is UTC+3 with no daylight-saving transition, so the minute anchor is also `:45` UTC.
+1. Stop **all** legacy writers. Back up `autopilot-live/cadence.json` with
+   its original permissions. Keep the backup outside the checkout.
+2. Deploy the slot-capable owner. The importer and workflow need the same
+   configured Fleet relay and Herder MCP target, principal and instance.
+   Check native session registration, automatic continuation and workflow
+   permissions first. `herder()` reads locally; `mcp()` writes via that target.
+3. From the repository root run:
 
-Busy native turns and approval prompts defer wakes in the first two hours. In the final hourly phase, a busy `:45` slot is skipped and the next chance is `:45` next hour. An hourly slot also expires after its clock minute, so restarting at `:50` does not deliver a stale `:45` wake. Missing or unverified native state defers it. First-phase missed deadlines produce one continuation when the session becomes available; they never produce a catch-up burst. Native delivery uses the existing `SessionSupervisor.sendMessage` automation path and the adapter of the scheduled harness, addressing the original session ID. The scheduler does not create or fork a thread and contains no financial/provider action implementation. A custom message carries no additional authority.
+   ```sh
+   cargo run --locked --manifest-path crates/herder/Cargo.toml --example import_cadence -- /absolute/path/cadence.json "$HERDER_TARGET"
+   ```
 
-HumanStop remains independent of cadence registration and blocks automatic submission. An observed explicit Stop permanently pauses the schedule, including before its deadline; clearing HumanStop later does not rearm it. Explicit pause and completion are terminal for their request ID. Starting a later, newly authorized cadence requires a new request ID. Reusing a live or unresolved session's cadence under a second request ID is refused.
+   The importer freezes the old rows and saves the original import payload
+   under the existing generation and revision fences **before** remote writes.
+   Rerun against the same file and target after an interrupted import. Stable
+   keys and creation revisions prevent resetting a running recipe. Do not edit
+   the frozen file. `complete` is ignored. Paused and blocked rows stay paused;
+   `dispatching` and `delivery_unknown` require reconciliation by `inputId`
+   against the original owner before any resume. No input is replayed.
+4. Inspect `workflow_status` for each returned run and `workflow_state_list`
+   with `name: "cadence"`. An accepted run is not proof of an armed wait:
+   verify `rule`, `session`, `request` and `due` against `automation_get`.
+   An interrupted registration leaves a paused request. Look it up with
+   `automation_list` by exact session and request before resuming.
 
-State is stored in `cadence.json` under the existing resolved autopilot state directory. It is shared by HTTP and stdio MCP transports and survives process restart. A filesystem lock coordinates registrations and claims across processes. Atomic rename and file/directory fsync complete before submitting a native input. The durable input identity is `cadence_<digest>:<sequence>`.
+The recipe keeps activation time and sequence. Intervals are 15 minutes
+through hour one and 30 through hour two, capped at each boundary. Then use
+the next strictly future `:45` UTC. Busy early slots defer. Busy hourly slots
+or those at least a minute late are skipped without incrementing sequence.
+An unknown delivery pauses for receipt reconciliation. Never treat a missing
+receipt as proof of no effect.
 
-Each due delivery transitions to `dispatching` before the native call. An accepted result schedules the next wake. A proven pre-submission refusal becomes `blocked`. An uncertain response becomes `delivery_unknown`. A process crash during dispatch leaves `dispatching`; neither unresolved state is retried automatically. These records remain inspectable. Do not delete or edit production records to replay a potentially accepted continuation. A pause during submission does not cancel an already admitted turn; the receipt is preserved and the schedule remains paused.
+## Control and rollback
 
-The runtime polls persisted schedules every five seconds. It uses the selected existing transport of that harness and the normal automation policy/quota/manual-stop gates. Registering a cadence does not override those gates. No new model, credentials, daemon, cron job or MCP endpoint is required.
+Use `workflow_state_set` with the current revision, preserving the value and
+setting `paused: true`. Pause the armed rule with `automation_pause` using
+its revision, then verify its status. Check in-flight registration by request
+key. `workflow_cancel` ends the run; it does not pause or retract a wait.
+To resume after reconciliation, clear the old rule only once settled, set
+the next future deadline in milliseconds and `paused: false`, then call
+`workflow_run` with `name: "cadence"`, `args: {key}` and a new request key.
 
-Engineering checks:
-
-```sh
-npx tsc --noEmit --pretty false
-npx vitest run tests/cadence-scheduler.test.ts tests/cadence-tools.test.ts tests/codex-adapter.test.ts
-```
-
-These establish source behavior and MCP protocol boundaries with isolated fixtures. Installed GPTAdmin discovery, production process identity, registration of the owner's current thread, an actual timed wake and independent model acceptance remain separate delivery claims. This change does not install or restart a production MCP service.
+To roll back, pause entries, cancel runs and disarm their waits first. Verify
+there is no pending effect. Restore the backup with sequence and deadline
+advanced past any confirmed new wakes; keep unresolved rows paused. Restore
+the previous release and start only the old owner.

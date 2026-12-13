@@ -26,6 +26,7 @@ pub mod adapters {
     }
     pub mod chatgpt;
     pub mod deepseek;
+    pub mod external_registry;
     pub mod zai;
     pub mod zcode {
         pub mod app_server;
@@ -56,8 +57,11 @@ pub mod application {
     pub mod launcher_context;
     pub mod launcher_identity;
     pub mod launcher_models;
+    pub mod launcher_quota;
+    pub mod launcher_read;
     pub mod launcher_registry;
     pub mod launcher_settings;
+    pub mod launcher_turn;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod lease_queue;
     pub mod list;

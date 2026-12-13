@@ -1,15 +1,10 @@
-//! Durable exact-session cadence state and its side-effect-free decision core.
-//!
-//! The native runtime is not connected yet; do not select the Rust owner until
-//! it shares the TypeScript store's lock and the existing delivery fences.
-use chrono::{DateTime, Timelike, Utc};
+//! One-time handoff from the retired scheduler. No delivery loop.
+use chrono::DateTime;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
+use serde_json::{Map, Value, json};
+use std::io;
 mod store;
 pub use store::Store;
-
-pub const CADENCE_MESSAGE: &str = "Продолжи исходную задачу в этом же чате: проверь актуальное состояние, выполни следующий полезный шаг и обнови результат. Если цель достигнута, заверши cadence через cadence_control action=complete. При явной паузе прекрати расписание через action=pause. Это пробуждение не разрешает финансовые или иные ранее не разрешённые внешние действия.";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub enum State {
@@ -25,17 +20,6 @@ pub enum State {
     Paused,
     #[serde(rename = "complete")]
     Complete,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Observation {
-    Idle,
-    Busy,
-    Held,
-    Waiting,
-    Unavailable,
-    Unknown,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -71,66 +55,7 @@ pub fn next_at(activation_ms: i64, after_ms: i64) -> i64 {
     if after_ms < activation_ms + 120 * M {
         return (after_ms + 30 * M).min(activation_ms + 120 * M);
     }
-    let dt = DateTime::<Utc>::from_timestamp_millis(after_ms).expect("valid timestamp");
-    let mut hour = dt
-        .with_minute(45)
-        .unwrap()
-        .with_second(0)
-        .unwrap()
-        .with_nanosecond(0)
-        .unwrap();
-    if hour.timestamp_millis() <= after_ms {
-        hour += chrono::Duration::hours(1);
-    }
-    hour.timestamp_millis()
-}
-
-pub fn id_for(session_id: &str, request_id: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(serde_json::to_vec(&(session_id, request_id)).expect("tuple serializes"));
-    let digest = h.finalize();
-    let encoded = digest
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    format!("cadence_{}", &encoded[..32])
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Step {
-    Wait,
-    Pause(&'static str),
-    Skip(&'static str),
-    Claim,
-}
-
-pub fn plan(row: &Row, observation: Observation, now_ms: i64) -> Step {
-    if row.state != State::Scheduled {
-        return Step::Wait;
-    }
-    if observation == Observation::Held {
-        return Step::Pause("HumanStop");
-    }
-    if observation == Observation::Waiting || observation == Observation::Unknown {
-        return Step::Wait;
-    }
-    let Some(due) = parse(&row.next_at) else {
-        return Step::Wait;
-    };
-    let activation = parse(&row.activated_at);
-    let hourly = activation.is_some_and(|activation| due > activation.saturating_add(120 * 60_000));
-    if due <= now_ms && hourly && (observation == Observation::Busy || now_ms - due >= 60_000) {
-        return Step::Skip(if observation == Observation::Busy {
-            "busy hourly slot skipped"
-        } else {
-            "expired hourly slot skipped"
-        });
-    }
-    if observation == Observation::Idle && due <= now_ms {
-        Step::Claim
-    } else {
-        Step::Wait
-    }
+    after_ms + 60 * M - (after_ms - 45 * M).rem_euclid(60 * M)
 }
 
 fn parse(value: &str) -> Option<i64> {
@@ -143,108 +68,107 @@ fn default_harness() -> String {
     "codex".into()
 }
 
-pub fn claim(row: &mut Row, now_ms: i64) -> bool {
-    if row.state != State::Scheduled || parse(&row.next_at).is_none_or(|due| due > now_ms) {
-        return false;
-    }
-    let Some(sequence) = row.sequence.checked_add(1) else {
-        return false;
-    };
-    row.state = State::Dispatching;
-    row.sequence = sequence;
-    row.input_id = Some(format!("{}:{}", row.id, sequence));
-    true
-}
+const RECIPE: &str = include_str!("../../workflows/cadence.json");
 
-pub fn preflight(row: &mut Row, observation: Observation, now_ms: i64) {
-    if row.state != State::Dispatching || observation == Observation::Idle {
-        return;
+fn migrate(row: &Row, now: i64, busy: bool) -> io::Result<Value> {
+    if row.state == State::Complete {
+        return Ok(Value::Null);
     }
-    let hourly = parse(&row.next_at)
-        .zip(parse(&row.activated_at))
-        .is_some_and(|(due, activated)| due > activated.saturating_add(120 * 60_000));
-    if observation == Observation::Busy
-        && hourly
-        && let Some(activated) = parse(&row.activated_at)
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid legacy schedule");
+    let start = parse(&row.activated_at).ok_or_else(invalid)?;
+    let mut due = parse(&row.next_at).ok_or_else(invalid)?;
+    if start < 0
+        || due < start
+        || row.sequence >= (1 << 53) - 1
+        || row.id.is_empty()
+        || row.session_id.is_empty()
     {
-        row.next_at = format_time(next_at(activated, now_ms));
+        return Err(invalid());
     }
-    row.reason = Some(format!(
-        "preflight: {}",
-        match observation {
-            Observation::Idle => "idle",
-            Observation::Busy => "busy",
-            Observation::Held => "held",
-            Observation::Waiting => "waiting",
-            Observation::Unavailable => "unavailable",
-            Observation::Unknown => "unknown",
-        }
-    ));
-    row.state = if observation == Observation::Held {
-        State::Paused
+    if due > start + 7_200_000 && due <= now && (busy || now - due >= 60_000) {
+        due = next_at(start, now);
+    }
+    let message = if row
+        .message
+        .starts_with("Продолжи исходную задачу в этом же чате:")
+        && row.message.contains("заверши cadence через")
+    {
+        format!(
+            "Продолжи исходную задачу в этом же чате. При завершении или явной паузе останови рецепт cadence (ключ {}). Пробуждение не разрешает новых внешних действий.",
+            row.id
+        )
     } else {
-        State::Scheduled
+        row.message.clone()
     };
+    Ok(
+        json!({"start":start,"due":due,"sequence":row.sequence,"message":message,
+        "owner":{"harness":row.harness,"native_session_id":row.session_id},
+        "paused":row.state!=State::Scheduled,"legacyState":row.state,"inputId":row.input_id,
+        "reason":row.reason,"requestId":row.request_id}),
+    )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Delivery {
-    Accepted,
-    Rejected,
-    Unknown,
-    Deferred,
-}
-
-pub fn complete_delivery(
-    row: &mut Row,
-    input_id: &str,
-    outcome: Delivery,
-    receipt: &Map<String, Value>,
-    now_ms: i64,
-) {
-    if row.input_id.as_deref() != Some(input_id) {
-        return;
-    }
-    let status = match outcome {
-        Delivery::Accepted => "accepted",
-        Delivery::Rejected => "rejected",
-        Delivery::Unknown => "unknown",
-        Delivery::Deferred => "deferred",
-    };
-    let mut result = Map::new();
-    result.insert("status".into(), Value::String(status.into()));
-    result.extend(receipt.clone());
-    row.result = Some(Value::Object(result));
-    if row.state != State::Dispatching {
-        return;
-    }
-    match outcome {
-        Delivery::Deferred => {
-            row.state = State::Scheduled;
-            row.reason = Some("process wait before submission".into());
-        }
-        Delivery::Unknown => row.state = State::DeliveryUnknown,
-        Delivery::Rejected => row.state = State::Blocked,
-        Delivery::Accepted => {
-            row.last_wake_at = Some(format_time(now_ms));
-            if let Some(activation) = parse(&row.activated_at) {
-                row.next_at = format_time(next_at(activation, now_ms));
+/// Freeze the old writer and its original import payload in one fenced commit.
+/// A lost response must replay exactly the same request keys AND values.
+pub fn prepare(store: &Store, now: i64, target: &str) -> io::Result<Vec<Value>> {
+    let recipe: Value = serde_json::from_str(RECIPE)?;
+    let name = &recipe["name"];
+    store.update(|rows| {
+        let mut calls = vec![json!({"name":"workflow_save","arguments":recipe})];
+        for r in rows {
+            if r.state == State::Complete {
+                continue;
             }
-            row.state = State::Scheduled;
+            let key = &r.id;
+            let value = if let Some(saved) = r.unknown.get("workflowImport") {
+                if r.state != State::Paused || saved["target"] != target {
+                    return Err(io::Error::other("legacy owner or import target changed"));
+                }
+                saved.clone()
+            } else {
+                let mut value = migrate(r, now, false)?;
+                value["target"] = json!(target);
+                r.unknown.insert("workflowImport".into(), value.clone());
+                r.state = State::Paused;
+                value
+            };
+            calls.push(json!({"name":"workflow_state_set","arguments":{
+                "name":name,"key":key,"value":value,"revision":0,"request_key":format!("import:{key}")
+            }}));
+            if value["paused"] == false {
+                calls.push(json!({"name":"workflow_run","arguments":{
+                    "name":name,"args":{"key":key},"request_key":format!("start:{key}")
+                }}));
+            }
         }
-    }
-}
-
-fn format_time(ms: i64) -> String {
-    DateTime::<Utc>::from_timestamp_millis(ms)
-        .expect("valid timestamp")
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        Ok(calls)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
     use tempfile::tempdir;
+    #[test]
+    fn migration() {
+        let mut r = row(9_900_000);
+        assert_eq!(migrate(&r, 9_959_999, false).unwrap()["due"], 9_900_000);
+        for (now, busy) in [(9_900_000, true), (9_960_000, false)] {
+            assert_eq!(migrate(&r, now, busy).unwrap()["due"], 13_500_000);
+        }
+        for state in [
+            State::Paused,
+            State::Blocked,
+            State::Dispatching,
+            State::DeliveryUnknown,
+        ] {
+            r.state = state;
+            assert_eq!(migrate(&r, 0, false).unwrap()["paused"], true);
+        }
+        r.state = State::Complete;
+        assert!(migrate(&r, 0, false).unwrap().is_null());
+    }
     fn row(next: i64) -> Row {
         Row {
             id: "cadence_x".into(),
@@ -282,87 +206,110 @@ mod tests {
         );
     }
     #[test]
-    fn planner_covers_terminal_and_unknown_states() {
-        let r = row(900000);
-        assert_eq!(plan(&r, Observation::Held, 0), Step::Pause("HumanStop"));
-        assert_eq!(plan(&r, Observation::Unknown, 900000), Step::Wait);
-        let mut d = r.clone();
-        d.state = State::Dispatching;
-        assert_eq!(plan(&d, Observation::Idle, 9_999_999), Step::Wait);
-    }
-    #[test]
-    fn malformed_timestamps_never_dispatch_or_panic() {
-        let mut r = row(900000);
-        r.next_at = "not a timestamp".into();
-        assert_eq!(plan(&r, Observation::Idle, 900000), Step::Wait);
-        r.next_at = row(900000).next_at;
-        r.activated_at = "not a timestamp".into();
-        assert_eq!(plan(&r, Observation::Idle, 900000), Step::Claim);
-    }
-    #[test]
-    fn legacy_rows_default_to_codex_harness() {
-        let mut value = serde_json::to_value(row(900000)).unwrap();
-        value.as_object_mut().unwrap().remove("harness");
-        let decoded: Row = serde_json::from_value(value).unwrap();
-        assert_eq!(decoded.harness, "codex");
-    }
-    #[test]
-    fn claim_and_preflight_preserve_explicit_control() {
-        let mut r = row(900000);
-        assert!(claim(&mut r, 900000));
-        assert_eq!(r.input_id.as_deref(), Some("cadence_x:1"));
-        assert!(!claim(&mut r, 900000));
-        r.state = State::Complete;
-        preflight(&mut r, Observation::Held, 900000);
-        assert_eq!(r.state, State::Complete);
-        r.state = State::Dispatching;
-        preflight(&mut r, Observation::Held, 900000);
-        assert_eq!(r.state, State::Paused);
-        assert_eq!(r.reason.as_deref(), Some("preflight: held"));
-    }
-    #[test]
-    fn delivery_matches_claim_and_keeps_explicit_pause() {
-        let mut r = row(900000);
-        assert!(claim(&mut r, 900000));
-        let key = r.input_id.clone().unwrap();
-        complete_delivery(&mut r, "wrong", Delivery::Accepted, &Map::new(), 900000);
-        assert_eq!(r.state, State::Dispatching);
-        r.state = State::Paused;
-        complete_delivery(&mut r, &key, Delivery::Accepted, &Map::new(), 900000);
-        assert_eq!(r.state, State::Paused);
-        assert_eq!(r.result.as_ref().unwrap()["status"], "accepted");
-        r.state = State::Dispatching;
-        complete_delivery(&mut r, &key, Delivery::Accepted, &Map::new(), 900000);
-        assert_eq!(r.state, State::Scheduled);
-        assert_eq!(parse(&r.next_at), Some(1800000));
-        assert_eq!(parse(r.last_wake_at.as_deref().unwrap()), Some(900000));
-    }
-    #[test]
-    fn delivery_outcomes_are_not_replayed_as_success() {
-        for (outcome, expected) in [
-            (Delivery::Deferred, State::Scheduled),
-            (Delivery::Unknown, State::DeliveryUnknown),
-            (Delivery::Rejected, State::Blocked),
-        ] {
-            let mut r = row(900000);
-            claim(&mut r, 900000);
-            let key = r.input_id.clone().unwrap();
-            complete_delivery(&mut r, &key, outcome, &Map::new(), 900000);
-            assert_eq!(r.state, expected);
-            assert_eq!(parse(&r.next_at), Some(900000));
+    fn fenced_import_replays_only_the_original_calls() {
+        let d = tempdir().unwrap();
+        let store = Store::new(d.path().join("cadence.json"));
+        let active = row(9_900_000);
+        let mut paused = active.clone();
+        paused.id = "paused".into();
+        paused.state = State::DeliveryUnknown;
+        store
+            .update(|rows| {
+                rows.extend([active, paused]);
+                Ok(())
+            })
+            .unwrap();
+        let calls = prepare(&store, 0, "local").unwrap();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls, prepare(&store, 10_000_000, "local").unwrap());
+        assert!(prepare(&store, 0, "other").is_err());
+        assert!(
+            store
+                .load()
+                .unwrap()
+                .iter()
+                .all(|r| r.state == State::Paused)
+        );
+        for call in &calls {
+            crate::mcp::catalog::dispatch(
+                call["name"].as_str().unwrap(),
+                call["arguments"].clone(),
+            )
+            .unwrap();
         }
+        let source =
+            crate::workflows::compile_workflow(calls[0]["arguments"]["source"].as_str().unwrap())
+                .unwrap();
+        replay(&source, &calls[1]["arguments"]["value"], "confirmed");
+        replay(&source, &calls[1]["arguments"]["value"], "delivery_unknown");
     }
-    #[test]
-    fn busy_and_expired_hourly_slots_skip() {
-        let r = row(9_480_000);
-        assert_eq!(
-            plan(&r, Observation::Busy, 9_480_000),
-            Step::Skip("busy hourly slot skipped")
-        );
-        assert_eq!(
-            plan(&r, Observation::Idle, 9_540_000),
-            Step::Skip("expired hourly slot skipped")
-        );
+
+    fn replay(source: &str, initial: &Value, status: &str) {
+        use crate::workflows::{Journal, JournalValue, StepResult, run_step};
+        let mut journal = Journal::new();
+        let args = json!({"key":"cadence_x"});
+        let mut current = initial.clone();
+        let mut revision = 1;
+        let mut effects = vec![];
+        for _ in 0..16 {
+            let c = match run_step(source, &journal, &args) {
+                StepResult::Suspended(mut calls) => calls.remove(0),
+                StepResult::Completed(_) => break,
+                other => panic!("{other:?}"),
+            };
+            let a = &c.args;
+            let value = match c.kind.as_str() {
+                "state.list" => json!([{"key":"cadence_x","value":initial,"revision":1}]),
+                "state.set" => {
+                    assert_eq!(a["expectedRevision"], revision);
+                    revision += 1;
+                    current = a["value"].clone();
+                    json!({"revision":revision})
+                }
+                "now" => json!(9_900_000),
+                "sleep" => Value::Null,
+                "herder" | "mcp" => {
+                    let tool = a["tool"].as_str().unwrap();
+                    crate::mcp::catalog::dispatch(tool, a["args"].clone()).unwrap();
+                    if c.kind == "mcp" {
+                        effects.push(tool.to_owned());
+                    }
+                    match tool {
+                        "session_resolve" => json!({"session_ref":"session:s"}),
+                        "wait_register" | "automation_get" => {
+                            if tool == "wait_register" {
+                                assert_eq!(
+                                    a["args"]["kind"],
+                                    json!({"kind":"slot","at_ms":9900000,"grace_ms":60000})
+                                );
+                            }
+                            json!({"rule_ref":"wait-rule:r","request_key":"cadence_x:1:9900000","session_ref":"session:s","status":status})
+                        }
+                        "workflow_run" => json!({"run_id":"next"}),
+                        _ => panic!("{tool}"),
+                    }
+                }
+                _ => panic!("{c:?}"),
+            };
+            journal.insert(
+                c.key,
+                JournalValue::Ok {
+                    ok: true,
+                    value,
+                    rev: 0,
+                    issued_rev: 0,
+                },
+            );
+        }
+        if status == "confirmed" {
+            assert_eq!(effects, ["wait_register", "workflow_run"]);
+            assert_eq!(current["due"], 13_500_000);
+            assert_eq!(current["sequence"], 1);
+        } else {
+            assert_eq!(effects, ["wait_register"]);
+            assert_eq!(current["paused"], true);
+            assert_eq!(current["reason"], status);
+        }
     }
     #[test]
     fn ts_json_round_trips_unknown_fields() {

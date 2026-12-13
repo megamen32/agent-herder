@@ -37,6 +37,14 @@ pub(crate) fn wait_registration_automation(
             },
             wake_message: wake_message.to_owned(),
         },
+        catalog::WaitKind::Slot { at_ms, grace_ms } => catalog::AutomationRule::Timer {
+            binding: None,
+            trigger: catalog::TimerTrigger::Slot {
+                at_ms: *at_ms,
+                grace_ms: *grace_ms,
+            },
+            wake_message: wake_message.to_owned(),
+        },
         catalog::WaitKind::Cron {
             expression,
             timezone,
@@ -106,6 +114,13 @@ mod wait_registration_tests {
                 "session_completion",
             ),
             (catalog::WaitKind::Timer { delay_ms: 10 }, "timer"),
+            (
+                catalog::WaitKind::Slot {
+                    at_ms: 10,
+                    grace_ms: Some(60_000),
+                },
+                "timer",
+            ),
             (
                 catalog::WaitKind::Cron {
                     expression: "* * * * *".into(),

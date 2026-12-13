@@ -1057,7 +1057,7 @@ impl WaitAutomationApplication {
         }
         let external_evidence = self.external_condition(identity, rule).await?;
         if rule.due_unix_ms.is_some() {
-            if !Wait::snapshot(rule, &state).ready(now_ms()?) {
+            if !self.timer_ready(rule, revision, &mut state).await? {
                 return self.snapshot(rule);
             }
         } else if rule.kind() == "session_completion" {
