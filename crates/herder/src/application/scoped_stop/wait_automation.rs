@@ -47,8 +47,11 @@ use std::{
 };
 use urlobservation::UrlObservation;
 
+#[path = "resume_after.rs"]
+pub mod resume_after;
 #[path = "wait_url_observation.rs"]
 mod urlobservation;
+use resume_after::{Wait, check_retry, deadline, recover};
 type Result<T> = std::result::Result<T, &'static str>;
 const CONTINUATION_UNSUPPORTED: &str = "automatic_continuation_unsupported";
 
@@ -140,12 +143,6 @@ impl WaitState {
                 self.phase.as_str(),
                 "confirmed" | "rejected" | "failed" | "paused" | "cancelled"
             )
-    }
-    fn cancel(&mut self, detail: &str) {
-        self.phase = "cancelled".into();
-        self.wake_cancelled = true;
-        self.cancel_generation = self.cancel_generation.saturating_add(1);
-        self.detail = Some(detail.into());
     }
 }
 
@@ -791,12 +788,10 @@ impl WaitAutomationApplication {
         let principal = self.principal(identity)?.to_owned();
         let rule_ref = Self::rule_ref(&principal, &session_ref, &key);
         if let Some(existing) = self.read_rule(&principal, &rule_ref)? {
-            if existing.session_ref != session_ref
-                || existing.request_key != key
-                || existing.rule != original
-            {
-                return Err("idempotency_conflict");
-            }
+            check_retry(
+                (&existing.session_ref, &existing.request_key, &existing.rule),
+                (&session_ref, &key, &original),
+            )?;
             self.authorized_rule(identity, &rule_ref, false)?;
             self.ensure_state(&existing)?;
             if self.read_state(&existing)?.1.phase != "confirmed" {
@@ -861,12 +856,10 @@ impl WaitAutomationApplication {
             .map_err(|_| "store_unavailable")?;
         let admitted = if let Some(raw) = saved {
             let saved = Self::decode_rule(&raw, &principal, Some(&rule_ref))?;
-            if saved.rule != original
-                || saved.session_ref != session_ref
-                || saved.request_key != key
-            {
-                return Err("idempotency_conflict");
-            }
+            check_retry(
+                (&saved.session_ref, &saved.request_key, &saved.rule),
+                (&session_ref, &key, &original),
+            )?;
             saved
         } else {
             let migration = self
@@ -879,14 +872,7 @@ impl WaitAutomationApplication {
             let now = now_ms()?;
             let mut baseline = None;
             let due = match &original {
-                catalog::AutomationRule::Timer {
-                    trigger: catalog::TimerTrigger::Delay { delay_ms },
-                    ..
-                } => Some(now.checked_add(*delay_ms).ok_or("invalid_timer")?),
-                catalog::AutomationRule::Timer {
-                    trigger: catalog::TimerTrigger::At { at },
-                    ..
-                } => Some(parse_at(at)?),
+                catalog::AutomationRule::Timer { trigger, .. } => Some(deadline(now, trigger)?),
                 _ => None,
             };
             if let Some(observation) = self.initial_observation(&original).await? {
@@ -981,7 +967,7 @@ impl WaitAutomationApplication {
         }
         state.delivery_task = Some(Self::task_id(rule));
         if !state.wake_cancelled {
-            state.phase = delivery_phase(&intent)?.into();
+            state.apply_intent(rule, &intent)?;
             if matches!(state.phase.as_str(), "confirmed" | "rejected")
                 && state.completed_at.is_none()
             {
@@ -1036,10 +1022,7 @@ impl WaitAutomationApplication {
             let _ = self.state_cas(rule, revision, &state)?;
             return self.snapshot(rule);
         }
-        if matches!(
-            state.phase.as_str(),
-            "dispatching" | "delivery_unknown" | "waiting_receipt"
-        ) {
+        if recover(Wait::snapshot(rule, &state), None)? == "delivery_unknown" {
             state.phase = "delivery_unknown".into();
             state.detail = Some(
                 "dispatch admission receipt unavailable; automatic resend is forbidden".into(),
@@ -1061,8 +1044,8 @@ impl WaitAutomationApplication {
             Err(code) => return Err(code),
         }
         let external_evidence = self.external_condition(identity, rule).await?;
-        if let Some(due) = rule.due_unix_ms {
-            if now_ms()? < due {
+        if rule.due_unix_ms.is_some() {
+            if !Wait::snapshot(rule, &state).ready(now_ms()?) {
                 return self.snapshot(rule);
             }
         } else if rule.kind() == "session_completion" {
@@ -1099,13 +1082,12 @@ impl WaitAutomationApplication {
                 return self.snapshot(rule);
             }
             (revision, state) = self.read_state(rule)?;
-            if state.settled() || state.completed_dependencies.len() != rule.dependencies.len() {
+            if !Wait::snapshot(rule, &state).ready(0) {
                 return self.snapshot(rule);
             }
         }
         if let Some(evidence) = external_evidence {
-            state.phase = "dispatching".into();
-            state.detail = None;
+            state.begin_dispatch()?;
             if !self.state_cas(rule, revision, &state)? {
                 return self.snapshot(rule);
             }
@@ -1137,24 +1119,14 @@ impl WaitAutomationApplication {
             let (revision, mut state) = self.read_state(rule)?;
             if let Some(intent) = self.intent_state(rule)? {
                 state.delivery_task = Some(Self::task_id(rule));
-                if !state.wake_cancelled {
-                    state.phase = delivery_phase(&intent)?.into();
-                }
+                state.apply_intent(rule, &intent)?;
             } else if !state.wake_cancelled {
                 let none = result
                     .as_ref()
                     .and_then(|r| r.structured_content.as_ref())
                     .and_then(|v| v.get("effect"))
                     == Some(&json!("none"));
-                state.phase = if none { "armed" } else { "delivery_unknown" }.into();
-                state.detail = Some(
-                    if none {
-                        "wake deferred; no canonical admission"
-                    } else {
-                        "wake outcome unknown; automatic resend is forbidden"
-                    }
-                    .into(),
-                );
+                state.missing_intent(none);
             }
             if matches!(state.phase.as_str(), "confirmed" | "rejected")
                 && state.completed_at.is_none()
@@ -1182,8 +1154,7 @@ impl WaitAutomationApplication {
             }
             Err(code) => return Err(code),
         };
-        state.phase = "dispatching".into();
-        state.detail = None;
+        state.begin_dispatch()?;
         if !Self::state_cas_locked(
             &mut wait_sources::locked_for(&mut locked, &rule.target)?.writer,
             rule,
@@ -1264,24 +1235,14 @@ impl WaitAutomationApplication {
         let (revision, mut state) = self.read_state(rule)?;
         if let Some(intent) = self.intent_state(rule)? {
             state.delivery_task = Some(Self::task_id(rule));
-            if !state.wake_cancelled {
-                state.phase = delivery_phase(&intent)?.into();
-            }
+            state.apply_intent(rule, &intent)?;
         } else if !state.wake_cancelled {
             let none = result
                 .as_ref()
                 .and_then(|r| r.structured_content.as_ref())
                 .and_then(|v| v.get("effect"))
                 == Some(&json!("none"));
-            state.phase = if none { "armed" } else { "delivery_unknown" }.into();
-            state.detail = Some(
-                if none {
-                    "wake deferred; no canonical admission"
-                } else {
-                    "wake outcome unknown; automatic resend is forbidden"
-                }
-                .into(),
-            );
+            state.missing_intent(none);
         }
         if matches!(state.phase.as_str(), "confirmed" | "rejected") && state.completed_at.is_none()
         {
@@ -1323,22 +1284,9 @@ impl WaitAutomationApplication {
         };
         self.ensure_state(&rule)?;
         let (actual, mut state) = self.read_state(&rule)?;
-        if state.phase == phase {
+        if !state.change_phase(actual, revision, phase)? {
             return self.snapshot(&rule);
         }
-        if actual != revision {
-            return Err("revision_conflict");
-        }
-        if matches!(
-            state.phase.as_str(),
-            "confirmed" | "rejected" | "failed" | "cancelled"
-        ) && phase != "cancelled"
-        {
-            return Err("wait_already_resolved");
-        }
-        state.phase = phase.into();
-        state.wake_cancelled = true;
-        state.cancel_generation = state.cancel_generation.saturating_add(1);
         if !self.state_cas(&rule, revision, &state)? {
             return Err("revision_conflict");
         }
@@ -1829,15 +1777,6 @@ fn reject_cycle(
     Ok(())
 }
 
-fn delivery_phase(intent: &str) -> Result<&'static str> {
-    match intent {
-        "confirmed" => Ok("confirmed"),
-        "rejected" => Ok("rejected"),
-        "admitted" => Ok("waiting_receipt"),
-        "unknown" | "prepared" | "dispatching" => Ok("delivery_unknown"),
-        _ => Err("delivery_state_invalid"),
-    }
-}
 fn now_ms() -> Result<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1854,16 +1793,6 @@ fn utc_millis(ms: u64) -> Result<String> {
         return Err("invalid_timer");
     }
     Ok(t.to_rfc3339_opts(SecondsFormat::Millis, true))
-}
-fn parse_at(at: &str) -> Result<u64> {
-    if at.len() > 128 {
-        return Err("invalid_timer");
-    }
-    DateTime::parse_from_rfc3339(at)
-        .map_err(|_| "invalid_timer")?
-        .timestamp_millis()
-        .try_into()
-        .map_err(|_| "invalid_timer")
 }
 pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()

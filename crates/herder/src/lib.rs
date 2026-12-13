@@ -44,10 +44,14 @@ pub mod application {
     pub mod completion;
     pub mod completion_message;
     pub mod coordination;
+    pub mod deferred;
+    pub mod deferred_storage;
     pub mod delivery_keys;
     pub mod fleet;
     pub mod human_request;
     pub mod interface_quota;
+    pub mod launcher_admission;
+    pub mod launcher_identity;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod lease_queue;
     pub mod list;
