@@ -44,7 +44,8 @@ pub(super) fn native_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-use super::read_error::{baseline_error, check_id, upload_refusal_is_before_send};
+pub(super) use super::read_error::check_id;
+use super::read_error::{baseline_error, upload_refusal_is_before_send};
 
 fn upload_descriptors(files: &[BrowserAttachment]) -> Result<Value, BrowserSubmitError> {
     files
@@ -69,7 +70,7 @@ fn upload_descriptors(files: &[BrowserAttachment]) -> Result<Value, BrowserSubmi
 }
 
 impl ChatGptReader {
-    async fn native(&mut self, op: &str, mut args: Value) -> Result<Value, ChatGptReadError> {
+    pub(super) async fn native(&mut self, op: &str, mut args: Value) -> Result<Value, ChatGptReadError> {
         let operation = match op {
             "list" | "read" | "activity" | "recovery" => READ,
             "cancel" => CANCEL,
@@ -146,15 +147,7 @@ impl ChatGptReader {
         &mut self,
         id: &str,
     ) -> Result<Vec<NormalizedMessage>, ChatGptReadError> {
-        check_id(id)?;
-        let mut value = self.native("read", json!({"id": id})).await?;
-        if value["id"].as_str() != Some(id) {
-            return Err(ChatGptReadError::Normalize(
-                NormalizeError::ConversationMismatch,
-            ));
-        }
-        serde_json::from_value(value["messages"].take())
-            .map_err(|_| ChatGptReadError::InvalidResponse)
+        Ok(self.read_conversation_snapshot(id).await?.messages)
     }
 
     pub async fn session_activity(

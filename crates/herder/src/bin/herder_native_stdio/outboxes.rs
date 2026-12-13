@@ -12,6 +12,11 @@ use std::{io, path::PathBuf, sync::Weak};
 use tokio::sync::Notify;
 #[path = "outboxes/notices.rs"]
 mod notices;
+#[path = "outboxes/config.rs"]
+mod config;
+#[cfg(test)]
+#[path = "outboxes/config_tests.rs"]
+mod config_tests;
 
 pub(super) static SESSION_CHANGED: Notify = Notify::const_new();
 static RECEIPTS_CHANGED: Notify = Notify::const_new();
@@ -279,44 +284,8 @@ fn watch(inbox: PathBuf, receipts: PathBuf) -> notify::Result<notify::Recommende
 }
 
 pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+    let Some(config::Config { home, inbox, receipts, policy }) = config::Config::parse(config::Snapshot::read()) else {
         return;
-    };
-    let root = home.join(".local/state/agent-herder");
-    let path = |key, default| {
-        std::env::var_os(key)
-            .filter(|v| !v.is_empty())
-            .and_then(|v| std::path::absolute(v).ok())
-            .unwrap_or(default)
-    };
-    let inbox = path(
-        "AGENT_HERDER_DEFERRED_MESSAGES",
-        root.join("deferred-messages.json"),
-    );
-    let receipts = path(
-        "AGENT_HERDER_AUTOPILOT_STATE_DIR",
-        root.join("autopilot-live"),
-    )
-    .join("receipts.json");
-    let grace = std::env::var("AGENT_HERDER_DEFERRED_SWEEP_IDLE_GRACE_MS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(60_000);
-    let budget = std::env::var("AGENT_HERDER_DEFERRED_SWEEP_SESSIONS_PER_CYCLE")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8);
-    let enabled = std::env::var("AGENT_HERDER_DEFERRED_SWEEP_HARNESSES")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "codex,opencode".into())
-        .split(',')
-        .map(|s| s.trim().to_owned())
-        .collect();
-    let policy = Policy {
-        grace,
-        budget,
-        enabled,
     };
     tokio::spawn(async move {
         let _watch = watch(inbox.clone(), receipts.clone())
