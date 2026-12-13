@@ -1,4 +1,4 @@
-//! One-shot handoff of a drained, isolated launcher profile. No discovery or timers.
+//! One-shot handoff of a drained launcher profile. No discovery or timers.
 use crate::application::launcher_registry::Registry;
 use serde_json::{Value, json};
 use std::fs::{self, File};
@@ -54,6 +54,10 @@ fn accepted(mut row: Value, at: &str) -> Value {
 }
 
 fn save(dir: &Path, file: &Value) -> std::io::Result<()> {
+    persist(dir, "unfinished.json", file)
+}
+
+fn persist(dir: &Path, name: &str, file: &Value) -> std::io::Result<()> {
     let tmp = dir.join(".launcher-new");
     let mut out = File::options()
         .create_new(true)
@@ -62,7 +66,7 @@ fn save(dir: &Path, file: &Value) -> std::io::Result<()> {
         .open(&tmp)?;
     serde_json::to_writer(&mut out, file)?;
     out.sync_all()?;
-    fs::rename(tmp, dir.join("unfinished.json"))?;
+    fs::rename(tmp, dir.join(name))?;
     File::open(dir)?.sync_all()
 }
 
@@ -135,6 +139,97 @@ fn run(
     Ok(json!({"action":action,"sessions":log}))
 }
 
+fn production_owner(
+    flag: Option<&str>,
+    owner: Option<&str>,
+    action: &str,
+) -> Result<&'static str, &'static str> {
+    if flag != Some("rust") {
+        return Err("isolated profile required or set AGENT_HERDER_PRODUCTION_OWNER=rust");
+    }
+    let desired = if action == "rollback" { "ts" } else { "rust" };
+    if owner.is_some_and(|o| o != desired) {
+        return Err("conflicting launcher owner");
+    }
+    Ok(desired)
+}
+
+fn next_generation(previous: Option<&Value>, owner: &str) -> Result<u64, &'static str> {
+    let Some(j) = previous else { return Ok(1) };
+    let generation = j["generation"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or("invalid owner generation")?;
+    match j["owner"].as_str() {
+        Some(o @ ("rust" | "ts")) if o == owner => Ok(generation),
+        Some("rust" | "ts") => generation
+            .checked_add(1)
+            .ok_or("owner generation exhausted"),
+        _ => Err("invalid owner journal"),
+    }
+}
+
+fn production(
+    dir: &Path,
+    action: &str,
+    port: Option<u16>,
+    owner: &str,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    use std::os::unix::fs::MetadataExt;
+    let guard = File::open(dir)?;
+    if !dir.is_absolute() || guard.metadata()?.mode() & 0o077 != 0 {
+        return Err("private absolute launcher directory required".into());
+    }
+    guard.try_lock()?;
+    let name = ".launcher-owner.json";
+    let previous = match fs::read(dir.join(name)) {
+        Ok(bytes) => Some(serde_json::from_slice::<Value>(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let generation = next_generation(previous.as_ref(), owner)?;
+    let lock = dir.join("unfinished.json.lock.lock");
+    let fence = lock.join("rust-owner");
+    // proper-lockfile can reclaim an empty lock after 30s. Keep it nonempty
+    // between invocations, including after UNKNOWN, until explicit rollback.
+    if let Some(prior) = previous.as_ref().filter(|p| p["owner"] == "rust") {
+        if !lock.symlink_metadata()?.is_dir()
+            || fs::read_to_string(&fence)? != prior["generation"].to_string()
+        {
+            return Err("launcher fence mismatch".into());
+        }
+    } else {
+        if action == "rollback" {
+            return Err("no Rust owner to roll back".into());
+        }
+        fs::create_dir(&lock)?;
+        // Validate while excluding TS, before committing to a durable handoff.
+        if let Err(e) = run(dir, action, None, Some(owner)) {
+            fs::remove_dir(&lock)?;
+            return Err(e);
+        }
+        let mut f = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&fence)?;
+        write!(f, "{generation}")?;
+        f.sync_all()?;
+        File::open(&lock)?.sync_all()?;
+        persist(dir, name, &json!({"owner":owner,"generation":generation}))?;
+    }
+    let mut result = run(dir, action, port, Some(owner))?;
+    if action == "rollback" {
+        persist(dir, name, &json!({"owner":owner,"generation":generation}))?;
+        fs::remove_file(fence)?;
+        fs::remove_dir(lock)?;
+        guard.sync_all()?;
+    }
+    result["generation"] = json!(generation);
+    result["owner"] = json!(owner);
+    Ok(result)
+}
+
 pub fn execute(args: &[String]) -> Result<Value, String> {
     let (action, path, port) = match args {
         [a, path] if matches!(a.as_str(), "shadow" | "rollback") => (a, path, None),
@@ -151,7 +246,12 @@ pub fn execute(args: &[String]) -> Result<Value, String> {
     }
     let dir = Path::new(path);
     if !dir.join(".isolated-launcher").is_file() {
-        return Err("isolated profile required".into());
+        let flag = std::env::var("AGENT_HERDER_PRODUCTION_OWNER").ok();
+        let selected = production_owner(flag.as_deref(), owner, action)?;
+        if action != "shadow" {
+            return production(dir, action, port, selected).map_err(|e| e.to_string());
+        }
+        return run(dir, action, port, Some(selected)).map_err(|e| e.to_string());
     }
     if action == "shadow" {
         return run(dir, action, port, owner).map_err(|e| e.to_string());
@@ -168,6 +268,19 @@ pub fn execute(args: &[String]) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn production_requires_explicit_owner_and_fences_old_generations() {
+        assert!(production_owner(None, Some("rust"), "run").is_err());
+        assert!(production_owner(Some("rust"), Some("ts"), "run").is_err());
+        assert_eq!(production_owner(Some("rust"), None, "run"), Ok("rust"));
+        assert_eq!(production_owner(Some("rust"), None, "rollback"), Ok("ts"));
+        assert_eq!(
+            next_generation(Some(&json!({"generation":4,"owner":"rust"})), "ts"),
+            Ok(5)
+        );
+        assert!(next_generation(Some(&json!({})), "rust").is_err());
+    }
 
     #[test]
     fn receipt_resets_retry_budget_but_blocks_another_dispatch() {

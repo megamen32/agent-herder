@@ -38,7 +38,9 @@ async function chatGptNative(operation, request) {
     const response = await fetch(path, {...options, headers: {
       authorization: 'Bearer ' + session.accessToken, 'chatgpt-account-id': account,
     }});
-    if (!response.ok) throw new ReadFailure('provider', response.status);
+    if (!response.ok) throw Object.assign(new ReadFailure('provider', response.status), {
+      retryAfter: response.status === 429 ? response.headers?.get?.('Retry-After')?.slice(0, 128) : undefined,
+    });
     const data = await response.json();
     if (location.origin !== origin) fail('origin');
     return data;
@@ -209,6 +211,6 @@ async function chatGptNative(operation, request) {
     return {origin, scope, value};
   } catch (error) {
     if (!(error instanceof ReadFailure)) throw error;
-    return {origin, scope, error: error.message, status: error.status, blocker: error.blocker};
+    return {origin, scope, error: error.message, status: error.status, retryAfter: error.retryAfter, blocker: error.blocker};
   }
 }

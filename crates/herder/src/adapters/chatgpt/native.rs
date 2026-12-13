@@ -36,15 +36,7 @@ pub(super) fn regular_chat_url(href: &str) -> bool {
         && (url.path() == "/" || url.path().strip_prefix("/c/").is_some_and(native_id))
 }
 
-pub(super) fn native_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
-pub(super) use super::read_error::check_id;
+pub(super) use super::read_error::{check_id, native_id};
 use super::read_error::{baseline_error, upload_refusal_is_before_send};
 
 fn upload_descriptors(files: &[BrowserAttachment]) -> Result<Value, BrowserSubmitError> {
@@ -77,6 +69,11 @@ impl ChatGptReader {
             "download" => DOWNLOAD,
             _ => COMPOSER,
         };
+        let gate = if self.cdp.is_bezbrowser() && super::throttle::needs_gate(op, !args["recovery"].is_null()) {
+            let file = super::throttle::acquire(&self.cdp.identity().browser_context_id).await;
+            if file.is_none() { if op != "click" { return Err(ChatGptReadError::InvalidResponse); } args["gateDenied"] = json!(true); }
+            file
+        } else { None };
         args["op"] = json!(op);
         args["scope"] = json!(&self.account_scope);
         if op == "fill" {
@@ -103,6 +100,9 @@ impl ChatGptReader {
             Some(scope) if scope == self.account_scope => {}
             Some(_) => return Err(ChatGptReadError::AccountMismatch),
             None => return Err(ChatGptReadError::InvalidResponse),
+        }
+        if result["error"] == "provider" && result["status"] == 429 && let Some(file) = gate {
+            super::throttle::block(file, result["retryAfter"].as_str()).map_err(|_| ChatGptReadError::InvalidResponse)?;
         }
         match result["error"].as_str() {
             None => result

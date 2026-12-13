@@ -1,5 +1,29 @@
 use super::Provider;
 
+/// Legacy AHAP callers receive the same message array. The owner explicitly
+/// opts into a separate evidence envelope used only for indexing.
+pub(super) fn message_response(mut messages: super::Value, include_observation: bool) -> Result<super::Value, super::RpcError> {
+    use super::{Value, RpcError, json};
+    let rows = messages.as_array_mut().ok_or(RpcError::Unavailable)?;
+    let mut evidence = Vec::new();
+    for row in rows {
+        if let Some(row) = row.as_object_mut() {
+            let metadata = row.remove("_herder_index");
+            if include_observation
+                && let (Some(id), Some(metadata)) =
+                    (row.get("id").and_then(Value::as_str), metadata)
+            {
+                evidence.push(json!({"id":id,"metadata":metadata}));
+            }
+        }
+    }
+    if include_observation {
+        Ok(json!({"messages":messages,"index_observations":evidence}))
+    } else {
+        Ok(messages)
+    }
+}
+
 pub(super) fn available(provider: Provider, bezbrowser: bool) -> &'static [&'static str] {
     const METHODS: &[&str] = &[
         "init",

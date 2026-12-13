@@ -45,7 +45,7 @@ pub enum NormalizeError {
     ContextTooLarge,
 }
 
-mod read_error;
+mod read_error; mod throttle;
 pub use read_error::ChatGptReadError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -237,10 +237,12 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   // text Herder just sent, so a person's own draft is never touched.
   if (request.op === 'clearDraft') {
     for (let i = 0; i < 120 && exact(null) && !surface().editor; ++i) await pause(100);
-    const {editor} = controls(null);
-    if (!editor || typeof text !== 'string' || !text.trim() || draft(editor) !== text) return false;
+    const {editor, form} = controls(null);
+    if (!editor || !clean(form) || typeof text !== 'string' || !text.trim() || draft(editor) !== text) return false;
     editor.focus();
-    document.execCommand('selectAll');
+    if (draft(editor) !== text || !clean(form)) return false;
+    if (typeof editor.select === 'function') editor.select();
+    else getSelection().selectAllChildren(editor);
     document.execCommand('delete');
     if (!empty(editor)) return false;
     // The site persists the draft asynchronously; keep the page alive for it.
@@ -442,9 +444,10 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   if (request.op === 'click') {
     if (witness?.ticket === request.ticket && witness?.outsideSend) return 'unknown';
     if (recovery) {
-      const matches = await recoveryMatches().catch(() => false);
+      const matches = !request.gateDenied && await recoveryMatches().catch(() => false);
       if (witness?.ticket === request.ticket && witness?.outsideSend) return 'unknown';
       const {editor} = controls(id);
+      if (request.gateDenied && (!prepared(editor) || witness.interrupted || witness.draftChanged || draft(editor) !== text)) return 'unknown';
       if (!matches || witness?.draftChanged) {
         if (prepared(editor) && !witness.draftChanged && draft(editor) === text &&
             document.activeElement === editor) document.execCommand('undo');
