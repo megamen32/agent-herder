@@ -1,6 +1,6 @@
 //! Pure discovery and admission state. No automation is registered here.
 #![allow(dead_code)]
-mod edge; mod off;
+mod edge; mod off; mod roles;
 
 use crate::adapters::chatgpt::{
     NormalizedMessage, Role,
