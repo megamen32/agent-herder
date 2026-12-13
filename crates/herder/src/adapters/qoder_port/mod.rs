@@ -2,7 +2,7 @@ use super::{ahap_contract::Params, qoder::QoderReader};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 mod runtime;
-pub use runtime::serve;
+pub use runtime::{serve, serve_claude};
 #[cfg(test)]
 mod tests;
 
@@ -39,13 +39,18 @@ fn plan<'a>(
             Reply(Value::Array(list))
         }
         "stopSession" if busy => Stop,
-        "stopSession" => Reply(control(Some("No owned Qoder process"))),
+        "stopSession" => Reply(control(Some("No owned CLI process"))),
+        "getParent" => Reply(Value::Null),
+        "listChildren" => Reply(json!([])),
+        "getTranscript" => {
+            Reply(rows.get(id).map_or(Value::Null, |r| super::claude::native::transcript(&r.1)))
+        }
         "getSession" => Reply(rows.remove(id).map_or(Value::Null, |x| x.0)),
         "getSessionMessages" => Reply(rows.remove(id).map_or(Value::Null, |(_, mut msgs)| {
             let n = p.limit.unwrap_or(u32::MAX) as usize;
             Value::Array(msgs.split_off(msgs.len().saturating_sub(n)))
         })),
-        _ if !rows.contains_key(id) => Reply(control(Some("Qoder session not found"))),
+        _ if !rows.contains_key(id) => Reply(control(Some("CLI session not found"))),
         "resumeSession" => Reply(control(None)),
         "changeModel" => Set(p.model.as_deref().unwrap()),
         "sendMessage" => match resume_args(id, opts, model, busy, count) {
@@ -80,11 +85,15 @@ fn resume_args<'a>(
     count: usize,
 ) -> Result<Vec<&'a str>, &'static str> {
     if busy || count >= 4 {
-        return Err("Qoder busy");
+        return Err("CLI busy");
     }
-    if opts.as_object().unwrap().keys().any(|k| !matches!(k.as_str(), "message" | "queue" | "inputId" | "origin"))
+    if opts
+        .as_object()
+        .unwrap()
+        .keys()
+        .any(|k| !matches!(k.as_str(), "message" | "queue" | "inputId" | "origin"))
     {
-        return Err("Unsupported Qoder options");
+        return Err("Unsupported CLI options");
     }
     let message = opts["message"].as_str().ok_or("Missing message")?;
     let mut args = vec!["-p", message, "--resume", id, "--output-format", "json"];

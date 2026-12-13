@@ -4,6 +4,7 @@ use crate::adapters::ahap_dispatch::{
     connection::{Connection, Delivery, Observation, Step},
     stdio,
 };
+use crate::adapters::claude::native::{self, Route};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{env, fs, io, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
@@ -18,8 +19,9 @@ enum Job {
     Running(oneshot::Sender<()>),
     Stopping(Pending),
 }
-const FAILURE: Fault = Fault { code: -32000, message: "Qoder CLI failed", data: None };
+const FAILURE: Fault = Fault { code: -32000, message: "CLI failed", data: None };
 struct State {
+    claude: bool,
     root: PathBuf,
     cwd: PathBuf,
     host: String,
@@ -27,7 +29,7 @@ struct State {
     jobs: HashMap<String, Job>,
 }
 impl State {
-    fn sessions(&self, id: &str) -> Sessions {
+    fn paths(&self, id: &str) -> HashMap<String, Option<PathBuf>> {
         let mut paths = HashMap::new();
         let projects = fs::read_dir(self.root.join("projects")).into_iter().flatten().flatten();
         for dir in projects.filter(|d| d.file_type().is_ok_and(|t| t.is_dir())) {
@@ -43,15 +45,25 @@ impl State {
                 }
             }
         }
-        let cwd = self.cwd.to_string_lossy();
         paths
+    }
+    fn sessions(&self, id: &str) -> Sessions {
+        let cwd = self.cwd.to_string_lossy();
+        self.paths(id)
             .into_iter()
             .filter_map(|(key, path)| {
                 let path = path?;
+                if self.claude && native::route("getSession", &key) != Route::Cli {
+                    return None;
+                }
                 let text = fs::read_to_string(&path).ok()?;
                 let time = chrono::DateTime::<chrono::Utc>::from(path.metadata().ok()?.modified().ok()?);
                 let running = self.jobs.contains_key(&key);
-                let (mut row, msgs) = project_session(&key, &text, &cwd, &time.to_rfc3339(), &self.host, running)?;
+                let (mut row, msgs) = if self.claude {
+                    native::project(&key, &text, &time.to_rfc3339(), &self.host, running)?
+                } else {
+                    project_session(&key, &text, &cwd, &time.to_rfc3339(), &self.host, running)?
+                };
                 if let Some(m) = self.models.get(&key) {
                     row["model"] = json!(m)
                 }
@@ -84,29 +96,41 @@ async fn run(mut child: Child, stop: oneshot::Receiver<()>, seconds: u64) -> Res
 }
 
 pub async fn serve() -> io::Result<()> {
-    let methods = [
-        "init",
-        "listSessions",
-        "getSession",
-        "getSessionMessages",
-        "listModels",
-        "changeModel",
-        "resumeSession",
-        "sendMessage",
-        "stopSession",
-    ];
-    let profile = Profile::new("qoder", &methods).unwrap();
+    serve_cli(false).await
+}
+pub async fn serve_claude() -> io::Result<()> {
+    serve_cli(true).await
+}
+async fn serve_cli(claude: bool) -> io::Result<()> {
+    let mut methods =
+        vec!["init", "listSessions", "getSession", "getSessionMessages", "sendMessage", "stopSession"];
+    let web = env::var_os("HERDER_CLAUDE_WEB_CONFIG_DIR").filter(|p| !p.is_empty()).map(PathBuf::from);
+    let (harness, dir, bin_key, executable) = if claude {
+        methods.extend(["getTranscript", "getRawTranscript"]);
+        if web.is_some() {
+            methods.extend(["getParent", "listChildren", "cancelTurn"]);
+        }
+        ("claude", "CLAUDE_CONFIG_DIR", "CLAUDE_BIN", "claude")
+    } else {
+        methods.extend(["listModels", "changeModel", "resumeSession"]);
+        ("qoder", "QODER_DIR", "QODER_BIN", "qodercli")
+    };
+    let profile = Profile::new(harness, &methods).unwrap();
     let mut conn = Connection::new(Delivery::Push);
-    let home = env::var_os("HOME").map(|h| PathBuf::from(h).join(".qoder"));
+    let home = env::var_os("HOME").map(|h| PathBuf::from(h).join(format!(".{harness}")));
     let mut state = State {
-        root: env::var_os("QODER_DIR").map(PathBuf::from).or(home).ok_or(io::ErrorKind::NotFound)?,
-        cwd: env::var_os("QODER_CWD").map(PathBuf::from).unwrap_or(env::current_dir()?),
+        claude,
+        root: env::var_os(dir).map(PathBuf::from).or(home).ok_or(io::ErrorKind::NotFound)?,
+        cwd: env::var_os(format!("{}_CWD", harness.to_uppercase()))
+            .map(PathBuf::from)
+            .unwrap_or(env::current_dir()?),
         host: env::var("HERDER_HOST_ID").unwrap_or("local".into()),
         models: HashMap::new(),
         jobs: HashMap::new(),
     };
-    let bin = env::var_os("QODER_BIN").unwrap_or("qodercli".into());
-    let default = env::var("QODER_MODEL").ok();
+    let bin = env::var_os(bin_key).unwrap_or(executable.into());
+    let default = if claude { None } else { env::var("QODER_MODEL").ok() };
+    let mut requests = FuturesUnordered::new();
     let (tx, mut rx) = mpsc::channel(1);
     std::thread::spawn(move || {
         for frame in stdio::frames(io::stdin().lock()).map_while(Result::ok) {
@@ -127,6 +151,10 @@ pub async fn serve() -> io::Result<()> {
         while !conn.closed() {
             let step = tokio::select! {
                 biased;
+                Some((rpc,call,result)) = requests.next(), if !requests.is_empty() => {
+                    respond!(rpc,call,result);
+                    continue;
+                },
                 Some((key,pending,result)) = tasks.next(), if !tasks.is_empty() => {
                     if let Some(Job::Stopping((rpc,call))) = state.jobs.remove(&key) {
                         respond!(rpc,call,Ok(control(None)));
@@ -146,10 +174,30 @@ pub async fn serve() -> io::Result<()> {
             };
             let key = call.params.id.clone().unwrap_or_default();
             let method = call.method();
+            let route = if claude { native::route(method, &key) } else { Route::Cli };
+            if route == Route::Reject {
+                respond!(rpc, call, Ok(control(Some("Wrong Claude transport"))));
+                continue;
+            }
+            if method == "getRawTranscript" && route == Route::Cli {
+                let path = state.paths(&key).remove(&key).flatten();
+                let result = path.map(|p| fs::read(&p).map(|b| native::raw(&p, &b))).transpose();
+                respond!(rpc, call, result.map(Option::unwrap_or_default).map_err(|_| FAILURE));
+                continue;
+            }
             let mut rows = match method {
+                _ if route == Route::Web => Sessions::new(),
                 "stopSession" | "init" | "listModels" => Sessions::new(),
                 _ => state.sessions(&key),
             };
+            if route == Route::Web || (route == Route::Both && web.is_some()) {
+                if let Some(dir) = web.as_ref().filter(|_| requests.len() < 4) {
+                    requests.push(native::request(dir, rpc, call, rows.into_values().map(|r| r.0).collect()));
+                } else {
+                    respond!(rpc, call, Err(FAILURE));
+                }
+                continue;
+            }
             let model = state.models.get(&key).or(default.as_ref()).map(String::as_str);
             let busy = state.jobs.contains_key(&key);
             let action = plan(method, &call.params, &mut rows, model, busy, state.jobs.len());
@@ -162,7 +210,8 @@ pub async fn serve() -> io::Result<()> {
                 Plan::Stop => {
                     if matches!(state.jobs.get(&key), Some(Job::Running(_))) {
                         // Keep the slot reserved until wait completes.
-                        if let Some(Job::Running(cancel)) = state.jobs.insert(key, Job::Stopping((rpc, call))) {
+                        if let Some(Job::Running(cancel)) = state.jobs.insert(key, Job::Stopping((rpc, call)))
+                        {
                             let _ = cancel.send(());
                         }
                         continue;
@@ -177,10 +226,14 @@ pub async fn serve() -> io::Result<()> {
                         .map(PathBuf::from)
                         .unwrap_or_else(|| state.cwd.clone());
                     let mut cmd = Command::new(&bin);
-                    cmd.args(args).current_dir(cwd).kill_on_drop(true).stdin(Stdio::null()).stderr(Stdio::null());
+                    cmd.args(args)
+                        .current_dir(cwd)
+                        .kill_on_drop(true)
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null());
                     cmd.stdout(if queued { Stdio::null() } else { Stdio::piped() });
                     match cmd.spawn() {
-                        Err(_) if method == "sendMessage" => Ok(control(Some("Qoder spawn failed"))),
+                        Err(_) if method == "sendMessage" => Ok(control(Some("CLI spawn failed"))),
                         Err(_) => Err(FAILURE),
                         Ok(child) => {
                             let (cancel, stop) = oneshot::channel();

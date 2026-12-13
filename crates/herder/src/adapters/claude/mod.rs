@@ -2,6 +2,11 @@
 //! Claude-specific operations remain capability-driven by the runner handshake.
 
 pub mod inventory;
+pub(super) mod native;
+mod web;
+pub use super::qoder_port::serve_claude as serve;
+#[cfg(test)]
+mod native_tests;
 pub const HARNESS: &str = "claude";
 
 pub fn supported_models(methods: &[String]) -> bool {
