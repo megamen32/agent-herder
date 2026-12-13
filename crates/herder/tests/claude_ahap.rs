@@ -6,6 +6,18 @@ use std::{
 };
 
 #[test]
+fn claude_sdk_lifecycle_rejects_cli_handshake() {
+    let output = Command::new(env!("CARGO_BIN_EXE_herder_claude_ahap"))
+        .env_clear()
+        .env("ENABLE_CLAUDE_SDK", "true")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Claude SDK requires"));
+}
+
+#[test]
 fn owned_cli_over_stdio() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -25,9 +37,18 @@ fn owned_cli_over_stdio() {
     }"#,
     )
     .unwrap();
-    assert!(Command::new("rustc").arg(src).arg("-o").arg(&cli).status().unwrap().success());
+    assert!(
+        Command::new("rustc")
+            .arg(src)
+            .arg("-o")
+            .arg(&cli)
+            .status()
+            .unwrap()
+            .success()
+    );
     let mut child = Command::new(env!("CARGO_BIN_EXE_herder_claude_ahap"))
         .env_clear()
+        .env("ENABLE_CLAUDE_SDK", "false")
         .env("CLAUDE_CONFIG_DIR", root)
         .env("CLAUDE_BIN", cli)
         .env("HERDER_CLAUDE_WEB_CONFIG_DIR", root)
@@ -38,14 +59,22 @@ fn owned_cli_over_stdio() {
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
     let mut rpc = |method: &str, params: Value| {
-        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})).unwrap();
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+        )
+        .unwrap();
         let mut line = String::new();
         output.read_line(&mut line).unwrap();
         let mut response: Value = serde_json::from_str(&line).unwrap();
         assert!(response.get("result").is_some(), "{response}");
         response["result"].take()
     };
-    let init = rpc("initialize", json!({"harness":"claude","ahapVersion":"0.1"}));
+    let init = rpc(
+        "initialize",
+        json!({"harness":"claude","ahapVersion":"0.1"}),
+    );
     let methods = init["capabilities"]["methods"].as_array().unwrap();
     assert!(methods.contains(&json!("cancelTurn")) && !methods.contains(&json!("changeModel")));
     rpc("init", json!({}));

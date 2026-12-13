@@ -4,7 +4,21 @@
 pub mod inventory;
 pub(super) mod native;
 mod web;
-pub use super::qoder_port::serve_claude as serve;
+// The SDK owns a persistent query, canUseTool callbacks and per-input replay
+// receipts. A spawned CLI child proves neither admission nor turn ownership.
+pub(crate) fn cli_selected(sdk: Option<&str>) -> bool {
+    matches!(sdk, Some("0" | "false" | "no"))
+}
+
+pub async fn serve() -> std::io::Result<()> {
+    if !cli_selected(std::env::var("ENABLE_CLAUDE_SDK").ok().as_deref()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Claude SDK requires the TS backend; set ENABLE_CLAUDE_SDK=false only for CLI/Web",
+        ));
+    }
+    super::qoder_port::serve_claude().await
+}
 #[cfg(test)]
 mod native_tests;
 pub const HARNESS: &str = "claude";
