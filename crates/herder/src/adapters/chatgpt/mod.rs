@@ -2,6 +2,7 @@
 
 pub mod answer_ready;
 pub mod answer_ready_edge;
+pub mod autopilot_commands;
 mod native; pub mod passive;
 
 use serde::{Deserialize, Serialize};
