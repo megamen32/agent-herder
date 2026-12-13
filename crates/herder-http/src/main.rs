@@ -21,6 +21,8 @@ mod operator;
 mod panel;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod preflight;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod production;
 use herder_http::fleet_api;
 use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::{
@@ -64,8 +66,16 @@ fn main() -> Result<(), &'static str> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut ownership = production::Ownership::default();
+    // Drop the runtime (including blocking native calls) before releasing leases.
+    let result = tokio::runtime::Runtime::new()?.block_on(run(&mut ownership));
+    ownership.finish()?;
+    result
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::error::Error>> {
     let mut addr: SocketAddr = "127.0.0.1:8787".parse()?;
     let raw_args: Vec<String> = std::env::args().collect();
     if let [_, flag, path] = raw_args.as_slice()
@@ -198,6 +208,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("OAuth token written to {}", path.display());
         return Ok(());
     }
+    ownership.claim(&mut profiles)?;
+    let owner = profiles[0].owner.clone();
     if profiles.len() == 1 {
         let profile = profiles.pop().ok_or("--trusted-owner-profile required")?;
         let (server, _callback_bindings) = local_owner::server(profile).await?;
@@ -214,6 +226,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             server.clone(),
             server,
             vec![],
+            ownership,
             oauth.clone(),
         )
         .await;
@@ -232,6 +245,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         handler,
         server,
         readers,
+        ownership,
         oauth,
     )
     .await
@@ -339,6 +353,7 @@ async fn serve_http<H: ServerHandler + 'static>(
     backend: Arc<H>,
     server: Arc<herder::application::scoped_stop::mcp_task_server::ScopedTaskServer>,
     readers: Vec<preflight::Reader>,
+    ownership: &mut production::Ownership,
     oauth: Arc<oauth::OAuthService>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let auth_mode = cfg.mode();
@@ -404,9 +419,10 @@ async fn serve_http<H: ServerHandler + 'static>(
             panel::Source::new(id, host, kind, Arc::new(reader.clone()))
         }).collect()
     };
+    let production = ownership.bind(&fleet.peers[0], &readers).await?;
     let mut routes = Router::new()
         .nest_service("/mcp", service)
-        .merge(preflight::routes(fleet.clone(), readers))
+        .merge(preflight::routes(fleet.clone(), readers, production))
         .merge(fleet_api::cabinet(fleet))
         .merge(operator::routes(
             home,
@@ -514,14 +530,14 @@ async fn serve_http<H: ServerHandler + 'static>(
                 .map(Arc::new),
         }))
         .layer(middleware::from_fn(auth_trace::request_id));
+    let shutdown = production::shutdown(ownership.enabled())?;
+    ownership.activate()?;
     eprintln!("herder-http: listening on {address}");
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
+    .with_graceful_shutdown(shutdown)
     .await?;
     Ok(())
 }

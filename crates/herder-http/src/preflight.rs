@@ -192,7 +192,7 @@ async fn inspect(peer: &Peer) -> (bool, Vec<Listing>) {
     (complete, lists.into_iter().flatten().collect())
 }
 
-pub fn routes(fleet: Arc<Fleet>, readers: Vec<Reader>) -> Router {
+pub fn routes(fleet: Arc<Fleet>, readers: Vec<Reader>, production: Option<Value>) -> Router {
     let local = Arc::new(
         readers
             .into_iter()
@@ -224,10 +224,11 @@ pub fn routes(fleet: Arc<Fleet>, readers: Vec<Reader>) -> Router {
             let results = futures_util::future::join_all(peers.map(inspect)).await;
             let inventory = results.iter().all(|r| r.0);
             let lists = results.into_iter().flat_map(|r| r.1).collect::<Vec<_>>();
-            (
-                [("cache-control", "no-store")],
-                Json(decide(inventory, &lists, processes())),
-            )
+            let mut report = decide(inventory, &lists, processes());
+            if let Some(value) = production {
+                report["production"] = value;
+            }
+            ([("cache-control", "no-store")], Json(report))
         }),
     )
 }
