@@ -1,4 +1,3 @@
-//! Pure decisions for the legacy supervisor's read path. The caller owns effects.
 use serde_json::{Value, json};
 #[cfg(test)]
 mod tests;
@@ -216,6 +215,7 @@ pub fn history(
     provider: &str,
     harness: &str,
     id: &str,
+    native_id: &str,
     mode: &str,
     limit: usize,
     live: Read<'_>,
@@ -293,7 +293,7 @@ pub fn history(
         }
     }
     warnings.push(format!(
-        "No readable history is available for {provider}:{id}"
+        "No readable history is available for {provider}:{native_id}"
     ));
     History {
         messages: vec![],

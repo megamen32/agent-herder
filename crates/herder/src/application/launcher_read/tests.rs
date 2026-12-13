@@ -82,10 +82,15 @@ fn projection_filters_without_changing_native_rows() {
 
 #[test]
 fn live_empty_null_fallback_and_logical_turns() {
+    let unavailable = history(
+        "claude", "claude", "alias", "native", "auto", 3, None, None, None,
+    );
+    assert!(unavailable.warning.unwrap().contains("claude:native"));
     let empty = vec![];
     assert_eq!(
         history(
             "opencode",
+            "s",
             "s",
             "s",
             "auto",
@@ -98,7 +103,7 @@ fn live_empty_null_fallback_and_logical_turns() {
         "acp-load"
     );
     assert!(
-        history("opencode", "s", "s", "auto", 3, None, None, None)
+        history("opencode", "s", "s", "s", "auto", 3, None, None, None)
             .warning
             .unwrap()
             .contains("No readable history")
@@ -114,6 +119,7 @@ fn live_empty_null_fallback_and_logical_turns() {
         "claude",
         "s",
         "s",
+        "s",
         "auto",
         2,
         Some(Err("offline")),
@@ -123,7 +129,17 @@ fn live_empty_null_fallback_and_logical_turns() {
     assert_eq!(result.source, "session-convert");
     assert_eq!(result.messages.len(), 3);
     assert!(result.warning.unwrap().contains("offline"));
-    let browser = history("chatgpt", "s", "s", "auto", 3, Some(Ok(&empty)), None, None);
+    let browser = history(
+        "chatgpt",
+        "s",
+        "s",
+        "s",
+        "auto",
+        3,
+        Some(Ok(&empty)),
+        None,
+        None,
+    );
     assert_eq!(browser.source, "live-cache");
     assert!(browser.warning.is_some());
 }
