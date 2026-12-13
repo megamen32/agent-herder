@@ -123,7 +123,7 @@ mod inventory_runtime;
 mod models;
 
 pub struct CodexReader {
-    connection: CodexConnection,
+    pub(super) connection: CodexConnection,
     instance: CodexInstance,
     timeout: Duration,
     refresh_before_first_message_read: bool,
