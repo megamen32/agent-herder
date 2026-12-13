@@ -7,6 +7,19 @@ pub struct Roles<'a> {
     pub leader: &'a str,
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Reservation {
+    pub worker: String,
+    pub summarizer: String,
+    pub leader: String,
+}
+
+impl Reservation {
+    pub fn roles(&self) -> Roles<'_> {
+        Roles { worker: &self.worker, summarizer: &self.summarizer, leader: &self.leader }
+    }
+}
+
 pub fn roles_available(candidate: &Roles<'_>, reserved: &[Roles<'_>]) -> bool {
     let distinct = candidate.worker != candidate.summarizer
         && candidate.worker != candidate.leader

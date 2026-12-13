@@ -9,15 +9,16 @@ use std::sync::Arc;
 pub enum Candidate { Read(String), Duplicate(String) }
 
 pub fn candidates(urls: &[String]) -> Vec<Candidate> {
-    let mut counts = BTreeMap::new();
-    for url in urls {
-        let Ok(url) = reqwest::Url::parse(url) else { continue };
-        if url.origin().ascii_serialization() != "https://chatgpt.com" || url.query().is_some() || url.fragment().is_some() { continue; }
+    let mut counts: BTreeMap<String, (std::collections::HashSet<&str>, bool)> = BTreeMap::new();
+    for raw in urls {
+        let Ok(url) = reqwest::Url::parse(raw) else { continue };
+        if url.origin().ascii_serialization() != "https://chatgpt.com" { continue; }
         let Some(id) = url.path().strip_prefix("/c/") else { continue };
         if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') { continue; }
-        *counts.entry(id.to_owned()).or_insert(0usize) += 1;
+        let entry = counts.entry(id.to_owned()).or_default();
+        if !entry.0.insert(raw) { entry.1 = true; }
     }
-    counts.into_iter().map(|(id, count)| if count == 1 { Candidate::Read(id) } else { Candidate::Duplicate(id) }).collect()
+    counts.into_iter().map(|(id, (_, duplicate))| if duplicate { Candidate::Duplicate(id) } else { Candidate::Read(id) }).collect()
 }
 
 pub async fn discover(
@@ -53,5 +54,7 @@ mod tests {
     fn autopilot_discovery_only_exact_open_conversations_and_stops_duplicates() {
         let urls = ["https://chatgpt.com/c/a", "https://chatgpt.com/c/a", "https://chatgpt.com/c/b", "https://evil.com/c/c", "https://chatgpt.com/c/x/extra", "https://chatgpt.com/c/b?x=1"].map(str::to_owned);
         assert_eq!(candidates(&urls), vec![Candidate::Duplicate("a".into()), Candidate::Read("b".into())]);
+        assert_eq!(candidates(&["https://chatgpt.com/c/a?x=1".into(), "https://chatgpt.com/c/a#y".into()]), vec![Candidate::Read("a".into())]);
+        assert_eq!(candidates(&["https://chatgpt.com/c/a?x=1".into(), "https://chatgpt.com/c/a?x=1".into()]), vec![Candidate::Duplicate("a".into())]);
     }
 }
