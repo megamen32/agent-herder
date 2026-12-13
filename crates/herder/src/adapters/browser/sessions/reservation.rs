@@ -22,6 +22,13 @@ pub(super) async fn discard(page: &mut Page) {
     let _ = page.connection().evaluate("sessionStorage.removeItem('herder.reserved')").await;
 }
 
+fn read_binding(draft: Draft) -> (Option<String>, Option<String>) {
+    match (draft.state, draft.chatgpt_attempt) {
+        (DraftState::Uncertain, Some(attempt)) => (attempt.remote, Some(attempt.target)),
+        _ => (draft.remote_id, draft.target_id),
+    }
+}
+
 fn saved(drafts: &DraftStore, remote: &str) -> Result<Option<String>, RpcError> {
     let mut ids = drafts.list().map_err(stored_error)?.into_iter()
         .filter(|d| d.remote_id.as_deref() == Some(remote) && d.state == DraftState::Admitted)
@@ -48,7 +55,7 @@ impl Sessions {
                     sessions.anchor_slot = anchor::Slot::Reserved(key);
                     return Ok(sessions);
                 }
-                (draft.remote_id, draft.target_id)
+                read_binding(draft)
             }
         };
         if let (Some(remote), Some(target)) = (&remote, target)

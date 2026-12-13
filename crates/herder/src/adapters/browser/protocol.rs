@@ -193,7 +193,10 @@ impl Runner {
                 return self.sessions.as_mut().ok_or(RpcError::Protocol)?.list(config, limit).await;
         }
         if self.sessions.is_none() && method != "createSession" {
-            self.sessions = Some(Sessions::for_request(config, session_id(params)?, method == "sendMessage").await?);
+            self.sessions = Some(match Sessions::for_request(config, session_id(params)?, method == "sendMessage").await {
+                Err(RpcError::Missing) if method == "getSession" => return Ok(Value::Null),
+                result => result?,
+            });
         }
         if method == "createSession" {
             let options = &params["options"];
