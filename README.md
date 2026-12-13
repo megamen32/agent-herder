@@ -25,7 +25,12 @@ control plane, a shared presence ledger, and a shared inbox.
 ## Build from source
 
 Install Rust, Node.js 22.12+ and Git. The package is not currently available from the
-public npm registry; build the public source instead:
+public npm registry; build the public source instead. The profile path below is
+a placeholder for an existing, provisioned owner profile, not a file created by
+`npm start`. For an isolated first run, prepare a separate profile, state and
+lease directory using the [dev-instance guide](docs/dev-instance.md). See the
+[HTTP serving and authentication guide](docs/rust-http-auth.md) before exposing
+the server beyond loopback.
 
 ```bash
 git clone https://github.com/megamen32/agent-herder.git
