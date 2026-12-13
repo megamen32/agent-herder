@@ -80,7 +80,7 @@ impl PageConnection {
         })
     }
 
-    pub(super) async fn claim_bezbrowser(
+    pub(crate) async fn claim_bezbrowser(
         mcp: Arc<dyn BrowserMcp + Send + Sync>,
         browser_id: String,
         mut identity: CdpTargetIdentity,
