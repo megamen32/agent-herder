@@ -55,6 +55,7 @@ pub mod application {
     pub mod launcher_admission;
     pub mod launcher_context;
     pub mod launcher_identity;
+    pub mod launcher_models;
     pub mod launcher_registry;
     pub mod launcher_settings;
     pub mod launcher_turn;
