@@ -57,6 +57,31 @@
 .log-line-429 { color: #f0a040; font-weight: 600; }
 .log-line-error { color: #ff6b6b; }
 .log-line-pause { color: #6bb6ff; }
+.log-row { border-bottom: 1px solid #252525; }
+.log-row summary {
+  display: grid;
+  grid-template-columns: 8ch 5em minmax(8em, 20%) minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  padding: 5px 0;
+  cursor: pointer;
+  list-style: none;
+}
+.log-row summary::-webkit-details-marker { display: none; }
+.log-row summary:focus-visible { outline: 2px solid #6bb6ff; outline-offset: -2px; }
+.log-level { border-radius: 4px; padding: 0 4px; text-align: center; background: #333; }
+.log-level-error { color: #ff9999; background: #522727; }
+.log-level-warn { color: #ffd28b; background: #503c20; }
+.log-level-info { color: #a7d6ff; background: #203d54; }
+.log-level-debug { color: #c9c9c9; background: #333; }
+.log-target { overflow-wrap: anywhere; color: #a9b5c3; }
+.log-message { white-space: pre-wrap; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.log-row[open] .log-message { display: block; }
+.log-count { color: #ffd28b; font-weight: 600; white-space: nowrap; }
+@media (max-width: 640px) {
+  .log-row summary { grid-template-columns: 8ch 5em minmax(0, 1fr); }
+  .log-message { grid-column: 1 / -1; }
+}
 .logs-console-error {
   padding: 8px 12px;
   background: rgba(255, 80, 80, 0.12);
