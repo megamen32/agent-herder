@@ -92,9 +92,9 @@ fn crash_does_not_authorize_another_start() {
             .is_err()
     );
     let pending = lease.load().unwrap();
-    assert!(lease.lifecycle(&pending, || Ok(Drain)).is_err());
+    assert!(lease.lifecycle(&pending, || panic!()).is_err());
     let settled = lease
-        .lifecycle(&pending, || {
+        .reconcile(&pending, || {
             Ok(Reconciled {
                 input: "input".into(),
                 receipt: "seen".into(),
@@ -146,6 +146,10 @@ fn transition_guards_and_recovery() {
     assert!(decide(&j, &j, bind("other")).is_err());
     let pending = decide(&j, &j, Send("draft".into(), "id".into())).unwrap();
     assert_eq!(pending.sessions["id"], "native");
+    assert!(decide(&pending, &pending, Lifecycle).is_err());
+    assert!(decide(&pending, &pending, History).is_ok());
+    assert!(decide(&j, &j, History).is_err());
+    assert!(decide(&j, &j, Lifecycle).is_ok());
     let absent = decide(
         &pending,
         &pending,

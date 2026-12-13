@@ -73,6 +73,8 @@ pub enum Step {
 }
 
 enum Action {
+    Lifecycle,
+    History,
     Observe(Step),
     Start(Backend),
     Send(String, String),
@@ -89,6 +91,9 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
     let mut next = current.clone();
     next.revision = current.revision.checked_add(1).ok_or_else(denied)?;
     if let Some(id) = &current.pending {
+        if matches!(action, History) {
+            return Ok(current.clone());
+        }
         if let Observe(ConfirmedAbsent { input }) = &action
             && input == id
         {
@@ -107,6 +112,10 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
         return Err(denied());
     }
     match (current.phase, action) {
+        (
+            Phase::Active | Phase::Starting | Phase::Stopping | Phase::Draining | Phase::Failed,
+            Lifecycle,
+        ) => return Ok(current.clone()),
         (Phase::Active | Phase::Failed | Phase::Starting, Observe(Drain)) => {
             next.phase = Phase::Draining
         }
@@ -238,16 +247,31 @@ impl Store {
         self.locked(Ok)
     }
 
-    /// Observe native state inside the fence. A pending send only permits history lookup.
+    /// Observe native state inside the fence. Pending sends block lifecycle effects.
     pub fn lifecycle(
         &self,
         expected: &Journal,
         observe: impl FnOnce() -> io::Result<Step>,
     ) -> io::Result<Journal> {
+        self.observe(expected, Action::Lifecycle, observe)
+    }
+
+    pub fn reconcile(
+        &self,
+        expected: &Journal,
+        history: impl FnOnce() -> io::Result<Step>,
+    ) -> io::Result<Journal> {
+        self.observe(expected, Action::History, history)
+    }
+
+    fn observe(
+        &self,
+        expected: &Journal,
+        action: Action,
+        observe: impl FnOnce() -> io::Result<Step>,
+    ) -> io::Result<Journal> {
         self.locked(|old| {
-            if &old != expected {
-                return Err(io::Error::other("stale observation"));
-            }
+            decide(&old, expected, action)?;
             let next = decide(&old, expected, Action::Observe(observe()?))?;
             self.save(&next)?;
             Ok(next)
