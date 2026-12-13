@@ -51,6 +51,32 @@ struct Owner {
 fn invalid() -> Error {
     Error::other("inactive or inconsistent profile")
 }
+
+fn supported(harness: &str, production: bool) -> bool {
+    harness == "opencode"
+        || production
+            && matches!(
+                harness,
+                "codex" | "zcode" | "claude" | "acp" | "hermes" | "qoder" | "minimax-code"
+            )
+}
+fn methods(harness: &str, b: Backend) -> &'static [&'static str] {
+    // Only the OpenCode pair has a verified native input receipt contract.
+    if harness != "opencode" && (harness != "minimax-code" || b == Backend::Rust) {
+        &["getSession"]
+    } else {
+        &["getSession", "getSessionMessages", "sendMessage"]
+    }
+}
+#[test]
+fn explicit_mode_only_and_no_minimax_control() {
+    assert!(supported("opencode", false));
+    assert!(!supported("codex", false));
+    assert!(supported("codex", true));
+    assert!(!supported("chatgpt", true));
+    assert!(!methods("minimax-code", Backend::Rust).contains(&"sendMessage"));
+    assert!(methods("minimax-code", Backend::Ts).contains(&"sendMessage"));
+}
 fn rpc(c: &Connected, method: &str, params: Value) -> io::Result<Value> {
     c.call(method, params)
         .map_err(|e| Error::other(format!("{method}: {e:?}")))
@@ -59,7 +85,8 @@ fn idle(v: &Value, p: &Profile) -> bool {
     v["id"] == p.session
         && v["hostId"] == p.host
         && v["harness"] == p.harness
-        && v["status"] == "idle"
+        && (v["status"] == "idle"
+            || (p.harness == "claude" && p.host == "claude-web" && v["status"] == "stopped"))
         && v["needsPermission"] == false
 }
 fn accepted(v: &Value, id: &str, input: &str) -> bool {
@@ -133,6 +160,7 @@ impl Owner {
             .map_err(Error::other)?
             .candidate(&p.harness, &p.instance, b, &p.state)
             .map_err(|_| invalid())?;
+        let required = methods(&p.harness, b);
         if self.client.is_some() {
             if self.j.owner == b {
                 return self.read();
@@ -143,7 +171,7 @@ impl Owner {
         self.j = self.store.start(&self.j, b, |_| {
             client = Some(
                 candidate
-                    .connect(&["getSession", "getSessionMessages", "sendMessage"])
+                    .connect(required)
                     .map_err(|e| Error::other(format!("startup: {e:?}")))?,
             );
             Ok(())
@@ -184,7 +212,9 @@ impl Owner {
     }
     fn send(&mut self, input: String, message: String) -> io::Result<Value> {
         let c = self.current()?;
-        if message.trim().is_empty() {
+        if message.trim().is_empty()
+            || !methods(&self.p.harness, self.j.owner).contains(&"sendMessage")
+        {
             return Err(invalid());
         }
         let id = &self.p.session;
@@ -203,7 +233,10 @@ impl Owner {
             if !accepted(&result, id, &input) {
                 return Err(Error::other("unconfirmed admission"));
             }
-            Ok(json!({"generation":self.generation,"backend":self.j.owner,"result":result}).to_string())
+            Ok(
+                json!({"generation":self.generation,"backend":self.j.owner,"result":result})
+                    .to_string(),
+            )
         })?;
         Ok(serde_json::from_str(&self.j.receipts[&input])?)
     }
@@ -281,16 +314,54 @@ async fn request(
             StatusCode::CONFLICT
         })
 }
-pub async fn serve(path: &Path) -> io::Result<()> {
-    let p: Profile = serde_json::from_reader(std::fs::File::open(path)?)?;
-    if p.harness != "opencode" || !p.state.is_absolute() || p.session.trim().is_empty() {
+pub async fn serve(path: &Path, production: bool) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if production && std::env::var("AGENT_HERDER_PRODUCTION_OWNER").as_deref() != Ok("rust") {
+        return Err(Error::other(
+            "production profile requires AGENT_HERDER_PRODUCTION_OWNER=rust",
+        ));
+    }
+    let profile = std::fs::File::open(path)?;
+    if production && profile.metadata()?.permissions().mode() & 0o077 != 0 {
         return Err(invalid());
+    }
+    let p: Profile = serde_json::from_reader(profile)?;
+    if !supported(&p.harness, production) || !p.state.is_absolute() || p.session.trim().is_empty() {
+        return Err(invalid());
+    }
+    if production
+        && (std::fs::metadata(&p.state)?.permissions().mode() & 0o077 != 0
+            || p.adapter_backend.is_none())
+    {
+        return Err(invalid());
+    }
+    if production {
+        for (backend, entry) in [(Backend::Ts, &p.ts), (Backend::Rust, &p.rust)] {
+            Registry::parse(Some(&json!([entry]).to_string()))
+                .map_err(Error::other)?
+                .candidate(&p.harness, &p.instance, backend, &p.state)
+                .map_err(|_| invalid())?;
+        }
     }
     let store = Store::new(&p.state, &p.host, &p.instance)?;
     let mut j = store.load()?;
     if j.generation == 0 && j.phase == Phase::Draining {
         j = store.lifecycle(&j, || Ok(Step::FreshReader))?;
     }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let token = uuid::Uuid::new_v4();
+    let mut credentials = if production {
+        use std::os::unix::fs::OpenOptionsExt;
+        Some(
+            std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(p.state.join("profile-access.json"))?,
+        )
+    } else {
+        None
+    };
     let (tx, rx) = oneshot::channel();
     let mut owner = Owner {
         p,
@@ -300,24 +371,43 @@ pub async fn serve(path: &Path) -> io::Result<()> {
         generation: 0,
         stop: Some(tx),
     };
-    owner.switch(owner.p.adapter_backend.unwrap_or(Backend::Ts))?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let token = uuid::Uuid::new_v4();
+    let access = owner.p.state.join("profile-access.json");
+    if let Err(e) = owner.switch(owner.p.adapter_backend.unwrap_or(Backend::Ts)) {
+        if production {
+            std::fs::remove_file(&access)?;
+        }
+        return Err(e);
+    }
     let state = Arc::new(Service {
         token: format!("Bearer {token}"),
         owner: Arc::new(Mutex::new(owner)),
         waiting: 0.into(),
     });
-    println!(
-        "{}",
-        json!({"address":listener.local_addr()?.to_string(),"token":token.to_string()})
-    );
+    let address = listener.local_addr()?.to_string();
+    let boot = json!({"address":address,"token":token.to_string()});
+    if let Some(file) = credentials.take() {
+        serde_json::to_writer(&file, &boot)?;
+        file.sync_all()?;
+        println!("{}", json!({"address":address}));
+    } else {
+        println!("{boot}");
+    }
     axum::serve(
         listener,
-        Router::new().route("/profile", post(request)).with_state(state),
+        Router::new()
+            .route("/profile", post(request))
+            .route(
+                "/health",
+                axum::routing::get(|| async { Json(json!({"ok":true})) }),
+            )
+            .with_state(state),
     )
     .with_graceful_shutdown(async {
         let _ = rx.await;
     })
-    .await
+    .await?;
+    if production {
+        std::fs::remove_file(access)?;
+    }
+    Ok(())
 }

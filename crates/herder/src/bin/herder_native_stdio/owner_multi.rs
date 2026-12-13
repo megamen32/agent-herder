@@ -1191,17 +1191,15 @@ async fn build_bindings(
 
 pub async fn build_http(
     profiles: Vec<OpenedOwner>,
-) -> Result<(Arc<impl ServerHandler>, Arc<ScopedTaskServer>), Box<dyn std::error::Error>> {
+) -> Result<(Arc<impl ServerHandler>, Arc<ScopedTaskServer>, Vec<(String, String, String, ScopedTaskServer)>), Box<dyn std::error::Error>> {
     let bindings = Arc::new(build_bindings(profiles).await?);
-    let primary = bindings.iter()
-        .find(|binding| binding.adapter_available)
-        .unwrap_or(&bindings[0])
-        .server
-        .clone();
+    let primary = bindings.iter().find(|binding| binding.adapter_available)
+        .unwrap_or(&bindings[0]).server.clone();
+    let readers = bindings.iter().map(|b| (b.instance.node.0.clone(), b.instance.instance_id.clone(), b.harness.clone(), b.server.clone())).collect();
     super::outboxes::start(Arc::downgrade(&bindings));
     super::owner_callbacks::start(Arc::downgrade(&bindings));
     FleetPort::attach(&bindings);
-    Ok((Arc::new(MultiOwner { bindings }), Arc::new(primary)))
+    Ok((Arc::new(MultiOwner { bindings }), Arc::new(primary), readers))
 }
 
 pub async fn serve(profiles: Vec<OpenedOwner>) -> Result<(), Box<dyn std::error::Error>> {
