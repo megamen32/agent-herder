@@ -264,9 +264,30 @@ fn last_finished_answer_before_command_is_result() {
     );
 }
 #[test]
+fn attachment_only_message_is_goal() {
+    let mut goal = user("goal", " ");
+    goal.attachments
+        .push(crate::domain::attachment::AttachmentMetadata {
+            id: "file".into(),
+            name: "task.md".into(),
+            mime_type: "text/markdown".into(),
+            image: false,
+        });
+    let ctx = context(
+        &[goal, answer("result"), user("cmd", "/autopilot")],
+        &HashSet::new(),
+        None,
+    )
+    .unwrap();
+    let goal = ctx.goal.unwrap();
+    assert_eq!(goal.id, "goal");
+    assert!(goal.text.contains("task.md"));
+    assert_eq!(ctx.blocked_reason, None);
+}
+#[test]
 fn missing_goal_is_blocked_with_reason() {
     let ctx = context(
-        &[answer("result"), user("cmd", "/autopilot")],
+        &[user("blank", "  "), answer("result"), user("cmd", "/autopilot")],
         &HashSet::new(),
         None,
     )

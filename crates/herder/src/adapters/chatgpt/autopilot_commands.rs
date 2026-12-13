@@ -135,9 +135,24 @@ pub fn initial_context(
         .find(|message| {
             message.role == Role::User
                 && !own_ids.contains(&message.id)
-                && !message.text.trim().is_empty()
+                && (!message.text.trim().is_empty() || !message.attachments.is_empty())
         })
-        .cloned();
+        .cloned()
+        .map(|mut message| {
+            if message.text.trim().is_empty() {
+                message.text = message
+                    .attachments
+                    .iter()
+                    .map(|file| file.name.as_str())
+                    .filter(|name| !name.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if message.text.is_empty() {
+                    message.text = "[Attachment]".into();
+                }
+            }
+            message
+        });
     let blocked_reason = match (goal.is_some(), result.is_some()) {
         (false, false) => Some("Missing goal and result".into()),
         (false, true) => Some("Missing goal".into()),
