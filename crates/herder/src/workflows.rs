@@ -7374,10 +7374,10 @@ impl WorkflowApplication {
             let revision = self.jobs.get(run_id).map_err(|_| "workflow run store unavailable".to_owned())?
                 .and_then(|job| job.metadata)
                 .and_then(|metadata| metadata["definition_revision"].as_u64());
-            let eligible = response.cookies.into_iter().enumerate().filter(|(_, (name, value))| {
+            let eligible: Vec<_> = response.cookies.into_iter().enumerate().filter(|(_, (name, value))| {
                 name.len() <= 256 && !value.is_empty() && value.len() <= 4096
             }).take(8).collect();
-            self.workflows.capture_cookies(&workflow, run_id, call_key, origin, revision, eligible)
+            (0..3).find_map(|_| self.workflows.capture_cookies(&workflow, run_id, call_key, origin, revision, eligible.clone()).ok()).ok_or(())
                 .map_err(|_| "workflow cookie store unavailable".to_owned())?
                 .into_iter().map(|(name, secret_ref)| json!({"name":redact(name),"value":{"secretRef":secret_ref}}))
                 .collect()

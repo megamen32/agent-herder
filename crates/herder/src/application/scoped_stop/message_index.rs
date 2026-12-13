@@ -700,7 +700,7 @@ mod tests {
     use serde_json::Value;
     use std::{
         fs,
-        os::unix::fs::{MetadataExt, OpenOptionsExt},
+        os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
         sync::{
             Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
@@ -1020,7 +1020,7 @@ mod tests {
     }
     impl Fixture {
         fn new() -> Self {
-            let root = tempfile::tempdir().unwrap();
+            let root = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir().unwrap();
             let db = root.path().join("state.db");
             let gate = root.path().join("gate");
             drop(Writer::create_file(&db).unwrap());
