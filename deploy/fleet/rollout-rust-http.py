@@ -307,7 +307,8 @@ def verify_external_workflow_writers(stores: list[Path] | tuple[Path, ...], proc
             stat = legacy.stat()
             if (stat.st_dev, stat.st_ino) in identities:
                 raise ValueError("workflow_writers_not_quiescent")
-        except (FileNotFoundError, ProcessLookupError):
+        # An unreadable process (dumpable=0, e.g. sd-pam) is not evidence of a writer.
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue
 
 

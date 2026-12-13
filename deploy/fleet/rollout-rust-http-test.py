@@ -445,6 +445,26 @@ class CatalogSelection(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "workflow_writers_not_quiescent"):
                 rollout.verify_external_workflow_writers([store], root)
 
+    def test_unreadable_process_environ_does_not_block_cutover(self):
+        # Same-uid processes with dumpable=0 (e.g. sd-pam) deny environ reads;
+        # they are not evidence of a workflow writer and must not block promote.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = root / "workflows.json"
+            store.write_text("{}\n")
+            opaque = root / "10584"
+            opaque.mkdir()
+            (opaque / "environ").write_bytes(b"")
+            (opaque / "environ").chmod(0)
+            writer = root / "43"
+            writer.mkdir()
+            (writer / "environ").write_bytes(os.fsencode(f"AGENT_HERDER_WORKFLOW_STATE={root}\0"))
+            with self.assertRaisesRegex(ValueError, "workflow_writers_not_quiescent"):
+                rollout.verify_external_workflow_writers([store], root)
+            (writer / "environ").chmod(0o644)
+            (writer / "environ").write_bytes(b"")
+            rollout.verify_external_workflow_writers([store], root)
+
     def test_external_writer_conflict_is_detected_before_stop(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
