@@ -547,6 +547,7 @@ impl WaitAutomationApplication {
         )
     }
     fn validate_request(rule: &catalog::AutomationRule, key: &str) -> Result<()> {
+        resume_after::validate_binding(rule)?;
         if !wait_sources::valid_id(key) {
             return Err("invalid_request");
         }
@@ -555,6 +556,7 @@ impl WaitAutomationApplication {
             catalog::AutomationRule::SessionCompletion {
                 dependencies,
                 wake_message,
+                ..
             } => {
                 if dependencies.is_empty() || dependencies.len() > 32 {
                     return Err("invalid_dependencies");
@@ -732,7 +734,11 @@ impl WaitAutomationApplication {
                     .get(run_id)
                     .map_err(|_| "workflow_store_unavailable")?
                     .ok_or("workflow_run_not_found")?;
-                workflow_completion_evidence(&job, self.principal(identity)?, &self.source.instance.instance_id)
+                workflow_completion_evidence(
+                    &job,
+                    self.principal(identity)?,
+                    &self.source.instance.instance_id,
+                )
             }
             catalog::AutomationRule::WebhookEvent { .. } => Ok(None),
             _ => Ok(None),
@@ -821,6 +827,7 @@ impl WaitAutomationApplication {
                         .await?
                         .ok_or("completion_identity_unavailable")?,
                 );
+                resume_after::check_turn(&original, &proof)?;
                 dependencies.push(proof);
             }
         }
@@ -1030,6 +1037,11 @@ impl WaitAutomationApplication {
             let _ = self.state_cas(rule, revision, &state)?;
             return self.snapshot(rule);
         }
+        if resume_after::expired(&rule.rule, now_ms()?)? {
+            state.cancel("wait_expired");
+            let _ = self.state_cas(rule, revision, &state)?;
+            return self.snapshot(rule);
+        }
         match self.validate_proofs(identity, rule) {
             Ok(locked) => drop(locked),
             Err(
@@ -1085,6 +1097,11 @@ impl WaitAutomationApplication {
             if !Wait::snapshot(rule, &state).ready(0) {
                 return self.snapshot(rule);
             }
+        }
+        if resume_after::expired(&rule.rule, now_ms()?)? {
+            state.cancel("wait_expired");
+            let _ = self.state_cas(rule, revision, &state)?;
+            return self.snapshot(rule);
         }
         if let Some(evidence) = external_evidence {
             state.begin_dispatch()?;
@@ -1310,6 +1327,7 @@ impl WaitAutomationApplication {
                 catalog::AutomationRule::Timer {
                     trigger: b,
                     wake_message,
+                    ..
                 },
             ) if a == b => wake_message,
             (
@@ -1319,6 +1337,7 @@ impl WaitAutomationApplication {
                 catalog::AutomationRule::SessionCompletion {
                     dependencies: b,
                     wake_message,
+                    ..
                 },
             ) if a == b => wake_message,
             _ => return Err("wait_trigger_immutable"),
@@ -2086,50 +2105,10 @@ pub(super) fn wake_cancelled(
     Ok(false)
 }
 
-fn workflow_completion_evidence(
-    job: &crate::application::automation_jobs::JobRecord, principal: &str, instance: &str,
-) -> Result<Option<Value>> {
-    use crate::application::automation_jobs::JobState;
-    let metadata = job.metadata.as_ref();
-    let native = metadata.is_some_and(|meta| meta["native_exec_policy"].is_string());
-    if !crate::workflows::workflow_job_access_allowed(Some(principal), Some(principal),
-        metadata.and_then(|meta| meta["owner_principal"].as_str()), native,
-        metadata.and_then(|meta| meta["owner_instance_id"].as_str()) == Some(instance)) {
-        return Err("workflow_run_not_found");
-    }
-    if !matches!(job.state, JobState::Completed | JobState::Failed | JobState::Cancelled) { return Ok(None); }
-    // Native output has its own current-policy gate in workflow_status. Waits
-    // only need completion evidence and must not become an alternative result
-    // reader after that capability has been revoked. Legacy evidence is stable.
-    let run = if native {
-        json!({"id":job.id,"kind":job.kind,"state":job.state,"created_at_ms":job.created_at_ms,"updated_at_ms":job.updated_at_ms})
-    } else { json!(job) };
-    Ok(Some(json!({"kind":"workflow_run","run":run})))
-}
+#[path = "wait_evidence.rs"]
+mod wait_evidence;
+use wait_evidence::workflow_completion_evidence;
 
 #[cfg(test)]
-mod workflow_evidence_tests {
-    use super::*;
-
-    #[test]
-    fn native_wait_evidence_is_owner_bound_and_never_a_result_read_bypass() {
-        use crate::application::automation_jobs::{JobRecord,JobState};
-        let mut job=JobRecord {id:"run".into(),kind:"workflow".into(),request_key:"key".into(),state:JobState::Completed,
-            created_at_ms:1,updated_at_ms:2,owner_session_id:None,progress:100,status_message:None,error:None,
-            result:Some(json!({"private":"synthetic-canary"})),metadata:Some(json!({"owner_principal":"alice","owner_instance_id":"instance","native_exec_policy":"generation"}))};
-        for (principal,instance,allowed) in [("alice","instance",true),("bob","instance",false),("alice","other",false)] {
-            let evidence=workflow_completion_evidence(&job,principal,instance);
-            assert_eq!(evidence.is_ok(),allowed);
-            if let Ok(Some(value))=evidence {
-                assert_eq!(value["run"]["state"],"completed");
-                assert!(!value.to_string().contains("synthetic-canary"));
-                assert!(value["run"].get("metadata").is_none());
-            } else { assert_eq!(evidence.unwrap_err(),"workflow_run_not_found"); }
-        }
-        job.state=JobState::Running;
-        assert_eq!(workflow_completion_evidence(&job,"alice","instance"),Ok(None));
-        job.state=JobState::Completed;
-        job.metadata=Some(json!({"owner_principal":"alice","owner_instance_id":"instance"}));
-        assert_eq!(workflow_completion_evidence(&job,"alice","other").unwrap().unwrap()["run"]["result"],job.result.unwrap());
-    }
-}
+#[path = "wait_evidence_tests.rs"]
+mod workflow_evidence_tests;

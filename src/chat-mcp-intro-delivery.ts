@@ -39,7 +39,7 @@ const DEFAULT_TEMPLATE = [
   "Token: {token}",
   "",
   "Подключи URL как MCP-сервер (Streamable HTTP), ключ — в заголовок Authorization: Bearer <token>.",
-  "Доступны shell-ноды серверов и вложенный AgentHerder (deliver, list_agents, resume_after_status и др.).",
+  "Доступны shell-ноды серверов и вложенный AgentHerder (deliver, list_agents, automation_get и др.).",
   "SSH не использовать. Ключ общий для всех чатов; при отзыве придёт новый в этом же чате.",
 ].join("\n");
 

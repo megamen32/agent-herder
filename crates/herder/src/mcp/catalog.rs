@@ -1228,6 +1228,12 @@ pub fn variant_schema(schema: serde_json::Value, action: &str) -> serde_json::Va
 }
 
 fn flat(name: &str) -> Option<Flat> {
+    let name = match name {
+        "resume_after" => "wait_register",
+        "resume_after_status" => "automation_get",
+        "resume_after_cancel" => "automation_delete",
+        _ => name,
+    };
     FLAT.iter().copied().find(|row| row.name == name)
 }
 
@@ -1277,6 +1283,9 @@ pub fn routed_action(name: &str, input: &serde_json::Value) -> Option<String> {
 }
 
 fn legacy_flat(name: &str, input: &serde_json::Value) -> Option<Flat> {
+    if name.starts_with("resume_after") {
+        return flat(name);
+    }
     if name == "agent_herder_search" {
         return flat("search_transcripts");
     }
@@ -2138,63 +2147,9 @@ pub enum Block {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum WaitKind {
-    Process {
-        execution: ProcessExecution,
-    },
-    Session {
-        session_ref: String,
-    },
-    Timer { delay_ms: u64 },
-    Slot { at_ms: u64, grace_ms: Option<u64> },
-    Cron { expression: String, timezone: String },
-    File {
-        path: String,
-    },
-    Url {
-        url: String,
-    },
-    WorkflowRun {
-        run_id: String,
-    },
-    Webhook {
-        source: String,
-        event: Option<String>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Wait {
-    Register {
-        session_ref: String,
-        request_key: String,
-        kind: WaitKind,
-        wake_message: String,
-    },
-    /// Hold this call until a session's turn or a workflow run ends and return
-    /// its outcome. Tasks-capable clients run it in the background and wake
-    /// the caller; others should keep timeout_ms short.
-    Await {
-        target: AwaitKind,
-        #[serde(default, deserialize_with = "crate::mcp::lax_int::lax_int")]
-        timeout_ms: Option<u64>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum AwaitKind {
-    Session {
-        session_ref: String,
-    },
-    WorkflowRun {
-        run_id: String,
-        instance_ref: Option<String>,
-    },
-}
+#[path = "wait_contract.rs"]
+mod wait_contract;
+pub use wait_contract::*;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -2202,6 +2157,8 @@ pub enum AutomationRule {
     /// A one-shot wait; its due time is captured only on the first admission.
     Timer {
         trigger: TimerTrigger,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<WaitBinding>,
         wake_message: String,
     },
     /// Observe a local filesystem path; this one-shot wait completes when the
@@ -2239,6 +2196,8 @@ pub enum AutomationRule {
     /// Capture and wait for the exact current native turn of each canonical session.
     SessionCompletion {
         dependencies: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<WaitBinding>,
         wake_message: String,
     },
     Schedule {

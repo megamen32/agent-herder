@@ -66,7 +66,7 @@ import { createMiniMaxQuotaPreflight } from "../automation/minimax-quota-preflig
 import { healthModelForHarness, normalizeHealthExecution } from "../health-remediation.js";
 import { convertHermesExport } from "../hermes-conversion.js";
 import { AgentResumeClient, type ResumeReceipt, type ResumeTransportRequest } from "../resume-transport.js";
-import type { ResumeAfterBackend, ResumeAfterWait } from "../resume-after.js";
+import type { WaitBackend, WaitRecord } from "../resume-after-canonical.js";
 import { ChoiceRegistry, ChoiceRegistryLockUnavailableError, type PendingChoice } from "../autopilot/choice-registry.js";
 import { AutopilotPolicyRevisionConflictError, AutopilotPolicyStore } from "../autopilot/policy-store.js";
 import { parseNoticeIncident, readIncidentBinding, NoticeIncidentBindingError, isHealthPlanId, HEALTH_PLAN_IDS, type HealthPlanId } from "../autopilot/notice-incident.js";
@@ -185,7 +185,7 @@ export interface WebDependencies {
   /** Ordered per-project harness routes with their durable attempt log. */
   projectLaunchDispatch?: ProjectLaunchDispatcher;
   choiceQuery?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>;
-  /** Cancels the still-waiting resume_after wake bound to an answered HumanRequest. */
+  /** Cancels the still-waiting wait_register wake bound to an answered HumanRequest. */
   humanRequestJoin?: (requestId: string, reason: string) => Promise<number>;
   autopilotPolicyStore?: AutopilotPolicyStore;
   autopilotSessionStore?: AutopilotSessionStore;
@@ -214,7 +214,7 @@ export interface WebDependencies {
   sessionObservationIntervalMs?: number;
   jobs?: HerderJobRegistry;
   /** Read/control the process-owned one-shot scheduled wakes. */
-  resumeAfter?: ResumeAfterBackend;
+  waitBackend?: WaitBackend;
   /** Reuse the process-owned canonical delivery core across HTTP and MCP ingress. */
   userMessageDelivery?: UserMessageDelivery;
   /** Reuse the same native-owner queue control as MCP. */
@@ -272,7 +272,7 @@ function scheduledTaskMessage(message: string): string {
 
 async function scheduledTaskView(
   kind: ScheduledTaskKind,
-  row: ResumeAfterWait,
+  row: WaitRecord,
   supervisor: SessionSupervisor,
 ): Promise<ScheduledTaskView> {
   const resumeRow = row;
@@ -304,14 +304,14 @@ async function scheduledTaskView(
 }
 
 async function readScheduledTaskViews(
-  resumeAfter: ResumeAfterBackend | undefined,
+  waitBackend: WaitBackend | undefined,
   supervisor: SessionSupervisor,
 ): Promise<{ tasks: ScheduledTaskView[]; errors: Array<{ source: ScheduledTaskKind; error: string }> }> {
   const tasks: ScheduledTaskView[] = [];
   const errors: Array<{ source: ScheduledTaskKind; error: string }> = [];
-  if (resumeAfter) {
+  if (waitBackend) {
     try {
-      for (const row of await resumeAfter.list()) tasks.push(await scheduledTaskView("resume-after", row, supervisor));
+      for (const row of await waitBackend.list()) tasks.push(await scheduledTaskView("resume-after", row, supervisor));
     } catch (error) {
       errors.push({ source: "resume-after", error: error instanceof Error ? error.message : String(error) });
     }
@@ -1191,7 +1191,7 @@ export function createWebServer(dependencies: WebDependencies): Server {
       // checks the owner of the request itself.
       if (await settingsApi(request, response)) return;
       if (await rag.handleHttp(request, response, async (harness, id) => (await dependencies.adapters.get(harness)?.getSession(id)) || undefined)) return;
-      await route(request, response, supervisor, dependencies.adapters, dependencies.humanRequests, dependencies.projectLaunchDispatch, mcpNodeHandler, dependencies.adapterRegistry, mcpAuthToken, dependencies.allowOwnerLoopbackMcp === true, dependencies.choiceRegistry, selectedResume, dependencies.humanResume, manualChoiceResume, dependencies.choiceQuery, dependencies.autopilotSessionStore, dependencies.autopilotPolicyStore, dependencies.sessionAutostartStore, dependencies.automationLaunchPolicyStore, sessionVisualizer, dependencies.jobs, dependencies.herderEvents, userMessageDelivery, dependencies.autoCompactService, dependencies.autoCompactStore, sessionImages, dependencies.backgroundAutopilotStop, dependencies.integratorRuntime, dependencies.scopedSupervisorFactory, noticeplaceHealthObserver, launchHealthPlans, dependencies.automationDisarmStore, dependencies.automationDisarmTransport, dependencies.noticeAnswerFetch, dependencies.composerTranscriber, dependencies.sessionQueueControl, dependencies.mcpOAuthTokenStore, dependencies.humanRequestJoin, dependencies.projectIntegrationWake, dependencies.chatCommands, dependencies.canonicalRuntimeStatus, dependencies.resumeAfter, dependencies.canonicalClient);
+      await route(request, response, supervisor, dependencies.adapters, dependencies.humanRequests, dependencies.projectLaunchDispatch, mcpNodeHandler, dependencies.adapterRegistry, mcpAuthToken, dependencies.allowOwnerLoopbackMcp === true, dependencies.choiceRegistry, selectedResume, dependencies.humanResume, manualChoiceResume, dependencies.choiceQuery, dependencies.autopilotSessionStore, dependencies.autopilotPolicyStore, dependencies.sessionAutostartStore, dependencies.automationLaunchPolicyStore, sessionVisualizer, dependencies.jobs, dependencies.herderEvents, userMessageDelivery, dependencies.autoCompactService, dependencies.autoCompactStore, sessionImages, dependencies.backgroundAutopilotStop, dependencies.integratorRuntime, dependencies.scopedSupervisorFactory, noticeplaceHealthObserver, launchHealthPlans, dependencies.automationDisarmStore, dependencies.automationDisarmTransport, dependencies.noticeAnswerFetch, dependencies.composerTranscriber, dependencies.sessionQueueControl, dependencies.mcpOAuthTokenStore, dependencies.humanRequestJoin, dependencies.projectIntegrationWake, dependencies.chatCommands, dependencies.canonicalRuntimeStatus, dependencies.waitBackend, dependencies.canonicalClient);
     } catch (err) {
       // A cancelled/streaming response cannot receive a second JSON status.
       // Re-throwing from this async listener would terminate the singleton.
@@ -1648,7 +1648,7 @@ export async function computeModelLaunchVerdicts(input: {
   return Object.fromEntries(entries);
 }
 
-async function route(request: IncomingMessage, response: ServerResponse, supervisor: SessionSupervisor, adapters: Map<string, HarnessAdapter>, humanRequests?: HumanRequestRegistry, projectLaunchDispatch?: ProjectLaunchDispatcher, mcpNodeHandler?: NodeMcpRequestHandler, adapterRegistry?: AdapterRegistry, mcpAuthToken?: string, allowOwnerLoopbackMcp=false, choiceRegistry?: ChoiceRegistry, choiceResume?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, humanResume?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, choiceManualResume?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, choiceQuery?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, autopilotSessionStore?: AutopilotSessionStore, autopilotPolicyStore?: AutopilotPolicyStore, sessionAutostartStore?: SessionAutostartStore, automationLaunchPolicyStore?: AutomationLaunchPolicyStore, sessionVisualizer?: (details: SessionDetails) => Promise<string>, jobs?: HerderJobRegistry, events?: HerderEventBus, userMessageDelivery?: UserMessageDelivery, autoCompactService?: AutoCompactService, autoCompactStore?: AutoCompactStore, sessionImages?: SessionImageStore, backgroundAutopilotStop?: BackgroundAutopilotStop, integratorRuntime?: Pick<IntegratorFleetRuntime, "adapterForSession">, scopedSupervisorFactory?: (adapters: Map<string, HarnessAdapter>) => SessionSupervisor, noticeplaceHealthObserver?: NoticeplaceHealthObserver, launchHealthPlans?: LaunchHealthPlans, automationDisarmStore?: AutomationDisarmStore, automationDisarmTransport?: FleetDisarmTransport, noticeAnswerFetch?: typeof fetch, composerTranscriber?: ComposerTranscriber, sessionQueueControl?: SessionQueueControlGateway, mcpOAuthTokenStore?: McpOAuthTokenStore, humanRequestJoin?: (requestId: string, reason: string) => Promise<number>, projectIntegrationWake?: IntegrationWake, chatCommands?: ChatCommandPipeline, canonicalRuntimeStatus?: CanonicalRuntimeStatusSource, resumeAfter?: ResumeAfterBackend, canonicalClient?: CanonicalAutomationClient): Promise<void> {
+async function route(request: IncomingMessage, response: ServerResponse, supervisor: SessionSupervisor, adapters: Map<string, HarnessAdapter>, humanRequests?: HumanRequestRegistry, projectLaunchDispatch?: ProjectLaunchDispatcher, mcpNodeHandler?: NodeMcpRequestHandler, adapterRegistry?: AdapterRegistry, mcpAuthToken?: string, allowOwnerLoopbackMcp=false, choiceRegistry?: ChoiceRegistry, choiceResume?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, humanResume?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, choiceManualResume?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, choiceQuery?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, autopilotSessionStore?: AutopilotSessionStore, autopilotPolicyStore?: AutopilotPolicyStore, sessionAutostartStore?: SessionAutostartStore, automationLaunchPolicyStore?: AutomationLaunchPolicyStore, sessionVisualizer?: (details: SessionDetails) => Promise<string>, jobs?: HerderJobRegistry, events?: HerderEventBus, userMessageDelivery?: UserMessageDelivery, autoCompactService?: AutoCompactService, autoCompactStore?: AutoCompactStore, sessionImages?: SessionImageStore, backgroundAutopilotStop?: BackgroundAutopilotStop, integratorRuntime?: Pick<IntegratorFleetRuntime, "adapterForSession">, scopedSupervisorFactory?: (adapters: Map<string, HarnessAdapter>) => SessionSupervisor, noticeplaceHealthObserver?: NoticeplaceHealthObserver, launchHealthPlans?: LaunchHealthPlans, automationDisarmStore?: AutomationDisarmStore, automationDisarmTransport?: FleetDisarmTransport, noticeAnswerFetch?: typeof fetch, composerTranscriber?: ComposerTranscriber, sessionQueueControl?: SessionQueueControlGateway, mcpOAuthTokenStore?: McpOAuthTokenStore, humanRequestJoin?: (requestId: string, reason: string) => Promise<number>, projectIntegrationWake?: IntegrationWake, chatCommands?: ChatCommandPipeline, canonicalRuntimeStatus?: CanonicalRuntimeStatusSource, waitBackend?: WaitBackend, canonicalClient?: CanonicalAutomationClient): Promise<void> {
   const url = new URL(request.url || "/", "http://localhost");
   if (await handleMcpOAuthRequest(request, response, { store: mcpOAuthTokenStore })) return;
   if (await handleMcpConnectionRequest(request, response, { configured: !!mcpAuthToken, enabled: !!mcpNodeHandler })) return;
@@ -3480,13 +3480,13 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
   }
 
   if (request.method === "GET" && url.pathname === "/api/scheduled-tasks") {
-    if (!resumeAfter) return sendJson(response, 503, { error: "Scheduled task authorities are disabled" });
-    const projection = await readScheduledTaskViews(resumeAfter, supervisor);
+    if (!waitBackend) return sendJson(response, 503, { error: "Scheduled task authorities are disabled" });
+    const projection = await readScheduledTaskViews(waitBackend, supervisor);
     response.setHeader("cache-control", "no-store");
     return sendJson(response, 200, {
       tasks: projection.tasks,
       errors: projection.errors,
-      sources: { resumeAfter: Boolean(resumeAfter) },
+      sources: { resumeAfter: Boolean(waitBackend) },
       generatedAt: new Date().toISOString(),
     });
   }
@@ -3496,12 +3496,12 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
     const id = decodeURIComponent(scheduledTaskMatch[2]!);
     const body = await readJson(request);
     const action = body.action;
-    if (!resumeAfter) return sendJson(response, 503, { error: "Resume-after authority is disabled" });
+    if (!waitBackend) return sendJson(response, 503, { error: "Resume-after authority is disabled" });
     if (action !== "cancel") return sendJson(response, 400, { error: "Resume-after action must be cancel" });
     try {
-      const row = await resumeAfter.get(id);
+      const row = await waitBackend.get(id);
       if (!row) return sendJson(response, 404, { error: "Scheduled wake not found" });
-      const updated = await resumeAfter.cancel(id, row.owner);
+      const updated = await waitBackend.cancel(id, row.owner);
       return updated
         ? sendJson(response, 200, { task: await scheduledTaskView("resume-after", updated, supervisor) })
         : sendJson(response, 404, { error: "Scheduled wake not found" });

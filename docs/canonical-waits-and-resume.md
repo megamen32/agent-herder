@@ -39,11 +39,11 @@ Local legacy TS gates also read pending timer/session waits from `automation:can
 
 ## One canonical backend for timers and scheduled delivery
 
-`src/resume-after-runtime.ts` selects its implementation once from trusted configuration. Legacy mode retains the previous scheduler until an explicit reviewed cutover. Canonical mode uses `src/resume-after-canonical.ts`, a stateless facade over the selected native AgentHerder. Its `start()` opens no interval, event subscription or writable registry. `resume_after`, scheduled delivery and the existing project/human-request seams share the `ResumeAfterBackend` interface.
+The TypeScript client sends `wait_register` directly to the configured native authority. There is no local scheduler or fallback. See [sealed import and rollback](resume-after.md).
 
-Canonical registration sends `automation.create` with a Timer rule or SessionCompletion rule. Timer delay is admitted and converted to a due instant only in the native authority. Dependencies resolve to exact scoped SessionRefs through `session.resolve`; the native authority captures real native turn identities and validates cross-profile cycles. Session idle alone is not a completion proof. A stable compatibility request key excludes the migration epoch, so a lost response, facade restart or epoch rotation cannot create another timer. Get/List read the same records; cancellation uses revision CAS and retains the tombstone.
+Rust translates `wait_register` into a Timer or SessionCompletion rule. Timer delay is admitted and converted to a due instant only in the native authority. Dependencies resolve to exact scoped SessionRefs through `session.resolve`; the native authority captures real native turn identities and validates cross-profile cycles. Session idle alone is not a completion proof. A stable compatibility request key excludes the migration epoch, so a lost response, facade restart or epoch rotation cannot create another timer. Get/List read the same records; cancellation uses revision CAS and retains the tombstone.
 
-HumanRequest-bound waits remain explicitly unsupported in canonical mode until their arbitration authority is migrated. They do not fall back to the former scheduler or treat a human-request timestamp as permission to clear HumanStop. Scheduled delivery requires an explicit harness and native session identity and does not discover or wake a local adapter just to resolve that target.
+A question binding carries `human_request_id` and `expires_at`. The owner cancels the wake at expiry, and an admitted answer can cancel it earlier. They do not fall back to the former scheduler or treat a human-request timestamp as permission to clear HumanStop. Scheduled delivery requires an explicit harness and native session identity and does not discover or wake a local adapter just to resolve that target.
 
 Set the canonical mode only after preparing and reviewing the pinned configuration:
 
@@ -137,7 +137,7 @@ The candidate helper also refuses a baseline carrying `core_release`, `products`
 
 Canonical mode does not construct `ReceiptLedger` in `src/resume-transport.ts` or `src/resume/core-transport.ts`. Direct compatibility sends and receipt queries use the same native authority, with one attempt and subsequent read-only reconciliation. The principal-wide compatibility key binding lives inside the existing resource authority and prevents the same old key from being reused for another session or payload. It is not a TypeScript receipt registry.
 
-The former standalone MCP and CLI retain lookup/receipt-reading utilities. Their effect aliases return `agent_resume_standalone_retired` unless a trusted Herder facade was explicitly injected. No production entrypoint constructs `JobRegistry`; the old five-second resume-after sweep is reachable only through legacy mode. These retired aliases are not a claim of automatic migration for old process jobs.
+The former standalone MCP and CLI retain lookup/receipt-reading utilities. Their effect aliases return `agent_resume_standalone_retired` unless a trusted Herder facade was explicitly injected. No production entrypoint constructs `JobRegistry`; the old five-second sweep has been removed. These retired aliases are not a claim of automatic migration for old process jobs.
 
 The following source checks passed on server-100 on 2026-11-13 and 2026-11-14. They used isolated fixtures and performed no shared-runtime switch or native prompt submission.
 

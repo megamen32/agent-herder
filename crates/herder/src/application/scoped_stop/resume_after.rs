@@ -4,6 +4,61 @@ use crate::mcp::catalog::{AutomationRule, TimerTrigger};
 use chrono::DateTime;
 use std::collections::{HashMap, HashSet};
 
+fn binding(rule: &AutomationRule) -> Option<&crate::mcp::catalog::WaitBinding> {
+    match rule {
+        AutomationRule::Timer { binding, .. }
+        | AutomationRule::SessionCompletion { binding, .. } => binding.as_ref(),
+        _ => None,
+    }
+}
+
+pub(super) fn expired(rule: &AutomationRule, now: u64) -> Result<bool> {
+    let Some(at) = binding(rule).and_then(|b| b.expires_at.as_ref()) else {
+        return Ok(false);
+    };
+    Ok(now >= deadline(0, &TimerTrigger::At { at: at.clone() })?)
+}
+
+pub(super) fn validate_binding(rule: &AutomationRule) -> Result<()> {
+    let Some(b) = binding(rule) else {
+        return Ok(());
+    };
+    let expiry = b
+        .expires_at
+        .as_ref()
+        .map(|at| deadline(0, &TimerTrigger::At { at: at.clone() }))
+        .transpose()?;
+    if let Some(id) = &b.human_request_id {
+        let AutomationRule::Timer {
+            trigger: trigger @ TimerTrigger::At { .. },
+            ..
+        } = rule
+        else {
+            return Err("invalid_question_deadline");
+        };
+        if id.trim().is_empty() || id.len() > 128 || Some(deadline(0, trigger)?) != expiry {
+            return Err("invalid_question_deadline");
+        }
+    }
+    for (session, turn) in &b.turns {
+        if turn.trim().is_empty()
+            || !matches!(rule, AutomationRule::SessionCompletion { dependencies, .. } if dependencies.contains(session))
+        {
+            return Err("invalid_dependency_turn");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_turn(rule: &AutomationRule, proof: &super::SessionProof) -> Result<()> {
+    if let Some(expected) = binding(rule).and_then(|b| b.turns.get(&proof.session_ref))
+        && proof.native_turn.as_ref().map(|t| &t.turn_id) != Some(expected)
+    {
+        return Err("dependency_turn_changed");
+    }
+    Ok(())
+}
+
 /// Admission uses the scoped canonical rule reference, not a raw client key.
 /// Compare before resolving relative time or recapturing a dependency turn.
 pub(super) fn check_retry(
@@ -329,6 +384,7 @@ mod tests {
             session_ref: "s".into(),
             request_key: "k".into(),
             rule: AutomationRule::Timer {
+                binding: None,
                 trigger: TimerTrigger::Delay { delay_ms: 1 },
                 wake_message: "wake".into(),
             },
@@ -387,10 +443,12 @@ mod tests {
     #[test]
     fn retry_compares_original_payload_not_recomputed_time() {
         let rule = AutomationRule::Timer {
+            binding: None,
             trigger: TimerTrigger::Delay { delay_ms: 10 },
             wake_message: "wake".into(),
         };
         let other = AutomationRule::Timer {
+            binding: None,
             trigger: TimerTrigger::Delay { delay_ms: 11 },
             wake_message: "wake".into(),
         };
@@ -529,3 +587,7 @@ mod tests {
         assert_eq!(deadline(1, &TimerTrigger::Delay { delay_ms: 1 }), Ok(2));
     }
 }
+
+#[cfg(test)]
+#[path = "wait_binding_tests.rs"]
+mod wait_binding_tests;

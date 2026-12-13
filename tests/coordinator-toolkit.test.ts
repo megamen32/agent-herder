@@ -40,10 +40,8 @@ import { trustedMeshIngressForOwnerStdio } from "../src/mesh/authenticated-ingre
 import { registerControlPlaneTools } from "../src/mcp/control-plane-tools.js";
 import { CoordinationNoteStore } from "../src/coordination-notes.js";
 import { registerHumanRequestTools } from "../src/mcp/human-request-tools.js";
-import { registerResumeAfterTools } from "../src/mcp/resume-after-tools.js";
 import { withToolConsolidation } from "../src/mcp/tool-consolidation.js";
 import { HumanRequestRegistry } from "../src/human-request/registry.js";
-import { ResumeAfterService } from "../src/resume-after.js";
 import { GoalStore } from "../src/autopilot/goal-store.js";
 import { resolveAutopilotStateDir } from "../src/autopilot/state-dir.js";
 import type { PendingHumanQuestion } from "../src/autopilot/index.js";
@@ -141,12 +139,6 @@ it("coordinates two native workers using only Herder MCP tools", async () => {
   const questions = new HumanRequestRegistry(join(cwd, "questions.json")),
     cards: PendingHumanQuestion[] = [];
   const answers: string[] = [];
-  const waits = new ResumeAfterService({
-    directory: join(cwd, "waits"),
-    isHeld: async () => false,
-    isBusy: async () => false,
-    deliver: async () => ({ status: "accepted" }),
-  });
   const server = new McpServer({ name: "herder", version: "1" }),
     client = new Client({ name: "plain-client", version: "1" });
   withToolConsolidation(
@@ -208,7 +200,6 @@ it("coordinates two native workers using only Herder MCP tools", async () => {
           };
         },
       });
-      registerResumeAfterTools(server, waits, questions);
     },
     new Set(),
   );
@@ -357,14 +348,6 @@ it("coordinates two native workers using only Herder MCP tools", async () => {
       }),
     ).toMatchObject({ answer: "yes" });
     expect(answers).toEqual(["lead result://fixture/yes"]);
-    const wake = await call("resume_after", {
-      action: "wait",
-      owner: { harness: "codex", sessionId: "lead" },
-      requestId: "later",
-      message: "Check progress",
-      trigger: { kind: "delay", delayMs: 60000 },
-    });
-    expect(wake.wait.state).toBe("waiting");
     expect(
       (
         await call("project_memory", {

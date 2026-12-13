@@ -224,17 +224,6 @@ export const HERDER_ENV_CATALOG: readonly SettingsCatalogEntry[] = [
     valueContract: { kind: "enum", values: ["low", "high", "max"], compare: "trim-lower", empty: "allowed" },
   },
   {
-    id: "herder.env/AGENT_HERDER_RESUME_AFTER_STARTUP_HOLD",
-    humanName: "Возобновление после старта: удержание ожидания",
-    action: "Удерживать ли ожидание возобновления сессий на старте сервиса.",
-    scope: { kind: "node" },
-    defaultValue: "disabled",
-    applyMode: "после перезапуска",
-    owner: "agent-herder",
-    consumers: ["Возобновление после старта"],
-    valueContract: { kind: "enum", values: ["enabled", "disabled"], compare: "exact", empty: "refused" },
-  },
-  {
     id: "herder.env/AGENT_HERDER_BROWSER_WORKER_PORT",
     humanName: "Воркер браузера: порт",
     action: "Порт, на котором воркер браузера принимает запросы.",

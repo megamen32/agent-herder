@@ -25,7 +25,6 @@ describe("consolidated MCP facades preserve native semantics", () => {
     const server = new McpServer({ name: "consolidated-fixture", version: "1" });
     const hidden = new Set<string>();
     const change = vi.fn(async ({ model }: { model: string }) => text("changed:" + model));
-    const oldWait = vi.fn(async () => text("registered-wait"));
     const stop = vi.fn(async ({ sessionId }: { sessionId: string }) => text("stopped:" + sessionId));
     const rename = vi.fn(async ({ title }: { title?: string }) => text("renamed:" + title));
     const sendFixture = vi.fn(async () => text("sent"));
@@ -41,13 +40,6 @@ describe("consolidated MCP facades preserve native semantics", () => {
         sessionId: z.string().min(1), harness: z.string().optional(), hostId: z.string().optional(),
         title: z.string().optional(), goal: z.string().optional(), project: z.string().optional(), stage: z.string().optional(),
       }).strict() }, rename);
-      server.registerTool("resume_after", { inputSchema: z.union([
-        z.object({ delayMs: z.number().int().positive() }).strict(),
-        z.object({ dependencies: z.array(z.string()).min(1) }).strict(),
-      ]) }, oldWait);
-      server.registerTool("resume_after_status", {
-        inputSchema: z.object({ waitId: z.string().optional() }).strict(),
-      }, async () => text("pending"));
       server.registerTool("cdp_send_message", {
         inputSchema: z.object({
           chatRef: z.string().min(1), text: z.string().min(1), confirmation: z.literal("SEND_MESSAGE"),
@@ -71,11 +63,7 @@ describe("consolidated MCP facades preserve native semantics", () => {
     await client.connect(clientTransport);
     const listed = (await client.listTools()).tools;
     const names = listed.map(tool => tool.name);
-    expect(listed.find(tool => tool.name === "resume_after")?.inputSchema.anyOf).toEqual(expect.arrayContaining([
-      expect.objectContaining({ properties: expect.objectContaining({ action: { type: "string", const: "wait" }, delayMs: expect.anything() }) }),
-      expect.objectContaining({ properties: expect.objectContaining({ action: { type: "string", const: "wait" }, dependencies: expect.anything() }) }),
-    ]));
-    expect(names).toEqual(expect.arrayContaining(["model", "stop", "rename", "resume_after", "cdp_chat", "cdp_archive", "deliver"]));
+    expect(names).toEqual(expect.arrayContaining(["model", "stop", "rename", "cdp_chat", "cdp_archive", "deliver"]));
     for (const old of ["list_models", "change_model", "stop_agent", "rename_session", "resume_after_status", "cdp_send_message", "cdp_export_chat", "send_message"]) {
       expect(names).not.toContain(old);
     }
@@ -94,11 +82,6 @@ describe("consolidated MCP facades preserve native semantics", () => {
     expect((await client.callTool({ name: "stop", arguments: { target: {} } })).isError).toBe(true);
     expect(stop).toHaveBeenCalledTimes(1);
     expect((await client.callTool({ name: "rename", arguments: { target: { sessionId: "s1" }, title: "new" } })).content).toMatchObject([{ text: "renamed:new" }]);
-    expect((await client.callTool({ name: "resume_after", arguments: { delayMs: 200 } })).content).toMatchObject([{ text: "registered-wait" }]);
-    expect((await client.callTool({ name: "resume_after", arguments: { action: "wait", dependencies: ["s1"] } })).content).toMatchObject([{ text: "registered-wait" }]);
-    expect((await client.callTool({ name: "resume_after", arguments: { action: "status" } })).content).toMatchObject([{ text: "pending" }]);
-    expect((await client.callTool({ name: "resume_after", arguments: { action: "unknown", delayMs: 300 } })).isError).toBe(true);
-    expect(oldWait).toHaveBeenCalledTimes(2);
     expect((await client.callTool({ name: "cdp_chat", arguments: { action: "send", chatRef: "chat", text: "hi", confirmation: "MISSING", idempotencyKey: "x" } })).isError).toBe(true);
     expect(sendFixture).not.toHaveBeenCalled();
     expect((await client.callTool({ name: "cdp_chat", arguments: { action: "send", chatRef: "chat", text: "hi", confirmation: "SEND_MESSAGE", idempotencyKey: "x" } })).content).toMatchObject([{ text: "sent" }]);
