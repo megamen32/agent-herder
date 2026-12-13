@@ -1,0 +1,258 @@
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::completion::ParentSinkError;
+    use serde_json::Value;
+    use std::sync::Mutex;
+
+    struct Missing(Mutex<Vec<String>>);
+    impl BrowserMcp for Missing {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{tool}:{}", args["action"]));
+            Ok(json!({"tabs":[]}))
+        }
+    }
+    struct Disappearing(Mutex<Vec<String>>);
+    impl BrowserMcp for Disappearing {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{tool}:{}", args["action"]));
+            if tool == "browser_tabs" {
+                Ok(json!({"tabs":[{"id":1,"url":"https://chatgpt.com/c/abc"}]}))
+            } else {
+                Err(ParentSinkError::unknown("gone"))
+            }
+        }
+    }
+    #[tokio::test]
+    async fn repeated_observation_never_creates_or_navigates() {
+        let transport = Arc::new(Missing(Mutex::new(Vec::new())));
+        let identity = CdpTargetIdentity {
+            node_id: "node".into(),
+            instance_id: "instance".into(),
+            browser_context_id: "profile".into(),
+            target_id: "unused".into(),
+        };
+        for _ in 0..3 {
+            assert!(
+                observe(
+                    transport.clone(),
+                    identity.clone(),
+                    "profile",
+                    "abc",
+                    "account"
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+        }
+        assert_eq!(
+            *transport.0.lock().unwrap(),
+            vec!["browser_tabs:\"list\""; 3]
+        );
+        let gone = Arc::new(Disappearing(Mutex::new(Vec::new())));
+        assert!(
+            observe(gone.clone(), identity, "profile", "abc", "account")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            *gone.0.lock().unwrap(),
+            vec!["browser_tabs:\"list\"", "browser_tab_claim:null"]
+        );
+    }
+
+    fn tab(id: &str, profile: &str, url: &str) -> Target {
+        Target {
+            id: id.into(),
+            profile: profile.into(),
+            url: url.into(),
+            account: "account".into(),
+        }
+    }
+
+    #[test]
+    fn selects_only_one_exact_target_and_pinned_account() {
+        let expected = Request {
+            profile: "p",
+            conversation: "abc",
+            account: "account",
+        };
+        let good = tab("1", "p", "https://chatgpt.com/c/abc");
+        assert_eq!(select_target(&[], &expected), Ok(None));
+        assert_eq!(
+            select_target(&[tab("1", "other", &good.url)], &expected),
+            Ok(None)
+        );
+        for url in [
+            "https://evil.example/c/abc",
+            "https://chatgpt.com/c/abc/extra",
+            "https://chatgpt.com/c/abcd",
+        ] {
+            assert_eq!(select_target(&[tab("1", "p", url)], &expected), Ok(None));
+        }
+        assert_eq!(
+            select_target(&[good.clone()], &expected),
+            Ok(Some("1".into()))
+        );
+        assert_eq!(
+            select_target(&[good.clone(), good], &expected),
+            Err(SelectError::Duplicate)
+        );
+        let mut changed = tab("1", "p", "https://chatgpt.com/c/abc");
+        changed.account = "other".into();
+        assert_eq!(
+            select_target(&[changed], &expected),
+            Err(SelectError::AccountChanged)
+        );
+    }
+}
+// Read-only discovery of an existing ChatGPT page. No creation or navigation.
+use super::{ChatGptReadError, ChatGptReader};
+use crate::adapters::browser::page::PageConnection;
+use crate::adapters::cdp::CdpTargetIdentity;
+use crate::application::browser_chat_parent::BrowserMcp;
+use serde_json::json;
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub id: String,
+    pub profile: String,
+    pub url: String,
+    pub account: String,
+}
+pub struct Request<'a> {
+    pub profile: &'a str,
+    pub conversation: &'a str,
+    pub account: &'a str,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum SelectError {
+    Duplicate,
+    AccountChanged,
+}
+
+pub fn select_target(
+    targets: &[Target],
+    request: &Request<'_>,
+) -> Result<Option<String>, SelectError> {
+    let path = format!("/c/{}", request.conversation);
+    let mut matched = targets.iter().filter(|target| {
+        target.profile == request.profile
+            && reqwest::Url::parse(&target.url).is_ok_and(|url| {
+                url.origin().ascii_serialization() == "https://chatgpt.com" && url.path() == path
+            })
+    });
+    let Some(target) = matched.next() else {
+        return Ok(None);
+    };
+    if matched.next().is_some() {
+        return Err(SelectError::Duplicate);
+    }
+    if target.account != request.account {
+        return Err(SelectError::AccountChanged);
+    }
+    Ok(Some(target.id.clone()))
+}
+
+#[derive(Debug)]
+pub enum PassiveError {
+    Transport,
+    Duplicate,
+    AccountChanged,
+}
+
+/// A single observation; the caller schedules retries when no tab exists.
+pub async fn observe(
+    mcp: Arc<dyn BrowserMcp + Send + Sync>,
+    identity: CdpTargetIdentity,
+    browser_id: &str,
+    conversation: &str,
+    account: &str,
+) -> Result<Option<ChatGptReader>, PassiveError> {
+    let browser = browser_id.to_owned();
+    let transport = mcp.clone();
+    let tabs = tokio::task::spawn_blocking(move || {
+        transport.call(
+            "browser_tabs",
+            json!({"action":"list", "browserId":browser}),
+        )
+    })
+    .await
+    .map_err(|_| PassiveError::Transport)?
+    .map_err(|_| PassiveError::Transport)?;
+    let tabs = tabs
+        .as_array()
+        .or_else(|| tabs["tabs"].as_array())
+        .or_else(|| tabs["items"].as_array())
+        .ok_or(PassiveError::Transport)?;
+    let targets: Vec<_> = tabs
+        .iter()
+        .filter_map(|tab| {
+            let id = tab["tabId"].as_u64().or_else(|| tab["id"].as_u64())?;
+            Some(Target {
+                id: format!("bezbrowser-tab-{id}"),
+                profile: browser_id.into(),
+                url: tab["url"].as_str()?.into(),
+                account: account.into(),
+            })
+        })
+        .collect();
+    let request = Request {
+        profile: browser_id,
+        conversation,
+        account,
+    };
+    let target = select_target(&targets, &request).map_err(|_| PassiveError::Duplicate)?;
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    let connection = PageConnection::claim_bezbrowser(
+        mcp,
+        browser_id.into(),
+        identity,
+        Some(&target),
+        "https://chatgpt.com",
+    )
+    .await
+    .map_err(|_| PassiveError::Transport)?;
+    let mut reader = ChatGptReader::from_extension(connection, account, false);
+    let href = match reader.connection_mut().href().await {
+        Ok(href) => href,
+        Err(_) => {
+            reader.close().await;
+            return Err(PassiveError::Transport);
+        }
+    };
+    let current = Target {
+        id: target,
+        profile: browser_id.into(),
+        url: href.as_str().unwrap_or_default().into(),
+        account: account.into(),
+    };
+    if select_target(&[current], &request).ok().flatten().is_none() {
+        reader.close().await;
+        return Ok(None);
+    }
+    if let Err(error) = reader.verify_account_pin().await {
+        reader.close().await;
+        return Err(
+            if matches!(
+                error,
+                ChatGptReadError::AccountMismatch | ChatGptReadError::WrongOrigin
+            ) {
+                PassiveError::AccountChanged
+            } else {
+                PassiveError::Transport
+            },
+        );
+    }
+    Ok(Some(reader))
+}

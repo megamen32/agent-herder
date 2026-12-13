@@ -2,7 +2,7 @@
 
 pub mod answer_ready;
 pub mod answer_ready_edge;
-mod native;
+mod native; pub mod passive;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
