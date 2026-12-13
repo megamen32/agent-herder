@@ -16,6 +16,7 @@ class WorkflowRolloutPolicy(unittest.TestCase):
             (b"OTHER=value\0", "/project/.herder-workflows/workflows.json"),
             (b"AGENT_HERDER_WORKFLOW_STATE=\0", "/project/.herder-workflows/workflows.json"),
             (b"AGENT_HERDER_WORKFLOW_STATE=relative\0", "/project/relative/workflows.json"),
+            (b"AGENT_HERDER_WORKFLOW_STATE=alias/../legacy\0", "/project/legacy/workflows.json"),
             (b"AGENT_HERDER_WORKFLOW_STATE=/selected\0", "/selected/workflows.json"),
         ]:
             with self.subTest(environment=environment):
