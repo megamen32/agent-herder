@@ -1136,7 +1136,7 @@ impl Sessions {
             }),
         };
         let Some(mut fresh) = owned else {
-            return self.finish_anchor(key, deadline, text, armed.get(), submitted).await;
+            return self.finish_anchor(config, key, deadline, text, armed.get(), submitted).await;
         };
         match submitted {
             Ok((remote, message)) if valid_route(&remote) && super::valid_label(&message) => {
@@ -1187,7 +1187,7 @@ impl Sessions {
             Err(error @ (BeforeSend | BrowserSubmitError::Refused(_))) => {
                 if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
                     if !armed.get() || fresh.clear_home_draft(text).await { self.reserved.insert(key.to_owned(), fresh); }
-                    else { fresh.close_created().await; }
+                    else { reservation::invalidate(config, key)?; fresh.close_created().await; }
                 } else { fresh.close_created().await; }
                 self.drafts.reset(key).map_err(|_| Unknown)?;
                 if config.bezbrowser.is_none() && should_clear_home_draft(config.provider, armed.get()) {

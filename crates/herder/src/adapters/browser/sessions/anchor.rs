@@ -65,7 +65,7 @@ impl Sessions {
     }
 
     pub(super) async fn finish_anchor(
-        &mut self, key: &str, deadline: super::Instant, text: &str, armed: bool,
+        &mut self, config: &Config, key: &str, deadline: super::Instant, text: &str, armed: bool,
         submitted: Result<(String, String), BrowserSubmitError>,
     ) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Refused, Unknown};
@@ -79,6 +79,7 @@ impl Sessions {
             Outcome::Reset(error, discard) => {
                 if discard {
                     self.anchor_slot = Slot::Reader;
+                    super::reservation::invalidate(config, key)?;
                     super::reservation::discard(&mut self.anchor).await;
                 }
                 self.drafts.reset(key).map_err(|_| Unknown)?;
