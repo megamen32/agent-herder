@@ -237,6 +237,8 @@ pub async fn observe(
         identity,
         Some(&target),
         "https://chatgpt.com",
+        None,
+        None,
     )
     .await
     .map_err(|_| PassiveError::Transport)?;
