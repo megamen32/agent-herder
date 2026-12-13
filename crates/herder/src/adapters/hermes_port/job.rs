@@ -1,5 +1,5 @@
 use super::*;
-use super::watchdog::{decide, Decision, POLICY};
+use super::watchdog::{after_reap, process_group, ready_to_wait, transition, Event, Next, POLICY};
 use std::{
     process::Stdio,
     sync::{Arc, Mutex},
@@ -151,53 +151,60 @@ async fn monitor(mut child: Child, mut stop: oneshot::Receiver<()>, messages: Ar
     let mut out = BufReader::new(child.stdout.take().unwrap().take(1048576)).lines();
     let mut err = BufReader::new(child.stderr.take().unwrap().take(1048576)).lines();
     let (mut a, mut b) = (true, true);
-    let started = Instant::now();
-    let mut last_progress = started;
     let wall = sleep(POLICY.wall);
     let silence = sleep(POLICY.silence);
     tokio::pin!(wall, silence);
     let reason = loop {
-        let line = tokio::select! {
+        let (event, line) = tokio::select! {
             biased;
-            _=&mut stop=>break "cancelled",
-            _=&mut wall=>break "timeout",
-            _=&mut silence=>{
-                match decide(started.elapsed(), last_progress.elapsed(), false, &POLICY) {
-                    Decision::TimeoutWall => break "timeout",
-                    Decision::TimeoutSilence => break "stalled",
-                    _ => continue,
-                }
-            },
-            r=out.next_line(),if a=>{a=matches!(r,Ok(Some(_)));r},
-            r=err.next_line(),if b=>{b=matches!(r,Ok(Some(_)));r},
-            r=child.wait(),if !a&&!b=>return if r.is_ok_and(|s|s.success()){"completed"}else{"error"},
+            _=&mut stop=>(Event::Cancel, None),
+            _=&mut wall=>(Event::Wall, None),
+            _=&mut silence=>(Event::Silence, None),
+            r=out.next_line(),if a=>{a=matches!(r,Ok(Some(_))); line_event(r)},
+            r=err.next_line(),if b=>{b=matches!(r,Ok(Some(_))); line_event(r)},
+            r=child.wait(),if ready_to_wait(a,b)=>(Event::Exited(r.is_ok_and(|s|s.success())), None),
         };
-        match line {
-            Err(_) => break "error",
-            Ok(None) => continue,
-            Ok(Some(s)) => {
+        match transition(event) {
+            Next::Kill(reason) => break reason,
+            Next::Finish(reason) => return reason,
+            Next::Continue => if let Some(s) = line {
                 if let Some(text) = preview(&s) {
-                    last_progress = Instant::now();
-                    silence.as_mut().reset(last_progress + POLICY.silence);
+                    silence.as_mut().reset(Instant::now() + POLICY.silence);
                     let mut msgs = messages.lock().unwrap();
                     let n = msgs.len();
                     if n < 200 {
                         msgs.push(json!({"id":format!("progress:{n}"),"role":"assistant","text":text,"parts":[{"type":"text","text":text}],"timestamp":chrono::Utc::now().to_rfc3339()}));
                     }
                 }
-            }
+            },
         }
     };
-    if let Some(pid) = child.id() {
+    if let Some(group) = process_group(child.id()) {
         // The unreaped leader pins this private process group until wait.
         unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
+            libc::kill(group, libc::SIGKILL);
         }
     }
-    if child.wait().await.is_err() {
-        return "error";
+    after_reap(child.wait().await.is_ok(), reason)
+}
+fn line_event(line: std::io::Result<Option<String>>) -> (Event, Option<String>) {
+    match line {
+        Ok(Some(line)) => (Event::Line, Some(line)),
+        Ok(None) => (Event::Closed, None),
+        Err(_) => (Event::ReadError, None),
     }
-    reason
+}
+#[test]
+fn line_events_preserve_data_and_errors() {
+    for (input, expected, text) in [
+        (Ok(Some("working".into())), "line", Some("working")),
+        (Ok(None), "closed", None),
+        (Err(std::io::Error::other("bad")), "error", None),
+    ] {
+        let (event, line) = line_event(input);
+        assert_eq!(match event { Event::Line => "line", Event::Closed => "closed", Event::ReadError => "error", _ => unreachable!() }, expected);
+        assert_eq!(line.as_deref(), text);
+    }
 }
 
 #[test]

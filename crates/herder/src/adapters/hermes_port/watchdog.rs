@@ -1,13 +1,5 @@
 use std::time::Duration;
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Decision {
-    Continue,
-    Cancelled,
-    TimeoutWall,
-    TimeoutSilence,
-}
-
 pub(super) struct Policy {
     pub wall: Duration,
     pub silence: Duration,
@@ -18,21 +10,78 @@ pub(super) const POLICY: Policy = Policy {
     silence: Duration::from_secs(120),
 };
 
-pub(super) fn decide(elapsed: Duration, silence: Duration, cancelled: bool, policy: &Policy) -> Decision {
-    if cancelled {
-        Decision::Cancelled
-    } else if elapsed >= policy.wall {
-        Decision::TimeoutWall
-    } else if silence >= policy.silence {
-        Decision::TimeoutSilence
-    } else {
-        Decision::Continue
+#[derive(Debug)]
+pub(super) enum Event { Cancel, Wall, Silence, ReadError, Line, Closed, Exited(bool) }
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Next { Continue, Kill(&'static str), Finish(&'static str) }
+
+pub(super) fn transition(event: Event) -> Next {
+    match event {
+        Event::Cancel => Next::Kill("cancelled"),
+        Event::Wall => Next::Kill("timeout"),
+        Event::Silence => Next::Kill("stalled"),
+        Event::ReadError => Next::Kill("error"),
+        Event::Line | Event::Closed => Next::Continue,
+        Event::Exited(true) => Next::Finish("completed"),
+        Event::Exited(false) => Next::Finish("error"),
     }
+}
+
+pub(super) fn ready_to_wait(stdout: bool, stderr: bool) -> bool { !stdout && !stderr }
+
+pub(super) fn process_group(pid: Option<u32>) -> Option<i32> { pid.map(|pid| -(pid as i32)) }
+
+pub(super) fn after_reap(ok: bool, reason: &'static str) -> &'static str {
+    if ok { reason } else { "error" }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn monitor_event_decisions() {
+        use Event::*;
+        use Next::*;
+        for (event, expected) in [
+            (Cancel, Kill("cancelled")),
+            (Wall, Kill("timeout")),
+            (Silence, Kill("stalled")),
+            (ReadError, Kill("error")),
+            (Line, Continue),
+            (Closed, Continue),
+            (Exited(true), Finish("completed")),
+            (Exited(false), Finish("error")),
+        ] {
+            assert_eq!(transition(event), expected);
+        }
+    }
+
+    #[test]
+    fn wait_only_after_both_pipes_are_drained() {
+        for (stdout, stderr, expected) in [
+            (true, true, false), (true, false, false),
+            (false, true, false), (false, false, true),
+        ] {
+            assert_eq!(ready_to_wait(stdout, stderr), expected);
+        }
+    }
+
+    #[test]
+    fn termination_reaps_even_without_a_group() {
+        for (pid, expected) in [(Some(123), Some(-123)), (None, None)] {
+            assert_eq!(process_group(pid), expected);
+        }
+        for (wait_ok, reason, expected) in [
+            (true, "cancelled", "cancelled"),
+            (true, "timeout", "timeout"),
+            (true, "stalled", "stalled"),
+            (true, "error", "error"),
+            (false, "cancelled", "error"),
+        ] {
+            assert_eq!(after_reap(wait_ok, reason), expected);
+        }
+    }
 
     #[test]
     fn progress_preview_boundaries() {
@@ -51,17 +100,9 @@ mod tests {
     }
 
     #[test]
-    fn decisions_follow_priority_and_boundaries() {
-        let s = Duration::from_secs;
-        for (elapsed, silence, cancelled, expected) in [
-            (0, 0, false, Decision::Continue),
-            (1199, 119, false, Decision::Continue),
-            (1200, 0, false, Decision::TimeoutWall),
-            (0, 120, false, Decision::TimeoutSilence),
-            (1200, 120, false, Decision::TimeoutWall),
-            (1200, 120, true, Decision::Cancelled),
-        ] {
-            assert_eq!(decide(s(elapsed), s(silence), cancelled, &POLICY), expected);
+    fn timeouts_remain_unchanged() {
+        for (actual, seconds) in [(POLICY.wall, 1200), (POLICY.silence, 120)] {
+            assert_eq!(actual, Duration::from_secs(seconds));
         }
     }
 }
