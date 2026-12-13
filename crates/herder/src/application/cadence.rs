@@ -6,10 +6,8 @@ use chrono::{DateTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::{
-    fs, io,
-    path::{Path, PathBuf},
-};
+mod store;
+pub use store::Store;
 
 pub const CADENCE_MESSAGE: &str = "Продолжи исходную задачу в этом же чате: проверь актуальное состояние, выполни следующий полезный шаг и обнови результат. Если цель достигнута, заверши cadence через cadence_control action=complete. При явной паузе прекрати расписание через action=pause. Это пробуждение не разрешает финансовые или иные ранее не разрешённые внешние действия.";
 
@@ -243,43 +241,6 @@ fn format_time(ms: i64) -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-pub struct Store {
-    path: PathBuf,
-}
-impl Store {
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
-    }
-    pub fn load(&self) -> io::Result<Vec<Row>> {
-        match fs::read_to_string(&self.path) {
-            Ok(s) => serde_json::from_str(&s).map_err(io::Error::other),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
-            Err(e) => Err(e),
-        }
-    }
-    pub fn save(&self, rows: &[Row]) -> io::Result<()> {
-        let parent = self.path.parent().unwrap_or(Path::new("."));
-        fs::create_dir_all(parent)?;
-        let tmp = self
-            .path
-            .with_extension(format!("tmp-{}", std::process::id()));
-        let bytes = serde_json::to_vec_pretty(rows).map_err(io::Error::other)?;
-        {
-            use std::{io::Write, os::unix::fs::OpenOptionsExt};
-            let mut f = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            f.write_all(&bytes)?;
-            f.write_all(b"\n")?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, &self.path)?;
-        fs::File::open(parent)?.sync_all()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,7 +372,11 @@ mod tests {
         let mut r = row(900000);
         r.unknown
             .insert("futureField".into(), Value::String("kept".into()));
-        s.save(&[r.clone()]).unwrap();
+        s.update(|rows| {
+            rows.push(r.clone());
+            Ok(())
+        })
+        .unwrap();
         let got = s.load().unwrap();
         assert_eq!(
             got[0].unknown.get("futureField"),
