@@ -49,6 +49,7 @@ export interface WorkflowAutomation {
   trigger: WorkflowTrigger;
   updatedAt: string;
   nextRunAt?: string;
+  diagnostic?: string;
 }
 
 export interface WorkflowStep {
@@ -107,7 +108,7 @@ export interface WorkflowClient {
 type ApiFailure = { error?: string; message?: string };
 
 type RuntimeDefinition = { name: string; source: string; revision: number; updated_at_ms: number };
-type RuntimeAutomation = { automation_ref: string; workflow: string; enabled: boolean; revision: number; trigger: { cron?: string | null; webhook?: unknown; kind?: string; label?: string; resource?: WorkflowResourceTriggerState }; updated_at_ms: number; next_fire_at_ms?: number | null };
+type RuntimeAutomation = { automation_ref: string; workflow: string; enabled: boolean; revision: number; trigger: { cron?: string | null; webhook?: unknown; kind?: string; label?: string; resource?: WorkflowResourceTriggerState }; updated_at_ms: number; next_fire_at_ms?: number | null; diagnostic?: string | null };
 type RuntimeRun = { id: string; state: WorkflowRunStatus; created_at_ms: number; updated_at_ms: number; metadata?: { workflow?: string } | null; error?: string | null };
 type RuntimeNode = { id: string; kind: string; label?: string; operation?: string; status?: string; session?: { label: string; url: string }; native_session_id?: string; harness?: string; remote?: boolean };
 type RuntimeState = { key: string; value: unknown; secret: boolean; redacted: boolean; revision: number; last_writer_run?: string | null; last_writer_at_ms: number };
@@ -125,6 +126,7 @@ const automationView = (value: RuntimeAutomation): WorkflowAutomation => ({
     : value.trigger.cron ? { kind: "cron", label: value.trigger.cron }
     : { kind: "webhook", label: typeof value.trigger.webhook === "string" ? value.trigger.webhook : JSON.stringify(value.trigger.webhook ?? {}) },
   updatedAt: date(value.updated_at_ms), nextRunAt: value.next_fire_at_ms == null ? undefined : date(value.next_fire_at_ms),
+  diagnostic: value.diagnostic ?? undefined,
 });
 const runView = (value: RuntimeRun, nodes: RuntimeNode[] = [], state: RuntimeState[] = []): WorkflowExecution => ({
   id: value.id, workflowName: value.metadata?.workflow ?? "", status: value.state, trigger: "Manual / automation",

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { WorkflowAutomation } from "../src/web-ui/workflow-api.js";
-import { automationUpdate, shouldRestoreSessionLink } from "../src/web-ui/workflow-policy.js";
+import { automationUpdate, scheduleFailure, shouldRestoreSessionLink } from "../src/web-ui/workflow-policy.js";
 
 const automation = (enabled: boolean, kind: "cron" | "webhook" | "event", nextRunAt?: string): WorkflowAutomation => ({
   id: "automation", workflowName: "mixed", revision: 17, enabled,
@@ -30,7 +30,14 @@ describe("workflow UI decisions", () => {
     expect(automationUpdate(invalid, "enableSchedule")).toEqual({ enabled: true, expectedRevision: 17 });
   });
 
-  it.each([["chat", true], ["statistics", true], ["settings", true], ["machines", true], ["workflows", false]] as const)("decides session restoration on %s", (page, expected) => {
+  it("reports a rejected cron without treating a valid schedule or webhook as a failure", () => {
+    expect(scheduleFailure({ ...automation(true, "cron"), diagnostic: "invalid cron" }, true)).toBe("invalid cron");
+    expect(scheduleFailure(automation(true, "cron", "2026-12-12T10:00:00.000Z"), true)).toBeUndefined();
+    expect(scheduleFailure({ ...automation(true, "webhook"), diagnostic: "invalid cron" }, true)).toBeUndefined();
+    expect(scheduleFailure({ ...automation(true, "cron"), diagnostic: "invalid cron" }, false)).toBeUndefined();
+  });
+
+  it.each([["chat", true], ["jobs", false], ["statistics", false], ["settings", false], ["machines", false], ["workflows", false]] as const)("decides session restoration on %s", (page, expected) => {
     expect(shouldRestoreSessionLink(page)).toBe(expected);
   });
 });
