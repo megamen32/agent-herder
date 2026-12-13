@@ -57,8 +57,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut failures = Vec::new();
     while let Some(entry) = fields.next().filter(|v| !v.is_empty()) {
         let mut parts = entry.splitn(3, |&b| b == b'\t');
-        let added = parts.next().ok_or("invalid numstat")?;
-        let deleted = parts.next().ok_or("invalid numstat")?;
+        parts.next().ok_or("invalid numstat")?;
+        parts.next().ok_or("invalid numstat")?;
         let path = parts.next().ok_or("invalid numstat")?;
         let (old, new, renamed) = if path.is_empty() {
             (
@@ -75,10 +75,6 @@ fn run() -> Result<(), Box<dyn Error>> {
             .iter()
             .any(|p| matches(p.as_bytes(), new.as_bytes()))
         {
-            continue;
-        }
-        // Binary files have no meaningful line count.
-        if added == b"-" || deleted == b"-" {
             continue;
         }
         let old_exists = Command::new("git")
