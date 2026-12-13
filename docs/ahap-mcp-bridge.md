@@ -4,7 +4,10 @@
 It does not connect to the herder service. Build with
 `cargo build --manifest-path crates/herder/Cargo.toml --bin herder_ahap_mcp`.
 
-Create a private JSON configuration file (adapter environments may contain secrets):
+For the [portable AHAP schemas](external-adapter-protocol.md#portable-dto-schemas),
+run `herder_ahap_mcp --contract`. This needs no config and starts no adapters.
+
+For normal operation create a private JSON configuration file (adapter environments may contain secrets):
 
 ```json
 {"adapters":[{"instance_id":"local","harness":"example","executable":"/absolute/path/to/adapter","args":[],"cwd":"/absolute/path","env":{}}]}

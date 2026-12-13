@@ -76,6 +76,10 @@ pub trait BoundedNativeHandoff {
         false
     }
 
+    fn attachment_refusal_reason(&self) -> Option<&'static str> {
+        (!self.supports_attachments()).then_some("adapter_does_not_support_attachments")
+    }
+
     fn requires_attachment_caption(&self) -> bool {
         false
     }
@@ -105,8 +109,8 @@ pub trait BoundedNativeHandoff {
         if payload.attachments().is_empty() {
             return Ok(());
         }
-        if !self.supports_attachments() {
-            return Err(GateError::AttachmentsUnsupported);
+        if let Some(reason) = self.attachment_refusal_reason() {
+            return Err(GateError::AttachmentsUnsupported(reason));
         }
         if self.requires_attachment_caption()
             && !crate::domain::attachment::has_browser_caption(payload.text)
@@ -139,6 +143,10 @@ pub trait BoundedNativeHandoff {
         self.submit_bounded(plan, payload.text, key)
     }
 }
+
+#[cfg(test)]
+#[path = "scoped_stop/attachment_handoff_tests.rs"]
+mod attachment_handoff_tests;
 
 /// An exact, bounded interrupt for the known native turn. Failure, including a
 /// timeout or lost reply, is UNKNOWN and never confirms cancellation.
@@ -263,7 +271,7 @@ pub enum GateError {
     Busy,
     Invalid,
     InvalidAttachments(&'static str),
-    AttachmentsUnsupported,
+    AttachmentsUnsupported(&'static str),
     SettingsUnsupported,
     IdempotencyConflict,
     Store,
@@ -776,7 +784,6 @@ impl ScopedAuthority {
             None,
         )
     }
-
     pub fn prepare_with_sender<'a>(
         &self,
         identity: &ConnectionIdentity,
@@ -817,7 +824,6 @@ impl ScopedAuthority {
             PrepareResult::Conflict { .. } => Err(GateError::Invalid),
         }
     }
-
     /// Claim and stop are serialized by SQLite; handoff takes the OS gate and
     /// rechecks every scope again after claim. The target comes from Writer.
     pub fn claim(
@@ -832,7 +838,6 @@ impl ScopedAuthority {
     ) -> Result<bool, GateError> {
         self.claim_with_sender(identity, grants, b, generation, plan, message, now, None)
     }
-
     pub fn claim_with_sender<'a>(
         &self,
         identity: &ConnectionIdentity,
@@ -877,7 +882,6 @@ impl ScopedAuthority {
             identity, grants, b, generation, plan, message, now, None, control,
         )
     }
-
     pub fn handoff_with_sender<'a, C: BoundedNativeHandoff>(
         &self,
         identity: &ConnectionIdentity,
@@ -1032,7 +1036,9 @@ impl ScopedAuthority {
                 return Err(GateError::Store);
             }
             tx.commit().map_err(|_| GateError::Store)?;
-            return Ok(DurableDispatch::DefinitelyNotSent);
+            return Ok(DurableDispatch::DefinitelyNotSent(
+                crate::error::safe_refusal_reason(reason),
+            ));
         }
         if let Err(SubmitError::BrowserOutcomeUnknown(diagnostic)) = &outcome {
             let raw = serde_json::json!({"browser_diagnostic": diagnostic}).to_string();
@@ -1123,7 +1129,6 @@ impl ScopedAuthority {
             StopDisposition::HeldBeforeHandoff
         })
     }
-
     /// Session-specific stop followed by an exact interrupt only when the
     /// authoritative store has the original bound native receipt. A missing
     /// receipt or lost interrupt reply is UNKNOWN and never a resend signal.
@@ -1213,7 +1218,6 @@ impl ScopedAuthority {
         writer.connection().execute("UPDATE humanstop_interrupts SET state=?2,updated_at=?3 WHERE intent_id=?1 AND state='dispatching'",params![b.intent_id,state,now]).map_err(|_|GateError::Store)?;
         Ok(disposition)
     }
-
     /// Find the exact durable native receipt to interrupt for one session.
     /// Prefer a matching request key when a caller supplies one, then use the
     /// newest stored receipt. Invalid or missing receipts are skipped and never
@@ -1267,7 +1271,6 @@ impl ScopedAuthority {
         Ok(None)
     }
 }
-
 fn authorize_session(
     identity: &ConnectionIdentity,
     grants: &[Grant],
@@ -1284,7 +1287,6 @@ fn authorize_session(
         )
         .map_err(|_| GateError::Invalid)
 }
-
 fn scope_allowed(
     c: &rusqlite::Connection,
     b: &ReceiptBinding<'_>,
@@ -1297,7 +1299,6 @@ fn scope_allowed(
             && !scope_unsettled(c, b)?,
     )
 }
-
 fn scope_unsettled(c: &rusqlite::Connection, b: &ReceiptBinding<'_>) -> Result<bool, GateError> {
     c.query_row("SELECT EXISTS(SELECT 1 FROM intents i LEFT JOIN humanstop_dispatches d ON d.intent_id=i.intent_id WHERE i.target=?1 AND (i.state='unknown' OR d.phase='handing_off' OR (d.phase='claimed' AND i.intent_id<>?2)))",params![b.target_ref,b.intent_id],|r|r.get(0)).map_err(|_|GateError::Store)
 }
@@ -1318,5 +1319,4 @@ fn scope_held(c: &rusqlite::Connection, b: &ReceiptBinding<'_>) -> Result<bool, 
     }
     c.query_row("SELECT EXISTS(SELECT 1 FROM humanstop_scopes s JOIN humanstop_holds h ON h.scope_ref=s.scope_ref WHERE s.session_ref=?1 AND h.released_at IS NULL) OR EXISTS(SELECT 1 FROM holds h WHERE h.released_at IS NULL AND (h.session_ref=?1 OR h.session_ref IN (SELECT scope_ref FROM humanstop_scopes WHERE session_ref=?1)))",[b.target_ref],|r|r.get(0)).map_err(|_|GateError::Store)
 }
-
 mod codex_settings;
