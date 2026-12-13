@@ -8,6 +8,7 @@ pub mod adapters {
     pub mod browser;
     pub mod cdp;
     pub mod claude;
+    pub mod qoder;
     pub mod qoder_port;
     pub mod codex {
         pub mod connection;

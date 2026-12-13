@@ -1,124 +1,138 @@
+use super::{ahap_contract::Params, qoder::QoderReader};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+mod runtime;
+pub use runtime::serve;
 #[cfg(test)]
 mod tests;
-// Qoder's partial AHAP profile. The existing runtime remains the default.
-use serde_json::{Value, json};
 
-pub fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+type Sessions = HashMap<String, (Value, Vec<Value>)>;
+enum Plan<'a> {
+    Unavailable,
+    Reply(Value),
+    Set(&'a str),
+    Stop,
+    Run(Vec<&'a str>, u64, bool),
 }
-
-pub fn stop_owned(owned: bool, id: &str) -> Option<String> {
-    (!owned).then(|| format!("No owned Qoder process found for session '{id}'"))
-}
-
-pub fn resume_args(prefix: &[String], id: &str, message: &str, model: Option<&str>) -> Vec<String> {
-    let mut args = prefix.to_vec();
-    args.extend(["-p", message, "--resume", id, "--output-format", "json"].map(str::to_owned));
-    if let Some(model) = model.filter(|m| !m.is_empty()) {
-        args.extend(["--model".to_owned(), model.to_owned()]);
+fn plan<'a>(
+    method: &str,
+    p: &'a Params,
+    rows: &mut Sessions,
+    model: Option<&'a str>,
+    busy: bool,
+    count: usize,
+) -> Plan<'a> {
+    use Plan::*;
+    let id = p.id.as_deref().unwrap_or_default();
+    let opts = p.options.as_ref().unwrap_or(&Value::Null);
+    match method {
+        "init" | "listModels" if busy || count >= 4 => Unavailable,
+        "init" => Run(vec!["--version"], 10, false),
+        "listModels" => Run(vec!["--list-models"], 3, false),
+        "listSessions" => {
+            let mut list: Vec<_> = rows
+                .values_mut()
+                .map(|r| r.0.take())
+                .filter(|r| opts["cwd"].is_null() || opts["cwd"] == r["cwd"])
+                .collect();
+            list.sort_by(|a, b| b["lastActivity"].as_str().cmp(&a["lastActivity"].as_str()));
+            Reply(Value::Array(list))
+        }
+        "stopSession" if busy => Stop,
+        "stopSession" => Reply(control(Some("No owned Qoder process"))),
+        "getSession" => Reply(rows.remove(id).map_or(Value::Null, |x| x.0)),
+        "getSessionMessages" => Reply(rows.remove(id).map_or(Value::Null, |(_, mut msgs)| {
+            let n = p.limit.unwrap_or(u32::MAX) as usize;
+            Value::Array(msgs.split_off(msgs.len().saturating_sub(n)))
+        })),
+        _ if !rows.contains_key(id) => Reply(control(Some("Qoder session not found"))),
+        "resumeSession" => Reply(control(None)),
+        "changeModel" => Set(p.model.as_deref().unwrap()),
+        "sendMessage" => match resume_args(id, opts, model, busy, count) {
+            Ok(args) => Run(args, 300, opts["queue"] == true),
+            Err(e) => Reply(control(Some(e))),
+        },
+        _ => Unavailable,
     }
-    args
 }
 
-pub fn models(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in raw.lines().map(str::trim) {
-        if line
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-            && line
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "_./:+@-".contains(c))
-            && !line.eq_ignore_ascii_case("model")
-            && !line.eq_ignore_ascii_case("models")
-            && !out.iter().any(|v| v == line)
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+fn models(raw: &str) -> Vec<&str> {
+    let mut out = vec![];
+    for s in raw.lines().map(str::trim) {
+        if s.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || "_./:+@-".contains(c))
+            && !matches!(s.to_ascii_lowercase().as_str(), "model" | "models")
+            && !out.contains(&s)
         {
-            out.push(line.to_owned());
+            out.push(s)
         }
     }
     out
 }
-
-pub fn project_session(
+fn resume_args<'a>(
+    id: &'a str,
+    opts: &'a Value,
+    model: Option<&'a str>,
+    busy: bool,
+    count: usize,
+) -> Result<Vec<&'a str>, &'static str> {
+    if busy || count >= 4 {
+        return Err("Qoder busy");
+    }
+    if opts.as_object().unwrap().keys().any(|k| !matches!(k.as_str(), "message" | "queue" | "inputId" | "origin"))
+    {
+        return Err("Unsupported Qoder options");
+    }
+    let message = opts["message"].as_str().ok_or("Missing message")?;
+    let mut args = vec!["-p", message, "--resume", id, "--output-format", "json"];
+    if let Some(m) = model.filter(|s| !s.is_empty()) {
+        args.extend(["--model", m])
+    }
+    Ok(args)
+}
+fn control(error: Option<&str>) -> Value {
+    match error {
+        Some(e) => json!({"ok":false,"error":e}),
+        None => json!({"ok":true}),
+    }
+}
+fn project_session(
     id: &str,
     text: &str,
     cwd: &str,
     mtime: &str,
     host: &str,
     running: bool,
-) -> Value {
-    let mut title = "Untitled Qoder session".to_owned();
-    let mut cwd = cwd.to_owned();
-    let mut activity = mtime.to_owned();
-    let mut model = None;
-    let mut count = 0;
-    let mut human = String::new();
-    let mut assistant = String::new();
-    for row in text
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-    {
-        let msg = &row["message"];
-        let role = msg["role"]
-            .as_str()
-            .or_else(|| row["type"].as_str())
-            .unwrap_or("");
-        let content = match &msg["content"] {
-            Value::String(s) => s.clone(),
-            Value::Array(parts) => parts
-                .iter()
-                .filter(|p| p["type"] == "text")
-                .filter_map(|p| p["text"].as_str())
-                .collect::<Vec<_>>()
-                .join(" ")
-                .trim()
-                .to_owned(),
-            _ => String::new(),
+) -> Option<(Value, Vec<Value>)> {
+    let status = if running { "running" } else { "stopped" };
+    let mut info = json!({"id":id,"harness":"qoder","status":status,"title":"Untitled Qoder session","cwd":cwd,"hostId":host,"lastActivity":mtime,"needsPermission":false});
+    let mut messages = vec![];
+    for (i, line) in text.lines().enumerate() {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            continue;
         };
-        if role == "user" || row["type"] == "user" {
-            count += 1;
-            if !content.is_empty() {
-                if title == "Untitled Qoder session" {
-                    title = content.chars().take(120).collect();
-                }
-                human = content;
-            }
-        } else if role == "assistant" || row["type"] == "assistant" {
-            count += 1;
-            if !content.is_empty() {
-                assistant = content;
+        for (key, value) in [
+            ("cwd", &row["cwd"]),
+            ("lastActivity", &row["timestamp"]),
+            ("model", &row["model"]),
+            ("model", &row["message"]["model"]),
+        ] {
+            if value.is_string() {
+                info[key] = value.clone()
             }
         }
-        if let Some(s) = row["cwd"].as_str() {
-            cwd = s.to_owned();
-        }
-        if let Some(s) = msg["model"].as_str().or_else(|| row["model"].as_str()) {
-            model = Some(s.to_owned());
-        }
-        if let Some(s) = row["timestamp"].as_str() {
-            activity = s.to_owned();
+        if let Some(msg) = QoderReader::message(&row, id, i) {
+            messages.push(msg)
         }
     }
-    let last: String = if assistant.is_empty() {
-        human
-    } else {
-        assistant
+    let last = messages.iter().rev().find(|m| m["role"] == "assistant").or(messages.last())?;
+    if let Some(first) = messages.iter().find(|m| m["role"] == "user") {
+        info["title"] = json!(first["text"].as_str()?.chars().take(120).collect::<String>());
     }
-    .chars()
-    .take(300)
-    .collect();
-    let mut result = json!({"id":id,"harness":"qoder","status":if running {"running"} else {"stopped"},"title":title,"cwd":cwd,"hostId":host,"lastActivity":activity,"needsPermission":false,"messageCount":count});
-    if let Some(model) = model {
-        result["model"] = model.into();
-    }
-    if !last.is_empty() {
-        result["lastMessage"] = last.into();
-    }
-    result
+    info["messageCount"] = messages.len().into();
+    info["lastMessage"] = json!(last["text"].as_str()?.chars().take(300).collect::<String>());
+    Some((info, messages))
 }
-
-pub mod runtime;
