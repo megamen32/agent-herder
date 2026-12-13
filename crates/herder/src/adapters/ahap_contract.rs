@@ -1,6 +1,36 @@
 //! Wire contract shared by AHAP adapters and the MCP bridge.
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+mod wire;
+pub use wire::*;
+
+// Describe what senders emit, not the wider set tolerated by Serde readers.
+fn schema<T: JsonSchema>() -> Value {
+    let generator = schemars::generate::SchemaSettings::draft2020_12()
+        .for_serialize()
+        .into_generator();
+    serde_json::json!(generator.into_root_schema_for::<T>())
+}
+
+/// Each schema is a separate JSON Schema resource; resolve its refs locally.
+pub fn contract_document() -> Value {
+    use serde_json::json;
+    let methods: Object = METHODS.iter().map(|m| {
+        let effect = match m.effect {
+            Effect::Read => "read", Effect::Connection => "local", Effect::Mutation => "once",
+        };
+        (m.name.to_owned(), json!({"tool":m.tool,"required":m.requirement==Requirement::Required,
+            "effect":effect,"retryable":may_retry(m.name),"params":m.params_schema(),"result":m.result_schema()}))
+    }).collect();
+    json!({"ahapVersion":Version::V01,"methods":methods,
+        "initialize":{"params":schema::<InitializeParams>(),"result":schema::<InitializeResult>()},
+        "shutdown":{"params":schema::<Empty>(),"result":schema::<()>()},
+        "event":schema::<HarnessEvent>(),"error":schema::<RpcError>(),
+        "errorCodes":{"parse":error_code::PARSE,"invalidRequest":error_code::INVALID_REQUEST,
+            "unsupported":error_code::METHOD_NOT_FOUND,"invalidParams":error_code::INVALID_PARAMS,
+            "internal":error_code::INTERNAL,"adapter":error_code::ADAPTER,"frameTooLarge":error_code::FRAME_TOO_LARGE}})
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Requirement {
@@ -23,429 +53,385 @@ pub struct MethodSpec {
     pub result: &'static str,
 }
 macro_rules! methods {
-    ($(($name:literal,$tool:literal,$req:ident,$effect:ident,$params:literal,$result:literal)),* $(,)?) => {
+    ($(($name:literal,$tool:literal,$req:ident,$effect:ident,$params:ty,$result:ty)),* $(,)?) => {
         pub const METHODS: &[MethodSpec] = &[$(MethodSpec { name: $name, tool: $tool,
-            requirement: Requirement::$req, effect: Effect::$effect, params: $params, result: $result }),*];
+            requirement: Requirement::$req, effect: Effect::$effect, params: stringify!($params), result: stringify!($result) }),*];
+        impl MethodSpec {
+            pub fn params_schema(&self) -> Value {
+                match self.name { $($name => schema::<$params>(),)* _ => Value::Bool(false) }
+            }
+            pub fn result_schema(&self) -> Value {
+                match self.name { $($name => schema::<$result>(),)* _ => Value::Bool(false) }
+            }
+        }
     };
 }
 methods![
-    ("init", "ahap_init", Required, Connection, "{}", "null"),
-    ("isReady", "ahap_is_ready", Optional, Read, "{}", "boolean"),
+    ("init", "ahap_init", Required, Connection, Empty, ()),
+    ("isReady", "ahap_is_ready", Optional, Read, Empty, bool),
     (
         "getExecutionProfile",
         "ahap_get_execution_profile",
         Optional,
         Read,
-        "{}",
-        "Record<string,string>"
+        Empty, Profile
     ),
     (
         "readCompletionState",
         "ahap_read_completion_state",
         Optional,
         Read,
-        "{id}",
-        "CodexTurnState|null"
+        Id, Option<CodexTurnState>
     ),
     (
         "validateTurnModel",
         "ahap_validate_turn_model",
         Optional,
         Read,
-        "{model}",
-        "null"
+        Model, ()
     ),
     (
         "listSessions",
         "ahap_list_sessions",
         Required,
         Read,
-        "{options?}",
-        "AgentSession[]"
+        ListSessions, Vec<AgentSession>
     ),
     (
         "listActiveSessions",
         "ahap_list_active_sessions",
         Optional,
         Read,
-        "{}",
-        "AgentSession[]"
+        Empty, Vec<AgentSession>
     ),
     (
         "getSessionSnapshotReceipt",
         "ahap_get_session_snapshot_receipt",
         Optional,
         Read,
-        "{}",
-        "SessionSnapshotReceipt"
+        Empty, SessionSnapshotReceipt
     ),
     (
         "findNamedSessions",
         "ahap_find_named_sessions",
         Optional,
         Read,
-        "{name,cwd}",
-        "AgentSession[]"
+        FindNamed, Vec<AgentSession>
     ),
     (
         "getSession",
         "ahap_get_session",
         Required,
         Read,
-        "{id,options?}",
-        "AgentSession|null"
+        GetSession, Option<AgentSession>
     ),
     (
         "getNativeWorkspaceDirectory",
         "ahap_get_native_workspace_directory",
         Optional,
         Read,
-        "{id}",
-        "NativeWorkspaceDirectory|null"
+        Id, Option<NativeWorkspaceDirectory>
     ),
     (
         "getParent",
         "ahap_get_parent",
         Optional,
         Read,
-        "{id}",
-        "AgentSession|null"
+        Id, Option<AgentSession>
     ),
     (
         "listChildren",
         "ahap_list_children",
         Optional,
         Read,
-        "{id}",
-        "AgentSession[]"
+        Id, Vec<AgentSession>
     ),
     (
         "getCoordinationActiveTurnId",
         "ahap_get_coordination_active_turn_id",
         Optional,
         Read,
-        "{id}",
-        "string|null"
+        Id, Option<String>
     ),
     (
         "getCoordinationMessageAdmission",
         "ahap_get_coordination_message_admission",
         Optional,
         Read,
-        "{id,inputId}",
-        "MessageAdmissionResult"
+        CoordinationAdmission, MessageAdmissionResult
     ),
     (
         "getMessageAdmission",
         "ahap_get_message_admission",
         Optional,
         Read,
-        "{id,inputId,cwd?}",
-        "MessageAdmissionResult"
+        Admission, MessageAdmissionResult
     ),
     (
         "getPermissionState",
         "ahap_get_permission_state",
         Optional,
         Read,
-        "{id}",
-        "HarnessPermissionState|null"
+        Id, Option<HarnessPermissionState>
     ),
     (
         "getSessionSettings",
         "ahap_get_session_settings",
         Optional,
         Read,
-        "{id}",
-        "NativeSessionSettings"
+        Id, NativeSessionSettings
     ),
     (
         "getServiceTier",
         "ahap_get_service_tier",
         Optional,
         Read,
-        "{id}",
-        "SessionServiceTierState"
+        Id, SessionServiceTierState
     ),
     (
         "getTranscript",
         "ahap_get_transcript",
         Optional,
         Read,
-        "{id}",
-        "string|null"
+        Id, Option<String>
     ),
     (
         "getRawTranscript",
         "ahap_get_raw_transcript",
         Optional,
         Read,
-        "{id}",
-        "RawTranscriptExport|null"
+        Id, Option<RawTranscriptExport>
     ),
     (
         "getCodexHistoryPage",
         "ahap_get_codex_history_page",
         Optional,
         Read,
-        "{id,limit,cursor?}",
-        "CodexHistoryPage|null"
+        History, Option<CodexHistoryPage>
     ),
     (
         "getSessionMessages",
         "ahap_get_messages",
         Optional,
         Read,
-        "{id,limit?}",
-        "SessionMessageView[]|null"
+        Messages, Option<Vec<SessionMessageView>>
     ),
     (
         "getSessionMessagesPage",
         "ahap_get_session_messages_page",
         Optional,
         Read,
-        "{id,limit?}",
-        "SessionMessageHistoryPage|null"
+        MessagePage, Option<SessionMessageHistoryPage>
     ),
     (
         "getFirstUserMessage",
         "ahap_get_first_user_message",
         Optional,
         Read,
-        "{id}",
-        "SessionMessageView|null"
+        Id, Option<SessionMessageView>
     ),
     (
         "getNativeMessageLinkage",
         "ahap_get_native_message_linkage",
         Optional,
         Read,
-        "{id}",
-        "NativeMessageLinkage|null"
+        Id, Option<NativeMessageLinkage>
     ),
     (
         "readModelCatalog",
         "ahap_read_model_catalog",
         Optional,
         Read,
-        "{forceRefresh?}",
-        "ModelObservation"
+        Catalog, ModelObservation
     ),
     (
         "listModels",
         "ahap_list_models",
         Optional,
         Read,
-        "{}",
-        "string[]"
+        Empty, Vec<String>
     ),
     (
         "invalidateHistory",
         "ahap_invalidate_history",
         Optional,
         Mutation,
-        "{id}",
-        "null"
+        Id, ()
     ),
     (
         "createSession",
         "ahap_create_session",
         Optional,
         Mutation,
-        "{options}",
-        "AgentSession"
+        Create, AgentSession
     ),
     (
         "renameSession",
         "ahap_rename_session",
         Optional,
         Mutation,
-        "{id,options}",
-        "SessionRenameOutcome"
+        Rename, SessionRenameOutcome
     ),
     (
         "sendMessage",
         "ahap_send_message",
         Required,
         Mutation,
-        "{id,options}",
-        "SendMessageResult"
+        Send, SendMessageResult
     ),
     (
         "sendActiveMessage",
         "ahap_send_active_message",
         Optional,
         Mutation,
-        "{id,options}",
-        "ControlResult"
+        Active, ControlResult
     ),
     (
         "stopSession",
         "ahap_stop_session",
         Required,
         Mutation,
-        "{id,inputId?}",
-        "ControlResult"
+        Stop, ControlResult
     ),
     (
         "cancelTurn",
         "ahap_cancel_turn",
         Optional,
         Mutation,
-        "{id,inputId?}",
-        "ControlResult"
+        Cancel, CancelResult
     ),
     (
         "stopTurn",
         "ahap_stop_turn",
         Optional,
         Mutation,
-        "{id}",
-        "ControlResult"
+        Id, ControlResult
     ),
     (
         "detach",
         "ahap_detach",
         Optional,
         Mutation,
-        "{id}",
-        "ControlResult"
+        Id, ControlResult
     ),
     (
         "terminate",
         "ahap_terminate",
         Optional,
         Mutation,
-        "{id}",
-        "ControlResult"
+        Id, ControlResult
     ),
     (
         "archiveSession",
         "ahap_archive_session",
         Optional,
         Mutation,
-        "{id}",
-        "ControlResult"
+        Id, ControlResult
     ),
     (
         "unarchiveSession",
         "ahap_unarchive_session",
         Optional,
         Mutation,
-        "{id}",
-        "ControlResult"
+        Id, ControlResult
     ),
     (
         "compactSession",
         "ahap_compact_session",
         Optional,
         Mutation,
-        "{id,options}",
-        "ControlResult"
+        Compact, ControlResult
     ),
     (
         "recover",
         "ahap_recover",
         Optional,
         Mutation,
-        "{id,message?}",
-        "ControlResult"
+        Recover, ControlResult
     ),
     (
         "forkSession",
         "ahap_fork_session",
         Optional,
         Mutation,
-        "{id,message?}",
-        "ControlResult"
+        Recover, ControlResult
     ),
     (
         "resumeSession",
         "ahap_resume_session",
         Optional,
         Mutation,
-        "{id}",
-        "ResumeResult"
+        Id, ResumeResult
     ),
     (
         "respondPermission",
         "ahap_respond_permission",
         Required,
         Mutation,
-        "{id,permissionId,response,remember?}",
-        "ControlResult"
+        RespondPermission, ControlResult
     ),
     (
         "setPermissions",
         "ahap_set_permissions",
         Required,
         Mutation,
-        "{id,options}",
-        "ControlResult"
+        SetPermissions, ControlResult
     ),
     (
         "setServiceTier",
         "ahap_set_service_tier",
         Optional,
         Mutation,
-        "{id,tier}",
-        "SessionServiceTierResult"
+        SetTier, SessionServiceTierResult
     ),
     (
         "changeModel",
         "ahap_change_model",
         Optional,
         Mutation,
-        "{id,model}",
-        "ControlResult"
+        ChangeModel, ControlResult
     ),
     (
         "setSessionPinned",
         "ahap_set_session_pinned",
         Optional,
         Mutation,
-        "{id,pinned}",
-        "ControlResult"
+        Pin, ControlResult
     ),
     (
         "subscribeEvents",
         "ahap_subscribe_events",
         Optional,
         Connection,
-        "{}",
-        "null"
+        Empty, ()
     ),
     (
         "pollEvents",
         "ahap_poll_events",
         Optional,
         Mutation,
-        "{}",
-        "EventBatch"
+        Empty, EventBatch
     ),
     (
         "listProjects",
         "ahap_list_projects",
         Optional,
         Read,
-        "{}",
-        "Project[]"
+        Empty, Vec<Project>
     ),
     (
         "createSessionWithOptions",
         "ahap_create_session_with_options",
         Optional,
         Mutation,
-        "{options}",
-        "AgentSession"
+        Create, AgentSession
     ),
     (
         "getQueuedContinuationState",
         "ahap_get_queued_continuation_state",
         Optional,
         Read,
-        "{id}",
-        "AgentSession|null"
+        Id, Option<AgentSession>
     ),
 ];
 
@@ -465,7 +451,7 @@ pub fn may_retry(name: &str) -> bool {
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum EventKind {
     #[serde(rename = "session.created")]
     SessionCreated,
@@ -492,7 +478,7 @@ pub enum EventKind {
     #[serde(rename = "process.disconnected")]
     ProcessDisconnected,
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessEvent {
     pub kind: EventKind,
@@ -504,24 +490,24 @@ pub struct HarnessEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
+    pub status: Option<AgentStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub completion_state: Option<Value>,
+    pub completion_state: Option<CodexTurnState>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<Value>,
+    pub data: Option<Object>,
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EventBatch {
     pub events: Vec<HarnessEvent>,
     pub dropped: u64,
 }
 
-/// Standard outer wire parameters. `options` contains the named DTO from the
-/// method table; absent optional fields are omitted rather than serialized null.
+/// Legacy untyped bag for callers migrating to the per-method DTOs.
+/// Do not use this permissive type to validate requests.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Params {
@@ -558,86 +544,18 @@ pub struct Params {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Value>,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum PermissionResponse {
     Allow,
     Deny,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ServiceTier {
     Normal,
     Fast,
 }
 
-/// Common control reply; additional provider receipts are preserved verbatim.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ControlResult {
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(flatten)]
-    pub extra: std::collections::BTreeMap<String, Value>,
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashSet;
-    #[test]
-    fn table_matches_spec_and_is_unique() {
-        let doc = include_str!("../../../../docs/external-adapter-protocol.md");
-        let table = doc
-            .split("## Methods (HarnessAdapter)")
-            .nth(1)
-            .unwrap()
-            .split("## Events")
-            .next()
-            .unwrap();
-        let names: HashSet<_> = table
-            .lines()
-            .filter_map(|l| l.strip_prefix("| `")?.split('`').next())
-            .collect();
-        assert_eq!(names.len(), METHODS.len());
-        assert_eq!(
-            METHODS.iter().map(|m| m.name).collect::<HashSet<_>>(),
-            names
-        );
-        assert_eq!(
-            METHODS.iter().map(|m| m.tool).collect::<HashSet<_>>().len(),
-            METHODS.len()
-        );
-        for m in METHODS {
-            assert_eq!(by_name(m.name), Some(m));
-            assert_eq!(by_tool(m.tool), Some(m));
-            assert_eq!(may_retry(m.name), m.effect == Effect::Read);
-        }
-        assert!(!may_retry("unknown"));
-    }
-    #[test]
-    fn event_roundtrip() {
-        let value = serde_json::json!({"kind":"permission.requested","harness":"codex","sessionId":"s","permissionId":"p"});
-        let parsed: HarnessEvent = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(parsed.kind, EventKind::PermissionRequested);
-        assert_eq!(serde_json::to_value(parsed).unwrap(), value);
-        assert!(
-            serde_json::from_value::<HarnessEvent>(
-                serde_json::json!({"kind":"bad","harness":"codex"})
-            )
-            .is_err()
-        );
-    }
-    #[test]
-    fn params_and_results_roundtrip() {
-        let wire =
-            serde_json::json!({"id":"s","permissionId":"p","response":"allow","remember":false});
-        let params: Params = serde_json::from_value(wire.clone()).unwrap();
-        assert_eq!(serde_json::to_value(params).unwrap(), wire);
-        assert!(serde_json::from_value::<Params>(serde_json::json!({"response":"maybe"})).is_err());
-        let wire = serde_json::json!({"ok":false,"nonRetryable":true});
-        let result: ControlResult = serde_json::from_value(wire.clone()).unwrap();
-        assert_eq!(serde_json::to_value(result).unwrap(), wire);
-    }
-}
+mod tests;
