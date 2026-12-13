@@ -33,5 +33,4 @@ tempfile = "3"
 [[bin]]
 name = "http-test-peer"
 path = "tests/fixtures/peer.rs"
-test = false
 bench = false

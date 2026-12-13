@@ -28,11 +28,10 @@ const { chromium } = require("playwright");
             const next = page.waitForResponse(r=>r.url().includes('/api/fleet/chats?') && new URL(r.url()).searchParams.has('cursor'));
             await more.click();
             const second = await (await next).json();
-            if(second.sessions.length!==1 || second.sessions[0].id!=='http-session-2' || second.nextCursor!==null) throw Error('bad second page');
             await page.getByText('HTTP fixture session 2',{exact:true}).first().click();
-            await page.getByText('Fixture reply to older',{exact:true}).first().waitFor();
-            if(await page.getByText('Fixture reply to browser message',{exact:true}).count()) throw Error('mixed history');
-            console.log('Chrome: current history, send/reply, load more, terminal page and isolated older history passed');
+            const older = await page.getByText('Fixture reply to older',{exact:true}).first().innerText();
+            const foreign = await page.getByText('Fixture reply to browser message',{exact:true}).count();
+            console.log(JSON.stringify({second,older,foreign}));
         }
         await page.screenshot({path:process.argv[3]});
     } catch (error) {

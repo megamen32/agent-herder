@@ -103,6 +103,51 @@ fn timings(log: &str, windows: &[(String, u64, u64)]) -> Vec<(String, u64)> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    match env::args().nth(1).as_deref() {
+        Some("--check-browser") => {
+            let observed: Value = serde_json::from_reader(io::stdin())?;
+            check_terminal_page(&observed["second"]);
+            assert_eq!(observed["foreign"], 0, "mixed browser history");
+            assert_eq!(observed["older"], "Fixture reply to older");
+            println!("Chrome: terminal cursor page and isolated older history passed");
+            return Ok(());
+        }
+        Some("--check-http") => {
+            let observed: Value = serde_json::from_reader(io::stdin())?;
+            assert_ne!(observed["currentRef"], observed["olderRef"]);
+            let texts = |key: &str| {
+                observed[key]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| m["text"].as_str().unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let older = texts("older");
+            assert!(!older.contains(&"first"), "foreign session history");
+            assert_eq!(older, ["older", "Fixture reply to older"]);
+            assert_eq!(texts("current"), ["first", "Fixture reply to first"]);
+            assert_eq!(observed["native"]["sessions"].as_array().unwrap().len(), 2);
+            for key in ["recent", "first"] {
+                assert_eq!(observed[key]["sessions"].as_array().unwrap().len(), 1);
+                assert_eq!(observed[key]["sessions"][0]["id"], "http-session");
+            }
+            assert_eq!(observed["recent"].get("nextCursor"), Some(&Value::Null));
+            assert!(!observed["first"]["nextCursor"].as_str().unwrap().is_empty());
+            check_terminal_page(&observed["second"]);
+            assert_eq!(observed["rows"]["total"], 2);
+            let mut ids = observed["rows"]["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["id"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            assert_eq!(ids, ["http-session", "http-session-2"]);
+            return Ok(());
+        }
+        _ => {}
+    }
     if env::args().nth(1).as_deref() == Some("--timings") {
         let windows: Vec<(String, u64, u64)> = serde_json::from_str(&env::args().nth(2).unwrap())?;
         let log = io::read_to_string(io::stdin())?;
@@ -132,4 +177,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         io::stdout().flush()?;
     }
     Ok(())
+}
+
+fn check_terminal_page(page: &Value) {
+    assert_eq!(page["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(page["sessions"][0]["id"], "http-session-2");
+    assert_eq!(page.get("nextCursor"), Some(&Value::Null));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn histories_follow_the_requested_session() {
+        let mut sessions = vec![];
+        let mut call = |method: &str, params: Value| {
+            answer(
+                &mut sessions,
+                &json!({"method":method,"params":params}),
+                DateTime::UNIX_EPOCH,
+                &PathBuf::from("/fixture"),
+            )
+        };
+        let a = call("createSession", json!({}));
+        let b = call("createSession", json!({}));
+        for (session, text) in [(&b, "older"), (&a, "first")] {
+            call(
+                "sendMessage",
+                json!({"id":session["id"],"options":{"message":text,"inputId":text}}),
+            );
+        }
+        for (session, text) in [(&a, "first"), (&b, "older")] {
+            let history = call("getSessionMessages", json!({"id":session["id"]}));
+            assert_eq!(history.as_array().unwrap().len(), 2);
+            assert_eq!(history[0]["text"], text);
+            assert_eq!(history[1]["text"], format!("Fixture reply to {text}"));
+        }
+    }
+
+    #[test]
+    fn interleaved_completions_use_the_matching_start_window() {
+        let log = r#"herder_owner_admission {"event":"start","request":1,"started_at_ms":10}
+herder_owner_admission {"event":"start","request":2,"started_at_ms":20}
+herder_owner_admission {"event":"end","request":2,"elapsed_ms":3}
+herder_owner_admission {"event":"end","request":1,"elapsed_ms":17}
+herder_owner_admission {"event":"end","request":3,"elapsed_ms":4}"#;
+        assert_eq!(
+            timings(log, &[("a".into(), 5, 10), ("b".into(), 20, 25)]),
+            [("b".into(), 3), ("a".into(), 17)]
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn absent_cursor_is_not_a_terminal_page() {
+        check_terminal_page(&json!({"sessions":[{"id":"http-session-2"}]}));
+    }
 }

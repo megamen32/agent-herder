@@ -173,18 +173,13 @@ def serving():
         assert tool(base,"session_list",{})["sessions"] == []
         ref = tool(base, "session_create", create)["create"]["session_ref"]
         older_ref = tool(base, "session_create", {**create, "request_key": "http-create-old", "prompt": "older"})["create"]["session_ref"]
-        assert older_ref != ref, "synthetic sessions must have distinct identities"
         older_details = curl(base, "/api/sessions/chatgpt/http-session-2/details?limit=100", "older isolated history", 200)
-        assert all(m["text"] != "first" for m in older_details["messages"]), "foreign session history"
-        assert [m["text"] for m in older_details["messages"]] == ["older", "Fixture reply to older"]
         current = curl(base, "/api/sessions/chatgpt/http-session/details?limit=100", "current isolated history", 200)
-        assert [m["text"] for m in current["messages"]] == ["first", "Fixture reply to first"]
         start_wall = time.time_ns() // 1_000_000
         started = time.monotonic()
         listing = tool(base, "session_list", {})
         native_ms = round((time.monotonic() - started) * 1000, 1)
         measurement_windows.append(("native", start_wall, time.time_ns() // 1_000_000))
-        assert len(listing["sessions"]) == 2
         def chat_page(query):
             start_wall = time.time_ns() // 1_000_000
             started = time.monotonic()
@@ -192,20 +187,17 @@ def serving():
             measurement_windows.append((query, start_wall, time.time_ns() // 1_000_000))
             return page, round((time.monotonic() - started) * 1000, 1)
         recent, recent_ms = chat_page("scope=recent&limit=1")
-        assert [row["id"] for row in recent["sessions"]] == ["http-session"]
-        assert recent["nextCursor"] is None
         first, first_ms = chat_page("scope=all&sort=title&limit=1")
-        assert [row["id"] for row in first["sessions"]] == ["http-session"]
-        assert first["nextCursor"]
         second, second_ms = chat_page("scope=all&sort=title&limit=1&cursor=" + urllib.parse.quote(first["nextCursor"], safe=""))
-        assert [row["id"] for row in second["sessions"]] == ["http-session-2"]
-        assert second["nextCursor"] is None
         print(f"POPULATED_LIST_MS native={native_ms} recent_http={recent_ms} all_page1_http={first_ms} all_page2_http={second_ms}", flush=True)
         ctx = tool(base,"session_context",{"session_ref":ref})
         assert ctx["address"]["native_session_id"]=="http-session"
         tool(base, "deliver_message", {"session_ref":ref,"mode":"queue","message":"second","request_key":"http-send"})
         rows = curl(base,"/api/sessions?quick=1&status=idle&limit=2","panel list",200)
-        assert rows["total"] == 2 and {row["id"] for row in rows["sessions"]} == {"http-session", "http-session-2"}
+        subprocess.run([root/"peer", "--check-http"], input=json.dumps({
+            "currentRef": ref, "olderRef": older_ref, "older": older_details, "current": current,
+            "native": listing, "recent": recent, "first": first, "second": second, "rows": rows,
+        }), text=True, check=True)
         prefix = "/api/sessions/chatgpt/http-session/"
         sent = curl(base,prefix+"message","panel send",200,data={"message":"third","inputId":"panel-3","mode":"queue","humanRequested":True})
         assert sent["admitted"]
@@ -214,7 +206,8 @@ def serving():
         assert [m["text"] for m in details["messages"]]==["third","Fixture reply to third"]
         assert details["session"]["id"]=="http-session"
         if os.getenv("HX_HTTP_SCREENSHOT"):
-            subprocess.run(["node",str(Path(__file__).with_name("panel.cjs")),base,os.environ["HX_HTTP_SCREENSHOT"]],check=True)
+            observed = subprocess.check_output(["node",str(Path(__file__).with_name("panel.cjs")),base,os.environ["HX_HTTP_SCREENSHOT"]])
+            subprocess.run([root/"peer", "--check-browser"], input=observed, check=True)
         for action in ["resume","stop"]:
             tool(base,"session_"+action,{"session_ref":ref,"request_key":"http-"+action})
 
