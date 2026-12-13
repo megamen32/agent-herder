@@ -19,6 +19,7 @@ pub enum Phase {
     Stopping,
     Stopped,
     Starting,
+    Reading,
     Active,
     Failed,
 }
@@ -38,6 +39,12 @@ pub struct Journal {
 }
 
 pub enum Step {
+    FreshReader,
+    ReaderExited,
+    RejectedReaderExited,
+    ExactRead {
+        native: String,
+    },
     /// Native history has definitively excluded delivery, not merely timed out.
     ConfirmedAbsent {
         input: String,
@@ -112,11 +119,27 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
         return Err(denied());
     }
     match (current.phase, action) {
+        (Phase::Draining, Observe(FreshReader)) if current.generation == 0 && current.revision == 0 => {
+            next.phase = Phase::Stopped;
+        }
+        (Phase::Reading, Observe(ReaderExited)) => next.phase = Phase::Stopped,
+        (Phase::Starting, Observe(RejectedReaderExited)) => next.phase = Phase::Stopped,
         (
-            Phase::Active | Phase::Starting | Phase::Stopping | Phase::Draining | Phase::Failed,
+            Phase::Active
+            | Phase::Reading
+            | Phase::Starting
+            | Phase::Stopping
+            | Phase::Draining
+            | Phase::Failed,
             Lifecycle,
         ) => return Ok(current.clone()),
-        (Phase::Active | Phase::Failed | Phase::Starting, Observe(Drain)) => {
+        (Phase::Starting, Observe(ExactRead { native }))
+            if !native.trim().is_empty() && current.aliases.get(&native).is_none_or(|id| id == &native) =>
+        {
+            next.aliases.insert(native.clone(), native);
+            next.phase = Phase::Reading;
+        }
+        (Phase::Active | Phase::Reading | Phase::Failed | Phase::Starting, Observe(Drain)) => {
             next.phase = Phase::Draining
         }
         (
@@ -156,18 +179,10 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
         (Phase::Starting, Observe(Checked { .. } | Failed)) | (Phase::Active, Observe(Failed)) => {
             next.phase = Phase::Failed
         }
-        (
-            Phase::Active,
-            Observe(Bind {
-                native,
-                mut aliases,
-            }),
-        ) if !native.trim().is_empty() => {
+        (Phase::Active, Observe(Bind { native, mut aliases })) if !native.trim().is_empty() => {
             aliases.push(native.clone());
             for alias in aliases {
-                if alias.trim().is_empty()
-                    || next.aliases.get(&alias).is_some_and(|old| old != &native)
-                {
+                if alias.trim().is_empty() || next.aliases.get(&alias).is_some_and(|old| old != &native) {
                     return Err(denied());
                 }
                 next.aliases.insert(alias, native.clone());
@@ -317,11 +332,7 @@ impl Store {
         })
     }
 
-    pub fn event(
-        &self,
-        expected: &Journal,
-        deliver: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<()> {
+    pub fn event(&self, expected: &Journal, deliver: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         self.locked(|old| {
             decide(&old, expected, Action::Event)?;
             deliver()

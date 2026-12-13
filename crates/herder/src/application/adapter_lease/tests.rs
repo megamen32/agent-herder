@@ -136,6 +136,22 @@ fn transition_guards_and_recovery() {
         aliases: BTreeMap::new(),
     };
     assert!(decide(&j, &j, Event).is_ok());
+    let mut reader = j.clone();
+    reader.phase = Phase::Draining;
+    assert!(decide(&reader, &reader, Observe(FreshReader)).is_err());
+    reader.generation = 0;
+    let stopped = decide(&reader, &reader, Observe(FreshReader)).unwrap();
+    let first = decide(&stopped, &stopped, Start(Ts)).unwrap();
+    let exact = || Observe(ExactRead { native: "s".into() });
+    let reading = decide(&first, &first, exact()).unwrap();
+    assert!(decide(&reading, &reading, Send("s".into(), "input".into())).is_err());
+    assert!(decide(&reading, &reading, Start(Rust)).is_err());
+    let exited = decide(&reading, &reading, Observe(ReaderExited)).unwrap();
+    let second = decide(&exited, &exited, Start(Rust)).unwrap();
+    assert!(decide(&second, &first, exact()).is_err());
+    let rejected = decide(&second, &second, Observe(RejectedReaderExited)).unwrap();
+    let rollback = decide(&rejected, &rejected, Start(Ts)).unwrap();
+    assert_eq!((rollback.generation, rollback.aliases.len()), (3, 1));
     let bind = |id: &str| {
         Observe(Bind {
             native: id.into(),

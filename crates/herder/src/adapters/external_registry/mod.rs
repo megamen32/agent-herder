@@ -61,6 +61,7 @@ impl Registry {
             if !matches!(
                 e.harness.as_str(),
                 "codex"
+                    | "acp"
                     | "claude"
                     | "opencode"
                     | "hermes"
@@ -120,12 +121,25 @@ impl Registry {
             Some(Backend::Ts) => return Ok(Route::Ts),
             Some(Backend::Rust) => (),
         }
+        self.candidate(harness, instance_id, Backend::Rust, default_cwd)
+            .map(Route::Rust)
+    }
+
+    /// Resolve a provisioned process from the selected backend's registry.
+    pub fn candidate(
+        &self,
+        harness: &str,
+        instance_id: &str,
+        backend: Backend,
+        default_cwd: &Path,
+    ) -> Result<Candidate, AhapError> {
         let e = self
             .0
             .iter()
             .find(|e| e.harness == harness)
             .ok_or(AhapError::InvalidConfig)?;
-        if harness == "claude"
+        if backend == Backend::Rust
+            && harness == "claude"
             && !super::claude::cli_selected(e.env.get("ENABLE_CLAUDE_SDK").map(String::as_str))
         {
             return Err(AhapError::InvalidConfig);
@@ -142,7 +156,7 @@ impl Registry {
         {
             return Err(AhapError::InvalidConfig);
         }
-        Ok(Route::Rust(Candidate(AhapConfig {
+        Ok(Candidate(AhapConfig {
             instance_id: instance_id.into(),
             harness: harness.into(),
             executable: PathBuf::from(&e.command),
@@ -150,23 +164,19 @@ impl Registry {
             args: e.args.clone(),
             env: e.env.clone().into_iter().collect(),
             timeout: Duration::from_millis(e.request_timeout_ms.unwrap_or(30_000)),
-        })))
+        }))
     }
 }
 
 fn admit(harness: &str, capabilities: &Value, required: &[&str]) -> Result<(), AhapError> {
-    let caps: Capabilities =
-        serde_json::from_value(capabilities.clone()).map_err(|_| AhapError::Protocol)?;
+    let caps: Capabilities = serde_json::from_value(capabilities.clone()).map_err(|_| AhapError::Protocol)?;
     let names: Vec<_> = caps.methods.iter().map(String::as_str).collect();
     // The browser runner exposes two private reads beyond the shared catalog.
-    let browser = matches!(harness, "chatgpt" | "zai")
-        && caps.native_protocol.as_deref() == Some("bezbrowser");
+    let browser = matches!(harness, "chatgpt" | "zai") && caps.native_protocol.as_deref() == Some("bezbrowser");
     let shared: Vec<_> = names
         .iter()
         .copied()
-        .filter(|name| {
-            !(browser && matches!(*name, "getRecoveryBoundary" | "getMessageAttachment"))
-        })
+        .filter(|name| !(browser && matches!(*name, "getRecoveryBoundary" | "getMessageAttachment")))
         .collect();
     Profile::new(harness, &shared).map_err(|_| AhapError::Protocol)?;
     if !names.contains(&"init") || required.iter().any(|m| !names.contains(m)) {
@@ -178,11 +188,31 @@ fn admit(harness: &str, capabilities: &Value, required: &[&str]) -> Result<(), A
 pub struct Connected(AhapClient);
 
 impl Candidate {
+    pub fn open_reader(self) -> Result<PendingReader, AhapError> {
+        AhapClient::open_lazy_init(self.0).map(PendingReader)
+    }
+
     pub fn connect(self, required: &[&str]) -> Result<Connected, AhapError> {
         let client = AhapClient::open_lazy_init(self.0)?;
         admit(client.harness(), client.capabilities(), required)?;
         client.call("init", serde_json::json!({}))?;
         Ok(Connected(client))
+    }
+}
+
+pub struct PendingReader(AhapClient);
+
+impl PendingReader {
+    pub fn read(&self, id: &str) -> Result<Value, AhapError> {
+        admit(self.0.harness(), self.0.capabilities(), &["getSession"])?;
+        self.0.call("getSession", serde_json::json!({"id":id}))
+    }
+}
+
+impl PendingReader {
+    #[cfg(unix)]
+    pub fn stop_verified(self) -> std::io::Result<()> {
+        self.0.stop_verified()
     }
 }
 
