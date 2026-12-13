@@ -58,18 +58,41 @@ def _log(base, spec, limit=15):
     return out or "(none)"
 
 
-def reconcile_live(config_sha, link_sha, process_sha=None):
-    """The configured, linked and running revisions must be one revision."""
+def live_revision_drift(config_sha, link_sha, process_sha=None):
+    """Pure: describe how the configured, linked and running revisions disagree."""
     seen = {"node-config sourceSha": config_sha, "current symlink": link_sha}
     if process_sha:
         seen["running process"] = process_sha
-    if len(set(seen.values())) > 1:
-        detail = ", ".join(name + "=" + str(value)[:12] for name, value in seen.items())
-        raise MainGuardError(
-            "release_live_revision_mismatch: фактическая живая ревизия расходится с node-config.json (" + detail + "). "
-            "Исправь node-config.json или перезапусти юнит на нужной ревизии. / "
-            "The running revision disagrees with node-config.json (" + detail + "). "
-            "Fix node-config.json or restart the unit on the intended release, then retry.")
+    values = set(seen.values())
+    if len(values) <= 1 and None not in values:
+        return None
+    return seen
+
+def journal_live_revision(drift):
+    path = journal_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as handle:
+            handle.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                     "event": "live_revision_drift",
+                                     "witnesses": drift, "user": os.environ.get("USER", "")}) + "\n")
+    except OSError:
+        pass
+
+def reconcile_live(config_sha, link_sha, process_sha=None):
+    """Advisory: record disagreement between the witnesses of the live revision.
+
+    Drift used to veto the rollout here, which forced manual state surgery on
+    every hand-repaired unit (see docs/plans/release-guard-simplification.md).
+    The rollout itself proves the live revision: it restores or writes all
+    three witnesses and verifies the new process by path and tools/list.
+    """
+    drift = live_revision_drift(config_sha, link_sha, process_sha)
+    if drift is not None:
+        detail = ", ".join(name + "=" + str(value)[:12] for name, value in drift.items())
+        print("WARNING: live revision witnesses disagree (advisory, not blocking): " + detail)
+        journal_live_revision(drift)
+    return drift
 
 
 def revision_mismatch_message(config_sha, expected_sha):
