@@ -23,9 +23,21 @@ pub struct JudgeContext {
     pub last_assistant: String,
     pub messages: Vec<HistoryMessage>,
     pub bytes: usize,
+    pub mandatory_bytes: usize,
+    pub max_context_bytes: usize,
+    pub hard_limit_bytes: usize,
+    pub included_messages: usize,
+    pub omitted_messages: usize,
     pub soft_exceeded: bool,
     pub budget_omitted: usize,
     pub current_turn_omitted: usize,
+    pub input_messages: usize,
+    pub duplicate_messages_removed: usize,
+    pub history_truncated: bool,
+    pub unsupported_messages_omitted: usize,
+    pub oversized_messages_omitted: usize,
+    pub incomplete_messages_omitted: usize,
+    pub scan_limit_messages_omitted: usize,
 }
 
 fn redact(value: &str) -> String {
@@ -62,12 +74,100 @@ fn redact(value: &str) -> String {
         })
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn judge_context_native(
+    user: &str,
+    assistant: &str,
+    user_id: Option<&str>,
+    assistant_id: Option<&str>,
+    history: &[Value],
+    soft: usize,
+    hard: usize,
+) -> Result<JudgeContext, ContextError> {
+    let mut unsupported = 0;
+    let start = history.len().saturating_sub(4096);
+    let rows: Vec<_> = history
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            if index < start {
+                return HistoryMessage {
+                    role: String::new(),
+                    content: String::new(),
+                    id: None,
+                };
+            }
+            let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+            let text = item
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| item.get("content").and_then(Value::as_str));
+            let parts = item
+                .get("content")
+                .and_then(Value::as_array)
+                .or_else(|| item.get("parts").and_then(Value::as_array));
+            let content = text.map(str::to_owned).unwrap_or_else(|| {
+                parts
+                    .map(|parts| {
+                        if parts.len() > 256 {
+                            return "x".repeat(hard.saturating_add(1).min(512 * 1024 + 1));
+                        }
+                        parts
+                            .iter()
+                            .filter_map(|part| {
+                                let kind = part.get("type")?.as_str()?;
+                                if !["text", "input_text", "output_text", "markdown"]
+                                    .contains(&kind)
+                                {
+                                    return None;
+                                }
+                                part.get("text")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| part.get("content").and_then(Value::as_str))
+                                    .filter(|s| !s.trim().is_empty())
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default()
+            });
+            if index >= start
+                && (!["user", "assistant", "tool"].contains(&role) || content.trim().is_empty())
+            {
+                unsupported += 1;
+            }
+            HistoryMessage {
+                role: role.into(),
+                content,
+                id: item.get("id").and_then(Value::as_str).map(str::to_owned),
+            }
+        })
+        .collect();
+    let mut result =
+        judge_context_inner(user, assistant, &rows, soft, hard, [user_id, assistant_id])?;
+    result.unsupported_messages_omitted = unsupported;
+    result.history_truncated |= unsupported > 0;
+    Ok(result)
+}
+
 pub fn judge_context(
     user: &str,
     assistant: &str,
     history: &[HistoryMessage],
     soft: usize,
     hard: usize,
+) -> Result<JudgeContext, ContextError> {
+    judge_context_inner(user, assistant, history, soft, hard, [None, None])
+}
+
+fn judge_context_inner(
+    user: &str,
+    assistant: &str,
+    history: &[HistoryMessage],
+    soft: usize,
+    hard: usize,
+    ids: [Option<&str>; 2],
 ) -> Result<JudgeContext, ContextError> {
     if hard == 0 || hard > 512 * 1024 || soft == 0 || soft > hard {
         return Err(ContextError::InvalidBudget);
@@ -89,9 +189,14 @@ pub fn judge_context(
     }
     let mut turns: Vec<Vec<HistoryMessage>> = Vec::new();
     let mut invalid = Vec::new();
+    let mut oversized_count = 0;
     for item in history.iter().skip(history.len().saturating_sub(4096)) {
+        if !["user", "assistant", "tool"].contains(&item.role.as_str()) {
+            continue;
+        }
         let mut item = item.clone();
         let oversized = item.content.len() > hard;
+        oversized_count += usize::from(oversized);
         item.content = redact(&item.content);
         item.id = item.id.map(|id| redact(&id));
         if item.role == "user" {
@@ -110,6 +215,16 @@ pub fn judge_context(
             turn.push(item.clone());
         }
     }
+    let incomplete_count = turns
+        .iter()
+        .zip(&invalid)
+        .filter(|(turn, bad)| **bad || !turn.iter().any(|m| m.role == "assistant"))
+        .map(|(turn, _)| {
+            turn.iter()
+                .filter(|m| !m.content.trim().is_empty() && m.content.len() <= hard)
+                .count()
+        })
+        .sum();
     turns = turns
         .into_iter()
         .zip(invalid)
@@ -118,17 +233,44 @@ pub fn judge_context(
         })
         .collect();
     let mut duplicate = Vec::new();
-    for (role, text) in [("user", &user), ("assistant", &assistant)] {
-        if let Some((index, _)) = turns
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, turn)| turn.iter().any(|m| m.role == role && m.content == *text))
-            && !duplicate.contains(&index)
-        {
-            duplicate.push(index);
+    let mut duplicate_entries = Vec::new();
+    for ((role, text), id) in [("user", &user), ("assistant", &assistant)]
+        .into_iter()
+        .zip(ids)
+    {
+        let matching = |by_id: bool| {
+            turns.iter().enumerate().rev().find(|(_, turn)| {
+                turn.iter().any(|m| {
+                    m.role == role
+                        && if by_id {
+                            id.is_some() && m.id.as_deref() == id
+                        } else {
+                            m.content == *text
+                        }
+                })
+            })
+        };
+        if let Some((index, _)) = matching(true).or_else(|| matching(false)) {
+            let entry = turns[index]
+                .iter()
+                .rposition(|m| {
+                    m.role == role
+                        && if id.is_some() && m.id.as_deref() == id {
+                            true
+                        } else {
+                            m.content == *text
+                        }
+                })
+                .unwrap_or(0);
+            if !duplicate_entries.contains(&(index, entry)) {
+                duplicate_entries.push((index, entry));
+            }
+            if !duplicate.contains(&index) {
+                duplicate.push(index);
+            }
         }
     }
+    let duplicate_count = duplicate_entries.len();
     let mut current_turn_omitted = 0;
     let mut budget_omitted = 0;
     let mut kept: Vec<HistoryMessage> = Vec::new();
@@ -148,14 +290,31 @@ pub fn judge_context(
         }
     }
     let bytes = measure(&kept);
+    let included_messages = kept.len();
     Ok(JudgeContext {
         last_user: user,
         last_assistant: assistant,
         messages: kept,
         bytes,
+        mandatory_bytes: mandatory,
+        max_context_bytes: soft,
+        hard_limit_bytes: hard,
+        included_messages,
+        omitted_messages: history.len() - included_messages,
         soft_exceeded: mandatory > soft,
         budget_omitted,
         current_turn_omitted,
+        input_messages: history.len(),
+        duplicate_messages_removed: duplicate_count,
+        history_truncated: history.len() > 4096
+            || oversized_count > 0
+            || incomplete_count > 0
+            || budget_omitted > 0
+            || current_turn_omitted > duplicate_count,
+        unsupported_messages_omitted: 0,
+        oversized_messages_omitted: oversized_count,
+        incomplete_messages_omitted: incomplete_count,
+        scan_limit_messages_omitted: history.len().saturating_sub(4096),
     })
 }
 
@@ -164,6 +323,103 @@ pub fn evidence_fingerprint(evidence: &str) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// shortcut: input rows are text projections, add native parts before runtime integration.
+pub fn completion_evidence(messages: &[HistoryMessage], count: usize) -> String {
+    let semantic: Vec<_> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| (m.role == "user" || m.role == "assistant") && !m.content.is_empty())
+        .collect();
+    let first = semantic.iter().find(|(_, m)| m.role == "user").copied();
+    let tail_count = count.max(3) - usize::from(first.is_some());
+    let mut selected: Vec<_> = first
+        .into_iter()
+        .chain(semantic.iter().rev().take(tail_count).copied())
+        .chain(
+            ["user", "assistant"]
+                .into_iter()
+                .filter_map(|role| semantic.iter().rev().find(|(_, m)| m.role == role).copied()),
+        )
+        .collect();
+    selected.sort_by_key(|(i, _)| *i);
+    selected.dedup_by_key(|(i, _)| *i);
+    let mut bounded: Vec<_> = selected
+        .iter()
+        .rev()
+        .filter(|(i, _)| Some(*i) != first.map(|(i, _)| i))
+        .take(tail_count)
+        .copied()
+        .collect();
+    if let Some(first) = first {
+        bounded.push(first);
+    }
+    bounded.sort_by_key(|(i, _)| *i);
+    for role in ["user", "assistant"] {
+        if !bounded.iter().any(|(_, m)| m.role == role)
+            && let Some(required) = selected.iter().rev().find(|(_, m)| m.role == role)
+        {
+            let replace = usize::from(first.is_some());
+            if bounded.len() > replace {
+                bounded.remove(replace);
+            }
+            bounded.push(*required);
+        }
+    }
+    bounded.sort_by_key(|(i, _)| *i);
+    bounded.dedup_by_key(|(i, _)| *i);
+    let row = |m: &HistoryMessage| {
+        let mut text = m.content.clone();
+        for (pattern, replacement) in [
+            (r"(?is)<think>.*?</think>|</?think>", ""),
+            (
+                r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
+                "[СЕКРЕТ УДАЛЁН]",
+            ),
+            (
+                r"(?i)\b(?:Bearer\s+)?(?:sk|ghp|glpat|xox[baprs])-[-A-Za-z0-9_]{12,}\b",
+                "[СЕКРЕТ УДАЛЁН]",
+            ),
+            (
+                r"(?i)\b(api[_-]?key|token|password|secret)\s*[:=]\s*([^\s,;]{8,})",
+                "${1}=[СЕКРЕТ УДАЛЁН]",
+            ),
+        ] {
+            text = regex::Regex::new(pattern)
+                .expect("valid pattern")
+                .replace_all(&text, replacement)
+                .into_owned();
+        }
+        format!(
+            "{}: {}",
+            if m.role == "user" {
+                "ПОЛЬЗОВАТЕЛЬ"
+            } else {
+                "АГЕНТ"
+            },
+            text.trim()
+        )
+    };
+    let Some(first_text) = first
+        .map(|(_, m)| row(m))
+        .or_else(|| bounded.first().map(|(_, m)| row(m)))
+    else {
+        return String::new();
+    };
+    let tail = bounded
+        .iter()
+        .filter(|(i, _)| Some(*i) != first.map(|(i, _)| i))
+        .map(|(_, m)| row(m))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    trim_chars(
+        &format!(
+            "ПЕРВЫЙ ПОЛЬЗОВАТЕЛЬСКИЙ ЗАПРОС:\n{first_text}\n\nПОСЛЕДНИЙ СМЫСЛОВОЙ КОНТЕКСТ:\n{}",
+            if tail.is_empty() { &first_text } else { &tail }
+        ),
+        120_000,
+    )
 }
 
 pub fn snapshot_fingerprint(tail: &str, style_revision: u64, style_summary: &str) -> String {
@@ -180,7 +436,7 @@ pub fn estimate_tokens(value: &str) -> usize {
 }
 
 fn trim_chars(value: &str, max: usize) -> String {
-    let chars: Vec<char> = value.chars().collect();
+    let chars: Vec<u16> = value.encode_utf16().collect();
     if chars.len() <= max {
         return value.to_owned();
     }
@@ -189,15 +445,20 @@ fn trim_chars(value: &str, max: usize) -> String {
     }
     let divider = "\nПОСЛЕДНИЙ СМЫСЛОВОЙ КОНТЕКСТ:\n";
     if let Some(split) = value.find(divider) {
-        let prefix_len = value[..split + divider.len()].chars().count();
+        let prefix_len = value[..split + divider.len()].encode_utf16().count();
         let prefix = prefix_len.min(max).min((max / 5).max(1));
         let suffix = max - prefix;
-        return chars[..prefix]
-            .iter()
-            .chain(chars[chars.len() - suffix..].iter())
-            .collect();
+        // JavaScript slice(-0) returns the whole string, not an empty suffix.
+        let suffix = if suffix == 0 { chars.len() } else { suffix };
+        return String::from_utf16_lossy(
+            &chars[..prefix]
+                .iter()
+                .chain(chars[chars.len() - suffix..].iter())
+                .copied()
+                .collect::<Vec<_>>(),
+        );
     }
-    chars[chars.len() - max..].iter().collect()
+    String::from_utf16_lossy(&chars[chars.len() - max..])
 }
 
 fn trim_tokens(value: &str, cap: usize) -> String {
@@ -208,7 +469,7 @@ fn trim_tokens(value: &str, cap: usize) -> String {
     if size <= cap {
         return value.to_owned();
     }
-    let mut max = (value.chars().count() * cap / size).max(1);
+    let mut max = (value.encode_utf16().count() * cap / size).max(1);
     let mut trimmed = trim_chars(value, max);
     while estimate_tokens(&trimmed) > cap && max > 1 {
         max = (max * 9 / 10).max(1);
@@ -277,131 +538,5 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn mandatory_pair_survives_soft_limit_and_complete_turns_are_evicted() {
-        let history = vec![
-            message("user", "old"),
-            message("assistant", "old answer"),
-            message("user", "new"),
-            message("assistant", "new answer"),
-        ];
-        let one = judge_context("latest", "answer", &history[2..], 10000, 10000).unwrap();
-        let all = judge_context("latest", "answer", &history, one.bytes, 10000).unwrap();
-        assert_eq!(all.messages, history[2..]);
-        assert_eq!(all.budget_omitted, 2);
-        let soft = judge_context("я🧭", "ответ", &history, 1, 10000).unwrap();
-        assert!(soft.soft_exceeded);
-        assert!(soft.messages.is_empty());
-        assert_eq!(
-            judge_context("", "answer", &history, 1, 10000),
-            Err(ContextError::MissingUser)
-        );
-        assert_eq!(
-            judge_context("latest", "answer", &history, 1, 10),
-            Err(ContextError::TooLarge)
-        );
-    }
-
-    fn message(role: &str, content: &str) -> HistoryMessage {
-        HistoryMessage {
-            role: role.into(),
-            content: content.into(),
-            id: None,
-        }
-    }
-
-    #[test]
-    fn current_turn_is_deduplicated_without_orphaning_reply() {
-        let history = vec![
-            message("user", "old"),
-            message("assistant", "reply"),
-            message("user", "latest"),
-            message("assistant", "progress"),
-            message("assistant", "answer"),
-        ];
-        let result = judge_context("latest", "answer", &history, 10000, 10000).unwrap();
-        assert_eq!(result.messages, history[..2]);
-        assert_eq!(result.current_turn_omitted, 3);
-    }
-
-    #[test]
-    fn secrets_are_redacted_before_context_is_measured() {
-        let result = judge_context(
-            "password=not-a-real-password",
-            "Bearer test-token",
-            &[],
-            1024,
-            1024,
-        )
-        .unwrap();
-        assert_eq!(result.last_user, "password=[REDACTED_PASSWORD]");
-        assert_eq!(result.last_assistant, "[REDACTED_BEARER]");
-    }
-
-    #[test]
-    fn tool_result_stays_with_its_turn_and_oversized_turn_is_excluded() {
-        let history = vec![
-            message("user", "old"),
-            message("assistant", "answer"),
-            message("user", "new"),
-            message("tool", "data"),
-            message("assistant", "x".repeat(1025).as_str()),
-        ];
-        let result = judge_context("latest", "answer now", &history, 1024, 1024).unwrap();
-        assert_eq!(result.messages, history[..2]);
-    }
-
-    #[test]
-    fn serialized_request_fits_with_nested_escaping() {
-        let tail = format!(
-            "ПЕРВЫЙ ПОЛЬЗОВАТЕЛЬСКИЙ ЗАПРОС:\nцель\n\nПОСЛЕДНИЙ СМЫСЛОВОЙ КОНТЕКСТ:\n{}конец",
-            "\"\\\n".repeat(7000)
-        );
-        let sessions = vec![tail; 6];
-        let build = |items: &[String]| json!({"model":"MiniMax", "messages":[{"content":serde_json::to_string(items).unwrap()}]});
-        let (packed, request, tokens) = fit_serialized(&sessions, 48000, build).unwrap();
-        assert_eq!(packed.len(), 6);
-        assert_eq!(
-            tokens,
-            estimate_tokens(&serde_json::to_string(&request).unwrap())
-        );
-        assert!(tokens <= 48000);
-        assert!(
-            packed
-                .iter()
-                .all(|s| s.contains("ПЕРВЫЙ ПОЛЬЗОВАТЕЛЬСКИЙ ЗАПРОС")
-                    && s.contains("ПОСЛЕДНИЙ СМЫСЛОВОЙ КОНТЕКСТ"))
-        );
-    }
-
-    #[test]
-    fn metadata_over_budget_is_an_error() {
-        assert!(fit_serialized(&["tail".into()], 2, |_| json!({"metadata":"too long"})).is_err());
-    }
-
-    #[test]
-    fn evidence_hash_is_versioned_and_stable() {
-        assert_eq!(
-            evidence_fingerprint("abc"),
-            "4719e93f644e2b399049c5188952b4993bbbf55e866ca94a060d7d2e061aae92"
-        );
-        assert_ne!(evidence_fingerprint("abc"), evidence_fingerprint("abd"));
-        assert_eq!(
-            snapshot_fingerprint("tail", 1, "style"),
-            snapshot_fingerprint("tail", 1, "style")
-        );
-        assert_ne!(
-            snapshot_fingerprint("tail", 1, "style"),
-            snapshot_fingerprint("tail", 2, "style")
-        );
-    }
-
-    #[test]
-    fn token_estimate_counts_unicode_scalars_and_ascii() {
-        assert_eq!(estimate_tokens("abcdeя🧭"), 4);
-    }
-}
+#[path = "launcher_context_tests.rs"]
+mod tests;
