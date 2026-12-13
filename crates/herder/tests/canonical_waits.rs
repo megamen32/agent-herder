@@ -575,25 +575,8 @@ async fn delay_due_is_admitted_once_and_original_request_survives_restart() {
     assert_eq!(invalid["code"], "invalid_timer");
 }
 
-#[tokio::test]
-async fn timer_recovery_uses_existing_intent_and_never_sends_a_second_wake() {
-    let owner = Owner::new("parent");
-    let routes = registry(&[&owner]);
-    let app = owner.app(routes.clone());
-    let first = call(&app, owner.timer("once", past())).await;
-    let reference = reference(&first);
-    drop(app);
-    let restarted = owner.app(routes.clone());
-    restarted.reconcile_registered(&identity()).await;
-    assert_eq!(owner.native.submits.load(Ordering::SeqCst), 1);
-    restarted.reconcile_registered(&identity()).await;
-    assert_eq!(get(&restarted, &reference).await["status"], "confirmed");
-    drop(restarted);
-    let again = owner.app(routes);
-    again.reconcile_registered(&identity()).await;
-    assert_eq!(owner.native.submits.load(Ordering::SeqCst), 1);
-    assert_eq!(owner.store.wake_count(), 1);
-}
+#[path = "canonical_waits/timers.rs"]
+mod timers;
 
 #[tokio::test]
 async fn cross_owner_wait_captures_exact_turn_and_idle_or_another_turn_never_completes_it() {

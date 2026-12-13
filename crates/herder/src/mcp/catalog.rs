@@ -1958,6 +1958,7 @@ pub struct ProcessLeaseBinding {
 pub enum TimerTrigger {
     Delay { delay_ms: u64 },
     At { at: String },
+    Slot { at_ms: u64, grace_ms: Option<u64> },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2146,13 +2147,9 @@ pub enum WaitKind {
     Session {
         session_ref: String,
     },
-    Timer {
-        delay_ms: u64,
-    },
-    Cron {
-        expression: String,
-        timezone: String,
-    },
+    Timer { delay_ms: u64 },
+    Slot { at_ms: u64, grace_ms: Option<u64> },
+    Cron { expression: String, timezone: String },
     File {
         path: String,
     },

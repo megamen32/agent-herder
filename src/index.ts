@@ -103,9 +103,6 @@ import { createCanonicalAutomationClient, type CanonicalAutomationClient } from 
 import { CanonicalBrowserActions } from "./adapters/canonical-browser-actions.js";
 import { SessionImageStore } from "./session-images.js";
 import type { ResumeAfterBackend } from "./resume-after.js";
-import type { CadenceScheduler } from "./cadence-scheduler.js";
-import { createCadenceRuntime } from "./cadence-runtime.js";
-import { registerCadenceTools } from "./mcp/cadence-tools.js";
 import { registerHumanRequestTools } from "./mcp/human-request-tools.js";
 import { createPermissionNoticeObserver } from "./permission-control/notice-bridge.js";
 import { createNativeUserInputNoticeObserver } from "./human-request/native-user-input-notice.js";
@@ -741,7 +738,6 @@ function registerTools(
   humanResumeQuery?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>,
   inventorySupervisor?: SessionSupervisor,
   resumeAfter?: ResumeAfterBackend,
-  cadence?: CadenceScheduler,
   userMessageDelivery?: UserMessageDelivery,
   trustedMeshIngress?: ReturnType<typeof trustedMeshIngressFromMcpAuthInfo>,
   sessionQueueControl?: SessionQueueControlGateway,
@@ -770,7 +766,6 @@ function registerTools(
   registerResumeAfterTools(server, resumeAfter, humanRequestsRegistry);
   registerWaitTool(server, resumeAfter);
   registerWorkflowTools(server, { service: workflowService });
-  registerCadenceTools(server, cadence);
 
   // ChatGPT supplies no routable conversation identity in MCP metadata, so
   // wake/callback there works only through an explicit validated binding.
@@ -871,7 +866,6 @@ export interface AgentHerderMcpServerOptions {
   workflowService?: WorkflowService;
   /** Durable HumanRequest registry for the resume_after question join. */
   humanRequests?: Pick<HumanRequestRegistry, "get" | "bindResumeWait">;
-  cadence?: CadenceScheduler;
   /** Shared domain events; transport sessions are never used as durable state. */
   events?: HerderEventBus;
   /** Enable direct resource notifications for long-lived transports such as stdio. */
@@ -1014,7 +1008,6 @@ export function createAgentHerderMcpServer(cdpChatDriver?: CdpChatDriver, option
     options.humanResumeQuery,
     options.inventorySupervisor,
     options.resumeAfter,
-    options.cadence,
     options.userMessageDelivery,
     options.trustedMeshIngress,
     options.sessionQueueControl,
@@ -1291,11 +1284,6 @@ async function main() {
       const verdict = await humanRequests.timeoutResumeWait(wait.humanRequestId, wait.id, "question expired");
       return verdict.settled === "timeout" ? "closed" : "already_answered";
     });
-  const cadence = createCadenceRuntime(adapters, processSupervisor, join(autopilotStateDir, "cadence.json"));
-  const stopCadence = process.env.AGENT_HERDER_CADENCE_OWNER === "rust"
-    ? () => {}
-    : cadence.start(error => console.error("[agent-herder] cadence:", error));
-  process.once("exit", stopCadence);
   const stopResumeAfter = await resumeAfterRuntime.start();
   await resumePendingProjectIntegrations(input => resumeAfterRuntime.service.register(input));
   process.once("exit", stopResumeAfter);
@@ -1523,7 +1511,7 @@ async function main() {
   // transports share one option set, so neither can lose the join alone.
   const sharedMcpServerOptions = {
     cdpAccountArchive, cdpHistoryArchive, events: herderEvents, humanResume, humanResumeQuery,
-    inventorySupervisor: processSupervisor, userMessageDelivery, resumeAfter: resumeAfterRuntime.service, canonicalClient: resumeAfterRuntime.canonicalClient, cadence,
+    inventorySupervisor: processSupervisor, userMessageDelivery, resumeAfter: resumeAfterRuntime.service, canonicalClient: resumeAfterRuntime.canonicalClient,
     sessionQueueControl, humanRequests, workflowService,
   };
   const createHttpMcpServer = (context?: { authInfo?: unknown }) => createAgentHerderMcpServer(cdpChatDriver, {
@@ -1538,7 +1526,6 @@ async function main() {
   let shuttingDown = false;
   const shutdown = () => {
     if (shuttingDown) return; shuttingDown = true;
-    stopCadence();
     stopUnfinishedSessionLauncher(); stopProcessObservation(); stopAutoCompact(); stopCompletionNoticeSweeper();
     for (const stop of stopNativeTurnObservers) stop();
     userMessageDelivery.close();
@@ -1599,7 +1586,6 @@ async function main() {
       autoCompactService,
       autoCompactStore,
       resumeAfter: resumeAfterRuntime.service,
-      cadence,
       automationLaunchPolicyStore,
       autopilotSweepIntervalMs: Number(process.env.AGENT_HERDER_AUTOPILOT_SWEEP_INTERVAL_MS || 30_000),
     });

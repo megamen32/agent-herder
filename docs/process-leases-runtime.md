@@ -474,7 +474,7 @@ The backup retains exact previous selector/launcher bytes, hashes and modes, inc
 
 ## Automatic continuation gates
 
-A registered wait must suppress automatic model work while the process runs. src/process-wait-gate.ts is consulted before the Stop judge, cadence/unfinished judges and planners, continuation admission and native resume. Important send fences read again after asynchronous judging or admission. There is no negative-result cache and no new writable wait registry.
+A registered wait must suppress automatic model work while the process runs. src/process-wait-gate.ts is consulted before the Stop judge, unfinished judges and planners, continuation admission and native resume. Important send fences read again after asynchronous judging or admission. There is no negative-result cache and no new writable wait registry.
 
 When explicitly using legacy local mode, the gate invokes the trusted launcher with --process-wait-status and an identity-only JSON query. The pinned process-leases-wait-status.py reader opens canonical owner databases read-only, verifies trusted principal/node/kind/native session bindings, HumanStop generation and DB/gate inode identity, then reads the canonical process, timer and session-completion rules and the exact intent or execution evidence. It does not start an adapter, worker, harness or reconciliation.
 

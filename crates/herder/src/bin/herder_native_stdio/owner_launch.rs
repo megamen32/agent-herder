@@ -214,15 +214,14 @@ pub(super) fn wait_registration_automation(
             wake_message: wake_message.to_owned(),
         },
         catalog::WaitKind::Timer { delay_ms } => catalog::AutomationRule::Timer {
-            trigger: catalog::TimerTrigger::Delay {
-                delay_ms: *delay_ms,
-            },
+            trigger: catalog::TimerTrigger::Delay { delay_ms: *delay_ms },
             wake_message: wake_message.to_owned(),
         },
-        catalog::WaitKind::Cron {
-            expression,
-            timezone,
-        } => catalog::AutomationRule::CronSchedule {
+        catalog::WaitKind::Slot { at_ms, grace_ms } => catalog::AutomationRule::Timer {
+            trigger: catalog::TimerTrigger::Slot { at_ms: *at_ms, grace_ms: *grace_ms },
+            wake_message: wake_message.to_owned(),
+        },
+        catalog::WaitKind::Cron { expression, timezone } => catalog::AutomationRule::CronSchedule {
             expression: expression.clone(),
             timezone: timezone.clone(),
             wake_message: wake_message.to_owned(),
@@ -282,12 +281,11 @@ mod wait_registration_tests {
                 "process_completion",
             ),
             (
-                catalog::WaitKind::Session {
-                    session_ref: "dependency".into(),
-                },
+                catalog::WaitKind::Session { session_ref: "dependency".into() },
                 "session_completion",
             ),
             (catalog::WaitKind::Timer { delay_ms: 10 }, "timer"),
+            (catalog::WaitKind::Slot { at_ms: 10, grace_ms: Some(60_000) }, "timer"),
             (
                 catalog::WaitKind::Cron {
                     expression: "* * * * *".into(),

@@ -22,13 +22,18 @@ with subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, s
     assert "result" in r, r
     assert "2026-07-28" in json.dumps(r), r
     r = request(2, "tools/list", {"_meta": meta})
+    tools = {tool["name"]: tool for tool in r["result"]["tools"]}
+    assert not any(name.startswith("cadence") for name in tools)
+    assert '"slot"' in json.dumps(tools["wait_register"]["inputSchema"])
     assert "coordination_note_list" in [tool["name"] for tool in r["result"]["tools"]], r
     assert "resource_list" in [x["name"] for x in r["result"]["tools"]]
     assert "workspace" not in [x["name"] for x in r["result"]["tools"]]
     assert "error" in request(3, "tools/call", {"name": "discover_nodes", "arguments": {}})
     old = dict(meta, **{"io.modelcontextprotocol/protocolVersion": "2025-06-18"})
     assert "error" in request(4, "tools/call", {"_meta": old, "name": "discover_nodes", "arguments": {}})
-    assert "error" in request(5, "tools/call", {"_meta": meta, "name": "deliver_message", "arguments": {"session_ref": "s", "message": "m", "mode": "current", "request_key": "k", "extra": 1}})
+    r = request(5, "tools/call", {"_meta": meta, "name": "deliver_message", "arguments": {"session_ref": "s", "message": "m", "mode": "current", "request_key": "k", "extra": 1}})
+    assert r["result"]["isError"] and r["result"]["structuredContent"]["code"] == "invalid_arguments", r
+    assert r["result"]["structuredContent"]["effect"] == "none", r
     assert "error" in request(6, "tools/call", {"_meta": meta, "name": "workspace", "arguments": {}})
     r = request(7, "tools/call", {"_meta": meta, "name": "deliver_message", "arguments": {"session_ref": "s", "message": "m", "mode": "current", "request_key": "k"}})
     assert r["result"]["isError"] is True and r["result"]["structuredContent"]["effect"] == "none" and r["result"]["structuredContent"]["code"] == "unsupported", r
