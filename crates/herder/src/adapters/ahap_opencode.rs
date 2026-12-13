@@ -11,7 +11,7 @@ use crate::{
     },
     application::{
         scoped_stop::{
-            BoundedFreshRootCreate, BoundedNativeHandoff,
+            BoundedFreshRootCreate, BoundedNativeHandoff, GateError,
             session_recovery::{RecoveryListing, RecoveryPage},
         },
         target::RegistryUnavailable,
@@ -34,6 +34,9 @@ use crate::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{borrow::Cow, path::PathBuf, sync::Arc};
+
+mod attachment_decision;
+use attachment_decision::{attachment_capability_reason, handoff_request_refusal};
 
 #[derive(Clone)]
 pub struct AhapOpenCode {
@@ -966,13 +969,20 @@ impl BoundedNativeHandoff for AhapOpenCode {
     }
 
     fn supports_attachments(&self) -> bool {
-        let caps = self.capabilities();
-        self.native_browser()
-            && self.mutation_ready()
-            && caps
+        self.attachment_refusal_reason().is_none()
+    }
+
+    fn attachment_refusal_reason(&self) -> Option<&'static str> {
+        attachment_capability_reason(
+            &self.policy.harness,
+            self.capabilities()["nativeProtocol"].as_str(),
+            ["init", "sendMessage", "getSession", "getSessionMessages"]
+                .map(|method| self.client.supports(method)),
+            self.capabilities()
                 .pointer("/browserFeatures/attachments")
                 .and_then(Value::as_bool)
-                == Some(true)
+                == Some(true),
+        )
     }
 
     fn submit_bounded(
@@ -990,14 +1000,25 @@ impl BoundedNativeHandoff for AhapOpenCode {
         payload: SendPayload<'_>,
         key: &RequestKey,
     ) -> Result<Admission, SubmitError> {
-        if !self.mutation_ready()
-            || !self.matches(&plan.target)
-            || payload.is_empty()
-            || self.check_attachment_support(payload).is_err()
-            || !valid_native_id(&key.0)
-        {
+        if let Err(error) = self.check_attachment_support(payload) {
             return Err(SubmitError::DefinitelyNotSent {
-                reason: "invalid AHAP delivery request".into(),
+                reason: match error {
+                    GateError::AttachmentsUnsupported(reason) => reason,
+                    GateError::InvalidAttachments(_) => "attachment_caption_required",
+                    GateError::SettingsUnsupported => "turn_settings_unsupported",
+                    _ => "attachment_check_refused",
+                }
+                .into(),
+            });
+        }
+        if let Some(reason) = handoff_request_refusal(
+            self.mutation_ready(),
+            self.matches(&plan.target),
+            payload.is_empty(),
+            valid_native_id(&key.0),
+        ) {
+            return Err(SubmitError::DefinitelyNotSent {
+                reason: reason.into(),
             });
         }
         if self.automatic_delivery
@@ -1517,7 +1538,6 @@ for line in sys.stdin:
         );
         b.map(|port| (Temp(dir), port))
     }
-
     #[tokio::test]
     async fn zcode_cold_queue_uses_typed_read_and_one_bounded_handoff() {
         for mode in [
@@ -1592,7 +1612,6 @@ for line in sys.stdin:
             );
         }
     }
-
     #[tokio::test]
     async fn automatic_composition_sets_typed_origin_and_confirms_exact_synthetic_receipt() {
         for automatic in [false, true] {
@@ -1636,7 +1655,6 @@ for line in sys.stdin:
             assert_eq!(rows[0].pointer("/options/queue"), Some(&json!(true)));
         }
     }
-
     #[test]
     fn attachments_marker_on_a_non_browser_harness_cannot_enable_uploads() {
         use crate::domain::attachment::InlineAttachment;
@@ -1667,7 +1685,6 @@ for line in sys.stdin:
                 .any(|m| m == "sendMessage")
         );
     }
-
     #[test]
     fn automatic_clone_refuses_without_the_explicit_native_capability() {
         let (fixture, adapter) = setup("success");
@@ -1694,7 +1711,6 @@ for line in sys.stdin:
                 .any(|line| line == "sendMessage")
         );
     }
-
     #[test]
     fn remote_codex_create_options_reach_only_a_capable_executor() {
         let options = crate::application::scoped_stop::CodexCreateOptions {
@@ -1715,7 +1731,6 @@ for line in sys.stdin:
                 .unwrap()
                 .contains("createSession")
         );
-
         let (current, adapter) =
             setup_with_policy("owner-options", "codex", SendMode::Queue, "thread").unwrap();
         let address = adapter
@@ -1729,7 +1744,6 @@ for line in sys.stdin:
             json!({"name":"fixture","cwd":"/target/project","model":"gpt-6.2-sol","reasoningEffort":"low","serviceTier":"normal"})
         );
     }
-
     #[test]
     fn opencode_model_and_cwd_use_create_session() {
         let options = crate::application::scoped_stop::CodexCreateOptions {
@@ -1748,7 +1762,6 @@ for line in sys.stdin:
                 .lines()
                 .any(|line| line == "createSession")
         );
-
         let (fixture, adapter) = setup("owner-v2");
         adapter
             .create_root_with_options("key", "", &options)
@@ -1903,7 +1916,6 @@ for line in sys.stdin:
             Observation::Unknown { .. }
         ));
     }
-
     #[tokio::test]
     async fn zcode_queue_uses_opaque_ids_and_runner_receipt_stays_unknown_once() {
         let (f, b) = setup_with_policy(
@@ -1958,7 +1970,6 @@ for line in sys.stdin:
         let trace = fs::read_to_string(f.0.join("trace")).unwrap();
         assert_eq!(trace.lines().filter(|m| *m == "sendMessage").count(), 1);
     }
-
     #[test]
     fn configured_harness_and_instance_must_match_verified_client() {
         let (f, b) =
@@ -1998,7 +2009,6 @@ for line in sys.stdin:
             2
         );
     }
-
     #[test]
     fn native_ids_are_opaque_bounded_and_control_free() {
         assert!(valid_native_id("session:opaque/β"));
@@ -2007,7 +2017,6 @@ for line in sys.stdin:
         assert!(!valid_native_id(&"x".repeat(4097)));
         assert!(!valid_native_id("session\nforged"));
     }
-
     #[test]
     fn recovery_requires_one_native_user_message_with_exact_session_and_key_evidence() {
         let row = json!({"id":"msg-native","nativeMessageId":"msg-native","role":"user",
@@ -2075,7 +2084,6 @@ for line in sys.stdin:
             None
         );
     }
-
     #[test]
     fn zcode_recovery_requires_automation_anchor_and_rejects_reserved_key_aliases() {
         let base = json!({"id":"msg-native","nativeMessageId":"msg-native","role":"user"});
@@ -2137,7 +2145,6 @@ for line in sys.stdin:
             Some("msg_mwfieii0_d643363f-cb40-4f1d-a28f-570d5ee3a54c".into())
         );
     }
-
     #[tokio::test]
     async fn zcode_unloaded_idle_requires_cold_proof() {
         let (_fixture, port) =
@@ -2151,7 +2158,6 @@ for line in sys.stdin:
             SessionActivity::Unknown
         );
     }
-
     #[tokio::test]
     async fn zcode_recovers_original_queue_after_runner_eof() {
         let (fixture, port) =
@@ -2188,7 +2194,6 @@ for line in sys.stdin:
             1
         );
     }
-
     #[tokio::test]
     async fn zcode_lost_ack_recovery_uses_only_bounded_native_reads() {
         let (fixture, adapter) =
@@ -2224,7 +2229,6 @@ for line in sys.stdin:
         );
     }
 }
-
 fn automatic_continuation_supported(harness: &str, capabilities: &Value) -> bool {
     let admission = capabilities
         .get("nativeAutomaticContinuation")
@@ -2254,7 +2258,6 @@ fn automatic_continuation_supported(harness: &str, capabilities: &Value) -> bool
         admission != Some("unsupported-no-idle-admission-v1")
     }
 }
-
 fn zcode_cold_preparable(value: &Value, session_id: &str) -> bool {
     value.pointer("/meta/nativeLoaded").and_then(Value::as_bool) == Some(false)
         && value
@@ -2296,7 +2299,6 @@ fn zcode_cold_preparable(value: &Value, session_id: &str) -> bool {
                     })
             })
 }
-
 #[cfg(test)]
 #[path = "../../../../tests/ahap_v1_reuse.rs"]
 mod ahap_v1_reuse;
@@ -2343,7 +2345,6 @@ mod canonical_wait_turn_tests {
             assert!(!zcode_cold_preparable(&value, "native-exact"));
         }
     }
-
     #[test]
     fn opencode_queue_and_absent_marker_never_prove_automatic_continuation() {
         for capabilities in [
@@ -2415,7 +2416,6 @@ mod canonical_wait_turn_tests {
             );
         }
     }
-
     #[test]
     fn native_turn_requires_exact_identity_and_explicit_status() {
         let base = json!({"id":"child","harness":"codex","status":"idle",
