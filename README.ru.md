@@ -1,12 +1,14 @@
-# Agent Herder
+# BezHarness
 
 [English](README.md) · [简体中文](README.zh.md)
+
+Прежнее название — **Agent Herder**. Репозиторий и команда по-прежнему называются `agent-herder`.
 
 В веб-консоли или MCP-клиенте видно, какие сессии агентов ждут ответа и как идёт работа. Для сборки нужны Git, Rust через rustup, Node.js 22.12+ и npm.
 
 ```mermaid
 flowchart LR
-  A["Сессии агентов"] --> B["Agent Herder"] --> C["Веб-консоль или MCP"]
+  A["Сессии агентов"] --> B["BezHarness"] --> C["Веб-консоль или MCP"]
 ```
 
 ## Установка

@@ -1,4 +1,4 @@
-# Serve one Herder owner over HTTP
+# Serve one BezHarness owner over HTTP
 
 On Linux or macOS, build the Rust launcher and optionally the existing Vite panel from the repository root:
 
@@ -44,7 +44,7 @@ The local fallback for clients without OAuth support is a long-lived bearer toke
 
 The launcher and HTTP OAuth handlers serialize state updates using a private `.lock` sidecar next to the state file. Keep the state directory and sidecar on the same local filesystem for both processes; do not remove the sidecar while either process is running.
 
-After the owner submits consent, the client callback receives an HTTP 303 redirect so the browser uses GET and does not forward the consent form. The redirect returns the original `state` and the same `iss` advertised by protected-resource discovery and authorization-server metadata. The metadata advertises RFC 9207 issuer identification. SSO and consent pages are intermediate browser steps; rejected requests stay on Herder and do not redirect to the client.
+After the owner submits consent, the client callback receives an HTTP 303 redirect so the browser uses GET and does not forward the consent form. The redirect returns the original `state` and the same `iss` advertised by protected-resource discovery and authorization-server metadata. The metadata advertises RFC 9207 issuer identification. SSO and consent pages are intermediate browser steps; rejected requests stay on BezHarness and do not redirect to the client.
 
 The authorization and consent handlers send the browser cookie to `http://127.0.0.1:18991/check`. They accept the SSO response only when it is HTTP 204 and its `X-GPTAdmin-User` value exactly matches the principal in the trusted owner profile. Missing cookies, a missing identity, and a different identity return HTTP 401.
 
@@ -54,7 +54,7 @@ The public RFC 9728 document is available at `/.well-known/oauth-protected-resou
 
 ## nginx
 
-Terminate TLS on nginx. Set `--public-origin https://herder.example.org` and preserve that host on the upstream. Herder checks the configured Host and any browser Origin. Keep access tokens and cookies out of access logs. Serve static files only from a dedicated trusted build output directory.
+Terminate TLS on nginx. Set `--public-origin https://herder.example.org` and preserve that host on the upstream. BezHarness checks the configured Host and any browser Origin. Keep access tokens and cookies out of access logs. Serve static files only from a dedicated trusted build output directory.
 
 Forward-auth example inside the TLS server block. Configure the SSO subrequest URL and response header to match your IdP's actual contract. nginx overwrites the client-supplied identity. The SSO must return 2xx only for a verified session and return 401/403 on denial.
 

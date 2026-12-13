@@ -121,7 +121,7 @@ export function LogsConsole(): React.ReactElement {
   const filteredCount = filtered.rows?.length ?? filtered.lines.length;
 
   return (
-    <section className="logs-console" aria-label="Логи Agent Herder">
+    <section className="logs-console" aria-label="Логи BezHarness">
       <header className="logs-console-header">
         <div>
           <h1>Логи</h1>

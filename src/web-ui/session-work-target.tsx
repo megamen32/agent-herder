@@ -204,7 +204,7 @@ export function convertActionHint(): string {
 }
 
 /**
- * Converts a working session into OpenCode through the mechanism Herder
+ * Converts a working session into OpenCode through the mechanism BezHarness
  * already has. The answer the owner gets says what was carried over and
  * whether the new session is visible — never more than was proven.
  */

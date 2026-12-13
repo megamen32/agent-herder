@@ -20,10 +20,10 @@ const main = readFileSync(new URL("../src/web-ui/main.tsx", import.meta.url), "u
 
 describe("new session launch policy settings", () => {
   it("keeps Herder as the incident model authority and Notice Place as its optional editor", () => {
-    expect(component).toContain("Модель инцидентов задаётся в политике Herder");
-    expect(component).toContain("Notice Place отображает и меняет эти настройки через необязательное подключение к Herder");
+    expect(component).toContain("Модель инцидентов задаётся в политике BezHarness");
+    expect(component).toContain("Notice Place отображает и меняет эти настройки через необязательное подключение к BezHarness");
     expect(component).not.toContain("Модель для анализа инцидентов Notice Place выбирается в");
-    expect(component).toContain("<legend>Локальный маршрут инцидентов Herder</legend>");
+    expect(component).toContain("<legend>Локальный маршрут инцидентов BezHarness</legend>");
     expect(component).not.toContain("Диагностика и исправление инцидентов Noticeplace");
     expect(component).not.toContain("Этот выбор сохраняется отдельно для новых расследований и исправлений.");
   });
@@ -140,7 +140,7 @@ describe("new session launch policy settings", () => {
   it("edits the incident model by hand instead of choosing a pinned option", () => {
     expect(component).toContain("list={INCIDENT_MODEL_LIST_ID}");
     expect(component).toContain("<datalist id={INCIDENT_MODEL_LIST_ID}>");
-    expect(component).not.toContain("Модель локального маршрута Herder · MiniMax M3.1 через OmniRoute");
+    expect(component).not.toContain("Модель локального маршрута BezHarness · MiniMax M3.1 через OmniRoute");
     expect(component).toContain("не найдена в каталоге harness");
     expect(component).toContain("будет сохранена как есть");
   });

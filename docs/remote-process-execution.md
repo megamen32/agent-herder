@@ -1,6 +1,6 @@
 # Remote process completion
 
-`automation.process_completion` accepts `execution.mode = "remote_start"` when the installed process configuration names a supported executor. The controller uses the existing pinned Fleet GPTAdmin transport. The execution node runs the same `herder_process_worker` artifact with an internal endpoint protocol. It does not open a resource authority, create claims, or resume agents.
+`automation.process_completion` accepts `execution.mode = "remote_start"` when the installed process configuration names a supported executor. The controller uses the existing pinned Fleet BezHands transport. The execution node runs the same `herder_process_worker` artifact with an internal endpoint protocol. It does not open a resource authority, create claims, or resume agents.
 
 This is source support for remote execution. A unit test or a successful build of the companion is not a native acceptance result. Record the exact installed artifacts and the isolated native execution receipt before enabling a production executor.
 

@@ -1,12 +1,14 @@
-# Agent Herder
+# BezHarness
 
 [Русский](README.ru.md) · [简体中文](README.zh.md)
+
+Formerly **Agent Herder**. The repository and CLI are still named `agent-herder`.
 
 See which coding sessions need attention and inspect their progress from one web console or MCP client. Building from source requires Git, Rust via rustup, Node.js 22.12+ and npm.
 
 ```mermaid
 flowchart LR
-  A["Coding sessions"] --> B["Agent Herder"] --> C["Web console or MCP"]
+  A["Coding sessions"] --> B["BezHarness"] --> C["Web console or MCP"]
 ```
 
 ## Install

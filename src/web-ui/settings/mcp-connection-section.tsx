@@ -4,15 +4,15 @@ type ClientToken = { id: string; name: string; createdAt: string; revokedAt?: st
 type Connection = { url: string; tokens: ClientToken[]; enabled?: boolean };
 const endpoint = "/api/mcp-connection";
 const errorText = (code: unknown) => ({
-  owner_required: "Для управления токенами войдите как владелец Herder.",
+  owner_required: "Для управления токенами войдите как владелец BezHarness.",
   managed_mcp_url_unavailable: "Публичный адрес MCP этого узла не настроен.",
   token_registry_unavailable: "Хранилище токенов недоступно. Повторите чтение позже.",
-  same_origin_required: "Откройте настройки на обычном адресе Herder и повторите действие.",
+  same_origin_required: "Откройте настройки на обычном адресе BezHarness и повторите действие.",
   issue_already_attempted: "Токен этой попытки уже создан; повторно получить его значение нельзя. Проверьте список токенов.",
   token_registry_full: "Реестр токенов заполнен. Для новых подключений нужна очистка старых записей реестра.",
   invalid_issue_request: "Укажите название подключения длиной до 64 символов.",
   token_not_found: "Токен не найден. Обновите список.",
-} as Record<string, string>)[String(code)] || "Не удалось выполнить запрос к Herder. Повторите чтение позже.";
+} as Record<string, string>)[String(code)] || "Не удалось выполнить запрос к BezHarness. Повторите чтение позже.";
 
 export function McpConnectionSection(): React.ReactElement {
   const [connection, setConnection] = React.useState<Connection>();
@@ -26,7 +26,7 @@ export function McpConnectionSection(): React.ReactElement {
   const pending = React.useRef(false);
 
   const read = React.useCallback(async (signal?: AbortSignal) => {
-    const response = await fetch(endpoint, { signal, cache: "no-store" }).catch(() => { throw new Error("Не удалось связаться с Herder. Повторите чтение позже."); });
+    const response = await fetch(endpoint, { signal, cache: "no-store" }).catch(() => { throw new Error("Не удалось связаться с BezHarness. Повторите чтение позже."); });
     const body = await response.json().catch(() => { throw new Error("Не удалось прочитать подключение MCP. Проверьте вход в кабинет и повторите чтение."); });
     if (!response.ok) throw new Error(errorText(body.error));
     setConnection(body);
@@ -83,7 +83,7 @@ export function McpConnectionSection(): React.ReactElement {
 
   return <section className="herder-settings-block" aria-label="Подключение MCP">
     <h2>Подключение MCP</h2>
-    <p>Подключите Agent Herder к вашему агенту или MCP-клиенту по HTTP. Токен даёт права владельца на просмотр и управление сессиями.</p>
+    <p>Подключите BezHarness к вашему агенту или MCP-клиенту по HTTP. Токен даёт права владельца на просмотр и управление сессиями.</p>
     {connection && <>
       <label className="herder-settings-field"><span>Адрес MCP</span><input className="herder-settings-input" aria-label="Адрес MCP" readOnly value={connection.url} /></label>
       <div className="herder-settings-actions"><button className="herder-settings-button" type="button" onClick={() => void copy(connection.url, "Адрес MCP скопирован.")}>Скопировать адрес</button></div>
