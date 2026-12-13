@@ -1,0 +1,152 @@
+//! Pure discovery and admission state. No automation is registered here.
+#![allow(dead_code)]
+
+use crate::adapters::chatgpt::{
+    NormalizedMessage, Role,
+    autopilot_commands::{Command, DetectionError, detect_commands, initial_context},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+pub const MISSING_ANSWER: &str = "не вижу предыдущего ответа в хвосте переписки; отправьте в чат любое сообщение и дождитесь ответа";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Start {
+    pub command_id: String,
+    pub manual_key: String,
+    pub hint: Option<String>,
+    pub preceding: Vec<NormalizedMessage>,
+    pub previous_answer: Option<NormalizedMessage>,
+    pub blocked_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Active {
+    pub start: Start,
+    pub off_requested: bool,
+    pub run_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChatRecord {
+    pub version: u64,
+    pub profile: String,
+    pub chat: String,
+    pub cursor: Option<String>,
+    pub last_answer: Option<NormalizedMessage>,
+    pub active: Option<Active>,
+    pub queue: Vec<Start>,
+}
+
+impl ChatRecord {
+    pub fn new(profile: &str, chat: &str) -> Self {
+        Self {
+            version: 0,
+            profile: profile.into(),
+            chat: chat.into(),
+            cursor: None,
+            last_answer: None,
+            active: None,
+            queue: Vec::new(),
+        }
+    }
+}
+
+pub fn manual_key(profile: &str, chat: &str, command: &str) -> String {
+    // Admission caps keys at 200 bytes; a digest also avoids ambiguous tuples.
+    let bytes = serde_json::to_vec(&(profile, chat, command)).expect("strings serialize");
+    format!("autopilot:{}", super::digest(&bytes))
+}
+
+pub fn previous_answer(
+    messages: &[NormalizedMessage],
+    saved: Option<&NormalizedMessage>,
+) -> Result<NormalizedMessage, &'static str> {
+    messages
+        .iter()
+        .rev()
+        .find(|m| {
+            m.role == Role::Assistant
+                && m.end_turn == Some(true)
+                && m.completion_status.as_deref() == Some("finished_successfully")
+        })
+        .cloned()
+        .or_else(|| saved.cloned())
+        .ok_or(MISSING_ANSWER)
+}
+
+pub fn apply_messages(
+    record: &ChatRecord,
+    messages: &[NormalizedMessage],
+    own_ids: &HashSet<String>,
+) -> Result<ChatRecord, DetectionError> {
+    let (cursor, commands, _) = detect_commands(
+        messages,
+        record.cursor.as_deref(),
+        own_ids,
+        record.last_answer.as_ref(),
+    )?;
+    let mut next = record.clone();
+    for command in commands {
+        match command.command {
+            Command::Off => {
+                if let Some(active) = &mut next.active {
+                    active.off_requested = true;
+                }
+                next.queue.clear();
+            }
+            Command::Start(hint) => {
+                let context = initial_context(
+                    messages,
+                    &command.id,
+                    hint.as_deref(),
+                    own_ids,
+                    record.last_answer.as_ref(),
+                )?;
+                let answer = previous_answer(&context.preceding, record.last_answer.as_ref());
+                next.queue.push(Start {
+                    manual_key: manual_key(&record.profile, &record.chat, &command.id),
+                    command_id: command.id,
+                    hint,
+                    preceding: context.preceding,
+                    previous_answer: answer.as_ref().ok().cloned(),
+                    blocked_reason: answer.err().map(str::to_owned),
+                });
+            }
+        }
+    }
+    next.cursor = cursor;
+    next.last_answer = previous_answer(messages, record.last_answer.as_ref()).ok();
+    next.version += 1;
+    Ok(next)
+}
+
+pub fn claim_next(record: &ChatRecord) -> Option<ChatRecord> {
+    if record.active.is_some() || record.queue.is_empty() {
+        return None;
+    }
+    let mut next = record.clone();
+    next.active = Some(Active {
+        start: next.queue.remove(0),
+        off_requested: false,
+        run_id: None,
+    });
+    next.version += 1;
+    Some(next)
+}
+
+/// Boundary for a future cron integration; implementations must compare revisions
+/// atomically and reuse the exact saved start arguments on admission retries.
+pub trait DiscoveryEdge {
+    type Error;
+    fn load(&self, profile: &str, chat: &str) -> Result<Option<ChatRecord>, Self::Error>;
+    fn compare_and_set(
+        &self,
+        record: &ChatRecord,
+        expected_version: u64,
+    ) -> Result<bool, Self::Error>;
+    fn admit(&self, start: &Start) -> Result<String, Self::Error>;
+}
+
+#[cfg(test)]
+mod tests;
