@@ -32,6 +32,7 @@
 ## Backlog
 - [ ] Review the existing dependency vulnerabilities reported by `npm ci` (5 moderate, 11 high, 2 critical); assess applicability before updating dependencies.
 
+- [ ] Remove existing unused-code warnings in browser tab selection and workflow startup reported by `cargo check --bins`.
 - [ ] Review npm audit findings reported by `npm ci`: 18 vulnerabilities, including 11 high and 2 critical; assess applicability and update affected dependencies separately.
 - [ ] **2026-12-12 Нарезка файлов больше 800 строк** (правило размера файла в `AGENTS.md`, мягкий лимит 600, жёсткий 800). Начинать только после завершения разбора всех открытых PR и веток, чтобы не плодить конфликты. Один файл или связка за PR, без смены поведения, поведение сначала фиксируется тестом; рутину делает исполнитель Luna/Terra. Первый кандидат: `crates/herder/src/workflows.rs`. Список кандидатов в описании PR #306. CI-чек на размер не вводим, пока долг не разобран.
 - [ ] 2026-11-24 Двухэтапные ответы между сессиями: по умолчанию ранний реальный текст и итоговый ответ; `expect_reply=false` отключает оба и напоминания. При отсутствии итога существующий хук напоминает получателю ответить и подсказывает точный способ. Только текст assistant, с корреляцией и дедупликацией через существующие delivery/reply_to; без циклов ответа и второго планировщика. Поручение владельца 10.11.2026, план `20261107-herder-v1-core`, `SESSIONREPLIES13`.
