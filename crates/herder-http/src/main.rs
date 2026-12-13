@@ -185,6 +185,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let profile = profiles.pop().ok_or("--trusted-owner-profile required")?;
         let (server, _callback_bindings) = local_owner::server(profile).await?;
         let server = Arc::new(server);
+        let sources = vec![panel::Source::new(
+            &owner.instance,
+            &owner.node,
+            &owner.kind,
+            server.clone(),
+        )];
         return serve_http(
             listener,
             address,
@@ -196,12 +202,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             accepts_opencode_caller,
             server.clone(),
             server,
+            sources,
             oauth.clone(),
         )
         .await;
     }
 
     let (handler, server) = local_owner::owner_multi::build_http(profiles).await?;
+    let sources = handler
+        .panel_owners()
+        .map(|(id, host, harness, server)| panel::Source::new(id, host, harness, Arc::new(server)))
+        .collect();
     serve_http(
         listener,
         address,
@@ -213,6 +224,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         accepts_opencode_caller,
         handler,
         server,
+        sources,
         oauth,
     )
     .await
@@ -319,6 +331,7 @@ async fn serve_http<H: ServerHandler + 'static>(
     accepts_opencode_caller: bool,
     backend: Arc<H>,
     server: Arc<herder::application::scoped_stop::mcp_task_server::ScopedTaskServer>,
+    sources: Vec<panel::Source>,
     oauth: Arc<oauth::OAuthService>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let auth_mode = cfg.mode();
@@ -388,6 +401,7 @@ async fn serve_http<H: ServerHandler + 'static>(
         ))
         .merge(panel::routes(
             panel::Panel {
+                sources: Arc::new(sources),
                 server: server.clone(),
                 harness,
                 host: node,

@@ -1,4 +1,8 @@
 mod chats;
+mod listing;
+#[cfg(test)]
+mod listing_integration;
+pub use listing::Source;
 mod events;
 mod rag;
 mod workflows;
@@ -18,6 +22,7 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct Panel {
+    pub sources: Arc<Vec<Source>>,
     pub server: Arc<ScopedTaskServer>,
     pub harness: String,
     pub host: String,
@@ -69,6 +74,9 @@ impl Panel {
         Ok(row.clone())
     }
     fn row(&self, row: &Value) -> Result<Value, Error> {
+        Self::source_row(row, &self.harness, &self.host)
+    }
+    fn source_row(row: &Value, harness: &str, host: &str) -> Result<Value, Error> {
         let id = row
             .get("id")
             .or_else(|| row.pointer("/address/native_session_id"))
@@ -80,8 +88,8 @@ impl Panel {
             .cloned()
             .unwrap_or_default();
         native.insert("id".into(), json!(id));
-        native.insert("harness".into(), json!(self.harness));
-        native.insert("hostId".into(), json!(self.host));
+        native.insert("harness".into(), json!(harness));
+        native.insert("hostId".into(), json!(host));
         if let Some(held) = row.pointer("/human_stop/held").and_then(Value::as_bool) {
             let meta = native.entry("meta").or_insert_with(|| json!({}));
             if let Some(fields) = meta.as_object_mut() {
@@ -109,14 +117,10 @@ async fn list(
     State(panel): State<Panel>,
     Query(filter): Query<Filter>,
 ) -> Result<Json<Value>, Error> {
-    let value = panel.call("session_list", json!({})).await?;
+    let value = panel.listing().await;
     let mut rows = Vec::new();
-    for item in value["sessions"]
-        .as_array()
-        .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid sessions"))?
-    {
-        let row = panel.row(item)?;
-        if filter.harness.as_ref().is_none_or(|h| h == &panel.harness)
+    for row in value.rows {
+        if filter.harness.as_ref().is_none_or(|h| row["harness"] == h.as_str())
             && filter
                 .status
                 .as_ref()
@@ -128,7 +132,8 @@ async fn list(
     let total = rows.len();
     rows.truncate(filter.limit.unwrap_or(total));
     Ok(Json(
-        json!({"sessions":rows,"total":total,"complete":value["complete"]}),
+        json!({"sessions":rows,"total":total,"complete":value.degraded.is_empty(),
+            "partial":!value.degraded.is_empty(),"degraded":value.degraded}),
     ))
 }
 

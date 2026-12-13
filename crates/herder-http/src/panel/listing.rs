@@ -1,0 +1,251 @@
+use super::{Arc, Panel, ScopedTaskServer, Value, catalog, json};
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, watch};
+
+type Rows = Vec<Value>;
+type Read = Result<Rows, &'static str>;
+type Snapshot = (Read, bool, bool);
+type Observation<'a> = (&'a str, Read, Option<(u128, Rows)>);
+
+pub(super) struct Listing {
+    pub rows: Rows,
+    pub degraded: Rows,
+    pub warming: bool,
+}
+
+fn wait(elapsed_ms: u128) -> Duration {
+    Duration::from_millis(2000u128.saturating_sub(elapsed_ms) as u64)
+}
+
+fn merge<'a>(sources: impl IntoIterator<Item = (Observation<'a>, bool, bool)>) -> Listing {
+    let mut list = Listing {
+        rows: vec![],
+        degraded: vec![],
+        warming: false,
+    };
+    for ((instance, result, cache), partial, warming) in sources {
+        list.warming |= warming;
+        match result {
+            Ok(rows) => {
+                if partial {
+                    list.degraded
+                        .push(json!({"instance":instance,"error":"partial","cached":false}));
+                }
+                list.rows.extend(rows);
+            }
+            Err(error) => {
+                let fallback = cache.filter(|(age, _)| {
+                    *age <= 60_000
+                        && matches!(
+                            error,
+                            "timeout"
+                                | "owner_read_timeout"
+                                | "owner_busy"
+                                | "owner_adapter_unavailable"
+                        )
+                });
+                list.degraded
+                    .push(json!({"instance":instance,"error":error,"cached":fallback.is_some()}));
+                if let Some((_, rows)) = fallback {
+                    list.rows.extend(rows);
+                }
+            }
+        }
+    }
+    list
+}
+
+#[derive(Default)]
+struct State {
+    pending: Option<watch::Receiver<Option<Snapshot>>>,
+    cache: Option<(Instant, Rows)>,
+}
+
+#[derive(Clone)]
+pub struct Source {
+    instance: String,
+    host: String,
+    harness: String,
+    server: Arc<ScopedTaskServer>,
+    state: Arc<Mutex<State>>,
+}
+
+fn project(value: &Value, harness: &str, host: &str) -> Snapshot {
+    let rows = value["sessions"]
+        .as_array()
+        .ok_or("invalid_sessions")
+        .and_then(|items| {
+            items
+                .iter()
+                .map(|item| Panel::source_row(item, harness, host).map_err(|_| "invalid_session"))
+                .collect()
+        });
+    (
+        rows,
+        value["complete"] != true
+            || value["native_coverage_complete"] == false
+            || value["partial"] == true
+            || value["warming"] == true,
+        value["warming"] == true,
+    )
+}
+
+impl Source {
+    pub fn new(instance: &str, host: &str, harness: &str, server: Arc<ScopedTaskServer>) -> Self {
+        Self {
+            instance: instance.into(),
+            host: host.into(),
+            harness: harness.into(),
+            server,
+            state: Arc::default(),
+        }
+    }
+
+    async fn read(&self) -> Result<Snapshot, &'static str> {
+        let request =
+            catalog::dispatch("session_list", json!({})).map_err(|_| "invalid_request")?;
+        let reply = self.server.panel_call(request).await.ok_or("unsupported")?;
+        let value = reply.structured_content.unwrap_or(Value::Null);
+        if reply.is_error == Some(true) {
+            return Err(failure(&value));
+        }
+        Ok(project(&value, &self.harness, &self.host))
+    }
+
+    // Both endpoints share one admitted refresh. A late success warms the next request.
+    async fn observe(&self, start: Instant) -> (Observation<'_>, bool, bool) {
+        let mut rx = {
+            let mut state = self.state.lock().await;
+            state
+                .pending
+                .get_or_insert_with(|| {
+                    let (tx, rx) = watch::channel(None);
+                    let source = self.clone();
+                    tokio::spawn(async move {
+                        let result = source
+                            .read()
+                            .await
+                            .unwrap_or_else(|e| (Err(e), false, false));
+                        let mut state = source.state.lock().await;
+                        match &result {
+                            (Ok(rows), false, _) => {
+                                state.cache = Some((Instant::now(), rows.clone()))
+                            }
+                            (Err("owner_refused"), _, _) => state.cache = None,
+                            _ => (),
+                        }
+                        tx.send_replace(Some(result));
+                        state.pending = None;
+                    });
+                    rx
+                })
+                .clone()
+        };
+        let (rows, partial, warming) =
+            match tokio::time::timeout(wait(start.elapsed().as_millis()), rx.changed()).await {
+                Ok(Ok(())) => rx.borrow().clone().unwrap(),
+                Ok(Err(_)) => {
+                    let mut state = self.state.lock().await;
+                    if state.pending.as_ref().is_some_and(|p| p.same_channel(&rx)) {
+                        state.pending = None;
+                    }
+                    (Err("worker_failed"), false, false)
+                }
+                Err(_) => (Err("timeout"), false, false),
+            };
+        let cache = if rows.is_err() {
+            self.state
+                .lock()
+                .await
+                .cache
+                .as_ref()
+                .map(|(at, rows)| (at.elapsed().as_millis(), rows.clone()))
+        } else {
+            None
+        };
+        ((&self.instance, rows, cache), partial, warming)
+    }
+}
+
+fn failure(value: &Value) -> &'static str {
+    match value["code"].as_str() {
+        Some("owner_read_timeout" | "owner_read_cooling_down") => "owner_read_timeout",
+        Some("owner_busy" | "owner_queue_full" | "owner_queue_timeout" | "node_busy") => {
+            "owner_busy"
+        }
+        Some("owner_adapter_unavailable") => "owner_adapter_unavailable",
+        _ => "owner_refused",
+    }
+}
+
+impl Panel {
+    pub(super) async fn listing(&self) -> Listing {
+        let start = Instant::now();
+        let results =
+            futures_util::future::join_all(self.sources.iter().map(|s| s.observe(start))).await;
+        merge(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_keeps_source_identity_and_coverage() {
+        let (rows, partial, warm) = project(
+            &json!({"sessions":[{"id":"a"}],"complete":true,"native_coverage_complete":false}),
+            "codex",
+            "node",
+        );
+        let rows = rows.unwrap();
+        assert_eq!(rows[0]["hostId"], "node");
+        assert_eq!(rows[0]["harness"], "codex");
+        assert!(partial && !warm);
+        assert!(project(&Value::Null, "x", "y").0.is_err());
+        assert!(
+            merge([(
+                ("a", Err("owner_refused"), Some((0, vec![json!(1)]))),
+                false,
+                false
+            )])
+            .rows
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn deadline_and_cache_boundaries() {
+        assert_eq!(
+            failure(&json!({"code":"owner_read_cooling_down"})),
+            "owner_read_timeout"
+        );
+        assert_eq!(failure(&json!({"code":"unauthorized"})), "owner_refused");
+        assert_eq!(wait(1999), Duration::from_millis(1));
+        assert_eq!(wait(2001), Duration::ZERO);
+        let cached = vec![json!({"id":"old"})];
+        let good = Ok(vec![json!({"id":"fresh"})]);
+        let bad = Err("timeout");
+        let list = merge([
+            (("a", good, None), false, false),
+            (("b", bad, Some((60_000, cached.clone()))), false, false),
+            (
+                ("c", Err("owner_busy"), Some((60_001, cached))),
+                false,
+                false,
+            ),
+        ]);
+        assert_eq!(list.rows, [json!({"id":"fresh"}), json!({"id":"old"})]);
+        assert_eq!(
+            list.degraded,
+            [
+                json!({"instance":"b","error":"timeout","cached":true}),
+                json!({"instance":"c","error":"owner_busy","cached":false})
+            ]
+        );
+        let empty = merge([(("a", Ok(vec![]), Some((0, vec![json!(1)]))), false, false)]);
+        assert!(empty.rows.is_empty() && empty.degraded.is_empty());
+        let warm = merge([(("b", Ok(vec![]), None), true, true)]);
+        assert!(warm.warming && warm.degraded[0]["error"] == "partial");
+    }
+}

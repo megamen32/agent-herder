@@ -28,7 +28,7 @@ use std::{borrow::Cow, collections::HashSet, sync::Arc};
 #[path = "owner_fleet.rs"]
 mod owner_fleet;
 
-struct MultiOwner {
+pub struct MultiOwner {
     bindings: Arc<Vec<BoundOwner>>,
 }
 
@@ -1202,18 +1202,17 @@ async fn build_bindings(
 
 pub async fn build_http(
     profiles: Vec<OpenedOwner>,
-) -> Result<(Arc<impl ServerHandler>, Arc<ScopedTaskServer>), Box<dyn std::error::Error>> {
+) -> Result<(Arc<MultiOwner>, Arc<ScopedTaskServer>), Box<dyn std::error::Error>> {
     let bindings = Arc::new(build_bindings(profiles).await?);
-    let primary = bindings
-        .iter()
-        .find(|binding| binding.adapter_available)
-        .unwrap_or(&bindings[0])
-        .server
-        .clone();
+    let owner = Arc::new(MultiOwner { bindings: bindings.clone() });
+    let primary = owner.primary().server.clone();
     super::owner_callbacks::start(Arc::downgrade(&bindings));
     FleetPort::attach(&bindings);
-    Ok((Arc::new(MultiOwner { bindings }), Arc::new(primary)))
+    Ok((owner, Arc::new(primary)))
 }
+
+#[path = "panel_owners.rs"]
+mod panel_owners;
 
 pub async fn serve(profiles: Vec<OpenedOwner>) -> Result<(), Box<dyn std::error::Error>> {
     let bindings = build_bindings(profiles).await?;
