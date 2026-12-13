@@ -114,7 +114,7 @@ describe("the card of a project answers the owner without the internals", () => 
     // The meaning for the owner stays.
     expect(explainer).toContain("Списки моделей — это фильтр проекта.");
     expect(explainer).toContain("Что мешает запуску.");
-    expect(explainer).toContain("Herder идёт по списку сверху вниз");
+    expect(explainer).toContain("BezHarness идёт по списку сверху вниз");
   });
 
   it("judges no money anywhere on the screen", () => {

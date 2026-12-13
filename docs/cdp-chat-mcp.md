@@ -5,15 +5,15 @@ injected Chrome CDP page. It has two MCP entrypoints:
 
 - The standalone stdio server (`dist/cdp-chat-mcp.js`) keeps the short tool
   names documented below for compatibility.
-- Agent Herder registers the same capability under the `cdp_*` namespaced tool
+- BezHarness registers the same capability under the `cdp_*` namespaced tool
   names when `CDP_CHAT_DRIVER_MODULE` is configured. Its existing coding-agent
   tools, including `send_message`, remain unchanged.
 
 A driver module that also exposes an `agentHarnessDriver` registers the
-`chatgpt` harness, so the chats of the owned page become Agent Herder
+`chatgpt` harness, so the chats of the owned page become BezHarness
 sessions. See [the ChatGPT harness guide](chatgpt-harness.md).
 
-Agent Herder creates one `CdpChatClient` for each MCP server/session. The
+BezHarness creates one `CdpChatClient` for each MCP server/session. The
 fixture binding, opaque references, page lease, and write gates therefore do
 not cross between separate stdio or HTTP MCP sessions. The HTTP route creates
 the server when a new MCP initialize request creates a session.
@@ -59,7 +59,7 @@ The concrete CDP route exposes these two read-only operations only.
 edited, or used as a test target. Attachment byte downloads remain the next
 vertical after the first real archive proves the actual accessible controls.
 
-In Agent Herder these tools are `cdp_list_chats`, `cdp_export_chat`, and
+In BezHarness these tools are `cdp_list_chats`, `cdp_export_chat`, and
 `cdp_export_visible_chats`.
 The standalone server uses their short names.
 
@@ -86,7 +86,7 @@ and records what it actually contains before any conversion or publishing:
 - `list_account_exports({ limit? })` lists imported ZIP bundles and their
   aggregate manifest counts.
 
-In Agent Herder these names are namespaced as:
+In BezHarness these names are namespaced as:
 
 - `cdp_request_account_export`, `cdp_import_account_export`,
   `cdp_list_account_exports`.
@@ -135,7 +135,7 @@ separate observable browser receipts before they can be advertised.
 - `edit_message({ chatRef, messageRef, text, confirmation: "EDIT_MESSAGE", idempotencyKey, expectedVersion? | expectedText? })`
 - `download_media({ chatRef, messageRef, mediaRef, outputDir? })`
 
-The Agent Herder namespaced equivalents are:
+The BezHarness namespaced equivalents are:
 
 - `cdp_new_chat`, `cdp_list_chats`, `cdp_search_chat`, `cdp_export_chat`
 - `cdp_send_message`, `cdp_edit_message`, `cdp_download_media`
@@ -160,7 +160,7 @@ node dist/cdp-chat-mcp.js
 ```
 
 The separately approved real canary should call `new_chat` (or
-`cdp_new_chat` through Agent Herder) first, retain its returned fixture receipt,
+`cdp_new_chat` through BezHarness) first, retain its returned fixture receipt,
 and use only that `chatRef` for export/media or any explicitly approved write.
 No existing E-Frontier conversation is a canary target.
 

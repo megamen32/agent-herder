@@ -1,11 +1,11 @@
 # ChatGPT harness
 
-The `chatgpt` harness turns ChatGPT chats into Agent Herder sessions. A
+The `chatgpt` harness turns ChatGPT chats into BezHarness sessions. A
 session is one chat in the one ChatGPT page the driver owns: the sidebar is
 the session list, a message is a chat message, and the model picker of the
 page is the model switch.
 
-The harness is available when a ChatGPT driver is configured. Agent Herder
+The harness is available when a ChatGPT driver is configured. BezHarness
 loads it through the same module seam the CDP chat capability uses:
 
 ```bash

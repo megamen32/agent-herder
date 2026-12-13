@@ -62,7 +62,7 @@ describe("Projects page form", () => {
 
   it("shows the Herder incident model and points to launch settings", () => {
     expect(page).toContain("incidentModelRoute(policy)");
-    expect(page).toContain("Модель инцидентов задаётся в политике Herder");
+    expect(page).toContain("Модель инцидентов задаётся в политике BezHarness");
     expect(page).not.toContain("Модель для анализа инцидентов выбирается в");
     expect(page).toContain("onOpenLaunchSettings");
   });

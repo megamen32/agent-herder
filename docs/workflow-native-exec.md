@@ -1,7 +1,7 @@
 # Native workflow processes
 
 `exec()` runs a local program through Herder's existing Rust process runtime.
-It does not create an AI session, call a model, contact GPTAdmin, or fall back to
+It does not create an AI session, call a model, contact BezHands, or fall back to
 an agent. Use `mcp()` for external tools and `ask()` / `agent()` for model work.
 The first version supports local execution on Linux; the workflow stays on its
 own owner node.

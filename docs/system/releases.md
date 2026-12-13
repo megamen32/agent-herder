@@ -4,7 +4,7 @@
 
 ## Что система делает сейчас
 
-Кандидат собирается из зафиксированного чистого source tree; immutable manifest связывает revision, компоненты, профили и хеши. Owner bootstrap создаёт только новую изолированную authority и отказывается усыновлять уже существующее состояние. Он не устанавливает Herder и не мигрирует live database.
+Кандидат собирается из зафиксированного чистого source tree; immutable manifest связывает revision, компоненты, профили и хеши. Owner bootstrap создаёт только новую изолированную authority и отказывается усыновлять уже существующее состояние. Он не устанавливает BezHarness и не мигрирует live database.
 
 Установка проходит существующий release coordinator: admission/lease, rollback snapshot, подготовка состояния, CAS launcher/selector, restart, затем native и TS consumer receipts. Публичный child selector и default CLI selector различны. Компоненты composite release сохраняют собственное происхождение; верхний manifest не доказывает идентичность запущенного core.
 

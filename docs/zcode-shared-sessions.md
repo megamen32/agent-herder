@@ -1,6 +1,6 @@
 # One native executor per ZCode session
 
-Desktop and Agent Herder previously maintained independent native service
+Desktop and BezHarness previously maintained independent native service
 collections. Opening the same persisted ID could load two executors and start
 two turns against the same history. A database row is not runtime ownership.
 

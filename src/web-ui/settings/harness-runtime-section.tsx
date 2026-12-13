@@ -77,7 +77,7 @@ async function saveHarnessRuntime(change: Record<string, unknown>): Promise<Harn
 /** What one harness is, in the words of the table. */
 export function harnessKindText(id: string): string {
   if (id === "chatgpt" || id === "zai") return "браузерный чат: пассивно через intercept hook, пуллинг — по желанию";
-  return "хук-плагин: харнесс сам подключается к Herder";
+  return "хук-плагин: харнесс сам подключается к BezHarness";
 }
 
 /** The state of the site polling, in one line. */
@@ -201,7 +201,7 @@ function harnessRequestLines(harness: HarnessRuntimeHarnessView): string[] {
     ];
   }
   return [
-    "Хук-харнесс сам подключается к Herder: фоновых запросов к сайту нет.",
+    "Хук-харнесс сам подключается к BezHarness: фоновых запросов к сайту нет.",
     "Отправка сообщений в сессию — по вашим действиям и автопилоту.",
   ];
 }
@@ -439,15 +439,15 @@ function HarnessDetail({ harnessId }: { harnessId: string }): React.ReactElement
         </p>
         {browser ? (
           <p className="herder-settings-hint">
-            Браузерный харнесс: сессии живут на сайте, Herder наблюдает страницу через CDP.
+            Браузерный харнесс: сессии живут на сайте, BezHarness наблюдает страницу через CDP.
             Пассивный путь — intercept hook, встроенный в window.fetch страницы: сайт сам
-            присылает список чатов, когда пользователь открывает и обновляет его; Herder не
+            присылает список чатов, когда пользователь открывает и обновляет его; BezHarness не
             запрашивает ничего. Накопленный инвентарь хранится на диске и переживает
             перезапуски.
           </p>
         ) : (
           <p className="herder-settings-hint">
-            Хук-харнесс: агент сам подключается к Herder через плагин-хук (Stop, уведомления).
+            Хук-харнесс: агент сам подключается к BezHarness через плагин-хук (Stop, уведомления).
             Сайт не опрашивается — фоновых запросов нет.
           </p>
         )}
@@ -502,7 +502,7 @@ function HarnessDetail({ harnessId }: { harnessId: string }): React.ReactElement
             )}
           </>
         ) : (
-          <p className="herder-settings-hint">Этот харнесс не опрашивает сайт: фоновых запросов нет, агент сам подключается к Herder.</p>
+          <p className="herder-settings-hint">Этот харнесс не опрашивает сайт: фоновых запросов нет, агент сам подключается к BezHarness.</p>
         )}
       </section>
 
@@ -519,7 +519,7 @@ function HarnessDetail({ harnessId }: { harnessId: string }): React.ReactElement
           </button>
         </div>
         <p className="herder-settings-hint">
-          Выключение глушит плагин-хуки этого харнесса: агент перестаёт сообщать Herder о своих
+          Выключение глушит плагин-хуки этого харнесса: агент перестаёт сообщать BezHarness о своих
           ходах. Остальные харнессы не затрагиваются.
         </p>
       </section>
@@ -537,7 +537,7 @@ function HarnessDetail({ harnessId }: { harnessId: string }): React.ReactElement
           Команда прямо в чате: <code>/pilot</code> — переключить автопилот этой сессии,
           <code> /pilot on</code>, <code>/pilot off</code>, <code>/pilot status</code> (или
           <code> /автопилот вкл|выкл|статус</code>). Команда работает и на самом сайте, и в поле
-          ввода Herder; ответ приходит в тот же чат. Настройка сессии всегда приоритетнее общих
+          ввода BezHarness; ответ приходит в тот же чат. Настройка сессии всегда приоритетнее общих
           настроек.
         </p>
         <p className="herder-settings-hint">

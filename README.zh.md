@@ -1,12 +1,14 @@
-# Agent Herder
+# BezHarness
 
 [English](README.md) · [Русский](README.ru.md)
+
+原名 **Agent Herder**。仓库名和命令行工具名仍为 `agent-herder`。
 
 在一个网页控制台或 MCP 客户端中查看编程代理的进度，找出等待回复的会话。源码构建需要 Git、Rust（通过 rustup 安装）、Node.js 22.12+ 和 npm。
 
 ```mermaid
 flowchart LR
-  A["编程会话"] --> B["Agent Herder"] --> C["网页控制台或 MCP"]
+  A["编程会话"] --> B["BezHarness"] --> C["网页控制台或 MCP"]
 ```
 
 ## 安装

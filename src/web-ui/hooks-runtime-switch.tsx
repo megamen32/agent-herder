@@ -22,26 +22,26 @@ import type { HookKind } from "../hooks/catalog.js";
 export function hooksRuntimeText(view: HooksView | null): string {
   if (!view) return "Состояние хуков читается…";
   if (view.known === false) {
-    return "Состояние хуков неизвестно: herder не ответил или файл состояния повреждён. Пока состояние неизвестно, ни один хук herder не выполняется.";
+    return "Состояние хуков неизвестно: BezHarness не ответил или файл состояния повреждён. Пока состояние неизвестно, хуки не выполняются.";
   }
   if (view.hooksEnabled === true) {
-    return "Хуки Agent Herder включены: herder выполняет свои хуки в сессиях.";
+    return "Хуки BezHarness включены и выполняются в сессиях.";
   }
-  return "Хуки Agent Herder выключены: ни один хук herder не выполняется, сессии работают без них.";
+  return "Хуки BezHarness выключены. Сессии работают без них.";
 }
 
 /** What the general switch will do, as the owner reads the button. */
 export function hooksRuntimeToggleLabel(view: HooksView | null): string {
   if (!view || view.known === false) return "Обновить состояние";
-  return view.hooksEnabled === true ? "Выключить хуки Agent Herder" : "Включить хуки Agent Herder";
+  return view.hooksEnabled === true ? "Выключить хуки BezHarness" : "Включить хуки BezHarness";
 }
 
 /** What the general switch changes, in the words of the confirmation. */
 export function hooksRuntimeConfirmText(enable: boolean): string {
   if (enable) {
-    return "Включить хуки Agent Herder? Herder начнёт выполнять свои хуки в сессиях: подмешивать контекст, отмечать работу с файлами и проверять маршрут модели. Авторизация MCP, права инструментов, ручной Stop и защита квот не затрагиваются.";
+    return "Включить хуки BezHarness? BezHarness начнёт выполнять свои хуки в сессиях: подмешивать контекст, отмечать работу с файлами и проверять маршрут модели. Авторизация MCP, права инструментов, ручной Stop и защита квот не затрагиваются.";
   }
-  return "Выключить хуки Agent Herder? Herder перестанет выполнять свои хуки в сессиях. Авторизация MCP, права инструментов, ручной Stop и защита квот не затрагиваются.";
+  return "Выключить хуки BezHarness? BezHarness перестанет выполнять свои хуки в сессиях. Авторизация MCP, права инструментов, ручной Stop и защита квот не затрагиваются.";
 }
 
 /** The true state of one hook, as the owner reads it. */
@@ -98,11 +98,11 @@ export function HooksRuntimeSwitch(): React.ReactElement {
   };
 
   return (
-    <section className="herder-settings-block" aria-label="Хуки Agent Herder">
-      <h2>Хуки Agent Herder</h2>
+    <section className="herder-settings-block" aria-label="Хуки BezHarness">
+      <h2>Хуки BezHarness</h2>
       <p className="herder-settings-state-line" role="status">{hooksRuntimeText(view)}</p>
       <p className="herder-settings-hint">
-        Хуки — это то, что Agent Herder подвешивает к сессии: подмешивание контекста, отметка работы
+        Хуки — это то, что BezHarness подвешивает к сессии: подмешивание контекста, отметка работы
         с файлами, проверка маршрута модели и решение, можно ли остановить ход. Это необязательная
         интеграция: по умолчанию она выключена, и включать её нужно вручную.
       </p>
@@ -165,7 +165,7 @@ export function HooksRuntimeSwitch(): React.ReactElement {
               type="button"
               className="herder-settings-button"
               disabled={busy}
-              onClick={() => { void apply({ hooksEnabled: pending.enable, reason: pending.enable ? "Владелец включил хуки Agent Herder" : "Владелец выключил хуки Agent Herder" }); }}
+              onClick={() => { void apply({ hooksEnabled: pending.enable, reason: pending.enable ? "Владелец включил хуки BezHarness" : "Владелец выключил хуки BezHarness" }); }}
             >
               Подтвердить
             </button>

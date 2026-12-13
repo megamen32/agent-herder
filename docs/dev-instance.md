@@ -1,4 +1,4 @@
-# Изолированный dev-инстанс Agent Herder
+# Изолированный dev-инстанс BezHarness
 
 Документ предназначен для первого запуска хердера из исходников. Все значения
 ниже являются примером размещения. Для каждого исполнителя нужно выбрать свои
@@ -166,7 +166,7 @@ It should promptly return a queued task. A duplicate attaches to that task.
 Release the read, use `tasks/get` on the original task, and verify one native
 thread start, one first-turn receipt, and both admission leases returned.
 Exact registry `session_resolve` should still work while the Codex owner is
-saturated. A queue ticket survives a client disconnect; a Herder restart never
+saturated. A queue ticket survives a client disconnect; a BezHarness restart never
 replays it. Reconcile interrupted or UNKNOWN receipts before considering a retry.
 
 For deployment acceptance, use only a separately authorized disposable Codex

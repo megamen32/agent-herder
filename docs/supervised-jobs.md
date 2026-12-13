@@ -1,6 +1,6 @@
 # Supervised jobs and resource leases
 
-Agent Herder owns process supervision, resource claims and session continuation. A long operation uses the existing public **resource** and **automation** tools. The process worker is a companion executable in the same release. It renews claims without running an agent or calling a model.
+BezHarness owns process supervision, resource claims and session continuation. A long operation uses the existing public **resource** and **automation** tools. The process worker is a companion executable in the same release. It renews claims without running an agent or calling a model.
 
 ## Standard procedure for every harness
 
