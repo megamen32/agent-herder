@@ -5,6 +5,30 @@ use herder::{
 };
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
+fn project_history(id: &str, history: &Value) -> Result<Vec<Value>, ()> {
+    Ok(history["messages"].as_array().ok_or(())?.iter().enumerate().map(|(index, msg)| {
+        let role = msg["role"].as_str().unwrap_or("system");
+        let text = match &msg["content"] {
+            Value::String(s) => s.clone(),
+            Value::Array(parts) => parts.iter().filter_map(|p| p.as_str().or_else(|| p["text"].as_str())).collect::<Vec<_>>().join("\n"),
+            _ => String::new(),
+        };
+        json!({"id":format!("{id}:{index}"),"role":role,"text":text,"timestamp":msg["timestamp"]})
+    }).collect())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn history_projection_handles_content_and_missing_messages() {
+        let history = json!({"messages":[{"role":"user","content":[{"text":"one"},"two"]},{"content":"done"}]});
+        assert_eq!(json!(project_history("s", &history).unwrap()), json!([
+            {"id":"s:0","role":"user","text":"one\ntwo","timestamp":null},
+            {"id":"s:1","role":"system","text":"done","timestamp":null}
+        ]));
+        assert!(project_history("s", &json!({})).is_err());
+    }
+}
 
 pub struct FastAgentReader {
     pub instance: InstanceRef,
@@ -70,19 +94,7 @@ impl ScopedMessageReader for FastAgentReader {
         if let Some((_, path)) = histories.into_iter().max() {
             let history: Value =
                 serde_json::from_slice(&fs::read(path).map_err(|_| ())?).map_err(|_| ())?;
-            for (index, msg) in history["messages"].as_array().ok_or(())?.iter().enumerate() {
-                let role = msg["role"].as_str().unwrap_or("system");
-                let text = match &msg["content"] {
-                    Value::String(s) => s.clone(),
-                    Value::Array(parts) => parts
-                        .iter()
-                        .filter_map(|p| p.as_str().or_else(|| p["text"].as_str()))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    _ => String::new(),
-                };
-                messages.push(json!({"id":format!("{id}:{index}"),"role":role,"text":text,"timestamp":msg["timestamp"]}));
-            }
+            messages = project_history(id, &history)?;
         }
         Ok(
             json!({"messages":messages,"next_cursor":null,"backwards_cursor":null,"partial":partial}),
