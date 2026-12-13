@@ -273,6 +273,17 @@ pub(super) fn apply_with(
     apply_importing(dir, resource, op, now, None, decide, false)
 }
 
+pub(super) fn open_lock(dir: &Path, resource: &str) -> io::Result<fs::File> {
+    fs::create_dir_all(dir)?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join(format!("{}.lock", basename(resource))))
+}
+
 fn apply_importing(
     dir: &Path,
     resource: &str,
@@ -286,14 +297,7 @@ fn apply_importing(
     let name = basename(resource);
     let mut warnings = Vec::new();
     let result = (|| -> io::Result<Value> {
-        fs::create_dir_all(dir)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(dir.join(format!("{name}.lock")))?;
+        let lock = open_lock(dir, resource)?;
         // A second healthy writer should see the first writer's position.
         // Only an unresponsive lock owner turns coordination off.
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
