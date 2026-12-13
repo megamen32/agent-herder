@@ -10,6 +10,7 @@ import select
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -64,16 +65,27 @@ def launcher(config, extra=(), sso=False, stderr=None):
         sso_thread = threading.Thread(target=sso_server.serve_forever, daemon=True)
         sso_thread.start()
         environment["AGENT_HERDER_SSO_CHECK_URL"] = f"http://127.0.0.1:{sso_server.server_port}/check"
-    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment) as child:
+    with tempfile.TemporaryFile(mode="w+t") as child_stdout, tempfile.TemporaryFile(mode="w+t") as child_stderr, subprocess.Popen(args, stdout=child_stdout, stderr=subprocess.PIPE, text=True, env=environment) as child:
         line = ""
+        drain = None
         try:
             assert select.select([child.stderr], [], [], 20)[0], "startup timeout"
             line = child.stderr.readline().strip()
             assert "listening on " in line, line
+            def drain_stderr():
+                for chunk in child.stderr:
+                    child_stderr.write(chunk)
+            drain = threading.Thread(target=drain_stderr)
+            drain.start()
             yield "http://" + line.split("listening on ")[1]
         finally:
             child.terminate()
-            out, err = child.communicate(timeout=10)
+            child.wait(timeout=10)
+            if drain is not None:
+                drain.join(timeout=5)
+            child_stdout.seek(0)
+            child_stderr.seek(0)
+            out, err = child_stdout.read(), child_stderr.read()
             record(line + "\n" + out + err)
             if stderr is not None:
                 stderr.extend(err.splitlines())

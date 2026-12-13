@@ -2,12 +2,13 @@
 import json
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 journal = Path(os.environ["HOME"]) / "messages.json"
 messages = json.loads(journal.read_text()) if journal.exists() else []
 session = {"id": "http-session", "harness": "chatgpt", "title": "HTTP fixture session",
-           "status": "idle", "meta": {"nativeStateObserved": True}, "cwd": os.getcwd(), "lastActivity": "2026-11-29T10:00:00Z"}
+           "status": "idle", "meta": {"nativeStateObserved": True}, "cwd": os.getcwd(), "lastActivity": datetime.now(timezone.utc).isoformat()}
 for line in sys.stdin:
     request = json.loads(line)
     method, params = request["method"], request.get("params", {})
