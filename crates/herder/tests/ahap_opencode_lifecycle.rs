@@ -1,0 +1,142 @@
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    process::{Command, Stdio},
+    thread,
+};
+
+#[test]
+fn native_lifecycle_checks_lineage_and_never_replays_unknown() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let mut row = json!({"id":"ses_root","projectID":"p","location":{"directory":"/a"},"time":{"created":1,"updated":2},"title":"old"});
+        let mut child = row.clone();
+        child["id"] = json!("ses_child");
+        child["parentID"] = json!("ses_root");
+        let mut forks = 0;
+        let mut prompts = 0;
+        for socket in listener.incoming() {
+            let mut socket = socket.unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            let mut len = 0;
+            for h in reader.by_ref().lines() {
+                let h = h.unwrap().to_lowercase();
+                if h.is_empty() {
+                    break;
+                }
+                if let Some(n) = h.strip_prefix("content-length: ") {
+                    len = n.parse().unwrap();
+                }
+            }
+            let mut bytes = vec![0; len];
+            reader.read_exact(&mut bytes).unwrap();
+            let body = || serde_json::from_slice::<Value>(&bytes).unwrap();
+            let reply = match line.split_whitespace().take(2).collect::<Vec<_>>().as_slice() {
+                ["GET", "/openapi.json"] => {
+                    json!({"openapi":"3.1.0","paths":{"/api/session":{"get":{},"post":{}},"/api/event":{"get":{}}}})
+                }
+                ["GET", "/api/session/ses_root"] => json!({"data":row}),
+                ["GET", "/api/session/ses_child"] => {
+                    let mut view = child.clone();
+                    if forks == 2 {
+                        view["parentID"] = json!("ses_foreign");
+                    }
+                    view
+                }
+                ["GET", "/api/session?parentID=ses_root&order=asc"] => json!({"data":[child]}),
+                ["POST", "/api/session/ses_root/fork"] => {
+                    forks += 1;
+                    child.clone()
+                }
+                ["PATCH", "/api/session/ses_root"] => {
+                    row.as_object_mut().unwrap().extend(body().as_object().unwrap().clone());
+                    write!(socket, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
+                }
+                ["GET", "/api/session/ses_root/permission"] if forks == 0 => {
+                    json!([{"id":"req_a","sessionID":"ses_root"}])
+                }
+                ["POST", "/api/session/ses_root/permission/req_a/reply"] => {
+                    assert_eq!(body()["decision"], "once");
+                    json!({})
+                }
+                ["POST", "/api/experimental/session/ses_root/wait"] | ["GET", "/api/session/active"] => json!({}),
+                [
+                    "GET",
+                    "/api/session/ses_root/permission" | "/api/session/ses_root/form" | "/api/session/ses_root/inbox",
+                ] => json!([]),
+                ["POST", "/api/session/ses_root/prompt"] => {
+                    assert_eq!(body()["delivery"], "queue");
+                    prompts += 1;
+                    continue; // Lost response after submission.
+                }
+                _ => panic!("unexpected {line}"),
+            }
+            .to_string();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+        }
+        (forks, prompts)
+    });
+    let mut process = Command::new(env!("CARGO_BIN_EXE_herder_ahap_opencode"))
+        .env("OPENCODE_URL", format!("http://{addr}"))
+        .env_remove("OPENCODE_SERVER_PASSWORD")
+        .env("AHAP_HOST_ID", "local")
+        .env("AHAP_INSTANCE_ID", "fixture")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = process.stdin.take().unwrap();
+    let mut lines = BufReader::new(process.stdout.take().unwrap()).lines();
+    let mut call = |method: &str, params: Value| {
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","method":method,"params":params,"id":method})
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert!(v.get("error").is_none(), "{v}");
+        v["result"].clone()
+    };
+    call("initialize", json!({"ahapVersion":"0.1","harness":"opencode"}));
+    call("init", json!({}));
+    let root = json!({"id":"ses_root"});
+    assert_eq!(
+        call("renameSession", json!({"id":"ses_root","options":{"title":"new"}}))["previousTitle"],
+        "old"
+    );
+    assert_eq!(
+        call("setPermissions", json!({"id":"ses_root","options":{"mode":"plan"}}))["ok"],
+        true
+    );
+    assert_eq!(call("getPermissionState", root.clone())["currentMode"], "ask");
+    assert_eq!(
+        call(
+            "respondPermission",
+            json!({"id":"ses_root","permissionId":"req_a","response":"allow"})
+        )["ok"],
+        true
+    );
+    assert_eq!(call("listChildren", root.clone())[0]["id"], "ses_child");
+    assert_eq!(call("getParent", json!({"id":"ses_child"}))["id"], "ses_root");
+    assert_eq!(call("forkSession", root)["sessionId"], "ses_child");
+    let prompt = json!({"id":"ses_root","message":"continue"});
+    assert_eq!(call("forkSession", prompt.clone())["nonRetryable"], true);
+    assert_eq!(call("recover", prompt)["admissionUnknown"], true);
+    drop(input);
+    assert!(process.wait().unwrap().success());
+    drop(TcpStream::connect(addr).unwrap());
+    assert_eq!(server.join().unwrap(), (2, 1));
+}

@@ -20,11 +20,20 @@ use serde_json::{Value, json};
 use std::{env, io};
 mod control;
 mod events;
+mod lifecycle;
 
 const METHODS: &[&str] = &[
     "init",
     "listSessions",
     "getSession",
+    "getParent",
+    "listChildren",
+    "forkSession",
+    "recover",
+    "renameSession",
+    "getPermissionState",
+    "respondPermission",
+    "setPermissions",
     "getSessionMessages",
     "getFirstUserMessage",
     "getNativeMessageLinkage",
@@ -353,6 +362,8 @@ async fn invoke(peer: &OpenCodeConnection, c: &Call) -> Reply {
     let addr = address(id.into());
     let path = format!("/api/session/{id}/message");
     match method {
+        "getParent" | "listChildren" | "forkSession" | "recover" | "renameSession"
+        | "getPermissionState" | "respondPermission" | "setPermissions" => lifecycle::run(peer, c, id).await,
         "sendMessage" => control::send(peer, &addr, control::prompt(opts)?).await,
         "stopSession" | "cancelTurn" => Ok(control::stop(peer, id).await),
         "getMessageAdmission" => {

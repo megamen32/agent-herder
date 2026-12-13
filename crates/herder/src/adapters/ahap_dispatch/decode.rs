@@ -155,6 +155,13 @@ pub(super) fn result(call: &Call, mut v: Value) -> Result<Value, Fault> {
             v.is_null() || (v["sessionId"].as_str() == id && exact(&v["cwd"]))
         }
         "getPermissionState" => v.is_null() || v["target"]["sessionId"].as_str() == id,
+        // A confirmed fork names the new session, not the source of the call.
+        "forkSession" => typed::<ControlResult>(&v)
+            && if v["ok"] == true {
+                exact(&v["sessionId"]) && v["sessionId"].as_str() != id
+            } else {
+                v.get("sessionId").is_none_or(|x| x.as_str() == id || (exact(x) && v["nonRetryable"] == true))
+            },
         "getNativeMessageLinkage" => v.is_null() || typed::<BTreeMap<String, String>>(&v),
         "getSessionSettings" => ["model", "reasoningEffort", "serviceTier"]
             .iter()
