@@ -2146,12 +2146,12 @@ function App() {
         : detailsLoading && activeSession
           ? { kind: "loading", label: "Обновляю состояние сессии…" }
           : undefined;
-  const submitOutboxEntry = async (sessionKey: string, text: string, mode: DeliveryMode, inputId: string, images?: UploadedImage[]) => {
+  const submitOutboxEntry = async (sessionKey: string, text: string, mode: DeliveryMode, inputId: string, images?: UploadedImage[], original?: OutboxEntry) => {
     const { harness, id } = splitKey(sessionKey);
-    const priorHost = outboxRef.current.find(entry => entry.inputId === inputId)?.hostId;
-    const keyed = harnessAdapters.find(adapter => adapter.id === harness)?.capabilities?.stableInputIdRequired;
+    const prior = original ?? outboxRef.current.find(entry => entry.inputId === inputId);
+    if (prior && !prior.hostId) return setOutbox(current => updateOutboxEntry(current, inputId, { status: "failed", nonRetryable: true, error: "В сохранённой записи нет адреса машины. Откройте нужный чат и создайте новое сообщение." }));
     const selectedHost = detailsVerified && details?.session.harness === harness && details.session.id === id ? details.session.hostId : undefined;
-    const hostId = priorHost ?? selectedHost ?? resolveDetailHost(sessionCatalogRef.current, harness, id, directory.localHostId);
+    const hostId = prior?.hostId ?? selectedHost ?? resolveDetailHost(sessionCatalogRef.current, harness, id);
     const next = appendOutboxEntry(outboxRef.current, { inputId, sessionKey, ...(hostId && { hostId }), text, images, mode, createdAt: Date.now(), status: "ready" });
     outboxRef.current = next;
     setOutbox(next);
@@ -2159,10 +2159,7 @@ function App() {
       setOutbox((current) => updateOutboxEntry(current, inputId, { status: "failed", error: "Не удалось сохранить предпросмотр. Сообщение не отправлено; освободите место в истории отправки." }));
       return;
     }
-    if (keyed && !hostId) {
-      setOutbox(current => updateOutboxEntry(current, inputId, { status: "failed", error: "Не удалось подтвердить машину выбранной сессии." }));
-      return;
-    }
+    if (!hostId) return setOutbox(current => updateOutboxEntry(current, inputId, { status: "failed", nonRetryable: true, error: "Не удалось подтвердить машину выбранной сессии." }));
     shouldFollowRef.current = true; setShowScrollToLatest(false);
     await messageDispatcherRef.current.run(sessionKey, async () => {
     const latestEntry=outboxRef.current.find(item=>item.inputId===inputId);
@@ -2224,7 +2221,7 @@ function App() {
   const retryOutboxEntry = async (inputId: string) => {
     const entry = outbox.find((item) => item.inputId === inputId);
     if (!entry || messageDispatcherRef.current.hasPending(inputId) || (entry.status !== "ready" && (entry.status !== "failed" || entry.nonRetryable === true))) return;
-    await submitOutboxEntry(entry.sessionKey, entry.text, entry.mode, entry.inputId, entry.images);
+    await submitOutboxEntry(entry.sessionKey, entry.text, entry.mode, entry.inputId, entry.images, entry);
   };
   const dismissOutboxEntry = (inputId: string) => setOutbox((current) => removeOutboxEntry(current, inputId));
   const cancelQueueEdit=()=>{
@@ -2342,6 +2339,7 @@ function App() {
   // фактически не ушло — отправляем его повторно как steer с новым inputId.
   const steerOutboxEntry = async (inputId: string) => {
     const entry = outboxRef.current.find((item) => item.inputId === inputId);
+    if (entry && !entry.hostId) { setOutbox(current => updateOutboxEntry(current, inputId, { status: entry.status, note: "Нет адреса исходной машины. Очередь не изменена." })); return; }
     if (!entry || !canSteerOutboxEntry(entry, splitKey(entry.sessionKey).harness, harnessAdapters.find(adapter => adapter.id === splitKey(entry.sessionKey).harness)?.capabilities?.steer === true) || !beginOutboxCancel(inputId)) return;
     messageDispatcherRef.current.cancelInput(entry.sessionKey, inputId);
     try {
@@ -2355,7 +2353,7 @@ function App() {
         if (outcome !== "no-job" || entry.status !== "ready") return;
       }
       dismissOutboxEntry(inputId);
-      await submitOutboxEntry(entry.sessionKey, entry.text, "steer", newInputId(), entry.images);
+      await submitOutboxEntry(entry.sessionKey, entry.text, "steer", newInputId(), entry.images, entry);
     } finally {
       endOutboxCancel(inputId);
     }
