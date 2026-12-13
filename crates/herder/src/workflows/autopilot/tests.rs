@@ -39,8 +39,14 @@ async fn autopilot_retry_with_source_leader_and_deleted_workflow() {
     assert_eq!(edge.admit(&start).unwrap(), first);
     app.workflows.delete("sample", selected.revision).unwrap();
     let successor = app.workflows.save_source("sample", source, Some(0)).unwrap();
+    assert!(edge.admit(&start).is_err());
     let next = edge::WorkflowEdge { application: &app, selected: successor, profile: "p", chat: "c" };
     assert!(next.admit(&start).is_err());
+    let mut new_start = start.clone();
+    new_start.command_id = "new".into();
+    new_start.manual_key = manual_key("p", "c", "new");
+    next.admit(&new_start).unwrap();
+    assert!(edge.admit(&new_start).is_err());
 }
 
 #[test]
