@@ -107,13 +107,18 @@ def sha_of_release_path(text):
     return match.group(1) if match else None
 
 
-def _violation(base, live_sha, candidate_sha):
-    """Return (code, message) for the first violated rule, or None."""
+def _candidate_violation(base, candidate_sha):
+    """Return (code, message) when the candidate is not merged into origin/main."""
     if not _is_ancestor(base, candidate_sha, MAIN_REF):
         extra = _log(base, MAIN_REF + ".." + candidate_sha)
         return ("release_candidate_not_in_main",
                 "ОТКАЗ: ветка не влита в main, сделай PR. / REFUSED: the branch is not merged into origin/main, open a PR.\n"
                 "Коммиты вне main / commits not in main:\n" + extra)
+    return None
+
+
+def _discard_violation(base, live_sha, candidate_sha):
+    """Return (code, message) when the candidate would drop commits of one live witness."""
     if live_sha and not _is_ancestor(base, live_sha, candidate_sha):
         extra = _log(base, candidate_sha + ".." + live_sha)
         return ("release_candidate_would_discard_live_commits",
@@ -123,14 +128,30 @@ def _violation(base, live_sha, candidate_sha):
     return None
 
 
-def check_deployable(base, live_sha, candidate_sha, fetch=True):
-    """Raise MainGuardError unless candidate is in origin/main and descends from live."""
-    for sha in (candidate_sha, live_sha):
+def _violation(base, live_sha, candidate_sha):
+    """Return (code, message) for the first violated rule, or None."""
+    return _candidate_violation(base, candidate_sha) or _discard_violation(base, live_sha, candidate_sha)
+
+
+def check_deployable(base, live_sha, candidate_sha, fetch=True, extra_live_shas=()):
+    """Raise MainGuardError unless candidate is in origin/main and descends from every live witness.
+
+    Witnesses: node-config sourceSha plus every extra live revision the caller
+    observed (e.g. the sha parsed from the running process's exe path). A drift
+    between witnesses stays advisory; the ancestry of each real witness is not.
+    """
+    witnesses = [sha for sha in (live_sha, *extra_live_shas) if sha]
+    for sha in (candidate_sha, *witnesses):
         if sha and not SHA_RE.fullmatch(sha):
             raise RuntimeError("release_revision_invalid")
     if fetch:
         fetch_main(base)
-    problem = _violation(base, live_sha, candidate_sha)
+    problem = _candidate_violation(base, candidate_sha)
+    if problem is None:
+        for witness in witnesses:
+            problem = _discard_violation(base, witness, candidate_sha)
+            if problem is not None:
+                break
     if problem is None:
         return
     code, message = problem

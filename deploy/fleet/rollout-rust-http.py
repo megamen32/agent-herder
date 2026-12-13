@@ -74,8 +74,9 @@ def write_atomic(path: Path, value: bytes, mode: int = 0o600) -> None:
 
 
 class RolloutLock:
-    """Exclusive advisory lock serializing rollouts on one catalog."""
+    """Exclusive advisory lock serializing rollouts on one lock path."""
     def __init__(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
         self.handle = open(path, "a+")
         try:
             fcntl.flock(self.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -90,6 +91,28 @@ class RolloutLock:
         fcntl.flock(self.handle, fcntl.LOCK_UN)
         self.handle.close()
         return None
+
+def rollout_lock_paths(catalog: Path, unit: str) -> tuple[Path, Path]:
+    """Serialize on the unit first (it is one service, whatever the catalog), then on catalog-shared files."""
+    state = Path.home() / ".local/state/agent-herder"
+    return (state / f"rollout-{unit}.lock", catalog / ".rollout.lock")
+
+def running_release_sha(unit: str) -> str | None:
+    """Witness of the actually running revision, read from the unit's main PID exe path."""
+    try:
+        status = unit_status(unit)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    pid = status.get("MainPID", "")
+    if status.get("ActiveState") == "active" and pid.isdecimal() and int(pid) > 0:
+        return main_guard.sha_of_release_path(process_binary(pid))
+    return None
+
+def enrollment_transition_error(old_runtime: dict | None, runtime: dict | None, *, restoring: bool) -> str | None:
+    """Pure: a plain release over a paired one silently drops the worker enrollment."""
+    if old_runtime is not None and runtime is None and not restoring:
+        return "enrollment_would_be_dropped"
+    return None
 
 def process_binary(pid: str) -> str:
     return str(Path(f"/proc/{pid}/exe").resolve())
@@ -510,6 +533,12 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         old_release, old_manifest = candidate(catalog, args.previous_sha)
         old_runtime = pair.manifest_pair(old_manifest, str(old_release))
     paired_transition = runtime is not None or old_runtime is not None
+    error = enrollment_transition_error(old_runtime, runtime, restoring=args.rollback)
+    if error:
+        raise ValueError(error)
+    if not args.rollback and old_dropin is None and current.get("runtime") == "rust-http":
+        # A Rust->Rust promote must leave a snapshot rollback can restore.
+        raise ValueError("rust_launch_snapshot_invalid")
     if old_runtime is not None and runtime is None and not args.rollback:
         # A plain release must not silently drop the paired worker enrollment.
         raise ValueError("enrollment_would_be_dropped")
@@ -586,6 +615,9 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
                         or state["dropin"].read_bytes() != command
                         or state["config"].read_bytes() != config or state["current"].resolve() != release):
                     raise ValueError("rust_runtime_generation_changed")
+                if runtime is not None:
+                    pair.require(process_config_selection(generation[0]) == runtime["config"],
+                                 "process_configuration_changed")
                 result = {"state": "completed", "runtime": "rust-http", "sha": args.sha,
                           "pid": generation[0], "invocation": generation[1], "mcpReady": True,
                           "binary_sha256": manifest["binary_sha256"], "backup": str(backup)}
@@ -672,8 +704,14 @@ def main() -> int:
         return 0
     catalog = args.fleet_dir.expanduser().resolve(strict=True)
     if not args.rollback:
-        main_guard.check_deployable(["git", "-C", str(ROOT)], args.previous_sha, args.sha)
-    with RolloutLock(catalog / ".rollout.lock") as lock:
+        # The running process is a live witness on its own: a drifted unit must
+        # not let the rollout discard commits the live binary actually has.
+        running_sha = running_release_sha(args.unit)
+        extra = [sha for sha in {running_sha} - {None, args.previous_sha}]
+        main_guard.check_deployable(["git", "-C", str(ROOT)], args.previous_sha, args.sha,
+                                    extra_live_shas=extra)
+    unit_lock, catalog_lock = rollout_lock_paths(catalog, args.unit)
+    with RolloutLock(unit_lock) as lock, RolloutLock(catalog_lock):
         result = same_revision(args) if args.same_revision_config else apply(args, lock)
         print(json.dumps(result, sort_keys=True))
     return 0

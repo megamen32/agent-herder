@@ -212,6 +212,11 @@ class ApplyPromotion(unittest.TestCase):
             state["config"].write_bytes(original)
             state["current"].symlink_to(root / old)
             args = promotion_args(root, old, new)
+            # An isolated cgroup root keeps the stop/confirm proofs host-independent.
+            cgroup = root / "cgroup"
+            (cgroup / "herder.service").mkdir(parents=True)
+            (cgroup / "cgroup.controllers").touch()
+            (cgroup / "herder.service" / "cgroup.events").write_text("populated 0\n")
             active = "LoadState=loaded\nActiveState=active\nMainPID=42\nControlGroup=/herder.service\nTriggeredBy=\nInvocationID=fixture\n"
             inactive = "LoadState=loaded\nActiveState=inactive\nMainPID=0\nControlGroup=\nTriggeredBy=\n"
             shows, stops, starts = [], [], []
@@ -239,11 +244,13 @@ class ApplyPromotion(unittest.TestCase):
                 return Mock(returncode=0)
             real_quiesce = rollout.quiesce_unit
             real_confirm = rollout.confirm_unit_stopped
+            def quiesce(unit, **kwargs):
+                return real_quiesce(unit, cgroup, **kwargs)
             def confirm(unit, group, *_):
-                return real_confirm(unit, group, Path("/sys/fs/cgroup"))
+                return real_confirm(unit, group, cgroup)
             with (patch.object(rollout, "paths", return_value=state),
                   patch.object(rollout, "candidate", return_value=(release, {"binary_sha256": "fixture"})),
-                  patch.object(rollout, "quiesce_unit", side_effect=lambda unit, **kwargs: real_quiesce(unit, **kwargs)),
+                  patch.object(rollout, "quiesce_unit", side_effect=quiesce),
                   patch.object(rollout, "confirm_unit_stopped", side_effect=confirm, create=True),
                   patch.object(rollout.subprocess, "run", side_effect=command)):
                 with self.assertRaises((ValueError, rollout.subprocess.CalledProcessError)):
@@ -334,6 +341,30 @@ class QuiesceAndLock(unittest.TestCase):
                               candidate_started=candidate_started):
                 self.assertEqual(rollout.rollback_quiescence_action(quiesced, stop_attempted, candidate_started),
                                  expected)
+    def test_enrollment_transition_refuses_only_plain_over_paired_promote(self):
+        paired, plain = {"config": "/x"}, None
+        cases = [
+            (plain, plain, False, None),
+            (paired, plain, False, "enrollment_would_be_dropped"),
+            (paired, plain, True, None),
+            (paired, paired, False, None),
+            (plain, paired, False, None),
+        ]
+        for old_runtime, runtime, restoring, expected in cases:
+            with self.subTest(old=bool(old_runtime), new=bool(runtime), restoring=restoring):
+                self.assertEqual(rollout.enrollment_transition_error(old_runtime, runtime, restoring=restoring),
+                                 expected)
+    def test_rollout_lock_paths_are_unit_scoped_and_catalog_scoped(self):
+        unit_lock, catalog_lock = rollout.rollout_lock_paths(Path("/fleet"), "agent-herder.service")
+        self.assertIn("rollout-agent-herder.service.lock", str(unit_lock))
+        self.assertEqual(catalog_lock, Path("/fleet/.rollout.lock"))
+        other_unit, _ = rollout.rollout_lock_paths(Path("/fleet"), "other.service")
+        other_catalog, _ = rollout.rollout_lock_paths(Path("/other-fleet"), "agent-herder.service")
+        self.assertNotEqual(unit_lock, other_unit, "one systemd unit must have one lock everywhere")
+        self.assertNotEqual(catalog_lock, other_catalog)
+        with rollout.RolloutLock(unit_lock):
+            with self.assertRaisesRegex(ValueError, "rollout_busy"):
+                rollout.RolloutLock(unit_lock)
     def test_rollout_lock_is_exclusive(self):
         with tempfile.TemporaryDirectory() as directory:
             lock_path = Path(directory) / ".rollout.lock"

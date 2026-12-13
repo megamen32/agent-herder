@@ -71,6 +71,7 @@ class RustRuntimeReleaseTests(unittest.TestCase):
             args = ["rollout-rust-http.py", "--fleet-dir", fleet, "--sha", "a" * 40,
                     "--previous-sha", "b" * 40, "--apply"]
             with (patch.object(ROLLOUT_MODULE.sys, "argv", args),
+                  patch.object(ROLLOUT_MODULE, "running_release_sha", return_value=None),
                   patch.object(ROLLOUT_MODULE.main_guard, "check_deployable",
                                side_effect=RuntimeError("lineage_unverified")) as guard,
                   patch.object(ROLLOUT_MODULE, "RolloutLock") as lock):
@@ -78,6 +79,7 @@ class RustRuntimeReleaseTests(unittest.TestCase):
                     ROLLOUT_MODULE.main()
                 self.assertEqual(guard.call_args.args[1:], ("b" * 40, "a" * 40))
                 lock.assert_not_called()
+
 
     def test_rust_promote_carries_the_auth_config(self):
         args = MODULE.parser().parse_args([
@@ -184,6 +186,18 @@ class RustRolloutAcceptanceTests(unittest.TestCase):
         result = ROLLOUT_MODULE.apply(self.args, Mock())
         self.assertEqual(self.probe.call_args.args[:2], (18787, "https://old.example.test"))
         self.assertTrue(result["mcpReady"])
+
+    def test_promote_refuses_when_no_snapshot_can_be_restored(self):
+        # A Rust->Rust promote without an existing drop-in cannot be rolled back:
+        # it must be refused before the unit is stopped, not after the receipt.
+        self.dropin.unlink()
+        with patch.object(ROLLOUT_MODULE, "candidate",
+                          return_value=(self.green, {"binary_sha256": ROLLOUT_MODULE.digest(self.green)})):
+            with self.assertRaisesRegex(ValueError, "rust_launch_snapshot_invalid"):
+                ROLLOUT_MODULE.apply(self.args, Mock())
+        self.run.assert_not_called()
+        self.quiesce.assert_not_called()
+        self.assertEqual(self.current.resolve(), self.blue.parent)
 
 
     def test_systemd_active_without_mcp_restores_old_launch(self):
