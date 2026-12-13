@@ -29,7 +29,7 @@ async function chatGptNative(operation, request) {
   class ReadFailure extends Error {
     constructor(reason, status) { super(reason); this.status = status; }
   }
-  const fail = reason => { throw new ReadFailure(reason); };
+  const fail = (reason, blocker) => { throw Object.assign(new ReadFailure(reason), {blocker}); };
   const validId = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
   const exact = id => location.origin === origin && !location.search && !location.hash &&
     location.pathname === (id === null ? '/' : '/c/' + id);
@@ -209,6 +209,6 @@ async function chatGptNative(operation, request) {
     return {origin, scope, value};
   } catch (error) {
     if (!(error instanceof ReadFailure)) throw error;
-    return {origin, scope, error: error.message, status: error.status};
+    return {origin, scope, error: error.message, status: error.status, blocker: error.blocker};
   }
 }

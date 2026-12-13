@@ -1,5 +1,7 @@
 # Roadmap
 
+- [ ] ChatGPT Maha: verify recovery after a lost anchor and stage-specific pre-send refusals on the installed native adapter, without replaying uncertain sends.
+
 - [ ] Rollout: [import legacy cadence rows](docs/cadence-scheduler.md) on each owner and verify the first wait receipt before retiring the fenced store.
 
 ## Active P0 — Agent Herder: unified process leases and native resume (handoff 2026-11-15)

@@ -370,7 +370,7 @@ impl ZaiReader {
             .submit_message(None, text)
             .await
             .map_err(|error| match error {
-                crate::adapters::browser::BrowserSubmitError::BeforeSend => ZaiSendError::Preflight,
+                crate::adapters::browser::BrowserSubmitError::BeforeSend | crate::adapters::browser::BrowserSubmitError::Refused(_) => ZaiSendError::Preflight,
                 crate::adapters::browser::BrowserSubmitError::Unknown => {
                     ZaiSendError::ResponseNotObserved { chat_id: None }
                 }

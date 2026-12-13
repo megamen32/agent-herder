@@ -91,11 +91,14 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
-    struct Fake { calls: Mutex<Vec<(String, Value)>>, legacy: bool, invalidated: bool, fail_after_claim: Option<&'static str>, fail_label: bool, busy: bool }
+    struct Fake { calls: Mutex<Vec<(String, Value)>>, legacy: bool, invalidated: bool, fail_after_claim: Option<&'static str>, fail_label: bool, busy: bool, lost: std::sync::atomic::AtomicBool }
     impl BrowserMcp for Fake {
         fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
             let mut calls = self.calls.lock().unwrap();
             calls.push((tool.into(), args.clone()));
+            if tool == "browser_cdp" && self.lost.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                return Err(ParentSinkError { code: "browser_chat_tool_error", message: "TAB_NOT_FOUND".into(), retry_at: None });
+            }
             let claimed = calls.iter().any(|(t, _)| t == "browser_tab_claim");
             if claimed && self.fail_after_claim == Some("list") && tool == "browser_tabs" && args["action"] == "list" { return Err(ParentSinkError::unknown("fixture")); }
             Ok(match tool {
@@ -119,6 +122,29 @@ mod tests {
                 _ => panic!("unexpected call {tool}: {args}"),
             })
         }
+    }
+
+    #[tokio::test]
+    async fn create_replaces_a_missing_anchor_before_recording_a_draft() {
+        let home = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake { legacy: true, ..Fake::default() });
+        let config = Config {
+            provider: Provider::ChatGpt,
+            identity: CdpTargetIdentity {
+                node_id: "node".into(), instance_id: "instance".into(),
+                browser_context_id: "profile".into(), target_id: "bezbrowser-anchor".into(),
+            },
+            endpoint: "https://chatgpt.com".into(), scope: "a".repeat(64), origin_port: None,
+            extension: None, browser_id: Some("profile".into()), bezbrowser_namespace: Some("binding".into()),
+            bezbrowser_legacy_namespace: None, bezbrowser: Some(fake.clone()),
+            home: home.path().into(), cwd: home.path().into(),
+        };
+        let mut sessions = Sessions::open(&config).await.unwrap();
+        fake.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+        sessions.create(&config, "fixture").await.unwrap();
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls.iter().filter(|(t, a)| t == "browser_tabs" && a["action"] == "create").count(), 2);
+        assert!(!calls.iter().any(|(t, a)| t == "browser_tabs" && a["action"] == "close"));
     }
 
     #[tokio::test]
