@@ -49,6 +49,7 @@ pub mod application {
     pub mod fleet;
     pub mod human_request;
     pub mod interface_quota;
+    pub mod launcher_identity;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod lease_queue;
     pub mod list;
