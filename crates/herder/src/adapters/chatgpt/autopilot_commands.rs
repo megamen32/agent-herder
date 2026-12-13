@@ -2,6 +2,10 @@
 use super::{NormalizedMessage, Role};
 use std::collections::HashSet;
 
+#[cfg(test)]
+#[path = "autopilot_commands/tests.rs"]
+mod tests;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Start(Option<String>),
@@ -20,12 +24,21 @@ pub enum DetectionError {
 }
 
 /// A None cursor means first observation, not an empty previous conversation.
-/// Persist the returned cursor and commands atomically to make restarts safe.
+/// Persist the cursor, commands and previous result atomically to make restarts safe.
+/// The returned result is from before the first newly detected command.
 pub fn detect_commands(
     messages: &[NormalizedMessage],
     cursor: Option<&str>,
     own_ids: &HashSet<String>,
-) -> Result<(Option<String>, Vec<DetectedCommand>), DetectionError> {
+    previous_result: Option<&NormalizedMessage>,
+) -> Result<
+    (
+        Option<String>,
+        Vec<DetectedCommand>,
+        Option<NormalizedMessage>,
+    ),
+    DetectionError,
+> {
     let start = match cursor {
         None => messages.len(),
         Some("") => 0,
@@ -37,7 +50,7 @@ pub fn detect_commands(
                 + 1
         }
     };
-    let commands = messages[start..]
+    let commands: Vec<DetectedCommand> = messages[start..]
         .iter()
         .filter_map(|message| {
             if message.role != Role::User || own_ids.contains(&message.id) {
@@ -63,6 +76,10 @@ pub fn detect_commands(
             })
         })
         .collect();
+    let result_end = commands
+        .first()
+        .and_then(|command| messages.iter().position(|message| message.id == command.id))
+        .unwrap_or(messages.len());
     Ok((
         Some(
             messages
@@ -72,30 +89,12 @@ pub fn detect_commands(
                 .unwrap_or_default(),
         ),
         commands,
+        latest_result(&messages[..result_end]).or_else(|| previous_result.cloned()),
     ))
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct InitialContext {
-    /// Full preceding branch for the summarizer; the hint supplements it.
-    pub preceding: Vec<NormalizedMessage>,
-    pub hint: Option<String>,
-    pub result: Option<NormalizedMessage>,
-}
-
-/// Saved context must be journaled when a command is first observed.
-pub fn initial_context(
-    messages: &[NormalizedMessage],
-    command_id: &str,
-    hint: Option<&str>,
-    saved_result: Option<&NormalizedMessage>,
-) -> Result<InitialContext, DetectionError> {
-    let end = messages
-        .iter()
-        .position(|message| message.id == command_id)
-        .ok_or(DetectionError::BoundaryLost)?;
-    let preceding = &messages[..end];
-    let result = preceding
+fn latest_result(messages: &[NormalizedMessage]) -> Option<NormalizedMessage> {
+    messages
         .iter()
         .rev()
         .find(|message| {
@@ -104,104 +103,52 @@ pub fn initial_context(
                 && message.completion_status.as_deref() == Some("finished_successfully")
         })
         .cloned()
-        .or_else(|| saved_result.cloned());
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct InitialContext {
+    /// Full preceding branch for the summarizer; the hint supplements it.
+    pub preceding: Vec<NormalizedMessage>,
+    pub hint: Option<String>,
+    pub result: Option<NormalizedMessage>,
+    pub goal: Option<NormalizedMessage>,
+    pub blocked_reason: Option<String>,
+}
+
+/// `previous_result` must be the last saved answer before this command, not its reply.
+pub fn initial_context(
+    messages: &[NormalizedMessage],
+    command_id: &str,
+    hint: Option<&str>,
+    own_ids: &HashSet<String>,
+    previous_result: Option<&NormalizedMessage>,
+) -> Result<InitialContext, DetectionError> {
+    let end = messages
+        .iter()
+        .position(|message| message.id == command_id)
+        .ok_or(DetectionError::BoundaryLost)?;
+    let preceding = &messages[..end];
+    let result = latest_result(preceding).or_else(|| previous_result.cloned());
+    let goal = preceding
+        .iter()
+        .rev()
+        .find(|message| {
+            message.role == Role::User
+                && !own_ids.contains(&message.id)
+                && !message.text.trim().is_empty()
+        })
+        .cloned();
+    let blocked_reason = match (goal.is_some(), result.is_some()) {
+        (false, false) => Some("Missing goal and result".into()),
+        (false, true) => Some("Missing goal".into()),
+        (true, false) => Some("Missing result".into()),
+        (true, true) => None,
+    };
     Ok(InitialContext {
         preceding: preceding.to_vec(),
         hint: hint.map(str::to_owned),
         result,
+        goal,
+        blocked_reason,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn message(id: &str, role: Role, text: &str) -> NormalizedMessage {
-        NormalizedMessage {
-            id: id.into(),
-            role,
-            text: text.into(),
-            attachments: vec![],
-            create_time: None,
-            model: None,
-            phase: None,
-            completion_status: None,
-            end_turn: None,
-        }
-    }
-    #[test]
-    fn detection_handles_first_boundary_receipts_quotes_and_restart() {
-        let mut messages = vec![message("old", Role::User, "/autopilot")];
-        let (cursor, found) = detect_commands(&messages, None, &HashSet::new()).unwrap();
-        assert!(found.is_empty());
-        messages.extend([
-            message("quote", Role::User, "> /autopilot"),
-            message("own", Role::User, "/autopilot"),
-            message("start", Role::User, " /autopilot hint "),
-            message("reply", Role::Assistant, "/autopilot"),
-            message("off", Role::User, "/autopilot off"),
-        ]);
-        let own = HashSet::from(["own".to_owned()]);
-        let (next, commands) = detect_commands(&messages, cursor.as_deref(), &own).unwrap();
-        assert_eq!(
-            commands,
-            vec![
-                DetectedCommand {
-                    id: "start".into(),
-                    command: Command::Start(Some("hint".into()))
-                },
-                DetectedCommand {
-                    id: "off".into(),
-                    command: Command::Off
-                }
-            ]
-        );
-        assert!(
-            detect_commands(&messages, next.as_deref(), &own)
-                .unwrap()
-                .1
-                .is_empty()
-        );
-        assert_eq!(
-            detect_commands(&messages[1..], cursor.as_deref(), &own),
-            Err(DetectionError::BoundaryLost)
-        );
-        let empty = detect_commands(&[], None, &own).unwrap().0;
-        assert_eq!(
-            detect_commands(
-                &[message("new", Role::User, "/autopilot")],
-                empty.as_deref(),
-                &own
-            )
-            .unwrap()
-            .1
-            .len(),
-            1
-        );
-    }
-    #[test]
-    fn initial_context_excludes_command_reply_and_uses_saved_result() {
-        let mut answer = message("answer", Role::Assistant, "result");
-        answer.end_turn = Some(true);
-        answer.completion_status = Some("finished_successfully".into());
-        let messages = vec![
-            message("goal", Role::User, "goal"),
-            answer.clone(),
-            message("cmd", Role::User, "/autopilot"),
-            message("reply", Role::Assistant, "reply"),
-        ];
-        let context = initial_context(&messages, "cmd", Some("hint"), None).unwrap();
-        assert_eq!(context.result, Some(answer.clone()));
-        assert_eq!(context.preceding.len(), 2);
-        assert_eq!(context.hint.as_deref(), Some("hint"));
-        assert_eq!(
-            initial_context(&messages[2..], "cmd", None, Some(&answer))
-                .unwrap()
-                .result,
-            Some(answer)
-        );
-        assert_eq!(
-            initial_context(&messages, "missing", None, None),
-            Err(DetectionError::BoundaryLost)
-        );
-    }
 }
