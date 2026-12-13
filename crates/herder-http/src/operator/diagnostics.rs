@@ -1,5 +1,6 @@
 //! Optional owner diagnostics; provider failure carries no admission authority.
 mod activity;
+mod logs;
 mod health;
 mod quota_store;
 use axum::{
@@ -232,7 +233,7 @@ pub fn routes(home: PathBuf, _host: String, _server: Arc<ScopedTaskServer>) -> R
         )
         .route("/api/health/remediation", post(health::remediate))
         .route("/api/state-separation", get(unavailable))
-        .route("/api/logs", get(activity::logs))
+        .route("/api/logs", get(logs::logs))
         .route("/api/statistics/activity", get(activity::stats))
         .layer(axum::middleware::map_response(
             |mut r: axum::response::Response| async move {

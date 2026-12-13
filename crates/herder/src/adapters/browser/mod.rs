@@ -3,6 +3,12 @@
 #[cfg(unix)]
 mod drafts;
 mod extension;
+mod tab_choice;
+#[cfg(unix)]
+#[path = "drafts/tab_memory.rs"]
+mod tab_memory;
+#[cfg(unix)]
+mod tab_open;
 pub(crate) mod page;
 #[cfg(unix)]
 mod port;
