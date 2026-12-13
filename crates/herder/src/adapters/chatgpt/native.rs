@@ -44,11 +44,8 @@ pub(super) fn native_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-pub(super) fn check_id(id: &str) -> Result<(), ChatGptReadError> {
-    native_id(id)
-        .then_some(())
-        .ok_or(ChatGptReadError::InvalidResponse)
-}
+pub(super) use super::read_error::check_id;
+use super::read_error::{baseline_error, upload_refusal_is_before_send};
 
 fn upload_descriptors(files: &[BrowserAttachment]) -> Result<Value, BrowserSubmitError> {
     files
@@ -70,10 +67,6 @@ fn upload_descriptors(files: &[BrowserAttachment]) -> Result<Value, BrowserSubmi
         })
         .collect::<Result<Vec<_>, _>>()
         .map(Value::Array)
-}
-
-fn upload_refusal_is_before_send(release: Option<&Value>) -> bool {
-    matches!(release, Some(Value::Bool(_)))
 }
 
 impl ChatGptReader {
@@ -131,6 +124,9 @@ impl ChatGptReader {
                 Err(ChatGptReadError::Normalize(NormalizeError::ContextTooLarge))
             }
             Some("origin") => Err(ChatGptReadError::WrongOrigin),
+            Some("preflight") if op == "baseline" => Err(ChatGptReadError::ComposerPreflight(
+                crate::adapters::browser::Refusal::composer(result["blocker"].as_str()),
+            )),
             Some(_) => Err(ChatGptReadError::InvalidResponse),
         }
     }
@@ -392,7 +388,8 @@ impl ChatGptReader {
         request_key: Option<&str>,
         arm_attempt: Option<&mut dyn FnMut(&[String], &str) -> Result<(), BrowserSubmitError>>,
     ) -> Result<(String, String), BrowserSubmitError> {
-        use BrowserSubmitError::{BeforeSend, Unknown};
+        use BrowserSubmitError::{BeforeSend, Refused, Unknown};
+        use crate::adapters::browser::Refusal;
         if (text.trim().is_empty() && attachments.is_empty())
             || text.len() > 16_000
             || conversation_id.is_some_and(|id| !native_id(id))
@@ -435,8 +432,8 @@ impl ChatGptReader {
         let value = self
             .native("baseline", args.clone())
             .await
-            .map_err(|_| BeforeSend)?;
-        let before: Vec<String> = serde_json::from_value(value).map_err(|_| BeforeSend)?;
+            .map_err(baseline_error)?;
+        let before: Vec<String> = serde_json::from_value(value).map_err(|_| Refused(Refusal::Baseline))?;
         if before.len() > 180
             || before.iter().any(|id| !native_id(id))
             || (conversation_id.is_none() && !before.is_empty())
@@ -493,7 +490,7 @@ impl ChatGptReader {
                 self.fresh_blank = false;
                 return Err(Unknown);
             }
-            _ => return Err(BeforeSend),
+            _ => return Err(Refused(Refusal::Fill)),
         }
         let fresh = self.fresh_blank;
         self.fresh_blank = false;
@@ -502,7 +499,7 @@ impl ChatGptReader {
             Ok(Value::Bool(false))
             | Err(ChatGptReadError::WrongOrigin | ChatGptReadError::AccountMismatch) => {
                 self.fresh_blank = fresh;
-                return Err(BeforeSend);
+                return Err(Refused(Refusal::Click));
             }
             _ => return Err(Unknown),
         }

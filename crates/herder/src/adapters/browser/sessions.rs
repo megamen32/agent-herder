@@ -1,4 +1,5 @@
 mod archive;
+mod anchor;
 use super::{
     BrowserActivity, BrowserAttachment, BrowserSubmitError, Config, Provider, RecoveryInput,
     drafts::{ChatGptAttempt, Draft, DraftState, DraftStore},
@@ -293,12 +294,7 @@ fn local_activity(draft: &Draft) -> BrowserActivity {
     }
 }
 
-fn stored_error(error: std::io::Error) -> RpcError {
-    match error.kind() {
-        std::io::ErrorKind::NotFound => RpcError::Missing,
-        _ => RpcError::Unavailable,
-    }
-}
+use super::protocol::stored_error;
 
 fn native_hint_recheck_status(
     initial: BrowserActivity,
@@ -471,7 +467,7 @@ impl Sessions {
     }
 
     pub(super) async fn create(&mut self, config: &Config, title: &str) -> Result<Value, RpcError> {
-        self.anchor.verify_scope(config).await?;
+        self.verify_create_anchor(config).await?;
         let draft = self.drafts.create(title).map_err(stored_error)?;
         Ok(session(
             config,
@@ -1151,7 +1147,7 @@ impl Sessions {
             Ok(page) => page,
             Err(_) => {
                 self.drafts.reset(key).map_err(|_| Unknown)?;
-                return Err(BeforeSend);
+                return Err(BrowserSubmitError::Refused(super::Refusal::Page));
             }
         };
         let target = fresh.target().to_owned();
@@ -1234,7 +1230,7 @@ impl Sessions {
                 }
                 Ok(message)
             }
-            Err(BeforeSend) => {
+            Err(error @ (BeforeSend | BrowserSubmitError::Refused(_))) => {
                 fresh.close_created().await;
                 self.drafts.reset(key).map_err(|_| Unknown)?;
                 if should_clear_home_draft(config.provider, armed.get()) {
@@ -1245,7 +1241,7 @@ impl Sessions {
                         (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
                     clear_home_draft(config, text, cleanup).await;
                 }
-                Err(BeforeSend)
+                Err(error)
             }
             _ => {
                 if config.provider == Provider::ChatGpt
@@ -1290,7 +1286,7 @@ impl Sessions {
         self.anchor
             .verify_scope(config)
             .await
-            .map_err(|_| BeforeSend)?;
+            .map_err(|_| BrowserSubmitError::Refused(super::Refusal::Scope))?;
         let draft;
         let (remote, target) = match session {
             SessionId::Remote(remote) => (remote, None),

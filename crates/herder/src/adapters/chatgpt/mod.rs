@@ -45,16 +45,8 @@ pub enum NormalizeError {
     ContextTooLarge,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChatGptReadError {
-    Cdp(CdpError),
-    TargetCreate(CdpCreateError),
-    WrongOrigin,
-    AccountMismatch,
-    ProviderStatus(u16),
-    InvalidResponse,
-    Normalize(NormalizeError),
-}
+mod read_error;
+pub use read_error::ChatGptReadError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatGptSendError {
@@ -278,7 +270,7 @@ impl ChatGptReader {
             self.submit_message(None, text)
                 .await
                 .map_err(|error| match error {
-                    BrowserSubmitError::BeforeSend => ChatGptSendError::Preflight,
+                    BrowserSubmitError::BeforeSend | BrowserSubmitError::Refused(_) => ChatGptSendError::Preflight,
                     BrowserSubmitError::Unknown => ChatGptSendError::ResponseNotObserved {
                         conversation_id: None,
                     },

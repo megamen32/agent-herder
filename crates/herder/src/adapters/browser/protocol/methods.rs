@@ -33,3 +33,24 @@ fn archive_only_on_verified_transport_and_provider() {
         }
     }
 }
+pub(in crate::adapters::browser) fn stored_error(error: std::io::Error) -> super::RpcError {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => super::RpcError::Missing,
+        _ => super::RpcError::Unavailable,
+    }
+}
+
+pub(super) fn limit(
+    value: Option<&serde_json::Value>,
+    default: usize,
+    cap: usize,
+) -> Result<usize, super::RpcError> {
+    match value {
+        None => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .filter(|n| *n > 0)
+            .map(|n| n.min(cap as u64) as usize)
+            .ok_or(super::RpcError::Invalid),
+    }
+}

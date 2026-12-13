@@ -1,0 +1,47 @@
+use super::{CdpCreateError, CdpError, NormalizeError};
+use crate::adapters::browser::{BrowserSubmitError, Refusal};
+use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatGptReadError {
+    ComposerPreflight(Refusal),
+    Cdp(CdpError),
+    TargetCreate(CdpCreateError),
+    WrongOrigin,
+    AccountMismatch,
+    ProviderStatus(u16),
+    InvalidResponse,
+    Normalize(NormalizeError),
+}
+
+pub(super) fn baseline_error(error: ChatGptReadError) -> BrowserSubmitError {
+    BrowserSubmitError::Refused(match error {
+        ChatGptReadError::ComposerPreflight(reason) => reason,
+        _ => Refusal::Baseline,
+    })
+}
+
+pub(super) fn check_id(id: &str) -> Result<(), ChatGptReadError> {
+    super::native::native_id(id)
+        .then_some(())
+        .ok_or(ChatGptReadError::InvalidResponse)
+}
+
+pub(super) fn upload_refusal_is_before_send(release: Option<&Value>) -> bool {
+    matches!(release, Some(Value::Bool(_)))
+}
+
+#[test]
+fn baseline_distinguishes_composer_from_transport() {
+    for (error, stage) in [
+        (
+            ChatGptReadError::ComposerPreflight(Refusal::Draft),
+            Refusal::Draft,
+        ),
+        (ChatGptReadError::Cdp(CdpError::Protocol), Refusal::Baseline),
+    ] {
+        assert_eq!(baseline_error(error), BrowserSubmitError::Refused(stage));
+    }
+    assert!(check_id("valid-id").is_ok());
+    assert!(check_id("").is_err());
+}
