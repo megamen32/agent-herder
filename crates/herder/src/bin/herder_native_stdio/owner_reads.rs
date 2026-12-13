@@ -753,13 +753,6 @@ pub(super) fn handle(
                     })
                 })
                 .collect();
-            // No implicit migration or claim that the index is a fresh native snapshot.
-            let version: i64 = db
-                .pragma_query_value(None, "user_version", |r| r.get(0))
-                .map_err(|_| "scope_unavailable")?;
-            if !matches!(version, 4 | 5) {
-                return Err("search_index_unavailable");
-            }
             drop(db); // Never retain a read transaction across the guarded index write.
             let mut refreshed = 0usize;
             let mut partial_snapshot = false;
@@ -800,6 +793,12 @@ pub(super) fn handle(
                 .transpose()?;
             let semantic_ms = stage_start.elapsed().as_millis();
             let db = read_store(policy)?;
+            let version: i64 = db
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .map_err(|_| "scope_unavailable")?;
+            if !matches!(version, 4 | 5) {
+                return Err("search_index_unavailable");
+            }
             // Refresh may outlive a membership revocation. Bind the final ACL
             // and exact addresses to THIS read transaction: search_page retains
             // it for both count and excerpts. A second policy/authority open
@@ -3552,27 +3551,28 @@ mod tests {
                 "unauthorized"
             );
         }
-        assert!(
+        let revision = observation_revision(&identity("alice"), &f.policy, &SessionRef("owned".into())).unwrap();
+        assert_eq!(
             ingest(
                 &identity("bob"),
                 &f.policy,
                 &f.policy.instance,
                 &SessionRef("owned".into()),
                 &raw_text("secret", true),
-                None,
-            )
-            .is_err()
+                Some(&revision),
+            ),
+            Err("unauthorized")
         );
-        assert!(
+        assert_eq!(
             ingest(
                 &identity("alice"),
                 &f.policy,
                 &wrong,
                 &SessionRef("owned".into()),
                 &raw_text("secret", true),
-                None,
-            )
-            .is_err()
+                Some(&revision),
+            ),
+            Err("unauthorized")
         );
         let db = read_store(&f.policy).unwrap();
         assert_eq!(

@@ -706,8 +706,7 @@ mod tests {
     use serde_json::Value;
     use std::{
         fs,
-        os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-        path::PathBuf,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
         sync::{
             Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
@@ -1012,30 +1011,18 @@ mod tests {
         }
     }
     struct Fixture {
-        root: PathBuf,
+        root: tempfile::TempDir,
         authority: ScopedAuthority,
         instance: InstanceRef,
         identity: ConnectionIdentity,
         session: SessionRef,
         grants: Vec<Grant>,
     }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
-        }
-    }
     impl Fixture {
         fn new() -> Self {
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let root = std::env::temp_dir().join(format!(
-                "herder-message-index-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir(&root).unwrap();
-            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-            let db = root.join("state.db");
-            let gate = root.join("gate");
+            let root = tempfile::tempdir().unwrap();
+            let db = root.path().join("state.db");
+            let gate = root.path().join("gate");
             drop(Writer::create_file(&db).unwrap());
             let connection = Connection::open(&db).unwrap();
             connection
@@ -1619,7 +1606,7 @@ mod tests {
                 &[first.clone(), second.clone()],
             )
             .unwrap();
-        let db = Connection::open(fixture.root.join("state.db")).unwrap();
+        let db = Connection::open(fixture.root.path().join("state.db")).unwrap();
         let saved_order = || {
             db.prepare(
                 "SELECT message_id,message_no FROM session_search_messages \
@@ -1700,7 +1687,7 @@ mod tests {
             };
             let result = observe(&window, false);
             assert!(result.is_ok(), "confirmed rows remain usable: {result:?}");
-            let db = Connection::open(fixture.root.join("state.db")).unwrap();
+            let db = Connection::open(fixture.root.path().join("state.db")).unwrap();
             let saved = db
                 .prepare(
                     "SELECT message_id,message_no,content FROM session_search_messages \
@@ -1764,7 +1751,7 @@ mod tests {
             &[user, second], false,
         );
         assert!(result.is_ok(), "a native ordered page must restore the omitted user: {result:?}");
-        let db = Connection::open(fixture.root.join("state.db")).unwrap();
+        let db = Connection::open(fixture.root.path().join("state.db")).unwrap();
         let saved: Vec<(String, u64)> = db.prepare(
             "SELECT message_id,message_no FROM session_search_messages WHERE message_id IN ('a1','u2','a2') ORDER BY message_no",
         ).unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
