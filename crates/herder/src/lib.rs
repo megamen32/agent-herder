@@ -3,6 +3,7 @@ pub mod pr_patch;
 pub mod adapters {
     pub mod ahap;
     pub mod ahap_contract;
+    pub mod ahap_dispatch;
     pub mod ahap_opencode;
     pub mod browser;
     pub mod cdp;
