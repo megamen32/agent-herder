@@ -1,0 +1,159 @@
+use super::*;
+use serde_json::json;
+
+const CONFIG: &str = r#"[{"harness":"opencode","command":" /bin/stub ","args":["serve"],"env":{"A":"b"},"requestTimeoutMs":250}]"#;
+
+#[test]
+fn invalid_entries_fail_loudly() {
+    let valid = json!({"harness":"codex","command":"/bin/x"});
+    assert!(Registry::parse(Some("not json")).is_err());
+    for bad in [
+        json!([]),
+        json!([null]),
+        json!([valid, valid]),
+        json!(vec![valid.clone(); 13]),
+        json!([{"harness":"nope","command":"/bin/x"}]),
+        json!([{"harness":"codex","command":"relative/path"}]),
+        json!([{"harness":"codex","command":"/bin/x","env":{"A":1}}]),
+        json!([{"harness":"codex","command":"/bin/x","env":{"A=B":"x"}}]),
+        json!([{"harness":"codex","command":"/bin/x","requestTimeoutMs":0}]),
+    ] {
+        assert!(Registry::parse(Some(&bad.to_string())).is_err(), "{bad}");
+    }
+    assert!(serde_json::from_str::<Backend>("\"split\"").is_err());
+}
+
+#[test]
+fn factory_and_live_map_share_one_per_instance_choice() {
+    assert_eq!(EXTERNAL_ADAPTERS_ENV, "AGENT_HERDER_EXTERNAL_ADAPTERS");
+    let registry = Registry::parse(Some(CONFIG)).unwrap();
+    let cwd = Path::new("/work");
+    for harness in ["opencode", "codex"] {
+        assert!(matches!(
+            registry.resolve(harness, "old", None, cwd),
+            Ok(Route::Existing)
+        ));
+        assert!(matches!(
+            registry.resolve(harness, "other", Some(Backend::Ts), cwd),
+            Ok(Route::Ts)
+        ));
+    }
+    for (h, id, path) in [
+        ("codex", "a", cwd),
+        ("opencode", " ", cwd),
+        ("opencode", "a", Path::new("relative")),
+    ] {
+        assert!(matches!(
+            registry.resolve(h, id, Some(Backend::Rust), path),
+            Err(AhapError::InvalidConfig)
+        ));
+    }
+    let Route::Rust(Candidate(c)) = registry
+        .resolve("opencode", "new", Some(Backend::Rust), cwd)
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(c.harness, "opencode");
+    assert_eq!(c.instance_id, "new");
+    assert_eq!(c.executable, Path::new("/bin/stub"));
+    assert_eq!(c.args, ["serve"]);
+    assert_eq!(c.cwd, cwd);
+    assert_eq!(c.env, [("A".into(), "b".into())]);
+    assert_eq!(c.timeout, Duration::from_millis(250));
+}
+
+#[test]
+fn partial_reader_cannot_take_over_a_control_profile() {
+    let caps = json!({"methods":["init","listSessions"]});
+    assert!(admit("opencode", &caps, &["listSessions"]).is_ok());
+    for method in [
+        "sendMessage",
+        "getSession",
+        "findNamedSessions",
+        "invalidateHistory",
+        "getNativeWorkspaceDirectory",
+        "subscribeEvents",
+    ] {
+        assert!(matches!(
+            admit("opencode", &caps, &["listSessions", method]),
+            Err(AhapError::Unsupported)
+        ));
+    }
+    for methods in [
+        json!(["init", "unknown"]),
+        json!(["init", "init"]),
+        json!([1]),
+    ] {
+        assert!(matches!(
+            admit("opencode", &json!({"methods":methods}), &[]),
+            Err(AhapError::Protocol)
+        ));
+    }
+    assert!(matches!(
+        admit("opencode", &json!({"methods":["listSessions"]}), &[]),
+        Err(AhapError::Unsupported)
+    ));
+}
+
+#[test]
+fn startup_failure_and_process_death_do_not_restore_a_builtin() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|p| p.join("node"))
+        .find(|p| p.is_file())
+        .unwrap();
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/cabinet-browser-ahap.mjs");
+    let connect = |command: &Path| {
+        let raw =
+            json!([{"harness":"chatgpt","command":command,"args":[fixture],"cwd":dir.path()}]);
+        let registry = Registry::parse(Some(&raw.to_string())).unwrap();
+        let Route::Rust(candidate) = registry
+            .resolve("chatgpt", "a", Some(Backend::Rust), Path::new("/"))
+            .unwrap()
+        else {
+            panic!()
+        };
+        candidate.connect(&["listSessions", "sendMessage", "getSessionMessages"])
+    };
+    assert!(connect(&dir.path().join("missing")).is_err());
+    let adapter = connect(&node).unwrap();
+    for method in ["init", "findNamedSessions"] {
+        assert!(matches!(
+            adapter.call(method, json!({})),
+            Err(AhapError::Unsupported)
+        ));
+    }
+    assert_eq!(adapter.call("listSessions", json!({})).unwrap(), json!([]));
+    let send = |text: &str| {
+        adapter.call(
+            "sendMessage",
+            json!({"id":"s1","options":{"message":text,"inputId":"one"}}),
+        )
+    };
+    assert_eq!(send("hello").unwrap()["nativeInputMessageId"], "native-1");
+    let rows = adapter
+        .call("getSessionMessages", json!({"id":"s1"}))
+        .unwrap();
+    assert_eq!(rows[0]["text"], "hello");
+    assert!(send("lose native response").is_err());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("native.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn empty_configuration_preserves_the_existing_route() {
+    for raw in [None, Some(""), Some("  ")] {
+        let registry = Registry::parse(raw).unwrap();
+        assert!(matches!(
+            registry.resolve("opencode", "a", None, Path::new("/work")),
+            Ok(Route::Existing)
+        ));
+    }
+}
