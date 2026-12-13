@@ -1,3 +1,4 @@
+mod archive;
 use super::{
     BrowserActivity, BrowserAttachment, BrowserSubmitError, Config, Provider, RecoveryInput,
     drafts::{ChatGptAttempt, Draft, DraftState, DraftStore},
@@ -18,8 +19,7 @@ use tokio::time::{Duration, Instant, sleep, timeout_at};
 
 // Leave time for target cleanup and for the reply to cross the owner RPC boundary.
 const CLEANUP_BUDGET: Duration = Duration::from_secs(10);
-// Closing the sending tab, loading a fresh home page and letting the site
-// persist the cleared draft.
+// Reserve time to close the sender and persist a cleared home draft.
 const DRAFT_CLEANUP_BUDGET: Duration = Duration::from_secs(20);
 const DRAFT_CLOSE_RESERVE: Duration = Duration::from_secs(1);
 const REPLY_MARGIN: Duration = Duration::from_secs(2);

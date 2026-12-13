@@ -2,6 +2,9 @@ use super::{launcher_identity::SessionKeys, scoped_stop::session_autopilot::judg
 use serde_json::{Value, json};
 use std::{collections::HashSet, time::Duration};
 use tokio::time::{Instant, sleep};
+#[path = "launcher_judge_retry.rs"]
+mod retry_policy;
+use retry_policy::{Decision, Event, decide};
 type Checked<T> = Result<T, &'static str>;
 
 #[derive(Debug)]
@@ -269,10 +272,6 @@ fn scrub(v: &Value) -> Value {
     }
 }
 
-fn retry(task: Task, error: Failure, attempt: u8, delay: u128, remaining: u128) -> bool {
-    matches!(task, Task::Plan(_)) && error == Failure::Transient && attempt == 0 && remaining > delay
-}
-
 pub struct Request<'a> {
     pub format: Format,
     pub base: &'a str,
@@ -318,8 +317,8 @@ impl Request<'_> {
         let req = self.build(client)?;
         let work = async {
             for attempt in 0..=1 {
-                if Instant::now() >= deadline {
-                    return Err(Failure::Deadline);
+                if let Decision::Stop(e) = decide(Event::BeforeAttempt { expired: Instant::now() >= deadline }, self.task, attempt, self.delay) {
+                    return Err(e);
                 }
                 let fetch = self.fetch(req.try_clone().ok_or(Failure::Invalid)?);
                 let result = tokio::time::timeout(self.attempt_timeout, fetch).await.unwrap_or(Err(Failure::Transient));
@@ -332,15 +331,20 @@ impl Request<'_> {
                         }
                         .map_err(|_| Failure::Invalid);
                     }
-                    Err(e) if retry(self.task, e, attempt, self.delay.as_nanos(), deadline.saturating_duration_since(Instant::now()).as_nanos()) => {
-                        sleep(self.delay).await
-                    }
-                    Err(e) => return Err(e),
+                    Err(e) => match decide(Event::Failed { error: e, remaining: deadline.saturating_duration_since(Instant::now()) }, self.task, attempt, self.delay) {
+                        Decision::Retry(delay) => sleep(delay).await,
+                        Decision::Stop(e) => return Err(e),
+                        Decision::Continue => unreachable!(),
+                    },
                 }
             }
             unreachable!()
         };
-        tokio::select! {biased; _=cancel=>Err(Failure::Cancelled),_=tokio::time::sleep_until(deadline)=>Err(Failure::Deadline),answer=work=>answer}
+        let event = tokio::select! {biased; _=cancel=>Event::Cancelled,_=tokio::time::sleep_until(deadline)=>Event::Deadline,answer=work=>return answer};
+        match decide(event, self.task, 0, self.delay) {
+            Decision::Stop(e) => Err(e),
+            _ => unreachable!(),
+        }
     }
 }
 
@@ -483,18 +487,6 @@ mod tests {
         assert_eq!(decode(Format::Anthropic, true, br#"data: {"type":"error","error":{"type":"overloaded_error"}}"#), Err(Failure::Transient));
         assert_eq!(failure(429, &json!({"error":{"code":1113}})), Failure::Quota);
         assert_eq!(failure(401, &Value::Null), Failure::Rejected);
-        for task in [Task::Completion, Task::Reconcile(&[])] {
-            assert!(!retry(task, Failure::Transient, 0, 1, 2));
-        }
-        for (error, n, remaining, yes) in [
-            (Failure::Transient, 0, 2, true),
-            (Failure::Transient, 1, 2, false),
-            (Failure::Transient, 0, 1, false),
-            (Failure::Invalid, 0, 2, false),
-            (Failure::Quota, 0, 2, false),
-        ] {
-            assert_eq!(retry(Task::Plan(&[]), error, n, 1, remaining), yes);
-        }
     }
 
     #[test]
