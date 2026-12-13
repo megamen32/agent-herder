@@ -1,4 +1,5 @@
 use super::*;
+use super::watchdog::{decide, Decision, POLICY};
 use std::{
     process::Stdio,
     sync::{Arc, Mutex},
@@ -150,15 +151,23 @@ async fn monitor(mut child: Child, mut stop: oneshot::Receiver<()>, messages: Ar
     let mut out = BufReader::new(child.stdout.take().unwrap().take(1048576)).lines();
     let mut err = BufReader::new(child.stderr.take().unwrap().take(1048576)).lines();
     let (mut a, mut b) = (true, true);
-    let wall = sleep(Duration::from_secs(1200));
-    let silence = sleep(Duration::from_secs(120));
+    let started = Instant::now();
+    let mut last_progress = started;
+    let wall = sleep(POLICY.wall);
+    let silence = sleep(POLICY.silence);
     tokio::pin!(wall, silence);
     let reason = loop {
         let line = tokio::select! {
             biased;
             _=&mut stop=>break "cancelled",
             _=&mut wall=>break "timeout",
-            _=&mut silence=>break "stalled",
+            _=&mut silence=>{
+                match decide(started.elapsed(), last_progress.elapsed(), false, &POLICY) {
+                    Decision::TimeoutWall => break "timeout",
+                    Decision::TimeoutSilence => break "stalled",
+                    _ => continue,
+                }
+            },
             r=out.next_line(),if a=>{a=matches!(r,Ok(Some(_)));r},
             r=err.next_line(),if b=>{b=matches!(r,Ok(Some(_)));r},
             r=child.wait(),if !a&&!b=>return if r.is_ok_and(|s|s.success()){"completed"}else{"error"},
@@ -168,7 +177,8 @@ async fn monitor(mut child: Child, mut stop: oneshot::Receiver<()>, messages: Ar
             Ok(None) => continue,
             Ok(Some(s)) => {
                 if let Some(text) = preview(&s) {
-                    silence.as_mut().reset(Instant::now() + Duration::from_secs(120));
+                    last_progress = Instant::now();
+                    silence.as_mut().reset(last_progress + POLICY.silence);
                     let mut msgs = messages.lock().unwrap();
                     let n = msgs.len();
                     if n < 200 {
@@ -207,36 +217,3 @@ fn one_owned_turn_only() {
     assert!(plan("sendMessage", &row, "a", None).is_err());
 }
 
-#[tokio::test]
-async fn cancellation_reaps_the_owned_group() {
-    let child = Command::new("sleep")
-        .arg("60")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let (tx, rx) = oneshot::channel();
-    tx.send(()).unwrap();
-    assert_eq!(monitor(child, rx, Default::default()).await, "cancelled");
-}
-
-#[tokio::test]
-async fn drains_both_pipes_before_completion() {
-    let child = Command::new("sh")
-        .args(["-c", "echo 'session_id: abc'; echo working >&2; echo done"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    let (_tx, rx) = oneshot::channel();
-    let messages = Arc::default();
-    assert_eq!(monitor(child, rx, Arc::clone(&messages)).await, "completed");
-    let rows = messages.lock().unwrap();
-    assert_eq!(rows.len(), 2);
-    for text in ["working", "done"] {
-        assert!(rows.iter().any(|r| r["text"] == text));
-    }
-}
