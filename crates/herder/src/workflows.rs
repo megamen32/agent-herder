@@ -42,7 +42,7 @@ use native_exec::{ExecJournal, NativeExec};
 use tokio::io::{AsyncRead, AsyncReadExt};
 #[cfg(target_os = "linux")]
 mod coderabbit;
-mod dispatch;
+mod dispatch; mod autopilot;
 
 /// Verify a GitHub webhook signature without retaining the webhook secret.
 /// The comparison is constant-time and accepts only the documented sha256
