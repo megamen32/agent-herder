@@ -142,6 +142,12 @@ fn transition_guards_and_recovery() {
     assert!(decide(&reading, &reading, Start(Rust)).is_err());
     let exited = decide(&reading, &reading, Observe(ReaderExited)).unwrap();
     let second = decide(&exited, &exited, Start(Rust)).unwrap();
+    assert!(decide(&first,&first,Observe(PanelBound)).is_err());
+    let panel=decide(&second,&second,Observe(PanelBound)).unwrap();
+    assert!(decide(&panel,&panel,Start(Ts)).is_err());
+    assert!(decide(&panel,&second,Observe(PanelExited)).is_err());
+    let released=decide(&panel,&panel,Observe(PanelExited)).unwrap();
+    assert_eq!(decide(&released,&released,Start(Ts)).unwrap().generation,3);
     assert!(decide(&second, &first, exact()).is_err());
     let rejected = decide(&second, &second, Observe(RejectedReaderExited)).unwrap();
     let rollback = decide(&rejected, &rejected, Start(Ts)).unwrap();
