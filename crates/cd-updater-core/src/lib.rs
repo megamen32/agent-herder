@@ -193,6 +193,7 @@ pub struct Health {
     pub mcp_healthy: Option<bool>,
     pub sessions_preserved: Option<bool>,
     pub resume: Resume,
+    pub admission_closed: Option<bool>,
     pub rollback_drain_confirmed: Option<bool>,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -215,9 +216,7 @@ pub enum HealthDecision {
 }
 
 fn rollback_after_resume(s: &Health, reason: HealthReason) -> HealthDecision {
-    if matches!(s.resume, Resume::Pending | Resume::Succeeded)
-        && s.rollback_drain_confirmed != Some(true)
-    {
+    if s.admission_closed != Some(true) && s.rollback_drain_confirmed != Some(true) {
         HealthDecision::Stop(HealthReason::RollbackBarrierUnconfirmed)
     } else {
         HealthDecision::Rollback(reason)

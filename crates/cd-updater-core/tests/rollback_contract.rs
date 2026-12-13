@@ -30,6 +30,7 @@ fn late_healthy_observation_cannot_accept_release() {
         mcp_healthy: Some(true),
         sessions_preserved: Some(true),
         resume: Resume::Succeeded,
+        admission_closed: None,
         rollback_drain_confirmed: Some(true),
     };
     assert_eq!(
@@ -51,6 +52,7 @@ fn pending_resume_after_deadline_never_authorizes_rollback_without_barrier() {
         mcp_healthy: Some(true),
         sessions_preserved: Some(true),
         resume: Resume::Pending,
+        admission_closed: None,
         rollback_drain_confirmed: None,
     };
     assert_eq!(
@@ -64,5 +66,35 @@ fn pending_resume_after_deadline_never_authorizes_rollback_without_barrier() {
     assert_eq!(
         assess(&drained),
         HealthDecision::Rollback(HealthReason::Timeout)
+    );
+}
+
+#[test]
+fn failed_resume_with_unknown_admission_requires_confirmed_drain() {
+    let health = Health {
+        ownership_intact: Some(true),
+        rollback_failed: false,
+        deadline_expired: false,
+        new_pid: Some(true),
+        binary_matches: Some(true),
+        worker_matches: Some(true),
+        config_matches: Some(true),
+        mcp_healthy: Some(true),
+        sessions_preserved: Some(true),
+        resume: Resume::Failed,
+        admission_closed: None,
+        rollback_drain_confirmed: None,
+    };
+    assert_eq!(
+        assess(&health),
+        HealthDecision::Stop(HealthReason::RollbackBarrierUnconfirmed)
+    );
+    let closed = Health {
+        admission_closed: Some(true),
+        ..health
+    };
+    assert_eq!(
+        assess(&closed),
+        HealthDecision::Rollback(HealthReason::ResumeFailed)
     );
 }
