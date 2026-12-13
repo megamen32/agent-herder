@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { filterLogs, formatLogTime, levelClass, normalizeLogs } from "../src/web-ui/logs-model.js";
+import { filterLogs, formatLogTime, levelClass, normalizeLogs } from "../src/web-ui/logs-console.js";
 
 const row = { time: "2026-12-13T12:34:56Z", last_time: "2026-12-13T12:35:00Z", level: "warn" as const, priority: 4, pid: 12, target: "server::http", message: "Request failed", count: 3 };
 
