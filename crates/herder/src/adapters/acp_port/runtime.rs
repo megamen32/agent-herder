@@ -279,6 +279,9 @@ pub fn serve() -> io::Result<()> {
                 Err(FAILED)
             } else {
                 match method {
+                    "getSession" => sessions(r, &prefix, &harness, &host, &Value::Null, &chrono::Utc::now().to_rfc3339())
+                        .and_then(|rows| lookup(&rows, &format!("{prefix}{}", j.key), !r["nextCursor"].is_null()))
+                        .ok_or(FAILED),
                     "listSessions" => sessions(
                         r,
                         &prefix,

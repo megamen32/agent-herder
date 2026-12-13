@@ -11,6 +11,12 @@ fn profile_and_list() {
         sessions(&json!({"sessions":[{"sessionId":"s","cwd":"/x"}]}), "acp:a:", "claude", "h", &Value::Null, "now")
             .unwrap();
     assert_eq!(rows[0]["id"], "acp:a:s");
+    assert!(methods(&json!({"sessionCapabilities":{"list":{}}}), false).contains(&"getSession"));
+    assert!(!methods(&json!({}), false).contains(&"getSession"));
+    assert_eq!(lookup(&rows, "acp:a:s", false), Some(rows[0].clone()));
+    assert_eq!(lookup(&rows, "acp:a:other", false), Some(Value::Null));
+    assert_eq!(lookup(&rows, "acp:a:s", true), None);
+    assert_eq!(lookup(&json!([rows[0],rows[0]]), "acp:a:s", false), None);
 }
 
 #[test]
