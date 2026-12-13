@@ -48,11 +48,10 @@ import {IncidentSessionRouter, incidentSourceKey} from './automation/incident-se
 import {noticeplaceGroupContinuationPorts} from './automation/noticeplace-group-continuation.js';
 import { createAnthropicCompatibleSessionCompletionJudge, createOpenAICompatibleSessionCompletionJudge, SessionAutostartStore, UnfinishedSessionLauncher, UnfinishedSessionStore, type SessionCompletionJudge, type UnfinishedSessionNotice } from "./autopilot/unfinished-session-launcher.js";
 import { applyOutboundFamilyToProcess } from "./net/outbound-family.js";
-import { createIncidentUpdateSink, deliverIncidentQuestion, readIncidentBinding } from "./autopilot/notice-incident.js";
-import { createNoticePlacePayload, createNoticePlaceSink, drainPendingNotices, loadReceiptStore, persistReceiptStore, type PendingHumanQuestion } from "./autopilot/index.js";
+import { deliverIncidentQuestion, readIncidentBinding } from "./autopilot/notice-incident.js";
+import { createNoticePlacePayload, createNoticePlaceSink, type PendingHumanQuestion } from "./autopilot/index.js";
 import { buildAskHumanRequest } from "./human-request/notice-question.js";
 import { describeAskHumanProducer, loadAskHumanProducer, type AskHumanProducer } from "./human-request/ask-human-producer.js";
-import { acquireLock } from "./autopilot-hook.js";
 import { AgentHerderSessionConverter } from "./session-convert.js";
 import { SessionSupervisor } from "./session-supervisor.js";
 import { getHumanStopStore } from "./human-stop-store.js";
@@ -114,7 +113,6 @@ import { registerSessionTools } from "./mcp/session-tools.js";
 import {withCatalogProjection} from "./mcp/catalog-projection.js";
 import { withToolConsolidation } from "./mcp/tool-consolidation.js";
 import { UserMessageDelivery } from "./user-message-delivery.js";
-import { DeferredDeliverySweeper } from "./deferred-delivery-sweeper.js";
 import {SessionQueueControl} from "./session-queue-control.js";
 import {SessionQueueControlGateway} from "./session-queue-control-gateway.js";
 import { registerResourceOwnershipTools } from "./mcp/resource-ownership-tools.js";
@@ -638,70 +636,6 @@ function createUnfinishedSessionNotifier(): ((notice: UnfinishedSessionNotice) =
     hostId: hostname(),
     signalType: notice.signalType,
   }));
-}
-
-function startCompletionNoticeSweeper(): () => void {
-  const eventUrl = process.env.NOTIFY_CENTER_EVENT_URL?.trim();
-  const token = process.env.NOTIFY_CENTER_TOKEN?.trim();
-  const receiptPath = join(autopilotStateDir, "receipts.json");
-  const lockPath = join(autopilotStateDir, "state.lock");
-  const sink = eventUrl && token ? createNoticePlaceSink({ eventUrl, token }) : { async send() { throw new Error("generic Notice producer is unavailable"); } };
-  const incidentUpdates = createIncidentUpdateSink();
-  const deliverQuestion = createNoticeQuestionDelivery(process.env);
-  let running = false;
-  const sweep = async () => {
-    if (running) return;
-    running = true;
-    try {
-      const readRelease = await acquireLock(lockPath, { waitMs: 250 });
-      if (!readRelease) return;
-      let receipts: Awaited<ReturnType<typeof loadReceiptStore>>;
-      try {
-        receipts = await loadReceiptStore(receiptPath);
-      } finally {
-        await readRelease();
-      }
-      const before = new Map(receipts);
-      if (await drainPendingNotices(receipts, sink, incidentUpdates, deliverQuestion) === 0) return;
-      const delivered = [...before.entries()].flatMap(([key, receipt]) =>
-        (["pendingNotice", "pendingIncidentUpdate", "pendingQuestion"] as const)
-          .filter((field) => receipt[field] && !receipts.get(key)?.[field])
-          .map((field) => ({ key, field, payload: receipt[field] })));
-      const writeRelease = await acquireLock(lockPath, { waitMs: 250 });
-      if (!writeRelease) return;
-      try {
-        const latest = await loadReceiptStore(receiptPath);
-        let changed = false;
-        for (const { key, field, payload } of delivered) {
-          const current = latest.get(key);
-          if (!current || JSON.stringify(current[field]) !== JSON.stringify(payload)) continue;
-          const cleared = { ...current };
-          delete cleared[field];
-          latest.set(key, cleared);
-          changed = true;
-        }
-        if (changed) await persistReceiptStore(receiptPath, latest);
-      } finally {
-        await writeRelease();
-      }
-    } catch (error) {
-      console.error(`[agent-herder] не удалось повторить уведомление о завершении: ${error instanceof Error ? error.message : String(error)}`);
-    } finally {
-      running = false;
-    }
-  };
-  void sweep();
-  const timer = setInterval(() => { void sweep(); }, 30_000);
-  timer.unref?.();
-  return () => clearInterval(timer);
-}
-
-function sameNotice(left: Parameters<ReturnType<typeof createNoticePlaceSink>["send"]>[0], right: Parameters<ReturnType<typeof createNoticePlaceSink>["send"]>[0]): boolean {
-  return left.dedup_key === right.dedup_key
-    && left.correlation_id === right.correlation_id
-    && left.idempotency_key === right.idempotency_key
-    && left.title === right.title
-    && left.body === right.body;
 }
 
 // ===== Register MCP tools =====
@@ -1241,10 +1175,6 @@ async function main() {
   const stopWorkflowService = await workflowService.start();
   process.once("exit", stopWorkflowService);
   const userMessageDelivery = new UserMessageDelivery(adapters,processSupervisor,herderJobs);
-  // Deliver durably parked deferred messages once their target is idle; see
-  // src/deferred-delivery-sweeper.ts. AGENT_HERDER_DEFERRED_SWEEP_INTERVAL_MS=0 disables it.
-  const deferredDeliverySweeper = new DeferredDeliverySweeper(adapters);
-  deferredDeliverySweeper.start();
   const localSessionQueueControl=new SessionQueueControl({jobs:herderJobs,humanStops:humanStopStore,
     readTarget:async target=>{
       if(target.hostId.toLowerCase()!==hostname().toLowerCase()||target.harness!=="zcode")return null;
@@ -1278,8 +1208,6 @@ async function main() {
   process.once("exit", stopAutoCompact);
   const stopProcessObservation = processSupervisor.startObservation(Number(process.env.AGENT_HERDER_SESSION_OBSERVATION_INTERVAL_MS || 5_000));
   process.once("exit", stopProcessObservation);
-  const stopCompletionNoticeSweeper = startCompletionNoticeSweeper();
-  process.once("exit", stopCompletionNoticeSweeper);
   const stopPendingQuestions = new PendingQuestionGate({ humanRequests, choices: choiceRegistry });
   backgroundAutopilotStop = new BackgroundAutopilotStop({ jobs: herderJobs, adapters, evaluate: async (input) => { const e = await autopilotPolicyStore.readEffective(); return e.policy.judgeMode === "self" ? selfJudgeEvaluate(input) : evaluateAutopilotStop(input); },
     held: (harness, id) => humanStopStore.isHeld(harness, id),
@@ -1509,7 +1437,7 @@ async function main() {
   let shuttingDown = false;
   const shutdown = () => {
     if (shuttingDown) return; shuttingDown = true;
-    stopUnfinishedSessionLauncher(); stopProcessObservation(); stopAutoCompact(); stopCompletionNoticeSweeper();
+    stopUnfinishedSessionLauncher(); stopProcessObservation(); stopAutoCompact();
     for (const stop of stopNativeTurnObservers) stop();
     userMessageDelivery.close();
     void (async () => {
