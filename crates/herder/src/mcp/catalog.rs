@@ -1628,7 +1628,7 @@ actions!(Sessions {
     },
     List {
         project_ref: Option<String>, node_ref: Option<String>, instance_ref: Option<String>, cursor: Option<String>, scope: Option<String>, archived: Option<bool>, parent: Option<String>,
-        /// Keep only the newest N rows (by last activity). Omit for all rows.
+        #[serde(skip)] panel_snapshot: bool,
         limit: Option<u32>,
         /// Keep only rows with this status, e.g. running, idle, completed, failed.
         status: Option<String>,

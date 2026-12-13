@@ -146,7 +146,11 @@ async fn api(
         "/api/session" => match mode.load(Ordering::SeqCst) {
             1 => return (StatusCode::UNAUTHORIZED, Json(json!({}))),
             _ => {
-                let mut data = vec![row.clone()];
+                static REVISION: AtomicU8 = AtomicU8::new(0);
+                let mut first = row.clone();
+                first["time"]["updated"] =
+                    json!(100 + u32::from(REVISION.fetch_add(1, Ordering::SeqCst)) * 1000);
+                let mut data = vec![first];
                 for i in 1..51 {
                     let mut r = row.clone();
                     r["id"] = json!(format!("ses_Page{i}"));
@@ -189,6 +193,26 @@ async fn secondary_and_transport() {
             ));
     let native = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let mut command = Command::new(env!("CARGO_BIN_EXE_herder-http"));
+    let sso = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    command
+        .env(
+            "AGENT_HERDER_SSO_CHECK_URL",
+            format!("http://{}/check", sso.local_addr().unwrap()),
+        )
+        .env("AGENT_HERDER_SSO_OWNER", "owner");
+    tokio::spawn(async move {
+        axum::serve(
+            sso,
+            Router::new().fallback(|| async {
+                (
+                    axum::http::StatusCode::NO_CONTENT,
+                    [("X-GPTAdmin-User", "owner")],
+                )
+            }),
+        )
+        .await
+        .unwrap()
+    });
     command.args(["--listen", "127.0.0.1:0"]);
     for (host, id) in [("primary", "first"), ("secondary", "second")] {
         let profile = root.join(format!("{id}.json"));
@@ -214,8 +238,19 @@ async fn secondary_and_transport() {
                 .map(|a| format!("http://{a}/api/sessions"))
         })
         .unwrap();
+    assert_eq!(reqwest::get(&base).await.unwrap().status(), 401);
+    let client = reqwest::Client::builder()
+        .default_headers(
+            [(reqwest::header::COOKIE, "owner=test".parse().unwrap())]
+                .into_iter()
+                .collect(),
+        )
+        .build()
+        .unwrap();
     let list = || async {
-        reqwest::get(&base)
+        client
+            .get(&base)
+            .send()
             .await
             .unwrap()
             .json::<Value>()
@@ -226,12 +261,16 @@ async fn secondary_and_transport() {
     assert_eq!(warm["sessions"][0]["hostId"], "secondary", "{warm}");
     assert_eq!(warm["total"], 51);
     let last = warm["sessions"][50]["id"].as_str().unwrap();
-    let last_details = reqwest::get(format!("{base}/opencode/{last}/details"))
+    let last_details = client
+        .get(format!("{base}/opencode/{last}/details"))
+        .send()
         .await
         .unwrap();
     assert_eq!(last_details.status(), 200);
     let details = format!("{base}/opencode/ses_Live/details?hostId=secondary");
-    let opened = reqwest::get(&details)
+    let opened = client
+        .get(&details)
+        .send()
         .await
         .unwrap()
         .json::<Value>()
@@ -240,13 +279,23 @@ async fn secondary_and_transport() {
     mode.store(1, Ordering::SeqCst);
     let denied = list().await;
     mode.store(0, Ordering::SeqCst);
-    assert_eq!(list().await["total"], 51);
+    let refreshed = list().await;
+    assert_eq!(refreshed["total"], 51);
+    assert_ne!(warm["sessions"], refreshed["sessions"]);
     native.abort();
     let _ = native.await;
     let stale = list().await;
     assert_eq!(opened["session"]["hostId"], "secondary");
     assert_eq!(denied["sessions"], json!([]));
-    assert_eq!(stale["sessions"], warm["sessions"]);
+    assert_eq!(stale["sessions"], refreshed["sessions"]);
     assert_eq!(stale["degraded"][0]["cached"], true);
-    assert!(!reqwest::get(details).await.unwrap().status().is_success());
+    assert!(
+        !client
+            .get(details)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
 }

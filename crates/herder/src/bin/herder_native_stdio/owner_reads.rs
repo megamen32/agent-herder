@@ -1327,9 +1327,9 @@ fn paginate_listing(
     let catalog::Request::Sessions(mut scope) = request.clone() else {
         return Err("unsupported_cursor");
     };
-    let catalog::Sessions::List { cursor: bound, .. } = &mut scope else {
-        return Err("unsupported_cursor");
-    };
+    let catalog::Sessions::List { cursor: bound, panel_snapshot, .. } = &mut scope else { return Err("unsupported_cursor"); };
+    // Panel consumes one bounded, authorized snapshot; only MCP needs a cursor.
+    if *panel_snapshot && cursor.is_none() { return Ok(value); }
     *bound = None;
     let snapshot = URL_SAFE_NO_PAD.encode(Sha256::digest(
         json!([principal.id.0, caller_session, instance, scope, &value])
@@ -2382,7 +2382,7 @@ mod tests {
             archived: None,
             parent: None,
             limit: None,
-            status: None,
+            status: None, panel_snapshot: false,
         })
     }
     fn raw() -> Value {
@@ -3893,7 +3893,7 @@ for line in sys.stdin:
                 archived: None,
                 parent: None,
                 limit: None,
-                status: None,
+                status: None, panel_snapshot: false,
             })
         };
         let native = |method: &str, _: Value| {
@@ -3957,7 +3957,7 @@ for line in sys.stdin:
                 archived: None,
                 parent: parent.map(str::to_owned),
                 limit: None,
-                status: None,
+                status: None, panel_snapshot: false,
             })
         };
         let native = |method: &str, _: Value| {

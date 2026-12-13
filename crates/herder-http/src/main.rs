@@ -420,6 +420,7 @@ async fn serve_http<H: ServerHandler + 'static>(
         }).collect()
     };
     let production = ownership.bind(&fleet.peers[0], &readers).await?;
+    let guard_sessions = auth_mode == "oauth" || (auth_mode == "none" && sources.len() > 1);
     let mut routes = Router::new()
         .nest_service("/mcp", service)
         .merge(preflight::routes(fleet.clone(), readers, production))
@@ -438,7 +439,7 @@ async fn serve_http<H: ServerHandler + 'static>(
                 host: node,
             },
             workflow_sso,
-            auth_mode == "oauth",
+            guard_sessions,
         ));
     if let Some(root) = web {
         if !root.join("index.html").is_file() {

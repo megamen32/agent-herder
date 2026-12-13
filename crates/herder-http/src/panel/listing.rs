@@ -93,23 +93,13 @@ impl Source {
     }
 
     async fn read(&self) -> Result<Snapshot, &'static str> {
-        let mut args = json!({});
-        let mut rows = vec![];
-        for _ in 0..42 {
-            let request = catalog::dispatch("session_list", args).map_err(|_| "invalid_request")?;
-            let reply = self.server.panel_call(request).await.ok_or("unsupported")?;
-            let value = reply.structured_content.unwrap_or(Value::Null);
-            if reply.is_error == Some(true) {
-                return Err(failure(&value));
-            }
-            let (page, partial, warming) = project(&value, &self.harness, &self.host);
-            rows.extend(page?);
-            let Some(cursor) = value["next_cursor"].as_str() else {
-                return Ok((Ok(rows), partial, warming));
-            };
-            args = json!({"cursor":cursor});
+        let request = snapshot_request();
+        let reply = self.server.panel_call(request).await.ok_or("unsupported")?;
+        let value = reply.structured_content.unwrap_or(Value::Null);
+        if reply.is_error == Some(true) {
+            return Err(failure(&value));
         }
-        Err("invalid_cursor")
+        Ok(project(&value, &self.harness, &self.host))
     }
 
     // Both endpoints share one admitted refresh. A late success warms the next request.
@@ -167,6 +157,16 @@ impl Source {
     }
 }
 
+pub(super) fn snapshot_request() -> catalog::Dispatched {
+    let mut request = catalog::dispatch("session_list", json!({})).expect("static session list");
+    if let catalog::Request::Sessions(catalog::Sessions::List { panel_snapshot, .. }) =
+        &mut request.request
+    {
+        *panel_snapshot = true;
+    }
+    request
+}
+
 fn transient(code: &str) -> bool {
     matches!(
         code,
@@ -198,6 +198,18 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_is_panel_only() {
+        assert!(matches!(
+            snapshot_request().request,
+            catalog::Request::Sessions(catalog::Sessions::List {
+                panel_snapshot: true,
+                ..
+            })
+        ));
+        assert!(catalog::dispatch("session_list", json!({"panel_snapshot":true})).is_err());
+    }
 
     #[test]
     fn projection_keeps_source_identity_and_coverage() {

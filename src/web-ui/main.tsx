@@ -1015,7 +1015,7 @@ function App() {
     let polling = false;
     const pollEntry = async (item: OutboxEntry) => {
       try {
-        const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-status?inputId=${encodeURIComponent(item.inputId)}`, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]) });
+        const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-status?inputId=${encodeURIComponent(item.inputId)}${item.hostId ? "&hostId=" + encodeURIComponent(item.hostId) : ""}`, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]) });
         if (!response.ok) throw new Error(`status ${response.status}`);
         const payload: unknown = await response.json().catch(() => undefined);
         const patch = reconcileMessageStatus(payload, response.ok);
@@ -2282,7 +2282,7 @@ function App() {
     if (entry.jobId) return entry.jobId;
     const { harness, id } = splitKey(entry.sessionKey);
     try {
-      const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-status?inputId=${encodeURIComponent(entry.inputId)}`, { signal: AbortSignal.timeout(15_000) });
+      const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-status?inputId=${encodeURIComponent(entry.inputId)}${entry.hostId ? "&hostId=" + encodeURIComponent(entry.hostId) : ""}`, { signal: AbortSignal.timeout(15_000) });
       if (!response.ok) return undefined;
       const jobId = readOutboxJobId(await response.json());
       if (jobId) setOutbox((current) => withOutboxJobId(current, entry.inputId, jobId));
@@ -2363,7 +2363,7 @@ function App() {
   const checkOutboxEntry = async (entry: OutboxEntry) => {
     const { harness, id } = splitKey(entry.sessionKey);
     try {
-      const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-status?inputId=${encodeURIComponent(entry.inputId)}`, { signal: AbortSignal.timeout(15_000) });
+      const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-status?inputId=${encodeURIComponent(entry.inputId)}${entry.hostId ? "&hostId=" + encodeURIComponent(entry.hostId) : ""}`, { signal: AbortSignal.timeout(15_000) });
       if (!response.ok) return;
       const payload: unknown = await response.json();
       const patch = reconcileMessageStatus(payload, response.ok);

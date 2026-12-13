@@ -33,8 +33,12 @@ fn error(status: StatusCode, code: &str) -> Error {
 }
 impl Panel {
     async fn call(&self, name: &str, args: Value) -> Result<Value, Error> {
-        let request = catalog::dispatch(name, args)
-            .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid arguments"))?;
+        let request = if name == "session_list" {
+            listing::snapshot_request()
+        } else {
+            catalog::dispatch(name, args)
+                .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid arguments"))?
+        };
         let result = self
             .server
             .panel_call(request)
@@ -106,12 +110,11 @@ impl Panel {
             .sources
             .iter()
             .find(|s| {
-                s.harness == harness
-                    && host.is_none_or(|h| h == s.host)
-                    && owner["instance_ref"] == s.instance
-                    && owner["node_ref"] == s.host
-                    && owner["native_session_id"] == id
-                    && owner["harness"] == harness
+                matches_owner(
+                    owner,
+                    (&s.instance, &s.host, &s.harness),
+                    (host, harness, id),
+                )
             })
             .ok_or_else(|| error(StatusCode::CONFLICT, "unverified owner"))?;
         let panel = Self {
@@ -122,6 +125,33 @@ impl Panel {
         };
         Ok((panel, mapping))
     }
+}
+
+fn matches_owner(
+    owner: &Value,
+    source: (&str, &str, &str),
+    target: (Option<&str>, &str, &str),
+) -> bool {
+    let (instance, node, kind) = source;
+    let (host, harness, id) = target;
+    kind == harness
+        && host.is_none_or(|h| h == node)
+        && owner["instance_ref"] == instance
+        && owner["node_ref"] == node
+        && owner["native_session_id"] == id
+        && owner["harness"] == harness
+}
+
+#[test]
+fn owner_requires_exact_registration() {
+    let owner = json!({"instance_ref":"a","node_ref":"n","harness":"h","native_session_id":"x"});
+    assert!(matches_owner(&owner, ("a", "n", "h"), (None, "h", "x")));
+    assert!(!matches_owner(&owner, ("b", "n", "h"), (None, "h", "x")));
+    assert!(!matches_owner(
+        &owner,
+        ("a", "n", "h"),
+        (Some("other"), "h", "x")
+    ));
 }
 
 #[derive(Deserialize)]
@@ -212,23 +242,15 @@ async fn details(
     let (panel, context) = panel
         .target(&harness, query.host_id.as_deref(), &id)
         .await?;
-    let mut args = json!({});
-    let mut session = None;
-    for _ in 0..42 {
-        let page = panel.call("session_list", args).await?;
-        if let Some(row) = page["sessions"].as_array().and_then(|rows| {
+    let page = panel.call("session_list", json!({})).await?;
+    let row = page["sessions"]
+        .as_array()
+        .and_then(|rows| {
             rows.iter()
                 .find(|r| r["session_ref"] == context["session_ref"])
-        }) {
-            session = Some(panel.row(row)?);
-            break;
-        }
-        let Some(cursor) = page["next_cursor"].as_str() else {
-            break;
-        };
-        args = json!({"cursor":cursor});
-    }
-    let session = session.ok_or_else(|| error(StatusCode::CONFLICT, "unverified session"))?;
+        })
+        .ok_or_else(|| error(StatusCode::CONFLICT, "unverified session"))?;
+    let session = panel.row(row)?;
     let result = panel
         .call(
             "session_messages",
