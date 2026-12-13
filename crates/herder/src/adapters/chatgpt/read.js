@@ -1,3 +1,4 @@
+(() => {
 function contiguousTailStart(messages) {
   let contiguous = 0;
   for (const item of [...messages].reverse()) {
@@ -6,7 +7,6 @@ function contiguousTailStart(messages) {
   }
   return contiguous ? messages[messages.length - contiguous].message.id : null;
 }
-
 async function readChatGpt(request, {list, activity, conversation, newestFirst, messageText, validId, publicMessage, readFailedBoundary, filesOf, sameAccount, fail}) {
   if (request.op === 'list') {
     const ids = new Set();
@@ -78,3 +78,5 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
   return {id, messages: messages.map(item => item.message), omitted: count === 180 || messages.length !== count || traversed === 1024,
     contiguous_tail_start: contiguousTailStart(messages)};
 }
+return readChatGpt;
+})()

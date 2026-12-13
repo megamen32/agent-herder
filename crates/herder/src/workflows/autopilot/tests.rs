@@ -13,6 +13,19 @@ fn autopilot_truncated_preceding_history_blocks_start() {
 }
 
 #[test]
+fn autopilot_blocked_head_stays_queued() {
+    let initial = apply(&record(), &[user("boundary", "hi")]);
+    let blocked = apply(&initial, &[user("boundary", "hi"), user("first", "/autopilot"), user("second", "/autopilot")]);
+    assert!(blocked.queue[0].blocked_reason.is_some());
+    assert_eq!(claim_next(&blocked), None);
+    let mut unblocked = blocked.clone();
+    unblocked.queue[0].blocked_reason = None;
+    let claimed = claim_next(&unblocked).unwrap();
+    assert_eq!(claimed.active.unwrap().start.command_id, "first");
+    assert_eq!(claimed.queue.len(), 1);
+}
+
+#[test]
 fn autopilot_role_reservation_is_atomic_with_chat_cas() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = crate::workflows::WorkflowRepository::open(tmp.path().join("workflows.json")).unwrap();
@@ -233,7 +246,7 @@ fn autopilot_first_boundary_and_two_ticks() {
 #[test]
 fn autopilot_off_cancels_only_earlier_starts() {
     let first = apply(&record(), &[user("boundary", "hi")]);
-    let mut active = apply(&first, &[user("boundary", "hi"), user("a", "/autopilot")]);
+    let mut active = apply(&first, &[user("boundary", "hi"), answer("answer"), user("a", "/autopilot")]);
     active = claim_next(&active).unwrap();
     let after = apply(
         &active,
@@ -294,7 +307,7 @@ fn autopilot_boundary_loss_and_own_delivery() {
 fn autopilot_admission_retry_keeps_key_and_arguments() {
     let r = apply(
         &apply(&record(), &[user("x", "hi")]),
-        &[user("x", "hi"), user("a", "/autopilot test")],
+        &[user("x", "hi"), answer("answer"), user("a", "/autopilot test")],
     );
     let claimed = claim_next(&r).unwrap();
     assert_eq!(claim_next(&claimed), None);

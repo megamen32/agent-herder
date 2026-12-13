@@ -174,7 +174,7 @@ pub fn apply_complete_snapshot(
 }
 
 pub fn claim_next(record: &ChatRecord) -> Option<ChatRecord> {
-    if record.active.is_some() || record.queue.is_empty() {
+    if record.active.is_some() || record.queue.first().is_none_or(|start| start.blocked_reason.is_some()) {
         return None;
     }
     let mut next = record.clone();
