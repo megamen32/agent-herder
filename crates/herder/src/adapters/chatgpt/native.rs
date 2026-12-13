@@ -44,7 +44,7 @@ pub(super) fn native_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-fn check_id(id: &str) -> Result<(), ChatGptReadError> {
+pub(super) fn check_id(id: &str) -> Result<(), ChatGptReadError> {
     native_id(id)
         .then_some(())
         .ok_or(ChatGptReadError::InvalidResponse)
@@ -77,7 +77,7 @@ fn upload_refusal_is_before_send(release: Option<&Value>) -> bool {
 }
 
 impl ChatGptReader {
-    async fn native(&mut self, op: &str, mut args: Value) -> Result<Value, ChatGptReadError> {
+    pub(super) async fn native(&mut self, op: &str, mut args: Value) -> Result<Value, ChatGptReadError> {
         let operation = match op {
             "list" | "read" | "activity" | "recovery" => READ,
             "cancel" => CANCEL,
@@ -152,23 +152,6 @@ impl ChatGptReader {
         id: &str,
     ) -> Result<Vec<NormalizedMessage>, ChatGptReadError> {
         Ok(self.read_conversation_snapshot(id).await?.messages)
-    }
-
-    pub async fn read_conversation_snapshot(
-        &mut self,
-        id: &str,
-    ) -> Result<super::passive::ConversationSnapshot, ChatGptReadError> {
-        check_id(id)?;
-        let mut value = self.native("read", json!({"id": id})).await?;
-        if value["id"].as_str() != Some(id) {
-            return Err(ChatGptReadError::Normalize(
-                NormalizeError::ConversationMismatch,
-            ));
-        }
-        let omitted = value["omitted"].as_bool();
-        let messages = serde_json::from_value(value["messages"].take())
-            .map_err(|_| ChatGptReadError::InvalidResponse)?;
-        Ok(super::passive::ConversationSnapshot { messages, omitted })
     }
 
     pub async fn session_activity(
