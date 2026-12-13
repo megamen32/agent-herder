@@ -1,6 +1,31 @@
 use super::*;
 use serde_json::json;
 
+#[test]
+fn claude_sdk_lifecycle_never_substitutes_cli_for_sdk() {
+    for (flag, cli) in [
+        (None, false),
+        (Some("true"), false),
+        (Some(""), false),
+        (Some("typo"), false),
+        (Some("0"), true),
+        (Some("false"), true),
+        (Some("no"), true),
+    ] {
+        let env = flag.map_or(json!({}), |v| json!({"ENABLE_CLAUDE_SDK":v}));
+        let raw = json!([{"harness":"claude","command":"/bin/herder_claude_ahap","env":env}]);
+        let registry = Registry::parse(Some(&raw.to_string())).unwrap();
+        let resolve = |backend| registry.resolve("claude", "local", backend, Path::new("/"));
+        assert!(matches!(resolve(None), Ok(Route::Existing)));
+        assert!(matches!(resolve(Some(Backend::Ts)), Ok(Route::Ts)));
+        assert_eq!(
+            matches!(resolve(Some(Backend::Rust)), Ok(Route::Rust(_))),
+            cli,
+            "{flag:?}"
+        );
+    }
+}
+
 const CONFIG: &str = r#"[{"harness":"opencode","command":" /bin/stub ","args":["serve"],"env":{"A":"b"},"requestTimeoutMs":250}]"#;
 
 #[test]

@@ -124,6 +124,11 @@ impl Registry {
             .iter()
             .find(|e| e.harness == harness)
             .ok_or(AhapError::InvalidConfig)?;
+        if harness == "claude"
+            && !super::claude::cli_selected(e.env.get("ENABLE_CLAUDE_SDK").map(String::as_str))
+        {
+            return Err(AhapError::InvalidConfig);
+        }
         let cwd = e
             .cwd
             .as_deref()
