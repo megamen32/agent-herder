@@ -100,12 +100,44 @@ impl Panel {
         native.entry("status").or_insert(json!("unknown"));
         Ok(Value::Object(native))
     }
-    fn target(&self, harness: &str, host: Option<&str>) -> Result<(), Error> {
-        if harness != self.harness || host.is_some_and(|h| h != self.host) {
-            return Err(error(StatusCode::NOT_FOUND, "unknown target"));
-        }
-        Ok(())
+    async fn target(&self, harness: &str, host: Option<&str>, id: &str) -> Result<(Self,Value), Error> {
+        let candidates = self.sources.iter().filter(|s| {
+            s.harness == harness && host.is_none_or(|h| h == s.host)
+        });
+        let reads = candidates.map(|source| async move {
+            let panel = Self {
+                server: source.server.clone(), host: source.host.clone(),
+                harness: source.harness.clone(), sources: self.sources.clone(),
+            };
+            let row = panel.registered(id).await;
+            (panel,row)
+        });
+        unique_registration(futures_util::future::join_all(reads).await)
     }
+}
+
+fn unique_registration<T>(reads: Vec<(T, Result<Value, Error>)>) -> Result<(T, Value), Error> {
+    let mut found = None;
+    for (owner, result) in reads {
+        match result {
+            Err((StatusCode::NOT_FOUND, _)) => continue,
+            Err(e) => return Err(e),
+            Ok(_) if found.is_some() => return Err(error(StatusCode::CONFLICT, "ambiguous session")),
+            Ok(row) => found = Some((owner, row)),
+        }
+    }
+    found.ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown session"))
+}
+
+#[test]
+fn registration_requires_one_verified_owner() {
+    let hit = ("second", Ok(json!({"id":"live"})));
+    let miss = ("first", Err(error(StatusCode::NOT_FOUND, "unknown session")));
+    assert_eq!(unique_registration(vec![miss.clone(), hit.clone()]).unwrap().0, "second");
+    assert_eq!(unique_registration(vec![miss]).unwrap_err().0, StatusCode::NOT_FOUND);
+    assert_eq!(unique_registration(vec![hit.clone(), hit.clone()]).unwrap_err().0, StatusCode::CONFLICT);
+    let denied = ("first", Err(error(StatusCode::FORBIDDEN, "denied")));
+    assert_eq!(unique_registration(vec![hit, denied]).unwrap_err().0, StatusCode::FORBIDDEN);
 }
 #[derive(Deserialize)]
 struct Filter {
@@ -183,14 +215,13 @@ async fn details(
     Path((harness, id)): Path<(String, String)>,
     Query(query): Query<Detail>,
 ) -> Result<Json<Value>, Error> {
-    panel.target(&harness, query.host_id.as_deref())?;
     if query.cursor.is_some() || query.before_message_id.is_some() {
         return Err(error(
             StatusCode::NOT_IMPLEMENTED,
             "older history unavailable",
         ));
     }
-    let context = panel.registered(&id).await?;
+    let (panel, context) = panel.target(&harness, query.host_id.as_deref(), &id).await?;
     let session = panel.row(&context)?;
     let result = panel
         .call(
@@ -229,7 +260,6 @@ async fn message(
     axum::Extension(events): axum::Extension<events::Journal>,
     Json(input): Json<Message>,
 ) -> Result<Json<Value>, Error> {
-    panel.target(&harness, input.host_id.as_deref())?;
     if !input.human_requested || input.input_id.trim().is_empty() {
         return Err(error(StatusCode::BAD_REQUEST, "explicit input required"));
     }
@@ -238,7 +268,7 @@ async fn message(
         "queue" => "queue",
         _ => return Err(error(StatusCode::BAD_REQUEST, "unknown delivery mode")),
     };
-    let target = panel.registered(&id).await?;
+    let (panel, target) = panel.target(&harness, input.host_id.as_deref(), &id).await?;
     let args = json!({
         "session_ref": target["session_ref"],
         "message": input.message,
@@ -265,8 +295,7 @@ async fn message_status(
     Path((harness, id)): Path<(String, String)>,
     Query(query): Query<ReceiptQuery>,
 ) -> Result<Json<Value>, Error> {
-    panel.target(&harness, query.host_id.as_deref())?;
-    let target = panel.registered(&id).await?;
+    let (panel, target) = panel.target(&harness, query.host_id.as_deref(), &id).await?;
     let args = json!({
         "session_ref": target["session_ref"],
         "request_key": query.input_id

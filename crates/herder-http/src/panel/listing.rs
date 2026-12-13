@@ -34,16 +34,7 @@ fn merge<'a>(sources: impl IntoIterator<Item = (Observation<'a>, bool, bool)>) -
                 list.rows.extend(rows);
             }
             Err(error) => {
-                let fallback = cache.filter(|(age, _)| {
-                    *age <= 60_000
-                        && matches!(
-                            error,
-                            "timeout"
-                                | "owner_read_timeout"
-                                | "owner_busy"
-                                | "owner_adapter_unavailable"
-                        )
-                });
+                let fallback = cache.filter(|(age, _)| *age <= 60_000 && transient(error));
                 list.degraded
                     .push(json!({"instance":instance,"error":error,"cached":fallback.is_some()}));
                 if let Some((_, rows)) = fallback {
@@ -64,9 +55,9 @@ struct State {
 #[derive(Clone)]
 pub struct Source {
     instance: String,
-    host: String,
-    harness: String,
-    server: Arc<ScopedTaskServer>,
+    pub(super) host: String,
+    pub(super) harness: String,
+    pub(super) server: Arc<ScopedTaskServer>,
     state: Arc<Mutex<State>>,
 }
 
@@ -131,8 +122,8 @@ impl Source {
                             (Ok(rows), false, _) => {
                                 state.cache = Some((Instant::now(), rows.clone()))
                             }
-                            (Err("owner_refused"), _, _) => state.cache = None,
-                            _ => (),
+                            (Err(code), _, _) if transient(code) => (),
+                            _ => state.cache = None,
                         }
                         tx.send_replace(Some(result));
                         state.pending = None;
@@ -167,8 +158,16 @@ impl Source {
     }
 }
 
+fn transient(code: &str) -> bool {
+    matches!(
+        code,
+        "timeout" | "session_list_transport" | "owner_read_timeout"
+    )
+}
+
 fn failure(value: &Value) -> &'static str {
     match value["code"].as_str() {
+        Some("session_list_transport") => "session_list_transport",
         Some("owner_read_timeout" | "owner_read_cooling_down") => "owner_read_timeout",
         Some("owner_busy" | "owner_queue_full" | "owner_queue_timeout" | "node_busy") => {
             "owner_busy"
@@ -216,6 +215,17 @@ mod tests {
 
     #[test]
     fn deadline_and_cache_boundaries() {
+        assert!(transient("session_list_transport"));
+        assert!(!transient("source_unavailable"));
+        assert!(!transient("owner_busy"));
+        assert_eq!(
+            failure(&json!({"code":"session_list_transport"})),
+            "session_list_transport"
+        );
+        assert_eq!(
+            failure(&json!({"code":"source_unavailable"})),
+            "owner_refused"
+        );
         assert_eq!(
             failure(&json!({"code":"owner_read_cooling_down"})),
             "owner_read_timeout"

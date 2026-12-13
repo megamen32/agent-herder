@@ -1699,7 +1699,7 @@ pub(super) async fn native_opencode_registered_list(
         let mut observed = BTreeMap::new();
         if !corpus.sessions.is_empty() {
             let page = reader.list_recent_sessions("herder-owner-registered-list", None, CORPUS_LIMIT as u32)
-                .await.map_err(|_| "source_unavailable")?;
+                .await.map_err(|e| if e.0 == "session_list_transport" { "session_list_transport" } else { "source_unavailable" })?;
             for session in page.sessions {
                 let id = session.address.native_session_id;
                 if !corpus.sessions.iter().any(|(_, address)| address.native_session_id == id) {

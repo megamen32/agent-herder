@@ -1,0 +1,228 @@
+#![cfg(unix)]
+use axum::{Json, Router, extract::State};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+};
+
+struct Server(Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+// Seed the private authority only. The scenario below uses public HTTP exclusively.
+fn seed(root: &Path) {
+    use herder::{
+        application::{
+            scoped_stop::{
+                ScopedAuthority,
+                registration::{BoundedSessionProbe, RegistrationRequest},
+            },
+            target_gate::acquire_pinned,
+        },
+        auth::identity::*,
+        domain::{
+            adapter::{SessionActivity, SessionSnapshot},
+            address::*,
+        },
+        store::Writer,
+    };
+    struct Probe(InstanceRef);
+    impl BoundedSessionProbe for Probe {
+        fn instance(&self) -> &InstanceRef {
+            &self.0
+        }
+        fn harness(&self) -> &str {
+            "opencode"
+        }
+        fn probe_session(&self, id: &str) -> Result<SessionSnapshot, ()> {
+            Ok(SessionSnapshot {
+                address: SessionAddress {
+                    instance: self.0.clone(),
+                    native_session_id: id.into(),
+                },
+                human_stop: false,
+                activity: SessionActivity::Idle,
+                capabilities: vec![],
+            })
+        }
+    }
+    let db = root.join("state.db");
+    let gate = root.join("gate");
+    drop(Writer::create_file(&db).unwrap());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    for (v, sql) in [
+        (
+            1,
+            include_str!("../../herder/src/store/migration_v1_v2.sql"),
+        ),
+        (
+            2,
+            include_str!("../../herder/src/store/migration_v2_v3.sql"),
+        ),
+    ] {
+        conn.create_scalar_function(
+            "herder_writer_version",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| Ok(v),
+        )
+        .unwrap();
+        conn.execute_batch(sql).unwrap();
+    }
+    drop(conn);
+    fs::write(&gate, []).unwrap();
+    fs::set_permissions(&gate, fs::Permissions::from_mode(0o600)).unwrap();
+    let m = gate.metadata().unwrap();
+    let pin = acquire_pinned(&gate, m.dev(), m.ino()).unwrap();
+    let mut writer = Writer::open_file(&db).unwrap();
+    writer
+        .initialize_fresh_stop_authority(&pin, "generation", "fixture")
+        .unwrap();
+    writer.migrate_search_v4(&pin).unwrap();
+    drop(pin);
+    let probe = Probe(InstanceRef {
+        node: NodeRef("secondary".into()),
+        instance_id: "second".into(),
+    });
+    let principal = PrincipalId("owner".into());
+    let who = ConnectionIdentity::new(
+        Caller::Principal(VerifiedPrincipal {
+            id: principal.clone(),
+        }),
+        None,
+    );
+    ScopedAuthority::new(db, gate, "generation".into())
+        .unwrap()
+        .register_existing(
+            &who,
+            &[Grant {
+                principal,
+                action: Action::Write,
+                resource: PrivateResource::Resource(format!(
+                    "instance:{}",
+                    serde_json::to_string(&probe.0).unwrap()
+                )),
+            }],
+            &probe,
+            RegistrationRequest {
+                native_session_id: "ses_Live",
+                workspace: None,
+                request_key: "register-fixture",
+                now: "now",
+            },
+        )
+        .unwrap();
+}
+
+async fn api(
+    State(mode): State<Arc<AtomicU8>>,
+    uri: axum::http::Uri,
+) -> (axum::http::StatusCode, Json<Value>) {
+    use axum::http::StatusCode;
+    let row = json!({"id":"ses_Live","projectID":"p","location":{"directory":"/work"},"time":{"created":1,"updated":2}});
+    let body = match uri.path() {
+        "/openapi.json" => {
+            json!({"openapi":"3.1.0","paths":{"/api/session":{"get":{},"post":{}},"/api/event":{"get":{}}}})
+        }
+        "/api/session" => match mode.load(Ordering::SeqCst) {
+            1 => return (StatusCode::UNAUTHORIZED, Json(json!({}))),
+            _ => json!({"data":[row],"cursor":{}}),
+        },
+        "/api/session/ses_Live" => json!({"data":row}),
+        _ => json!({"data":[],"cursor":{}}),
+    };
+    (StatusCode::OK, Json(body))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secondary_and_transport() {
+    let dir = tempfile::Builder::new()
+        .prefix("panel-secondary-")
+        .tempdir_in(std::env::var_os("HOME").unwrap())
+        .unwrap();
+    let root = dir.path();
+    seed(root);
+    let mode = Arc::new(AtomicU8::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let app =
+        Router::new()
+            .fallback(api)
+            .with_state(mode.clone())
+            .layer(axum::middleware::map_response(
+                |mut r: axum::response::Response| async move {
+                    r.headers_mut()
+                        .insert("connection", "close".parse().unwrap());
+                    r
+                },
+            ));
+    let native = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut command = Command::new(env!("CARGO_BIN_EXE_herder-http"));
+    command.args(["--listen", "127.0.0.1:0"]);
+    for (host, id) in [("primary", "first"), ("secondary", "second")] {
+        let profile = root.join(format!("{id}.json"));
+        let cfg = json!({"database":root.join("state.db"),"gate":root.join("gate"),"generation":"generation","owner":{"kind":"opencode","principal":"owner","node":host,"instance":id,"code_home":root,"cwd":root,"executable":fs::canonicalize("/usr/bin/python3").unwrap(),"ahap_base_url":endpoint}});
+        fs::write(&profile, cfg.to_string()).unwrap();
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o600)).unwrap();
+        command.arg("--trusted-owner-profile").arg(profile);
+    }
+    let mut server = Server(
+        command
+            .env("HOME", root)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut lines = BufReader::new(server.0.stderr.take().unwrap()).lines();
+    let base = lines
+        .by_ref()
+        .map(Result::unwrap)
+        .find_map(|s| {
+            eprintln!("{s}");
+            s.strip_prefix("herder-http: listening on ")
+                .map(|a| format!("http://{a}/api/sessions"))
+        })
+        .unwrap();
+    let list = || async {
+        reqwest::get(&base)
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let warm = list().await;
+    assert_eq!(warm["sessions"][0]["hostId"], "secondary", "{warm}");
+    let details = format!("{base}/opencode/ses_Live/details?hostId=secondary");
+    let opened = reqwest::get(&details)
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    mode.store(1, Ordering::SeqCst);
+    let denied = list().await;
+    mode.store(0, Ordering::SeqCst);
+    assert_eq!(list().await["sessions"][0]["id"], "ses_Live");
+    native.abort();
+    let _ = native.await;
+    let stale = list().await;
+    eprintln!("opened={opened} denied={denied} stale={stale}");
+    assert_eq!(opened["session"]["hostId"], "secondary");
+    assert_eq!(denied["sessions"], json!([]));
+    assert_eq!(stale["sessions"], warm["sessions"]);
+    assert_eq!(stale["degraded"][0]["cached"], true);
+    assert!(!reqwest::get(details).await.unwrap().status().is_success());
+}
