@@ -35,6 +35,10 @@ use std::{
 mod deepseek;
 mod remote_opencode;
 pub mod native_exec;
+mod native_receipt;
+#[cfg(test)]
+#[path = "workflows/native_receipt_tests.rs"]
+mod native_receipt_tests;
 pub mod native_policy;
 #[cfg(test)]
 use crate::auth::identity::Caller;
