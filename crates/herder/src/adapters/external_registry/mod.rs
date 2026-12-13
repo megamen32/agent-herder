@@ -115,6 +115,7 @@ impl Registry {
         default_cwd: &Path,
     ) -> Result<Route, AhapError> {
         match adapter_backend {
+            None if matches!(harness, "chatgpt" | "zai") => return Ok(Route::Ts),
             None => return Ok(Route::Existing),
             Some(Backend::Ts) => return Ok(Route::Ts),
             Some(Backend::Rust) => (),
@@ -157,7 +158,17 @@ fn admit(harness: &str, capabilities: &Value, required: &[&str]) -> Result<(), A
     let caps: Capabilities =
         serde_json::from_value(capabilities.clone()).map_err(|_| AhapError::Protocol)?;
     let names: Vec<_> = caps.methods.iter().map(String::as_str).collect();
-    Profile::new(harness, &names).map_err(|_| AhapError::Protocol)?;
+    // The browser runner exposes two private reads beyond the shared catalog.
+    let browser = matches!(harness, "chatgpt" | "zai")
+        && caps.native_protocol.as_deref() == Some("bezbrowser");
+    let shared: Vec<_> = names
+        .iter()
+        .copied()
+        .filter(|name| {
+            !(browser && matches!(*name, "getRecoveryBoundary" | "getMessageAttachment"))
+        })
+        .collect();
+    Profile::new(harness, &shared).map_err(|_| AhapError::Protocol)?;
     if !names.contains(&"init") || required.iter().any(|m| !names.contains(m)) {
         return Err(AhapError::Unsupported);
     }
