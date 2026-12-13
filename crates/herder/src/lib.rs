@@ -31,6 +31,7 @@ pub mod adapters {
         pub mod app_server;
         pub mod connection;
         pub mod create;
+        pub mod create_pin;
         pub mod read;
     }
 }
