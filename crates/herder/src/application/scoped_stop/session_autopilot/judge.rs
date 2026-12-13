@@ -12,7 +12,7 @@ use std::{
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct JudgeConfig {
+pub(crate) struct JudgeConfig {
     base_url: String,
     model: String,
     token_file: Option<PathBuf>,
@@ -31,13 +31,13 @@ pub(super) enum Decision {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum JudgeFailure {
+pub(crate) enum JudgeFailure {
     Unavailable,
     RateLimited,
     QuotaExhausted,
 }
 
-fn classify_429(reply: &Value) -> JudgeFailure {
+pub(crate) fn classify_429(reply: &Value) -> JudgeFailure {
     // OpenAI-compatible gateways can forward the upstream Z.AI error code verbatim.
     let error = &reply["error"];
     let code = &error["code"];
@@ -53,8 +53,8 @@ fn classify_429(reply: &Value) -> JudgeFailure {
 }
 
 impl JudgeConfig {
-    fn endpoint(&self) -> Option<Url> {
-        let mut url = Url::parse(&self.base_url).ok()?;
+    pub(crate) fn provider_endpoint(base: &str, path: &str) -> Option<Url> {
+        let mut url = Url::parse(base).ok()?;
         if !url.username().is_empty()
             || url.password().is_some()
             || url.query().is_some()
@@ -65,11 +65,12 @@ impl JudgeConfig {
         {
             return None;
         }
-        url.set_path(&format!(
-            "{}/chat/completions",
-            url.path().trim_end_matches('/')
-        ));
+        url.set_path(&format!("{}/{path}", url.path().trim_end_matches('/')));
         Some(url)
+    }
+
+    fn endpoint(&self) -> Option<Url> {
+        Self::provider_endpoint(&self.base_url, "chat/completions")
     }
 
     pub(super) fn valid(&self) -> bool {
@@ -113,7 +114,7 @@ impl JudgeConfig {
             }
             request = request.bearer_auth(token.trim());
         }
-        let mut response = request.send().await.map_err(|_| err)?;
+        let response = request.send().await.map_err(|_| err)?;
         let limited = response.status() == StatusCode::TOO_MANY_REQUESTS;
         if !limited && !response.status().is_success() {
             return Err(err);
@@ -124,13 +125,9 @@ impl JudgeConfig {
         } else {
             (32768, err)
         };
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| body_error)? {
-            if chunk.len() > limit - bytes.len() {
-                return Err(body_error);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = bounded_body(response, limit)
+            .await
+            .map_err(|_| body_error)?;
         let reply: Value = serde_json::from_slice(&bytes).map_err(|_| body_error)?;
         if limited {
             return Err(classify_429(&reply));
@@ -157,7 +154,21 @@ impl JudgeConfig {
 }
 
 /// Apply the same classes of credential masking as the existing TypeScript judge.
-fn redact(text: &str) -> String {
+pub(crate) async fn bounded_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, Option<reqwest::Error>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(Some)? {
+        if chunk.len() > limit - bytes.len() {
+            return Err(None);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn redact(text: &str) -> String {
     use regex::Regex;
     use std::sync::LazyLock;
     static PATTERNS: LazyLock<[Regex; 4]> = LazyLock::new(|| {
