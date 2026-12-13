@@ -3,6 +3,51 @@ use serde_json::{Value, json};
 #[cfg(test)]
 mod tests;
 
+pub fn provider_rows<'a>(old: Option<&'a [Value]>, result: Result<&'a [Value], ()>) -> &'a [Value] {
+    result.unwrap_or_else(|_| old.unwrap_or_default())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ListRead {
+    None,
+    Snapshot,
+    SnapshotOrNative,
+    List,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub struct DetailPlan {
+    pub list: ListRead,
+    pub direct_first: bool,
+    pub models: bool,
+    pub metrics: bool,
+    pub enrich: bool,
+    pub children: bool,
+}
+pub fn detail_plan(provider: &str, quick: bool, browser: bool) -> DetailPlan {
+    let list = if browser {
+        ListRead::None
+    } else if quick {
+        match provider {
+            "minimax-code" => ListRead::None,
+            "zcode" => ListRead::Snapshot,
+            "codex" => ListRead::SnapshotOrNative,
+            _ => ListRead::List,
+        }
+    } else if provider == "codex" {
+        ListRead::List
+    } else {
+        ListRead::None
+    };
+    DetailPlan {
+        list,
+        direct_first: browser || !quick || provider == "zcode" || provider == "minimax-code",
+        models: !browser && (!quick || provider != "codex"),
+        metrics: !quick && !browser,
+        enrich: !quick && !browser,
+        children: !quick,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum CacheAction {
     WaitForRefresh,

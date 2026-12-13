@@ -2,6 +2,45 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn failed_provider_keeps_its_last_good_rows() {
+    let old = vec![json!({"id":"old"})];
+    let new = vec![json!({"id":"new"})];
+    assert_eq!(provider_rows(Some(&old), Err(())), &old);
+    assert_eq!(provider_rows(Some(&old), Ok(&new)), &new);
+    assert!(provider_rows(None, Err(())).is_empty());
+}
+
+#[test]
+fn detail_read_policy_preserves_exact_browser_reads_and_codex_fallbacks() {
+    for quick in [true, false] {
+        assert_eq!(
+            detail_plan("alias", quick, true),
+            DetailPlan {
+                list: ListRead::None,
+                direct_first: true,
+                models: false,
+                metrics: false,
+                enrich: false,
+                children: !quick
+            }
+        );
+    }
+    assert_eq!(
+        detail_plan("minimax-code", true, false).list,
+        ListRead::None
+    );
+    assert_eq!(
+        detail_plan("codex", true, false).list,
+        ListRead::SnapshotOrNative
+    );
+    assert_eq!(detail_plan("codex", false, false).list, ListRead::List);
+    assert!(!detail_plan("codex", true, false).direct_first);
+    assert!(detail_plan("zcode", true, false).direct_first);
+    assert!(!detail_plan("codex", true, false).models);
+    assert!(detail_plan("claude", false, false).metrics);
+}
+
+#[test]
 fn stale_cache_shares_refresh_and_keeps_old_rows() {
     assert!(start_refresh(None, false, 10, 5));
     assert!(!start_refresh(None, true, 10, 5));
