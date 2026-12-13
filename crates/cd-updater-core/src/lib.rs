@@ -216,7 +216,7 @@ pub enum HealthDecision {
 }
 
 fn rollback_after_resume(s: &Health, reason: HealthReason) -> HealthDecision {
-    if s.admission_closed != Some(true) && s.rollback_drain_confirmed != Some(true) {
+    if s.rollback_drain_confirmed != Some(true) {
         HealthDecision::Stop(HealthReason::RollbackBarrierUnconfirmed)
     } else {
         HealthDecision::Rollback(reason)

@@ -95,6 +95,14 @@ fn failed_resume_with_unknown_admission_requires_confirmed_drain() {
     };
     assert_eq!(
         assess(&closed),
+        HealthDecision::Stop(HealthReason::RollbackBarrierUnconfirmed)
+    );
+    let drained = Health {
+        rollback_drain_confirmed: Some(true),
+        ..closed
+    };
+    assert_eq!(
+        assess(&drained),
         HealthDecision::Rollback(HealthReason::ResumeFailed)
     );
 }
