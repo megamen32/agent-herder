@@ -20,6 +20,10 @@ impl Reservation {
     }
 }
 
+pub fn needs_reservation_check(previous: Option<&Reservation>, next: Option<&Reservation>) -> bool {
+    next.is_some() && previous != next
+}
+
 pub fn roles_available(candidate: &Roles<'_>, reserved: &[Roles<'_>]) -> bool {
     let distinct = candidate.worker != candidate.summarizer
         && candidate.worker != candidate.leader
@@ -36,6 +40,15 @@ pub fn roles_available(candidate: &Roles<'_>, reserved: &[Roles<'_>]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autopilot_unchanged_roles_do_not_recheck_other_reservations() {
+        let a = Reservation { worker: "w".into(), summarizer: "s".into(), leader: "l".into() };
+        let b = Reservation { worker: "other".into(), ..a.clone() };
+        for (old, new, expected) in [(None, None, false), (None, Some(&a), true), (Some(&a), Some(&a), false), (Some(&a), Some(&b), true), (Some(&a), None, false)] {
+            assert_eq!(needs_reservation_check(old, new), expected);
+        }
+    }
 
     #[test]
     fn autopilot_roles_keep_workers_separate_and_allow_shared_service_sessions() {

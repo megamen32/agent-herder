@@ -92,14 +92,20 @@ pub fn save_chat(repository: &WorkflowRepository, workflow: &str, record: &ChatR
     if cas_decision(expected, current) != Some(record.version) { return Ok(false); }
     if let Some(candidate) = &record.roles {
         if record.active.is_none() { return Err(io::Error::other("autopilot roles require an active run")); }
-        let mut reserved = Vec::new();
-        for state in file.state.iter().filter(|state| state.key.starts_with("autopilot/chat/") && !(state.workflow == workflow && state.key == key)) {
+        let previous_roles = previous.map(|state| {
             if state.secret { return Err(io::Error::other("autopilot chat state is secret")); }
-            let other: ChatRecord = serde_json::from_value(state.value.clone()).map_err(io::Error::other)?;
-            if let Some(roles) = other.roles { reserved.push(roles); }
+            serde_json::from_value::<ChatRecord>(state.value.clone()).map(|chat| chat.roles).map_err(io::Error::other)
+        }).transpose()?.flatten();
+        if super::roles::needs_reservation_check(previous_roles.as_ref(), Some(candidate)) {
+            let mut reserved = Vec::new();
+            for state in file.state.iter().filter(|state| state.key.starts_with("autopilot/chat/") && !(state.workflow == workflow && state.key == key)) {
+                if state.secret { return Err(io::Error::other("autopilot chat state is secret")); }
+                let other: ChatRecord = serde_json::from_value(state.value.clone()).map_err(io::Error::other)?;
+                if let Some(roles) = other.roles { reserved.push(roles); }
+            }
+            let borrowed: Vec<_> = reserved.iter().map(|roles| roles.roles()).collect();
+            if !super::roles::roles_available(&candidate.roles(), &borrowed) { return Ok(false); }
         }
-        let borrowed: Vec<_> = reserved.iter().map(|roles| roles.roles()).collect();
-        if !super::roles::roles_available(&candidate.roles(), &borrowed) { return Ok(false); }
     }
     let writer = if previous.is_some_and(|state| state.last_writer_key == "autopilot-cas-a") { "autopilot-cas-b" } else { "autopilot-cas-a" };
     let current_revision = previous.map_or(0, |state| state.revision);
