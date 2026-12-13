@@ -15,7 +15,7 @@ use std::{
 
 pub const EXTERNAL_ADAPTERS_ENV: &str = "AGENT_HERDER_EXTERNAL_ADAPTERS";
 
-#[derive(Deserialize, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Deserialize, serde::Serialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
     Ts,
