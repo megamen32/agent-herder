@@ -2,6 +2,7 @@
 pub mod pr_patch;
 pub mod adapters {
     pub mod ahap;
+    pub mod ahap_contract;
     pub mod ahap_opencode;
     pub mod browser;
     pub mod cdp;
@@ -43,6 +44,7 @@ pub mod application {
     pub mod completion;
     pub mod completion_message;
     pub mod coordination;
+    pub mod deferred;
     pub mod delivery_keys;
     pub mod fleet;
     pub mod human_request;
