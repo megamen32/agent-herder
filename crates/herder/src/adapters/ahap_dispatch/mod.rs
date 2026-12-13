@@ -154,7 +154,7 @@ pub enum Action {
     Shutdown,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Call {
     spec: &'static MethodSpec,
     pub params: Params,

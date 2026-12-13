@@ -12,6 +12,7 @@ pub mod adapters {
     pub mod fast_agent;
     pub mod fast_agent_port;
     pub mod qoder_port;
+    pub mod acp_port;
     pub mod codex {
         pub mod connection;
         pub mod control;
