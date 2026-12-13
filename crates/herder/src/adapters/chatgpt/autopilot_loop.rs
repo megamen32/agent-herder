@@ -106,7 +106,6 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
             state.phase = Phase::Waiting;
         }
         Event::StartBlocked { reason, at } if matches!(state.phase, Phase::Waiting) => {
-            state.last_progress_at = at;
             return pause(state, reason, at);
         }
         Event::ResultCompleted { id, fingerprint, at } if matches!(state.phase, Phase::Waiting) => {

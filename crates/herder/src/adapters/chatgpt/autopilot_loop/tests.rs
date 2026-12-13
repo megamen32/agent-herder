@@ -154,3 +154,10 @@ fn start_blocked_pause_expires() {
     let (s, _) = advance(state(), Event::StartBlocked { reason: "no goal".into(), at: 10 });
     assert!(matches!(advance(s, Event::PauseExpired { at: 10 + PAUSE_SECONDS }).1, Action::Stop { .. }));
 }
+
+#[test]
+fn start_blocked_preserves_elapsed_progress_budget() {
+    let (s, _) = advance(state(), Event::StartBlocked { reason: "no result".into(), at: 1700 });
+    let (s, _) = advance(s, Event::HumanInput { at: 1710 });
+    assert_eq!(s.last_progress_at, 10);
+}
