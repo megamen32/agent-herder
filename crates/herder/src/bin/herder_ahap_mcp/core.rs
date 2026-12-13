@@ -130,7 +130,6 @@ pub fn parse_config(input: &str) -> Result<Config, String> {
 }
 
 use herder::adapters::ahap_contract::METHODS;
-
 pub fn method(name: &str) -> Option<&'static str> {
     herder::adapters::ahap_contract::by_tool(name).map(|spec| spec.name)
 }
@@ -138,7 +137,7 @@ pub fn method(name: &str) -> Option<&'static str> {
 pub fn tool_names(methods: &[String]) -> Vec<&'static str> {
     std::iter::once("ahap_list_adapters")
         .chain(
-            METHODS
+            herder::adapters::ahap_contract::METHODS
                 .iter()
                 .filter(|spec| methods.iter().any(|x| x == spec.name))
                 .map(|spec| spec.tool),
