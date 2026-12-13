@@ -4,6 +4,12 @@
 //! descriptor is safe to put in the workflow journal; process inputs and bounded
 //! output stay in the private ExecutionStore. Only the existing worker spawns.
 
+#[path = "native_receipt.rs"]
+mod native_receipt;
+#[cfg(test)]
+#[path = "native_receipt_tests.rs"]
+mod native_receipt_tests;
+
 use super::native_policy::NativeExecPolicy;
 use crate::{
     auth::identity::{Caller, ConnectionIdentity},
@@ -14,8 +20,8 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-pub use super::native_receipt::{ExecError, ExecJournal, PreparedExec, options_hash};
-use super::native_receipt::hex_digest;
+use self::native_receipt::hex_digest;
+pub use self::native_receipt::{ExecError, ExecJournal, PreparedExec, options_hash};
 use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

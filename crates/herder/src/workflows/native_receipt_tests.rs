@@ -1,4 +1,4 @@
-use super::native_exec::{ExecError, ExecJournal, options_hash};
+use super::{ExecError, ExecJournal, options_hash};
 use serde_json::json;
 
 #[test]
