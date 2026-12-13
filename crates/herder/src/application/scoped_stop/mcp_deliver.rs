@@ -507,7 +507,6 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
-
 impl<R, C> ApplicationPort for ScopedDeliverApplication<R, C>
 where
     R: NativeSessionReader + Send + Sync + 'static,
@@ -900,7 +899,6 @@ where
         })
     }
 }
-
 /// A short, stable reason for a refused delivery, so a caller can tell an
 /// unknown session from a stale snapshot without reading server logs.
 fn refusal_reason(error: &crate::application::target::TargetError) -> &'static str {
@@ -938,7 +936,6 @@ fn refusal_reason(error: &crate::application::target::TargetError) -> &'static s
         E::Store => "refused:store",
     }
 }
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -961,12 +958,10 @@ mod tests {
     use super::{is_composed_delivery_mode, refusal_reason};
     use crate::application::target::TargetError;
     use crate::domain::adapter::{DecisionError, SendMode};
-
     #[test]
     fn busy_current_delivery_is_admitted_to_native_steering() {
         assert!(is_composed_delivery_mode(SendMode::Current));
     }
-
     #[test]
     fn activity_unknown_refusal_reason_is_stable() {
         assert_eq!(

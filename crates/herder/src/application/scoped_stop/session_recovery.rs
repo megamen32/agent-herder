@@ -1512,7 +1512,6 @@ mod tests {
         fn credential(&self, _: &str, _: &str, _: &str) -> Option<RecoveryCredential> {
             unreachable!()
         }
-
         fn submit(
             &self,
             _: &SessionAddress,
@@ -1532,7 +1531,6 @@ mod tests {
             })
         }
     }
-
     #[test]
     fn recovery_handoff_rereads_owner_disarm_in_native_permit() {
         let state = TestState::new();

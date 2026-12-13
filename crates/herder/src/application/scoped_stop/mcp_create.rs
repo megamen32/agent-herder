@@ -59,7 +59,6 @@ pub struct ScopedCreateApplication<C, I, G, R, D, P> {
     policy: Arc<P>,
     retain_until: String,
 }
-
 fn valid_owner_model(model: &str) -> bool {
     !model.is_empty()
         && model.len() <= 128
@@ -68,7 +67,6 @@ fn valid_owner_model(model: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
 }
-
 fn first_message_settings(
     settings: Option<crate::domain::turn_settings::TurnSettings>,
     opencode_owner: bool,
@@ -650,24 +648,14 @@ where
                     Ok(outcome) => outcome,
                     Err(error) if queued => {
                         let (code, effect, reason) = match error {
-                            GateError::InvalidAttachments(reason) => {
-                                ("invalid_attachments", "none", Some(reason))
-                            }
-                            GateError::SettingsUnsupported => (
-                                "turn_settings_unsupported",
-                                "none",
-                                Some("turn_settings_unsupported"),
-                            ),
+                            GateError::InvalidAttachments(reason) => ("invalid_attachments", "none", Some(reason)),
+                            GateError::SettingsUnsupported => ("turn_settings_unsupported", "none", Some("turn_settings_unsupported")),
                             GateError::AttachmentsUnsupported(reason) => {
                                 ("attachments_unsupported", "none", Some(reason))
                             }
                             _ => ("create_outcome_unknown", "unknown", None),
                         };
-                        return record(CreatePromptOutcome::CreateQueueFailed {
-                            code,
-                            effect,
-                            reason,
-                        });
+                        return record(CreatePromptOutcome::CreateQueueFailed { code, effect, reason });
                     }
                     Err(error) => return Err(error),
                 };
@@ -754,12 +742,10 @@ where
         })
     }
 }
-
 #[cfg(test)]
 mod model_id_tests {
     use super::{first_message_settings, valid_owner_model};
     use crate::domain::turn_settings::TurnSettings;
-
     #[test]
     fn provider_qualified_model_ids_are_valid() {
         assert!(valid_owner_model("opencodex/gpt-5.6-sol"));
@@ -770,7 +756,6 @@ mod model_id_tests {
         assert!(!valid_owner_model("/gpt-5.6-sol"));
         assert!(!valid_owner_model("openai/gpt 5.6"));
     }
-
     #[test]
     fn opencode_model_is_a_create_option_not_a_first_message_setting() {
         let settings = TurnSettings {

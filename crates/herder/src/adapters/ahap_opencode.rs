@@ -35,55 +35,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{borrow::Cow, path::PathBuf, sync::Arc};
 
-fn attachment_capability_reason(
-    harness: &str,
-    transport: Option<&str>,
-    methods: [bool; 4],
-    advertised: bool,
-) -> Option<&'static str> {
-    if !matches!(harness, "chatgpt" | "deepseek" | "zai") {
-        return Some("unsupported_harness");
-    }
-    if !matches!(
-        transport,
-        Some("direct-cdp" | "herder-extension" | "bezbrowser")
-    ) {
-        return Some("unsupported_transport");
-    }
-    for (present, reason) in methods.into_iter().zip([
-        "missing_init",
-        "missing_send_message",
-        "missing_get_session",
-        "missing_get_session_messages",
-    ]) {
-        if !present {
-            return Some(reason);
-        }
-    }
-    if !advertised {
-        return Some("attachments_not_advertised");
-    }
-    None
-}
-
-fn handoff_request_refusal(
-    ready: bool,
-    target_matches: bool,
-    empty: bool,
-    valid_key: bool,
-) -> Option<&'static str> {
-    if !ready {
-        Some("mutation_not_ready")
-    } else if !target_matches {
-        Some("target_mismatch")
-    } else if empty {
-        Some("empty_payload")
-    } else if !valid_key {
-        Some("invalid_request_key")
-    } else {
-        None
-    }
-}
+mod attachment_decision;
+use attachment_decision::{attachment_capability_reason, handoff_request_refusal};
 
 #[derive(Clone)]
 pub struct AhapOpenCode {
@@ -1339,89 +1292,6 @@ mod tests {
     };
 
     #[test]
-    fn automatic_handoff_attachment_capability_reasons() {
-        let cases = [
-            ("chatgpt", Some("bezbrowser"), [true; 4], true, None),
-            (
-                "opencode",
-                Some("bezbrowser"),
-                [true; 4],
-                true,
-                Some("unsupported_harness"),
-            ),
-            (
-                "chatgpt",
-                Some("other"),
-                [true; 4],
-                true,
-                Some("unsupported_transport"),
-            ),
-            (
-                "chatgpt",
-                Some("bezbrowser"),
-                [false, true, true, true],
-                true,
-                Some("missing_init"),
-            ),
-            (
-                "chatgpt",
-                Some("bezbrowser"),
-                [true, false, true, true],
-                true,
-                Some("missing_send_message"),
-            ),
-            (
-                "chatgpt",
-                Some("bezbrowser"),
-                [true, true, false, true],
-                true,
-                Some("missing_get_session"),
-            ),
-            (
-                "chatgpt",
-                Some("bezbrowser"),
-                [true, true, true, false],
-                true,
-                Some("missing_get_session_messages"),
-            ),
-            (
-                "chatgpt",
-                Some("bezbrowser"),
-                [true; 4],
-                false,
-                Some("attachments_not_advertised"),
-            ),
-        ];
-        let attachment = crate::domain::attachment::InlineAttachment {
-            name: "handoff.txt".into(),
-            mime_type: "text/plain".into(),
-            data_base64: "aGk=".into(),
-        };
-        let files = [attachment];
-        let payload = SendPayload::new("handoff", &files).unwrap();
-        assert_eq!(payload.attachments().len(), 1);
-        for (harness, transport, methods, advertised, expected) in cases {
-            assert_eq!(
-                attachment_capability_reason(harness, transport, methods, advertised),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn handoff_request_refusal_rules() {
-        for (ready, target, empty, key, expected) in [
-            (true, true, false, true, None),
-            (false, true, false, true, Some("mutation_not_ready")),
-            (true, false, false, true, Some("target_mismatch")),
-            (true, true, true, true, Some("empty_payload")),
-            (true, true, false, false, Some("invalid_request_key")),
-        ] {
-            assert_eq!(handoff_request_refusal(ready, target, empty, key), expected);
-        }
-    }
-
-    #[test]
     fn accepts_actual_codex_to_session_terminal_projection_without_synthetic_true_flag() {
         // CodexAppServerAdapter.toSession projects nativeLastTurn into meta;
         // it does not set nativeStateObserved=true on the successful path.
@@ -1668,7 +1538,6 @@ for line in sys.stdin:
         );
         b.map(|port| (Temp(dir), port))
     }
-
     #[tokio::test]
     async fn zcode_cold_queue_uses_typed_read_and_one_bounded_handoff() {
         for mode in [
@@ -1743,7 +1612,6 @@ for line in sys.stdin:
             );
         }
     }
-
     #[tokio::test]
     async fn automatic_composition_sets_typed_origin_and_confirms_exact_synthetic_receipt() {
         for automatic in [false, true] {
@@ -1787,7 +1655,6 @@ for line in sys.stdin:
             assert_eq!(rows[0].pointer("/options/queue"), Some(&json!(true)));
         }
     }
-
     #[test]
     fn attachments_marker_on_a_non_browser_harness_cannot_enable_uploads() {
         use crate::domain::attachment::InlineAttachment;
@@ -1818,7 +1685,6 @@ for line in sys.stdin:
                 .any(|m| m == "sendMessage")
         );
     }
-
     #[test]
     fn automatic_clone_refuses_without_the_explicit_native_capability() {
         let (fixture, adapter) = setup("success");
@@ -1845,7 +1711,6 @@ for line in sys.stdin:
                 .any(|line| line == "sendMessage")
         );
     }
-
     #[test]
     fn remote_codex_create_options_reach_only_a_capable_executor() {
         let options = crate::application::scoped_stop::CodexCreateOptions {
@@ -1866,7 +1731,6 @@ for line in sys.stdin:
                 .unwrap()
                 .contains("createSession")
         );
-
         let (current, adapter) =
             setup_with_policy("owner-options", "codex", SendMode::Queue, "thread").unwrap();
         let address = adapter
@@ -1880,7 +1744,6 @@ for line in sys.stdin:
             json!({"name":"fixture","cwd":"/target/project","model":"gpt-6.2-sol","reasoningEffort":"low","serviceTier":"normal"})
         );
     }
-
     #[test]
     fn opencode_model_and_cwd_use_create_session() {
         let options = crate::application::scoped_stop::CodexCreateOptions {
@@ -1899,7 +1762,6 @@ for line in sys.stdin:
                 .lines()
                 .any(|line| line == "createSession")
         );
-
         let (fixture, adapter) = setup("owner-v2");
         adapter
             .create_root_with_options("key", "", &options)
@@ -2054,7 +1916,6 @@ for line in sys.stdin:
             Observation::Unknown { .. }
         ));
     }
-
     #[tokio::test]
     async fn zcode_queue_uses_opaque_ids_and_runner_receipt_stays_unknown_once() {
         let (f, b) = setup_with_policy(
@@ -2109,7 +1970,6 @@ for line in sys.stdin:
         let trace = fs::read_to_string(f.0.join("trace")).unwrap();
         assert_eq!(trace.lines().filter(|m| *m == "sendMessage").count(), 1);
     }
-
     #[test]
     fn configured_harness_and_instance_must_match_verified_client() {
         let (f, b) =
@@ -2149,7 +2009,6 @@ for line in sys.stdin:
             2
         );
     }
-
     #[test]
     fn native_ids_are_opaque_bounded_and_control_free() {
         assert!(valid_native_id("session:opaque/β"));
@@ -2158,7 +2017,6 @@ for line in sys.stdin:
         assert!(!valid_native_id(&"x".repeat(4097)));
         assert!(!valid_native_id("session\nforged"));
     }
-
     #[test]
     fn recovery_requires_one_native_user_message_with_exact_session_and_key_evidence() {
         let row = json!({"id":"msg-native","nativeMessageId":"msg-native","role":"user",
@@ -2226,7 +2084,6 @@ for line in sys.stdin:
             None
         );
     }
-
     #[test]
     fn zcode_recovery_requires_automation_anchor_and_rejects_reserved_key_aliases() {
         let base = json!({"id":"msg-native","nativeMessageId":"msg-native","role":"user"});
@@ -2288,7 +2145,6 @@ for line in sys.stdin:
             Some("msg_mwfieii0_d643363f-cb40-4f1d-a28f-570d5ee3a54c".into())
         );
     }
-
     #[tokio::test]
     async fn zcode_unloaded_idle_requires_cold_proof() {
         let (_fixture, port) =
@@ -2302,7 +2158,6 @@ for line in sys.stdin:
             SessionActivity::Unknown
         );
     }
-
     #[tokio::test]
     async fn zcode_recovers_original_queue_after_runner_eof() {
         let (fixture, port) =
@@ -2339,7 +2194,6 @@ for line in sys.stdin:
             1
         );
     }
-
     #[tokio::test]
     async fn zcode_lost_ack_recovery_uses_only_bounded_native_reads() {
         let (fixture, adapter) =
@@ -2375,7 +2229,6 @@ for line in sys.stdin:
         );
     }
 }
-
 fn automatic_continuation_supported(harness: &str, capabilities: &Value) -> bool {
     let admission = capabilities
         .get("nativeAutomaticContinuation")
@@ -2405,7 +2258,6 @@ fn automatic_continuation_supported(harness: &str, capabilities: &Value) -> bool
         admission != Some("unsupported-no-idle-admission-v1")
     }
 }
-
 fn zcode_cold_preparable(value: &Value, session_id: &str) -> bool {
     value.pointer("/meta/nativeLoaded").and_then(Value::as_bool) == Some(false)
         && value
@@ -2447,7 +2299,6 @@ fn zcode_cold_preparable(value: &Value, session_id: &str) -> bool {
                     })
             })
 }
-
 #[cfg(test)]
 #[path = "../../../../tests/ahap_v1_reuse.rs"]
 mod ahap_v1_reuse;
@@ -2494,7 +2345,6 @@ mod canonical_wait_turn_tests {
             assert!(!zcode_cold_preparable(&value, "native-exact"));
         }
     }
-
     #[test]
     fn opencode_queue_and_absent_marker_never_prove_automatic_continuation() {
         for capabilities in [
@@ -2566,7 +2416,6 @@ mod canonical_wait_turn_tests {
             );
         }
     }
-
     #[test]
     fn native_turn_requires_exact_identity_and_explicit_status() {
         let base = json!({"id":"child","harness":"codex","status":"idle",
