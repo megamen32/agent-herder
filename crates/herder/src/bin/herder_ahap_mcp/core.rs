@@ -153,7 +153,6 @@ pub fn parse_config(input: &str) -> Result<Config, String> {
     Ok(config)
 }
 
-use herder::adapters::ahap_contract::METHODS;
 pub fn method(name: &str) -> Option<&'static str> {
     herder::adapters::ahap_contract::by_tool(name).map(|spec| spec.name)
 }
