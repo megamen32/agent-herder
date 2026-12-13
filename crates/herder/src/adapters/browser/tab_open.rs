@@ -2,7 +2,8 @@ use super::{Config, page::call_mcp, port::Page, protocol::RpcError, tab_choice::
 use serde_json::{Value, json};
 
 pub(super) async fn open(config: &Config, intent: Intent<'_>) -> Result<Page, RpcError> {
-    resolve(config, intent, true).await
+    let create = matches!(intent, Intent::Anchor | Intent::Fresh);
+    resolve(config, intent, create).await
 }
 
 pub(super) async fn existing_anchor(config: &Config) -> Result<Page, RpcError> {
@@ -18,6 +19,8 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool) -> Res
     let owner = "herder-chatgpt"; let route_key = format!("chatgpt:{}", super::drafts::DraftStore::target_binding("chatgpt", &config.scope, namespace, &config.identity.node_id, &config.identity.instance_id, &route));
     let memory = TabMemory::new(&config.home, &config.scope, binding);
     let remembered = memory.remembered_tab(&route).map_err(|_| RpcError::Unavailable)?;
+    // Serialize the snapshot and create even across native processes sharing a profile.
+    let _guard = allow_create.then(|| create_guard(config, browser)).transpose()?;
     let listing = call_mcp(mcp.clone(), "browser_tabs", json!({"action":"list", "browserId":browser})).await.map_err(|_| RpcError::Unavailable)?;
     let labels = listing["routeLabelsVersion"].as_u64().is_some_and(|v| v >= 1);
     if listing["browserId"].as_str().is_some_and(|id| id != browser) { return Err(RpcError::Identity); }
@@ -37,28 +40,32 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool) -> Res
     }).collect();
     let scope = Scope { browser, origin: config.provider.origin(), owner: &route_key };
     let choice = resolve_tab(&intent, &scope, remembered, &facts);
-    if !allow_create && choice == TabChoice::Create {
-        let id = existing_home(&facts, &scope, remembered, labels).ok_or(RpcError::Unavailable)?;
+    if choice == TabChoice::Create && !labels && !matches!(intent, Intent::Fresh) {
+        let candidate = match intent {
+            Intent::Anchor => existing_home(&facts, &scope, remembered, labels),
+            Intent::Conversation(remote) => facts.iter().find(|t| Some(t.id) == remembered && !t.leased && t.browser == browser && t.origin == scope.origin && t.path.strip_prefix("/c/") == Some(remote)).map(|t| t.id),
+            _ => None,
+        };
+        if let Some(id) = candidate {
         let mut page = Page::verified_bezbrowser(config, Some(&format!("bezbrowser-tab-{id}"))).await?;
-        let location = page.connection().location().await;
-        if !location.is_ok_and(|v| v["href"] == "https://chatgpt.com/") {
+        let valid = match intent {
+            Intent::Conversation(remote) => page.on_route(config.provider, remote).await.unwrap_or(false),
+            _ => page.connection().location().await.is_ok_and(|v| v["href"] == "https://chatgpt.com/"),
+        };
+        if !valid {
             page.release().await;
             return Err(RpcError::Identity);
         }
         page.connection().mark_reusable();
         return Ok(page);
+        }
     }
+    if choice == TabChoice::Create && (!allow_create || !below_limit(tabs)) { return Err(RpcError::Unavailable); }
     let target = match choice { TabChoice::Exact(id) | TabChoice::Claim(id) => Some(format!("bezbrowser-tab-{id}")), TabChoice::Create => None, TabChoice::Reject => return Err(RpcError::Identity) };
     let expected = match &choice { TabChoice::Exact(id) | TabChoice::Claim(id) => { let tab = tabs.iter().find(|tab| tab["tabId"].as_u64().or_else(|| tab["id"].as_u64()) == Some(*id)).ok_or(RpcError::Unavailable)?; Some(json!({"windowId":tab["windowId"].as_u64().ok_or(RpcError::Unavailable)?,"routeKey":route_key})) }, _ => None };
     let expected_window = expected.as_ref().and_then(|v| v["windowId"].as_u64());
-    let (mut page, created) = match Page::verified_bezbrowser_owner(config, target.as_deref(), Some(owner), expected).await {
-        Err(RpcError::Missing) if allow_create && target.is_some() => (Page::verified_bezbrowser_owner(config, None, Some(owner), None).await?, true),
-        result => (result?, target.is_none()),
-    };
-    if let Intent::Conversation(id) = intent && created && let Err(error) = page.open_conversation(id).await {
-        page.close_created().await;
-        return Err(error);
-    }
+    let mut page = Page::verified_bezbrowser_owner(config, target.as_deref(), Some(owner), expected).await?;
+    let created = target.is_none();
     let verified = async {
         page.verify_scope(config).await?;
         match intent {
@@ -75,7 +82,7 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool) -> Res
         return Err(error);
     }
     let label_result = async {
-    if labels {
+    if labels && intent != Intent::Fresh {
         let current = call_mcp(mcp.clone(), "browser_tabs", json!({"action":"list","browserId":browser})).await.map_err(|_| RpcError::Unavailable)?;
         let id = page.target().strip_prefix("bezbrowser-tab-").and_then(|v| v.parse::<u64>().ok()).ok_or(RpcError::Unavailable)?;
         let tab = current["tabs"].as_array().and_then(|tabs| tabs.iter().find(|tab| tab["tabId"].as_u64().or_else(|| tab["id"].as_u64()) == Some(id))).ok_or(RpcError::Identity)?;
@@ -95,7 +102,7 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool) -> Res
     Ok(())
     }.await;
     if let Err(error) = label_result { if created { page.close_created().await; } else { page.release().await; } return Err(error); }
-    if labels { page.connection().mark_reusable(); }
+    page.connection().mark_reusable();
     if !matches!(intent, Intent::Fresh | Intent::Pinned(_)) {
         let id = page.target().strip_prefix("bezbrowser-tab-").and_then(|v| v.parse().ok()).ok_or(RpcError::Unavailable)?;
         if memory.remember_tab(&route, id).is_err() { page.release().await; return Err(RpcError::Unavailable); }
@@ -103,15 +110,39 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool) -> Res
     Ok(page)
 }
 
+fn below_limit(tabs: &[Value]) -> bool {
+    tabs.iter().filter(|tab| tab["url"].as_str().and_then(|s| reqwest::Url::parse(s).ok()).is_none_or(|url| url.host_str() == Some("chatgpt.com"))).count() < 8
+}
+
+fn create_guard(config: &Config, browser: &str) -> Result<std::fs::File, RpcError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let uid = unsafe { libc::geteuid() };
+    let root = if cfg!(test) { config.home.clone() } else { std::path::PathBuf::from(format!("/run/user/{uid}")) };
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(browser);
+    let path = root.join(format!("herder-{:x?}.lock", &digest[..16]));
+    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).map_err(|_| RpcError::Unavailable)?;
+    file.try_lock().map_err(|_| RpcError::Unavailable)?;
+    Ok(file)
+}
+
 fn existing_home(tabs: &[TabFact<'_>], scope: &Scope<'_>, remembered: Option<u64>, labels: bool) -> Option<u64> {
     if labels { return None; }
-    let mut homes = tabs.iter().filter(|t| t.browser == scope.browser && t.origin == scope.origin && t.path == "/" && !t.leased);
+    let mut homes = tabs.iter().filter(|t| t.browser == scope.browser && t.origin == scope.origin && t.path == "/" && !t.leased && remembered.is_none_or(|id| id == t.id));
     let first = homes.next()?;
-    (homes.next().is_none() && remembered.is_none_or(|id| id == first.id)).then_some(first.id)
+    homes.next().is_none().then_some(first.id)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cap_counts_all_chatgpt_tabs_even_with_queries() {
+        let mut tabs = vec![json!({"url":"https://chatgpt.com/?model=x"}); 7];
+        tabs.push(json!({"url":"https://example.org/"}));
+        assert!(below_limit(&tabs));
+        tabs.push(json!({"url":"https://chatgpt.com/c/abc"}));
+        assert!(!below_limit(&tabs));
+    }
     #[test]
     fn legacy_reader_requires_a_unique_unleased_home() {
         let scope = Scope { browser: "b", origin: "https://chatgpt.com", owner: "key" };
@@ -196,7 +227,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn old_server_and_invalidated_epoch_never_claim_a_remembered_tab() {
+    async fn legacy_reuses_verified_memory_but_invalidated_labels_do_not() {
         for (legacy, invalidated) in [(true, false), (false, true)] {
             let home = tempfile::tempdir().unwrap();
             let fake = Arc::new(Fake { legacy, invalidated, ..Default::default() });
@@ -204,9 +235,9 @@ mod tests {
             Sessions::open(&config).await.unwrap().close().await;
             Sessions::open(&config).await.unwrap().close().await;
             let calls = fake.calls.lock().unwrap();
-            assert_eq!(calls.iter().filter(|(t, a)| t == "browser_tabs" && a["action"] == "create").count(), 2);
-            assert!(!calls.iter().any(|(t, _)| t == "browser_tab_claim"));
-            if legacy { assert!(!calls.iter().any(|(t, _)| t == "browser_tab_label_set")); assert_eq!(calls.iter().filter(|(t, a)| t == "browser_tabs" && a["action"] == "close").count(), 2); }
+            assert_eq!(calls.iter().filter(|(t, a)| t == "browser_tabs" && a["action"] == "create").count(), if legacy { 1 } else { 2 });
+            assert_eq!(calls.iter().any(|(t, _)| t == "browser_tab_claim"), legacy);
+            assert!(!calls.iter().any(|(t, a)| t == "browser_tabs" && a["action"] == "close"));
         }
     }
 

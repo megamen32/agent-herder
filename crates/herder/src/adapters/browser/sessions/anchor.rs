@@ -6,6 +6,23 @@ fn missing_anchor(error: &ChatGptReadError) -> bool {
 }
 
 impl Sessions {
+    pub(super) fn store(config: &Config) -> super::DraftStore {
+        use super::DraftStore;
+        let identity = &config.identity;
+        let drafts = DraftStore::new(
+            &config.home, config.provider.name(), &config.scope,
+            config.bezbrowser_namespace.as_deref().unwrap_or(&config.endpoint),
+            &identity.node_id, &identity.instance_id, &identity.browser_context_id,
+        );
+        match config.bezbrowser_legacy_namespace.as_deref() {
+            Some(endpoint) => drafts.with_legacy_target_binding(&DraftStore::target_binding(
+                config.provider.name(), &config.scope, endpoint,
+                &identity.node_id, &identity.instance_id, &identity.browser_context_id,
+            )),
+            None => drafts,
+        }
+    }
+
     pub(in crate::adapters::browser) async fn open_read_only(config: &Config) -> Result<Self, RpcError> {
         let anchor = super::super::tab_open::existing_anchor(config).await?;
         Self::with_anchor(config, anchor)

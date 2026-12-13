@@ -78,7 +78,21 @@ async fn repeated_unknown_get_never_creates_tabs() {
 }
 
 #[tokio::test]
-async fn deliberate_send_can_still_create() {
+async fn explicit_create_reserves_its_writer_and_list_preserves_local_drafts() {
+    let home = tempfile::tempdir().unwrap();
+    let browser = Arc::new(Browser::default());
+    let config = config(home.path(), browser.clone());
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    sessions.create(&config, "fixture").await.unwrap();
+    let draft = sessions.drafts.list().unwrap().pop().unwrap();
+    assert_eq!(sessions.reserved[&draft.id].target(), "bezbrowser-tab-2");
+    assert_eq!(sessions.list(&config, 10).await.unwrap().as_array().unwrap().len(), 1);
+    let _ = sessions.send(&config, &config.provider.public_draft(&draft), "input", "hello", &[], None).await;
+    assert_eq!(browser.0.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn send_without_a_reserved_tab_never_creates() {
     let home = tempfile::tempdir().unwrap();
     let browser = Arc::new(Browser::default());
     let config = config(home.path(), browser.clone());
@@ -86,5 +100,5 @@ async fn deliberate_send_can_still_create() {
     let draft = sessions.drafts.create("fixture").unwrap();
     let id = config.provider.public_draft(&draft);
     let _ = sessions.send(&config, &id, "input", "hello", &[], None).await;
-    assert_eq!(browser.0.load(Ordering::SeqCst), 2, "send must create a tab");
+    assert_eq!(browser.0.load(Ordering::SeqCst), 1, "only the explicit anchor setup creates");
 }
