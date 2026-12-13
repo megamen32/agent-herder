@@ -5,7 +5,7 @@ mod tests {
 
     #[test]
     fn every_documented_method_is_discoverable_and_routable() {
-        use herder::adapters::ahap_contract::{by_name, METHODS};
+        use herder::adapters::ahap_contract::{METHODS, by_name};
         let doc = include_str!("../../../../../docs/external-adapter-protocol.md");
         let table = doc
             .split_once("## Methods (HarnessAdapter)")
@@ -79,10 +79,12 @@ mod tests {
         assert_eq!(tool_result(Ok(json!({"ok":true})))["isError"], false);
         let result = tool_result(Err("OutcomeUnknown: do not retry".into()));
         assert_eq!(result["isError"], true);
-        assert!(result["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("OutcomeUnknown"));
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("OutcomeUnknown")
+        );
     }
 
     #[test]
@@ -92,7 +94,7 @@ mod tests {
     }
 }
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
