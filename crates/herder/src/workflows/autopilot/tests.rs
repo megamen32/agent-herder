@@ -20,7 +20,36 @@ fn autopilot_repository_cas_rejects_stale_record() {
     record.version = 1;
     assert!(edge::save_chat(&repository, "autopilot", &record, 0).unwrap());
     assert!(!edge::save_chat(&repository, "autopilot", &record, 0).unwrap());
-    assert_eq!(edge::load_chat(&repository, "autopilot", "p", "c").unwrap(), Some(record));
+    assert_eq!(edge::load_chat(&repository, "autopilot", "p", "c").unwrap(), record);
+}
+
+#[test]
+fn autopilot_recreate_deleted_chat_preserves_revision_fence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = crate::workflows::WorkflowRepository::open(tmp.path().join("workflows.json")).unwrap();
+    let first = apply(&record(), &[user("old", "hello")]);
+    assert!(edge::save_chat(&repo, "autopilot", &first, 0).unwrap());
+    let key = repo.list_state("autopilot").unwrap()[0].key.clone();
+    repo.delete_state("autopilot", &key, first.version).unwrap();
+    let fresh = edge::load_chat(&repo, "autopilot", "p", "c").unwrap();
+    assert_eq!(fresh.version, first.version);
+    assert!(fresh.cursor.is_none());
+    let recreated = apply(&fresh, &[user("new", "hello")]);
+    assert!(edge::save_chat(&repo, "autopilot", &recreated, fresh.version).unwrap());
+    assert_eq!(edge::load_chat(&repo, "autopilot", "p", "c").unwrap(), recreated);
+    assert!(!edge::save_chat(&repo, "autopilot", &first, 0).unwrap());
+}
+
+#[test]
+fn autopilot_admission_rejects_changed_definition() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = crate::workflows::WorkflowApplication::open(&tmp.path().join("owner.db")).unwrap();
+    let selected = app.workflows.save_source("sample", "async function main() { return 1; }", Some(0)).unwrap();
+    app.workflows.save_source("sample", "async function main() { return 2; }", Some(selected.revision)).unwrap();
+    let edge = edge::WorkflowEdge { application: &app, selected, profile: "p", chat: "c" };
+    let start = apply(&apply(&record(), &[user("boundary", "hi")]), &[user("boundary", "hi"), user("a", "/autopilot")]).queue.remove(0);
+    assert!(edge.admit(&start).is_err());
+    assert!(app.jobs.list().unwrap().is_empty());
 }
 
 fn msg(id: &str, role: Role, text: &str) -> NormalizedMessage {

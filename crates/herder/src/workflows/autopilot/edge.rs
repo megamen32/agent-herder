@@ -1,12 +1,11 @@
 //! Durable state primitives for the future discovery edge. No scheduler is enabled.
 use super::{ChatRecord, DiscoveryEdge, Start};
-use crate::workflows::{WorkflowApplication, WorkflowRepository};
+use crate::workflows::{WorkflowApplication, WorkflowDefinition, WorkflowRepository};
 use std::io;
 
 pub struct WorkflowEdge<'a> {
     pub application: &'a WorkflowApplication,
-    pub workflow: &'a str,
-    pub source: &'a str,
+    pub selected: WorkflowDefinition,
     pub profile: &'a str,
     pub chat: &'a str,
 }
@@ -14,15 +13,15 @@ pub struct WorkflowEdge<'a> {
 impl DiscoveryEdge for WorkflowEdge<'_> {
     type Error = io::Error;
 
-    fn load(&self, profile: &str, chat: &str) -> io::Result<Option<ChatRecord>> {
-        load_chat(&self.application.workflows, self.workflow, profile, chat)
+    fn load(&self, profile: &str, chat: &str) -> io::Result<ChatRecord> {
+        load_chat(&self.application.workflows, &self.selected.name, profile, chat)
     }
 
     fn compare_and_set(&self, record: &ChatRecord, expected_version: u64) -> io::Result<bool> {
         if record.profile != self.profile || record.chat != self.chat {
             return Err(io::Error::other("autopilot chat identity mismatch"));
         }
-        save_chat(&self.application.workflows, self.workflow, record, expected_version)
+        save_chat(&self.application.workflows, &self.selected.name, record, expected_version)
     }
 
     fn admit(&self, start: &Start) -> io::Result<String> {
@@ -30,7 +29,7 @@ impl DiscoveryEdge for WorkflowEdge<'_> {
             return Err(io::Error::other("autopilot manual key mismatch"));
         }
         let args = serde_json::json!({"profile": self.profile, "chat": self.chat, "start": start});
-        self.application.admit_workflow_run(self.workflow.into(), self.source.into(), args, None, Some(start.manual_key.clone()), None)
+        self.application.start_selected_workflow(self.selected.clone(), args, None, Some(start.manual_key.clone()))
             .map(|job| job.id).map_err(io::Error::other)
     }
 }
@@ -40,14 +39,21 @@ fn key(profile: &str, chat: &str) -> String {
     format!("autopilot/chat/{}", crate::workflows::digest(&bytes))
 }
 
-pub fn load_chat(repository: &WorkflowRepository, workflow: &str, profile: &str, chat: &str) -> io::Result<Option<ChatRecord>> {
+pub fn load_chat(repository: &WorkflowRepository, workflow: &str, profile: &str, chat: &str) -> io::Result<ChatRecord> {
     let key = key(profile, chat);
-    let Some(state) = repository.list_state(workflow)?.into_iter().find(|state| state.key == key) else { return Ok(None) };
-    let record: ChatRecord = serde_json::from_value(state.value.ok_or_else(|| io::Error::other("autopilot chat state is secret"))?).map_err(io::Error::other)?;
+    let file = repository.read()?;
+    let Some(state) = file.state.iter().find(|state| state.workflow == workflow && state.key == key) else {
+        let identity = serde_json::to_string(&(workflow, &key)).map_err(io::Error::other)?;
+        let mut record = ChatRecord::new(profile, chat);
+        record.version = file.state_revisions.get(&identity).copied().unwrap_or(0);
+        return Ok(record);
+    };
+    if state.secret { return Err(io::Error::other("autopilot chat state is secret")); }
+    let record: ChatRecord = serde_json::from_value(state.value.clone()).map_err(io::Error::other)?;
     if record.version != state.revision || record.profile != profile || record.chat != chat {
         return Err(io::Error::other("autopilot chat state identity or revision mismatch"));
     }
-    Ok(Some(record))
+    Ok(record)
 }
 
 pub fn save_chat(repository: &WorkflowRepository, workflow: &str, record: &ChatRecord, expected: u64) -> io::Result<bool> {
@@ -60,9 +66,12 @@ pub fn save_chat(repository: &WorkflowRepository, workflow: &str, record: &ChatR
     let _file_guard = repository.lock_file()?;
     let mut file = repository.read()?;
     let previous = file.state.iter().find(|state| state.workflow == workflow && state.key == key);
-    if previous.map_or(0, |state| state.revision) != expected { return Ok(false); }
+    let identity = serde_json::to_string(&(workflow, &key)).map_err(io::Error::other)?;
+    let base_revision = previous.map_or_else(|| file.state_revisions.get(&identity).copied().unwrap_or(0), |state| state.revision);
+    if base_revision != expected { return Ok(false); }
     let writer = if previous.is_some_and(|state| state.last_writer_key == "autopilot-cas-a") { "autopilot-cas-b" } else { "autopilot-cas-a" };
-    match WorkflowRepository::apply_state_write(&mut file, workflow, &key, value, false, None, Some(expected), None, writer, None, false) {
+    let current_revision = previous.map_or(0, |state| state.revision);
+    match WorkflowRepository::apply_state_write(&mut file, workflow, &key, value, false, None, Some(current_revision), None, writer, None, false) {
         Ok((state, changed)) => {
             if state.revision != record.version { return Err(io::Error::other("autopilot state lifetime changed")); }
             if changed { repository.write(&file)?; }

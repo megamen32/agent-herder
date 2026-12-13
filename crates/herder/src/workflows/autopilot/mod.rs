@@ -153,7 +153,7 @@ pub fn claim_next(record: &ChatRecord) -> Option<ChatRecord> {
 /// atomically and reuse the exact saved start arguments on admission retries.
 pub trait DiscoveryEdge {
     type Error;
-    fn load(&self, profile: &str, chat: &str) -> Result<Option<ChatRecord>, Self::Error>;
+    fn load(&self, profile: &str, chat: &str) -> Result<ChatRecord, Self::Error>;
     fn compare_and_set(
         &self,
         record: &ChatRecord,
