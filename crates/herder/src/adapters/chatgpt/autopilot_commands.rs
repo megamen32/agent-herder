@@ -22,6 +22,14 @@ pub struct DetectedCommand {
 pub enum DetectionError {
     BoundaryLost,
 }
+pub(super) fn command_prefix(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("/autopilot")?;
+    if rest.is_empty() || rest.starts_with(' ') {
+        Some(rest)
+    } else {
+        None
+    }
+}
 
 /// A None cursor means first observation, not an empty previous conversation.
 /// Persist the cursor, commands and previous result atomically to make restarts safe.
@@ -57,11 +65,12 @@ pub fn detect_commands(
                 return None;
             }
             let text = message.text.trim();
-            let command = if text == "/autopilot" {
+            let rest = command_prefix(text)?;
+            let command = if rest.is_empty() {
                 Command::Start(None)
-            } else if text == "/autopilot off" {
+            } else if rest == " off" {
                 Command::Off
-            } else if let Some(hint) = text.strip_prefix("/autopilot ") {
+            } else if let Some(hint) = rest.strip_prefix(' ') {
                 let hint = hint.trim();
                 if hint.is_empty() || hint.contains('\n') || hint.contains('\r') {
                     return None;
