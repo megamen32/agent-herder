@@ -19,8 +19,7 @@ pub(super) fn merge_confirmed(intents: &BTreeMap<String, String>, saved: &Journa
 }
 
 pub(super) fn unresolved(intents: &BTreeMap<String, String>, receipts: &Journal, journal: &Journal) -> bool {
-    intents.keys().any(|key| journal.get(key).filter(|value| !unconfirmed_external_effect(value)).is_none()
-        && receipts.get(key).filter(|value| !unconfirmed_external_effect(value)).is_none())
+    intents.keys().any(|key| journal.get(key).or_else(|| receipts.get(key)).is_none_or(unconfirmed_external_effect))
 }
 
 #[cfg(test)]
@@ -35,6 +34,8 @@ mod tests {
         let saved = merge_confirmed(&intents, &Journal::new(), &Journal::from([("a".into(), receipt)]));
         assert!(!unresolved(&intents, &saved, &Journal::new()));
         assert!(unresolved(&intents, &Journal::new(), &Journal::new()));
+        let uncertain = JournalValue::Err { ok: false, error: super::super::UNCONFIRMED_EXTERNAL_EFFECT.into(), rev: 2, issued_rev: 0 };
+        assert!(unresolved(&intents, &saved, &Journal::from([("a".into(), uncertain)])));
         assert_eq!(merge_confirmed(&intents, &saved, &Journal::new()), saved);
         let previous = json!({"journal": saved});
         let mut metadata = json!({});
