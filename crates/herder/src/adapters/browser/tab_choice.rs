@@ -100,5 +100,6 @@ mod tests {
         let unlabelled = TabFact { owner: None, ..fact(1) };
         assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, Some(1), &[unlabelled]), TabChoice::Create);
         assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, None, &[fact(1), fact(2)]), TabChoice::Reject);
+        assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, Some(1), &[TabFact { leased: true, ..fact(1) }, fact(2)]), TabChoice::Reject);
     }
 }
