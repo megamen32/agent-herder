@@ -13,6 +13,7 @@ pub mod adapters {
         pub mod control;
         pub mod create;
         pub mod inventory;
+        pub mod ahap_projection;
         #[cfg(target_os = "linux")]
         pub mod isolated_worker;
         pub mod read;
