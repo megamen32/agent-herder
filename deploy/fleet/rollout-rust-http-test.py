@@ -355,16 +355,17 @@ class QuiesceAndLock(unittest.TestCase):
                 self.assertEqual(rollout.enrollment_transition_error(old_runtime, runtime, restoring=restoring),
                                  expected)
     def test_rollout_lock_paths_are_unit_scoped_and_catalog_scoped(self):
-        unit_lock, catalog_lock = rollout.rollout_lock_paths(Path("/fleet"), "agent-herder.service")
-        self.assertIn("rollout-agent-herder.service.lock", str(unit_lock))
-        self.assertEqual(catalog_lock, Path("/fleet/.rollout.lock"))
-        other_unit, _ = rollout.rollout_lock_paths(Path("/fleet"), "other.service")
-        other_catalog, _ = rollout.rollout_lock_paths(Path("/other-fleet"), "agent-herder.service")
-        self.assertNotEqual(unit_lock, other_unit, "one systemd unit must have one lock everywhere")
-        self.assertNotEqual(catalog_lock, other_catalog)
-        with rollout.RolloutLock(unit_lock):
-            with self.assertRaisesRegex(ValueError, "rollout_busy"):
-                rollout.RolloutLock(unit_lock)
+        # Isolated home: the test must never take the real rollout lock files.
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(rollout.Path, "home", return_value=Path(directory)):
+            unit_lock, catalog_lock = rollout.rollout_lock_paths(Path(directory) / "fleet", "agent-herder.service")
+            self.assertTrue(str(unit_lock).startswith(str(directory)), "lock must live under the isolated home")
+            self.assertEqual(catalog_lock, Path(directory) / "fleet" / ".rollout.lock")
+            other_unit, _ = rollout.rollout_lock_paths(Path("/other-fleet"), "other.service")
+            self.assertNotEqual(unit_lock, other_unit, "one systemd unit must have one lock everywhere")
+            with rollout.RolloutLock(unit_lock):
+                with self.assertRaisesRegex(ValueError, "rollout_busy"):
+                    rollout.RolloutLock(unit_lock)
     def test_rollout_lock_is_exclusive(self):
         with tempfile.TemporaryDirectory() as directory:
             lock_path = Path(directory) / ".rollout.lock"

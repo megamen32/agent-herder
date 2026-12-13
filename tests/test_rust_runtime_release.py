@@ -80,6 +80,28 @@ class RustRuntimeReleaseTests(unittest.TestCase):
                 self.assertEqual(guard.call_args.args[1:], ("b" * 40, "a" * 40))
                 lock.assert_not_called()
 
+    def test_cli_rechecks_running_revision_under_the_locks(self):
+        with tempfile.TemporaryDirectory() as fleet:
+            args = ["rollout-rust-http.py", "--fleet-dir", fleet, "--sha", "a" * 40,
+                    "--previous-sha", "b" * 40, "--apply"]
+            with (patch.object(ROLLOUT_MODULE.sys, "argv", args),
+                  patch.object(ROLLOUT_MODULE, "running_release_sha",
+                               side_effect=["c" * 40, "d" * 40]),
+                  patch.object(ROLLOUT_MODULE.main_guard, "check_deployable") as guard,
+                  patch.object(ROLLOUT_MODULE.main_guard, "reconcile_live") as reconcile,
+                  patch.object(ROLLOUT_MODULE, "RolloutLock"), \
+                  patch.object(ROLLOUT_MODULE, "apply", return_value={"state": "completed"}) as apply_mock):
+                ROLLOUT_MODULE.main()
+            self.assertEqual(guard.call_count, 2, "early refusal plus the authoritative under-lock check")
+            early, under = guard.call_args_list
+            self.assertEqual(early.kwargs.get("extra_live_shas"), ["c" * 40])
+            self.assertIsNone(early.kwargs.get("fetch"))
+            self.assertEqual(under.kwargs.get("extra_live_shas"), ["d" * 40],
+                             "the running revision is re-read under the locks")
+            self.assertIs(under.kwargs.get("fetch"), False)
+            self.assertEqual(reconcile.call_args.args, (None, None, "d" * 40))
+            self.assertEqual(apply_mock.call_args.args[0].sha, "a" * 40)
+
 
     def test_rust_promote_carries_the_auth_config(self):
         args = MODULE.parser().parse_args([

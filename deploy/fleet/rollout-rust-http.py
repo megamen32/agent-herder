@@ -108,6 +108,22 @@ def running_release_sha(unit: str) -> str | None:
         return main_guard.sha_of_release_path(process_binary(pid))
     return None
 
+def observe_live_revision(catalog: Path, unit: str,
+                          running_sha: str | None = None) -> tuple[str | None, str | None, str | None]:
+    """Advisory witnesses under the locks: node-config sha, current link sha, running sha."""
+    try:
+        config_sha = json.loads((catalog / "node-config.json").read_text()).get("sourceSha")
+    except (OSError, ValueError):
+        config_sha = None
+    link = catalog / "current"
+    link_sha = None
+    if link.is_symlink():
+        try:
+            link_sha = main_guard.sha_of_release_path(str(link.resolve()))
+        except OSError:
+            link_sha = None
+    return config_sha, link_sha, running_release_sha(unit) if running_sha is None else running_sha
+
 def enrollment_transition_error(old_runtime: dict | None, runtime: dict | None, *, restoring: bool) -> str | None:
     """Pure: a plain release over a paired one silently drops the worker enrollment."""
     if old_runtime is not None and runtime is None and not restoring:
@@ -704,14 +720,22 @@ def main() -> int:
         return 0
     catalog = args.fleet_dir.expanduser().resolve(strict=True)
     if not args.rollback:
-        # The running process is a live witness on its own: a drifted unit must
-        # not let the rollout discard commits the live binary actually has.
+        # Early refusal before the locks; the authoritative re-check runs under them.
         running_sha = running_release_sha(args.unit)
         extra = [sha for sha in {running_sha} - {None, args.previous_sha}]
         main_guard.check_deployable(["git", "-C", str(ROOT)], args.previous_sha, args.sha,
                                     extra_live_shas=extra)
     unit_lock, catalog_lock = rollout_lock_paths(catalog, args.unit)
     with RolloutLock(unit_lock) as lock, RolloutLock(catalog_lock):
+        # Under the locks the running observation is re-made: another rollout
+        # may have switched the unit between admission and here.
+        running_sha = running_release_sha(args.unit)
+        if not args.rollback:
+            main_guard.check_deployable(["git", "-C", str(ROOT)], args.previous_sha, args.sha,
+                                        extra_live_shas=[sha for sha in {running_sha} - {None, args.previous_sha}],
+                                        fetch=False)
+        config_sha, link_sha, _ = observe_live_revision(catalog, args.unit, running_sha=running_sha)
+        main_guard.reconcile_live(config_sha, link_sha, running_sha)
         result = same_revision(args) if args.same_revision_config else apply(args, lock)
         print(json.dumps(result, sort_keys=True))
     return 0
