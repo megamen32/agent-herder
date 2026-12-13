@@ -549,6 +549,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "http",
+ "icu_normalizer",
  "jsonschema",
  "libc",
  "notify",
