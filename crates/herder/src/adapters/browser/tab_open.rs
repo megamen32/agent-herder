@@ -7,10 +7,11 @@ pub(super) async fn open(config: &Config, intent: Intent<'_>) -> Result<Page, Rp
     let namespace = config.bezbrowser_namespace.as_deref().ok_or(RpcError::Unavailable)?;
     let binding = super::drafts::DraftStore::target_binding("chatgpt", &config.scope, namespace, &config.identity.node_id, &config.identity.instance_id, browser);
     let route = match intent { Intent::Anchor => "anchor".to_owned(), Intent::Conversation(id) => format!("conversation/{id}"), Intent::Fresh => "fresh".to_owned(), Intent::Pinned(id) => format!("pinned/{id}") };
-    let owner = format!("herder-chatgpt:{binding}:{route}");
+    let owner = "herder-chatgpt"; let route_key = format!("chatgpt:{}", super::drafts::DraftStore::target_binding("chatgpt", &config.scope, namespace, &config.identity.node_id, &config.identity.instance_id, &route));
     let memory = TabMemory::new(&config.home, &config.scope, binding);
     let remembered = memory.remembered_tab(&route).map_err(|_| RpcError::Unavailable)?;
     let listing = call_mcp(mcp.clone(), "browser_tabs", json!({"action":"list", "browserId":browser})).await.map_err(|_| RpcError::Unavailable)?;
+    let labels = listing["routeLabelsVersion"].as_u64().is_some_and(|v| v >= 1);
     if listing["browserId"].as_str().is_some_and(|id| id != browser) { return Err(RpcError::Identity); }
     let tabs = listing["tabs"].as_array().ok_or(RpcError::Unavailable)?;
     let leases = listing["leases"].as_array().ok_or(RpcError::Unavailable)?;
@@ -23,14 +24,17 @@ pub(super) async fn open(config: &Config, intent: Intent<'_>) -> Result<Page, Rp
     }).collect();
     let origins: Vec<_> = parsed.iter().map(|(_, _, url)| url.origin().ascii_serialization()).collect();
     let facts: Vec<_> = parsed.iter().zip(&origins).map(|((tab, id, url), origin)| TabFact {
-        id: *id, browser: tab["browserId"].as_str().unwrap_or(browser), origin, path: url.path(), owner: tab["owner"].as_str().filter(|v| !v.is_empty()),
+        id: *id, browser: tab["browserId"].as_str().unwrap_or(browser), origin, path: url.path(), owner: if labels { tab["routeKey"].as_str() } else { None },
         leased: tab["leased"].as_bool().unwrap_or(false) || leases.iter().any(|lease| lease["tabId"].as_u64() == Some(*id)),
     }).collect();
-    let scope = Scope { browser, origin: config.provider.origin(), owner: &owner };
+    let scope = Scope { browser, origin: config.provider.origin(), owner: &route_key };
     let choice = resolve_tab(&intent, &scope, remembered, &facts);
     let target = match choice { TabChoice::Exact(id) | TabChoice::Claim(id) => Some(format!("bezbrowser-tab-{id}")), TabChoice::Create => None, TabChoice::Reject => return Err(RpcError::Identity) };
-    let mut page = Page::verified_bezbrowser_owner(config, target.as_deref(), Some(&owner)).await?;
-    let created = target.is_none();
+    let expected = match &choice { TabChoice::Exact(id) | TabChoice::Claim(id) => { let tab = tabs.iter().find(|tab| tab["tabId"].as_u64().or_else(|| tab["id"].as_u64()) == Some(*id)).ok_or(RpcError::Unavailable)?; Some(json!({"windowId":tab["windowId"].as_u64().ok_or(RpcError::Unavailable)?,"routeKey":route_key})) }, _ => None };
+    let (mut page, created) = match Page::verified_bezbrowser_owner(config, target.as_deref(), Some(owner), expected).await {
+        Err(RpcError::Missing) if target.is_some() => (Page::verified_bezbrowser_owner(config, None, Some(owner), None).await?, true),
+        result => (result?, target.is_none()),
+    };
     if let Intent::Conversation(id) = intent && created && let Err(error) = page.open_conversation(id).await {
         page.close_created().await;
         return Err(error);
@@ -50,6 +54,21 @@ pub(super) async fn open(config: &Config, intent: Intent<'_>) -> Result<Page, Rp
         if created { page.close_created().await; } else { page.release().await; }
         return Err(error);
     }
+    let label_result = async {
+    if labels {
+        let current = call_mcp(mcp.clone(), "browser_tabs", json!({"action":"list","browserId":browser})).await.map_err(|_| RpcError::Unavailable)?;
+        let id = page.target().strip_prefix("bezbrowser-tab-").and_then(|v| v.parse::<u64>().ok()).ok_or(RpcError::Unavailable)?;
+        let tab = current["tabs"].as_array().and_then(|tabs| tabs.iter().find(|tab| tab["tabId"].as_u64().or_else(|| tab["id"].as_u64()) == Some(id))).ok_or(RpcError::Identity)?;
+        if created {
+            let lease = page.connection().owned_hint_lease(std::time::Instant::now()).ok_or(RpcError::Unavailable)?;
+            let window = tab["windowId"].as_u64().ok_or(RpcError::Unavailable)?;
+            let result = call_mcp(mcp, "browser_tab_label_set", json!({"browserId":browser,"tabId":id,"windowId":window,"leaseId":lease.lease_id,"routeKey":route_key})).await;
+            if !result.is_ok_and(|v| v["bound"] == true) { return Err(RpcError::Unavailable); }
+        } else if tab["routeKey"].as_str() != Some(&route_key) { return Err(RpcError::Identity); }
+    }
+    Ok(())
+    }.await;
+    if let Err(error) = label_result { page.release().await; return Err(error); }
     if !matches!(intent, Intent::Fresh | Intent::Pinned(_)) {
         let id = page.target().strip_prefix("bezbrowser-tab-").and_then(|v| v.parse().ok()).ok_or(RpcError::Unavailable)?;
         if memory.remember_tab(&route, id).is_err() { page.release().await; return Err(RpcError::Unavailable); }
@@ -71,11 +90,13 @@ mod tests {
             calls.push((tool.into(), args.clone()));
             Ok(match tool {
                 "browser_tabs" if args["action"] == "list" => {
-                    let owner = calls.iter().find(|(t, a)| t == "browser_tabs" && a["action"] == "create").map(|(_, a)| a["owner"].clone());
-                    json!({"browserId":"profile","tabs":owner.map(|owner| vec![json!({"tabId":9,"url":"https://chatgpt.com/","owner":owner})]).unwrap_or_default(),"leases":[]})
+                    let created = calls.iter().any(|(t, a)| t == "browser_tabs" && a["action"] == "create");
+                    let key = calls.iter().find(|(t, _)| t == "browser_tab_label_set").map(|(_, a)| a["routeKey"].clone());
+                    json!({"browserId":"profile","routeLabelsVersion":1,"tabs":if created { vec![json!({"tabId":9,"windowId":7,"url":"https://chatgpt.com/","routeKey":key})] } else { vec![] },"leases":[]})
                 }
                 "browser_tabs" if args["action"] == "create" => json!({"tab":{"tabId":9},"lease":{"leaseId":"lease"},"sessionId":"session"}),
                 "browser_tab_claim" => json!({"lease":{"leaseId":"lease"},"sessionId":"session"}),
+                "browser_tab_label_set" => json!({"bound":true}),
                 "browser_tab_release" => Value::Null,
                 "browser_cdp" if args["method"] == "Runtime.evaluate" => {
                     let expression = args["params"]["expression"].as_str().unwrap();

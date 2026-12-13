@@ -86,16 +86,15 @@ impl PageConnection {
         mut identity: CdpTargetIdentity,
         target: Option<&str>,
         origin: &str,
-        owner: Option<&str>,
+        owner: Option<&str>, expected: Option<Value>,
     ) -> Result<Self, CdpError> {
         let owner = owner.unwrap_or(BEZBROWSER_OWNER).to_owned(); let (tab, lease_value, session_id, created) = match target {
             Some(target) => {
                 let tab = parse_bezbrowser_tab(target).ok_or(CdpError::InvalidIdentity)?;
-                let result = call_mcp(
+                let mut args = json!({"browserId": browser_id, "tabId": tab, "owner": owner, "ttlMs": LEASE_TTL.as_millis()}); if let Some(expected) = expected { args["expectedRoute"] = expected; } let result = call_mcp(
                     mcp.clone(),
                     "browser_tab_claim",
-                    json!({"browserId": browser_id, "tabId": tab,
-                           "owner": owner, "ttlMs": LEASE_TTL.as_millis()}),
+                    args,
                 )
                 .await?;
                 let session_id = session_id(&result);
@@ -570,6 +569,7 @@ async fn call_mcp_blocking(
 }
 
 fn map_mcp_error(error: crate::application::completion::ParentSinkError) -> CdpError {
+    if error.code == "browser_chat_tool_error" && error.message == "ROUTE_MISMATCH" { return CdpError::InvalidIdentity; }
     match error.code {
         "browser_chat_transport_unknown" | "browser_chat_timeout" => {
             CdpError::OutcomeUnknown { request_id: 0 }
@@ -754,7 +754,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com", None,
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -796,7 +796,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com", None,
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -847,7 +847,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com", None,
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -884,7 +884,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com", None,
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -915,7 +915,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com", None,
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -951,7 +951,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com", None,
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -982,7 +982,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com", None,
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -1171,7 +1171,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com", None,
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -1201,7 +1201,7 @@ mod tests {
             "browser".into(),
             identity(),
             Some("bezbrowser-tab-41"),
-            "https://chatgpt.com", None,
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -1233,7 +1233,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com", None,
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -1255,7 +1255,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com", None,
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();

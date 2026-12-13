@@ -38,11 +38,9 @@ pub(super) fn resolve_tab(
     if *intent == Intent::Fresh {
         return TabChoice::Create;
     }
-    let matches_scope = |tab: &&TabFact<'_>| {
-        tab.browser == scope.browser && tab.origin == scope.origin && !tab.leased
-    };
+    let matches_scope = |tab: &&TabFact<'_>| tab.browser == scope.browser && tab.origin == scope.origin;
     if let Intent::Pinned(id) = intent {
-        return if tabs.iter().filter(matches_scope).any(|tab| tab.id == *id && (tab.owner.is_none() || tab.owner == Some(scope.owner))) {
+        return if tabs.iter().filter(matches_scope).any(|tab| tab.id == *id && !tab.leased && tab.owner == Some(scope.owner)) {
             TabChoice::Exact(*id)
         } else {
             TabChoice::Reject
@@ -54,16 +52,14 @@ pub(super) fn resolve_tab(
         _ => false,
     };
     let candidates = || tabs.iter().filter(matches_scope).filter(route_matches);
-    if let Some(id) = remembered
-        && candidates().any(|tab| tab.id == id && (tab.owner.is_none() || tab.owner == Some(scope.owner)))
-    {
-        return TabChoice::Claim(id);
+    let _ = remembered;
+    let mut candidates = candidates().filter(|tab| tab.owner == Some(scope.owner));
+    match (candidates.next(), candidates.next()) {
+        (None, _) => TabChoice::Create,
+        (Some(tab), None) if !tab.leased => TabChoice::Claim(tab.id),
+        (Some(_), None) => TabChoice::Reject,
+        (Some(_), Some(_)) => TabChoice::Reject,
     }
-    candidates()
-        .filter(|tab| tab.owner == Some(scope.owner))
-        .map(|tab| tab.id)
-        .min()
-        .map_or(TabChoice::Create, TabChoice::Claim)
 }
 
 #[cfg(test)]
@@ -77,24 +73,32 @@ mod tests {
     #[test]
     fn resolver_table() {
         let scope = Scope { browser: "profile", origin: "https://chatgpt.com", owner: "route" };
-        let tabs = [fact(9), fact(3)];
+        let tabs = [fact(9)];
         assert_eq!(resolve_tab(&Intent::Pinned(8), &scope, None, &tabs), TabChoice::Reject);
         assert_eq!(resolve_tab(&Intent::Pinned(9), &scope, None, &tabs), TabChoice::Exact(9));
         assert_eq!(resolve_tab(&Intent::Pinned(1), &scope, None, &[TabFact { owner: Some("foreign"), ..fact(1) }]), TabChoice::Reject);
         assert_eq!(resolve_tab(&Intent::Fresh, &scope, None, &tabs), TabChoice::Create);
         assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, Some(9), &tabs), TabChoice::Claim(9));
-        assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, None, &tabs), TabChoice::Claim(3));
-        assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, None, &[fact(3), fact(9)]), TabChoice::Claim(3));
-        assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, Some(42), &tabs), TabChoice::Claim(3));
+        assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, None, &tabs), TabChoice::Claim(9));
+        assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, None, &[fact(3), fact(9)]), TabChoice::Reject);
+        assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, Some(42), &tabs), TabChoice::Claim(9));
         for bad in [
             TabFact { browser: "foreign", ..fact(1) },
             TabFact { origin: "https://chatgpt.com.evil", ..fact(1) },
             TabFact { path: "/c/ab", ..fact(1) },
-            TabFact { leased: true, ..fact(1) },
             TabFact { owner: Some("herder-chatgpt"), ..fact(1) },
         ] {
             assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, None, &[bad]), TabChoice::Create);
         }
         assert_eq!(resolve_tab(&Intent::Anchor, &scope, None, &[]), TabChoice::Create);
+        assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, None, &[TabFact { leased: true, ..fact(1) }]), TabChoice::Reject);
+    }
+
+    #[test]
+    fn unavailable_or_invalidated_label_is_a_miss_and_duplicates_are_rejected() {
+        let scope = Scope { browser: "profile", origin: "https://chatgpt.com", owner: "route" };
+        let unlabelled = TabFact { owner: None, ..fact(1) };
+        assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, Some(1), &[unlabelled]), TabChoice::Create);
+        assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, None, &[fact(1), fact(2)]), TabChoice::Reject);
     }
 }
