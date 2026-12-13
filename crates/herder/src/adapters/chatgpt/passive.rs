@@ -112,6 +112,20 @@ mod tests {
             Err(SelectError::AccountChanged)
         );
     }
+    #[test]
+    fn account_pin_is_lowercase_for_reading_after_selection() {
+        for pin in ["ABCDEF", "abcdef"] {
+            let request = Request {
+                profile: "p",
+                conversation: "abc",
+                account: pin,
+            };
+            let mut target = tab("1", "p", "https://chatgpt.com/c/abc");
+            target.account = pin.into();
+            assert_eq!(select_target(&[target], &request), Ok(Some("1".into())));
+            assert_eq!(read_account_pin(pin), "abcdef");
+        }
+    }
 }
 // Read-only discovery of an existing ChatGPT page. No creation or navigation.
 use super::{ChatGptReadError, ChatGptReader};
@@ -168,6 +182,9 @@ pub enum PassiveError {
     Duplicate,
     AccountChanged,
 }
+fn read_account_pin(account: &str) -> String {
+    account.to_ascii_lowercase()
+}
 
 /// A single observation; the caller schedules retries when no tab exists.
 pub async fn observe(
@@ -223,7 +240,7 @@ pub async fn observe(
     )
     .await
     .map_err(|_| PassiveError::Transport)?;
-    let mut reader = ChatGptReader::from_extension(connection, account, false);
+    let mut reader = ChatGptReader::from_extension(connection, &read_account_pin(account), false);
     let href = match reader.connection_mut().href().await {
         Ok(href) => href,
         Err(_) => {
