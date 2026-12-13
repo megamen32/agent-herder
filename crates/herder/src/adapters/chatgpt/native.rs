@@ -36,19 +36,8 @@ pub(super) fn regular_chat_url(href: &str) -> bool {
         && (url.path() == "/" || url.path().strip_prefix("/c/").is_some_and(native_id))
 }
 
-pub(super) fn native_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
-fn check_id(id: &str) -> Result<(), ChatGptReadError> {
-    native_id(id)
-        .then_some(())
-        .ok_or(ChatGptReadError::InvalidResponse)
-}
+pub(super) use super::read_error::{check_id, native_id};
+use super::read_error::{baseline_error, upload_refusal_is_before_send};
 
 fn upload_descriptors(files: &[BrowserAttachment]) -> Result<Value, BrowserSubmitError> {
     files
@@ -72,18 +61,17 @@ fn upload_descriptors(files: &[BrowserAttachment]) -> Result<Value, BrowserSubmi
         .map(Value::Array)
 }
 
-fn upload_refusal_is_before_send(release: Option<&Value>) -> bool {
-    matches!(release, Some(Value::Bool(_)))
-}
-
 impl ChatGptReader {
-    async fn native(&mut self, op: &str, mut args: Value) -> Result<Value, ChatGptReadError> {
+    pub(super) async fn native(&mut self, op: &str, mut args: Value) -> Result<Value, ChatGptReadError> {
         let operation = match op {
             "list" | "read" | "activity" | "recovery" => READ,
             "cancel" => CANCEL,
             "download" => DOWNLOAD,
             _ => COMPOSER,
         };
+        let gate = if self.cdp.is_bezbrowser() && matches!(op, "list" | "read" | "activity" | "recovery" | "baseline") {
+            Some(super::throttle::acquire(&self.account_scope).ok_or(ChatGptReadError::ProviderStatus(429))?)
+        } else { None };
         args["op"] = json!(op);
         args["scope"] = json!(&self.account_scope);
         if op == "fill" {
@@ -111,6 +99,9 @@ impl ChatGptReader {
             Some(_) => return Err(ChatGptReadError::AccountMismatch),
             None => return Err(ChatGptReadError::InvalidResponse),
         }
+        if result["error"] == "provider" && result["status"] == 429 && let Some(file) = gate {
+            super::throttle::block(file, result["retryAfter"].as_str()).map_err(|_| ChatGptReadError::InvalidResponse)?;
+        }
         match result["error"].as_str() {
             None => result
                 .get_mut("value")
@@ -131,6 +122,9 @@ impl ChatGptReader {
                 Err(ChatGptReadError::Normalize(NormalizeError::ContextTooLarge))
             }
             Some("origin") => Err(ChatGptReadError::WrongOrigin),
+            Some("preflight") if op == "baseline" => Err(ChatGptReadError::ComposerPreflight(
+                crate::adapters::browser::Refusal::composer(result["blocker"].as_str()),
+            )),
             Some(_) => Err(ChatGptReadError::InvalidResponse),
         }
     }
@@ -151,15 +145,7 @@ impl ChatGptReader {
         &mut self,
         id: &str,
     ) -> Result<Vec<NormalizedMessage>, ChatGptReadError> {
-        check_id(id)?;
-        let mut value = self.native("read", json!({"id": id})).await?;
-        if value["id"].as_str() != Some(id) {
-            return Err(ChatGptReadError::Normalize(
-                NormalizeError::ConversationMismatch,
-            ));
-        }
-        serde_json::from_value(value["messages"].take())
-            .map_err(|_| ChatGptReadError::InvalidResponse)
+        Ok(self.read_conversation_snapshot(id).await?.messages)
     }
 
     pub async fn session_activity(
@@ -400,7 +386,8 @@ impl ChatGptReader {
         request_key: Option<&str>,
         arm_attempt: Option<&mut dyn FnMut(&[String], &str) -> Result<(), BrowserSubmitError>>,
     ) -> Result<(String, String), BrowserSubmitError> {
-        use BrowserSubmitError::{BeforeSend, Unknown};
+        use BrowserSubmitError::{BeforeSend, Refused, Unknown};
+        use crate::adapters::browser::Refusal;
         if (text.trim().is_empty() && attachments.is_empty())
             || text.len() > 16_000
             || conversation_id.is_some_and(|id| !native_id(id))
@@ -443,8 +430,8 @@ impl ChatGptReader {
         let value = self
             .native("baseline", args.clone())
             .await
-            .map_err(|_| BeforeSend)?;
-        let before: Vec<String> = serde_json::from_value(value).map_err(|_| BeforeSend)?;
+            .map_err(baseline_error)?;
+        let before: Vec<String> = serde_json::from_value(value).map_err(|_| Refused(Refusal::Baseline))?;
         if before.len() > 180
             || before.iter().any(|id| !native_id(id))
             || (conversation_id.is_none() && !before.is_empty())
@@ -501,7 +488,7 @@ impl ChatGptReader {
                 self.fresh_blank = false;
                 return Err(Unknown);
             }
-            _ => return Err(BeforeSend),
+            _ => return Err(Refused(Refusal::Fill)),
         }
         let fresh = self.fresh_blank;
         self.fresh_blank = false;
@@ -510,7 +497,7 @@ impl ChatGptReader {
             Ok(Value::Bool(false))
             | Err(ChatGptReadError::WrongOrigin | ChatGptReadError::AccountMismatch) => {
                 self.fresh_blank = fresh;
-                return Err(BeforeSend);
+                return Err(Refused(Refusal::Click));
             }
             _ => return Err(Unknown),
         }

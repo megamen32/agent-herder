@@ -143,10 +143,10 @@ function assertNativeHerderCall(tool:string,args:Record<string,unknown>):void{
  if(tool==='automation_delete'||tool==='automation_pause')valid=keys(['rule_ref','revision'])&&exact(args.rule_ref)&&revision();
  if(tool==='automation_wait_status')valid=keys(['harness','native_session_id'],['node_ref'])&&exact(args.harness)&&exact(args.native_session_id)&&(args.node_ref===undefined||exact(args.node_ref));
  if(tool==='automation_update')valid=keys(['rule_ref','revision','rule'])&&exact(args.rule_ref)&&revision()&&autopilotRule(args.rule);
- if(tool==='automation_create'){
-   const rule=args.rule&&typeof args.rule==='object'&&!Array.isArray(args.rule)?args.rule as Record<string,unknown>:undefined;
-   valid=keys(['session_ref','request_key','rule'])&&exact(args.session_ref)&&exact(args.request_key)&&!!rule&&(['timer','session_completion'].includes(String(rule.kind))||autopilotRule(rule));
+ if(tool==='automation_create'){const rule=args.rule&&typeof args.rule==='object'&&!Array.isArray(args.rule)?args.rule as Record<string,unknown>:undefined;
+   valid=keys(['session_ref','request_key','rule'])&&exact(args.session_ref)&&exact(args.request_key)&&!!rule&&autopilotRule(rule);
   }
+ if(tool==='wait_register')valid=keys(['session_ref','request_key','kind','wake_message'])&&exact(args.session_ref)&&exact(args.request_key)&&!!args.kind&&typeof args.wake_message==='string';
  if(!valid)throw new Error('native_herder_call_not_allowed');
 }
 

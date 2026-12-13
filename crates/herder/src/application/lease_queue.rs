@@ -270,7 +270,18 @@ pub(super) fn apply_with(
     now: u64,
     decide: impl FnOnce(&mut Value) -> bool,
 ) -> Value {
-    apply_importing(dir, resource, op, now, None, decide)
+    apply_importing(dir, resource, op, now, None, decide, false)
+}
+
+pub(super) fn open_lock(dir: &Path, resource: &str) -> io::Result<fs::File> {
+    fs::create_dir_all(dir)?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join(format!("{}.lock", basename(resource))))
 }
 
 fn apply_importing(
@@ -280,29 +291,27 @@ fn apply_importing(
     now: u64,
     legacy: Option<Entry>,
     decide: impl FnOnce(&mut Value) -> bool,
+    wait_for_lock: bool,
 ) -> Value {
     let paths = files(dir, resource);
     let name = basename(resource);
     let mut warnings = Vec::new();
     let result = (|| -> io::Result<Value> {
-        fs::create_dir_all(dir)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(dir.join(format!("{name}.lock")))?;
+        let lock = open_lock(dir, resource)?;
         // A second healthy writer should see the first writer's position.
         // Only an unresponsive lock owner turns coordination off.
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
-        loop {
-            match lock.try_lock() {
-                Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(5))
+        if wait_for_lock {
+            lock.lock()?;
+        } else {
+            loop {
+                match lock.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(5))
+                    }
+                    Err(error) => return Err(error.into()),
                 }
-                Err(error) => return Err(error.into()),
             }
         }
         let lease = dir.join(format!("{name}.lease"));
@@ -472,13 +481,29 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn busy_lock_returns_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = OpenOptions::new().read(true).write(true).create_new(true)
+            .open(dir.path().join("rollout.lock")).unwrap();
+        lock.lock().unwrap();
+        assert_eq!(
+            apply(dir.path(), "rollout", acquire("one", 100, 0), 0)["lease"],
+            "unavailable_proceeding"
+        );
+    }
+    #[test]
     fn concurrent_writers_observe_a_single_holder() {
-        let dir = std::env::temp_dir().join(format!("lease-concurrent-{}", std::process::id()));
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let barrier = std::sync::Barrier::new(8);
         let results = std::thread::scope(|scope| {
             let threads: Vec<_> = (0..8)
                 .map(|i| {
-                    let dir = &dir;
-                    scope.spawn(move || apply(dir, "rollout", acquire(&i.to_string(), 100, 0), 0))
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        apply_importing(dir, "rollout", acquire(&i.to_string(), 100, 0), 0, None, |_| true, true)
+                    })
                 })
                 .collect();
             threads
@@ -489,7 +514,6 @@ mod tests {
         let mut positions = results;
         positions.sort_unstable();
         assert_eq!(positions, (0..8).collect::<Vec<_>>());
-        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn malformed_holder_is_reported_without_overwriting_it() {
@@ -546,5 +570,6 @@ pub fn compatibility(request: CompatibilityRequest) -> Value {
         request.now,
         request.legacy,
         |_| true,
+        false,
     )
 }

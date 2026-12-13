@@ -8,11 +8,21 @@ pub mod adapters {
     pub mod browser;
     pub mod cdp;
     pub mod claude;
+    pub mod qoder;
+    pub mod fast_agent;
+    pub mod fast_agent_port;
+    pub mod minimax_code {
+        pub mod read;
+    }
+    pub mod qoder_port;
+    pub mod acp_port;
+    pub mod hermes_port;
     pub mod codex {
         pub mod connection;
         pub mod control;
         pub mod create;
         pub mod inventory;
+        pub mod ahap_projection;
         #[cfg(target_os = "linux")]
         pub mod isolated_worker;
         pub mod read;
@@ -26,8 +36,10 @@ pub mod adapters {
     }
     pub mod chatgpt;
     pub mod deepseek;
+    pub mod external_registry;
     pub mod zai;
     pub mod zcode {
+        pub mod ahap_projection;
         pub mod app_server;
         pub mod connection;
         pub mod create;
@@ -36,6 +48,8 @@ pub mod adapters {
     }
 }
 pub mod application {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub mod adapter_lease;
     pub mod automation_jobs;
     pub mod browser_chat_parent;
     pub(crate) mod browser_mcp;
@@ -53,11 +67,20 @@ pub mod application {
     pub mod human_request;
     pub mod interface_quota;
     pub mod launcher_admission;
+    pub mod launcher_cold;
     pub mod launcher_context;
+    pub mod launcher_facade;
     pub mod launcher_identity;
+    pub mod launcher_judge;
     pub mod launcher_models;
+    pub mod launcher_mutation;
+    pub mod launcher_observation;
+    pub mod launcher_plan;
+    pub mod launcher_quota;
+    pub mod launcher_read;
     pub mod launcher_registry;
     pub mod launcher_settings;
+    pub mod launcher_turn;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod lease_queue;
     pub mod list;

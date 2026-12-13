@@ -1,0 +1,242 @@
+use super::*;
+use Backend::*;
+use Step::*;
+
+const QUIET: Step = Drained {
+    turn_idle: true,
+    permissions_clear: true,
+    queue_empty: true,
+    cursor: 9,
+};
+const EXIT: Step = Stopped {
+    unsubscribed: true,
+    exited: true,
+    children_gone: true,
+    tab_released: true,
+};
+const READY: Step = Checked {
+    capabilities: true,
+    exact_read: true,
+    subscriptions: 1,
+};
+
+#[test]
+fn crash_does_not_authorize_another_start() {
+    use std::process::{self, Command};
+    const CHILD: &str = "HERDER_TEST_ADAPTER_RACE_DIR";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let dir = Path::new(&path);
+        let lease = Store::new(dir, "host", "account").unwrap();
+        let stopped = serde_json::from_slice(&fs::read(dir.join("snapshot")).unwrap()).unwrap();
+        // Die inside spawn, before returning a result or unlocking explicitly.
+        lease
+            .start(&stopped, Rust, |_| {
+                use io::{Read, Write};
+                io::stdout().write_all(b"locked\n")?;
+                io::stdout().flush()?;
+                io::stdin().read_exact(&mut [0])?;
+                process::exit(42)
+            })
+            .unwrap();
+        unreachable!();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let lease = Store::new(dir.path(), "host", "account").unwrap();
+    let initial = lease.load().unwrap();
+    let stopping = lease.lifecycle(&initial, || Ok(QUIET)).unwrap();
+    let stopped = lease.lifecycle(&stopping, || Ok(EXIT)).unwrap();
+    fs::write(
+        dir.path().join("snapshot"),
+        serde_json::to_vec(&stopped).unwrap(),
+    )
+    .unwrap();
+    let race = || {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                concat!(module_path!(), "::crash_does_not_authorize_another_start")
+                    .strip_prefix("herder::")
+                    .unwrap(),
+            ])
+            .env(CHILD, dir.path())
+            .arg("--nocapture")
+            .stdin(process::Stdio::piped())
+            .stdout(process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    use io::{BufRead, Write};
+    let mut child = race();
+    let out = io::BufReader::new(child.stdout.take().unwrap());
+    assert!(out.lines().any(|line| line.unwrap().ends_with("locked")));
+    assert_eq!(
+        lease
+            .start(&stopped, Rust, |_| panic!())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    child.stdin.take().unwrap().write_all(b"!").unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(42));
+    let lease = Store::new(dir.path(), "host", "account").unwrap();
+    let starting = lease.load().unwrap();
+    assert!(lease.start(&starting, Ts, |_| panic!()).is_err());
+    let recovering = lease.lifecycle(&starting, || Ok(Drain)).unwrap();
+    let stopping = lease.lifecycle(&recovering, || Ok(QUIET)).unwrap();
+    let stopped = lease.lifecycle(&stopping, || Ok(EXIT)).unwrap();
+    let restarted = lease.start(&stopped, Rust, |_| Ok(())).unwrap();
+    let active = lease.lifecycle(&restarted, || Ok(READY)).unwrap();
+    assert!(
+        lease
+            .send(&active, "draft", "input", || Err(io::Error::other("lost")))
+            .is_err()
+    );
+    let pending = lease.load().unwrap();
+    assert!(lease.lifecycle(&pending, || panic!()).is_err());
+    let settled = lease
+        .reconcile(&pending, || {
+            Ok(Reconciled {
+                input: "input".into(),
+                receipt: "seen".into(),
+            })
+        })
+        .unwrap();
+    let draining = lease.lifecycle(&settled, || Ok(Drain)).unwrap();
+    let stopping = lease.lifecycle(&draining, || Ok(QUIET)).unwrap();
+    let stopped = lease.lifecycle(&stopping, || Ok(EXIT)).unwrap();
+    let rollback = lease.start(&stopped, Ts, |_| Ok(())).unwrap();
+    let current = lease.lifecycle(&rollback, || Ok(READY)).unwrap();
+    assert_eq!(current.generation, 3);
+    assert_eq!(current.receipts["input"], "seen");
+    assert!(lease.event(&active, || panic!()).is_err());
+    assert!(lease.send(&current, "draft", "input", || panic!()).is_err());
+}
+
+#[test]
+fn identities_are_unambiguous() {
+    assert_ne!(key("a:b", "c").unwrap(), key("a", "b:c").unwrap());
+    for (host, profile) in [("", "p"), ("h", " ")] {
+        assert!(key(host, profile).is_err());
+    }
+}
+
+#[test]
+fn transition_guards_and_recovery() {
+    use Action::*;
+    let mut j = Journal {
+        resource: "p".into(),
+        generation: 7,
+        revision: 0,
+        owner: Ts,
+        phase: Phase::Active,
+        cursor: 9,
+        pending: None,
+        sessions: BTreeMap::new(),
+        receipts: BTreeMap::new(),
+        aliases: BTreeMap::new(),
+    };
+    assert!(decide(&j, &j, Event).is_ok());
+    let bind = |id: &str| {
+        Observe(Bind {
+            native: id.into(),
+            aliases: vec!["cli".into(), "draft".into()],
+        })
+    };
+    j = decide(&j, &j, bind("native")).unwrap();
+    assert!(decide(&j, &j, bind("other")).is_err());
+    let pending = decide(&j, &j, Send("draft".into(), "id".into())).unwrap();
+    assert_eq!(pending.sessions["id"], "native");
+    assert!(decide(&pending, &pending, Lifecycle).is_err());
+    assert!(decide(&pending, &pending, History).is_ok());
+    assert!(decide(&j, &j, History).is_err());
+    assert!(decide(&j, &j, Lifecycle).is_ok());
+    let absent = decide(
+        &pending,
+        &pending,
+        Observe(ConfirmedAbsent { input: "id".into() }),
+    )
+    .unwrap();
+    assert!(absent.pending.is_none() && absent.sessions.is_empty());
+    assert!(decide(&absent, &j, Event).is_err());
+    for action in [
+        Observe(Drain),
+        Event,
+        Observe(Reconciled {
+            input: "wrong".into(),
+            receipt: "ok".into(),
+        }),
+    ] {
+        assert!(decide(&pending, &pending, action).is_err());
+    }
+    let stale = j.clone();
+    j = decide(&j, &j, Observe(Drain)).unwrap();
+    for (idle, clear, empty, cursor) in [
+        (false, true, true, 9),
+        (true, false, true, 9),
+        (true, true, false, 9),
+        (true, true, true, 8),
+    ] {
+        assert!(
+            decide(
+                &j,
+                &j,
+                Observe(Drained {
+                    turn_idle: idle,
+                    permissions_clear: clear,
+                    queue_empty: empty,
+                    cursor
+                })
+            )
+            .is_err()
+        );
+    }
+    j = decide(&j, &j, Observe(QUIET)).unwrap();
+    for missing in 0..4 {
+        assert!(
+            decide(
+                &j,
+                &j,
+                Observe(Stopped {
+                    unsubscribed: missing != 0,
+                    exited: missing != 1,
+                    children_gone: missing != 2,
+                    tab_released: missing != 3
+                })
+            )
+            .is_err()
+        );
+    }
+    assert!(decide(&j, &j, Start(Rust)).is_err());
+    j = decide(&j, &j, Observe(EXIT)).unwrap();
+    let overflow = Journal {
+        generation: u64::MAX,
+        ..j.clone()
+    };
+    assert!(decide(&overflow, &overflow, Start(Rust)).is_err());
+    j = decide(&j, &j, Start(Rust)).unwrap();
+    assert_eq!((j.owner, j.generation), (Rust, 8));
+    assert!(decide(&j, &j, Start(Ts)).is_err());
+    assert!(decide(&j, &j, Observe(Drain)).is_ok());
+    for (capabilities, exact_read, subscriptions) in [
+        (false, true, 1),
+        (true, false, 1),
+        (true, true, 0),
+        (true, true, 2),
+    ] {
+        let failed = decide(
+            &j,
+            &j,
+            Observe(Checked {
+                capabilities,
+                exact_read,
+                subscriptions,
+            }),
+        )
+        .unwrap();
+        assert_eq!(failed.phase, Phase::Failed);
+        assert!(decide(&failed, &failed, Start(Ts)).is_err());
+        assert!(decide(&failed, &failed, Observe(Drain)).is_ok());
+    }
+    j = decide(&j, &j, Observe(READY)).unwrap();
+    assert!(decide(&j, &stale, Event).is_err());
+}

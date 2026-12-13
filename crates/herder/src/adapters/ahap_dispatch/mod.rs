@@ -6,6 +6,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+pub mod connection;
 mod decode;
 pub mod stdio;
 
@@ -153,7 +154,7 @@ pub enum Action {
     Shutdown,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Call {
     spec: &'static MethodSpec,
     pub params: Params,

@@ -8,17 +8,7 @@ use std::{io, path::Path};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const MAX_FRAME: usize = 4 * 1024 * 1024;
-const METHODS: [&str; 9] = [
-    "init",
-    "listSessions",
-    "getSession",
-    "getSessionMessages",
-    "getRecoveryBoundary",
-    "createSession",
-    "sendMessage",
-    "cancelTurn",
-    "getMessageAttachment",
-];
+mod methods;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RpcError {
@@ -28,7 +18,6 @@ pub(super) enum RpcError {
     Identity,
     Missing,
     Unavailable,
-    TabLimit,
     TooLarge,
     Parse,
 }
@@ -43,7 +32,6 @@ impl RpcError {
             Self::Identity => (-32000, "provider, account or target identity mismatch"),
             Self::Missing => (-32000, "browser session not found"),
             Self::Unavailable => (-32000, "scoped browser operation unavailable"),
-            Self::TabLimit => (-32000, "browser tab creation limit reached for this client process"),
             Self::TooLarge => (-32001, "AHAP frame exceeds 4 MiB"),
         };
         json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
@@ -59,25 +47,19 @@ fn capabilities(config: &Config) -> Value {
     } else {
         "direct-cdp"
     };
+    let methods = methods::available(provider, transport == "bezbrowser");
     json!({"harness":provider.name(),"name":match provider { Provider::ChatGpt => "ChatGPT", Provider::DeepSeek => "DeepSeek", Provider::Zai => "Z.ai" },
-        "capabilities":{"nativeProtocol":transport,"methods":METHODS,"deliveryModes":["queue"],
+        "capabilities":{"nativeProtocol":transport,"methods":methods,"deliveryModes":["queue"],
         "controlCapabilities":{"cancelTurn":true,"permissionReply":false,"steer":false},
         "browserFeatures":{"projects":false,"modelSwitch":false,"attachments":true,
+            "accountArchiveViaCdp":methods.contains(&"archiveSession"),
             "guardedRecovery":provider.supports_guarded_recovery(),
             "attachmentCaptionRequired":provider.requires_attachment_caption(),
             "maxAttachments":crate::domain::attachment::MAX_ATTACHMENTS,"maxAttachmentBytes":super::MAX_ATTACHMENT_BYTES}}})
 }
 
-fn limit(value: Option<&Value>, default: usize, cap: usize) -> Result<usize, RpcError> {
-    match value {
-        None => Ok(default),
-        Some(v) => v
-            .as_u64()
-            .filter(|n| *n > 0)
-            .map(|n| n.min(cap as u64) as usize)
-            .ok_or(RpcError::Invalid),
-    }
-}
+use methods::limit;
+pub(super) use methods::stored_error;
 
 fn session_id(params: &Value) -> Result<&str, RpcError> {
     params["id"]
@@ -86,28 +68,7 @@ fn session_id(params: &Value) -> Result<&str, RpcError> {
         .ok_or(RpcError::Invalid)
 }
 
-/// Legacy AHAP callers receive the same message array. The owner explicitly
-/// opts into a separate evidence envelope used only for indexing.
-fn message_response(mut messages: Value, include_observation: bool) -> Result<Value, RpcError> {
-    let rows = messages.as_array_mut().ok_or(RpcError::Unavailable)?;
-    let mut evidence = Vec::new();
-    for row in rows {
-        if let Some(row) = row.as_object_mut() {
-            let metadata = row.remove("_herder_index");
-            if include_observation
-                && let (Some(id), Some(metadata)) =
-                    (row.get("id").and_then(Value::as_str), metadata)
-            {
-                evidence.push(json!({"id":id,"metadata":metadata}));
-            }
-        }
-    }
-    if include_observation {
-        Ok(json!({"messages":messages,"index_observations":evidence}))
-    } else {
-        Ok(messages)
-    }
-}
+use methods::message_response;
 
 fn native_id<'a>(params: &'a Value, key: &str) -> Result<&'a str, RpcError> {
     params[key]
@@ -167,6 +128,7 @@ fn send_options(
 struct Runner {
     config: Config,
     initialized: bool,
+    ready: bool,
     sessions: Option<Sessions>,
 }
 
@@ -192,18 +154,30 @@ impl Runner {
             }
             return Ok(Value::Null);
         }
-        if !METHODS.contains(&method) {
+        if !methods::available(config.provider, config.bezbrowser.is_some()).contains(&method) {
             return Err(RpcError::Unsupported);
         }
         if method == "init" {
-            if self.sessions.is_some() {
+            if self.ready {
                 return Err(RpcError::Protocol);
             }
-            self.sessions = Some(Sessions::open(config).await?);
+            if config.provider != Provider::ChatGpt || config.bezbrowser.is_none() {
+                self.sessions = Some(Sessions::open(config).await?);
+            }
+            self.ready = true;
             return Ok(Value::Null);
+        }
+        if !self.ready { return Err(RpcError::Protocol); }
+        if self.sessions.is_none() {
+            self.sessions = Some(if matches!(method, "createSession" | "sendMessage" | "archiveSession") {
+                Sessions::open(config).await?
+            } else {
+                Sessions::open_read_only(config).await?
+            });
         }
         let sessions = self.sessions.as_mut().ok_or(RpcError::Protocol)?;
         match method {
+            "archiveSession" => sessions.archive(config, session_id(params)?).await,
             "listSessions" => {
                 let options = params.get("options");
                 if options.is_some_and(|v| !v.is_object()) {
@@ -317,10 +291,10 @@ impl Runner {
                         result["admitted"] = Value::Bool(true);
                         "accepted"
                     }
-                    Err(error @ (BrowserSubmitError::BeforeSend | BrowserSubmitError::TabLimit)) => {
+                    Err(error @ (BrowserSubmitError::BeforeSend | BrowserSubmitError::Refused(_))) => {
+                        result["reason"] = json!(error.refusal_reason());
                         result["ok"] = Value::Bool(false);
                         result["notSubmitted"] = Value::Bool(true);
-                        if error == BrowserSubmitError::TabLimit { result["error"] = json!("browser tab creation limit reached for this client process"); }
                         "not_submitted"
                     }
                     Err(BrowserSubmitError::Unknown) => {
@@ -375,6 +349,7 @@ pub(super) async fn serve(
     let mut runner = Runner {
         config,
         initialized: false,
+        ready: false,
         sessions: None,
     };
     let mut line = Vec::new();
@@ -499,7 +474,7 @@ mod tests {
                     let value = match tool {
                         "browser_tabs" if args["action"] == "create" =>
                             json!({"tab":{"tabId":1},"lease":{"leaseId":"lease-1"}}),
-                        "browser_tabs" | "browser_tab_release" => Value::Null,
+                        "browser_tabs" | "browser_tab_release" => if args["action"] == "list" { json!({"tabs":[],"leases":[]}) } else { Value::Null },
                         "browser_tab_claim" => json!({"lease":{"leaseId":"lease-1"}}),
                         "browser_status" => json!({"browsers":[{"browserId":"fixture","userScripts":"available"}]}),
                         "browser_script_save" => json!({}),
@@ -525,6 +500,9 @@ mod tests {
                                 let options: Value = serde_json::from_str(expression.rsplit_once(").stop(").unwrap().1.strip_suffix(')').unwrap()).unwrap();
                                 json!({"owner":options["owner"],"documentId":options["documentId"],
                                     "deadlineMs":options["deadlineMs"],"stopped":true,"settled":true})
+                            } else if expression.contains("herder.chatgpt.archive") {
+                                assert_eq!(args["leaseId"], "lease-1");
+                                json!({"origin":"https://chatgpt.com","scope":"0".repeat(64),"id":REMOTE,"state":"archived"})
                             } else if expression.contains("herder.chatgpt.activity") {
                                 json!({"origin":"https://chatgpt.com","scope":"0".repeat(64),
                                     "value":{"id":REMOTE,"activity":"busy"}})
@@ -551,7 +529,7 @@ mod tests {
             let browser = Arc::new(Browser::default());
             let mut cfg = config(Provider::ChatGpt);
             cfg.endpoint = "https://chatgpt.com".into();
-            cfg.browser_id = Some("fixture".into());
+            cfg.browser_id = Some("fixture".into()); cfg.bezbrowser_namespace = Some("fixture".into());
             cfg.bezbrowser = Some(browser.clone());
             cfg.home = home.path().into();
             cfg.cwd = home.path().into();
@@ -562,6 +540,7 @@ mod tests {
             for (id, method, params) in [
                 (1, "initialize", json!({"harness":"chatgpt","ahapVersion":"0.1"})),
                 (2, "init", json!({})),
+                (6, "archiveSession", json!({"id":REMOTE})),
                 (3, "getSession", json!({"id":REMOTE})),
             ] {
                 let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
@@ -574,10 +553,12 @@ mod tests {
                 "params":{"id":REMOTE,"inputMessageId":"input"}});
             write.write_all(format!("{cancel}\n").as_bytes()).await.unwrap();
             let mut lines = BufReader::new(read).lines();
+            let mut archived = Value::Null;
             let response = timeout(Duration::from_secs(5), async {
                 loop {
                     let line = lines.next_line().await.unwrap().expect("AHAP reply");
                     let value: Value = serde_json::from_str(&line).unwrap();
+                    if value["id"] == 6 { archived = value["result"].clone(); }
                     if value["id"] == 4 { break value; }
                 }
             }).await;
@@ -587,6 +568,7 @@ mod tests {
             write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
             let finished = timeout(Duration::from_secs(5), serving).await;
             assert!(entered.is_ok(), "fixture never reached the optional poll");
+            assert_eq!(archived, json!({"ok":true,"sessionId":REMOTE}));
             let response = response.expect("cancel must finish while the optional poll is held");
             assert_eq!(response["result"]["cancelled"], true);
             assert!(browser.cancelled_before_release.load(Ordering::SeqCst));

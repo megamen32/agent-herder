@@ -1,3 +1,7 @@
+mod archive;
+mod anchor;
+#[cfg(test)]
+mod tab_regression;
 use super::{
     BrowserActivity, BrowserAttachment, BrowserSubmitError, Config, Provider, RecoveryInput,
     drafts::{ChatGptAttempt, Draft, DraftState, DraftStore},
@@ -18,8 +22,7 @@ use tokio::time::{Duration, Instant, sleep, timeout_at};
 
 // Leave time for target cleanup and for the reply to cross the owner RPC boundary.
 const CLEANUP_BUDGET: Duration = Duration::from_secs(10);
-// Closing the sending tab, loading a fresh home page and letting the site
-// persist the cleared draft.
+// Reserve time to close the sender and persist a cleared home draft.
 const DRAFT_CLEANUP_BUDGET: Duration = Duration::from_secs(20);
 const DRAFT_CLOSE_RESERVE: Duration = Duration::from_secs(1);
 const REPLY_MARGIN: Duration = Duration::from_secs(2);
@@ -293,12 +296,7 @@ fn local_activity(draft: &Draft) -> BrowserActivity {
     }
 }
 
-fn stored_error(error: std::io::Error) -> RpcError {
-    match error.kind() {
-        std::io::ErrorKind::NotFound => RpcError::Missing,
-        _ => RpcError::Unavailable,
-    }
-}
+use super::protocol::stored_error;
 
 fn native_hint_recheck_status(
     initial: BrowserActivity,
@@ -343,8 +341,8 @@ impl AnswerReadyState {
 /// Retired hint targets remain owned until their cleanup receipt is confirmed.
 /// Created conversations retain their native route in the existing draft store.
 pub(super) struct Sessions {
-    anchor: Option<Page>,
-    created_tabs: usize,
+    pending_cleanup: Option<String>,
+    anchor: Page,
     writer: Option<(String, Page)>,
     drafts: DraftStore,
     answer_ready: Option<AnswerReadyState>,
@@ -353,7 +351,11 @@ pub(super) struct Sessions {
 
 impl Sessions {
     pub(super) async fn open(config: &Config) -> Result<Self, RpcError> {
-        let anchor = if config.bezbrowser.is_some() { None } else { Some(Page::anchor(config).await?) };
+        let anchor = Page::anchor(config).await?;
+        Self::with_anchor(config, anchor)
+    }
+
+    fn with_anchor(config: &Config, anchor: Page) -> Result<Self, RpcError> {
         let drafts = DraftStore::new(
             &config.home,
             config.provider.name(),
@@ -381,7 +383,7 @@ impl Sessions {
         };
         Ok(Self {
             anchor,
-            created_tabs: 0,
+            pending_cleanup: None,
             drafts,
             writer: None,
             answer_ready: None,
@@ -394,7 +396,7 @@ impl Sessions {
         if let Some((_, page)) = self.writer {
             page.release().await;
         }
-        if let Some(anchor) = self.anchor { anchor.close_created().await; }
+        if matches!(&self.anchor, Page::ChatGpt(_)) && self.anchor.connection().reusable() { self.anchor.release().await; } else { self.anchor.close_created().await; }
     }
 
     async fn release_writer(&mut self) {
@@ -462,7 +464,7 @@ impl Sessions {
         }
         let page = match &mut self.writer {
             Some((route, page)) if route == id => page,
-            _ => self.anchor.as_mut()?,
+            _ => &mut self.anchor,
         };
         let lease = page.owned_hint_lease(std::time::Instant::now())?;
         Some(AnswerReadyBinding {
@@ -473,8 +475,7 @@ impl Sessions {
     }
 
     pub(super) async fn create(&mut self, config: &Config, title: &str) -> Result<Value, RpcError> {
-        self.ensure_anchor(config).await?;
-        self.anchor.as_mut().ok_or(RpcError::Unavailable)?.verify_scope(config).await?;
+        self.verify_create_anchor(config).await?;
         let draft = self.drafts.create(title).map_err(stored_error)?;
         Ok(session(
             config,
@@ -486,7 +487,7 @@ impl Sessions {
     }
 
     pub(super) async fn list(&mut self, config: &Config, limit: usize) -> Result<Value, RpcError> {
-        let native = self.anchor.as_mut().ok_or(RpcError::Unavailable)?.list(limit).await?;
+        let native = self.anchor.list(limit).await?;
         let drafts = self.drafts.list().map_err(stored_error)?;
         let bound: HashSet<_> = drafts
             .iter()
@@ -585,7 +586,7 @@ impl Sessions {
                     // supplies Idle, text, completion or a cancellation result.
                     let page = match &mut self.writer {
                         Some((route,page)) if route==id => page,
-                        _ => self.anchor.as_mut().ok_or(RpcError::Unavailable)?,
+                        _ => &mut self.anchor,
                     };
                     let rechecked = page.activity(id).await.ok();
                     return Ok(native_hint_recheck_status(status, rechecked));
@@ -610,12 +611,9 @@ impl Sessions {
                 result => return result,
             }
         }
-        let status = match self.anchor.as_mut() {
-            Some(anchor) => anchor.activity(id).await?,
-            None => BrowserActivity::Unknown,
-        };
+        let status = self.anchor.activity(id).await?;
         if status == BrowserActivity::Unknown
-            && let Some(target) = target.filter(|t| self.anchor.as_ref().is_none_or(|anchor| *t != anchor.target()))
+            && let Some(target) = target.filter(|t| *t != self.anchor.target())
             && let Ok(mut page) = Page::attach(config, target).await
         {
             match page.on_route(config.provider, id).await {
@@ -648,14 +646,10 @@ impl Sessions {
                 Ok(session(config, id, remote, activity, Some(remote)))
             }
             SessionId::Draft(key) => {
-                if let Some(anchor) = self.anchor.as_mut() { anchor.verify_scope(config).await?; }
+                self.anchor.verify_scope(config).await?;
                 let draft = self.drafts.get(&key).map_err(stored_error)?;
                 let activity = match &draft.remote_id {
-                    Some(remote) => {
-                        self
-                            .activity(config, remote, draft.target_id.as_deref())
-                            .await?
-                    }
+                    Some(remote) => self.activity(config, remote, draft.target_id.as_deref()).await?,
                     None => local_activity(&draft),
                 };
                 Ok(session(
@@ -682,7 +676,7 @@ impl Sessions {
                 if let Some(remote) = &draft.remote_id {
                     return self.messages_for_remote(remote, id, limit).await;
                 }
-                self.anchor.as_mut().ok_or(RpcError::Unavailable)?.verify_scope(config).await?;
+                self.anchor.verify_scope(config).await?;
                 match draft.state {
                     DraftState::Pending => Ok(json!([])),
                     _ => Err(RpcError::Unavailable),
@@ -704,7 +698,7 @@ impl Sessions {
             let (_, page) = self.writer.as_mut().ok_or(RpcError::Unavailable)?;
             page.messages(remote, session, limit).await
         } else {
-            self.anchor.as_mut().ok_or(RpcError::Unavailable)?.messages(remote, session, limit).await
+            self.anchor.messages(remote, session, limit).await
         }
     }
 
@@ -717,7 +711,7 @@ impl Sessions {
         let remote = match config.provider.parse_id(id)? {
             SessionId::Remote(remote) => remote,
             SessionId::Draft(key) => {
-                self.anchor.as_mut().ok_or(RpcError::Unavailable)?.verify_scope(config).await?;
+                self.anchor.verify_scope(config).await?;
                 draft = self.drafts.get(&key).map_err(stored_error)?;
                 let (DraftState::Admitted, Some(remote)) =
                     (draft.state, draft.remote_id.as_deref())
@@ -727,11 +721,11 @@ impl Sessions {
                 remote
             }
         };
-        let mut value = self.anchor.as_mut().ok_or(RpcError::Unavailable)?.recovery_boundary(remote).await?;
+        let mut value = self.anchor.recovery_boundary(remote).await?;
         if value.is_null() {
             return Ok(value);
         }
-        let messages = self.anchor.as_mut().ok_or(RpcError::Unavailable)?.messages(remote, id, 200).await?;
+        let messages = self.anchor.messages(remote, id, 200).await?;
         let input = value["inputItemId"].as_str().ok_or(RpcError::Unavailable)?;
         let exact_parent = messages.as_array().is_some_and(|rows| {
             rows.iter().any(|row| {
@@ -761,7 +755,7 @@ impl Sessions {
         let Some(attempt) = draft.zai_attempt.filter(|a| a.matches(input)) else {
             return Ok(json!([]));
         };
-        self.anchor.as_mut().ok_or(RpcError::Unavailable)?.verify_scope(config).await?;
+        self.anchor.verify_scope(config).await?;
         let (remote, message) = match (draft.remote_id, draft.first_message) {
             (Some(remote), Some(message)) => (remote, message),
             (None, None) if matches!(draft.state, DraftState::Sending | DraftState::Uncertain) => {
@@ -789,7 +783,7 @@ impl Sessions {
             }
             _ => return Err(RpcError::Unavailable),
         };
-        let mut rows = self.anchor.as_mut().ok_or(RpcError::Unavailable)?.messages(&remote, id, limit).await?;
+        let mut rows = self.anchor.messages(&remote, id, limit).await?;
         let matched = rows.as_array_mut().ok_or(RpcError::Unavailable)?;
         matched.retain(|row| {
             row["role"] == "user"
@@ -816,7 +810,7 @@ impl Sessions {
             let Some((remote, _)) = self.bound_route(Provider::ChatGpt, id)? else {
                 return Ok(json!([]));
             };
-            let Some(Page::ChatGpt(page)) = &mut self.anchor else {
+            let Page::ChatGpt(page) = &mut self.anchor else {
                 return Err(RpcError::Identity);
             };
             let Some(message) = page.recovery_receipt(&remote, input).await? else {
@@ -988,7 +982,7 @@ impl Sessions {
         let (remote, _) = self
             .bound_route(config.provider, id)?
             .ok_or(RpcError::Missing)?;
-        self.anchor.as_mut().ok_or(RpcError::Unavailable)?.attachment(&remote, message, file).await
+        self.anchor.attachment(&remote, message, file).await
     }
 
     pub(super) async fn cancel(
@@ -997,7 +991,7 @@ impl Sessions {
         id: &str,
         input: &str,
     ) -> Result<bool, RpcError> {
-        self.anchor.as_mut().ok_or(RpcError::Unavailable)?.verify_scope(config).await?;
+        self.anchor.verify_scope(config).await?;
         let Some((remote, saved_target)) = self.bound_route(config.provider, id)? else {
             return Ok(false);
         };
@@ -1016,10 +1010,10 @@ impl Sessions {
                 Err(error) => return Err(error),
             }
         }
-        if self.anchor.as_mut().ok_or(RpcError::Unavailable)?.on_route(config.provider, &remote).await? {
-            return self.anchor.as_mut().ok_or(RpcError::Unavailable)?.cancel(&remote, input).await;
+        if self.anchor.on_route(config.provider, &remote).await? {
+            return self.anchor.cancel(&remote, input).await;
         }
-        if let Some(target) = saved_target.filter(|t| self.anchor.as_ref().is_none_or(|anchor| t != anchor.target()))
+        if let Some(target) = saved_target.filter(|t| t != self.anchor.target())
             && let Ok(mut page) = Page::attach(config, &target).await
         {
             match page.on_route(config.provider, &remote).await {
@@ -1035,7 +1029,7 @@ impl Sessions {
                 }
             }
         }
-        let target = self.anchor.as_mut().ok_or(RpcError::Unavailable)?.existing_target(config, &remote).await?;
+        let target = self.anchor.existing_target(config, &remote).await?;
         let mut page = Page::attach(config, &target).await?;
         let result = page.cancel(&remote, input).await;
         page.release().await;
@@ -1065,11 +1059,11 @@ impl Sessions {
                 Err(error) => return Err(error),
             }
         }
-        if self.anchor.as_mut().ok_or(RpcError::Unavailable)?.on_route(config.provider, remote).await? {
-            return self.anchor.as_mut().ok_or(RpcError::Unavailable);
+        if self.anchor.on_route(config.provider, remote).await? {
+            return Ok(&mut self.anchor);
         }
         let mut page = None;
-        if let Some(target) = target.filter(|t| self.anchor.as_ref().is_none_or(|anchor| *t != anchor.target()))
+        if let Some(target) = target.filter(|t| *t != self.anchor.target())
             && let Ok(mut attached) = Page::attach(config, target).await
         {
             match attached.on_route(config.provider, remote).await {
@@ -1084,9 +1078,8 @@ impl Sessions {
         let page = match page {
             Some(page) => page,
             None => {
-                self.reserve_tab()?;
-                let mut fresh = Page::create(config).await?;
-                if let Err(error) = fresh.open_conversation(remote).await {
+                let mut fresh = if matches!(config.provider, Provider::ChatGpt) && config.bezbrowser.is_some() { super::tab_open::open(config, super::tab_choice::Intent::Conversation(remote)).await? } else { Page::create(config).await? };
+                if !(matches!(config.provider, Provider::ChatGpt) && config.bezbrowser.is_some()) && let Err(error) = fresh.open_conversation(remote).await {
                     fresh.close_created().await;
                     return Err(error);
                 }
@@ -1106,18 +1099,20 @@ impl Sessions {
         text: &str,
         files: &[BrowserAttachment],
     ) -> Result<String, BrowserSubmitError> {
-        use BrowserSubmitError::{BeforeSend, TabLimit, Unknown};
-        self.reserve_tab().map_err(|_| TabLimit)?;
+        use BrowserSubmitError::{BeforeSend, Unknown};
         // A reserved draft stays uncertain across a crash or a missing receipt.
         self.drafts.begin(key).map_err(|_| Unknown)?;
         let mut fresh = match Page::create(config).await {
             Ok(page) => page,
             Err(_) => {
                 self.drafts.reset(key).map_err(|_| Unknown)?;
-                return Err(BeforeSend);
+                return Err(BrowserSubmitError::Refused(super::Refusal::Page));
             }
         };
         let target = fresh.target().to_owned();
+        if let Some(owned) = self.pending_cleanup.take() {
+            let _ = fresh.clear_home_draft(&owned).await;
+        }
         // Set only after the attempt is durably armed; a later read error must
         // never be mistaken for "nothing could have been sent".
         let armed = std::cell::Cell::new(false);
@@ -1170,7 +1165,7 @@ impl Sessions {
                     let cleanup =
                         (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
                     let _ = timeout_at(cleanup, fresh.close_created()).await;
-                    self.clear_home_draft(config, text, cleanup).await;
+                    self.pending_cleanup = clear_home_draft(config, text, cleanup).await;
                     // Reopen the chat in a fresh tab that loads the cleaned
                     // state, so Stop and the next send find it at once.
                     let reopen =
@@ -1197,7 +1192,7 @@ impl Sessions {
                 }
                 Ok(message)
             }
-            Err(BeforeSend) => {
+            Err(error @ (BeforeSend | BrowserSubmitError::Refused(_))) => {
                 fresh.close_created().await;
                 self.drafts.reset(key).map_err(|_| Unknown)?;
                 if should_clear_home_draft(config.provider, armed.get()) {
@@ -1206,9 +1201,9 @@ impl Sessions {
                     // and chat reopen fail. Nothing was sent, so remove it.
                     let cleanup =
                         (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
-                    self.clear_home_draft(config, text, cleanup).await;
+                    self.pending_cleanup = clear_home_draft(config, text, cleanup).await;
                 }
-                Err(BeforeSend)
+                Err(error)
             }
             _ => {
                 if config.provider == Provider::ChatGpt
@@ -1250,11 +1245,10 @@ impl Sessions {
             return Err(BeforeSend);
         }
         let session = config.provider.parse_id(id).map_err(|_| BeforeSend)?;
-        self.ensure_anchor(config).await.map_err(|error| if error == RpcError::TabLimit { BrowserSubmitError::TabLimit } else { BeforeSend })?;
-        self.anchor.as_mut().ok_or(BeforeSend)?
+        self.anchor
             .verify_scope(config)
             .await
-            .map_err(|_| BeforeSend)?;
+            .map_err(|_| BrowserSubmitError::Refused(super::Refusal::Scope))?;
         let draft;
         let (remote, target) = match session {
             SessionId::Remote(remote) => (remote, None),
@@ -1273,7 +1267,7 @@ impl Sessions {
         let writer = self
             .writer_for(config, remote, target)
             .await
-            .map_err(|error| if error == RpcError::TabLimit { BrowserSubmitError::TabLimit } else { BeforeSend })?;
+            .map_err(|_| BeforeSend)?;
         let (confirmed, message) = writer
             .submit(Some(remote), text, files, recovery, input)
             .await?;
@@ -1282,32 +1276,22 @@ impl Sessions {
         }
         Ok(message)
     }
-    fn reserve_tab(&mut self) -> Result<(), RpcError> {
-        self.created_tabs =
-            super::tab_budget::reserve(self.created_tabs).ok_or(RpcError::TabLimit)?;
-        Ok(())
-    }
+}
 
-    async fn ensure_anchor(&mut self, config: &Config) -> Result<(), RpcError> {
-        if self.anchor.is_none() {
-            self.reserve_tab()?;
-            self.anchor = Some(Page::anchor(config).await?);
-        }
-        Ok(())
+/// A Send from a background ChatGPT tab can leave the sent text as the shared
+/// home draft in every tab of the profile. Remove it in a short-lived tab of
+/// Herder's own; a draft with any other text is left alone. The tab that sent
+/// must already be closed, or it writes the stale draft back.
+async fn clear_home_draft(config: &Config, text: &str, cleanup: Instant) -> Option<String> {
+    let Some((clear, close)) = draft_cleanup_deadlines(Instant::now(), cleanup) else {
+        return Some(text.to_owned());
+    };
+    if let Ok(Ok(mut page)) = timeout_at(clear, Page::create(config)).await {
+        let cleared = timeout_at(clear, page.clear_home_draft(text)).await.unwrap_or(false);
+        let _ = timeout_at(close, page.close_created()).await;
+        if cleared { return None; }
     }
-
-    async fn clear_home_draft(&mut self, config: &Config, text: &str, cleanup: Instant) {
-        let Some((clear, close)) = draft_cleanup_deadlines(Instant::now(), cleanup) else {
-            return;
-        };
-        if self.reserve_tab().is_err() {
-            return;
-        }
-        if let Ok(Ok(mut page)) = timeout_at(clear, Page::create(config)).await {
-            let _ = timeout_at(clear, page.clear_home_draft(text)).await;
-            let _ = timeout_at(close, page.close_created()).await;
-        }
-    }
+    Some(text.to_owned())
 }
 
 fn draft_cleanup_deadlines(now: Instant, cleanup: Instant) -> Option<(Instant, Instant)> {
@@ -1323,8 +1307,6 @@ fn should_close_unknown_target(provider: Provider) -> bool {
     provider == Provider::ChatGpt
 }
 
-#[cfg(test)]
-mod tab_regression;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1367,7 +1349,7 @@ mod tests {
 
         fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
             self.calls.lock().unwrap().push((tool.into(), args.clone()));
-            match tool {
+            match tool { "browser_tabs" if args["action"] == "list" => Ok(json!({"tabs":[],"leases":[]})),
                 "browser_tabs" if args["action"] == "create" => {
                     let tab=self.next_tab.fetch_add(1,Ordering::SeqCst);
                     Ok(json!({"tab":{"tabId":tab},"lease":{"leaseId":format!("lease-{tab}")}}))
@@ -1431,7 +1413,7 @@ mod tests {
             origin_port: None,
             extension: None,
             browser_id: Some("fixture".into()),
-            bezbrowser_namespace: None,
+            bezbrowser_namespace: Some("fixture".into()),
             bezbrowser_legacy_namespace: None,
             bezbrowser: Some(browser.clone()),
             home: home.into(),
@@ -1566,7 +1548,7 @@ mod tests {
     impl BrowserMcp for StopBrowser {
         fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
             self.calls.lock().unwrap().push((tool.into(), args.clone()));
-            let result = match tool {
+            let result = match tool { "browser_tabs" if args["action"] == "list" => json!({"tabs":[],"leases":[]}),
                 "browser_tabs" if args["action"] == "create" => json!({
                     "tab": {"tabId": 1}, "lease": {"leaseId": "lease-1"}
                 }),
@@ -1613,7 +1595,7 @@ mod tests {
             origin_port: None,
             extension: None,
             browser_id: Some("fixture".into()),
-            bezbrowser_namespace: None,
+            bezbrowser_namespace: Some("fixture".into()),
             bezbrowser_legacy_namespace: None,
             bezbrowser: Some(browser.clone()),
             home: home.path().into(),

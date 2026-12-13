@@ -3,6 +3,14 @@
 #[cfg(unix)]
 mod drafts;
 mod extension;
+mod refusal;
+pub use refusal::Refusal;
+mod tab_choice;
+#[cfg(unix)]
+#[path = "drafts/tab_memory.rs"]
+mod tab_memory;
+#[cfg(unix)]
+mod tab_open;
 pub(crate) mod page;
 #[cfg(unix)]
 mod port;
@@ -10,8 +18,6 @@ mod port;
 mod protocol;
 #[cfg(unix)]
 mod sessions;
-#[cfg(unix)]
-mod tab_budget;
 
 use crate::adapters::cdp::CdpTargetIdentity;
 pub use crate::domain::attachment::{
@@ -26,8 +32,8 @@ pub const BROWSER_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserSubmitError {
     BeforeSend,
+    Refused(Refusal),
     Unknown,
-    TabLimit,
 }
 
 /// The failed response and its user input on the current conversation branch.

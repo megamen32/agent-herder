@@ -459,6 +459,7 @@ impl Owner {
             session_ref: self.session.clone(),
             request_key: key.into(),
             rule: catalog::AutomationRule::Timer {
+                binding: None,
                 trigger,
                 wake_message: "resume fixture".into(),
             },
@@ -469,6 +470,7 @@ impl Owner {
             session_ref: self.session.clone(),
             request_key: key.into(),
             rule: catalog::AutomationRule::SessionCompletion {
+                binding: None,
                 dependencies: refs,
                 wake_message: "inspect completed turns".into(),
             },
@@ -509,27 +511,8 @@ fn past() -> catalog::TimerTrigger {
     }
 }
 
-#[tokio::test]
-async fn claude_web_wait_admission_is_durable_without_a_local_claude_session() {
-    let owner = Owner::new("parent");
-    let routes = registry(&[&owner]);
-    let request = catalog::Automation::Create {
-        session_ref: "claude-web:session_probe".into(),
-        rule: catalog::AutomationRule::Timer {
-            trigger: catalog::TimerTrigger::Delay { delay_ms: 60_000 },
-            wake_message: "wake probe".into(),
-        },
-        request_key: "cloud-delay".into(),
-    };
-    let first = call(&owner.app(routes.clone()), request.clone()).await;
-    assert_eq!(first["status"], "armed", "{first}");
-    assert_eq!(first["owner"]["harness"], "claude");
-    assert_eq!(first["owner"]["node_ref"], "claude-web");
-    assert_eq!(first["owner"]["native_session_id"], "session_probe");
-    let retry = call(&owner.app(routes), request).await;
-    assert_eq!(retry["due_unix_ms"], first["due_unix_ms"]);
-    assert_eq!(retry["rule_ref"], first["rule_ref"]);
-}
+#[path = "canonical_waits/bindings.rs"]
+mod bindings;
 
 #[tokio::test]
 async fn delay_due_is_admitted_once_and_original_request_survives_restart() {
@@ -575,25 +558,8 @@ async fn delay_due_is_admitted_once_and_original_request_survives_restart() {
     assert_eq!(invalid["code"], "invalid_timer");
 }
 
-#[tokio::test]
-async fn timer_recovery_uses_existing_intent_and_never_sends_a_second_wake() {
-    let owner = Owner::new("parent");
-    let routes = registry(&[&owner]);
-    let app = owner.app(routes.clone());
-    let first = call(&app, owner.timer("once", past())).await;
-    let reference = reference(&first);
-    drop(app);
-    let restarted = owner.app(routes.clone());
-    restarted.reconcile_registered(&identity()).await;
-    assert_eq!(owner.native.submits.load(Ordering::SeqCst), 1);
-    restarted.reconcile_registered(&identity()).await;
-    assert_eq!(get(&restarted, &reference).await["status"], "confirmed");
-    drop(restarted);
-    let again = owner.app(routes);
-    again.reconcile_registered(&identity()).await;
-    assert_eq!(owner.native.submits.load(Ordering::SeqCst), 1);
-    assert_eq!(owner.store.wake_count(), 1);
-}
+#[path = "canonical_waits/timers.rs"]
+mod timers;
 
 #[tokio::test]
 async fn cross_owner_wait_captures_exact_turn_and_idle_or_another_turn_never_completes_it() {

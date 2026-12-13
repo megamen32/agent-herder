@@ -6,15 +6,15 @@ import { createCanonicalAutomationClient, type CanonicalAutomationClient } from 
 import { createCanonicalRuntimeStatus, CanonicalRuntimeStatusError, parseCanonicalRuntimeStatusRequest,
   type RuntimeProcessIdentity } from "../src/canonical-runtime-status.js";
 import { createProcessWaitGate, type ProcessWaitTarget } from "../src/process-wait-gate.js";
-import { CanonicalResumeAfterService } from "../src/resume-after-canonical.js";
-import type { ResumeAfterBackend } from "../src/resume-after.js";
+import { CanonicalWaitClient } from "../src/resume-after-canonical.js";
+import type { WaitBackend } from "../src/resume-after-canonical.js";
 import { createWebServer } from "../src/web/server.js";
 import { canonicalFixture, sha256 } from "./helpers/canonical-herder-fixture.js";
 
 const challenge = "a1".repeat(32);
 const probe = { harness: "codex", nativeSessionId: "fixture-native", nodeRef: "server-100" };
 const files = ["index.js", "canonical-runtime-status.js", "canonical-herder.js", "canonical-migration.js",
-  "resume-after-runtime.js", "resume-after-canonical.js", "process-wait-gate.js"];
+  "resume-after-canonical.js", "process-wait-gate.js"];
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
   for (const action of cleanup.splice(0).reverse()) await action();
@@ -69,7 +69,7 @@ async function fixture() {
   });
   const transportFactory = async () => ({ call });
   const client = (await createCanonicalAutomationClient({ env, transportFactory }))!;
-  const service = new CanonicalResumeAfterService(client);
+  const service = new CanonicalWaitClient(client);
   const fallback = vi.fn(async () => ({ blocked: false, reason: "must_not_use_legacy" }));
   const gate = createProcessWaitGate({ env, transportFactory, now: () => now, query: fallback });
   const status = (options: Parameters<typeof createCanonicalRuntimeStatus>[1] = {}) => createCanonicalRuntimeStatus(service, {
@@ -203,7 +203,7 @@ describe("actual canonical runtime proof", () => {
   it("rejects a lookalike client that was not captured by the actual client factory", async () => {
     const f = await fixture();
     const forged = { ...f.client } as CanonicalAutomationClient;
-    const service = new CanonicalResumeAfterService(forged);
+    const service = new CanonicalWaitClient(forged);
     await expect(createCanonicalRuntimeStatus(service, { env: f.env, processIdentity: async () => f.identity })
       .observe({ challenge })).rejects.toMatchObject({ code: "canonical_runtime_unavailable" });
     expect(f.call).not.toHaveBeenCalled();
@@ -211,7 +211,7 @@ describe("actual canonical runtime proof", () => {
 
   it("rejects legacy service and unconfigured runtime without creating another backend", async () => {
     const f = await fixture();
-    const legacy = { authority: "legacy" } as ResumeAfterBackend;
+    const legacy = { authority: "legacy" } as WaitBackend;
     await expect(createCanonicalRuntimeStatus(legacy, { env: f.env }).observe({ challenge }))
       .rejects.toMatchObject({ code: "canonical_backend_not_active" });
     delete f.env.AGENT_HERDER_TS_RUNTIME_MANIFEST_SHA256;

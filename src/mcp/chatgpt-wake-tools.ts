@@ -19,7 +19,7 @@ const ownerSchema = z.object({
  * The owner session is validated against the live adapter registry at
  * registration time, so a binding can never point at a guessed or foreign
  * session. Verification returns the bound owner to pass explicitly to
- * session_identity or resume_after; the store fails closed on any mismatch.
+ * session_identity or session_resolve before wait_register; the store fails closed on any mismatch.
  */
 export function registerChatGptWakeTools(server: McpServer, deps: {
   bindings: WakeBindingStore;
@@ -32,7 +32,7 @@ export function registerChatGptWakeTools(server: McpServer, deps: {
   server.registerTool("chatgpt_wake_binding_register", {
     description:
       "Register an explicit ChatGPT wake binding: bindingId + secret + a VALIDATED owner session (harness/sessionId must exist in the live registry). " +
-      "Later calls from the same workflow present the bindingId+secret to chatgpt_wake_binding_verify and receive this owner back for explicit use in session_identity or resume_after. " +
+      "Later calls from the same workflow present the bindingId+secret to chatgpt_wake_binding_verify and receive this owner back for explicit use in session_identity or session_resolve before wait_register. " +
       "This is the only supported path for ChatGPT wake/callback, because ChatGPT supplies no routable conversation identity in MCP metadata. The secret is stored only as a salted digest.",
     inputSchema: z.object({
       bindingId: z.string().trim().min(1).max(128),
@@ -59,7 +59,7 @@ export function registerChatGptWakeTools(server: McpServer, deps: {
   server.registerTool("chatgpt_wake_binding_verify", {
     description:
       "Verify a ChatGPT wake binding with bindingId+secret and receive the validated bound owner exactly once per call against the binding use budget. " +
-      "Pass the returned owner explicitly to session_identity or resume_after. Any mismatch, unknown id, or exhausted budget fails closed with chatgpt_wake_binding_unverified.",
+      "Pass the returned owner explicitly to session_identity or session_resolve before wait_register. Any mismatch, unknown id, or exhausted budget fails closed with chatgpt_wake_binding_unverified.",
     inputSchema: z.object({
       bindingId: z.string().trim().min(1).max(128),
       secret: z.string().min(16).max(256),

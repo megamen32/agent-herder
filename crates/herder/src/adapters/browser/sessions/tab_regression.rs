@@ -10,6 +10,7 @@ struct Browser(AtomicUsize);
 impl BrowserMcp for Browser {
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
         Ok(match tool {
+            "browser_tabs" if args["action"] == "list" => json!({"tabs":[],"leases":[]}),
             "browser_tabs" if args["action"] == "create" => {
                 let tab = self.0.fetch_add(1, Ordering::SeqCst) + 1;
                 json!({"tab":{"tabId":tab},"lease":{"leaseId":format!("lease-{tab}")}})
@@ -39,7 +40,7 @@ fn config(home: &std::path::Path, browser: Arc<Browser>) -> Config {
             browser_context_id: "fixture".into(), target_id: "bezbrowser-anchor".into(),
         },
         endpoint: "https://chatgpt.com".into(), scope: "a".repeat(64), origin_port: None,
-        extension: None, browser_id: Some("fixture".into()), bezbrowser_namespace: None,
+        extension: None, browser_id: Some("fixture".into()), bezbrowser_namespace: Some("fixture".into()),
         bezbrowser_legacy_namespace: None, bezbrowser: Some(browser.clone()),
         home: home.into(), cwd: home.into(),
     }
@@ -50,7 +51,7 @@ async fn initializing_for_a_read_never_creates_tabs() {
     let home = tempfile::tempdir().unwrap();
     let browser = Arc::new(Browser::default());
     let config = config(home.path(), browser.clone());
-    let _ = Sessions::open(&config).await;
+    let _ = Sessions::open_read_only(&config).await;
     assert_eq!(browser.0.load(Ordering::SeqCst), 0, "initialization created a tab");
 }
 
@@ -70,7 +71,7 @@ async fn repeated_unknown_get_never_creates_tabs() {
 }
 
 #[tokio::test]
-async fn send_can_create_but_stops_at_process_limit() {
+async fn deliberate_send_can_still_create() {
     let home = tempfile::tempdir().unwrap();
     let browser = Arc::new(Browser::default());
     let config = config(home.path(), browser.clone());
@@ -79,10 +80,4 @@ async fn send_can_create_but_stops_at_process_limit() {
     let id = config.provider.public_draft(&draft);
     let _ = sessions.send(&config, &id, "input", "hello", &[], None).await;
     assert_eq!(browser.0.load(Ordering::SeqCst), 2, "send must create a tab");
-    sessions.created_tabs = super::super::tab_budget::MAX_CREATED_TABS;
-    let draft = sessions.drafts.create("another").unwrap();
-    let id = config.provider.public_draft(&draft);
-    assert_eq!(sessions.send(&config, &id, "input2", "hello", &[], None).await,
-        Err(BrowserSubmitError::TabLimit));
-    assert_eq!(browser.0.load(Ordering::SeqCst), 2, "limit must prevent creation");
 }

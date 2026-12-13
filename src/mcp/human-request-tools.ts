@@ -48,7 +48,7 @@ export interface HumanRequestToolOptions {
   queryReceipt?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>;
   /** Native adapters for exact permission question creation. */
   adapters?: Map<string, HarnessAdapter>;
-  /** Cancels the still-waiting resume_after wake bound to an answered request. */
+  /** Cancels the still-waiting wait_register wake bound to an answered request. */
   invalidateResumeWaits?: (requestId: string, reason: string) => Promise<number>;
 }
 

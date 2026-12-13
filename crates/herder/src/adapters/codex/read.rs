@@ -123,7 +123,7 @@ mod inventory_runtime;
 mod models;
 
 pub struct CodexReader {
-    connection: CodexConnection,
+    pub(super) connection: CodexConnection,
     instance: CodexInstance,
     timeout: Duration,
     refresh_before_first_message_read: bool,
@@ -199,6 +199,7 @@ impl CodexReader {
         })
     }
 
+    #[cfg(test)] pub(crate) fn set_test_timeout(&mut self, timeout: Duration) { self.timeout = timeout; }
     pub fn reopen(&mut self) -> Result<(), CodexReadError> {
         self.reopen_with_deadline(None)
     }
@@ -207,7 +208,6 @@ impl CodexReader {
     pub fn connection_unavailable(&mut self) -> bool {
         self.shared_connection_closed()
     }
-
     fn shared_connection_closed(&mut self) -> bool {
         self.instance.socket_path.is_some() && self.connection.unavailable()
     }

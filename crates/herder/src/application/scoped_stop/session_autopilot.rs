@@ -1,6 +1,6 @@
 //! One opt-in semantic Codex rule in the existing owner's automation driver and delivery ledger.
 mod executor;
-mod judge;
+pub(crate) mod judge;
 mod policy;
 pub use policy::AutopilotProfile;
 

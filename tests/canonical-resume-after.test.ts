@@ -3,24 +3,23 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CanonicalHerderError, createCanonicalAutomationClient, requireCanonicalMigrationReady, unwrapCanonicalResult } from "../src/canonical-herder.js";
-import { CanonicalResumeAfterService, canonicalResumeRequest, createCanonicalResumeAfterRuntime } from "../src/resume-after-canonical.js";
-import { createConfiguredResumeAfterRuntime, createResumeAfterRuntime } from "../src/resume-after-runtime.js";
+import { CanonicalWaitClient, canonicalResumeRequest } from "../src/resume-after-canonical.js";
 import { readRetainedResumeAfter } from "../src/canonical-migration.js";
 import { createProcessWaitGate } from "../src/process-wait-gate.js";
 import { FleetGptAdminTransport } from "../src/mesh/fleet-gptadmin-transport.js";
 import { scheduleDeliver } from "../src/mcp-tools/handlers.js";
-import type { ResumeAfterRequest, ResumeAfterWait } from "../src/resume-after.js";
+import type { WaitRequest, WaitRecord } from "../src/resume-after-canonical.js";
 import { canonicalFixture, CanonicalCoreFixture } from "./helpers/canonical-herder-fixture.js";
 
 const owner = { harness: "codex", sessionId: "parent" };
-const request: ResumeAfterRequest = { owner, requestId: "build-notice", message: "Continue after the build", trigger: { kind: "delay", delayMs: 60000 } };
+const request: WaitRequest = { owner, requestId: "build-notice", message: "Continue after the build", trigger: { kind: "delay", delayMs: 60000 } };
 const fixtures: Array<Awaited<ReturnType<typeof canonicalFixture>>> = [];
-async function setup(waits: ResumeAfterWait[] = [], epoch?: string, core = new CanonicalCoreFixture()) {
+async function setup(waits: WaitRecord[] = [], epoch?: string, core = new CanonicalCoreFixture()) {
   const fixture = await canonicalFixture(waits, epoch); fixtures.push(fixture);
   const client = (await createCanonicalAutomationClient({ env: fixture.env, transportFactory: async () => core.transport }))!;
-  return { fixture, core, client, service: new CanonicalResumeAfterService(client) };
+  return { fixture, core, client, service: new CanonicalWaitClient(client) };
 }
-function oldWait(state: ResumeAfterWait["state"], input = request): ResumeAfterWait {
+function oldWait(state: WaitRecord["state"], input = request): WaitRecord {
   const normalized = canonicalResumeRequest(input);
   return { id: normalized.legacyId, owner, dependencies: normalized.dependencies, message: normalized.message,
     trigger: input.trigger, scheduledAt: "2026-12-31T00:00:00.000Z", createdAt: "2026-11-01T00:00:00.000Z",
@@ -117,9 +116,9 @@ describeLinux("canonical resume-after facade", () => {
     expect(first.core.admissions).toBe(1);
     expect(retried.id).toBe(saved.rule_ref);
     expect(retried.scheduledAt).toBe(saved.due_at);
-    const creates = first.core.calls.filter(call => call.tool === "automation_create");
+    const creates = first.core.calls.filter(call => call.tool === "wait_register");
     expect(creates[0]!.args).toEqual(creates[1]!.args);
-    expect(creates[0]!.args.rule.trigger).toEqual({ kind: "delay", delay_ms: 60000 });
+    expect(creates[0]!.args.kind.trigger).toEqual({ kind: "delay", delay_ms: 60000 });
     expect(creates[0]!.args.request_key).not.toContain("migration");
     await expect(second.service.register({ ...request, message: "Different request" })).rejects.toThrow("request_key_conflict");
   });
@@ -130,7 +129,7 @@ describeLinux("canonical resume-after facade", () => {
     const input = { ...request, requestId: "absolute", trigger: { kind: "at" as const, at } };
     const first = await service.register(input);
     core.now += 60000;
-    expect((await new CanonicalResumeAfterService((await setup([], "second", core)).client).register(input)).scheduledAt).toBe(first.scheduledAt);
+    expect((await new CanonicalWaitClient((await setup([], "second", core)).client).register(input)).scheduledAt).toBe(first.scheduledAt);
     expect(core.admissions).toBe(1);
   });
 
@@ -142,8 +141,8 @@ describeLinux("canonical resume-after facade", () => {
     expect(wait.dependencies).toHaveLength(2);
     expect(Object.values(wait.dependencyTurns!)).toEqual(expect.arrayContaining(["native-turn:session:zcode:child-a", "native-turn:session:codex:child-b"]));
     expect(wait.completed).toEqual({});
-    const create = core.calls.find(call => call.tool === "automation_create")!;
-    expect(create.args.rule).toMatchObject({ kind: "session_completion", dependencies: ["session:codex:child-b", "session:zcode:child-a"] });
+    const create = core.calls.find(call => call.tool === "wait_register")!;
+    expect(create.args.kind).toMatchObject({ kind: "sessions", dependencies: ["session:codex:child-b", "session:zcode:child-a"] });
     expect(core.calls.every(call => call.target === "mcp:shell:roomhacker-server-100:AgentHerder")).toBe(true);
   });
 
@@ -153,7 +152,7 @@ describeLinux("canonical resume-after facade", () => {
     expect(core.admissions).toBe(0);
     core.invalidTurnProof = true;
     await expect(service.register({ owner, requestId: "missing-proof", dependencies: [{ harness: "codex", sessionId: "child-b" }] })).rejects.toThrow("canonical_wait_dependency_invalid");
-    expect(core.calls.filter(call => call.tool === "automation_create")).toHaveLength(1);
+    expect(core.calls.filter(call => call.tool === "wait_register")).toHaveLength(1);
   });
 
   it("keeps receipt recovery and cancellation read-scoped, with exact CAS and retained tombstone", async () => {
@@ -222,21 +221,6 @@ describeLinux("canonical resume-after facade", () => {
     await expect(readRetainedResumeAfter(reread)).rejects.toThrow("canonical_retained_directory_unsealed");
   });
 
-  it("does not start the legacy clock, subscriptions or writable wait store in canonical mode", async () => {
-    const { fixture } = await setup();
-    for (const [name, value] of Object.entries(fixture.env)) vi.stubEnv(name, value!);
-    const tick = vi.spyOn(globalThis, "setInterval");
-    const subscribe = vi.fn(() => { throw new Error("legacy subscription must not run"); });
-    const adapter = { subscribeEvents: subscribe, getSession: vi.fn(), sendMessage: vi.fn() } as never;
-    const supervisor = { sendMessage: vi.fn(), isAutomationHeld: vi.fn() };
-    expect(() => createResumeAfterRuntime(new Map(), supervisor, async () => false)).toThrow("canonical_resume_after_requires_configured_runtime");
-    const runtime = await createConfiguredResumeAfterRuntime(new Map([["codex", adapter]]), supervisor, async () => false);
-    const stop = await runtime.start(); stop();
-    expect(runtime.service.authority).toBe("canonical");
-    expect(tick).not.toHaveBeenCalled(); expect(subscribe).not.toHaveBeenCalled();
-    expect(await fs.readdir(fixture.directory)).toEqual([]);
-  });
-
   it("keeps explicit canonical configuration failures closed and never retries on another authority", async () => {
     await expect(createCanonicalAutomationClient({ env: {} })).resolves.toBeUndefined();
     await expect(createCanonicalAutomationClient({ env: { AGENT_HERDER_CANONICAL_MODE: "canonical" } })).rejects.toThrow("canonical_config_required");
@@ -254,16 +238,12 @@ describeLinux("canonical resume-after facade", () => {
     }));
     expect(result).toMatchObject({ ok: true, scheduled: true, owner });
     const before = core.calls.length;
-    await expect(service.register({ ...request, humanRequestId: "question", expiresAt: "2026-12-31T00:00:00Z" })).rejects.toThrow("canonical_human_request_wait_unsupported");
-    await expect(service.invalidateByHumanRequest("question", "answered")).rejects.toThrow("canonical_human_request_wait_unsupported");
     await expect(scheduleDeliver(new Map(), service, { sessionId: "parent", harness: "codex", message: "Expired request", deliverIn: 60 }, Date.now() - 1)).rejects.toThrow("scheduled_register_timeout");
     expect(core.calls).toHaveLength(before);
   });
 
   it("keeps migration readiness separate from starting the read-only compatibility surface", async () => {
     const { service, client, core } = await setup([oldWait("waiting")]);
-    const runtime = createCanonicalResumeAfterRuntime(client);
-    await expect(runtime.start()).resolves.toBeTypeOf("function");
     expect((await service.get(canonicalResumeRequest(request).legacyId))?.migration?.dispatchBlocked).toBe(true);
     await expect(service.register({ ...request, requestId: "different" })).rejects.toThrow("canonical_legacy_waits_unresolved");
     expect(core.calls).toEqual([]);
