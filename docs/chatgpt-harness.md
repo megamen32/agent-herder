@@ -35,18 +35,8 @@ session with the same name are the same thing.
 
 ## Scheduled messages
 
-`cadence_schedule` works for a ChatGPT chat exactly as it does for a Codex
-thread, and it keeps the same durable semantics: 15-minute wakes in the first
-hour, 30-minute wakes in the second, then the `:45` Europe/Moscow anchor
-hourly.
+Use the [workflow migration](cadence-scheduler.md) with the registered ChatGPT owner.
 
-```bash
-cadence_schedule({ sessionId: "<chat id>", requestId: "<stable id>", harness: "chatgpt" })
-```
-
-`harness` defaults to `codex`, so existing schedules are unchanged. The wake
-is delivered through the ordinary automation path of the owning harness, and
-HumanStop, the automation lever and the quota gates still apply.
 
 ## Boundaries
 
@@ -64,5 +54,5 @@ HumanStop, the automation lever and the quota gates still apply.
 
 ```sh
 npx tsc --noEmit --pretty false
-npx vitest run tests/chatgpt-adapter.test.ts tests/cadence-scheduler.test.ts tests/cadence-tools.test.ts
+npx vitest run tests/chatgpt-adapter.test.ts
 ```

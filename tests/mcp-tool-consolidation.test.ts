@@ -31,7 +31,6 @@ describe("consolidated MCP facades preserve native semantics", () => {
     const sendFixture = vi.fn(async () => text("sent"));
     const archiveSync = vi.fn(async () => text("archived-sync"));
     const archiveAsync = vi.fn(async () => text("archived-async"));
-    const cadenceControl = vi.fn(async ({ action }: { action: "pause" | "complete" }) => text("controlled:" + action));
     withCatalogProjection(server, () => withToolConsolidation(server, () => {
       server.registerTool("list_models", { inputSchema: z.object({}).strict() }, async () => text("models"));
       server.registerTool("change_model", { inputSchema: z.object({ model: z.string().min(1) }).strict() }, change);
@@ -49,12 +48,6 @@ describe("consolidated MCP facades preserve native semantics", () => {
       server.registerTool("resume_after_status", {
         inputSchema: z.object({ waitId: z.string().optional() }).strict(),
       }, async () => text("pending"));
-      server.registerTool("cadence_control", {
-        inputSchema: z.object({ action: z.enum(["pause", "complete"]), scheduleId: z.string(), sessionId: z.string() }).strict(),
-      }, cadenceControl);
-      server.registerTool("cadence_schedule", {
-        inputSchema: z.object({ sessionId: z.string(), requestId: z.string() }).strict(),
-      }, async () => text("scheduled"));
       server.registerTool("cdp_send_message", {
         inputSchema: z.object({
           chatRef: z.string().min(1), text: z.string().min(1), confirmation: z.literal("SEND_MESSAGE"),
@@ -82,7 +75,7 @@ describe("consolidated MCP facades preserve native semantics", () => {
       expect.objectContaining({ properties: expect.objectContaining({ action: { type: "string", const: "wait" }, delayMs: expect.anything() }) }),
       expect.objectContaining({ properties: expect.objectContaining({ action: { type: "string", const: "wait" }, dependencies: expect.anything() }) }),
     ]));
-    expect(names).toEqual(expect.arrayContaining(["model", "stop", "rename", "resume_after", "cadence", "cdp_chat", "cdp_archive", "deliver"]));
+    expect(names).toEqual(expect.arrayContaining(["model", "stop", "rename", "resume_after", "cdp_chat", "cdp_archive", "deliver"]));
     for (const old of ["list_models", "change_model", "stop_agent", "rename_session", "resume_after_status", "cdp_send_message", "cdp_export_chat", "send_message"]) {
       expect(names).not.toContain(old);
     }
@@ -106,8 +99,6 @@ describe("consolidated MCP facades preserve native semantics", () => {
     expect((await client.callTool({ name: "resume_after", arguments: { action: "status" } })).content).toMatchObject([{ text: "pending" }]);
     expect((await client.callTool({ name: "resume_after", arguments: { action: "unknown", delayMs: 300 } })).isError).toBe(true);
     expect(oldWait).toHaveBeenCalledTimes(2);
-    expect((await client.callTool({ name: "cadence", arguments: { action: "pause", scheduleId: "sch", sessionId: "s1" } })).content).toMatchObject([{ text: "controlled:pause" }]);
-    expect(cadenceControl).toHaveBeenCalledTimes(1);
     expect((await client.callTool({ name: "cdp_chat", arguments: { action: "send", chatRef: "chat", text: "hi", confirmation: "MISSING", idempotencyKey: "x" } })).isError).toBe(true);
     expect(sendFixture).not.toHaveBeenCalled();
     expect((await client.callTool({ name: "cdp_chat", arguments: { action: "send", chatRef: "chat", text: "hi", confirmation: "SEND_MESSAGE", idempotencyKey: "x" } })).content).toMatchObject([{ text: "sent" }]);
