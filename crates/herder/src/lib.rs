@@ -11,6 +11,9 @@ pub mod adapters {
     pub mod qoder;
     pub mod fast_agent;
     pub mod fast_agent_port;
+    pub mod minimax_code {
+        pub mod read;
+    }
     pub mod qoder_port;
     pub mod hermes_port;
     pub mod codex {
