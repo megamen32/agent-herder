@@ -1,5 +1,6 @@
 //! Pure discovery and admission state. No automation is registered here.
 #![allow(dead_code)]
+mod edge;
 
 use crate::adapters::chatgpt::{
     NormalizedMessage, Role,
@@ -75,7 +76,7 @@ pub fn previous_answer(
         .ok_or(MISSING_ANSWER)
 }
 
-pub fn apply_messages(
+fn apply_messages(
     record: &ChatRecord,
     messages: &[NormalizedMessage],
     own_ids: &HashSet<String>,
@@ -119,6 +120,19 @@ pub fn apply_messages(
     next.last_answer = previous_answer(messages, record.last_answer.as_ref()).ok();
     next.version += 1;
     Ok(next)
+}
+
+/// A reader must positively establish that no visible message was omitted.
+pub fn apply_complete_messages(
+    record: &ChatRecord,
+    messages: &[NormalizedMessage],
+    own_ids: &HashSet<String>,
+    complete: bool,
+) -> Result<ChatRecord, DetectionError> {
+    if record.cursor.is_some() && !complete {
+        return Err(DetectionError::BoundaryLost);
+    }
+    apply_messages(record, messages, own_ids)
 }
 
 pub fn claim_next(record: &ChatRecord) -> Option<ChatRecord> {

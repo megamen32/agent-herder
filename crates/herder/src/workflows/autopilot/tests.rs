@@ -2,6 +2,27 @@ use super::*;
 use crate::adapters::chatgpt::{NormalizedMessage, Role};
 use std::collections::HashSet;
 
+#[test]
+fn autopilot_incomplete_tail_never_advances_past_a_possible_off() {
+    let first = apply(&record(), &[user("boundary", "hi")]);
+    let tail = [user("boundary", "hi"), user("b", "/autopilot")];
+    assert!(apply_complete_messages(&first, &tail, &HashSet::new(), false).is_err());
+    assert_eq!(first.cursor.as_deref(), Some("boundary"));
+    let next = apply_complete_messages(&first, &tail, &HashSet::new(), true).unwrap();
+    assert_eq!(next.cursor.as_deref(), Some("b"));
+}
+
+#[test]
+fn autopilot_repository_cas_rejects_stale_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repository = crate::workflows::WorkflowRepository::open(tmp.path().join("workflows.json")).unwrap();
+    let mut record = record();
+    record.version = 1;
+    assert!(edge::save_chat(&repository, "autopilot", &record, 0).unwrap());
+    assert!(!edge::save_chat(&repository, "autopilot", &record, 0).unwrap());
+    assert_eq!(edge::load_chat(&repository, "autopilot", "p", "c").unwrap(), Some(record));
+}
+
 fn msg(id: &str, role: Role, text: &str) -> NormalizedMessage {
     NormalizedMessage {
         id: id.into(),
