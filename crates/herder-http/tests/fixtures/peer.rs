@@ -102,48 +102,55 @@ fn timings(log: &str, windows: &[(String, u64, u64)]) -> Vec<(String, u64)> {
     result
 }
 
+fn check_browser(observed: &Value) {
+    check_terminal_page(&observed["second"]);
+    assert_eq!(observed["foreign"], 0, "mixed browser history");
+    assert_eq!(observed["older"], "Fixture reply to older");
+}
+
+fn check_http(observed: &Value) {
+    assert!(!observed["currentRef"].is_null() && !observed["olderRef"].is_null());
+    assert_ne!(observed["currentRef"], observed["olderRef"]);
+    let texts = |key: &str| {
+        observed[key]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["text"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let older = texts("older");
+    assert!(!older.contains(&"first"), "foreign session history");
+    assert_eq!(older, ["older", "Fixture reply to older"]);
+    assert_eq!(texts("current"), ["first", "Fixture reply to first"]);
+    assert_eq!(observed["native"]["sessions"].as_array().unwrap().len(), 2);
+    for key in ["recent", "first"] {
+        assert_eq!(observed[key]["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(observed[key]["sessions"][0]["id"], "http-session");
+    }
+    assert_eq!(observed["recent"].get("nextCursor"), Some(&Value::Null));
+    assert!(!observed["first"]["nextCursor"].as_str().unwrap().is_empty());
+    check_terminal_page(&observed["second"]);
+    assert_eq!(observed["rows"]["total"], 2);
+    let mut ids = observed["rows"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_eq!(ids, ["http-session", "http-session-2"]);
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     match env::args().nth(1).as_deref() {
         Some("--check-browser") => {
-            let observed: Value = serde_json::from_reader(io::stdin())?;
-            check_terminal_page(&observed["second"]);
-            assert_eq!(observed["foreign"], 0, "mixed browser history");
-            assert_eq!(observed["older"], "Fixture reply to older");
+            check_browser(&serde_json::from_reader(io::stdin())?);
             println!("Chrome: terminal cursor page and isolated older history passed");
             return Ok(());
         }
         Some("--check-http") => {
-            let observed: Value = serde_json::from_reader(io::stdin())?;
-            assert_ne!(observed["currentRef"], observed["olderRef"]);
-            let texts = |key: &str| {
-                observed[key]["messages"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|m| m["text"].as_str().unwrap())
-                    .collect::<Vec<_>>()
-            };
-            let older = texts("older");
-            assert!(!older.contains(&"first"), "foreign session history");
-            assert_eq!(older, ["older", "Fixture reply to older"]);
-            assert_eq!(texts("current"), ["first", "Fixture reply to first"]);
-            assert_eq!(observed["native"]["sessions"].as_array().unwrap().len(), 2);
-            for key in ["recent", "first"] {
-                assert_eq!(observed[key]["sessions"].as_array().unwrap().len(), 1);
-                assert_eq!(observed[key]["sessions"][0]["id"], "http-session");
-            }
-            assert_eq!(observed["recent"].get("nextCursor"), Some(&Value::Null));
-            assert!(!observed["first"]["nextCursor"].as_str().unwrap().is_empty());
-            check_terminal_page(&observed["second"]);
-            assert_eq!(observed["rows"]["total"], 2);
-            let mut ids = observed["rows"]["sessions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|s| s["id"].as_str().unwrap())
-                .collect::<Vec<_>>();
-            ids.sort_unstable();
-            assert_eq!(ids, ["http-session", "http-session-2"]);
+            check_http(&serde_json::from_reader(io::stdin())?);
             return Ok(());
         }
         _ => {}
@@ -188,6 +195,49 @@ fn check_terminal_page(page: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observation_contracts_reject_mixed_histories_and_wrong_pages() {
+        let current = json!({"id":"http-session"});
+        let older = json!({"id":"http-session-2"});
+        let second = json!({"sessions":[older],"nextCursor":null});
+        let browser = json!({"second":second,"foreign":0,"older":"Fixture reply to older"});
+        let http = json!({
+            "currentRef":"a","olderRef":"b",
+            "current":{"messages":[{"text":"first"},{"text":"Fixture reply to first"}]},
+            "older":{"messages":[{"text":"older"},{"text":"Fixture reply to older"}]},
+            "native":{"sessions":[current,older]},"rows":{"total":2,"sessions":[older,current]},
+            "recent":{"sessions":[current],"nextCursor":null},
+            "first":{"sessions":[current],"nextCursor":"1"},"second":second
+        });
+        check_browser(&browser);
+        check_http(&http);
+        for (check, valid, field, invalid) in [
+            (check_browser as fn(&Value), &browser, "/foreign", json!(1)),
+            (check_browser, &browser, "/second/nextCursor", json!("2")),
+            (check_http, &http, "/older/messages/0/text", json!("first")),
+            (
+                check_http,
+                &http,
+                "/current/messages/1/text",
+                json!("Fixture reply to older"),
+            ),
+            (
+                check_http,
+                &http,
+                "/second/sessions/0/id",
+                json!("http-session"),
+            ),
+            (check_http, &http, "/currentRef", Value::Null),
+        ] {
+            let mut observed = valid.clone();
+            *observed.pointer_mut(field).unwrap() = invalid;
+            assert!(
+                std::panic::catch_unwind(|| check(&observed)).is_err(),
+                "accepted invalid {field}"
+            );
+        }
+    }
 
     #[test]
     fn histories_follow_the_requested_session() {

@@ -13,6 +13,8 @@
 - Screenshots are reproducible temporary artifacts under `/srv/agent-scratch/.tmp/expiring/bezharness-ui-browser`, marked for expiry. No live service or access settings were changed.
 ## History isolation follow-up — 2026-12-14
 
+- Final observation-check extraction: the public checker accepted a missing current reference before the change and rejected the same input afterwards. Four I/O-free tests passed, including valid HTTP and Chrome observations and six invalid variants. The isolated Chrome launcher passed in 8.80 s with history, send/reply, pagination and resume. This was a review event, not an additional owner assignment.
+
 - RED: the second session's public details endpoint included `first` from the first session (`foreign session history`). Kept that assertion and added exact two-way history checks. The launcher now copies a Rust AHAP peer into its private directory. The peer owns per-session persistence and admission-event correlation. The original Python adapter and `panel_chats.rs` match main `6d71c727` exactly.
 - GREEN: all five launcher scenarios passed in 10.39 s, including forward auth and resume. Chrome read the current history, sent a message and saw its reply, selected all time, clicked load more, and opened the older history without the current reply. Playwright changed only the chats page size to one; the server supplied both pages and the real cursor. The second page contained only the older ID and no next cursor.
 - Native, recent, first and second all-time pages: 140.2, 41.5, 40.0, 44.5 ms respectively; correlated owner times 31, 29, 27, 32 ms. Isolated measurements only.
