@@ -18,7 +18,7 @@ impl BrowserMcp for Browser {
             "browser_tab_claim" => json!({"lease":{"leaseId":"lease-claim"}}),
             "browser_cdp" if args["method"] == "Runtime.evaluate" => {
                 let expr = args["params"]["expression"].as_str().unwrap();
-                let value = if expr.contains("herder.chatgpt.activity") {
+                let value = if expr.contains("herder.reserved") { json!(true) } else if expr.contains("herder.chatgpt.activity") {
                     json!({"origin":"https://chatgpt.com","scope":"a".repeat(64),"value":{"id":REMOTE,"activity":"unknown"}})
                 } else if expr.contains("location.pathname") {
                     json!({"origin":"https://chatgpt.com","path":"/","href":"https://chatgpt.com/"})
@@ -107,7 +107,23 @@ async fn confirmed_anchor_send_keeps_the_same_target_without_cleanup_tabs() {
     sessions.finish_anchor(&draft.id, poll_deadline(), "hello", true,
         Ok((REMOTE.into(), "message".into()))).await.unwrap();
     assert_eq!(sessions.drafts.get(&draft.id).unwrap().target_id.as_deref(), Some("bezbrowser-tab-1"));
+    assert_eq!(sessions.saved_target(&config, REMOTE).unwrap().as_deref(), Some("bezbrowser-tab-1"));
     assert!(!sessions.anchor_slot.matches(&draft.id));
+    assert_eq!(browser.0.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn restart_recovers_only_the_reserved_blank_without_creating() {
+    let home = tempfile::tempdir().unwrap();
+    let browser = Arc::new(Browser::default());
+    let config = config(home.path(), browser.clone());
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    sessions.create(&config, "fixture").await.unwrap();
+    let draft = sessions.drafts.list().unwrap().pop().unwrap();
+    sessions.close().await;
+    let resumed = Sessions::for_request(&config, &draft.id).await.unwrap();
+    assert!(resumed.anchor_slot.matches(&draft.id));
+    assert_eq!(resumed.anchor.target(), "bezbrowser-tab-1");
     assert_eq!(browser.0.load(Ordering::SeqCst), 1);
 }
 

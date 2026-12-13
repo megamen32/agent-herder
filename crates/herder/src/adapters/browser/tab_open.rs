@@ -10,14 +10,35 @@ pub(super) async fn existing_anchor(config: &Config) -> Result<Page, RpcError> {
     resolve(config, Intent::Anchor, false).await
 }
 
+pub(super) fn memory(config: &Config) -> Result<TabMemory, RpcError> {
+    let browser = config.browser_id.as_deref().ok_or(RpcError::Unavailable)?;
+    let namespace = config.bezbrowser_namespace.as_deref().ok_or(RpcError::Unavailable)?;
+    let binding = super::drafts::DraftStore::target_binding("chatgpt", &config.scope, namespace, &config.identity.node_id, &config.identity.instance_id, browser);
+    Ok(TabMemory::new(&config.home, &config.scope, binding))
+}
+
+fn choose(intent: &Intent<'_>, scope: &Scope<'_>, remembered: Option<u64>, facts: &[TabFact<'_>], labels: bool, allow_create: bool) -> TabChoice {
+    let choice = resolve_tab(intent, scope, remembered, facts);
+    if choice != TabChoice::Create { return choice; }
+    if !labels {
+        let candidate = match intent {
+            Intent::Anchor => existing_home(facts, scope, remembered, labels),
+            Intent::Conversation(remote) => facts.iter().find(|t| Some(t.id) == remembered && !t.leased
+                && t.browser == scope.browser && t.origin == scope.origin && t.path.strip_prefix("/c/") == Some(*remote)).map(|t| t.id),
+            _ => None,
+        };
+        if let Some(id) = candidate { return TabChoice::Exact(id); }
+    }
+    if allow_create && matches!(intent, Intent::Anchor | Intent::Fresh) { TabChoice::Create } else { TabChoice::Reject }
+}
+
 async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool) -> Result<Page, RpcError> {
     let mcp = config.bezbrowser.clone().ok_or(RpcError::Unavailable)?;
     let browser = config.browser_id.as_deref().ok_or(RpcError::Unavailable)?;
     let namespace = config.bezbrowser_namespace.as_deref().ok_or(RpcError::Unavailable)?;
-    let binding = super::drafts::DraftStore::target_binding("chatgpt", &config.scope, namespace, &config.identity.node_id, &config.identity.instance_id, browser);
     let route = match intent { Intent::Anchor => "anchor".to_owned(), Intent::Conversation(id) => format!("conversation/{id}"), Intent::Fresh => "fresh".to_owned(), Intent::Pinned(id) => format!("pinned/{id}") };
     let owner = "herder-chatgpt"; let route_key = format!("chatgpt:{}", super::drafts::DraftStore::target_binding("chatgpt", &config.scope, namespace, &config.identity.node_id, &config.identity.instance_id, &route));
-    let memory = TabMemory::new(&config.home, &config.scope, binding);
+    let memory = memory(config)?;
     let remembered = memory.remembered_tab(&route).map_err(|_| RpcError::Unavailable)?;
     // Serialize the snapshot and create even across native processes sharing a profile.
     let _guard = allow_create.then(|| create_guard(config, browser)).transpose()?;
@@ -39,14 +60,9 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool) -> Res
         leased: tab["leased"].as_bool().unwrap_or(false) || leases.iter().any(|lease| lease["tabId"].as_u64() == Some(*id)),
     }).collect();
     let scope = Scope { browser, origin: config.provider.origin(), owner: &route_key };
-    let choice = resolve_tab(&intent, &scope, remembered, &facts);
-    if choice == TabChoice::Create && !labels && !matches!(intent, Intent::Fresh) {
-        let candidate = match intent {
-            Intent::Anchor => existing_home(&facts, &scope, remembered, labels),
-            Intent::Conversation(remote) => facts.iter().find(|t| Some(t.id) == remembered && !t.leased && t.browser == browser && t.origin == scope.origin && t.path.strip_prefix("/c/") == Some(remote)).map(|t| t.id),
-            _ => None,
-        };
-        if let Some(id) = candidate {
+    let choice = choose(&intent, &scope, remembered, &facts, labels, allow_create);
+    if choice == TabChoice::Reject && !allow_create { return Err(RpcError::Unavailable); }
+    if !labels && let TabChoice::Exact(id) = choice {
         let mut page = Page::verified_bezbrowser(config, Some(&format!("bezbrowser-tab-{id}"))).await?;
         let valid = match intent {
             Intent::Conversation(remote) => page.on_route(config.provider, remote).await.unwrap_or(false),
@@ -58,9 +74,8 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool) -> Res
         }
         page.connection().mark_reusable();
         return Ok(page);
-        }
     }
-    if choice == TabChoice::Create && (!allow_create || !below_limit(tabs)) { return Err(RpcError::Unavailable); }
+    if choice == TabChoice::Create && !below_limit(tabs) { return Err(RpcError::Unavailable); }
     let target = match choice { TabChoice::Exact(id) | TabChoice::Claim(id) => Some(format!("bezbrowser-tab-{id}")), TabChoice::Create => None, TabChoice::Reject => return Err(RpcError::Identity) };
     let expected = match &choice { TabChoice::Exact(id) | TabChoice::Claim(id) => { let tab = tabs.iter().find(|tab| tab["tabId"].as_u64().or_else(|| tab["id"].as_u64()) == Some(*id)).ok_or(RpcError::Unavailable)?; Some(json!({"windowId":tab["windowId"].as_u64().ok_or(RpcError::Unavailable)?,"routeKey":route_key})) }, _ => None };
     let expected_window = expected.as_ref().and_then(|v| v["windowId"].as_u64());
@@ -136,6 +151,18 @@ fn existing_home(tabs: &[TabFact<'_>], scope: &Scope<'_>, remembered: Option<u64
 #[cfg(test)]
 mod tests {
     #[test]
+    fn legacy_conversation_requires_exact_memory_and_cannot_create() {
+        let scope = Scope { browser: "b", origin: "https://chatgpt.com", owner: "key" };
+        for (remembered, leased, labels, expected) in [
+            (Some(9), false, false, TabChoice::Exact(9)), (Some(8), false, false, TabChoice::Reject),
+            (Some(9), true, false, TabChoice::Reject), (Some(9), false, true, TabChoice::Reject),
+        ] {
+            let tab = TabFact { browser: "b", origin: scope.origin, path: "/c/a", id: 9, owner: None, leased };
+            assert_eq!(choose(&Intent::Conversation("a"), &scope, remembered, &[tab], labels, false), expected);
+        }
+        assert_eq!(choose(&Intent::Anchor, &scope, None, &[], false, false), TabChoice::Reject);
+    }
+    #[test]
     fn cap_counts_all_chatgpt_tabs_even_with_queries() {
         let mut tabs = vec![json!({"url":"https://chatgpt.com/?model=x"}); 7];
         tabs.push(json!({"url":"https://example.org/"}));
@@ -180,7 +207,7 @@ mod tests {
                 "browser_tabs" if args["action"] == "close" => json!({"closed":true}),
                 "browser_cdp" if args["method"] == "Runtime.evaluate" => {
                     let expression = args["params"]["expression"].as_str().unwrap();
-                    let value = if expression.contains("location.pathname") { json!({"origin":"https://chatgpt.com","path":"/","href":"https://chatgpt.com/"}) } else { json!({"origin":"https://chatgpt.com","scope":"a".repeat(64)}) };
+                    let value = if expression.contains("herder.reserved") { json!(true) } else if expression.contains("location.pathname") { json!({"origin":"https://chatgpt.com","path":"/","href":"https://chatgpt.com/"}) } else { json!({"origin":"https://chatgpt.com","scope":"a".repeat(64)}) };
                     json!({"result":{"value":value}})
                 }
                 "browser_cdp" => json!({}),

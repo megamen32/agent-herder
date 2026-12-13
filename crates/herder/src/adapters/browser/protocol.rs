@@ -193,7 +193,7 @@ impl Runner {
                 return self.sessions.as_mut().ok_or(RpcError::Protocol)?.list(config, limit).await;
         }
         if self.sessions.is_none() && method != "createSession" {
-            self.sessions = Some(Sessions::open_read_only(config).await?);
+            self.sessions = Some(Sessions::for_request(config, session_id(params)?).await?);
         }
         if method == "createSession" {
             let options = &params["options"];
@@ -481,7 +481,7 @@ mod tests {
                         }
                         "browser_cdp" if args["method"] == "Runtime.evaluate" => {
                             let expression = args["params"]["expression"].as_str().unwrap();
-                            let observed = if expression.contains("herder.answer_ready.observe") {
+                            let observed = if expression.contains("herder.reserved") { json!(true) } else if expression.contains("herder.answer_ready.observe") {
                                 assert_eq!(args["browserId"], "fixture");
                                 assert_eq!(args["tabId"], 1);
                                 assert_eq!(args["leaseId"], "lease-1");

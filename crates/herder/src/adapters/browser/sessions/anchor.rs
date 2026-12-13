@@ -32,19 +32,19 @@ impl Sessions {
             return self.drafts.create(title).map_err(stored_error);
         }
         if matches!(self.anchor_slot, Slot::Fresh) {
-            let draft = self.drafts.create(title).map_err(stored_error)?;
+            let draft = super::reservation::reserve(config, &self.drafts, title, &mut self.anchor).await?;
             self.anchor_slot = Slot::Reserved(draft.id.clone());
             return Ok(draft);
         }
-        let page = tab_open::open(config, Intent::Fresh).await?;
-        match self.drafts.create(title) {
+        let mut page = tab_open::open(config, Intent::Fresh).await?;
+        match super::reservation::reserve(config, &self.drafts, title, &mut page).await {
             Ok(draft) => {
                 self.reserved.insert(draft.id.clone(), page);
                 Ok(draft)
             }
             Err(error) => {
                 page.close_created().await;
-                Err(stored_error(error))
+                Err(error)
             }
         }
     }
@@ -61,7 +61,10 @@ impl Sessions {
                 Ok(message)
             }
             Err(error @ (BeforeSend | Refused(_))) => {
-                if armed { let _ = self.anchor.clear_home_draft(text).await; }
+                if armed && !self.anchor.clear_home_draft(text).await {
+                    self.anchor_slot = Slot::Reader;
+                    super::reservation::discard(&mut self.anchor).await;
+                }
                 self.drafts.reset(key).map_err(|_| Unknown)?;
                 Err(error)
             }
