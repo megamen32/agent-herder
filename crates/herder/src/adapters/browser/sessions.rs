@@ -392,7 +392,7 @@ impl Sessions {
         if let Some((_, page)) = self.writer {
             page.release().await;
         }
-        self.anchor.close_created().await;
+        if matches!(&self.anchor, Page::ChatGpt(_)) && self.anchor.connection().is_bezbrowser() { self.anchor.release().await; } else { self.anchor.close_created().await; }
     }
 
     async fn release_writer(&mut self) {
@@ -1123,8 +1123,8 @@ impl Sessions {
         let page = match page {
             Some(page) => page,
             None => {
-                let mut fresh = Page::create(config).await?;
-                if let Err(error) = fresh.open_conversation(remote).await {
+                let mut fresh = if matches!(config.provider, Provider::ChatGpt) && config.bezbrowser.is_some() { super::tab_open::open(config, super::tab_choice::Intent::Conversation(remote)).await? } else { Page::create(config).await? };
+                if !(matches!(config.provider, Provider::ChatGpt) && config.bezbrowser.is_some()) && let Err(error) = fresh.open_conversation(remote).await {
                     fresh.close_created().await;
                     return Err(error);
                 }
@@ -1389,7 +1389,7 @@ mod tests {
 
         fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
             self.calls.lock().unwrap().push((tool.into(), args.clone()));
-            match tool {
+            match tool { "browser_tabs" if args["action"] == "list" => Ok(json!({"tabs":[],"leases":[]})),
                 "browser_tabs" if args["action"] == "create" => {
                     let tab=self.next_tab.fetch_add(1,Ordering::SeqCst);
                     Ok(json!({"tab":{"tabId":tab},"lease":{"leaseId":format!("lease-{tab}")}}))
@@ -1453,7 +1453,7 @@ mod tests {
             origin_port: None,
             extension: None,
             browser_id: Some("fixture".into()),
-            bezbrowser_namespace: None,
+            bezbrowser_namespace: Some("fixture".into()),
             bezbrowser_legacy_namespace: None,
             bezbrowser: Some(browser.clone()),
             home: home.into(),
@@ -1588,7 +1588,7 @@ mod tests {
     impl BrowserMcp for StopBrowser {
         fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
             self.calls.lock().unwrap().push((tool.into(), args.clone()));
-            let result = match tool {
+            let result = match tool { "browser_tabs" if args["action"] == "list" => json!({"tabs":[],"leases":[]}),
                 "browser_tabs" if args["action"] == "create" => json!({
                     "tab": {"tabId": 1}, "lease": {"leaseId": "lease-1"}
                 }),
@@ -1635,7 +1635,7 @@ mod tests {
             origin_port: None,
             extension: None,
             browser_id: Some("fixture".into()),
-            bezbrowser_namespace: None,
+            bezbrowser_namespace: Some("fixture".into()),
             bezbrowser_legacy_namespace: None,
             bezbrowser: Some(browser.clone()),
             home: home.path().into(),

@@ -484,7 +484,7 @@ fn directory_file(path: &Path, create: bool) -> io::Result<File> {
     }
 }
 
-fn owned_directory(path: &Path, create: bool, forbidden_mode: u32) -> io::Result<File> {
+pub(super) fn owned_directory(path: &Path, create: bool, forbidden_mode: u32) -> io::Result<File> {
     let dir = directory_file(path, create)?;
     let meta = dir.metadata()?;
     if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & forbidden_mode != 0 {

@@ -1,0 +1,100 @@
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Intent<'a> {
+    Pinned(u64),
+    Anchor,
+    Conversation(&'a str),
+    Fresh,
+}
+
+pub(super) struct Scope<'a> {
+    pub browser: &'a str,
+    pub origin: &'a str,
+    pub owner: &'a str,
+}
+
+pub(super) struct TabFact<'a> {
+    pub id: u64,
+    pub browser: &'a str,
+    pub origin: &'a str,
+    pub path: &'a str,
+    pub owner: Option<&'a str>,
+    pub leased: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TabChoice {
+    Exact(u64),
+    Claim(u64),
+    Create,
+    Reject,
+}
+
+pub(super) fn resolve_tab(
+    intent: &Intent<'_>,
+    scope: &Scope<'_>,
+    remembered: Option<u64>,
+    tabs: &[TabFact<'_>],
+) -> TabChoice {
+    if *intent == Intent::Fresh {
+        return TabChoice::Create;
+    }
+    let matches_scope = |tab: &&TabFact<'_>| {
+        tab.browser == scope.browser && tab.origin == scope.origin && !tab.leased
+    };
+    if let Intent::Pinned(id) = intent {
+        return if tabs.iter().filter(matches_scope).any(|tab| tab.id == *id && (tab.owner.is_none() || tab.owner == Some(scope.owner))) {
+            TabChoice::Exact(*id)
+        } else {
+            TabChoice::Reject
+        };
+    }
+    let route_matches = |tab: &&TabFact<'_>| match intent {
+        Intent::Anchor => tab.path == "/",
+        Intent::Conversation(remote) => tab.path.strip_prefix("/c/") == Some(*remote),
+        _ => false,
+    };
+    let candidates = || tabs.iter().filter(matches_scope).filter(route_matches);
+    if let Some(id) = remembered
+        && candidates().any(|tab| tab.id == id && (tab.owner.is_none() || tab.owner == Some(scope.owner)))
+    {
+        return TabChoice::Claim(id);
+    }
+    candidates()
+        .filter(|tab| tab.owner == Some(scope.owner))
+        .map(|tab| tab.id)
+        .min()
+        .map_or(TabChoice::Create, TabChoice::Claim)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fact(id: u64) -> TabFact<'static> {
+        TabFact { id, browser: "profile", origin: "https://chatgpt.com", path: "/c/a", owner: Some("route"), leased: false }
+    }
+
+    #[test]
+    fn resolver_table() {
+        let scope = Scope { browser: "profile", origin: "https://chatgpt.com", owner: "route" };
+        let tabs = [fact(9), fact(3)];
+        assert_eq!(resolve_tab(&Intent::Pinned(8), &scope, None, &tabs), TabChoice::Reject);
+        assert_eq!(resolve_tab(&Intent::Pinned(9), &scope, None, &tabs), TabChoice::Exact(9));
+        assert_eq!(resolve_tab(&Intent::Pinned(1), &scope, None, &[TabFact { owner: Some("foreign"), ..fact(1) }]), TabChoice::Reject);
+        assert_eq!(resolve_tab(&Intent::Fresh, &scope, None, &tabs), TabChoice::Create);
+        assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, Some(9), &tabs), TabChoice::Claim(9));
+        assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, None, &tabs), TabChoice::Claim(3));
+        assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, None, &[fact(3), fact(9)]), TabChoice::Claim(3));
+        assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, Some(42), &tabs), TabChoice::Claim(3));
+        for bad in [
+            TabFact { browser: "foreign", ..fact(1) },
+            TabFact { origin: "https://chatgpt.com.evil", ..fact(1) },
+            TabFact { path: "/c/ab", ..fact(1) },
+            TabFact { leased: true, ..fact(1) },
+            TabFact { owner: Some("herder-chatgpt"), ..fact(1) },
+        ] {
+            assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, None, &[bad]), TabChoice::Create);
+        }
+        assert_eq!(resolve_tab(&Intent::Anchor, &scope, None, &[]), TabChoice::Create);
+    }
+}

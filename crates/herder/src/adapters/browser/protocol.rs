@@ -496,7 +496,7 @@ mod tests {
                     let value = match tool {
                         "browser_tabs" if args["action"] == "create" =>
                             json!({"tab":{"tabId":1},"lease":{"leaseId":"lease-1"}}),
-                        "browser_tabs" | "browser_tab_release" => Value::Null,
+                        "browser_tabs" | "browser_tab_release" => if args["action"] == "list" { json!({"tabs":[],"leases":[]}) } else { Value::Null },
                         "browser_tab_claim" => json!({"lease":{"leaseId":"lease-1"}}),
                         "browser_status" => json!({"browsers":[{"browserId":"fixture","userScripts":"available"}]}),
                         "browser_script_save" => json!({}),
@@ -548,7 +548,7 @@ mod tests {
             let browser = Arc::new(Browser::default());
             let mut cfg = config(Provider::ChatGpt);
             cfg.endpoint = "https://chatgpt.com".into();
-            cfg.browser_id = Some("fixture".into());
+            cfg.browser_id = Some("fixture".into()); cfg.bezbrowser_namespace = Some("fixture".into());
             cfg.bezbrowser = Some(browser.clone());
             cfg.home = home.path().into();
             cfg.cwd = home.path().into();
