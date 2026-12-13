@@ -270,6 +270,7 @@ fn assess_requires_new_generation_and_health_before_accepting() {
         mcp_healthy: Some(true),
         sessions_preserved: Some(true),
         resume: Resume::Succeeded,
+        rollback_drain_confirmed: Some(true),
     };
     assert_eq!(assess(&healthy), HealthDecision::Accept);
     assert_eq!(

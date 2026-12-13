@@ -30,9 +30,39 @@ fn late_healthy_observation_cannot_accept_release() {
         mcp_healthy: Some(true),
         sessions_preserved: Some(true),
         resume: Resume::Succeeded,
+        rollback_drain_confirmed: Some(true),
     };
     assert_eq!(
         assess(&health),
+        HealthDecision::Rollback(HealthReason::Timeout)
+    );
+}
+
+#[test]
+fn pending_resume_after_deadline_never_authorizes_rollback_without_barrier() {
+    let health = Health {
+        ownership_intact: Some(true),
+        rollback_failed: false,
+        deadline_expired: true,
+        new_pid: Some(true),
+        binary_matches: Some(true),
+        worker_matches: Some(true),
+        config_matches: Some(true),
+        mcp_healthy: Some(true),
+        sessions_preserved: Some(true),
+        resume: Resume::Pending,
+        rollback_drain_confirmed: None,
+    };
+    assert_eq!(
+        assess(&health),
+        HealthDecision::Stop(HealthReason::RollbackBarrierUnconfirmed)
+    );
+    let drained = Health {
+        rollback_drain_confirmed: Some(true),
+        ..health
+    };
+    assert_eq!(
+        assess(&drained),
         HealthDecision::Rollback(HealthReason::Timeout)
     );
 }

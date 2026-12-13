@@ -193,6 +193,7 @@ pub struct Health {
     pub mcp_healthy: Option<bool>,
     pub sessions_preserved: Option<bool>,
     pub resume: Resume,
+    pub rollback_drain_confirmed: Option<bool>,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum HealthReason {
@@ -202,6 +203,7 @@ pub enum HealthReason {
     Timeout,
     Unhealthy,
     ResumeFailed,
+    RollbackBarrierUnconfirmed,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum HealthDecision {
@@ -210,6 +212,16 @@ pub enum HealthDecision {
     Accept,
     Rollback(HealthReason),
     Stop(HealthReason),
+}
+
+fn rollback_after_resume(s: &Health, reason: HealthReason) -> HealthDecision {
+    if matches!(s.resume, Resume::Pending | Resume::Succeeded)
+        && s.rollback_drain_confirmed != Some(true)
+    {
+        HealthDecision::Stop(HealthReason::RollbackBarrierUnconfirmed)
+    } else {
+        HealthDecision::Rollback(reason)
+    }
 }
 
 pub fn assess(s: &Health) -> HealthDecision {
@@ -225,10 +237,10 @@ pub fn assess(s: &Health) -> HealthDecision {
         return HealthDecision::Stop(RollbackFailed);
     }
     if matches!(s.resume, Resume::Failed) {
-        return HealthDecision::Rollback(ResumeFailed);
+        return rollback_after_resume(s, ResumeFailed);
     }
     if s.deadline_expired {
-        return HealthDecision::Rollback(Timeout);
+        return rollback_after_resume(s, Timeout);
     }
     let checks = [
         s.new_pid,
@@ -239,14 +251,14 @@ pub fn assess(s: &Health) -> HealthDecision {
         s.sessions_preserved,
     ];
     if checks[1..].contains(&Some(false)) {
-        return HealthDecision::Rollback(Unhealthy);
+        return rollback_after_resume(s, Unhealthy);
     }
     if checks.contains(&None)
         || checks.contains(&Some(false))
         || matches!(s.resume, Resume::Pending)
     {
         return if s.deadline_expired {
-            HealthDecision::Rollback(Timeout)
+            rollback_after_resume(s, Timeout)
         } else {
             HealthDecision::Wait
         };
