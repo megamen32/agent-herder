@@ -45,6 +45,7 @@ pub mod application {
     pub mod completion_message;
     pub mod coordination;
     pub mod deferred;
+    pub mod deferred_storage;
     pub mod delivery_keys;
     pub mod fleet;
     pub mod human_request;
