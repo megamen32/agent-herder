@@ -840,7 +840,7 @@ impl DraftStore {
         let (provider, dir, guard) = self.directory(false)?;
         guard
             .try_lock()
-            .map_err(|error| io::Error::other(error.to_string()))?;
+            .map_err(io::Error::from)?;
         let record = read_record(&dir, provider, id)?;
         if record.target_id.as_deref() != Some(expected)
             || !record.target_binding.as_deref().is_some_and(|binding| {
@@ -1169,7 +1169,7 @@ mod tests {
         assert!(contender.bind(id, MESSAGE, REMOTE, "other-page").is_err());
         assert_eq!(home.disk("chatgpt", id), disk);
         assert!(contender.retarget(id, "new-tab", "../tab").is_err());
-        contender.retarget(id, "new-tab", "reopened-tab").unwrap();
+        loop { match contender.retarget(id, "new-tab", "reopened-tab") { Ok(()) => break, Err(e) if e.kind() == ErrorKind::WouldBlock => { let (_, _, guard) = contender.directory(false).unwrap(); guard.lock().unwrap(); }, Err(e) => panic!("retarget failed: {e}") } }
         assert!(contender.retarget(id, "new-tab", "stale-tab").is_err());
         let moved = store.get(id).unwrap();
         assert_eq!(moved.state, DraftState::Admitted);

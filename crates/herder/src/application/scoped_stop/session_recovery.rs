@@ -1209,7 +1209,9 @@ mod tests {
             Some(GateError::Unavailable),
             Some(GateError::Invalid),
             Some(GateError::InvalidAttachments("invalid")),
-            Some(GateError::AttachmentsUnsupported),
+            Some(GateError::AttachmentsUnsupported(
+                "adapter_does_not_support_attachments",
+            )),
             Some(GateError::SettingsUnsupported),
             Some(GateError::IdempotencyConflict),
             Some(GateError::Store),
@@ -1510,7 +1512,6 @@ mod tests {
         fn credential(&self, _: &str, _: &str, _: &str) -> Option<RecoveryCredential> {
             unreachable!()
         }
-
         fn submit(
             &self,
             _: &SessionAddress,
@@ -1530,7 +1531,6 @@ mod tests {
             })
         }
     }
-
     #[test]
     fn recovery_handoff_rereads_owner_disarm_in_native_permit() {
         let state = TestState::new();

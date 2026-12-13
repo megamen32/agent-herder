@@ -221,7 +221,7 @@ pub enum TargetError {
     ReadUnavailable,
     SnapshotMismatch,
     Decision(DecisionError),
-    AttachmentsUnsupported,
+    AttachmentsUnsupported(&'static str),
     InvalidAttachments(&'static str),
     Conflict,
     /// The canonical instance gate is held by another operation. No native
@@ -411,7 +411,7 @@ pub async fn deliver_scoped<
     let gate = |error: GateError| match error {
         GateError::Busy => TargetError::Busy,
         GateError::InvalidAttachments(reason) => TargetError::InvalidAttachments(reason),
-        GateError::AttachmentsUnsupported => TargetError::AttachmentsUnsupported,
+        GateError::AttachmentsUnsupported(reason) => TargetError::AttachmentsUnsupported(reason),
         _ => TargetError::Store,
     };
 
@@ -436,7 +436,9 @@ pub async fn deliver_scoped<
         .check_attachment_support(payload)
         .map_err(|error| match error {
             GateError::InvalidAttachments(reason) => TargetError::InvalidAttachments(reason),
-            GateError::AttachmentsUnsupported => TargetError::AttachmentsUnsupported,
+            GateError::AttachmentsUnsupported(reason) => {
+                TargetError::AttachmentsUnsupported(reason)
+            }
             _ => TargetError::Store,
         })?;
     let snapshot = reader
