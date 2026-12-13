@@ -46,6 +46,13 @@ fn config(home: &std::path::Path, browser: Arc<Browser>) -> Config {
     }
 }
 
+#[test]
+fn failed_cleanup_preserves_the_original_attempt() {
+    for (cleared, expected) in [(false, Some("original")), (true, None)] {
+        assert_eq!(super::remaining_cleanup("original", cleared).as_deref(), expected);
+    }
+}
+
 #[tokio::test]
 async fn initializing_for_a_read_never_creates_tabs() {
     let home = tempfile::tempdir().unwrap();

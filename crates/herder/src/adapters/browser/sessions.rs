@@ -1110,8 +1110,9 @@ impl Sessions {
             }
         };
         let target = fresh.target().to_owned();
-        if let Some(owned) = self.pending_cleanup.take() {
-            let _ = fresh.clear_home_draft(&owned).await;
+        if let Some(owned) = self.pending_cleanup.as_deref() {
+            let cleared = fresh.clear_home_draft(owned).await;
+            self.pending_cleanup = remaining_cleanup(owned, cleared);
         }
         // Set only after the attempt is durably armed; a later read error must
         // never be mistaken for "nothing could have been sent".
@@ -1276,6 +1277,10 @@ impl Sessions {
         }
         Ok(message)
     }
+}
+
+fn remaining_cleanup(owned: &str, cleared: bool) -> Option<String> {
+    (!cleared).then(|| owned.to_owned())
 }
 
 /// A Send from a background ChatGPT tab can leave the sent text as the shared

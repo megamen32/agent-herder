@@ -5,6 +5,13 @@ use std::{
     time::SystemTime,
 };
 
+pub(super) fn provider_read(op: &str) -> bool {
+    matches!(
+        op,
+        "list" | "read" | "activity" | "recovery" | "baseline" | "download" | "witness"
+    )
+}
+
 fn delay(header: Option<&str>, now: u64) -> u64 {
     let value = header.unwrap_or_default().trim();
     value
@@ -69,6 +76,16 @@ pub(super) fn block(mut file: File, header: Option<&str>) -> std::io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_reads_include_attachment_lookup() {
+        for op in [
+            "list", "activity", "read", "recovery", "download", "baseline", "witness",
+        ] {
+            assert!(provider_read(op));
+        }
+        assert!(!provider_read("clearDraft"));
+    }
 
     #[test]
     fn cooldown_survives_unlock_and_does_not_block_another_account() {

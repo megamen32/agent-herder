@@ -69,7 +69,7 @@ impl ChatGptReader {
             "download" => DOWNLOAD,
             _ => COMPOSER,
         };
-        let gate = if self.cdp.is_bezbrowser() && matches!(op, "list" | "read" | "activity" | "recovery" | "baseline") {
+        let gate = if self.cdp.is_bezbrowser() && super::throttle::provider_read(op) {
             Some(super::throttle::acquire(&self.account_scope).ok_or(ChatGptReadError::ProviderStatus(429))?)
         } else { None };
         args["op"] = json!(op);
