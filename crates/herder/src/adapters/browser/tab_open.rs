@@ -1,4 +1,4 @@
-use super::{Config, page::call_mcp, port::Page, protocol::RpcError, tab_choice::{Intent, Scope, TabChoice, TabFact, resolve_tab}, tab_memory::TabMemory};
+use super::{Config, page::call_mcp, port::Page, protocol::RpcError, tab_choice::{Intent, Scope, TabChoice, TabFact, resolve_tab, post_claim_matches}, tab_memory::TabMemory};
 use serde_json::{Value, json};
 
 pub(super) async fn open(config: &Config, intent: Intent<'_>) -> Result<Page, RpcError> {
@@ -31,6 +31,7 @@ pub(super) async fn open(config: &Config, intent: Intent<'_>) -> Result<Page, Rp
     let choice = resolve_tab(&intent, &scope, remembered, &facts);
     let target = match choice { TabChoice::Exact(id) | TabChoice::Claim(id) => Some(format!("bezbrowser-tab-{id}")), TabChoice::Create => None, TabChoice::Reject => return Err(RpcError::Identity) };
     let expected = match &choice { TabChoice::Exact(id) | TabChoice::Claim(id) => { let tab = tabs.iter().find(|tab| tab["tabId"].as_u64().or_else(|| tab["id"].as_u64()) == Some(*id)).ok_or(RpcError::Unavailable)?; Some(json!({"windowId":tab["windowId"].as_u64().ok_or(RpcError::Unavailable)?,"routeKey":route_key})) }, _ => None };
+    let expected_window = expected.as_ref().and_then(|v| v["windowId"].as_u64());
     let (mut page, created) = match Page::verified_bezbrowser_owner(config, target.as_deref(), Some(owner), expected).await {
         Err(RpcError::Missing) if target.is_some() => (Page::verified_bezbrowser_owner(config, None, Some(owner), None).await?, true),
         result => (result?, target.is_none()),
@@ -64,7 +65,13 @@ pub(super) async fn open(config: &Config, intent: Intent<'_>) -> Result<Page, Rp
             let window = tab["windowId"].as_u64().ok_or(RpcError::Unavailable)?;
             let result = call_mcp(mcp, "browser_tab_label_set", json!({"browserId":browser,"tabId":id,"windowId":window,"leaseId":lease.lease_id,"routeKey":route_key})).await;
             if !result.is_ok_and(|v| v["bound"] == true) { return Err(RpcError::Unavailable); }
-        } else if tab["routeKey"].as_str() != Some(&route_key) { return Err(RpcError::Identity); }
+        } else {
+            let url = reqwest::Url::parse(tab["url"].as_str().ok_or(RpcError::Identity)?).map_err(|_| RpcError::Identity)?;
+            if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() { return Err(RpcError::Identity); }
+            let origin = url.origin().ascii_serialization();
+            let fact = TabFact { id, browser: tab["browserId"].as_str().unwrap_or(browser), origin: &origin, path: url.path(), owner: tab["routeKey"].as_str(), leased: true };
+            if !post_claim_matches(&intent, &scope, &fact, expected_window.ok_or(RpcError::Identity)?, tab["windowId"].as_u64()) { return Err(RpcError::Identity); }
+        }
     }
     Ok(())
     }.await;

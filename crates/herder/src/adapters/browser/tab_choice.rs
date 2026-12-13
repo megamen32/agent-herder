@@ -29,6 +29,15 @@ pub(super) enum TabChoice {
     Reject,
 }
 
+pub(super) fn post_claim_matches(intent: &Intent<'_>, scope: &Scope<'_>, tab: &TabFact<'_>, expected_window: u64, window: Option<u64>) -> bool {
+    let route = match intent {
+        Intent::Anchor => tab.path == "/",
+        Intent::Conversation(id) => tab.path.strip_prefix("/c/") == Some(*id),
+        _ => false,
+    };
+    tab.browser == scope.browser && tab.origin == scope.origin && tab.owner == Some(scope.owner) && window == Some(expected_window) && route
+}
+
 pub(super) fn resolve_tab(
     intent: &Intent<'_>,
     scope: &Scope<'_>,
@@ -101,5 +110,21 @@ mod tests {
         assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, Some(1), &[unlabelled]), TabChoice::Create);
         assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, None, &[fact(1), fact(2)]), TabChoice::Reject);
         assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, Some(1), &[TabFact { leased: true, ..fact(1) }, fact(2)]), TabChoice::Reject);
+    }
+
+    #[test]
+    fn post_claim_checks_route_label_origin_path_and_window() {
+        let scope = Scope { browser: "profile", origin: "https://chatgpt.com", owner: "route" };
+        let intent = Intent::Conversation("a");
+        for (tab, window, expected) in [
+            (fact(1), Some(7), true),
+            (TabFact { origin: "https://evil.example", ..fact(1) }, Some(7), false),
+            (TabFact { path: "/c/ab", ..fact(1) }, Some(7), false),
+            (TabFact { owner: None, ..fact(1) }, Some(7), false),
+            (fact(1), Some(8), false),
+            (fact(1), None, false),
+        ] {
+            assert_eq!(post_claim_matches(&intent, &scope, &tab, 7, window), expected);
+        }
     }
 }
