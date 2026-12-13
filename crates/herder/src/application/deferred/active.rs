@@ -2,7 +2,7 @@
 use super::{Inbox, available};
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ActiveState {
     Pending,
     Offered,
@@ -10,7 +10,7 @@ pub enum ActiveState {
     Expired,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ActiveInput {
     pub id: String,
     pub harness: String,
@@ -21,7 +21,7 @@ pub struct ActiveInput {
     pub deferred_ids: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ActiveTurn {
     pub input: ActiveInput,
     pub created_at: u64,

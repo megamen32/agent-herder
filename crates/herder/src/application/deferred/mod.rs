@@ -4,7 +4,7 @@ use std::collections::HashMap;
 mod active;
 pub use active::*;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeferredMessage {
     pub id: String,
     pub session_id: String,
@@ -21,7 +21,7 @@ impl DeferredMessage {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum State {
     Pending,
     RetryAt(u64),
@@ -102,7 +102,7 @@ pub fn transition(state: State, event: Event) -> Option<State> {
     }
 }
 
-#[derive(Default, Clone, Debug, PartialEq, Eq)]
+#[derive(Default, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Inbox {
     pub messages: Vec<DeferredMessage>,
     pub active: Vec<ActiveTurn>,
