@@ -1,4 +1,4 @@
-//! Opt-in, instance-bound AHAP reads. No mutation or runtime registration.
+//! Opt-in, instance-bound Codex AHAP process. No runtime registration.
 use super::{
     connection::{CodexInstance, RpcError},
     inventory::open_state,
@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 mod history;
+mod lifecycle;
 use history::*;
 #[cfg(test)]
 mod tests;
@@ -40,21 +41,35 @@ const METHODS: &[&str] = &[
     "getCodexHistoryPage",
     "listModels",
     "readModelCatalog",
+    "createSession",
+    "renameSession",
+    "archiveSession",
+    "getSessionSettings",
+    "getPermissionState",
+    "setPermissions",
 ];
 
 pub fn serve(instance: CodexInstance, host: &str) -> io::Result<()> {
     let profile = Profile::new("codex", METHODS).expect("known AHAP methods");
     let mut reader = None;
+    let mut owner = lifecycle::Owner::default();
     stdio::serve(&profile, io::stdin().lock(), io::stdout().lock(), |call| {
         if call.method() == "init" {
             reader = Some(CodexReader::open(instance.clone(), TIMEOUT).map_err(|_| BAD)?);
             return Ok(Value::Null);
         }
-        invoke(reader.as_mut().ok_or(BAD)?, host, call)
+        let r = reader.as_mut().ok_or(BAD)?;
+        let generation = r.connection.process_id();
+        let result = invoke(r, host, call, &mut owner);
+        // Catalog and status reads can reopen the native connection.
+        if generation != r.connection.process_id() {
+            owner = lifecycle::Owner::default();
+        }
+        result
     })
 }
 
-fn invoke(r: &mut CodexReader, host: &str, call: &Call) -> Reply {
+fn invoke(r: &mut CodexReader, host: &str, call: &Call, owner: &mut lifecycle::Owner) -> Reply {
     let p = &call.params;
     let id = p.id.as_deref().unwrap_or_default();
     let limit = p.limit.unwrap_or(12) as usize;
@@ -114,7 +129,7 @@ fn invoke(r: &mut CodexReader, host: &str, call: &Call) -> Reply {
             };
             log(r)?.map_or(Ok(Value::Null), |l| events(&l.messages, end, limit))
         }
-        _ => Err(BAD),
+        _ => lifecycle::run(&mut r.connection, owner, host, call),
     }
 }
 

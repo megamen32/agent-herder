@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn lifecycle_profile_is_partial() {
+    for method in [
+        "createSession",
+        "renameSession",
+        "archiveSession",
+        "getSessionSettings",
+        "getPermissionState",
+        "setPermissions",
+    ] {
+        assert!(METHODS.contains(&method), "{method}");
+    }
+    assert!(!METHODS.contains(&"sendMessage"));
+    Profile::new("codex", METHODS).unwrap();
+}
+
+#[test]
 fn missing_thread_is_not_a_transport_failure() {
     let remote = |msg: &str| {
         Err(CodexReadError::Rpc(RpcError::Remote {
