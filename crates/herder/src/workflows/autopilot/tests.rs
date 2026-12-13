@@ -209,6 +209,9 @@ fn autopilot_off_cancels_only_earlier_starts() {
     );
     assert!(after.active.as_ref().unwrap().off_requested);
     assert_eq!(after.queue.len(), 1);
+    let active_key = after.active.as_ref().unwrap().start.manual_key.clone();
+    let (_, action) = off::deliver_off(&after, crate::adapters::chatgpt::autopilot_loop::State::new(active_key, 0));
+    assert!(matches!(action, crate::adapters::chatgpt::autopilot_loop::Action::Stop { .. }));
     let after = apply(
         &after,
         &[user("b", "/autopilot"), user("off2", "/autopilot off")],
