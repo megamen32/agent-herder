@@ -1,5 +1,6 @@
 //! Loopback launcher's synthetic AHAP peer. Each session owns its journal.
 use chrono::{DateTime, TimeDelta, Utc};
+mod observations;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -144,6 +145,16 @@ fn check_http(observed: &Value) {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     match env::args().nth(1).as_deref() {
+        Some("--exercise-http") => {
+            let base = env::args().nth(2).unwrap();
+            let current = serde_json::from_reader(io::stdin())?;
+            let windows = observations::exercise(&base, current)?;
+            fs::write(
+                env::current_exe()?.with_file_name("windows.json"),
+                serde_json::to_vec(&windows)?,
+            )?;
+            return Ok(());
+        }
         Some("--check-browser") => {
             check_browser(&serde_json::from_reader(io::stdin())?);
             println!("Chrome: terminal cursor page and isolated older history passed");
@@ -156,7 +167,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
     if env::args().nth(1).as_deref() == Some("--timings") {
-        let windows: Vec<(String, u64, u64)> = serde_json::from_str(&env::args().nth(2).unwrap())?;
+        let windows: Vec<(String, u64, u64)> = serde_json::from_slice(&fs::read(
+            env::current_exe()?.with_file_name("windows.json"),
+        )?)?;
         let log = io::read_to_string(io::stdin())?;
         println!("BACKEND_OWNER_WAIT_MS {:?}", timings(&log, &windows));
         return Ok(());

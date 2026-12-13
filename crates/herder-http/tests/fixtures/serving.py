@@ -27,7 +27,6 @@ profile.write_text(json.dumps({"database": str(root/"state.db"), "gate": str(roo
     "ahap_env": {"AHAP_BROWSER_PAGE_ID": "fixture"}}}))
 sensitive = ["private-fixture-cookie-marker"]
 transcript = []
-measurement_windows = []
 artifact = os.getenv("HX_HTTP_EVIDENCE")
 
 
@@ -87,8 +86,8 @@ def launcher(config, extra=(), sso=False, stderr=None):
             child_stdout.seek(0)
             child_stderr.seek(0)
             out, err = child_stdout.read(), child_stderr.read()
-            if measurement_windows:
-                subprocess.run([root/"peer", "--timings", json.dumps(measurement_windows)], input=err, text=True, check=True)
+            if (root/"windows.json").exists():
+                subprocess.run([root/"peer", "--timings"], input=err, text=True, check=True)
             record(line + "\n" + out + err)
             if stderr is not None:
                 stderr.extend(err.splitlines())
@@ -172,32 +171,10 @@ def serving():
         assert tool(base,"discover_nodes",{})["nodes"][0]["node_ref"]=="http-node"
         assert tool(base,"session_list",{})["sessions"] == []
         ref = tool(base, "session_create", create)["create"]["session_ref"]
-        older_ref = tool(base, "session_create", {**create, "request_key": "http-create-old", "prompt": "older"})["create"]["session_ref"]
-        older_details = curl(base, "/api/sessions/chatgpt/http-session-2/details?limit=100", "older isolated history", 200)
-        current = curl(base, "/api/sessions/chatgpt/http-session/details?limit=100", "current isolated history", 200)
-        start_wall = time.time_ns() // 1_000_000
-        started = time.monotonic()
-        listing = tool(base, "session_list", {})
-        native_ms = round((time.monotonic() - started) * 1000, 1)
-        measurement_windows.append(("native", start_wall, time.time_ns() // 1_000_000))
-        def chat_page(query):
-            start_wall = time.time_ns() // 1_000_000
-            started = time.monotonic()
-            page = curl(base, "/api/fleet/chats?" + query, "populated panel page", 200)
-            measurement_windows.append((query, start_wall, time.time_ns() // 1_000_000))
-            return page, round((time.monotonic() - started) * 1000, 1)
-        recent, recent_ms = chat_page("scope=recent&limit=1")
-        first, first_ms = chat_page("scope=all&sort=title&limit=1")
-        second, second_ms = chat_page("scope=all&sort=title&limit=1&cursor=" + urllib.parse.quote(first["nextCursor"], safe=""))
-        print(f"POPULATED_LIST_MS native={native_ms} recent_http={recent_ms} all_page1_http={first_ms} all_page2_http={second_ms}", flush=True)
+        subprocess.run([root/"peer", "--exercise-http", base], input=json.dumps(ref), text=True, check=True)
         ctx = tool(base,"session_context",{"session_ref":ref})
         assert ctx["address"]["native_session_id"]=="http-session"
         tool(base, "deliver_message", {"session_ref":ref,"mode":"queue","message":"second","request_key":"http-send"})
-        rows = curl(base,"/api/sessions?quick=1&status=idle&limit=2","panel list",200)
-        subprocess.run([root/"peer", "--check-http"], input=json.dumps({
-            "currentRef": ref, "olderRef": older_ref, "older": older_details, "current": current,
-            "native": listing, "recent": recent, "first": first, "second": second, "rows": rows,
-        }), text=True, check=True)
         prefix = "/api/sessions/chatgpt/http-session/"
         sent = curl(base,prefix+"message","panel send",200,data={"message":"third","inputId":"panel-3","mode":"queue","humanRequested":True})
         assert sent["admitted"]
