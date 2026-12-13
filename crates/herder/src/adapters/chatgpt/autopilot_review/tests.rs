@@ -19,7 +19,6 @@ fn accepts_three_verdicts() {
 #[test]
 fn rejects_invalid_json_and_shape() {
     for text in [
-        "```json\n{}\n```",
         "{} trailing",
         r#"{"verdict":"done","next_prompt":null}"#,
         r#"{"verdict":"done","next_prompt":null,"reason":null,"extra":1}"#,
@@ -32,6 +31,14 @@ fn rejects_invalid_json_and_shape() {
             Err(VerdictError::InvalidJson),
             "{text}"
         );
+    }
+    for text in [
+        "```json\n{}\n```",
+        r#"["done",null,null]"#,
+        "42",
+        r#""done""#,
+    ] {
+        assert_eq!(parse_verdict(text), Err(VerdictError::NotObject), "{text}");
     }
     assert_eq!(
         parse_verdict(r#"{"verdict":"unknown","next_prompt":null,"reason":null}"#),
@@ -68,12 +75,20 @@ fn validates_prompt_and_reason() {
             Err(VerdictError::EmptyPrompt)
         );
     }
-    for prompt in ["/autopilot", " /autopilot off", "/autopilot check"] {
+    for prompt in ["/autopilot", " /autopilot off", "/autopilot цель"] {
         assert_eq!(
             parse_verdict(&response("continue", Some(prompt), None)),
             Err(VerdictError::ControlCommand)
         );
     }
+    assert_eq!(
+        parse_verdict(&response(
+            "continue",
+            Some("/autopilot.md: проверь описание"),
+            None
+        )),
+        Ok(Verdict::Continue("/autopilot.md: проверь описание".into()))
+    );
     assert_eq!(
         parse_verdict(&response("continue", Some(&"а".repeat(4001)), None)),
         Err(VerdictError::PromptTooLong)

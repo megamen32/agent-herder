@@ -1,4 +1,5 @@
 //! Pure review prompt construction and strict leader verdict validation.
+use super::autopilot_commands::command_prefix;
 use serde::Deserialize;
 
 #[cfg(test)]
@@ -15,6 +16,7 @@ pub enum Verdict {
 #[derive(Debug, PartialEq, Eq)]
 pub enum VerdictError {
     InvalidJson,
+    NotObject,
     UnknownVerdict,
     InvalidFields,
     EmptyPrompt,
@@ -35,6 +37,9 @@ struct RawVerdict {
 }
 
 pub fn parse_verdict(response: &str) -> Result<Verdict, VerdictError> {
+    if !response.trim_start().starts_with('{') {
+        return Err(VerdictError::NotObject);
+    }
     let raw: RawVerdict = serde_json::from_str(response).map_err(|_| VerdictError::InvalidJson)?;
     match (raw.verdict.as_str(), raw.next_prompt, raw.reason) {
         ("done", None, None) => Ok(Verdict::Done),
@@ -43,7 +48,7 @@ pub fn parse_verdict(response: &str) -> Result<Verdict, VerdictError> {
             if trimmed.is_empty() {
                 return Err(VerdictError::EmptyPrompt);
             }
-            if trimmed.starts_with("/autopilot") {
+            if command_prefix(trimmed).is_some() {
                 return Err(VerdictError::ControlCommand);
             }
             if prompt.chars().count() > 4000 {
