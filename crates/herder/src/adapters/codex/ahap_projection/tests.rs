@@ -12,7 +12,13 @@ fn lifecycle_profile_is_partial() {
     ] {
         assert!(METHODS.contains(&method), "{method}");
     }
-    assert!(!METHODS.contains(&"sendMessage"));
+    for method in [
+        "sendMessage", "sendActiveMessage", "getMessageAdmission",
+        "getCoordinationMessageAdmission", "stopTurn", "resumeSession",
+    ] {
+        assert!(METHODS.contains(&method), "{method}");
+    }
+    assert!(!METHODS.contains(&"cancelTurn"));
     Profile::new("codex", METHODS).unwrap();
 }
 

@@ -15,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+pub mod cli;
 mod history;
 mod lifecycle;
 use history::*;
@@ -35,6 +36,12 @@ type Reply = Result<Value, Fault>;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const METHODS: &[&str] = &[
     "init",
+    "sendMessage",
+    "sendActiveMessage",
+    "getMessageAdmission",
+    "getCoordinationMessageAdmission",
+    "stopTurn",
+    "resumeSession",
     "getSession",
     "listSessions",
     "getSessionMessages",

@@ -1,7 +1,7 @@
 use super::{ahap_contract::Params, qoder::QoderReader};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-mod runtime;
+pub(crate) mod runtime;
 pub use runtime::{serve, serve_claude};
 #[cfg(test)]
 mod tests;

@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn admission_requires_proof_and_positive_evidence_wins() {
+    for status in [0, 200, 429, 503] {
+        let r = control::admission("ses_a", "queue", None, status, &Value::Null);
+        assert_eq!(r["admissionUnknown"], true);
+        assert!(r.get("notSubmitted").is_none());
+    }
+    let receipt = json!({"data":{"sessionID":"ses_a","delivery":"queue","id":"msg_1"}});
+    assert_eq!(control::admission("ses_a","queue",None,200,&receipt)["nativeInputMessageId"],"msg_1");
+    assert_eq!(control::admission("ses_a","steer",None,200,&receipt)["admission"],"unknown");
+    for (proof, state, quota) in [
+        (json!({"error":{"code":"quota_exhausted"}}), "unknown", false),
+        (json!({"notSubmitted":true,"error":{"code":"quota_exhausted"}}), "not_submitted", true),
+        (json!({"notSubmitted":true,"admissionUnknown":true}), "unknown", false),
+        (json!({"notSubmitted":true,"nativeInputMessageId":"msg_a","code":"quota_exhausted"}), "accepted", false),
+        (json!({"pending":true}), "pending", false),
+        (json!({"sessionID":"ses_other","admitted":true}), "unknown", false),
+    ] {
+        let result = control::admission("ses_a", "queue", Some("key"), 429, &json!({"data":proof}));
+        assert_eq!(result["admission"], state);
+        assert_eq!(result["quotaFailure"].is_object(), quota);
+        assert_eq!(result["inputId"], "key");
+        serde_json::from_value::<wire::ControlResult>(result).unwrap();
+    }
+}
+
+#[test]
 fn cursors_and_exact_parent_are_scoped() {
     let page = OpenCodeSessionPage { sessions: vec![], previous: None, next: Some("opaque".into()) };
     let mut listing = Listing::default();

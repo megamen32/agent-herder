@@ -18,6 +18,8 @@ use herder::{
 };
 use serde_json::{Value, json};
 use std::{env, io};
+mod control;
+mod events;
 
 const METHODS: &[&str] = &[
     "init",
@@ -31,6 +33,12 @@ const METHODS: &[&str] = &[
     "readModelCatalog",
     "listModels",
     "createSession",
+    "sendMessage",
+    "stopSession",
+    "cancelTurn",
+    "getMessageAdmission",
+    "subscribeEvents",
+    "pollEvents",
 ];
 const BAD: Fault = Fault { code: -32602, message: "Invalid OpenCode parameters", data: None };
 const FAILED: Fault = Fault { code: -32000, message: "OpenCode observation unavailable", data: None };
@@ -345,6 +353,16 @@ async fn invoke(peer: &OpenCodeConnection, c: &Call) -> Reply {
     let addr = address(id.into());
     let path = format!("/api/session/{id}/message");
     match method {
+        "sendMessage" => control::send(peer, &addr, control::prompt(opts)?).await,
+        "stopSession" | "cancelTurn" => Ok(control::stop(peer, id).await),
+        "getMessageAdmission" => {
+            if let Some(cwd) = &c.params.cwd {
+                let session = reader.get_session(&addr, method).await.map_err(|_| FAILED)?;
+                if session.directory != *cwd { return Err(BAD); }
+            }
+            let raw = get(peer, &format!("{path}?limit=100&type=user&order=desc")).await?;
+            Ok(control::lookup(id, c.params.input_id.as_deref().ok_or(BAD)?, raw["data"].as_array().ok_or(FAILED)?))
+        }
         "getSession" => match reader.get_session(&addr, method).await {
             Ok(s) => session(s),
             Err(_) if reader.confirms_missing_session(id).await => Ok(Value::Null),
@@ -389,11 +407,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|p| OpenCodeAuth::new(env::var("OPENCODE_SERVER_USERNAME").unwrap_or_else(|_| "opencode".into()), p));
     let peer = OpenCodeConnection::open(instance, &config, auth).await?;
     let profile = Profile::new("opencode", METHODS).map_err(|e| e.message)?;
-    let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        stdio::serve(&profile, io::stdin().lock(), io::stdout().lock(), |c| handle.block_on(invoke(&peer, c)))
-    })
-    .await??;
+    events::serve(profile, peer).await?;
     Ok(())
 }
 
