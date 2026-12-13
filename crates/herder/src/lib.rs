@@ -32,6 +32,7 @@ pub mod adapters {
         pub mod app_server;
         pub mod connection;
         pub mod create;
+        pub mod create_pin;
         pub mod read;
     }
 }
@@ -53,7 +54,10 @@ pub mod application {
     pub mod human_request;
     pub mod interface_quota;
     pub mod launcher_admission;
+    pub mod launcher_context;
     pub mod launcher_identity;
+    pub mod launcher_models;
+    pub mod launcher_registry;
     pub mod launcher_settings;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod lease_queue;

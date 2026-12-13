@@ -13,7 +13,7 @@ fn bounded(s: &str) -> Option<&str> {
 }
 
 // Node path.posix.normalize preserves trailing slashes and unresolved relative parents.
-fn normalize(path: &str) -> String {
+pub(super) fn normalize(path: &str) -> String {
     let absolute = path.starts_with('/');
     let mut parts = Vec::new();
     for part in path.split('/') {
@@ -144,7 +144,7 @@ pub fn cold_failure(
     Some(failed)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         write!(out, "{b:02x}").unwrap();
