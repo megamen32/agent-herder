@@ -2,6 +2,38 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn browser_extensions_are_scoped_to_bezbrowser() {
+    let mut caps = json!({"nativeProtocol":"bezbrowser","methods":["init","getRecoveryBoundary","getMessageAttachment"]});
+    for harness in ["chatgpt", "zai"] {
+        assert!(
+            admit(
+                harness,
+                &caps,
+                &["getRecoveryBoundary", "getMessageAttachment"]
+            )
+            .is_ok()
+        );
+    }
+    assert!(admit("codex", &caps, &[]).is_err());
+    caps["nativeProtocol"] = json!("direct-cdp");
+    assert!(admit("zai", &caps, &[]).is_err());
+}
+
+#[test]
+fn browser_backend_defaults_to_ts_and_requires_explicit_rust() {
+    let registry = Registry::parse(None).unwrap();
+    for harness in ["chatgpt", "zai"] {
+        let route = |backend| registry.resolve(harness, "profile", backend, Path::new("/"));
+        assert!(matches!(route(None), Ok(Route::Ts)));
+        assert!(matches!(route(Some(Backend::Ts)), Ok(Route::Ts)));
+        assert!(matches!(
+            route(Some(Backend::Rust)),
+            Err(AhapError::InvalidConfig)
+        ));
+    }
+}
+
+#[test]
 fn claude_sdk_lifecycle_never_substitutes_cli_for_sdk() {
     for (flag, cli) in [
         (None, false),
