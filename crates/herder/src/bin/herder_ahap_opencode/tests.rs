@@ -1,0 +1,84 @@
+use super::*;
+
+#[test]
+fn cursors_and_exact_parent_are_scoped() {
+    let page = OpenCodeSessionPage { sessions: vec![], previous: None, next: Some("opaque".into()) };
+    let mut listing = Listing::default();
+    assert_eq!(listing.append(page.clone(), None, 1).unwrap(), page.next);
+    assert!(listing.append(page, None, 1).is_err());
+    let row = json!({"id":"m","info":{"sessionID":"s","parentID":"p"}});
+    assert_eq!(parent(&row, "s", "m").as_deref(), Some("p"));
+    assert_eq!(parent(&row, "other", "m"), None);
+    assert_eq!(parent(&row, "s", "other"), None);
+}
+
+#[test]
+fn catalog_and_create_use_different_model_ids() {
+    let rows = [json!({"providerID":"p","modelID":"m","id":"alias"})];
+    let opts = serde_json::from_value(json!({"name":"test","cwd":"/x","model":"p/m"})).unwrap();
+    assert_eq!(model_action("listModels", &rows, None).unwrap(), json!(["p/m"]));
+    assert_eq!(model_action("readModelCatalog", &rows, None).unwrap()["models"][0]["id"], "p/m");
+    assert_eq!(model_action("createSession", &rows, Some(&opts)).unwrap()["model"]["id"], "alias");
+    assert!(model_action("createSession", &[], Some(&opts)).is_err());
+    assert!(valid("ses_1") && !valid("../other"));
+}
+
+#[test]
+fn export_keeps_every_row_and_session_metadata() {
+    use herder::adapters::opencode::read::OpenCodeSessionTime;
+    let first = json!({"data":(0..200).collect::<Vec<_>>()});
+    let raw = archive(format!("{first}\n{{\"data\":[200]}}").as_bytes(), "fixture".into()).unwrap();
+    let bytes = STANDARD.decode(raw["bytes_base64"].as_str().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<Vec<i32>>(&bytes).unwrap(), (0..201).collect::<Vec<_>>());
+    let s = OpenCodeSession {
+        address: SessionAddress {
+            instance: InstanceRef { node: NodeRef("host".into()), instance_id: "local".into() },
+            native_session_id: "ses_1".into(),
+        },
+        time: OpenCodeSessionTime { created: 1., updated: 2., busy: Some(2.), idle: None, archived: None },
+        title: None,
+        parent_session_id: Some("ses_root".into()),
+        project_id: String::new(),
+        outcome: None,
+        needs_permission: None,
+        model: None,
+        directory: "/x".into(),
+    };
+    let v = session(s).unwrap();
+    assert_eq!(v["meta"]["parentID"], "ses_root");
+    assert_eq!(v["status"], "running");
+}
+
+#[test]
+fn bounded_head_and_tail() {
+    assert_eq!(query("getFirstUserMessage", 3), "limit=5&order=asc&type=user");
+    for (n, want) in [(3, 9), (100, 200), (u32::MAX, 200)] {
+        assert_eq!(query("getSessionMessages", n), format!("limit={want}&order=desc"));
+    }
+    assert_eq!(query("getNativeMessageLinkage", 1), "limit=20&order=desc");
+    let rows = json!([{"id":"status","type":"step-start"},{"id":"initial","type":"user","text":"first"},{"id":"later","type":"user"}]);
+    assert_eq!(project("getFirstUserMessage", rows.as_array().unwrap(), 1).unwrap()["id"], "initial");
+    assert_eq!(project("getFirstUserMessage", &[], 1).unwrap(), Value::Null);
+}
+
+#[test]
+fn identity_is_native_only() {
+    let rows = json!([{"id":"msg_a","type":"assistant","turnId":"turn_exact","finish":"stop","info":{"parentID":"msg_callback"},"content":[{"type":"text","text":"OK"}]},
+        {"id":"msg_callback","type":"user","metadata":{"agentHerderInputId":"input_exact"},"text":"continue"},
+        {"id":"msg_plain","type":"user"}]);
+    let rows = rows.as_array().unwrap();
+    let tail = project("getSessionMessages", rows, 3).unwrap();
+    assert!(tail[0].get("inputId").is_none());
+    assert!(tail[0].get("nativeParentMessageId").is_none());
+    assert_eq!(tail[1]["inputId"], "input_exact");
+    assert_eq!(tail[2]["turnId"], "turn_exact");
+    assert_eq!(tail[2]["phase"], "stop");
+    assert_eq!(tail[2]["nativeParentMessageId"], "msg_callback");
+    assert_eq!(
+        project("getNativeMessageLinkage", rows, 1).unwrap(),
+        json!({"latestUserId":"msg_callback","finalAssistantId":"msg_a","finalAssistantNativeParentMessageId":"msg_callback"})
+    );
+    assert_eq!(project("getTranscript", rows, 50).unwrap(), "user: continue\n\nassistant: OK");
+    assert_eq!(project("getSessionMessages", &[], 3).unwrap(), json!([]));
+    assert_eq!(project("getSessionMessages", &[json!({"type":"step-start"})], 3).unwrap(), Value::Null);
+}
