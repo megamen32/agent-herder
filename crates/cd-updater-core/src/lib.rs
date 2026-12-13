@@ -184,6 +184,7 @@ pub enum Resume {
 pub struct Health {
     pub ownership_intact: Option<bool>,
     pub rollback_failed: bool,
+    /// The caller observed this health snapshot after the confirmation deadline.
     pub deadline_expired: bool,
     pub new_pid: Option<bool>,
     pub binary_matches: Option<bool>,
@@ -226,7 +227,7 @@ pub fn assess(s: &Health) -> HealthDecision {
     if matches!(s.resume, Resume::Failed) {
         return HealthDecision::Rollback(ResumeFailed);
     }
-    if s.deadline_expired && !matches!(s.resume, Resume::Succeeded) {
+    if s.deadline_expired {
         return HealthDecision::Rollback(Timeout);
     }
     let checks = [
@@ -264,17 +265,25 @@ pub enum Phase {
     Restarted,
 }
 #[derive(Clone, Copy)]
+pub enum Rollback {
+    NotStarted,
+    Succeeded,
+    Failed,
+    Unknown,
+}
+#[derive(Clone, Copy)]
 pub struct Recovery {
     pub ownership_intact: Option<bool>,
     pub phase: Phase,
     pub drain_owned: Option<bool>,
-    pub rollback_complete: Option<bool>,
+    pub rollback: Rollback,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum RecoveryReason {
     OwnershipConflict,
     OwnershipUnknown,
     RollbackUnknown,
+    RollbackFailed,
     DrainUnknown,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -293,10 +302,11 @@ pub fn recover(s: &Recovery) -> RecoveryDecision {
             RecoveryReason::OwnershipUnknown
         });
     }
-    match s.rollback_complete {
-        None => return RecoveryDecision::Operator(RecoveryReason::RollbackUnknown),
-        Some(true) => return RecoveryDecision::Continue,
-        Some(false) => {}
+    match s.rollback {
+        Rollback::Unknown => return RecoveryDecision::Operator(RecoveryReason::RollbackUnknown),
+        Rollback::Failed => return RecoveryDecision::Operator(RecoveryReason::RollbackFailed),
+        Rollback::Succeeded => return RecoveryDecision::Continue,
+        Rollback::NotStarted => {}
     }
     match s.phase {
         Phase::PartiallyChanged => RecoveryDecision::RestoreSnapshot,

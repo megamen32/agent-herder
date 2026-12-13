@@ -123,6 +123,7 @@ fn select_fails_closed_and_uses_signed_height() {
             ..good
         },
         Candidate { height: 2, ..good },
+        Candidate { height: 1, ..good },
         Candidate { sha: "old", ..good },
     ];
     for candidate in bad {
@@ -337,7 +338,7 @@ fn recover_never_overwrites_foreign_state_or_repeats_rollback() {
         ownership_intact: Some(true),
         phase: Phase::BeforeChanges,
         drain_owned: Some(true),
-        rollback_complete: Some(false),
+        rollback: Rollback::NotStarted,
     };
     assert_eq!(recover(&state), RecoveryDecision::RemoveDrain);
     assert_eq!(
@@ -364,7 +365,7 @@ fn recover_never_overwrites_foreign_state_or_repeats_rollback() {
     assert_eq!(
         recover(&Recovery {
             phase: Phase::PartiallyChanged,
-            rollback_complete: Some(true),
+            rollback: Rollback::Succeeded,
             ..state
         }),
         RecoveryDecision::Continue
@@ -385,7 +386,7 @@ fn recover_never_overwrites_foreign_state_or_repeats_rollback() {
     );
     assert_eq!(
         recover(&Recovery {
-            rollback_complete: None,
+            rollback: Rollback::Unknown,
             ..state
         }),
         RecoveryDecision::Operator(RecoveryReason::RollbackUnknown)
