@@ -392,7 +392,7 @@ impl Sessions {
         if let Some((_, page)) = self.writer {
             page.release().await;
         }
-        if matches!(&self.anchor, Page::ChatGpt(_)) && self.anchor.connection().is_bezbrowser() { self.anchor.release().await; } else { self.anchor.close_created().await; }
+        if matches!(&self.anchor, Page::ChatGpt(_)) && self.anchor.connection().reusable() { self.anchor.release().await; } else { self.anchor.close_created().await; }
     }
 
     async fn release_writer(&mut self) {

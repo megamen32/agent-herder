@@ -75,7 +75,8 @@ pub(super) async fn open(config: &Config, intent: Intent<'_>) -> Result<Page, Rp
     }
     Ok(())
     }.await;
-    if let Err(error) = label_result { page.release().await; return Err(error); }
+    if let Err(error) = label_result { if created { page.close_created().await; } else { page.release().await; } return Err(error); }
+    if labels { page.connection().mark_reusable(); }
     if !matches!(intent, Intent::Fresh | Intent::Pinned(_)) {
         let id = page.target().strip_prefix("bezbrowser-tab-").and_then(|v| v.parse().ok()).ok_or(RpcError::Unavailable)?;
         if memory.remember_tab(&route, id).is_err() { page.release().await; return Err(RpcError::Unavailable); }
@@ -90,7 +91,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
-    struct Fake { calls: Mutex<Vec<(String, Value)>>, legacy: bool, invalidated: bool, fail_after_claim: Option<&'static str> }
+    struct Fake { calls: Mutex<Vec<(String, Value)>>, legacy: bool, invalidated: bool, fail_after_claim: Option<&'static str>, fail_label: bool, busy: bool }
     impl BrowserMcp for Fake {
         fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
             let mut calls = self.calls.lock().unwrap();
@@ -101,13 +102,14 @@ mod tests {
                 "browser_tabs" if args["action"] == "list" => {
                     let created = calls.iter().any(|(t, a)| t == "browser_tabs" && a["action"] == "create");
                     let key = calls.iter().find(|(t, _)| t == "browser_tab_label_set").map(|(_, a)| a["routeKey"].clone());
-                    let mut result = json!({"browserId":"profile","tabs":if created { vec![json!({"tabId":9,"windowId":if claimed && self.fail_after_claim == Some("window") { 8 } else { 7 },"url":if claimed && self.fail_after_claim == Some("path") { "https://chatgpt.com/c/other" } else { "https://chatgpt.com/" },"routeKey":if self.invalidated || (claimed && self.fail_after_claim == Some("label")) { None } else { key }})] } else { vec![] },"leases":[]});
+                    let mut result = json!({"browserId":"profile","tabs":if created { vec![json!({"tabId":9,"windowId":if claimed && self.fail_after_claim == Some("window") { 8 } else { 7 },"url":if claimed && self.fail_after_claim == Some("path") { "https://chatgpt.com/c/other" } else { "https://chatgpt.com/" },"routeKey":if self.invalidated || (claimed && self.fail_after_claim == Some("label")) { None } else { key }})] } else { vec![] },"leases":if self.busy && created { vec![json!({"tabId":9})] } else { vec![] }});
                     if !self.legacy { result["routeLabelsVersion"] = json!(1); } result
                 }
                 "browser_tabs" if args["action"] == "create" => json!({"tab":{"tabId":9},"lease":{"leaseId":"lease"},"sessionId":"session"}),
                 "browser_tab_claim" => json!({"lease":{"leaseId":"lease"},"sessionId":"session"}),
-                "browser_tab_label_set" => json!({"bound":true}),
+                "browser_tab_label_set" => json!({"bound":!self.fail_label}),
                 "browser_tab_release" => Value::Null,
+                "browser_tabs" if args["action"] == "close" => json!({"closed":true}),
                 "browser_cdp" if args["method"] == "Runtime.evaluate" => {
                     let expression = args["params"]["expression"].as_str().unwrap();
                     let value = if expression.contains("location.pathname") { json!({"origin":"https://chatgpt.com","path":"/","href":"https://chatgpt.com/"}) } else { json!({"origin":"https://chatgpt.com","scope":"a".repeat(64)}) };
@@ -144,7 +146,7 @@ mod tests {
             let calls = fake.calls.lock().unwrap();
             assert_eq!(calls.iter().filter(|(t, a)| t == "browser_tabs" && a["action"] == "create").count(), 2);
             assert!(!calls.iter().any(|(t, _)| t == "browser_tab_claim"));
-            if legacy { assert!(!calls.iter().any(|(t, _)| t == "browser_tab_label_set")); }
+            if legacy { assert!(!calls.iter().any(|(t, _)| t == "browser_tab_label_set")); assert_eq!(calls.iter().filter(|(t, a)| t == "browser_tabs" && a["action"] == "close").count(), 2); }
         }
     }
 
@@ -164,5 +166,26 @@ mod tests {
             assert!(claim.1["expectedRoute"]["routeKey"].is_string());
             assert!(claim.1.get("leaseId").is_none() && claim.1.get("force").is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn failed_label_closes_created_anchor() {
+        let home = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake { fail_label:true, ..Default::default() });
+        let config = Config { provider: Provider::ChatGpt, identity: CdpTargetIdentity { node_id:"node".into(), instance_id:"instance".into(), browser_context_id:"profile".into(), target_id:"bezbrowser-anchor".into() }, endpoint:"https://chatgpt.com".into(), scope:"a".repeat(64), origin_port:None, extension:None, browser_id:Some("profile".into()), bezbrowser_namespace:Some("binding".into()), bezbrowser_legacy_namespace:None, bezbrowser:Some(fake.clone()), home:home.path().into(), cwd:home.path().into() };
+        assert!(Sessions::open(&config).await.is_err());
+        assert_eq!(fake.calls.lock().unwrap().iter().filter(|(tool, args)| tool == "browser_tabs" && args["action"] == "close").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn busy_labelled_tab_is_never_claimed_or_duplicated() {
+        let home = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake { busy:true, ..Default::default() });
+        let config = Config { provider: Provider::ChatGpt, identity: CdpTargetIdentity { node_id:"node".into(), instance_id:"instance".into(), browser_context_id:"profile".into(), target_id:"bezbrowser-anchor".into() }, endpoint:"https://chatgpt.com".into(), scope:"a".repeat(64), origin_port:None, extension:None, browser_id:Some("profile".into()), bezbrowser_namespace:Some("binding".into()), bezbrowser_legacy_namespace:None, bezbrowser:Some(fake.clone()), home:home.path().into(), cwd:home.path().into() };
+        Sessions::open(&config).await.unwrap().close().await;
+        assert!(Sessions::open(&config).await.is_err());
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls.iter().filter(|(t, a)| t == "browser_tabs" && a["action"] == "create").count(), 1);
+        assert!(!calls.iter().any(|(t, _)| t == "browser_tab_claim"));
     }
 }

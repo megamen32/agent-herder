@@ -28,7 +28,7 @@ pub(crate) enum PageConnection {
         session_id: String,
         tab: u64,
         lease: BezbrowserLease,
-        created: bool,
+        created: bool, reusable: bool,
         identity: CdpTargetIdentity,
     },
 }
@@ -125,7 +125,7 @@ impl PageConnection {
                 id: lease_id, owner,
                 expires_at: Instant::now() + LEASE_TTL,
             },
-            created,
+            created, reusable: false,
             identity,
         };
         let ready = if created {
@@ -179,7 +179,7 @@ impl PageConnection {
             Self::Bezbrowser { created, .. } => *created,
         }
     }
-
+    pub(super) fn mark_reusable(&mut self) { if let Self::Bezbrowser { reusable, .. } = self { *reusable = true; } } pub(super) fn reusable(&self) -> bool { matches!(self, Self::Bezbrowser { reusable: true, .. }) }
     /// Only expose an existing lease for a tab this connection created. This
     /// read never claims a borrowed tab or renews a lease for an optional hint.
     pub(crate) fn owned_hint_lease(&self, now: Instant) -> Option<Lease> {
