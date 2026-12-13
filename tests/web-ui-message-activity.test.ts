@@ -90,7 +90,7 @@ describe("message activity rows", () => {
       { type: "tool_call", name: "subagent", input: { agentPath: "reviewer", kind: "completed" } },
     ] }));
     expect(html).toContain("Просмотрено изображение");
-    expect(html).toContain("Использовано Agent Herder");
+    expect(html).toContain("Использовано BezHarness");
     expect(html).toContain("Использовано Context Mode");
     expect(html).toContain("Субагент reviewer завершил работу");
     expect(html).toContain('data-activity-icon="image"');

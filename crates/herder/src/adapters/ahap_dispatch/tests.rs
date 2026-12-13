@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn only_fork_success_names_a_new_session() {
+    let p = Profile::new("opencode", &["forkSession", "recover"]).unwrap();
+    let fork = p.call("forkSession", json!({"id":"ses_root"})).unwrap();
+    let child = json!({"ok":true,"sessionId":"ses_child"});
+    assert!(fork.finish(Ok(child.clone())).is_ok());
+    for bad in [json!({"ok":true}), json!({"ok":true,"sessionId":"ses_root"})] {
+        assert!(fork.finish(Ok(bad)).is_err());
+    }
+    let recover = p.call("recover", json!({"id":"ses_root"})).unwrap();
+    assert!(recover.finish(Ok(child)).is_err());
+}
+
+#[test]
 fn partial_profile() {
     assert!(Profile::new("x", &["unknown"]).is_err());
     assert!(Profile::new("x", &["init", "init"]).is_err());

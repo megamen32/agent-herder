@@ -1,5 +1,6 @@
 //! Trusted local launch profile for an already provisioned scoped authority.
-//! Opening does not migrate, create a database, or authorize an MCP caller.
+#[path = "scoped_profile/browser_backend.rs"]
+mod browser_backend;
 use herder::{
     application::{
         scoped_stop::{ScopedAuthority, session_recovery::RecoveryRunner},
@@ -41,13 +42,10 @@ pub struct FleetPeerProfile {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnerProfile {
-    /// Privileged local process capability. Absent profiles cannot use exec().
+    pub adapter_backend: Option<herder::adapters::external_registry::Backend>,
     #[serde(default)]
     pub native_exec: Option<herder::workflows::native_policy::NativeExecConfig>,
-    #[serde(
-        default = "default_owner_request_limit",
-        deserialize_with = "owner_request_limit"
-    )]
+    #[serde(default = "default_owner_request_limit", deserialize_with = "owner_request_limit")]
     pub request_limit: usize,
     #[serde(default)]
     pub fleet_peers: Vec<FleetPeerProfile>,
@@ -702,7 +700,7 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
         )
         .into());
     }
-    if [&owner.principal, &owner.node, &owner.instance]
+    if !browser_backend::matches_binding(&owner) || [&owner.principal, &owner.node, &owner.instance]
         .iter()
         .any(|s| s.is_empty() || s.len() > 4096 || s.chars().any(char::is_control))
         || !owner.executable.is_absolute()
@@ -1024,6 +1022,7 @@ mod enrollment_tests {
     use herder::application::scoped_stop::enroll::ExistingSessionApproval;
     fn owner() -> OwnerProfile {
         OwnerProfile {
+            adapter_backend: None,
             native_exec: None,
             request_limit: default_owner_request_limit(),
             fleet_peers: Vec::new(),

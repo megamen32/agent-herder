@@ -4,6 +4,61 @@ use crate::mcp::catalog::{AutomationRule, TimerTrigger};
 use chrono::DateTime;
 use std::collections::{HashMap, HashSet};
 
+fn binding(rule: &AutomationRule) -> Option<&crate::mcp::catalog::WaitBinding> {
+    match rule {
+        AutomationRule::Timer { binding, .. }
+        | AutomationRule::SessionCompletion { binding, .. } => binding.as_ref(),
+        _ => None,
+    }
+}
+
+pub(super) fn expired(rule: &AutomationRule, now: u64) -> Result<bool> {
+    let Some(at) = binding(rule).and_then(|b| b.expires_at.as_ref()) else {
+        return Ok(false);
+    };
+    Ok(now >= deadline(0, &TimerTrigger::At { at: at.clone() })?)
+}
+
+pub(super) fn validate_binding(rule: &AutomationRule) -> Result<()> {
+    let Some(b) = binding(rule) else {
+        return Ok(());
+    };
+    let expiry = b
+        .expires_at
+        .as_ref()
+        .map(|at| deadline(0, &TimerTrigger::At { at: at.clone() }))
+        .transpose()?;
+    if let Some(id) = &b.human_request_id {
+        let AutomationRule::Timer {
+            trigger: trigger @ TimerTrigger::At { .. },
+            ..
+        } = rule
+        else {
+            return Err("invalid_question_deadline");
+        };
+        if id.trim().is_empty() || id.len() > 128 || Some(deadline(0, trigger)?) != expiry {
+            return Err("invalid_question_deadline");
+        }
+    }
+    for (session, turn) in &b.turns {
+        if turn.trim().is_empty()
+            || !matches!(rule, AutomationRule::SessionCompletion { dependencies, .. } if dependencies.contains(session))
+        {
+            return Err("invalid_dependency_turn");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_turn(rule: &AutomationRule, proof: &super::SessionProof) -> Result<()> {
+    if let Some(expected) = binding(rule).and_then(|b| b.turns.get(&proof.session_ref))
+        && proof.native_turn.as_ref().map(|t| &t.turn_id) != Some(expected)
+    {
+        return Err("dependency_turn_changed");
+    }
+    Ok(())
+}
+
 /// Admission uses the scoped canonical rule reference, not a raw client key.
 /// Compare before resolving relative time or recapturing a dependency turn.
 pub(super) fn check_retry(
@@ -24,6 +79,7 @@ pub(super) fn deadline(now: u64, trigger: &TimerTrigger) -> Result<u64> {
             now.checked_add(*delay_ms).ok_or("invalid_timer")?
         }
         TimerTrigger::Delay { .. } => return Err("invalid_timer"),
+        TimerTrigger::Slot { at_ms, .. } => *at_ms,
         TimerTrigger::At { at } => {
             // Chrono also accepts a space, lowercase separators and leap seconds.
             let bytes = at.as_bytes();
@@ -92,6 +148,74 @@ impl<'a> Wait<'a> {
                 }
             }
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum Slot {
+    Send,
+    Defer,
+    Skip,
+}
+
+fn slot(now: u64, due: u64, grace: Option<u64>, busy: bool) -> Slot {
+    match grace {
+        Some(ms) if busy || now.saturating_sub(due) >= ms => Slot::Skip,
+        _ if busy => Slot::Defer,
+        _ => Slot::Send,
+    }
+}
+
+impl super::WaitAutomationApplication {
+    pub(super) async fn timer_ready(
+        &self,
+        rule: &WaitRule,
+        revision: u64,
+        state: &mut WaitState,
+    ) -> Result<bool> {
+        if !Wait::snapshot(rule, state).ready(super::now_ms()?) {
+            return Ok(false);
+        }
+        let AutomationRule::Timer {
+            trigger: TimerTrigger::Slot { at_ms, grace_ms },
+            ..
+        } = &rule.rule
+        else {
+            return Ok(true);
+        };
+        let turn = self.source.turn(&rule.target).await?;
+        match slot(
+            super::now_ms()?,
+            *at_ms,
+            *grace_ms,
+            turn.is_some_and(|t| !t.status.terminal()),
+        ) {
+            Slot::Send => Ok(true),
+            Slot::Defer => Ok(false),
+            Slot::Skip => {
+                state.cancel("slot_skipped");
+                self.state_cas(rule, revision, state)?;
+                Ok(false)
+            }
+        }
+    }
+}
+
+#[test]
+fn cadence_slot_policy() {
+    assert_eq!(
+        deadline(
+            1,
+            &TimerTrigger::Slot {
+                at_ms: 10,
+                grace_ms: None
+            }
+        ),
+        Ok(10)
+    );
+    assert_eq!(slot(10, 10, None, true), Slot::Defer);
+    assert_eq!(slot(10, 10, Some(60_000), true), Slot::Skip);
+    assert_eq!(slot(60_009, 10, Some(60_000), false), Slot::Send);
+    assert_eq!(slot(60_010, 10, Some(60_000), false), Slot::Skip);
 }
 
 impl WaitState {
@@ -260,6 +384,7 @@ mod tests {
             session_ref: "s".into(),
             request_key: "k".into(),
             rule: AutomationRule::Timer {
+                binding: None,
                 trigger: TimerTrigger::Delay { delay_ms: 1 },
                 wake_message: "wake".into(),
             },
@@ -318,10 +443,12 @@ mod tests {
     #[test]
     fn retry_compares_original_payload_not_recomputed_time() {
         let rule = AutomationRule::Timer {
+            binding: None,
             trigger: TimerTrigger::Delay { delay_ms: 10 },
             wake_message: "wake".into(),
         };
         let other = AutomationRule::Timer {
+            binding: None,
             trigger: TimerTrigger::Delay { delay_ms: 11 },
             wake_message: "wake".into(),
         };
@@ -460,3 +587,7 @@ mod tests {
         assert_eq!(deadline(1, &TimerTrigger::Delay { delay_ms: 1 }), Ok(2));
     }
 }
+
+#[cfg(test)]
+#[path = "wait_binding_tests.rs"]
+mod wait_binding_tests;

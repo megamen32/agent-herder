@@ -1,5 +1,5 @@
 {
-  "description": "Native ZCode Stop hook for Agent Herder autopilot.",
+  "description": "Native ZCode Stop hook for BezHarness autopilot.",
   "hooks": {
     "UserPromptSubmit": [
       {
@@ -35,7 +35,7 @@
               "${ZCODE_PLUGIN_ROOT}/hooks/stop.mjs"
             ],
             "timeoutMs": 604800000,
-            "statusMessage": "Agent Herder: evaluating the next step\u2026"
+            "statusMessage": "BezHarness: evaluating the next step\u2026"
           }
         ]
       }

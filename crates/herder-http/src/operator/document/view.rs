@@ -151,7 +151,7 @@ impl Document {
             }
             let id = format!("{entity}/{key}");
             let (name, action, _) =
-                super::catalog::describe(&id).unwrap_or((key, "Настройка продукта Herder.", &[]));
+                super::catalog::describe(&id).unwrap_or((key, "Настройка продукта BezHarness.", &[]));
             records.push(json!({"id":format!("{entity}/{key}"),"humanName":name,"action":action,"scope":{"kind":"node","path":self.home.join(path)},"source":if present{"override"}else{"default"},"origin":if !present{"default"}else if last.is_null(){"file"}else{"explicit"},"code_revision":node["sourceSha"].as_str().unwrap_or("unknown"),"desired":desired,"confirmed":{"applied_revision":applied.then_some(rev),"state":if applied{"Применено"}else{"Записано"},"appliedAt":applied.then_some(&stamp),"applyMode":if applied{"сразу"}else{"после перезапуска"},"requiresRestart":!applied},"changedBy":last["actor"],"changedAt":last["at"],"rollbackRef":last["historyId"]}));
         };
         let keys: BTreeSet<&str> = COMMON[..5]

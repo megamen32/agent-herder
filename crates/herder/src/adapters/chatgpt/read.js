@@ -1,3 +1,12 @@
+(() => {
+function contiguousTailStart(messages) {
+  let contiguous = 0;
+  for (const item of [...messages].reverse()) {
+    if (item.order !== contiguous) break;
+    contiguous++;
+  }
+  return contiguous ? messages[messages.length - contiguous].message.id : null;
+}
 async function readChatGpt(request, {list, activity, conversation, newestFirst, messageText, validId, publicMessage, readFailedBoundary, filesOf, sameAccount, fail}) {
   if (request.op === 'list') {
     const ids = new Set();
@@ -33,8 +42,9 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
   // Reserve the latest visible user and assistant messages, even if a large
   // older entry would otherwise consume the budget before reaching them.
   const older = [];
-  let count = 0;
+  let count = 0, traversed = 0;
   for (const m of newestFirst(data)) {
+    traversed++;
     const role = m?.author?.role;
     if (!publicMessage(m)) continue;
     const raw = messageText(m);
@@ -65,5 +75,8 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
   }
   messages.sort((a, b) => b.order - a.order);
   if (!await sameAccount()) fail('account');
-  return {id, messages: messages.map(item => item.message)};
+  return {id, messages: messages.map(item => item.message), omitted: count === 180 || messages.length !== count || traversed === 1024,
+    contiguous_tail_start: contiguousTailStart(messages)};
 }
+return readChatGpt;
+})()

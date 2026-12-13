@@ -1,3 +1,7 @@
+mod archive;
+mod anchor;
+#[cfg(test)]
+mod tab_regression;
 use super::{
     BrowserActivity, BrowserAttachment, BrowserSubmitError, Config, Provider, RecoveryInput,
     drafts::{ChatGptAttempt, Draft, DraftState, DraftStore},
@@ -18,8 +22,7 @@ use tokio::time::{Duration, Instant, sleep, timeout_at};
 
 // Leave time for target cleanup and for the reply to cross the owner RPC boundary.
 const CLEANUP_BUDGET: Duration = Duration::from_secs(10);
-// Closing the sending tab, loading a fresh home page and letting the site
-// persist the cleared draft.
+// Reserve time to close the sender and persist a cleared home draft.
 const DRAFT_CLEANUP_BUDGET: Duration = Duration::from_secs(20);
 const DRAFT_CLOSE_RESERVE: Duration = Duration::from_secs(1);
 const REPLY_MARGIN: Duration = Duration::from_secs(2);
@@ -293,12 +296,7 @@ fn local_activity(draft: &Draft) -> BrowserActivity {
     }
 }
 
-fn stored_error(error: std::io::Error) -> RpcError {
-    match error.kind() {
-        std::io::ErrorKind::NotFound => RpcError::Missing,
-        _ => RpcError::Unavailable,
-    }
-}
+use super::protocol::stored_error;
 
 fn native_hint_recheck_status(
     initial: BrowserActivity,
@@ -353,6 +351,10 @@ pub(super) struct Sessions {
 impl Sessions {
     pub(super) async fn open(config: &Config) -> Result<Self, RpcError> {
         let anchor = Page::anchor(config).await?;
+        Self::with_anchor(config, anchor)
+    }
+
+    fn with_anchor(config: &Config, anchor: Page) -> Result<Self, RpcError> {
         let drafts = DraftStore::new(
             &config.home,
             config.provider.name(),
@@ -392,7 +394,7 @@ impl Sessions {
         if let Some((_, page)) = self.writer {
             page.release().await;
         }
-        self.anchor.close_created().await;
+        if matches!(&self.anchor, Page::ChatGpt(_)) && self.anchor.connection().reusable() { self.anchor.release().await; } else { self.anchor.close_created().await; }
     }
 
     async fn release_writer(&mut self) {
@@ -471,7 +473,7 @@ impl Sessions {
     }
 
     pub(super) async fn create(&mut self, config: &Config, title: &str) -> Result<Value, RpcError> {
-        self.anchor.verify_scope(config).await?;
+        self.verify_create_anchor(config).await?;
         let draft = self.drafts.create(title).map_err(stored_error)?;
         Ok(session(
             config,
@@ -645,25 +647,7 @@ impl Sessions {
                 self.anchor.verify_scope(config).await?;
                 let draft = self.drafts.get(&key).map_err(stored_error)?;
                 let activity = match &draft.remote_id {
-                    Some(remote) => {
-                        let observed = self
-                            .activity(config, remote, draft.target_id.as_deref())
-                            .await?;
-                        if observed == BrowserActivity::Unknown
-                            && config.provider == Provider::ChatGpt
-                            && draft.state == DraftState::Admitted
-                        {
-                            self.reopen_for_activity(
-                                config,
-                                &key,
-                                remote,
-                                draft.target_id.as_deref(),
-                            )
-                            .await
-                        } else {
-                            observed
-                        }
-                    }
+                    Some(remote) => self.activity(config, remote, draft.target_id.as_deref()).await?,
                     None => local_activity(&draft),
                 };
                 Ok(session(
@@ -1050,37 +1034,6 @@ impl Sessions {
         result
     }
 
-    /// The chat's Herder tab is gone (closed by a person or by cleanup), and the
-    /// conversation API alone does not say whether a turn runs. Reopen the chat
-    /// in a Herder tab, read its activity there, and remember the tab so later
-    /// owner processes find it.
-    async fn reopen_for_activity(
-        &mut self,
-        config: &Config,
-        key: &str,
-        remote: &str,
-        stored: Option<&str>,
-    ) -> BrowserActivity {
-        let anchor = self.anchor.target().to_owned();
-        let (target, activity) = match self.writer_for(config, remote, None).await {
-            Ok(page) => {
-                let target = page.target().to_owned();
-                let activity = page
-                    .activity(remote)
-                    .await
-                    .unwrap_or(BrowserActivity::Unknown);
-                (target, activity)
-            }
-            Err(_) => return BrowserActivity::Unknown,
-        };
-        if target != anchor
-            && let Some(expected) = stored
-        {
-            let _ = self.drafts.retarget(key, expected, &target);
-        }
-        activity
-    }
-
     /// Never navigate a pinned or reattached tab. Only a newly created private
     /// working tab can be opened on an off-screen conversation.
     async fn writer_for(
@@ -1123,8 +1076,8 @@ impl Sessions {
         let page = match page {
             Some(page) => page,
             None => {
-                let mut fresh = Page::create(config).await?;
-                if let Err(error) = fresh.open_conversation(remote).await {
+                let mut fresh = if matches!(config.provider, Provider::ChatGpt) && config.bezbrowser.is_some() { super::tab_open::open(config, super::tab_choice::Intent::Conversation(remote)).await? } else { Page::create(config).await? };
+                if !(matches!(config.provider, Provider::ChatGpt) && config.bezbrowser.is_some()) && let Err(error) = fresh.open_conversation(remote).await {
                     fresh.close_created().await;
                     return Err(error);
                 }
@@ -1151,7 +1104,7 @@ impl Sessions {
             Ok(page) => page,
             Err(_) => {
                 self.drafts.reset(key).map_err(|_| Unknown)?;
-                return Err(BeforeSend);
+                return Err(BrowserSubmitError::Refused(super::Refusal::Page));
             }
         };
         let target = fresh.target().to_owned();
@@ -1221,20 +1174,24 @@ impl Sessions {
                         let expected = target;
                         let drafts = self.drafts.clone();
                         let key = key.to_owned();
-                        let _ = timeout_at(
+                        let saved = timeout_at(
                             reopen,
                             tokio::task::spawn_blocking(move || {
                                 drafts.retarget(&key, &expected, &reopened_target)
                             }),
                         )
                         .await;
+                        // A timeout leaves the blocking write in flight. Only a known failure permits cleanup.
+                        if matches!(saved, Ok(Ok(Err(_)))) && let Some((_, page)) = self.writer.take() {
+                            let _ = timeout_at(reopen, page.close_created()).await;
+                        }
                     }
                 } else {
                     self.writer = Some((remote, fresh));
                 }
                 Ok(message)
             }
-            Err(BeforeSend) => {
+            Err(error @ (BeforeSend | BrowserSubmitError::Refused(_))) => {
                 fresh.close_created().await;
                 self.drafts.reset(key).map_err(|_| Unknown)?;
                 if should_clear_home_draft(config.provider, armed.get()) {
@@ -1245,7 +1202,7 @@ impl Sessions {
                         (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
                     clear_home_draft(config, text, cleanup).await;
                 }
-                Err(BeforeSend)
+                Err(error)
             }
             _ => {
                 if config.provider == Provider::ChatGpt
@@ -1290,7 +1247,7 @@ impl Sessions {
         self.anchor
             .verify_scope(config)
             .await
-            .map_err(|_| BeforeSend)?;
+            .map_err(|_| BrowserSubmitError::Refused(super::Refusal::Scope))?;
         let draft;
         let (remote, target) = match session {
             SessionId::Remote(remote) => (remote, None),
@@ -1320,6 +1277,10 @@ impl Sessions {
     }
 }
 
+fn retry_cleanup(attempt: usize, cleared: bool) -> bool {
+    attempt == 0 && !cleared
+}
+
 /// A Send from a background ChatGPT tab can leave the sent text as the shared
 /// home draft in every tab of the profile. Remove it in a short-lived tab of
 /// Herder's own; a draft with any other text is left alone. The tab that sent
@@ -1329,7 +1290,11 @@ async fn clear_home_draft(config: &Config, text: &str, cleanup: Instant) {
         return;
     };
     if let Ok(Ok(mut page)) = timeout_at(clear, Page::create(config)).await {
-        let _ = timeout_at(clear, page.clear_home_draft(text)).await;
+        // Never carry text-only evidence into another send or another document.
+        for attempt in 0..2 {
+            let Ok(cleared) = timeout_at(clear, page.clear_home_draft(text)).await else { break };
+            if !retry_cleanup(attempt, cleared) { break; }
+        }
         let _ = timeout_at(close, page.close_created()).await;
     }
 }
@@ -1389,7 +1354,7 @@ mod tests {
 
         fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
             self.calls.lock().unwrap().push((tool.into(), args.clone()));
-            match tool {
+            match tool { "browser_tabs" if args["action"] == "list" => Ok(json!({"tabs":[],"leases":[]})),
                 "browser_tabs" if args["action"] == "create" => {
                     let tab=self.next_tab.fetch_add(1,Ordering::SeqCst);
                     Ok(json!({"tab":{"tabId":tab},"lease":{"leaseId":format!("lease-{tab}")}}))
@@ -1453,7 +1418,7 @@ mod tests {
             origin_port: None,
             extension: None,
             browser_id: Some("fixture".into()),
-            bezbrowser_namespace: None,
+            bezbrowser_namespace: Some("fixture".into()),
             bezbrowser_legacy_namespace: None,
             bezbrowser: Some(browser.clone()),
             home: home.into(),
@@ -1588,7 +1553,7 @@ mod tests {
     impl BrowserMcp for StopBrowser {
         fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
             self.calls.lock().unwrap().push((tool.into(), args.clone()));
-            let result = match tool {
+            let result = match tool { "browser_tabs" if args["action"] == "list" => json!({"tabs":[],"leases":[]}),
                 "browser_tabs" if args["action"] == "create" => json!({
                     "tab": {"tabId": 1}, "lease": {"leaseId": "lease-1"}
                 }),
@@ -1635,7 +1600,7 @@ mod tests {
             origin_port: None,
             extension: None,
             browser_id: Some("fixture".into()),
-            bezbrowser_namespace: None,
+            bezbrowser_namespace: Some("fixture".into()),
             bezbrowser_legacy_namespace: None,
             bezbrowser: Some(browser.clone()),
             home: home.path().into(),

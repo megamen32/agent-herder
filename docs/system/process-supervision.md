@@ -46,7 +46,7 @@ Remote наблюдение обновляет freshness только в зад�
 
 ## Спецификация
 
-- **Владелец состояния:** Herder durable authority владеет rule, request key, claims, cancellation tombstone и resume intent. OS/executor владеет наблюдением своего process tree; native harness владеет фактом приёма сообщения.
+- **Владелец состояния:** BezHarness durable authority владеет rule, request key, claims, cancellation tombstone и resume intent. OS/executor владеет наблюдением своего process tree; native harness владеет фактом приёма сообщения.
 - **Чистое решение:** по сохранённому snapshot определить admission/reconcile/cancel/finalize/handoff, проверив ключ, fence, deadline, identity, stop state, claim bindings и native receipt. Повторный create не переходит к новому spawn.
 - **Эффект через порты:** запись журнала, запуск/наблюдение процесса, remote RPC, получение receipt, release claims и native delivery имеют отдельные порты и устойчивые идентификаторы.
 - **Одна проверка на правильной границе:** после потери ACK повторная команда reconcile того же request key и immutable handle проверяется в durable execution authority до любого process start или native send.

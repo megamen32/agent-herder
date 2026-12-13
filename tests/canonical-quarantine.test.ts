@@ -4,7 +4,7 @@ import path from "node:path";
 import { canonicalFixture, sha256 } from "./helpers/canonical-herder-fixture.js";
 import { CanonicalHerderError, createCanonicalAutomationClient, requireCanonicalMigrationReady, unwrapCanonicalResult } from "../src/canonical-herder.js";
 import { FleetGptAdminTransport } from "../src/mesh/fleet-gptadmin-transport.js";
-import { CanonicalResumeAfterService } from "../src/resume-after-canonical.js";
+import { CanonicalWaitClient } from "../src/resume-after-canonical.js";
 
 const owner = { job_id: "job-1", owner_endpoint: "https://owner.example", owner_target: "shell:server-100" };
 const fullJob = { job_id: owner.job_id, task_id: owner.job_id, server_id: owner.owner_target, trace_id: "trace-1" };
@@ -132,7 +132,7 @@ describe("GPTAdmin canonical job envelopes", () => {
         return Response.json({ jsonrpc: "2.0", id, result: mcp(receipt) });
       } });
     const client = (await createCanonicalAutomationClient({ env: f.env, transportFactory: async () => transport }))!;
-    const readiness = new CanonicalResumeAfterService(client).canonicalReadiness("operational");
+    const readiness = new CanonicalWaitClient(client).canonicalReadiness("operational");
     if (route === "mismatched IDs") await expect(readiness).rejects.toThrow("canonical_transport_failed");
     else await expect(readiness).resolves.toMatchObject({
       quarantine: { native_verified: true, authorities: [{ snapshot_sha256: f.config.quarantine!.snapshots[0]!.sha256 }] },

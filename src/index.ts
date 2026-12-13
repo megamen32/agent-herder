@@ -48,11 +48,10 @@ import {IncidentSessionRouter, incidentSourceKey} from './automation/incident-se
 import {noticeplaceGroupContinuationPorts} from './automation/noticeplace-group-continuation.js';
 import { createAnthropicCompatibleSessionCompletionJudge, createOpenAICompatibleSessionCompletionJudge, SessionAutostartStore, UnfinishedSessionLauncher, UnfinishedSessionStore, type SessionCompletionJudge, type UnfinishedSessionNotice } from "./autopilot/unfinished-session-launcher.js";
 import { applyOutboundFamilyToProcess } from "./net/outbound-family.js";
-import { createIncidentUpdateSink, deliverIncidentQuestion, readIncidentBinding } from "./autopilot/notice-incident.js";
-import { createNoticePlacePayload, createNoticePlaceSink, drainPendingNotices, loadReceiptStore, persistReceiptStore, type PendingHumanQuestion } from "./autopilot/index.js";
+import { deliverIncidentQuestion, readIncidentBinding } from "./autopilot/notice-incident.js";
+import { createNoticePlacePayload, createNoticePlaceSink, type PendingHumanQuestion } from "./autopilot/index.js";
 import { buildAskHumanRequest } from "./human-request/notice-question.js";
 import { describeAskHumanProducer, loadAskHumanProducer, type AskHumanProducer } from "./human-request/ask-human-producer.js";
-import { acquireLock } from "./autopilot-hook.js";
 import { AgentHerderSessionConverter } from "./session-convert.js";
 import { SessionSupervisor } from "./session-supervisor.js";
 import { getHumanStopStore } from "./human-stop-store.js";
@@ -94,18 +93,14 @@ import { registerHerderResources } from "./mcp/resources.js";
 import { registerDeliveryResponseResource, type DeliveryResponseResourceBinding } from "./mcp/delivery-response-resources.js";
 import { createDeliveryResponseOwnerReader } from "./mcp/delivery-response-owner-routing.js";
 import { registerControlPlaneTools } from "./mcp/control-plane-tools.js";
-import { registerResumeAfterTools } from "./mcp/resume-after-tools.js";
 import { registerWaitTool } from "./mcp/wait-tools.js";
 import { registerWorkflowTools } from "./mcp/workflow-tools.js";
 import { WorkflowService } from "./workflows/service.js";
-import { resumeAfterRuntimeForClient } from "./resume-after-runtime.js";
+import { CanonicalWaitClient } from "./resume-after-canonical.js";
 import { createCanonicalAutomationClient, type CanonicalAutomationClient } from "./canonical-herder.js";
 import { CanonicalBrowserActions } from "./adapters/canonical-browser-actions.js";
 import { SessionImageStore } from "./session-images.js";
-import type { ResumeAfterBackend } from "./resume-after.js";
-import type { CadenceScheduler } from "./cadence-scheduler.js";
-import { createCadenceRuntime } from "./cadence-runtime.js";
-import { registerCadenceTools } from "./mcp/cadence-tools.js";
+import type { WaitBackend } from "./resume-after-canonical.js";
 import { registerHumanRequestTools } from "./mcp/human-request-tools.js";
 import { createPermissionNoticeObserver } from "./permission-control/notice-bridge.js";
 import { createNativeUserInputNoticeObserver } from "./human-request/native-user-input-notice.js";
@@ -118,7 +113,6 @@ import { registerSessionTools } from "./mcp/session-tools.js";
 import {withCatalogProjection} from "./mcp/catalog-projection.js";
 import { withToolConsolidation } from "./mcp/tool-consolidation.js";
 import { UserMessageDelivery } from "./user-message-delivery.js";
-import { DeferredDeliverySweeper } from "./deferred-delivery-sweeper.js";
 import {SessionQueueControl} from "./session-queue-control.js";
 import {SessionQueueControlGateway} from "./session-queue-control-gateway.js";
 import { registerResourceOwnershipTools } from "./mcp/resource-ownership-tools.js";
@@ -644,70 +638,6 @@ function createUnfinishedSessionNotifier(): ((notice: UnfinishedSessionNotice) =
   }));
 }
 
-function startCompletionNoticeSweeper(): () => void {
-  const eventUrl = process.env.NOTIFY_CENTER_EVENT_URL?.trim();
-  const token = process.env.NOTIFY_CENTER_TOKEN?.trim();
-  const receiptPath = join(autopilotStateDir, "receipts.json");
-  const lockPath = join(autopilotStateDir, "state.lock");
-  const sink = eventUrl && token ? createNoticePlaceSink({ eventUrl, token }) : { async send() { throw new Error("generic Notice producer is unavailable"); } };
-  const incidentUpdates = createIncidentUpdateSink();
-  const deliverQuestion = createNoticeQuestionDelivery(process.env);
-  let running = false;
-  const sweep = async () => {
-    if (running) return;
-    running = true;
-    try {
-      const readRelease = await acquireLock(lockPath, { waitMs: 250 });
-      if (!readRelease) return;
-      let receipts: Awaited<ReturnType<typeof loadReceiptStore>>;
-      try {
-        receipts = await loadReceiptStore(receiptPath);
-      } finally {
-        await readRelease();
-      }
-      const before = new Map(receipts);
-      if (await drainPendingNotices(receipts, sink, incidentUpdates, deliverQuestion) === 0) return;
-      const delivered = [...before.entries()].flatMap(([key, receipt]) =>
-        (["pendingNotice", "pendingIncidentUpdate", "pendingQuestion"] as const)
-          .filter((field) => receipt[field] && !receipts.get(key)?.[field])
-          .map((field) => ({ key, field, payload: receipt[field] })));
-      const writeRelease = await acquireLock(lockPath, { waitMs: 250 });
-      if (!writeRelease) return;
-      try {
-        const latest = await loadReceiptStore(receiptPath);
-        let changed = false;
-        for (const { key, field, payload } of delivered) {
-          const current = latest.get(key);
-          if (!current || JSON.stringify(current[field]) !== JSON.stringify(payload)) continue;
-          const cleared = { ...current };
-          delete cleared[field];
-          latest.set(key, cleared);
-          changed = true;
-        }
-        if (changed) await persistReceiptStore(receiptPath, latest);
-      } finally {
-        await writeRelease();
-      }
-    } catch (error) {
-      console.error(`[agent-herder] не удалось повторить уведомление о завершении: ${error instanceof Error ? error.message : String(error)}`);
-    } finally {
-      running = false;
-    }
-  };
-  void sweep();
-  const timer = setInterval(() => { void sweep(); }, 30_000);
-  timer.unref?.();
-  return () => clearInterval(timer);
-}
-
-function sameNotice(left: Parameters<ReturnType<typeof createNoticePlaceSink>["send"]>[0], right: Parameters<ReturnType<typeof createNoticePlaceSink>["send"]>[0]): boolean {
-  return left.dedup_key === right.dedup_key
-    && left.correlation_id === right.correlation_id
-    && left.idempotency_key === right.idempotency_key
-    && left.title === right.title
-    && left.body === right.body;
-}
-
 // ===== Register MCP tools =====
 
 /** Autopilot needs an absolute cwd; prefer the native session, then the store. */
@@ -740,12 +670,10 @@ function registerTools(
   humanResume?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>,
   humanResumeQuery?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>,
   inventorySupervisor?: SessionSupervisor,
-  resumeAfter?: ResumeAfterBackend,
-  cadence?: CadenceScheduler,
+  waitBackend?: WaitBackend,
   userMessageDelivery?: UserMessageDelivery,
   trustedMeshIngress?: ReturnType<typeof trustedMeshIngressFromMcpAuthInfo>,
   sessionQueueControl?: SessionQueueControlGateway,
-  humanRequestsRegistry?: Pick<HumanRequestRegistry, "get" | "bindResumeWait">,
   chatgptWakeBindings?: WakeBindingStore,
   chatgptWakeAdapters?: Map<string, HarnessAdapter>,
   userioDot?: UserIoDotBinding,
@@ -767,10 +695,8 @@ function registerTools(
     },
     jobs, events, coordination: coordinationNotes, userMessageDelivery, autopilot: { command: input => autopilotSessionCommand(input, canonicalClient) },
   });
-  registerResumeAfterTools(server, resumeAfter, humanRequestsRegistry);
-  registerWaitTool(server, resumeAfter);
+  registerWaitTool(server, waitBackend);
   registerWorkflowTools(server, { service: workflowService });
-  registerCadenceTools(server, cadence);
 
   // ChatGPT supplies no routable conversation identity in MCP metadata, so
   // wake/callback there works only through an explicit validated binding.
@@ -791,13 +717,13 @@ function registerTools(
     humanResume: humanResume ?? (async (request) => new AgentResumeClient().resume(request)),
     queryReceipt: humanResumeQuery ?? ((request: ResumeTransportRequest) => boundResumeReceiptQuery(request, adapters)),
     adapters,
-    invalidateResumeWaits: resumeAfter
-      ? (requestId: string, reason: string) => resumeAfter.invalidateByHumanRequest(requestId, reason)
+    invalidateResumeWaits: waitBackend
+      ? (requestId: string, reason: string) => waitBackend.invalidateByHumanRequest(requestId, reason)
       : undefined,
   });
   registerBackgroundTools(server, { browserWakeService, jobs, sessionConverter });
   registerSessionTools(server, { adapters, catalog: inventorySupervisor?.catalog ?? processCatalog,
-    enabledCatalogHarnesses: () => adapterRegistry.list().filter(entry => entry.enabled).map(entry => entry.id), jobs, events, trustedIngress:trustedMeshIngress, pendingQuestions:async()=>new Set((await humanRequests.list("pending")).map(row=>JSON.stringify([row.target.agent??row.target.harness,row.target.sessionId]))), integratorRuntime: integratorFleetRuntime, launchPolicy: readLaunchPolicyForGate, deliveryPolicy: readLaunchPolicyStateForGate, canonicalClient, userMessageDelivery, sessionQueueControl, resumeAfter, ...(inventorySupervisor ? { supervisor: inventorySupervisor } : {}) });
+    enabledCatalogHarnesses: () => adapterRegistry.list().filter(entry => entry.enabled).map(entry => entry.id), jobs, events, trustedIngress:trustedMeshIngress, pendingQuestions:async()=>new Set((await humanRequests.list("pending")).map(row=>JSON.stringify([row.target.agent??row.target.harness,row.target.sessionId]))), integratorRuntime: integratorFleetRuntime, launchPolicy: readLaunchPolicyForGate, deliveryPolicy: readLaunchPolicyStateForGate, canonicalClient, userMessageDelivery, sessionQueueControl, waitBackend, ...(inventorySupervisor ? { supervisor: inventorySupervisor } : {}) });
   registerRagTools(server, adapters);
   registerResourceOwnershipTools(server);
   registerProjectReleaseTools(server);
@@ -866,12 +792,9 @@ export interface AgentHerderMcpServerOptions {
   /** Shared process-owned message admission across MCP and HTTP delivery ingress. */
   userMessageDelivery?: UserMessageDelivery;
   /** Shared durable joins, never scoped to an MCP transport. */
-  resumeAfter?: ResumeAfterBackend;
+  waitBackend?: WaitBackend;
   canonicalClient?: CanonicalAutomationClient;
   workflowService?: WorkflowService;
-  /** Durable HumanRequest registry for the resume_after question join. */
-  humanRequests?: Pick<HumanRequestRegistry, "get" | "bindResumeWait">;
-  cadence?: CadenceScheduler;
   /** Shared domain events; transport sessions are never used as durable state. */
   events?: HerderEventBus;
   /** Enable direct resource notifications for long-lived transports such as stdio. */
@@ -1013,12 +936,10 @@ export function createAgentHerderMcpServer(cdpChatDriver?: CdpChatDriver, option
     options.humanResume,
     options.humanResumeQuery,
     options.inventorySupervisor,
-    options.resumeAfter,
-    options.cadence,
+    options.waitBackend,
     options.userMessageDelivery,
     options.trustedMeshIngress,
     options.sessionQueueControl,
-    options.humanRequests,
     options.chatgptWakeBindings,
     options.chatgptWakeAdapters,
     options.userioDot ?? createUserIoDotBinding(),
@@ -1254,10 +1175,6 @@ async function main() {
   const stopWorkflowService = await workflowService.start();
   process.once("exit", stopWorkflowService);
   const userMessageDelivery = new UserMessageDelivery(adapters,processSupervisor,herderJobs);
-  // Deliver durably parked deferred messages once their target is idle; see
-  // src/deferred-delivery-sweeper.ts. AGENT_HERDER_DEFERRED_SWEEP_INTERVAL_MS=0 disables it.
-  const deferredDeliverySweeper = new DeferredDeliverySweeper(adapters);
-  deferredDeliverySweeper.start();
   const localSessionQueueControl=new SessionQueueControl({jobs:herderJobs,humanStops:humanStopStore,
     readTarget:async target=>{
       if(target.hostId.toLowerCase()!==hostname().toLowerCase()||target.harness!=="zcode")return null;
@@ -1285,26 +1202,12 @@ async function main() {
     autoCompact: autoCompactService, admissionGate: recoveryAdmissionGate,
     permissionNoticeObserver,
   });
-  const resumeAfterRuntime = resumeAfterRuntimeForClient(canonicalClient, adapters, processSupervisor, (harness,id) => humanStopStore.isHeld(harness,id),
-    undefined, undefined, async wait => {
-      if (!wait.humanRequestId) return "closed";
-      const verdict = await humanRequests.timeoutResumeWait(wait.humanRequestId, wait.id, "question expired");
-      return verdict.settled === "timeout" ? "closed" : "already_answered";
-    });
-  const cadence = createCadenceRuntime(adapters, processSupervisor, join(autopilotStateDir, "cadence.json"));
-  const stopCadence = process.env.AGENT_HERDER_CADENCE_OWNER === "rust"
-    ? () => {}
-    : cadence.start(error => console.error("[agent-herder] cadence:", error));
-  process.once("exit", stopCadence);
-  const stopResumeAfter = await resumeAfterRuntime.start();
-  await resumePendingProjectIntegrations(input => resumeAfterRuntime.service.register(input));
-  process.once("exit", stopResumeAfter);
+  const waits = canonicalClient && new CanonicalWaitClient(canonicalClient);
+  if (waits) await resumePendingProjectIntegrations(input => waits.register(input));
   const stopAutoCompact = autoCompactService.start();
   process.once("exit", stopAutoCompact);
   const stopProcessObservation = processSupervisor.startObservation(Number(process.env.AGENT_HERDER_SESSION_OBSERVATION_INTERVAL_MS || 5_000));
   process.once("exit", stopProcessObservation);
-  const stopCompletionNoticeSweeper = startCompletionNoticeSweeper();
-  process.once("exit", stopCompletionNoticeSweeper);
   const stopPendingQuestions = new PendingQuestionGate({ humanRequests, choices: choiceRegistry });
   backgroundAutopilotStop = new BackgroundAutopilotStop({ jobs: herderJobs, adapters, evaluate: async (input) => { const e = await autopilotPolicyStore.readEffective(); return e.policy.judgeMode === "self" ? selfJudgeEvaluate(input) : evaluateAutopilotStop(input); },
     held: (harness, id) => humanStopStore.isHeld(harness, id),
@@ -1517,14 +1420,10 @@ async function main() {
   const humanResumeQuery = (request: ResumeTransportRequest) => boundResumeReceiptQuery(request, adapters);
   // Both seams are process-owned: the fleet inventory view and the single
   // human-answer and project-launch consumer.
-  // The durable HumanRequest registry is the one authority for the
-  // resume_after question join. Without it on this factory the tool exists but
-  // every live join fails with "requires the durable registry". Both
-  // transports share one option set, so neither can lose the join alone.
   const sharedMcpServerOptions = {
     cdpAccountArchive, cdpHistoryArchive, events: herderEvents, humanResume, humanResumeQuery,
-    inventorySupervisor: processSupervisor, userMessageDelivery, resumeAfter: resumeAfterRuntime.service, canonicalClient: resumeAfterRuntime.canonicalClient, cadence,
-    sessionQueueControl, humanRequests, workflowService,
+    inventorySupervisor: processSupervisor, userMessageDelivery, waitBackend: waits, canonicalClient,
+    sessionQueueControl, workflowService,
   };
   const createHttpMcpServer = (context?: { authInfo?: unknown }) => createAgentHerderMcpServer(cdpChatDriver, {
     ...sharedMcpServerOptions,
@@ -1538,8 +1437,7 @@ async function main() {
   let shuttingDown = false;
   const shutdown = () => {
     if (shuttingDown) return; shuttingDown = true;
-    stopCadence();
-    stopUnfinishedSessionLauncher(); stopProcessObservation(); stopAutoCompact(); stopCompletionNoticeSweeper();
+    stopUnfinishedSessionLauncher(); stopProcessObservation(); stopAutoCompact();
     for (const stop of stopNativeTurnObservers) stop();
     userMessageDelivery.close();
     void (async () => {
@@ -1567,7 +1465,7 @@ async function main() {
       adapters,
       sessionImageStore,
       canonicalClient,
-      canonicalRuntimeStatus: createCanonicalRuntimeStatus(resumeAfterRuntime.service),
+      canonicalRuntimeStatus: waits && createCanonicalRuntimeStatus(waits),
       hooksProhibitionsStore: hooksLeverStore,
       converter: processSessionConverter,
       humanRequests,
@@ -1575,8 +1473,8 @@ async function main() {
       humanResume: (request: ResumeTransportRequest) => resumeSelectedTarget(request, processSupervisor, "human", true),
       projectLaunchDispatch,
       choiceQuery: (request: ResumeTransportRequest) => boundResumeReceiptQuery(request, adapters),
-      humanRequestJoin: (requestId: string, reason: string) => resumeAfterRuntime.service.invalidateByHumanRequest(requestId, reason),
-      projectIntegrationWake: input => resumeAfterRuntime.service.register(input),
+      humanRequestJoin: waits && (id => waits.invalidateByHumanRequest(id)),
+      projectIntegrationWake: waits && (input => waits.register(input)),
       adapterRegistry,
       mcpServerFactory: createHttpMcpServer,
       herderEvents,
@@ -1598,8 +1496,7 @@ async function main() {
       sessionAutostartStore,
       autoCompactService,
       autoCompactStore,
-      resumeAfter: resumeAfterRuntime.service,
-      cadence,
+      waitBackend: waits,
       automationLaunchPolicyStore,
       autopilotSweepIntervalMs: Number(process.env.AGENT_HERDER_AUTOPILOT_SWEEP_INTERVAL_MS || 30_000),
     });

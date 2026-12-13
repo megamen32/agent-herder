@@ -99,10 +99,10 @@ origin и порта. `--web-root` передаётся обёрткой в су
 Для paired-перехода их изменение относительно текущего drop-in запрещено;
 отдельная существующая операция same-revision-config сохраняет свои CAS
 проверки. Сами профили пары должны точно совпадать с её манифестом.
-Локальный FIFO ResourceLease остаётся обязательным: используйте фактический
-неизменяемый `--lease-client`, его `--lease-client-sha` и
-`--lease-client-sha256`. Проверки merged-main, текущей ревизии и отката
-также сохраняются.
+Параллельные rollouts сериализуются эксклюзивным flock на
+`<catalog>/.rollout.lock`. Проверки merged-main, ancestry и отката
+также сохраняются. Переход с paired-релиза на plain без `--rollback`
+запрещён: он молча терял бы enrollment process-worker'а.
 
 Drop-in выбирает конфигурацию фиксированным префиксом
 `/usr/bin/env HERDER_PROCESS_CONFIG=<path>` перед HTTP-бинарником. Это точный

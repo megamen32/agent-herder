@@ -80,11 +80,9 @@ async fn mounted_chats_returns_query_projection() {
             .unwrap(),
     );
     let mut line = String::new();
-    // Admission logs continue after startup; dropping the pipe panics the worker.
     let mut stderr = BufReader::new(server.0.stderr.take().unwrap());
-    stderr
-        .read_line(&mut line)
-        .unwrap();
+    stderr.read_line(&mut line).unwrap();
+    let drain = std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
     let addr = line
         .trim()
         .strip_prefix("herder-http: listening on ")
@@ -107,4 +105,6 @@ async fn mounted_chats_returns_query_projection() {
         let models: serde_json::Value = models.json().await.unwrap();
         assert!(models["models"].is_array());
     }
+    drop(server);
+    drain.join().unwrap().unwrap();
 }

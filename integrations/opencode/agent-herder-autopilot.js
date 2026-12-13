@@ -630,8 +630,8 @@ async function createHooks({ directory, $, client }, options = {}) {
     config: async (config) => {
       config.command ||= {}
       config.command.autopilot = {
-        description: "Включить Agent Herder autopilot для текущей сессии [on|status|off]",
-        template: "Agent Herder autopilot control.",
+        description: "Включить BezHarness autopilot для текущей сессии [on|status|off]",
+        template: "BezHarness autopilot control.",
       }
     },
     "command.execute.before": async ({ command, sessionID, arguments: args }, output) => {

@@ -474,7 +474,7 @@ The backup retains exact previous selector/launcher bytes, hashes and modes, inc
 
 ## Automatic continuation gates
 
-A registered wait must suppress automatic model work while the process runs. src/process-wait-gate.ts is consulted before the Stop judge, cadence/unfinished judges and planners, continuation admission and native resume. Important send fences read again after asynchronous judging or admission. There is no negative-result cache and no new writable wait registry.
+A registered wait must suppress automatic model work while the process runs. src/process-wait-gate.ts is consulted before the Stop judge, unfinished judges and planners, continuation admission and native resume. Important send fences read again after asynchronous judging or admission. There is no negative-result cache and no new writable wait registry.
 
 When explicitly using legacy local mode, the gate invokes the trusted launcher with --process-wait-status and an identity-only JSON query. The pinned process-leases-wait-status.py reader opens canonical owner databases read-only, verifies trusted principal/node/kind/native session bindings, HumanStop generation and DB/gate inode identity, then reads the canonical process, timer and session-completion rules and the exact intent or execution evidence. It does not start an adapter, worker, harness or reconciliation.
 
@@ -567,7 +567,7 @@ After installation, a designated isolated native acceptance session must demonst
 
 At checkpoint 0d398e19, packages/agent-resume/src/mcp/server.ts no longer creates JobRegistry work for run_and_resume, attach_pid_and_resume, attach_query_and_resume or wait_and_resume. Legacy effects require an explicitly injected HerderLegacyFacade; without it they return the retirement/migration result. They never start a fallback scheduler, Python watcher, lease keeper or alternate wake queue. Compatibility reads and immutable target utilities may remain while callers still use them.
 
-In canonical mode, src/resume-transport.ts and src/resume/core-transport.ts use the shared CanonicalAutomationClient and do not construct ReceiptLedger. Direct sends reserve principal-wide compatibility keys in the existing resource authority, inspect deliver.receipt and reconcile the exact original task after uncertain ACK. The former ReceiptLedger remains sealed read-only evidence and reserves all old keys. resume_after, scheduled delivery, judges and admission gates use the same configured native authority and migration barrier. A broken canonical configuration never falls back to legacy effects.
+In canonical mode, src/resume-transport.ts and src/resume/core-transport.ts use the shared CanonicalAutomationClient and do not construct ReceiptLedger. Direct sends reserve principal-wide compatibility keys in the existing resource authority, inspect deliver.receipt and reconcile the exact original task after uncertain ACK. The former ReceiptLedger remains sealed read-only evidence and reserves all old keys. wait_register, scheduled delivery, judges and admission gates use the same configured native authority and migration barrier. A broken canonical configuration never falls back to legacy effects.
 
 The standalone process fallback is retired. Old aliases are compatibility surfaces, not an independent Agent Resume deployment. Legacy mode exists only until the explicit writer drain and reviewed cutover; choosing canonical mode does not import or bulk-replay old work.
 

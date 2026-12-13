@@ -1,10 +1,10 @@
-# Agent Herder public landing
+# BezHarness public landing
 
 Public URL: https://agentherder.bezrabotnyi.com/
 
 Public navigation links only to product websites, not personal operator workspaces.
 The main actions remain self-hosted installation and open source. The ecosystem
-navigation links to ШТАТНО, Notice Place, GPTAdmin and UserIO. Airlock is marked
+navigation links to ШТАТНО, Notice Place, BezHands and UserIO. Airlock is marked
 as a partner integration and links to https://airlockrun.ru/ (not a beta cabinet).
 Run the small offline regression checks with `python3 landing/test_navigation.py`.
 Navigation-only checks run sequentially inside the inherited host guard: one

@@ -28,14 +28,13 @@ pub(crate) enum PageConnection {
         session_id: String,
         tab: u64,
         lease: BezbrowserLease,
-        created: bool,
+        created: bool, reusable: bool,
         identity: CdpTargetIdentity,
     },
 }
 
 pub(crate) struct BezbrowserLease {
-    id: String,
-    expires_at: Instant,
+    id: String, owner: String, expires_at: Instant,
 }
 
 impl From<CdpConnection> for PageConnection {
@@ -81,21 +80,21 @@ impl PageConnection {
         })
     }
 
-    pub(super) async fn claim_bezbrowser(
+    pub(crate) async fn claim_bezbrowser(
         mcp: Arc<dyn BrowserMcp + Send + Sync>,
         browser_id: String,
         mut identity: CdpTargetIdentity,
         target: Option<&str>,
         origin: &str,
+        owner: Option<&str>, expected: Option<Value>,
     ) -> Result<Self, CdpError> {
-        let (tab, lease_value, session_id, created) = match target {
+        let owner = owner.unwrap_or(BEZBROWSER_OWNER).to_owned(); let (tab, lease_value, session_id, created) = match target {
             Some(target) => {
                 let tab = parse_bezbrowser_tab(target).ok_or(CdpError::InvalidIdentity)?;
-                let result = call_mcp(
+                let mut args = json!({"browserId": browser_id, "tabId": tab, "owner": owner, "ttlMs": LEASE_TTL.as_millis()}); if let Some(expected) = expected { args["expectedRoute"] = expected; } let result = call_mcp(
                     mcp.clone(),
                     "browser_tab_claim",
-                    json!({"browserId": browser_id, "tabId": tab,
-                           "owner": BEZBROWSER_OWNER, "ttlMs": LEASE_TTL.as_millis()}),
+                    args,
                 )
                 .await?;
                 let session_id = session_id(&result);
@@ -106,7 +105,7 @@ impl PageConnection {
                     mcp.clone(),
                     "browser_tabs",
                     json!({"action": "create", "browserId": browser_id, "url": format!("{origin}/"),
-                           "active": false, "owner": BEZBROWSER_OWNER, "ttlMs": LEASE_TTL.as_millis()}),
+                           "active": false, "owner": owner, "ttlMs": LEASE_TTL.as_millis()}),
                 )
                 .await?;
                 let tab = tab_id(&result).ok_or(CdpError::Protocol)?;
@@ -123,10 +122,10 @@ impl PageConnection {
             session_id,
             tab,
             lease: BezbrowserLease {
-                id: lease_id,
+                id: lease_id, owner,
                 expires_at: Instant::now() + LEASE_TTL,
             },
-            created,
+            created, reusable: false,
             identity,
         };
         let ready = if created {
@@ -180,7 +179,7 @@ impl PageConnection {
             Self::Bezbrowser { created, .. } => *created,
         }
     }
-
+    pub(super) fn mark_reusable(&mut self) { if let Self::Bezbrowser { reusable, .. } = self { *reusable = true; } } pub(super) fn reusable(&self) -> bool { matches!(self, Self::Bezbrowser { reusable: true, .. }) }
     /// Only expose an existing lease for a tab this connection created. This
     /// read never claims a borrowed tab or renews a lease for an optional hint.
     pub(crate) fn owned_hint_lease(&self, now: Instant) -> Option<Lease> {
@@ -550,7 +549,7 @@ impl PageConnection {
     }
 }
 
-async fn call_mcp(
+pub(super) async fn call_mcp(
     mcp: Arc<dyn BrowserMcp + Send + Sync>,
     tool: &'static str,
     args: Value,
@@ -569,15 +568,7 @@ async fn call_mcp_blocking(
     call_mcp(mcp, tool, args).await
 }
 
-fn map_mcp_error(error: crate::application::completion::ParentSinkError) -> CdpError {
-    match error.code {
-        "browser_chat_transport_unknown" | "browser_chat_timeout" => {
-            CdpError::OutcomeUnknown { request_id: 0 }
-        }
-        "browser_chat_unreachable" => CdpError::Connect,
-        _ => CdpError::Protocol,
-    }
-}
+use super::refusal::map_mcp_error;
 
 async fn renew_lease(
     mcp: &Arc<dyn BrowserMcp + Send + Sync>,
@@ -593,7 +584,7 @@ async fn renew_lease(
         "browserId": browser_id,
         "tabId": tab,
         "leaseId": lease.id,
-        "owner": BEZBROWSER_OWNER,
+        "owner": lease.owner,
         "ttlMs": LEASE_TTL.as_millis(),
     });
     if !session_id.is_empty() {
@@ -754,7 +745,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com",
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -796,7 +787,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com",
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -847,7 +838,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com",
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -884,7 +875,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com",
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -915,7 +906,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com",
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -951,7 +942,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com",
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -982,7 +973,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com",
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -1171,7 +1162,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com",
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -1201,7 +1192,7 @@ mod tests {
             "browser".into(),
             identity(),
             Some("bezbrowser-tab-41"),
-            "https://chatgpt.com",
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -1233,7 +1224,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com",
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -1255,7 +1246,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com",
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();

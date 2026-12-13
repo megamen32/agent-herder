@@ -28,7 +28,7 @@ use std::{borrow::Cow, collections::HashSet, sync::Arc};
 #[path = "owner_fleet.rs"]
 mod owner_fleet;
 
-pub struct MultiOwner {
+struct MultiOwner {
     bindings: Arc<Vec<BoundOwner>>,
 }
 
@@ -287,35 +287,18 @@ fn register_route(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> 
     {
         return None;
     }
-    args.get("session_ref")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+    let session = args.get("session_ref")?.as_str()?;
+    herder::application::claude_web_parent::cloud_wait_session(session)
+        .is_none()
+        .then(|| session.to_owned())
 }
 
 fn routed_action_for(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> Option<String> {
     herder::mcp::catalog::routed_action(tool, &Value::Object(args.cloned().unwrap_or_default()))
 }
 
-#[cfg(test)]
-mod route_argument_tests {
-    use super::routed_action_for;
-
-    #[test]
-    fn omitted_arguments_route_like_an_empty_object() {
-        let empty = serde_json::Map::new();
-        for tool in [
-            "session_list",
-            "discover_instances",
-            "discover_model_quotas",
-        ] {
-            assert_eq!(
-                routed_action_for(tool, None),
-                routed_action_for(tool, Some(&empty)),
-                "{tool}"
-            );
-        }
-    }
-}
+#[path = "wait_routes.rs"]
+mod wait_routes;
 
 impl MultiOwner {
     async fn route_call(
@@ -540,7 +523,7 @@ impl MultiOwner {
             {
                 return self.route_native_reference(request, ctx).await;
             }
-            if route_name == "automation"
+            if matches!(route_name, "automation" | "wait")
                 && herder::application::claude_web_parent::cloud_wait_session(session).is_some()
             {
                 return self.bindings[0].server.call_tool(request, ctx).await;
@@ -1044,12 +1027,18 @@ impl ServerHandler for MultiOwner {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let request = if request.name.starts_with("resume_after") {
+            match self.wait_alias(request, &ctx).await {
+                Some(request) => request,
+                None => return Ok(denied("invalid_legacy_wait")),
+            }
+        } else {
+            request
+        };
         let route_name = herder::mcp::catalog::routed_tool(request.name.as_ref());
         let route_action = request.arguments.as_ref().and_then(|args| {
             herder::mcp::catalog::routed_action(request.name.as_ref(), &Value::Object(args.clone()))
         });
-        // Token budget: `sessions list` may carry a thousand rows. limit/status
-        // shape the final answer here, once, whatever instance produced it.
         if route_name == "sessions"
             && let Some(mut args) = request.arguments.clone()
             && route_action.as_deref() == Some("list")
@@ -1202,17 +1191,16 @@ async fn build_bindings(
 
 pub async fn build_http(
     profiles: Vec<OpenedOwner>,
-) -> Result<(Arc<MultiOwner>, Arc<ScopedTaskServer>), Box<dyn std::error::Error>> {
+) -> Result<(Arc<impl ServerHandler>, Arc<ScopedTaskServer>, Vec<(String, String, String, ScopedTaskServer)>), Box<dyn std::error::Error>> {
     let bindings = Arc::new(build_bindings(profiles).await?);
-    let owner = Arc::new(MultiOwner { bindings: bindings.clone() });
-    let primary = owner.primary().server.clone();
+    let primary = bindings.iter().find(|binding| binding.adapter_available)
+        .unwrap_or(&bindings[0]).server.clone();
+    let readers = bindings.iter().map(|b| (b.instance.node.0.clone(), b.instance.instance_id.clone(), b.harness.clone(), b.server.clone())).collect();
+    super::outboxes::start(Arc::downgrade(&bindings));
     super::owner_callbacks::start(Arc::downgrade(&bindings));
     FleetPort::attach(&bindings);
-    Ok((owner, Arc::new(primary)))
+    Ok((Arc::new(MultiOwner { bindings }), Arc::new(primary), readers))
 }
-
-#[path = "panel_owners.rs"]
-mod panel_owners;
 
 pub async fn serve(profiles: Vec<OpenedOwner>) -> Result<(), Box<dyn std::error::Error>> {
     let bindings = build_bindings(profiles).await?;

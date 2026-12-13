@@ -1,0 +1,163 @@
+use super::*;
+
+fn state() -> State { State::new("run".into(), 0) }
+fn result(s: State, id: &str, text: &str, at: u64) -> (State, Action) {
+    advance(s, Event::ResultCompleted { id: id.into(), fingerprint: text.into(), at })
+}
+fn verdict(s: State, id: &str, v: Verdict, at: u64) -> (State, Action) {
+    advance(s, Event::VerdictReceived { result_id: id.into(), verdict: v, at })
+}
+fn confirm(s: State, id: &str, at: u64) -> State {
+    advance(s, Event::CorrectionConfirmed { result_id: id.into(), at }).0
+}
+
+#[test]
+fn new_result_requests_review() {
+    let (s, a) = result(state(), "1", "a", 1);
+    assert_eq!(a, Action::RequestReview { result_id: "1".into() });
+    assert_eq!(s.phase, Phase::Reviewing { result_id: "1".into() });
+}
+#[test]
+fn same_id_is_ignored() {
+    let (s, _) = result(state(), "1", "a", 1);
+    assert_eq!(result(s, "1", "changed", 2).1, Action::Noop);
+}
+#[test]
+fn done_stops() {
+    let (s, _) = result(state(), "1", "a", 1);
+    assert!(matches!(verdict(s, "1", Verdict::Done, 2).1, Action::Stop { .. }));
+}
+#[test]
+fn blocked_pauses_with_deadline() {
+    let (s, _) = result(state(), "1", "a", 1);
+    let (s, a) = verdict(s, "1", Verdict::Blocked("help".into()), 2);
+    assert_eq!(a, Action::NotifyPaused { reason: "help".into() });
+    assert_eq!(s.pause_deadline, Some(2 + PAUSE_SECONDS));
+}
+#[test]
+fn continue_sends_stable_key_and_waits_confirmation() {
+    let (s, _) = result(state(), "1", "a", 1);
+    let (s, a) = verdict(s, "1", Verdict::Continue("fix".into()), 2);
+    assert_eq!(a, Action::SendCorrection { text: "fix".into(), delivery_key: delivery_key("run", "1") });
+    assert_eq!(s.correction_count, 0);
+    assert_eq!(confirm(s, "1", 3).correction_count, 1);
+}
+#[test]
+fn human_input_discards_old_review() {
+    let (s, _) = result(state(), "1", "a", 1);
+    let (s, _) = advance(s, Event::HumanInput { at: 2 });
+    let (s, a) = verdict(s, "1", Verdict::Done, 3);
+    assert_eq!(a, Action::Noop);
+    assert!(matches!(result(s, "2", "b", 4).1, Action::RequestReview { .. }));
+}
+#[test]
+fn off_during_review_ignores_late_verdict() {
+    let (s, _) = result(state(), "1", "a", 1);
+    let (s, a) = advance(s, Event::CommandOff);
+    assert!(matches!(a, Action::Stop { .. }));
+    assert_eq!(verdict(s, "1", Verdict::Done, 2).1, Action::Noop);
+}
+#[test]
+fn repeated_correction_stops() {
+    let (s, _) = result(state(), "1", "a", 1);
+    let (s, _) = verdict(s, "1", Verdict::Continue("fix  it".into()), 2);
+    let (s, _) = result(confirm(s, "1", 3), "2", "b", 4);
+    assert!(matches!(verdict(s, "2", Verdict::Continue(" fix it ".into()), 5).1, Action::Stop { .. }));
+}
+#[test]
+fn cycle_a_b_a_stops() {
+    let (s, _) = result(state(), "1", "a ", 1);
+    let (s, _) = verdict(s, "1", Verdict::Continue("fix".into()), 2);
+    let (s, _) = result(confirm(s, "1", 3), "2", "b", 4);
+    let (s, _) = verdict(s, "2", Verdict::Continue("fix2".into()), 5);
+    assert!(matches!(result(confirm(s, "2", 6), "3", " a", 7).1, Action::Stop { .. }));
+}
+#[test]
+fn scenario_two_corrections_then_done() {
+    let (s, _) = result(state(), "1", "a", 1);
+    let (s, a) = verdict(s, "1", Verdict::Continue("fix1".into()), 2);
+    let (s, _) = result(confirm(s, "1", 3), "2", "b", 4);
+    let (s, b) = verdict(s, "2", Verdict::Continue("fix2".into()), 5);
+    let (s, _) = result(confirm(s, "2", 6), "3", "c", 7);
+    assert!(matches!(a, Action::SendCorrection { .. }) && matches!(b, Action::SendCorrection { .. }));
+    assert!(matches!(verdict(s, "3", Verdict::Done, 8).1, Action::Stop { .. }));
+}
+#[test]
+fn scenario_pause_human_review_done() {
+    let (s, _) = result(state(), "1", "a", 1);
+    let (s, _) = verdict(s, "1", Verdict::Blocked("help".into()), 2);
+    let (s, _) = advance(s, Event::HumanInput { at: 12 });
+    assert_eq!(s.last_progress_at, 12);
+    assert_eq!(s.correction_count, 0);
+    let (s, a) = result(s, "2", "b", 13);
+    assert!(matches!(a, Action::RequestReview { .. }));
+    assert!(matches!(verdict(s, "2", Verdict::Done, 14).1, Action::Stop { .. }));
+}
+#[test]
+fn pause_timeout_and_regular_timeout() {
+    let (s, _) = result(state(), "1", "a", 1);
+    let (s, _) = verdict(s, "1", Verdict::Blocked("help".into()), 2);
+    let (s, a) = advance(s, Event::TimedOut);
+    assert_eq!(a, Action::Noop);
+    let (s, a) = advance(s, Event::PauseExpired { at: 3 });
+    assert_eq!(a, Action::Noop);
+    assert!(matches!(advance(s, Event::PauseExpired { at: 2 + PAUSE_SECONDS }).1, Action::Stop { .. }));
+}
+#[test]
+fn failed_turn_stops() { assert!(matches!(advance(state(), Event::TurnFailed).1, Action::Stop { .. })); }
+#[test]
+fn timed_out_stops() { assert!(matches!(advance(state(), Event::TimedOut).1, Action::Stop { .. })); }
+#[test]
+fn leader_timeout_stops() { assert!(matches!(advance(state(), Event::LeaderTimedOut).1, Action::Stop { .. })); }
+#[test]
+fn key_is_unambiguous() { assert_ne!(delivery_key("a", "bc"), delivery_key("ab", "c")); }
+#[test]
+fn fifth_correction_still_allows_final_review() {
+    let mut s = state();
+    for i in 0..5 {
+        let id = i.to_string();
+        (s, _) = result(s, &id, &id, i * 3 + 1);
+        (s, _) = verdict(s, &id, Verdict::Continue(format!("fix{i}")), i * 3 + 2);
+        s = confirm(s, &id, i * 3 + 3);
+    }
+    let (s, a) = result(s, "last", "last", 20);
+    assert!(matches!(a, Action::RequestReview { .. }));
+    assert!(matches!(verdict(s, "last", Verdict::Continue("again".into()), 21).1, Action::Stop { .. }));
+}
+
+#[test]
+fn confirmation_during_pause_does_not_double_count_pause_time() {
+    let (s, _) = result(state(), "1", "first", 1);
+    let (s, _) = verdict(s, "1", Verdict::Continue("fix".into()), 2);
+    let (s, _) = result(s, "2", "second", 3);
+    let (s, _) = verdict(s, "2", Verdict::Blocked("help".into()), 10);
+    let s = confirm(s, "1", 20);
+    let (s, _) = advance(s, Event::HumanInput { at: 30 });
+    assert_eq!(s.last_progress_at, 30);
+    assert_eq!(s.correction_count, 1);
+}
+
+#[test]
+fn start_blocked_resumes_on_human_input() {
+    let (s, a) = advance(state(), Event::StartBlocked { reason: "no result".into(), at: 10 });
+    assert_eq!(a, Action::NotifyPaused { reason: "no result".into() });
+    assert_eq!(s.phase, Phase::Paused { reason: "no result".into() });
+    assert_eq!(s.pause_deadline, Some(10 + PAUSE_SECONDS));
+    let (s, a) = advance(s, Event::HumanInput { at: 20 });
+    assert_eq!(a, Action::Noop);
+    assert_eq!(s.phase, Phase::Waiting);
+    assert_eq!(s.correction_count, 0);
+}
+
+#[test]
+fn start_blocked_pause_expires() {
+    let (s, _) = advance(state(), Event::StartBlocked { reason: "no goal".into(), at: 10 });
+    assert!(matches!(advance(s, Event::PauseExpired { at: 10 + PAUSE_SECONDS }).1, Action::Stop { .. }));
+}
+
+#[test]
+fn start_blocked_preserves_elapsed_progress_budget() {
+    let (s, _) = advance(state(), Event::StartBlocked { reason: "no result".into(), at: 1700 });
+    let (s, _) = advance(s, Event::HumanInput { at: 1710 });
+    assert_eq!(s.last_progress_at, 10);
+}

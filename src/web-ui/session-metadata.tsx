@@ -117,7 +117,7 @@ export function SessionMetadata({ sessionId, harness }: SessionMetadataProps): R
     <div className="settings-block session-metadata" aria-label="Проект, цель и этап">
       <span className="eyebrow">ПРОЕКТ · ЦЕЛЬ · ЭТАП</span>
       <small className="settings-hint">
-        ПРОЕКТ, ЦЕЛЬ и ЭТАП сохраняются в Herder. Имя сессии меняется только там, где у среды есть нативный канал
+        ПРОЕКТ, ЦЕЛЬ и ЭТАП сохраняются в BezHarness. Имя сессии меняется только там, где у среды есть нативный канал
         переименования.
       </small>
       <label className="herder-settings-field">

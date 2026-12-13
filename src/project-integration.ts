@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { projectReleaseLeases, terminalReleaseAt, type ProjectReleaseLeaseStore, type ReleaseOwner, type ProjectIntegration } from "./project-release-lease.js";
-import type { ResumeAfterBackend } from "./resume-after.js";
+import type { WaitBackend } from "./resume-after-canonical.js";
 
 const run = promisify(execFile);
 export async function integrationProject(cwd: string) {
@@ -13,7 +13,7 @@ export async function integrationProject(cwd: string) {
   const { stdout } = await run("git", ["-C", canonical, "rev-parse", "--git-common-dir"], { timeout: 5000 });
   return { project: await realpath(resolve(canonical, stdout.trim())), cwd: canonical };
 }
-export type IntegrationWake = (input: Parameters<ResumeAfterBackend["register"]>[0]) => ReturnType<ResumeAfterBackend["register"]>;
+export type IntegrationWake = (input: Parameters<WaitBackend["register"]>[0]) => ReturnType<WaitBackend["register"]>;
 
 /** Bounded existing-hook continuation, no scanner or new permanent background worker. */
 export async function recordProjectLifecycle(
@@ -58,7 +58,7 @@ async function scheduleIntegration(project: string, item: ProjectIntegration, wa
 
 
 /** One bounded pass over known durable records at the existing runtime startup.
- * Existing resume_after handles idempotency, receipts and human-stop, not a new daemon. */
+ * Existing wait_register handles idempotency, receipts and human-stop, not a new daemon. */
 export async function resumePendingProjectIntegrations(wake: IntegrationWake, store: ProjectReleaseLeaseStore = projectReleaseLeases) {
   const pending = await store.pendingIntegrations(32);
   const results = [];

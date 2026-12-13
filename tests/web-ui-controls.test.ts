@@ -295,7 +295,7 @@ describe("mobile chat and session controls", () => {
 
   it("uses plain Russian for user-facing automation settings", () => {
     expect(main).toContain("Это общий переключатель");
-    expect(main).toContain("Herder не снимает закрепление после завершения");
+    expect(main).toContain("BezHarness не снимает закрепление после завершения");
     expect(main).toContain("после подтверждённой ошибки");
     expect(main).toContain("ожидание ответа или разрешения человека");
     expect(main).toContain("Автопилот решает");
@@ -328,7 +328,7 @@ describe("mobile chat and session controls", () => {
 
     expect(autocontinue).toContain("Сразу закреплять активные сессии");
     expect(autocontinue).toContain("pinActiveSessions");
-    expect(autocontinue).toContain("Herder не снимает закрепление после завершения");
+    expect(autocontinue).toContain("BezHarness не снимает закрепление после завершения");
     expect(main.slice(main.indexOf("const saveRuntimeSettings = async"))).toContain("pinActiveSessions: runtimeSettingsDraft.pinActiveSessions ?? true");
   });
 

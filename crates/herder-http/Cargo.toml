@@ -8,6 +8,7 @@ default-run = "herder-http"
 [workspace]
 
 [dependencies]
+regex = "1"
 herder = { path = "../herder" }
 rmcp = { version = "=3.9.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
 axum = "0.8"

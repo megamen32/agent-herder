@@ -1,6 +1,6 @@
 # BrowserWorker wake boundary
 
-Agent Herder exposes the `browser_wake` MCP tool for one fixed target: the
+BezHarness exposes the `browser_wake` MCP tool for one fixed target: the
 Mac mini Chrome CDP target -> ChatGPT session `E-Frontier`. The tool accepts
 the future Telegram-backed `secretary.inbox.v1` template and the safe
 `secretary.browser-canary.v1` liveness template.
@@ -23,8 +23,8 @@ profile and must return a `completed` receipt with an opaque `receiptRef`; an
 `accepted` queue acknowledgement is not enough to mark the inbox wake
 delivered. The worker endpoint is configured with
 `AGENT_HERDER_BROWSER_WORKER_URL`; set `AGENT_HERDER_BROWSER_WORKER_TOKEN` when
-the endpoint is not local. Agent Herder's HTTP MCP listener uses
-`AGENT_HERDER_HTTP_TOKEN` for the corresponding bearer check. Agent Herder
+the endpoint is not local. BezHarness's HTTP MCP listener uses
+`AGENT_HERDER_HTTP_TOKEN` for the corresponding bearer check. BezHarness
 stores its durable ledger at
 `AGENT_HERDER_BROWSER_WAKE_LEDGER` (default:
 `.agent-herder/browser-wake-ledger.json`).
@@ -45,7 +45,7 @@ code still uses a retired product name for it, unchanged), plus
 `.agent-herder/browser-worker-ledger.json`).
 
 The live Mac mini CDP endpoint is the owner's personal Chrome reached through
-the loopback gateway `http://127.0.0.1:50260/mcp`; GPTAdmin reaches it under
+the loopback gateway `http://127.0.0.1:50260/mcp`; BezHands reaches it under
 the shell target `mcp:shell:mac-mini-2012.lan:ChromeMacMiniCDP`, which runs
 `http_stdio.py --url http://127.0.0.1:50260/mcp` on the Mac mini itself.
 
@@ -84,5 +84,5 @@ The Mac worker durably claims `idempotencyId` before touching the browser. A
 replay with the same request returns the stored receipt and must not type a
 second prompt; a replay of an orphaned claim fails closed rather than
 repeating a possible ChatGPT side effect. This contract is covered by local
-tests. Starting the worker or restarting a production Agent Herder process is
+tests. Starting the worker or restarting a production BezHarness process is
 still an explicit operational gate.

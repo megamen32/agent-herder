@@ -1,4 +1,4 @@
-# Driving Claude Code from Agent Herder
+# Driving Claude Code from BezHarness
 
 Use the TypeScript Agent SDK with one streaming query per owned session. It is already pinned in package-lock.json (0.3.207). The SDK handles framing, control replies and cancellation and can read the native session store after the process exits. Another agent can call Herder's MCP tools without having a Claude process or Claude credentials of its own.
 

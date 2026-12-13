@@ -8,11 +8,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::HashMap, path::Path, time::{Duration, SystemTime, UNIX_EPOCH}};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "delivery.rs"]
+pub mod delivery;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -20,6 +19,8 @@ const LIMIT: Duration = Duration::from_secs(5);
 const MAX_SAFE: u64 = (1 << 53) - 1;
 const MAX_BYTES: usize = 16 << 20;
 const AGENT: &str = "zcode-agent";
+#[path = "queue_decision.rs"]
+mod decision;
 
 #[derive(Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +47,7 @@ struct Snapshot {
 #[derive(Deserialize)]
 struct Control {
     phase: String,
+    #[serde(flatten)] extra: Value,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -531,15 +533,9 @@ impl QueueSubscription {
             }
             receipt
         } else {
-            if !allow_send {
+            if let Some(status) = decision::blocked(allow_send, expected_revision, &self.snapshot) {
                 return Ok(QueueOutcome {
-                    status: QueueStatus::NotSubmitted,
-                    state: self.state(),
-                });
-            }
-            if self.snapshot.revision != expected_revision {
-                return Ok(QueueOutcome {
-                    status: QueueStatus::StaleNoWrite,
+                    status,
                     state: self.state(),
                 });
             }
@@ -591,18 +587,7 @@ impl QueueSubscription {
             .snapshot()
             .await
             .map_err(|_| Error::OutcomeUnknown)?;
-        let status = match ack["status"].as_str() {
-            Some("stale") => QueueStatus::StaleNoWrite,
-            Some("accepted" | "duplicate")
-                if fresh.log_epoch == base.log_epoch
-                    && fresh.queue.auto_drain
-                    && fresh.revision >= base.revision
-                    && number(&ack["revisionAtDecision"]).is_ok_and(|r| r <= fresh.revision) =>
-            {
-                QueueStatus::Accepted
-            }
-            _ => return Err(Error::OutcomeUnknown),
-        };
+        let status = decision::readback(&ack, base, &fresh)?;
         self.snapshot = fresh;
         Ok(QueueOutcome {
             status,

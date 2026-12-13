@@ -2,9 +2,9 @@
 
 ## Production route through the extension
 
-Agent Herder's Chrome extension uses the existing signed-in Chrome profile on
+BezHarness's Chrome extension uses the existing signed-in Chrome profile on
 server100. It reads and acts on the provider site and communicates directly
-with Agent Herder. Existing site authorization stays in that profile.
+with BezHarness. Existing site authorization stays in that profile.
 Bezbrowser is a tool for development and debugging. UserIO remains a
 compatibility route for existing profiles.
 
@@ -22,7 +22,7 @@ the history cursor separately. Z.ai can read, create and send through the
 extension. Recovery for Z.ai requires a provider signal linking a failed
 message to its user input.
 
-Release acceptance must exercise the fake 429 provider through Agent Herder's
+Release acceptance must exercise the fake 429 provider through BezHarness's
 own extension, not just a direct-CDP fixture. CI must cover HumanStop, a
 pending request, stale account/chat/turn/input, lost acknowledgement and a
 failed retry, including no unintended resend or fallback. Direct-CDP tests
@@ -112,7 +112,7 @@ The inline transfer supports up to 16 files and 2 MiB of original bytes in
 total per input. Reuse the same request key to recover the original receipt.
 Changing the attached content under that key produces an idempotency conflict.
 Fleet mesh accepts attachments for a ChatGPT or Z.ai target that advertises
-`browserInlineAttachments`. Through the GPTAdmin relay, the whole encoded
+`browserInlineAttachments`. Through the BezHands relay, the whole encoded
 request must fit in 64 KiB, including the envelope and base64 data.
 ChatGPT accepts an empty caption. The Z.ai web composer requires text with
 an upload. Its native adapter advertises `browserFeatures.attachmentCaptionRequired`
@@ -142,7 +142,7 @@ not the extension-based fake-429 CI or installed-runtime acceptance.
 This section and the legacy adapter behavior described below document existing
 compatibility, not the target production extension route.
 
-ChatGPT and Z.ai are **two separate Agent Herder adapters** with one shared
+ChatGPT and Z.ai are **two separate BezHarness adapters** with one shared
 implementation: `BrowserChatAdapter`. The adapter registry, UI, harness
 routing, lifecycle, capabilities and enabled setting belong to each provider,
 not to an aggregate `browser-chat` adapter.
@@ -318,7 +318,7 @@ their first message. The browser adapter therefore supports explicit
 
 1. The Create button saves an empty **local draft** with a stable
    `chatgpt::draft%3A<uuid>` or `zai::draft%3A<uuid>` session ID.
-   It appears immediately in the Agent Herder list and survives a service
+   It appears immediately in the BezHarness list and survives a service
    restart. No external request, model generation or synthetic message is
    sent during this stage.
 2. Only after the user types a real first message, the site driver opens

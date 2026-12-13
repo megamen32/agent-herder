@@ -1,6 +1,41 @@
 import * as React from "react";
 import "./logs-console.css";
 
+export type LogRow = {
+  time: string;
+  last_time: string;
+  level: "error" | "warn" | "info" | "debug";
+  priority: number;
+  pid: number | null;
+  target: string;
+  message: string;
+  count: number;
+};
+
+export type LogContent = { rows: LogRow[] | null; lines: string[] };
+
+export function normalizeLogs(data: { rows?: LogRow[]; lines?: string[] }): LogContent {
+  return Array.isArray(data.rows)
+    ? { rows: data.rows, lines: [] }
+    : { rows: null, lines: Array.isArray(data.lines) ? data.lines : [] };
+}
+
+export function filterLogs(content: LogContent, filter: string): LogContent {
+  const needle = filter.trim().toLowerCase();
+  if (!needle) return content;
+  return content.rows !== null
+    ? { rows: content.rows.filter((row) => `${row.message}\n${row.target}`.toLowerCase().includes(needle)), lines: [] }
+    : { rows: null, lines: content.lines.filter((line) => line.toLowerCase().includes(needle)) };
+}
+
+export function formatLogTime(time: string): string {
+  return time.match(/(?:^|[T\s])(\d{2}:\d{2}:\d{2})/)?.[1] ?? (time || "—");
+}
+
+export function levelClass(level: string): string {
+  return ["error", "warn", "info", "debug"].includes(level) ? `log-level log-level-${level}` : "log-level";
+}
+
 type LogsResponse = {
   at: string;
   unit: string;
@@ -8,6 +43,7 @@ type LogsResponse = {
   truncated: boolean;
   since?: string;
   error?: string;
+  rows?: LogRow[];
 };
 
 const SINCE_OPTIONS = [
@@ -28,7 +64,7 @@ function lineClass(line: string): string {
 }
 
 export function LogsConsole(): React.ReactElement {
-  const [lines, setLines] = React.useState<string[]>([]);
+  const [content, setContent] = React.useState(() => normalizeLogs({}));
   const [at, setAt] = React.useState("");
   const [error, setError] = React.useState("");
   const [loading, setLoading] = React.useState(false);
@@ -36,6 +72,7 @@ export function LogsConsole(): React.ReactElement {
   const [filter, setFilter] = React.useState("");
   const [lineCount, setLineCount] = React.useState(400);
   const [since, setSince] = React.useState("15 min ago");
+  const [level, setLevel] = React.useState("info");
   const bodyRef = React.useRef<HTMLDivElement | null>(null);
   const stickRef = React.useRef(true);
 
@@ -44,12 +81,13 @@ export function LogsConsole(): React.ReactElement {
     try {
       const params = new URLSearchParams();
       params.set("lines", String(lineCount));
+      params.set("level", level);
       if (since) params.set("since", since);
       const res = await fetch(`/api/logs?${params.toString()}`, { cache: "no-store", signal: AbortSignal.timeout(10_000) });
       const data = (await res.json().catch(() => undefined)) as LogsResponse | undefined;
       if (!res.ok || !data) throw new Error(`HTTP ${res.status}`);
       if (data.error) throw new Error(data.error);
-      setLines(data.lines);
+      setContent(normalizeLogs(data));
       setAt(data.at);
       setError("");
     } catch (cause) {
@@ -57,7 +95,7 @@ export function LogsConsole(): React.ReactElement {
     } finally {
       setLoading(false);
     }
-  }, [lineCount, since]);
+  }, [lineCount, since, level]);
 
   React.useEffect(() => {
     if (paused) return;
@@ -70,7 +108,7 @@ export function LogsConsole(): React.ReactElement {
     if (stickRef.current && bodyRef.current) {
       bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
     }
-  }, [lines]);
+  }, [content, filter]);
 
   const onScroll = () => {
     const el = bodyRef.current;
@@ -78,14 +116,12 @@ export function LogsConsole(): React.ReactElement {
     stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
   };
 
-  const filtered = React.useMemo(() => {
-    const needle = filter.trim().toLowerCase();
-    if (!needle) return lines;
-    return lines.filter((l) => l.toLowerCase().includes(needle));
-  }, [lines, filter]);
+  const filtered = React.useMemo(() => filterLogs(content, filter), [content, filter]);
+  const count = content.rows?.length ?? content.lines.length;
+  const filteredCount = filtered.rows?.length ?? filtered.lines.length;
 
   return (
-    <section className="logs-console" aria-label="Логи Agent Herder">
+    <section className="logs-console" aria-label="Логи BezHarness">
       <header className="logs-console-header">
         <div>
           <h1>Логи</h1>
@@ -94,17 +130,27 @@ export function LogsConsole(): React.ReactElement {
         <div className="logs-console-controls">
           <label>Объём<select value={lineCount} onChange={(e) => setLineCount(Number(e.target.value))}>{LINE_OPTIONS.map((n) => <option key={n} value={n}>{n}</option>)}</select></label>
           <label>Период<select value={since} onChange={(e) => setSince(e.target.value)}>{SINCE_OPTIONS.map((o) => <option key={o.label} value={o.value}>{o.label}</option>)}</select></label>
-          <label>Поиск по строке<input type="text" placeholder="например: 429, chatgpt, paused" value={filter} onChange={(e) => setFilter(e.target.value)} /></label>
+          <label>Уровень<select value={level} onChange={(e) => setLevel(e.target.value)}>{["error", "warn", "info", "debug"].map((item) => <option key={item} value={item}>{item}</option>)}</select></label>
+          <label>Поиск по сообщению или источнику<input type="text" placeholder="например: 429, chatgpt, paused" value={filter} onChange={(e) => setFilter(e.target.value)} /></label>
           <button className="quiet-button" aria-pressed={paused} onClick={() => setPaused((p) => !p)}>{paused ? "Продолжить" : "Пауза"}</button>
           <button className="quiet-button" disabled={loading} onClick={() => void refresh()}>{loading ? "…" : "Обновить"}</button>
         </div>
       </header>
       {error && <div className="logs-console-error" role="alert">{error}</div>}
       <div className="logs-console-body" ref={bodyRef} role="log" tabIndex={0} onScroll={onScroll}>
-        {filtered.map((line, i) => <div key={i} className={lineClass(line)}>{line || "\u00a0"}</div>)}
+        {filtered.rows !== null ? filtered.rows.map((row, i) => (
+          <details className="log-row" key={`${row.time}-${row.pid}-${row.target}-${i}`} title={row.pid == null ? undefined : `PID: ${row.pid}`}>
+            <summary>
+              <time dateTime={row.time} title={row.time}>{formatLogTime(row.time)}</time>
+              <span className={levelClass(row.level)}>{row.level}</span>
+              <span className="log-target" title={row.target}>{row.target || "—"}</span>
+              <span className="log-message">{row.message}{row.count > 1 && <span className="log-count"> ×{row.count}</span>}</span>
+            </summary>
+          </details>
+        )) : filtered.lines.map((line, i) => <div key={i} className={lineClass(line)}>{line || "\u00a0"}</div>)}
       </div>
       <footer className="logs-console-footer">
-        <span>Строк: {filtered.length}{filter.trim() && ` из ${lines.length}`}</span>
+        <span>Строк: {filteredCount}{filter.trim() && ` из ${count}`}</span>
         <span>Обновлено: {at || "—"}</span>
         <span>{paused ? "пауза" : "live"}</span>
       </footer>
