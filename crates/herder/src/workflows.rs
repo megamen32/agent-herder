@@ -33,6 +33,7 @@ use std::{
 };
 
 mod deepseek;
+mod remote_opencode;
 pub mod native_exec;
 pub mod native_policy;
 #[cfg(test)]
@@ -3592,6 +3593,8 @@ fn remote_answer(
     last_message_id: Option<&str>,
     turn_id: Option<&str>,
 ) -> Result<Option<WorkflowCompletion>, String> {
+    let (mut status, mut messages) = (status.clone(), messages.clone());
+    let normalized = remote_opencode::normalize(&mut status, &mut messages, turn_id);
     if let Some(failure) = status.get("failure").filter(|failure| !failure.is_null()) {
         return Err(failure
             .as_str()
@@ -3627,7 +3630,7 @@ fn remote_answer(
         return Ok(None);
     };
     let Some(message) = list.iter().skip(last_user_index + 1).rev().find(|message| {
-        message["role"] != "assistant"
+        normalized || message["role"] != "assistant"
             || message["text"]
                 .as_str()
                 .is_some_and(|text| !text.trim().is_empty())
@@ -3643,7 +3646,8 @@ fn remote_answer(
     {
         return Ok(None);
     }
-    if message["role"] != "assistant"
+    if text.is_empty()
+        || message["role"] != "assistant"
         || matches!(
             message["phase"].as_str(),
             Some("commentary" | "partial_answer")
