@@ -141,3 +141,31 @@ test('first-send witness accepts the observed new route with full or partial inv
     ['different location path', {locationMatches: false}, null],
   ]) assert.equal(composer.firstSendWitnessRoute({...facts, ...overrides}), expected, name);
 });
+
+test('partial-inventory first-send receipt allows clock skew in either direction', () => {
+  const clickedMs = 1797263243246;
+  const allowanceMs = 3 * 60 * 1000;
+  const facts = {conversationCreated: '2026-12-14T15:47:22.323198Z', messageCreated: 1797263243.319,
+    clickedMs, allowanceMs};
+  for (const [name, overrides, expected] of [
+    ['live trace', {}, true],
+    ['provider clock behind', {conversationCreated: (clickedMs - allowanceMs) / 1000,
+      messageCreated: (clickedMs - allowanceMs + 73) / 1000}, true],
+    ['provider clock ahead', {conversationCreated: (clickedMs + allowanceMs - 73) / 1000,
+      messageCreated: (clickedMs + allowanceMs) / 1000}, true],
+    ['old conversation', {conversationCreated: '2026-12-14T15:30:00Z'}, false],
+    ['old user message', {messageCreated: (clickedMs - allowanceMs - 1) / 1000}, false],
+    ['future conversation', {conversationCreated: (clickedMs + allowanceMs + 1) / 1000}, false],
+    ['future user message', {messageCreated: (clickedMs + allowanceMs + 1) / 1000}, false],
+    ['microseconds parsed at the boundary', {allowanceMs: 923}, true],
+    ['microseconds parsed outside the boundary', {allowanceMs: 922}, false],
+    ['missing conversation time', {conversationCreated: undefined}, false],
+    ['null conversation time', {conversationCreated: null, clickedMs: 1, messageCreated: 0.001}, false],
+    ['invalid conversation time', {conversationCreated: 'invalid'}, false],
+    ['non-finite conversation time', {conversationCreated: Infinity}, false],
+    ['missing user message time', {messageCreated: null}, false],
+    ['non-finite user message time', {messageCreated: NaN}, false],
+    ['missing click time', {clickedMs: undefined}, false],
+    ['non-finite click time', {clickedMs: Infinity}, false],
+  ]) assert.equal(composer.firstSendReceiptFresh({...facts, ...overrides}), expected, name);
+});
