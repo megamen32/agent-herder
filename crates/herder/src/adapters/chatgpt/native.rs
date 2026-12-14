@@ -1,8 +1,4 @@
-use std::{
-    collections::HashSet,
-    hash::{BuildHasher, RandomState},
-    time::Duration,
-};
+use std::{collections::HashSet, hash::{BuildHasher, RandomState}, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -101,8 +97,11 @@ impl ChatGptReader {
             Some(_) => return Err(ChatGptReadError::AccountMismatch),
             None => return Err(ChatGptReadError::InvalidResponse),
         }
-        if result["error"] == "provider" && result["status"] == 429 && let Some(file) = gate {
-            super::throttle::block(file, result["retryAfter"].as_str()).map_err(|_| ChatGptReadError::InvalidResponse)?;
+        if result["error"] == "provider" && result["status"] == 429 {
+            let stored = gate.is_none_or(|file| super::throttle::block(file, result["retryAfter"].as_str()).is_ok());
+            if super::throttle::blocked_result(op, result["beforeClick"] == true, stored)? {
+                return Ok(Value::Bool(false));
+            }
         }
         match result["error"].as_str() {
             None => result

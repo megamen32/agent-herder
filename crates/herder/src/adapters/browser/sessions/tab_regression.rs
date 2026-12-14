@@ -7,6 +7,64 @@ const REMOTE: &str = "c0010000-0000-4000-8000-000000000001";
 #[derive(Default)]
 struct Browser(AtomicUsize, std::sync::atomic::AtomicBool, AtomicUsize);
 
+#[tokio::test]
+async fn cold_send_uses_bound_conversation_without_home_or_new_tab() {
+    struct Conversation(AtomicUsize, String);
+    impl BrowserMcp for Conversation {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            let value = match tool {
+                "browser_tabs" if args["action"] == "list" => json!({
+                    "browserId":"fixture", "routeLabelsVersion":1, "leases":[],
+                    "tabs":[{"tabId":404,"windowId":7,"routeKey":self.1,
+                        "url":format!("https://chatgpt.com/c/{REMOTE}")}]
+                }),
+                "browser_tab_claim" => {
+                    assert_eq!(args["tabId"], 404);
+                    if let Some(expected) = args.get("expectedRoute") {
+                        assert_eq!(expected, &json!({"windowId":7,"routeKey":self.1}));
+                    }
+                    json!({"lease":{"leaseId":"claim"}})
+                }
+                "browser_tab_release" => Value::Null,
+                "browser_cdp" if args["method"] == "Runtime.evaluate" => {
+                    let expr = args["params"]["expression"].as_str().unwrap();
+                    if expr.contains("__herderCdpInsertTextTicket") && !expr.starts_with("/* herder.chatgpt.") {
+                        return Ok(json!({"result":{"value":true}}));
+                    }
+                    let mut value = json!({"origin":"https://chatgpt.com","scope":"a".repeat(64),
+                        "href":format!("https://chatgpt.com/c/{REMOTE}"),"path":format!("/c/{REMOTE}")});
+                    value["value"] = if expr.contains("herder.chatgpt.baseline") { json!([]) }
+                        else if expr.contains("herder.chatgpt.click") { self.0.fetch_add(1,Ordering::SeqCst); json!(true) }
+                        else if expr.contains("herder.chatgpt.receipt") { json!({"id":REMOTE,"messageId":"receipt"}) }
+                        else { json!(true) };
+                    json!({"result":{"value":value}})
+                }
+                "browser_cdp" => json!({"result":{"value":true}}),
+                _ => panic!("unexpected browser operation: {tool}"),
+            };
+            Ok(value)
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut config = config(home.path(), Arc::new(Browser::default()));
+    let route = DraftStore::target_binding("chatgpt", &config.scope, "fixture", "node", "instance", &format!("conversation/{REMOTE}"));
+    let browser = Arc::new(Conversation(AtomicUsize::new(0), format!("chatgpt:{route}")));
+    config.bezbrowser = Some(browser.clone());
+    let mut labelled = Sessions::for_request(&config, REMOTE, true).await.unwrap();
+    assert_eq!(labelled.send(&config, REMOTE, "by-route", "hello", &[], None).await.unwrap(), "receipt");
+    labelled.close().await;
+    let store = Sessions::store(&config);
+    let draft = store.create("fixture").unwrap();
+    store.begin(&draft.id).unwrap();
+    store.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-404").unwrap();
+    let id = config.provider.public_draft(&draft);
+    let mut sessions = Sessions::for_request(&config, &id, true).await.unwrap();
+    assert_eq!(sessions.send(&config, &id, "followup", "hello", &[], None).await.unwrap(), "receipt");
+    sessions.close().await;
+    assert!(Sessions::for_request(&config, "another", true).await.is_err());
+    assert_eq!(browser.0.load(Ordering::SeqCst), 2);
+}
+
 impl BrowserMcp for Browser {
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
         Ok(match tool {
@@ -127,15 +185,15 @@ async fn restart_recovers_only_the_reserved_blank_without_creating() {
     let draft = sessions.drafts.list().unwrap().pop().unwrap();
     sessions.close().await;
     browser.1.store(true, Ordering::SeqCst);
-    assert!(matches!(Sessions::for_request(&config, &draft.id).await, Err(RpcError::Identity)));
+    assert!(matches!(Sessions::for_request(&config, &draft.id, true).await, Err(RpcError::Identity)));
     browser.1.store(false, Ordering::SeqCst);
-    let mut resumed = Sessions::for_request(&config, &draft.id).await.unwrap();
+    let mut resumed = Sessions::for_request(&config, &draft.id, true).await.unwrap();
     assert!(resumed.anchor_slot.matches(&draft.id));
     assert_eq!(resumed.anchor.target(), "bezbrowser-tab-1");
     let _ = resumed.send(&config, &draft.id, "input", "fixture", &[], None).await;
     assert_eq!(browser.2.load(Ordering::SeqCst), 1);
     resumed.close().await;
-    assert!(Sessions::for_request(&config, &draft.id).await.is_err(), "dirty form must not be reclaimed even if its marker survived");
+    assert!(Sessions::for_request(&config, &draft.id, true).await.is_err(), "dirty form must not be reclaimed even if its marker survived");
     assert_eq!(browser.0.load(Ordering::SeqCst), 1);
 }
 

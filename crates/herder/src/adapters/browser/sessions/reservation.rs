@@ -49,7 +49,7 @@ impl Sessions {
         saved(&self.drafts, remote)
     }
 
-    pub(in crate::adapters::browser) async fn for_request(config: &Config, id: &str) -> Result<Self, RpcError> {
+    pub(in crate::adapters::browser) async fn for_request(config: &Config, id: &str, sending: bool) -> Result<Self, RpcError> {
         let drafts = Self::store(config);
         let (remote, target) = match config.provider.parse_id(id)? {
             SessionId::Remote(remote) => (Some(remote.to_owned()), saved(&drafts, remote)?),
@@ -79,6 +79,8 @@ impl Sessions {
                 Err(error) => return Err(error),
             }
         }
+        // A home tab cannot prove ownership of the requested conversation.
+        if sending { return Err(RpcError::Unavailable); }
         Self::open_read_only(config).await
     }
 

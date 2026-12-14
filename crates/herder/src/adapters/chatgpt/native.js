@@ -211,6 +211,7 @@ async function chatGptNative(operation, request) {
     return {origin, scope, value};
   } catch (error) {
     if (!(error instanceof ReadFailure)) throw error;
-    return {origin, scope, error: error.message, status: error.status, retryAfter: error.retryAfter, blocker: error.blocker};
+    return {origin, scope, error: error.message, status: error.status, retryAfter: error.retryAfter,
+      beforeClick: error.beforeClick, blocker: error.blocker};
   }
 }
