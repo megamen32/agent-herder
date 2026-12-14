@@ -14,11 +14,15 @@ pub(super) fn validate_state_key(workflow: &str, key: &str) -> io::Result<()> {
 }
 
 
+pub(super) enum StateWritePlan {
+    Replay(WorkflowStateView),
+    Write { index: Option<usize>, entry: WorkflowStateEntry, identity: String, receipt: Option<(String, String)> },
+}
 pub(super) fn apply_state_write(
-        file: &mut WorkflowFile, workflow: &str, key: &str, value: Value, secret: bool,
+        file: &WorkflowFile, workflow: &str, key: &str, value: Value, secret: bool,
         metadata: Option<Value>, expected_revision: Option<u64>, last_writer_run: Option<&str>,
         writer_key: &str, definition_revision: Option<u64>, record_receipt: bool, now: u64,
-    ) -> io::Result<(WorkflowStateView, bool)> {
+    ) -> io::Result<StateWritePlan> {
         validate_state_key(workflow, key)?;
         if let Some(origin) = metadata.as_ref().and_then(|metadata| metadata.get("httpOrigin")) {
             let valid = origin.as_str().and_then(|text| reqwest::Url::parse(text).ok().map(|url| (text, url)))
@@ -42,7 +46,7 @@ pub(super) fn apply_state_write(
             if file.state_receipt_fingerprints.get(&receipt) != fingerprint.as_ref() {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "workflow state request key payload conflicts with the saved receipt"));
             }
-            return Ok((result.clone(), false));
+            return Ok(StateWritePlan::Replay(result.clone()));
         }
         if key.starts_with("__http_cookie/") {
             let revision = metadata.as_ref().and_then(|value| value["definitionRevision"].as_u64());
@@ -59,15 +63,12 @@ pub(super) fn apply_state_write(
         if !record_receipt && let Some(existing) = file.state.iter().find(|item| {
             item.workflow == workflow && item.key == key && item.last_writer_key == writer_key
         }) {
-            return Ok((existing.view(), false));
+            return Ok(StateWritePlan::Replay(existing.view()));
         }
         let state_identity = serde_json::to_string(&(workflow, key)).map_err(invalid_data)?;
         let last_revision = file.state_revisions.get(&state_identity).copied().unwrap_or(0);
-        let current = file
-            .state
-            .iter_mut()
-            .find(|item| item.workflow == workflow && item.key == key);
-        let current_revision = current.as_ref().map_or(0, |item| item.revision);
+        let index = file.state.iter().position(|item| item.workflow == workflow && item.key == key);
+        let current_revision = index.map_or(0, |index| file.state[index].revision);
         if expected_revision.is_some_and(|expected| expected != current_revision) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -92,16 +93,6 @@ pub(super) fn apply_state_write(
             last_writer_at_ms: now,
             last_writer_key: writer_key.to_owned(),
         };
-        if let Some(current) = current {
-            *current = next.clone();
-        } else {
-            file.state.push(next.clone());
-        }
-        file.state_revisions.insert(state_identity, next.revision);
-        if let Some(fingerprint) = fingerprint {
-            file.state_receipt_fingerprints.insert(receipt.clone(), fingerprint);
-            file.state_receipts.insert(receipt, next.view());
-        }
-        Ok((next.view(), true))
+        Ok(StateWritePlan::Write { index, entry: next, identity: state_identity, receipt: fingerprint.map(|fingerprint| (receipt, fingerprint)) })
     }
 
