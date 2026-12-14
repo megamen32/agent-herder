@@ -1,5 +1,21 @@
 use super::Provider;
 
+pub(super) fn cold_refusal(provider: Provider, params: &super::Value) -> Result<super::Value, super::RpcError> {
+    let id = super::session_id(params)?;
+    let (_, key, _) = super::send_options(provider, &params["options"])?;
+    Ok(serde_json::json!({"inputId":key,"sessionId":id,"harness":provider.name(),
+        "ok":false,"notSubmitted":true,"admission":"not_submitted",
+        "reason":super::BrowserSubmitError::BeforeSend.refusal_reason()}))
+}
+
+#[test]
+fn cold_miss_preserves_not_submitted_evidence() {
+    let result = cold_refusal(Provider::ChatGpt, &serde_json::json!({"id":"missing","options":{"inputId":"once","message":"hello"}})).unwrap();
+    assert_eq!(result["admission"], "not_submitted");
+    assert_eq!(result["notSubmitted"], true);
+    assert_eq!(result["inputId"], "once");
+}
+
 /// Legacy AHAP callers receive the same message array. The owner explicitly
 /// opts into a separate evidence envelope used only for indexing.
 pub(super) fn message_response(mut messages: super::Value, include_observation: bool) -> Result<super::Value, super::RpcError> {

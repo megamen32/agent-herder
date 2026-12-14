@@ -102,9 +102,9 @@ impl ChatGptReader {
         }
         if result["error"].is_null() && result["network"] == true && let Some(file) = gate {
             super::throttle::success(file).map_err(|_| ChatGptReadError::InvalidResponse)?;
-        } else if result["error"] == "provider" && result["status"] == 429 && let Some(file) = gate {
-            super::throttle::block(file, result["retryAfter"].as_str()).map_err(|_| ChatGptReadError::InvalidResponse)?;
-            if op == "click" && result["beforeClick"] == true {
+        } else if result["error"] == "provider" && result["status"] == 429 {
+            let stored = gate.is_none_or(|file| super::throttle::block(file, result["retryAfter"].as_str()).is_ok());
+            if super::throttle::blocked_result(op, result["beforeClick"] == true, stored)? {
                 return Ok(Value::Bool(false));
             }
         }
