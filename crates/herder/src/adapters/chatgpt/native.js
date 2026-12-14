@@ -4,13 +4,25 @@ async function chatGptNative(operation, request) {
   const origin = location.origin;
   if (origin !== 'https://chatgpt.com') return {origin, error: 'origin'};
   const options = {credentials: 'same-origin', cache: 'no-store', redirect: 'error'};
+  let limited;
   const loadSession = async () => {
     const response = await fetch('/api/auth/session', options);
+    if (response.status === 429) limited = {origin,scope:request.scope,error:'provider',status:429,
+      retryAfter:response.headers?.get?.('Retry-After')?.slice(0,128)};
     return response.ok ? response.json() : null;
   };
-  const session = await loadSession().catch(() => null);
+  const passive = ['read','list','activity'].includes(request.op);
+  const theme = passive && globalThis.document?.documentElement?.dataset;
+  const href = location.href;
+  const page = theme?.themeAccountId && theme.themeUserId && {
+    account:{id:theme.themeAccountId}, user:{id:theme.themeUserId},
+  };
+  const denied = {origin, scope:request.scope, error:'invalid'};
+  if (passive && !page && request.gateDenied) return denied;
+  let session = page || await loadSession().catch(() => null);
+  if (limited) return limited;
   const account = session?.account?.id;
-  if (typeof account !== 'string' || !account || !session.accessToken) {
+  if (typeof account !== 'string' || !account || (!page && !session.accessToken)) {
     return {origin, error: 'account'};
   }
   const encoder = new TextEncoder();
@@ -33,7 +45,35 @@ async function chatGptNative(operation, request) {
   const validId = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
   const exact = id => location.origin === origin && !location.search && !location.hash &&
     location.pathname === (id === null ? '/' : '/c/' + id);
+  let network = false;
+  const unchanged = () => location.href === href && document.documentElement.dataset.themeAccountId === account &&
+    document.documentElement.dataset.themeUserId === user;
+  // A tab owns its cache. Never retain credentials, headers, or write-path responses.
+  const slot = Symbol.for('agent-herder.chatgpt.read-cache');
+  const recent = (path, data) => {
+    if (!page || !unchanged()) return;
+    let cache = window[slot];
+    if (cache?.account !== account || cache?.user !== user || cache?.href !== href) {
+      cache = window[slot] = {account,user,href,entries:new Map()};
+    }
+    const now = performance.now();
+    for (const [key, entry] of cache.entries) if (now - entry.time >= 15000) cache.entries.delete(key);
+    if (data) {
+      if (cache.entries.size >= 4) cache.entries.delete(cache.entries.keys().next().value);
+      cache.entries.set(path, {time:now,data});
+    }
+    return cache.entries.get(path)?.data;
+  };
   const get = async path => {
+    const hit = recent(path);
+    if (hit) return hit;
+    if (passive && request.gateDenied) fail('invalid');
+    if (page && !unchanged()) fail('account');
+    if (session === page) {
+      session = await loadSession();
+      if (!session?.accessToken || session.account?.id !== account || session.user?.id !== user) fail('account');
+    }
+    network = true;
     if (location.origin !== origin) fail('origin');
     const response = await fetch(path, {...options, headers: {
       authorization: 'Bearer ' + session.accessToken, 'chatgpt-account-id': account,
@@ -43,6 +83,7 @@ async function chatGptNative(operation, request) {
     });
     const data = await response.json();
     if (location.origin !== origin) fail('origin');
+    recent(path, data);
     return data;
   };
   const identified = (id, data) => {
@@ -53,8 +94,31 @@ async function chatGptNative(operation, request) {
     if (!validId(id)) fail('invalid');
     return identified(id, await get('/backend-api/conversation/' + encodeURIComponent(id)));
   };
+  const cachedConversation = id => {
+    if (!page || !exact(id)) return;
+    const node = document.querySelector('main') || document.body;
+    if (!node) return;
+    let fiber = node[Object.keys(node).find(key => key.startsWith('__reactFiber'))];
+    for (let i = 0; fiber && i < 200; i++, fiber = fiber.return) {
+      for (const client of [fiber.memoizedProps?.client, fiber.memoizedProps?.value]) {
+        if (typeof client?.getQueryCache !== 'function') continue;
+        const row = client.getQueryCache().getAll().find(({queryKey:k}) =>
+          k?.length === 2 && k[0] === 'chatgpt-conversation' && k[1] === id);
+        const state = row?.state, data = state?.data;
+        const age = Date.now() - state?.dataUpdatedAt;
+        // A mounted conversation can stay unchanged for hours. Only use older
+        // data for display, never to advance an autopilot cursor or infer idle.
+        const mounted = request.op === 'read' && request.gateDenied && request.displayOnly && row?.isActive?.();
+        if (state?.status === 'success' && !state.isInvalidated && state.fetchStatus !== 'fetching' &&
+            age >= 0 && (age < 30000 || mounted) && data?.conversation_id === id && data.mapping?.[data.current_node]) return data;
+        return;
+      }
+    }
+  };
   const conversation = async (id, turns, legacy = false) => {
     if (!validId(id)) fail('invalid');
+    const cached = cachedConversation(id);
+    if (cached) return cached;
     try {
       return identified(id, await get('/backend-api/conversations/' + encodeURIComponent(id) +
         '?num_turns=' + turns + '&include_has_versions=true'));
@@ -64,6 +128,18 @@ async function chatGptNative(operation, request) {
     }
   };
   const list = async (offset, limit) => {
+    if (page && offset === 0 && (performance.now() < 30000 || (request.op === 'list' && request.gateDenied))) {
+      const loaders = window.__reactRouterDataRouter?.state?.loaderData;
+      const history = Object.values(loaders || {}).find(v => v?.sidebarHistory)?.sidebarHistory;
+      if (history?.accountId === account) {
+        const chats = await Promise.race([Promise.resolve(history.chats).catch(() => null),
+          new Promise(resolve => setTimeout(resolve, 50))]);
+        if (chats?.offset === 0 && Array.isArray(chats.items) &&
+            (chats.items.length >= limit || chats.total === chats.items.length)) {
+          return {items:chats.items.slice(0,limit),total:chats.total};
+        }
+      }
+    }
     const data = await get('/backend-api/conversations?offset=' + offset + '&limit=' + limit + '&order=updated');
     if (!Array.isArray(data?.items)) fail('invalid');
     return data;
@@ -188,6 +264,10 @@ async function chatGptNative(operation, request) {
       if (busy || (editor && inferIdleFromEditor)) return busy ? 'busy' : 'idle';
     }
     if (nativeActivity(detail) === 'busy') return 'busy';
+    if (page && !detail) {
+      detail = cachedConversation(id);
+      if (nativeActivity(detail) !== 'unknown') return nativeActivity(detail);
+    }
     const rows = (await list(0, 100)).items.filter(row => row?.id === id);
     if (rows.length > 1) fail('invalid');
     const listed = nativeActivity(rows[0]);
@@ -203,13 +283,16 @@ async function chatGptNative(operation, request) {
   };
   try {
     const sameAccount = async () => {
+      if (page) return unchanged();
       const observed = await loadSession();
       return observed?.account?.id === account && (!userioBound || observed.user?.id === user);
     };
     const value = await operation(request, {get, list, activity, conversation, fullConversation, newestFirst, messageText, sameAccount,
       validId, validName, validMime, publicMessage, readFailedBoundary, filesOf, fail, exact, surface, visible});
-    return {origin, scope, value};
+    if (page && !unchanged()) fail('account');
+    return {origin, scope, value, ...(network && {network:true})};
   } catch (error) {
+    if (limited) return limited;
     if (!(error instanceof ReadFailure)) throw error;
     return {origin, scope, error: error.message, status: error.status, retryAfter: error.retryAfter,
       beforeClick: error.beforeClick, blocker: error.blocker};

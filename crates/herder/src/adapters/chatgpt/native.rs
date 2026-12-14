@@ -67,7 +67,10 @@ impl ChatGptReader {
         };
         let gate = if self.cdp.is_bezbrowser() && super::throttle::needs_gate(op, !args["recovery"].is_null()) {
             let file = super::throttle::acquire(&self.cdp.identity().browser_context_id).await;
-            if file.is_none() { if op != "click" { return Err(ChatGptReadError::InvalidResponse); } args["gateDenied"] = json!(true); }
+            if file.is_none() {
+                if !matches!(op, "click" | "read" | "list" | "activity") { return Err(ChatGptReadError::InvalidResponse); }
+                args["gateDenied"] = json!(true);
+            }
             file
         } else { None };
         args["op"] = json!(op);
@@ -97,7 +100,9 @@ impl ChatGptReader {
             Some(_) => return Err(ChatGptReadError::AccountMismatch),
             None => return Err(ChatGptReadError::InvalidResponse),
         }
-        if result["error"] == "provider" && result["status"] == 429 && let Some(file) = gate {
+        if result["error"].is_null() && result["network"] == true && let Some(file) = gate {
+            super::throttle::success(file).map_err(|_| ChatGptReadError::InvalidResponse)?;
+        } else if result["error"] == "provider" && result["status"] == 429 && let Some(file) = gate {
             super::throttle::block(file, result["retryAfter"].as_str()).map_err(|_| ChatGptReadError::InvalidResponse)?;
             if op == "click" && result["beforeClick"] == true {
                 return Ok(Value::Bool(false));
@@ -146,7 +151,7 @@ impl ChatGptReader {
         &mut self,
         id: &str,
     ) -> Result<Vec<NormalizedMessage>, ChatGptReadError> {
-        Ok(self.read_conversation_snapshot(id).await?.messages)
+        Ok(self.snapshot(id, true).await?.messages)
     }
 
     pub async fn session_activity(

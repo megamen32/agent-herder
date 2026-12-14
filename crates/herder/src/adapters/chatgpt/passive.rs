@@ -223,8 +223,11 @@ pub struct ConversationSnapshot {
 }
 impl ChatGptReader {
     pub async fn read_conversation_snapshot(&mut self, id: &str) -> Result<ConversationSnapshot, ChatGptReadError> {
+        self.snapshot(id, false).await
+    }
+    pub(super) async fn snapshot(&mut self, id: &str, display_only: bool) -> Result<ConversationSnapshot, ChatGptReadError> {
         super::native::check_id(id)?;
-        let mut value = self.native("read", json!({"id": id})).await?;
+        let mut value = self.native("read", json!({"id": id, "displayOnly":display_only})).await?;
         if value["id"].as_str() != Some(id) {
             return Err(ChatGptReadError::Normalize(super::NormalizeError::ConversationMismatch));
         }

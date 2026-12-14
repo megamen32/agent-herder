@@ -36,6 +36,13 @@ fn delay(header: Option<&str>, now: u64) -> u64 {
         .max(600)
 }
 
+fn backoff(attempt: u8, entropy: u64, header: Option<&str>, time: u64) -> u64 {
+    let base = 600_u64 << attempt.min(4);
+    (base + entropy % (base / 4))
+        .min(9600)
+        .max(delay(header, time))
+}
+
 fn read_allowed(now: u64, until: u64) -> bool {
     now >= until
 }
@@ -70,6 +77,24 @@ pub(super) async fn acquire(profile: &str) -> Option<File> {
         .map(|b| format!("{b:02x}"))
         .collect();
     let path = root.join(format!(".herder-read-{key}"));
+    // Native workers have private HOME directories; autopilot runs in the HTTP process.
+    #[cfg(not(test))]
+    let path = {
+        let runtime = std::path::PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() }));
+        if runtime.is_dir() {
+            if path.try_exists().ok()? {
+                let old = std::fs::read_to_string(&path).ok()?;
+                if !read_allowed(now(), state(&old)?.0)
+                    || path.metadata().ok()?.permissions().mode() & 0o200 == 0
+                {
+                    return None;
+                }
+            }
+            runtime.join(path.file_name()?)
+        } else {
+            path
+        }
+    };
     let mut file = File::options()
         .read(true)
         .write(true)
@@ -94,8 +119,26 @@ pub(super) async fn acquire(profile: &str) -> Option<File> {
     }
     let mut text = String::new();
     file.read_to_string(&mut text).ok()?;
-    let until = deadline_value(&text)?;
+    let until = state(&text)?.0;
     read_allowed(now(), until).then_some(file)
+}
+
+fn state(text: &str) -> Option<(u64, u8)> {
+    if let Some((deadline, attempt)) = text.split_once(':') {
+        return Some((
+            deadline_value(deadline).filter(|_| deadline.len() == 20)?,
+            attempt.parse().ok()?,
+        ));
+    }
+    Some((deadline_value(text)?, 0))
+}
+
+pub(super) fn success(file: File) -> std::io::Result<()> {
+    if file.metadata()?.len() > 0 {
+        file.set_len(0)?;
+        file.sync_all()?;
+    }
+    Ok(())
 }
 
 pub(super) fn block(mut file: File, header: Option<&str>) -> std::io::Result<()> {
@@ -103,7 +146,18 @@ pub(super) fn block(mut file: File, header: Option<&str>) -> std::io::Result<()>
     // Keep a cross-process failure marker even if the disk accepts zero bytes.
     file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
     file.rewind()?;
-    file.write_all(format!("{:020}", time.saturating_add(delay(header, time))).as_bytes())?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    let (_, attempt) = state(&text).ok_or(std::io::ErrorKind::InvalidData)?;
+    let entropy = SystemTime::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .subsec_nanos();
+    let until = time.saturating_add(backoff(attempt, entropy.into(), header, time));
+    file.rewind()?;
+    write!(file, "{until:020}:{}", attempt.saturating_add(1).min(4))?;
+    let len = file.stream_position()?;
+    file.set_len(len)?;
     file.sync_all()?;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))
 }
@@ -111,6 +165,29 @@ pub(super) fn block(mut file: File, header: Option<&str>) -> std::io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exponential_delay_caps_jitters_and_respects_longer_server_windows() {
+        assert_eq!(backoff(0, 0, None, 0), 600);
+        assert_eq!(backoff(1, 0, None, 0), 1200);
+        assert!(backoff(1, 42, None, 0) > 1200);
+        assert_eq!(backoff(255, u64::MAX, None, 0), 9600);
+        assert_eq!(backoff(2, 0, Some("12000"), 0), 12000);
+    }
+
+    #[tokio::test]
+    async fn repeated_limits_persist_and_success_resets_the_counter() {
+        let file = acquire("reset").await.unwrap();
+        let mut observer = file.try_clone().unwrap();
+        block(file, None).unwrap();
+        block(observer.try_clone().unwrap(), None).unwrap();
+        observer.rewind().unwrap();
+        let mut value = String::new();
+        observer.read_to_string(&mut value).unwrap();
+        assert_eq!(state(&value).unwrap().1, 2);
+        success(observer).unwrap();
+        assert_eq!(acquire("reset").await.unwrap().metadata().unwrap().len(), 0);
+    }
 
     #[test]
     fn truncated_or_uncommitted_deadlines_never_allow_a_read() {
