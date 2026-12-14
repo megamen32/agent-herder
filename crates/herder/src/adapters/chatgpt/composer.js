@@ -246,6 +246,7 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     };
     if (!unchanged(true)) return false;
     const account = await sameAccount();
+    if (!account && request.op === 'clearDraft' && unchanged(true)) return 'account_unverified';
     if (!unchanged(account)) return false;
     editor.focus();
     if (!unchanged(account, document.activeElement === editor)) return false;

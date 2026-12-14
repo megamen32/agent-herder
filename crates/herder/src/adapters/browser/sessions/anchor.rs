@@ -69,8 +69,8 @@ impl Sessions {
         submitted: Result<(String, String), BrowserSubmitError>,
     ) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Refused, Unknown};
-        let cleared = armed && matches!(submitted, Err(BeforeSend | Refused(_))) && self.anchor.clear_home_draft(text).await;
-        match outcome(submitted, armed, cleared) {
+        let retained = armed && matches!(submitted, Err(BeforeSend | Refused(_))) && super::reservation::cleanup_or_owned(&mut self.anchor, key, text).await;
+        match outcome(submitted, armed, retained) {
             Outcome::Bind(remote, message) => {
                 self.anchor_slot = Slot::Reader;
                 self.drafts.bind(key, &remote, &message, self.anchor.target()).map_err(|_| Unknown)?;
@@ -150,6 +150,8 @@ mod tests {
     #[test]
     fn only_a_clean_refusal_can_reuse_an_armed_slot() {
         use BrowserSubmitError::{BeforeSend, Unknown};
+        assert!(super::super::reservation::retain(false, true));
+        assert!(!super::super::reservation::retain(false, false));
         for (armed, cleared, discard) in [(false, false, false), (true, false, true), (true, true, false)] {
             assert_eq!(outcome(Err(BeforeSend), armed, cleared), Outcome::Reset(BeforeSend, discard));
             assert_eq!(outcome(Err(Unknown), armed, cleared), Outcome::Uncertain);

@@ -1,6 +1,16 @@
 use super::*;
 use super::super::tab_open;
 
+pub(super) fn retain(cleared: bool, owned: bool) -> bool {
+    cleared || owned
+}
+
+pub(super) async fn cleanup_or_owned(page: &mut Page, key: &str, text: &str) -> bool {
+    let Page::ChatGpt(chat) = page else { return false };
+    let Ok(result) = chat.clear_home_draft(text).await else { return false };
+    retain(result == true, result == "account_unverified" && marker(page, key, false).await)
+}
+
 // Chrome keeps sessionStorage per tab. A recycled tab number alone is never ownership.
 async fn marker(page: &mut Page, key: &str, write: bool) -> bool {
     let value = json!(key);

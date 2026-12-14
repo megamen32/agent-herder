@@ -1083,7 +1083,7 @@ impl Sessions {
         files: &[BrowserAttachment],
     ) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Unknown};
-        // A reserved draft stays uncertain across a crash or a missing receipt.
+        let _home = (config.provider == Provider::ChatGpt).then(|| self.drafts.home_lease()).transpose().map_err(|_| BeforeSend)?;
         self.drafts.begin(key).map_err(|_| Unknown)?;
         let use_anchor = self.anchor_slot.matches(key);
         let reserved = if use_anchor { Ok(None) } else if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
@@ -1186,7 +1186,7 @@ impl Sessions {
             }
             Err(error @ (BeforeSend | BrowserSubmitError::Refused(_))) => {
                 if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
-                    if !armed.get() || fresh.clear_home_draft(text).await { self.reserved.insert(key.to_owned(), fresh); }
+                    if !armed.get() || reservation::cleanup_or_owned(&mut fresh, key, text).await { self.reserved.insert(key.to_owned(), fresh); }
                     else { reservation::invalidate(config, key)?; fresh.close_created().await; }
                 } else { fresh.close_created().await; }
                 self.drafts.reset(key).map_err(|_| Unknown)?;
