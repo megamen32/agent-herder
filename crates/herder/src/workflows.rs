@@ -33,7 +33,7 @@ use std::{
 
 mod deepseek;
 mod remote_opencode;
-pub mod native_exec; mod guest; pub use guest::run_step; use guest::run_step_interruptible; #[cfg(test)] use guest::run_step_with_ask_keys; #[cfg(test)] use guest::PRELUDE; mod state; mod state_store; use state::apply_state_write; mod graph; pub use graph::definition_graph; mod blocks; mod block_store; pub use block_store::BlockRepository; pub use blocks::{compose_source, github_wait_ci, resource_wait, bezbrowser_wait_inbox}; use blocks::{validate_fragment, block_declaration}; mod facade; mod compiler; pub use compiler::{validate_source, compile_workflow}; use facade::FACADE_DTS; #[cfg(test)] use compiler::{typescript_module, TYPESCRIPT_DRIVER};
+pub mod native_exec; mod guest; pub use guest::run_step; use guest::run_step_interruptible; #[cfg(test)] use guest::run_step_with_ask_keys; #[cfg(test)] use guest::PRELUDE; mod provider_error; mod retry; mod timers; use provider_error::{AskError, classify, session_is_gone, quota_reset_ms, has_status}; use retry::retry_at; use timers::timer_deadlines; mod state; mod state_store; use state::apply_state_write; mod graph; pub use graph::definition_graph; mod blocks; mod block_store; pub use block_store::BlockRepository; pub use blocks::{compose_source, github_wait_ci, resource_wait, bezbrowser_wait_inbox}; use blocks::{validate_fragment, block_declaration}; mod facade; mod compiler; pub use compiler::{validate_source, compile_workflow}; use facade::FACADE_DTS; #[cfg(test)] use compiler::{typescript_module, TYPESCRIPT_DRIVER};
 pub mod native_policy; mod definition; mod builtins; mod trigger_bridge; pub use definition::{WorkflowDefinition, WorkflowRevision, WorkflowAutomation, BlockDefinition}; use definition::validate_definition; use builtins::{BUILTIN_PREFIX, builtin_workflows}; use trigger_bridge::{source_export_object, workflow_triggers_from_source};
 #[cfg(test)]
 use crate::auth::identity::Caller;
@@ -2198,200 +2198,6 @@ fn delivery_requires_receipt(result: &CallToolResult) -> bool {
             .is_some_and(|content| !content["_herder_delivery_task"].is_null())
 }
 
-const RETRY_CAP_MS: u64 = 300_000;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AskError {
-    Transient,
-    Quota,
-    Permanent,
-}
-
-fn has_status(error: &str, status: &str) -> bool {
-    error
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|part| part == status)
-}
-
-fn session_is_gone(error: &str) -> bool {
-    let error = error.to_ascii_lowercase();
-    [
-        "thread not found",
-        "thread is archived",
-        "thread archived",
-        "session not found",
-    ]
-    .iter()
-    .any(|marker| error.contains(marker))
-}
-
-fn classify(error: &str) -> AskError {
-    let error = error.to_ascii_lowercase();
-    let contains = |markers: &[&str]| markers.iter().any(|marker| error.contains(marker));
-    if error.starts_with("code: model_catalog_unavailable") {
-        AskError::Transient
-    } else if error.starts_with("code: unsupported_model") {
-        AskError::Permanent
-    } else if error.trim() == "quota"
-        || contains(&[
-            "quota exhausted",
-            "quota_exhausted",
-            "insufficient_quota",
-            "usage limit",
-            "usage_limit",
-            "usagelimit",
-            "plan window",
-        ])
-    {
-        AskError::Quota
-    } else if contains(&[
-        "invalid_request",
-        "invalid request",
-        "empty prompt",
-        "unauthorized",
-        "forbidden",
-        "auth refused",
-        "authentication",
-        "model not found",
-        "model_not_found",
-        "schema_mismatch",
-        "schema of the request",
-        "request schema",
-        "wall clock",
-    ]) || has_status(&error, "401")
-        || has_status(&error, "403")
-    {
-        AskError::Permanent
-    } else if session_is_gone(&error)
-        || contains(&[
-            "rate limit",
-            "rate_limit",
-            "overload",
-            "at capacity",
-            "network",
-            "connection reset",
-            "connection refused",
-            "connection closed",
-            "broken pipe",
-            "unexpected eof",
-            "timed out",
-            "timeout",
-            "model_capacity",
-            "provider_unreachable",
-            "codex turn reported an error",
-            "thread not found",
-            "thread is archived",
-            "child session reported failed",
-            "child session reported error",
-            "child session reported systemerror",
-        ])
-        || has_status(&error, "429")
-        || error
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter_map(|part| part.parse::<u16>().ok())
-            .any(|code| (500..600).contains(&code))
-    {
-        AskError::Transient
-    } else {
-        AskError::Permanent
-    }
-}
-
-fn quota_reset_ms(error: &str) -> Option<u64> {
-    fn reset(value: &Value) -> Option<u64> {
-        match value {
-            Value::Object(fields) => {
-                for key in [
-                    "reset_at",
-                    "resetAt",
-                    "resets_at",
-                    "resetsAt",
-                    "reset_at_ms",
-                    "resetAtMs",
-                ] {
-                    if let Some(value) = fields.get(key) {
-                        let time = value.as_u64().or_else(|| value.as_str()?.parse().ok());
-                        if let Some(time) = time {
-                            return Some(
-                                if !key.ends_with("Ms")
-                                    && !key.ends_with("_ms")
-                                    && time < 100_000_000_000
-                                {
-                                    time.saturating_mul(1000)
-                                } else {
-                                    time
-                                },
-                            );
-                        }
-                        if let Some(time) = value
-                            .as_str()
-                            .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
-                        {
-                            return time.timestamp_millis().try_into().ok();
-                        }
-                    }
-                }
-                fields.values().find_map(reset)
-            }
-            Value::Array(values) => values.iter().find_map(reset),
-            _ => None,
-        }
-    }
-    error
-        .find('{')
-        .and_then(|start| serde_json::from_str(&error[start..]).ok())
-        .as_ref()
-        .and_then(reset)
-        .or_else(|| {
-            let (_, after) = error.split_once("reset")?;
-            after.split_whitespace().find_map(|part| {
-                let timestamp =
-                    part.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | '"' | '\''));
-                chrono::DateTime::parse_from_rfc3339(timestamp)
-                    .ok()?
-                    .timestamp_millis()
-                    .try_into()
-                    .ok()
-            })
-        })
-}
-
-fn retry_at(
-    call: &PendingCall,
-    class: AskError,
-    error: &str,
-    now: u64,
-    entropy: &str,
-) -> Option<u64> {
-    let attempt = call.args["attempt"].as_u64().unwrap_or(1);
-    match class {
-        AskError::Quota if call.args["has_fallback"] != true => Some(
-            quota_reset_ms(error)
-                .filter(|time| *time > now)
-                .unwrap_or_else(|| now.saturating_add(RETRY_CAP_MS)),
-        ),
-        AskError::Transient
-            if call.args["retries"]
-                .as_u64()
-                .is_none_or(|cap| attempt <= cap) =>
-        {
-            let base = call.args["backoff_ms"].as_u64().unwrap_or(10_000);
-            let ceiling = base
-                .saturating_mul(1 << attempt.saturating_sub(1).min(30))
-                .min(RETRY_CAP_MS);
-            let random = u64::from_str_radix(
-                &digest(format!("{entropy}:{}:{now}", call.key).as_bytes())[..16],
-                16,
-            )
-            .unwrap_or(0);
-            // Each recorded failure chooses once. The durable deadline is replayed with the journal.
-            let jitter = random % (ceiling + 1);
-            Some(now.saturating_add(jitter))
-        }
-        _ => None,
-    }
-}
-
 type SlotKey = (String, String);
 
 #[derive(Default)]
@@ -2617,22 +2423,6 @@ pub(crate) fn workflow_job_access_allowed(
         && (!native_enabled || instance_matches)
 }
 
-fn timer_deadlines(pending: &[PendingCall], previous: Option<&Value>, due_at: Option<u64>, now: u64) -> BTreeMap<String, u64> {
-    let timers: Vec<_> = pending.iter().filter(|call| call.kind == "sleep"
-        || (call.kind == "wait" && call.args["kind"] == "timer")).collect();
-    timers.iter().map(|call| {
-        let saved = previous.and_then(|previous| {
-            previous["timer_deadlines"][&call.key].as_u64().or_else(|| {
-                previous["pending"].as_array()
-                    .filter(|calls| calls.iter().any(|saved| saved["key"] == call.key && saved["kind"] == call.kind))
-                    .and_then(|_| previous["due_at"].as_u64())
-            })
-        });
-        let delay = if call.kind == "sleep" { call.args["value"].as_u64() } else { call.args["delayMs"].as_u64() }.unwrap_or(0);
-        let initial = if timers.len() == 1 { due_at } else { None }.unwrap_or_else(|| now.saturating_add(delay));
-        (call.key.clone(), saved.unwrap_or(initial))
-    }).collect()
-}
 
 pub struct WorkflowHost {
     pub identity: ConnectionIdentity,
@@ -4057,8 +3847,11 @@ impl WorkflowApplication {
     }
 
     fn tick_cron_automations(&self) {
+        self.tick_cron_automations_at(unix_ms());
+    }
+    fn tick_cron_automations_at(&self, now: u64) {
         if self.host.is_none() { return; }
-        let due = match self.workflows.claim_due_cron(unix_ms()) {
+        let due = match self.workflows.claim_due_cron(now) {
             Ok(due) => due,
             Err(_) => return,
         };
@@ -10559,48 +10352,7 @@ mod tests {
         assert_eq!(replay.unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 
-    #[tokio::test]
-    async fn cron_restart_recovers_admission_before_ack_after_definition_edit() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = directory.path().join("owner.db");
-        let app = WorkflowApplication::open(&database).unwrap();
-        let source = "export const on = {cron: '* * * * *'}; async function main() { return 42; }";
-        let definition = app.workflows.save_source("sample", source, Some(0)).unwrap();
-        let due = unix_ms();
-        let mut file = app.workflows.read().unwrap();
-        file.automations[0].next_fire_at_ms = Some(due);
-        app.workflows.write(&file).unwrap();
-        let occurrence = app.workflows.claim_due_cron(due).unwrap().remove(0);
-        app.workflows.admit_cron(&occurrence, &app.jobs, |_| None).unwrap();
-        drop(app);
-        let app = WorkflowApplication::open(&database).unwrap();
-        assert_eq!(app.workflows.claim_due_cron(due).unwrap().len(), 1);
-        assert!(app.jobs.list().unwrap().is_empty());
-
-        // Persist only the job, as if the process exited before spawn and cron acknowledgement.
-        let event = occurrence.event();
-        let request_key = format!("sample:{}", digest(event.to_string().as_bytes()));
-        let run = app.jobs.admit("workflow", request_key, None, Some(json!({
-            "workflow": "sample", "args": event, "source": compile_workflow(source).unwrap(),
-            "definition_revision": definition.revision,
-            "cron_automation_revision": occurrence.automation_revision,
-        })), |_| false).unwrap().0;
-        app.record(&run.id, JobState::Completed, None, Some(json!(42)), json!({"args": event}));
-        drop(app);
-
-        let reopened = hosted(directory.path(), Arc::new(FakeChild(Arc::new(AtomicUsize::new(0)))));
-        reopened.workflows.save_source("sample", &source.replace("42", "99"), Some(definition.revision)).unwrap();
-        reopened.tick();
-        reopened.tick();
-        let automation = reopened.workflows.list_automations(Some("sample")).unwrap().remove(0);
-        assert_eq!(automation.last_fired_at_ms, Some(due));
-        assert_eq!(automation.last_run_id.as_deref(), Some(run.id.as_str()));
-        assert_eq!(reopened.jobs.list().unwrap().len(), 1);
-        assert_eq!(terminal(&reopened, &run.id).await.result, Some(json!(42)));
-        let manual = reopened.admit_workflow_run("sample".into(), source.into(), event, None, None, None).unwrap();
-        assert_ne!(manual.id, run.id);
-        assert_eq!(terminal(&reopened, &manual.id).await.result, Some(json!(42)));
-    }
+    include!("workflows/tests/cron_restart.rs");
 
     #[test]
     fn cron_explicit_triggers_survive_source_edits_and_restart() {

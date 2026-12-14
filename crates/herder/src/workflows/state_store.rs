@@ -1,8 +1,26 @@
 use super::*;
+use super::state::StateWritePlan;
+
+pub(super) fn apply_write_plan(file: &mut WorkflowFile, plan: StateWritePlan) -> (WorkflowStateView, bool) {
+    match plan {
+        StateWritePlan::Replay(view) => (view, false),
+        StateWritePlan::Write { index, entry, identity, receipt } => {
+            let view = entry.view();
+            file.state_revisions.insert(identity, entry.revision);
+            if let Some(index) = index { file.state[index] = entry; } else { file.state.push(entry); }
+            if let Some((receipt, fingerprint)) = receipt {
+                file.state_receipt_fingerprints.insert(receipt.clone(), fingerprint);
+                file.state_receipts.insert(receipt, view.clone());
+            }
+            (view, true)
+        }
+    }
+}
 
 impl WorkflowRepository {
     pub(super) fn apply_state_write(file: &mut WorkflowFile, workflow: &str, key: &str, value: Value, secret: bool, metadata: Option<Value>, expected_revision: Option<u64>, last_writer_run: Option<&str>, writer_key: &str, definition_revision: Option<u64>, record_receipt: bool) -> io::Result<(WorkflowStateView, bool)> {
-        apply_state_write(file, workflow, key, value, secret, metadata, expected_revision, last_writer_run, writer_key, definition_revision, record_receipt, unix_ms())
+        let plan = apply_state_write(file, workflow, key, value, secret, metadata, expected_revision, last_writer_run, writer_key, definition_revision, record_receipt, unix_ms())?;
+        Ok(apply_write_plan(file, plan))
     }
     pub fn list_state(&self, workflow: &str) -> io::Result<Vec<WorkflowStateView>> {
         self.list_state_for_revision(workflow, None)
@@ -42,8 +60,9 @@ impl WorkflowRepository {
         let _guard = self.lock.lock().map_err(lock_error)?;
         let _file_guard = self.lock_file()?;
         let mut file = self.read()?;
-        let (state, changed) = apply_state_write(&mut file, workflow, key, value, secret, metadata,
+        let plan = apply_state_write(&file, workflow, key, value, secret, metadata,
             expected_revision, last_writer_run, writer_key, definition_revision, record_receipt, unix_ms())?;
+        let (state, changed) = apply_write_plan(&mut file, plan);
         if changed { self.write(&file)?; }
         Ok(state)
     }
@@ -61,10 +80,11 @@ impl WorkflowRepository {
         let mut captured = Vec::with_capacity(cookies.len());
         let mut changed = false;
         for (index, (name, value)) in cookies {
-            let (state, written) = apply_state_write(&mut file, workflow,
+            let plan = apply_state_write(&file, workflow,
                 &format!("__http_cookie/{run_id}/{call_key}/{index}"), json!(value), true,
                 Some(json!({"kind":"http_cookie","httpOrigin":origin,"definitionRevision":revision})),
                 None, Some(run_id), &format!("{run_id}:{call_key}:cookie:{index}"), revision, true, unix_ms())?;
+            let (state, written) = apply_write_plan(&mut file, plan);
             captured.push((name, state.secret_ref));
             changed |= written;
         }
