@@ -7,9 +7,13 @@ pub(super) struct TabMemory {
 }
 
 fn update_entries(mut entries: BTreeMap<String, u64>, route: &str, tab: u64) -> BTreeMap<String, u64> {
+    if let Some((prefix, answer)) = route.rsplit_once(':').filter(|(p, _)| p.starts_with("idle:")) {
+        entries.retain(|key, _| !key.starts_with(&format!("{prefix}:")));
+        if answer.is_empty() { return entries; }
+    }
     entries.insert(route.to_owned(), tab);
     while entries.len() > 512 {
-        let victim = entries.keys().find(|key| key.as_str() != route && key.as_str() != "anchor").cloned();
+        let victim = entries.keys().find(|key| key.as_str() != route && key.as_str() != "anchor" && !key.starts_with("evicted:")).cloned();
         if let Some(victim) = victim { entries.remove(&victim); } else { break; }
     }
     entries
@@ -39,14 +43,18 @@ impl TabMemory {
         serde_json::from_slice(&bytes).map_err(io::Error::other)
     }
 
-    pub(super) fn remembered_tab(&self, route: &str) -> io::Result<Option<u64>> {
+    pub(super) fn snapshot(&self) -> io::Result<BTreeMap<String, u64>> {
         let guard = match self.directory(false) {
             Ok(guard) => guard,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
             Err(error) => return Err(error),
         };
         guard.lock_shared()?;
-        Ok(self.read()?.get(route).copied())
+        self.read()
+    }
+
+    pub(super) fn remembered_tab(&self, route: &str) -> io::Result<Option<u64>> {
+        Ok(self.snapshot()?.get(route).copied())
     }
 
     pub(super) fn remember_tab(&self, route: &str, tab: u64) -> io::Result<()> {
@@ -77,6 +85,20 @@ impl TabMemory {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn routing_churn_preserves_pending_evictions() {
+        let mut map=super::update_entries(Default::default(),"evicted:chat",7);
+        for i in 0..520 { map=super::update_entries(map,&format!("route:{i}"),i); }
+        assert_eq!(map.get("evicted:chat"),Some(&7));
+    }
+    #[test]
+    fn completed_turn_replaces_previous_answer_and_send_revokes_eligibility() {
+        let map = super::update_entries(Default::default(), "idle:chat:answer1", 10);
+        let map = super::update_entries(map, "idle:chat:answer2", 30);
+        assert!(!map.contains_key("idle:chat:answer1"));
+        let map = super::update_entries(map, "idle:chat:", 0);
+        assert!(map.is_empty());
+    }
     use super::*;
 
     #[test]

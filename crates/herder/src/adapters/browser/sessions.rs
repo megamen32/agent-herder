@@ -1,5 +1,6 @@
 mod archive;
 mod anchor;
+pub(super) mod completed;
 mod normalize;
 mod reservation;
 #[cfg(test)]
@@ -432,6 +433,7 @@ impl Sessions {
     }
 
     pub(super) async fn create(&mut self, config: &Config, title: &str) -> Result<Value, RpcError> {
+        self.drain_completed_hint().await;
         self.verify_create_anchor(config).await?;
         let draft = self.reserve_draft(config, title).await?;
         Ok(session(
@@ -625,11 +627,11 @@ impl Sessions {
         limit: usize,
     ) -> Result<Value, RpcError> {
         match config.provider.parse_id(id)? {
-            SessionId::Remote(remote) => self.messages_for_remote(remote, id, limit).await,
+            SessionId::Remote(remote) => self.messages_for_remote(config, remote, id, limit).await,
             SessionId::Draft(key) => {
                 let draft = self.drafts.get(&key).map_err(stored_error)?;
                 if let Some(remote) = &draft.remote_id {
-                    return self.messages_for_remote(remote, id, limit).await;
+                    return self.messages_for_remote(config, remote, id, limit).await;
                 }
                 self.anchor.verify_scope(config).await?;
                 match draft.state {
@@ -637,23 +639,6 @@ impl Sessions {
                     _ => Err(RpcError::Unavailable),
                 }
             }
-        }
-    }
-
-    async fn messages_for_remote(
-        &mut self,
-        remote: &str,
-        session: &str,
-        limit: usize,
-    ) -> Result<Value, RpcError> {
-        if writer_owns_route(
-            self.writer.as_ref().map(|(route, _)| route.as_str()),
-            remote,
-        ) {
-            let (_, page) = self.writer.as_mut().ok_or(RpcError::Unavailable)?;
-            page.messages(remote, session, limit).await
-        } else {
-            self.anchor.messages(remote, session, limit).await
         }
     }
 
@@ -1050,9 +1035,15 @@ impl Sessions {
         }
         let page = match page {
             Some(page) => page,
+            None if config.bezbrowser.is_some() && config.provider == Provider::ChatGpt => {
+                match completed::reopen(config, &self.drafts, remote).await? {
+                    Some(page) => page,
+                    None => super::tab_open::open(config, super::tab_choice::Intent::Conversation(remote)).await?,
+                }
+            }
             None => {
-                let mut fresh = if matches!(config.provider, Provider::ChatGpt) && config.bezbrowser.is_some() { super::tab_open::open(config, super::tab_choice::Intent::Conversation(remote)).await? } else { Page::create(config).await? };
-                if !(matches!(config.provider, Provider::ChatGpt) && config.bezbrowser.is_some()) && let Err(error) = fresh.open_conversation(remote).await {
+                let mut fresh = Page::create(config).await?;
+                if let Err(error) = fresh.open_conversation(remote).await {
                     fresh.close_created().await;
                     return Err(error);
                 }
@@ -1256,6 +1247,7 @@ impl Sessions {
             .writer_for(config, remote, target)
             .await
             .map_err(|_| BeforeSend)?;
+        completed::invalidate(config, remote).map_err(|_| BeforeSend)?;
         let (confirmed, message) = writer
             .submit(Some(remote), text, files, recovery, input)
             .await?;

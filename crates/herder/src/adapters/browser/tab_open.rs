@@ -75,7 +75,12 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool) -> Res
         page.connection().mark_reusable();
         return Ok(page);
     }
-    if choice == TabChoice::Create && !below_limit(tabs) { return Err(RpcError::TabLimit); }
+    if choice == TabChoice::Create && !below_limit(tabs) {
+        super::sessions::completed::make_room(config, &facts, &memory).await?;
+        let current = call_mcp(mcp.clone(), "browser_tabs", json!({"action":"list", "browserId":browser})).await.map_err(|_| RpcError::Unavailable)?;
+        if current["browserId"].as_str().is_some_and(|id| id != browser) { return Err(RpcError::Identity); }
+        if !below_limit(current["tabs"].as_array().ok_or(RpcError::Unavailable)?) { return Err(RpcError::TabLimit); }
+    }
     let target = match choice { TabChoice::Exact(id) | TabChoice::Claim(id) => Some(format!("bezbrowser-tab-{id}")), TabChoice::Create => None, TabChoice::Reject => return Err(RpcError::Identity) };
     let expected = match &choice { TabChoice::Exact(id) | TabChoice::Claim(id) => { let tab = tabs.iter().find(|tab| tab["tabId"].as_u64().or_else(|| tab["id"].as_u64()) == Some(*id)).ok_or(RpcError::Unavailable)?; Some(json!({"windowId":tab["windowId"].as_u64().ok_or(RpcError::Unavailable)?,"routeKey":route_key})) }, _ => None };
     let expected_window = expected.as_ref().and_then(|v| v["windowId"].as_u64());

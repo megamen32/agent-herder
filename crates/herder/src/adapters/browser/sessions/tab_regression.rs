@@ -97,6 +97,48 @@ impl BrowserMcp for Browser {
 }
 
 #[tokio::test]
+async fn full_profile_closes_only_oldest_read_owned_answer_before_create() {
+    struct Full(Arc<Browser>,String);
+    impl BrowserMcp for Full {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            if args["params"]["expression"].as_str().is_some_and(|s|s.contains("data-chatgpt-selection-message-id")) {
+                return Ok(json!({"result":{"value":{"marker":self.1,"href":"https://chatgpt.com/c/c0010000-0000-4000-8000-000000000007","role":"assistant","id":"answer","editors":[0],"files":0,"busy":self.0.1.load(Ordering::SeqCst),"user":false}}}));
+            }
+            if tool == "browser_tabs" && args["action"] == "list" {
+                let tabs: Vec<_> = (1..=8).filter(|id| *id != 7 || self.0.3.load(Ordering::SeqCst)==0)
+                    .map(|id| json!({"tabId":id,"windowId":1,"url":format!("https://chatgpt.com/c/c0010000-0000-4000-8000-00000000000{id}")})).collect();
+                return Ok(json!({"tabs":tabs,"leases":[]}));
+            }
+            if tool == "browser_tabs" && args["action"] == "close" {assert_eq!(args["tabId"],7);}
+            if tool == "browser_tabs" && args["action"] == "create" {assert_eq!(self.0.3.load(Ordering::SeqCst),1);}
+            self.0.call(tool,args)
+        }
+    }
+    let home=tempfile::tempdir().unwrap();
+    let browser=Arc::new(Browser::default());
+    let mut config=config(home.path(),browser.clone());
+    let store=Sessions::store(&config);
+    let memory=super::super::tab_open::memory(&config).unwrap();
+    for (id,read_at) in [(6,30),(7,10)] {
+        let draft=store.create("fixture").unwrap();
+        store.begin(&draft.id).unwrap();
+        let remote=format!("c0010000-0000-4000-8000-00000000000{id}");
+        config.bezbrowser=Some(Arc::new(Full(browser.clone(),draft.id.clone())));
+        store.bind(&draft.id,&remote,"input",&format!("bezbrowser-tab-{id}")).unwrap();
+        memory.remember_tab(&draft.id,id).unwrap();
+        memory.remember_tab(&format!("idle:{remote}:answer"),read_at).unwrap();
+    }
+    browser.1.store(true,Ordering::SeqCst);
+    assert!(matches!(super::super::tab_open::open(&config,super::super::tab_choice::Intent::Fresh).await,Err(RpcError::TabLimit)));
+    assert_eq!(browser.3.load(Ordering::SeqCst),0);
+    browser.1.store(false,Ordering::SeqCst);
+    let page=super::super::tab_open::open(&config,super::super::tab_choice::Intent::Fresh).await.unwrap();
+    assert_eq!(memory.remembered_tab("evicted:c0010000-0000-4000-8000-000000000007").unwrap(),Some(7));
+    assert_eq!(browser.3.load(Ordering::SeqCst),1);
+    page.release().await;
+}
+
+#[tokio::test]
 async fn repeated_drafts_evict_reserved_tabs_before_opening_more() {
     struct Limited(Arc<Browser>);
     impl BrowserMcp for Limited {
