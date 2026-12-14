@@ -18,10 +18,10 @@ pub(super) enum RpcError {
     Identity,
     Missing,
     Unavailable,
+    TabLimit,
     TooLarge,
     Parse,
 }
-
 impl RpcError {
     fn frame(self, id: &Value) -> Value {
         let (code, message) = match self {
@@ -32,12 +32,12 @@ impl RpcError {
             Self::Identity => (-32000, "provider, account or target identity mismatch"),
             Self::Missing => (-32000, "browser session not found"),
             Self::Unavailable => (-32000, "scoped browser operation unavailable"),
+            Self::TabLimit => return json!({"jsonrpc":"2.0","id":id,"error":crate::adapters::ahap::tab_limit::error()}),
             Self::TooLarge => (-32001, "AHAP frame exceeds 4 MiB"),
         };
         json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
     }
 }
-
 fn capabilities(config: &Config) -> Value {
     let provider = config.provider;
     let transport = if config.extension.is_some() {

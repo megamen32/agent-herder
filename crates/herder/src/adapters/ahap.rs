@@ -2,6 +2,7 @@
 //! Mutations are never retried: a write, timeout or disconnect can leave an
 //! unknown outcome. Transport errors are not evidence of native non-admission.
 mod shutdown;
+pub(crate) mod tab_limit;
 use crate::{domain::adapter::BrowserSendDiagnostic, error::browser_send_diagnostic};
 use serde_json::{Value, json};
 use std::{
@@ -26,8 +27,7 @@ pub enum AhapError {
     OutcomeUnknown,
     Remote,
     BrowserSendUnconfirmed(BrowserSendDiagnostic),
-    /// Exact Codex createSession quota guard receipt before native thread/start.
-    /// Carries no remote diagnostic text and grants no replay authority.
+    ChatGptTabLimit,
     CodexCreateQuotaNotSubmitted,
     CodexInvalidCreateOptions,
     Protocol,
@@ -317,9 +317,9 @@ fn rpc(
                 return Err(protocol_failure(s, method));
             }
             return Err(
-                if object.len() == 3
-                    && codex_create_quota_not_submitted(harness, method, &object["error"])
-                {
+                if tab_limit::rejected(harness, method, object) {
+                    AhapError::ChatGptTabLimit
+                } else if object.len() == 3 && codex_create_quota_not_submitted(harness, method, &object["error"]) {
                     AhapError::CodexCreateQuotaNotSubmitted
                 } else if harness == "codex"
                     && method == "createSessionWithOptions"
