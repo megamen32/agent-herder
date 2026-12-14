@@ -3,7 +3,7 @@
 #[path = "zcode/recovery.rs"]
 mod admission_readback;
 mod browser_interrupt;
-
+mod chatgpt_callback;
 use crate::{
     adapters::{
         ahap::{AhapClient, AhapError},
@@ -585,11 +585,12 @@ impl crate::application::scoped_stop::wait_automation::NativeTurnReader for Ahap
         if !self.matches(target) || !valid_native_id(turn_id) {
             return Ok(None);
         }
+        if self.policy.harness == "chatgpt" {
+            return chatgpt_callback::read(self, &target.native_session_id, turn_id);
+        }
         let session = self.raw_call("getSession", json!({"id":target.native_session_id}))?;
-        Ok(
-            exact_native_turn(&session, &target.native_session_id, &self.policy.harness)
-                .filter(|t| t.turn_id == turn_id),
-        )
+        Ok(exact_native_turn(&session, &target.native_session_id, &self.policy.harness)
+            .filter(|t| t.turn_id == turn_id))
     }
 }
 fn exact_native_session(session: &Value, session_id: &str, harness: &str) -> bool {
@@ -1427,6 +1428,7 @@ mod tests {
     fn setup(mode: &str) -> (Temp, AhapOpenCode) {
         setup_with_policy(mode, "opencode", SendMode::Start, "sesABC").unwrap()
     }
+    include!("ahap_opencode/chatgpt_callback_test.rs");
     fn setup_with_policy(
         mode: &str,
         harness: &str,
@@ -1486,6 +1488,7 @@ for line in sys.stdin:
   v=[{'id':native_id,'role':'user','text':'hi','inputId':'key'}]
   if os.environ['MODE']=='recovery' or os.environ['MODE']=='zcode_eof' and os.path.exists(os.environ['TRACE']+'.wire'):v=[{'id':native_id,'nativeMessageId':native_id,'role':'user','sourceCommandId':'queue_agent-herder:auto:key','sessionId':session}]
   if os.environ['MODE']=='duplicate':v.append({'id':native_id,'role':'assistant','text':'ambiguous'})
+  if os.environ['MODE']=='callback' and p.get('includeIndexObservation') and p['id']==session:v=json.load(open('history'))
   if automatic:v=[{'id':native_id,'nativeMessageId':native_id,'role':'system','nativeInputType':'synthetic','inputId':'key','sessionId':session}]
  else:raise Exception(m)
  if m=='initialize' and os.environ['MODE']=='owner-options':v['capabilities']['methods'].append('createSessionWithOptions')
@@ -1507,10 +1510,7 @@ for line in sys.stdin:
             args: vec![script.to_string_lossy().into_owned()],
             cwd: dir.clone(),
             env: vec![
-                (
-                    "TRACE".into(),
-                    dir.join("trace").to_string_lossy().into_owned(),
-                ),
+                ("TRACE".into(), dir.join("trace").to_string_lossy().into_owned()),
                 ("MODE".into(), mode.into()),
                 ("SESSION_ID".into(), session_id.into()),
                 (
