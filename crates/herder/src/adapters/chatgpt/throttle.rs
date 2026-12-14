@@ -62,6 +62,38 @@ fn now() -> u64 {
         .as_secs()
 }
 
+#[cfg(not(test))]
+fn shared_root() -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let uid = unsafe { libc::geteuid() };
+    let runtime = std::path::PathBuf::from(format!("/run/user/{uid}"));
+    if runtime.try_exists().ok()? {
+        return Some(runtime);
+    }
+    // macOS and headless workers can lack a runtime directory. HOME is per worker.
+    let mut entry = std::mem::MaybeUninit::uninit();
+    let mut buffer = [0u8; 16384];
+    let mut result = std::ptr::null_mut();
+    // SAFETY: getpwuid_r writes into our buffers. Copy pw_dir before they expire.
+    let bytes = unsafe {
+        if libc::getpwuid_r(
+            uid,
+            entry.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        ) != 0
+            || result.is_null()
+            || (*result).pw_dir.is_null()
+        {
+            return None;
+        }
+        std::ffi::CStr::from_ptr((*result).pw_dir).to_bytes()
+    };
+    let home = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
+    home.is_absolute().then_some(home)
+}
+
 // AHAP workers are separate processes. Keep the lock across the provider call.
 pub(super) async fn acquire(profile: &str) -> Option<File> {
     #[cfg(test)]
@@ -80,20 +112,16 @@ pub(super) async fn acquire(profile: &str) -> Option<File> {
     // Native workers have private HOME directories; autopilot runs in the HTTP process.
     #[cfg(not(test))]
     let path = {
-        let runtime = std::path::PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() }));
-        if runtime.is_dir() {
-            if path.try_exists().ok()? {
-                let old = std::fs::read_to_string(&path).ok()?;
-                if !read_allowed(now(), state(&old)?.0)
-                    || path.metadata().ok()?.permissions().mode() & 0o200 == 0
-                {
-                    return None;
-                }
+        let shared = shared_root()?.join(path.file_name()?);
+        if shared != path && path.try_exists().ok()? {
+            let old = std::fs::read_to_string(&path).ok()?;
+            if !read_allowed(now(), state(&old)?.0)
+                || path.metadata().ok()?.permissions().mode() & 0o200 == 0
+            {
+                return None;
             }
-            runtime.join(path.file_name()?)
-        } else {
-            path
         }
+        shared
     };
     let mut file = File::options()
         .read(true)
@@ -125,6 +153,9 @@ pub(super) async fn acquire(profile: &str) -> Option<File> {
 
 fn state(text: &str) -> Option<(u64, u8)> {
     if let Some((deadline, attempt)) = text.split_once(':') {
+        if !matches!(attempt.as_bytes(), [b'1'..=b'4']) {
+            return None;
+        }
         return Some((
             deadline_value(deadline).filter(|_| deadline.len() == 20)?,
             attempt.parse().ok()?,
@@ -179,6 +210,27 @@ pub(super) fn block(mut file: File, header: Option<&str>) -> std::io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cooldown_formats_fail_closed_on_invalid_counters() {
+        for (text, expected) in [
+            ("", Some((0, 0))),
+            ("00000000000000000015", Some((15, 0))),
+            ("00000000000000000015:1", Some((15, 1))),
+            ("00000000000000000015:4", Some((15, 4))),
+            ("15:1", None),
+            (":1", None),
+            ("00000000000000000015:", None),
+            ("00000000000000000015:0", None),
+            ("00000000000000000015:5", None),
+            ("00000000000000000015:01", None),
+            ("00000000000000000015:+1", None),
+            ("00000000000000000015:1:2", None),
+            ("99999999999999999999:1", None),
+        ] {
+            assert_eq!(state(text), expected, "{text}");
+        }
+    }
 
     #[test]
     fn exponential_delay_caps_jitters_and_respects_longer_server_windows() {
