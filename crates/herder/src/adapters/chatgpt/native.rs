@@ -338,12 +338,7 @@ impl ChatGptReader {
         request_key: Option<&str>,
     ) -> Result<(String, String), BrowserSubmitError> {
         self.submit_guarded_with_attempt(
-            conversation_id,
-            text,
-            attachments,
-            recovery,
-            request_key,
-            None,
+            conversation_id, text, attachments, recovery, request_key, None, None,
         )
         .await
     }
@@ -355,6 +350,7 @@ impl ChatGptReader {
         attachments: &[BrowserAttachment],
         recovery: Option<&RecoveryInput>,
         request_key: Option<&str>,
+        prior_home: Option<String>,
         arm_attempt: Option<&mut dyn FnMut(&[String], &str) -> Result<(), BrowserSubmitError>>,
     ) -> Result<(String, String), BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Refused, Unknown};
@@ -398,8 +394,12 @@ impl ChatGptReader {
         let ticket = RandomState::new().hash_one(()).to_string();
         let args =
             json!({"id": conversation_id, "text": text, "ticket": ticket, "recovery": recovery});
+        let mut baseline = args.clone();
+        if conversation_id.is_none() && let Some(prior) = prior_home {
+            baseline["priorHome"] = Value::String(prior);
+        }
         let value = self
-            .native("baseline", args.clone())
+            .native("baseline", baseline)
             .await
             .map_err(baseline_error)?;
         let before: Vec<String> = serde_json::from_value(value).map_err(|_| Refused(Refusal::Baseline))?;

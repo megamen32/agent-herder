@@ -5,6 +5,47 @@ import {test} from 'node:test';
 import {runInNewContext} from 'node:vm';
 
 const source = await readFile(new URL('composer.js', import.meta.url), 'utf8');
+test('fresh baseline uses only prior evidence, even when the new prompt matches', async () => {
+  for (const [priorHome, value, allowed] of [
+    [undefined, 'new', false], ['prior', 'new', false], ['prior', 'prior ', false], ['prior', 'prior', true],
+  ]) {
+    const form = {querySelector: () => null};
+    const editor = {value, closest: () => form, getAttribute: () => null, focus() {},
+      select() { this.selectionStart = 0; this.selectionEnd = value.length; }};
+    const mode = {innerText: 'Chat', getAttribute: () => null};
+    const document = {activeElement: editor, querySelector: () => null,
+      querySelectorAll: selector => selector === 'button' ? [mode] : [],
+      execCommand(command) { assert.equal(command, 'delete'); editor.value = ''; }};
+    const run = runInNewContext(source + '\nuseChatGptComposer', {document, navigation: {}, setTimeout: f => f()});
+    const result = run({op: 'baseline', scope: 'one', id: null, text: 'new', priorHome}, {
+      exact: () => true, surface: () => ({editor, buttons: []}), sameAccount: async () => true,
+      visible: () => true, list: async () => ({items: []}), fail: (_, reason) => { throw Error(reason); }});
+    if (allowed) assert.equal((await result).length, 0);
+    else await assert.rejects(result, /draft_present/);
+    assert.equal(editor.value, allowed ? '' : value);
+  }
+});
+test('home cleanup rechecks the selected editor immediately before delete', async () => {
+  for (const change of ['foreign', 'attachment', 'route', 'selection', 'none']) {
+    let route = true, attached = false, deletes = 0;
+    const form = {querySelector: () => attached};
+    const editor = {value: 'prior', closest: () => form, getAttribute: () => null, focus() {},
+      select() {
+        this.selectionStart = 0;
+        this.selectionEnd = change === 'selection' ? 1 : this.value.length;
+        if (change === 'foreign') this.value = 'other';
+        if (change === 'attachment') attached = true;
+        if (change === 'route') route = false;
+      }};
+    const document = {activeElement: editor, querySelector: () => null, querySelectorAll: () => [],
+      execCommand() { deletes++; editor.value = ''; }};
+    const run = runInNewContext(source + '\nuseChatGptComposer', {document, setTimeout: f => f()});
+    const result = await run({op: 'clearDraft', scope: 'one', id: null, text: 'prior'}, {
+      exact: () => route, surface: () => ({editor, buttons: []}), sameAccount: async () => true});
+    assert.equal(deletes, Number(change === 'none'), change);
+    assert.equal(result, change === 'none');
+  }
+});
 const composer = runInNewContext('(() => {\n' + source + '\nreturn useChatGptComposer;\n})()', Object.create(null));
 
 test('a fresh home editor can appear before its busy control settles', () => {

@@ -1,6 +1,7 @@
 //! The TypeScript browser runners and native runners share one JSON file per draft.
 //! Native writers lock the stable account directory across read, transition, rename
 //! and directory fsync. No lock is held while a browser operation is in flight.
+mod home;
 use super::{Provider, valid_route};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};

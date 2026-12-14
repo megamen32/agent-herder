@@ -235,19 +235,36 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   // The site keeps the home composer draft across tabs, and a Send from a
   // background tab can leave it behind. Clear it only when it is exactly the
   // text Herder just sent, so a person's own draft is never touched.
-  if (request.op === 'clearDraft') {
-    for (let i = 0; i < 120 && exact(null) && !surface().editor; ++i) await pause(100);
-    const {editor, form} = controls(null);
-    if (!editor || !clean(form) || typeof text !== 'string' || !text.trim() || draft(editor) !== text) return false;
+  const clearDraft = async (editor, form, prior) => {
+    const unchanged = () => {
+      const current = controls(null);
+      return current.editor === editor && current.form === form && clean(form) &&
+        !unsettled(null, editor) && draft(editor) === prior;
+    };
+    if (!editor || typeof prior !== 'string' || !prior.trim() || !unchanged() ||
+        !await sameAccount() || !unchanged()) return false;
     editor.focus();
-    if (draft(editor) !== text || !clean(form)) return false;
-    if (typeof editor.select === 'function') editor.select();
-    else getSelection().selectAllChildren(editor);
+    if (!unchanged() || document.activeElement !== editor) return false;
+    if (typeof editor.select === 'function') {
+      editor.select();
+      if (editor.selectionStart !== 0 || editor.selectionEnd !== prior.length) return false;
+    } else {
+      const selection = getSelection();
+      selection.selectAllChildren(editor);
+      if (selection.rangeCount !== 1 || selection.anchorNode !== editor || selection.anchorOffset !== 0 ||
+          selection.focusNode !== editor || selection.focusOffset !== editor.childNodes.length) return false;
+    }
+    if (document.activeElement !== editor || !unchanged()) return false;
     document.execCommand('delete');
     if (!empty(editor)) return false;
     // The site persists the draft asynchronously; keep the page alive for it.
     await pause(2000);
-    return true;
+    return controls(null).editor === editor && empty(editor) && clean(form);
+  };
+  if (request.op === 'clearDraft') {
+    for (let i = 0; i < 120 && exact(null) && !surface().editor; ++i) await pause(100);
+    const {editor, form} = controls(null);
+    return clearDraft(editor, form, text);
   }
   if (request.op === 'open' || request.op === 'baseline') {
     const target = request.op === 'open' ? null : id;
@@ -262,6 +279,8 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
       location.assign('/c/' + encodeURIComponent(id));
       return true;
     }
+    if (target === null && editor && !empty(editor) && request.priorHome &&
+        !await clearDraft(editor, form, request.priorHome)) fail('preflight', 'draft_present');
     const blocker = baselineBlocker(Boolean(editor), editor && empty(editor),
       editor && clean(form), editor && unsettled(target, editor));
     if (blocker) fail('preflight', blocker);

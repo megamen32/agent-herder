@@ -1115,7 +1115,7 @@ impl Sessions {
             Page::DeepSeek(_) => Err(BeforeSend),
             page @ Page::ChatGpt(_) => timeout_at(
                 deadline,
-                page.submit_first(text, files, input, |boundary, ticket| {
+                page.submit_first(text, files, input, self.drafts.home_proof(), |boundary, ticket| {
                     self.drafts
                         .arm_chatgpt(key, input, text, ticket, &target, boundary.to_vec())
                         .inspect(|_| {

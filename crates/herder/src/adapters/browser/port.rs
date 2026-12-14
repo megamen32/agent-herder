@@ -482,6 +482,7 @@ impl Page {
         text: &str,
         files: &[BrowserAttachment],
         input: &str,
+        prior_home: Option<String>,
         arm_attempt: F,
     ) -> Result<(String, String), BrowserSubmitError>
     where
@@ -496,6 +497,7 @@ impl Page {
                     files,
                     None,
                     Some(input),
+                    prior_home,
                     Some(&mut arm_attempt),
                 )
                 .await
