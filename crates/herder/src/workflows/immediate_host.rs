@@ -1,4 +1,7 @@
 use super::*;
+#[cfg(test)]
+#[path = "immediate_host_tests.rs"]
+mod tests;
 
 // Preserve the existing durable finalization schema. Only the reconciliation
 // failure must drain AI children as well as native processes; ordinary native
@@ -55,5 +58,7 @@ pub(super) fn mark_immediate_reconciliation(job: &mut JobRecord) {
     });
 }
 pub(super) fn confirm_external_result(journal: &mut Journal, bindings: &Value, resolution: &catalog::WorkflowExternalResolution) -> Result<(), &'static str> {
-    confirm_projected_result(journal, bindings, ResolutionProjection { key: &resolution.key, revision: resolution.revision, call_hash: &resolution.call_hash, evidence: &resolution.evidence, value: &resolution.value })
+    let replacement = confirm_projected_result(journal, bindings, ResolutionProjection { key: &resolution.key, revision: resolution.revision, call_hash: &resolution.call_hash, evidence: &resolution.evidence, value: &resolution.value })?;
+    journal.insert(resolution.key.clone(), replacement);
+    Ok(())
 }

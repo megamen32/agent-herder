@@ -160,10 +160,10 @@ pub(super) fn effect_intents(metadata: Option<&Value>, result: Option<&Value>) -
 
 pub(super) struct ResolutionProjection<'a> { pub key: &'a str, pub revision: u64, pub call_hash: &'a str, pub evidence: &'a str, pub value: &'a Value }
 pub(super) fn confirm_projected_result(
-    journal: &mut Journal,
+    journal: &Journal,
     bindings: &Value,
     resolution: ResolutionProjection<'_>,
-) -> Result<(), &'static str> {
+) -> Result<JournalValue, &'static str> {
     let invalid = "workflow_reconciliation_mismatch";
     if resolution.evidence.trim().is_empty() || resolution.evidence.len() > 4096 {
         return Err(invalid);
@@ -178,8 +178,8 @@ pub(super) fn confirm_projected_result(
     {
         return Err(invalid);
     }
-    let entry = journal.get_mut(resolution.key).ok_or(invalid)?;
-    if !unconfirmed_external_effect(entry) || entry.revision() != resolution.revision {
+    let mut entry = journal.get(resolution.key).ok_or(invalid)?.clone();
+    if !unconfirmed_external_effect(&entry) || entry.revision() != resolution.revision {
         return Err(invalid);
     }
     fn settle(entry: &mut JournalValue, value: &Value) {
@@ -194,7 +194,7 @@ pub(super) fn confirm_projected_result(
     }
     // This is an operator-attested result, not a new invocation. Retain the
     // original revision, sequence order, and all other causal decisions.
-    settle(entry, resolution.value);
-    Ok(())
+    settle(&mut entry, resolution.value);
+    Ok(entry)
 }
 
