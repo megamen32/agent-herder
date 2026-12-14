@@ -14,6 +14,7 @@ pub(super) fn prepare(args: &mut Value, op: &str, scope: &str, bez: bool) {
     args["op"] = json!(op);
     args["scope"] = json!(scope);
     match op {
+        "baseline" if bez => args["observeBytes"] = json!(super::super::passive::OBSERVE_BYTES),
         "fill" => args["cdpInput"] = json!(true),
         "click" if bez => args["cdpClick"] = json!(true),
         _ => (),
@@ -256,8 +257,9 @@ pub(super) async fn admit(
     let gate = admission.flatten();
     let policy = super::super::passive::cache_policy(op, r["displayOnly"] == true, cooldown);
     if !policy.is_null() {
+        let local_only = gated && policy["localOnly"] == true;
         r["cachePolicy"] = policy;
-        r["gateDenied"] = json!(gated && gate.is_none());
+        r["gateDenied"] = json!(local_only || (gated && gate.is_none()));
         return Ok(Admission::Native(gate));
     }
     if extension {
