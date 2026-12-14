@@ -5,7 +5,7 @@ use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 const REMOTE: &str = "c0010000-0000-4000-8000-000000000001";
 
 #[derive(Default)]
-struct Browser(AtomicUsize, std::sync::atomic::AtomicBool, AtomicUsize);
+struct Browser(AtomicUsize, std::sync::atomic::AtomicBool, AtomicUsize, AtomicUsize);
 
 #[tokio::test]
 async fn cold_send_uses_bound_conversation_without_home_or_new_tab() {
@@ -73,6 +73,7 @@ impl BrowserMcp for Browser {
                 let tab = self.0.fetch_add(1, Ordering::SeqCst) + 1;
                 json!({"tab":{"tabId":tab},"lease":{"leaseId":format!("lease-{tab}")}})
             }
+            "browser_tabs" if args["action"] == "close" => { self.3.fetch_add(1, Ordering::SeqCst); json!({"closed":true}) }
             "browser_tab_claim" => json!({"lease":{"leaseId":"lease-claim"}}),
             "browser_cdp" if args["method"] == "Runtime.evaluate" => {
                 let expr = args["params"]["expression"].as_str().unwrap();
@@ -93,6 +94,29 @@ impl BrowserMcp for Browser {
             _ => Value::Null,
         })
     }
+}
+
+#[tokio::test]
+async fn repeated_drafts_evict_reserved_tabs_before_opening_more() {
+    struct Limited(Arc<Browser>);
+    impl BrowserMcp for Limited {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            if tool == "browser_tabs" && args["action"] == "list" {
+                let active = 4 + self.0.0.load(Ordering::SeqCst) - self.0.3.load(Ordering::SeqCst);
+                let tabs: Vec<_> = (0..active).map(|i| json!({"tabId": 1000 + i, "url":"https://chatgpt.com/"})).collect();
+                return Ok(json!({"tabs":tabs,"leases":[]}));
+            }
+            self.0.call(tool, args)
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let browser = Arc::new(Browser::default());
+    let mut config = config(home.path(), browser.clone());
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    config.bezbrowser = Some(Arc::new(Limited(browser.clone())));
+    for _ in 0..5 { sessions.create(&config, "fixture").await.unwrap(); }
+    assert_eq!(browser.3.load(Ordering::SeqCst), 3);
+    assert_eq!(sessions.reserved.len(), 1);
 }
 
 fn config(home: &std::path::Path, browser: Arc<Browser>) -> Config {

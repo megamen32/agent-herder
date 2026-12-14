@@ -6,6 +6,19 @@ fn missing_anchor(error: &ChatGptReadError) -> bool {
     matches!(error, ChatGptReadError::Cdp(CdpError::TabNotFound))
 }
 
+fn evict_before_open(reserved: usize) -> bool { reserved >= 3 }
+fn retry_open(error: RpcError, reserved: usize) -> bool { error == RpcError::Unavailable && reserved > 0 }
+
+#[test]
+fn reservation_eviction_decisions() {
+    for (count, expected) in [(0, false), (2, false), (3, true), (4, true)] {
+        assert_eq!(evict_before_open(count), expected);
+    }
+    for (error, count, expected) in [(RpcError::Unavailable, 0, false), (RpcError::Unavailable, 1, true), (RpcError::Identity, 2, false)] {
+        assert_eq!(retry_open(error, count), expected);
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum Outcome {
     Bind(String, String),
@@ -42,6 +55,14 @@ impl Slot {
 }
 
 impl Sessions {
+    async fn evict_reserved(&mut self, config: &Config) -> Result<(), RpcError> {
+        for key in self.reserved.keys() {
+            super::reservation::invalidate(config, key).map_err(|_| RpcError::Unavailable)?;
+        }
+        for (_, page) in self.reserved.drain() { page.close_created().await; }
+        Ok(())
+    }
+
     pub(super) async fn reserve_draft(&mut self, config: &Config, title: &str) -> Result<Draft, RpcError> {
         if config.bezbrowser.is_none() || !matches!(self.anchor, Page::ChatGpt(_)) {
             return self.drafts.create(title).map_err(stored_error);
@@ -51,7 +72,15 @@ impl Sessions {
             self.anchor_slot = Slot::Reserved(draft.id.clone());
             return Ok(draft);
         }
-        let mut page = tab_open::open(config, Intent::Fresh).await?;
+        if evict_before_open(self.reserved.len()) { self.evict_reserved(config).await?; }
+        let mut page = match tab_open::open(config, Intent::Fresh).await {
+            Ok(page) => page,
+            Err(error) if retry_open(error, self.reserved.len()) => {
+                self.evict_reserved(config).await?;
+                tab_open::open(config, Intent::Fresh).await?
+            }
+            Err(error) => return Err(error),
+        };
         match super::reservation::reserve(config, &self.drafts, title, &mut page).await {
             Ok(draft) => {
                 self.reserved.insert(draft.id.clone(), page);

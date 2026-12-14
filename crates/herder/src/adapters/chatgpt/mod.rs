@@ -248,7 +248,7 @@ impl ChatGptReader {
         expected_response_marker: &str,
     ) -> Result<ChatGptSendReceipt, ChatGptSendError> {
         if text.trim().is_empty()
-            || text.len() > 8_000
+            || text.len() > 16_000
             || expected_response_marker.trim().is_empty()
         {
             return Err(ChatGptSendError::InvalidInput);
