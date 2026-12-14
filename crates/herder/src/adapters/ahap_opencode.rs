@@ -589,8 +589,10 @@ impl crate::application::scoped_stop::wait_automation::NativeTurnReader for Ahap
             return chatgpt_callback::read(self, &target.native_session_id, turn_id);
         }
         let session = self.raw_call("getSession", json!({"id":target.native_session_id}))?;
-        Ok(exact_native_turn(&session, &target.native_session_id, &self.policy.harness)
-            .filter(|t| t.turn_id == turn_id))
+        Ok(
+            exact_native_turn(&session, &target.native_session_id, &self.policy.harness)
+                .filter(|t| t.turn_id == turn_id),
+        )
     }
 }
 fn exact_native_session(session: &Value, session_id: &str, harness: &str) -> bool {
@@ -1419,15 +1421,7 @@ mod tests {
                 .is_err()
         );
     }
-    struct Temp(PathBuf);
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    fn setup(mode: &str) -> (Temp, AhapOpenCode) {
-        setup_with_policy(mode, "opencode", SendMode::Start, "sesABC").unwrap()
-    }
+    include!("ahap_opencode/test_support.rs");
     include!("ahap_opencode/chatgpt_callback_test.rs");
     fn setup_with_policy(
         mode: &str,
@@ -1510,7 +1504,10 @@ for line in sys.stdin:
             args: vec![script.to_string_lossy().into_owned()],
             cwd: dir.clone(),
             env: vec![
-                ("TRACE".into(), dir.join("trace").to_string_lossy().into_owned()),
+                (
+                    "TRACE".into(),
+                    dir.join("trace").to_string_lossy().into_owned(),
+                ),
                 ("MODE".into(), mode.into()),
                 ("SESSION_ID".into(), session_id.into()),
                 (
