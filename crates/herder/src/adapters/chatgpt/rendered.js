@@ -1,3 +1,8 @@
+function receiptSettling(request, attempt, nowMs) {
+  return request.op === 'receipt' && request.id === null && !!attempt?.local &&
+    attempt.ticket === request.ticket && !attempt.interrupted && nowMs - attempt.clicked < 4000;
+}
+
 // A local conversation identifier links the click to the rendered response even
 // when the first inventory page did not cover all prior conversations.
 function renderedTurn(request, witness, turn) {

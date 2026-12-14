@@ -210,8 +210,7 @@ async function chatGptNative(operation, request) {
       const rendered = readRenderedTurn(request, exact, surface);
       if (rendered) return {origin, scope, value:rendered};
       const attempt = globalThis[Symbol.for('agent-herder.chatgpt.submission')];
-      const settling = request.op === 'receipt' && request.id === null && attempt?.local &&
-        attempt.ticket === request.ticket && !attempt.interrupted && Date.now() - attempt.clicked < 4000;
+      const settling = receiptSettling(request, attempt, Date.now());
       if (request.renderOnly || settling) {
         if (request.op === 'receipt') return {origin, scope, value:{id:request.observedId ?? null, messageId:null}};
         fail('invalid');
