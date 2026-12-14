@@ -805,17 +805,17 @@ impl ReceiptReference {
 }
 fn transport_failure(e: AhapError) -> SubmitError {
     match e {
-        AhapError::BrowserSendUnconfirmed(diagnostic) => {
-            SubmitError::BrowserOutcomeUnknown(diagnostic)
-        }
+        AhapError::BrowserSendUnconfirmed(diagnostic) => SubmitError::BrowserOutcomeUnknown(diagnostic),
+        AhapError::ChatGptTabLimit => SubmitError::DefinitelyNotSent {
+            reason: "ChatGPT tab limit reached before draft creation".into(),
+        },
         AhapError::CodexInvalidCreateOptions => SubmitError::DefinitelyNotSent {
             reason: "invalid target directory or Codex settings".into(),
         },
         AhapError::CodexCreateQuotaNotSubmitted => SubmitError::DefinitelyNotSent {
             reason: "Codex quota guard rejected thread/start before native submission".into(),
         },
-        AhapError::BeforeSend
-        | AhapError::Unavailable
+        AhapError::BeforeSend | AhapError::Unavailable
         | AhapError::Unsupported
         | AhapError::InvalidConfig => SubmitError::DefinitelyNotSent {
             reason: "AHAP request not sent".into(),
