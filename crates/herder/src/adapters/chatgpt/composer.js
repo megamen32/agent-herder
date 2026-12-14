@@ -26,6 +26,12 @@ const firstSendWitnessRoute = ({ticketMatches, scopeMatches, targetMatches, targ
   interrupted, route, knownRoute, locationMatches}) =>
   ticketMatches && scopeMatches && targetMatches && target === null && clicked &&
   !interrupted && route && !knownRoute && locationMatches ? route : null;
+const firstSendReceiptFresh = ({conversationCreated, messageCreated, clickedMs, allowanceMs}) => {
+  const conversationMs = typeof conversationCreated === 'string' ? Date.parse(conversationCreated) :
+    Number.isFinite(conversationCreated) ? conversationCreated * 1000 : NaN;
+  return Number.isFinite(messageCreated) && Number.isFinite(clickedMs) &&
+    [conversationMs, messageCreated * 1000].every(time => Number.isFinite(time) && Math.abs(time - clickedMs) <= allowanceMs);
+};
 return Object.assign(async function useChatGptComposer(request, {list, activity, conversation, newestFirst, messageText, readFailedBoundary, filesOf, validId, exact, surface, visible, sameAccount, fail}) {
   const {id, text} = request;
   const witnessKey = Symbol.for('agent-herder.chatgpt.submission');
@@ -580,13 +586,7 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
       if (row.is_archived || row.is_temporary_chat) fail('preflight');
       if (witness.complete && now.complete) {
         if (now.rows.size !== witness.known.size + 1 || [...witness.known].some(key => !now.rows.has(key))) fail('preflight');
-      } else {
-        // An old chat outside the first inventory page can move to the front.
-        // With partial coverage only native creation times can prove freshness.
-        const created = typeof row.create_time === 'string' ? Date.parse(row.create_time) : row.create_time * 1000;
-        if (!(created >= witness.clicked && Number.isFinite(after[0].created) &&
-              after[0].created * 1000 >= witness.clicked)) fail('preflight');
-      }
+      } else if (!firstSendReceiptFresh({conversationCreated: row.create_time, messageCreated: after[0].created, clickedMs: witness.clicked, allowanceMs: 180_000})) fail('preflight');
     }
     if (after.length) {
       if (!await sameAccount() || !bound()) fail('preflight');
@@ -596,5 +596,5 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   } finally {
     if (witness.confirmed || witness.interrupted) witness.navigation?.abort();
   }
-}, {allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute});
+}, {allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendReceiptFresh});
 })();
