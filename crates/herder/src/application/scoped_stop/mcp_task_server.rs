@@ -1,4 +1,5 @@
 //! SEP-2663 bridge around the ordinary NativeServer; no independent task store.
+mod node_list_slots;
 use crate::{
     application::scoped_stop::ScopedAuthority,
     auth::identity::{ConnectionIdentity, Grant},
@@ -19,7 +20,6 @@ use rmcp::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{borrow::Cow, sync::Arc};
-
 #[derive(Clone)]
 pub struct ScopedTaskServer {
     inner: NativeServer,

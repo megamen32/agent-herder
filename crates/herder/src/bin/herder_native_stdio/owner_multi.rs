@@ -103,16 +103,9 @@ fn native_reference_unavailable(authorized: bool, reason: Option<&str>) -> CallT
         denied("session_unavailable")
     }
 }
-pub(super) fn canonical_host_id(value: &str) -> &str {
-    match value {
-        "104.bezrabotnyi.com" | "remote-ssh-discovered:104.bezrabotnyi.com" => {
-            "roomhacker-server-100"
-        }
-        "44.bezrabotnyi.com" | "remote-ssh-discovered:44.bezrabotnyi.com" => "server-44",
-        "88.bezrabotnyi.com" | "remote-ssh-discovered:88.bezrabotnyi.com" => "roomhacker-server-88",
-        other => other,
-    }
-}
+#[path = "owner_multi/host_identity.rs"]
+mod host_identity;
+pub(super) use host_identity::canonical_host_id;
 impl MultiOwner {
     /// The canonical session_ref of a native session id, when exactly one
     /// harness on one node has it registered.
@@ -1173,12 +1166,17 @@ async fn build_bindings(
     let results = futures_util::future::join_all(pending).await;
     let mut bindings = Vec::with_capacity(results.len());
     let mut nodes = std::collections::HashMap::new();
+    let mut node_lists = std::collections::HashMap::new();
     for result in results {
         let mut binding = result??;
         let slots = nodes
             .entry(canonical_host_id(&binding.instance.node.0).to_owned())
             .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(8)));
         binding.server.set_node_slots(slots.clone());
+        let list_slots = node_lists
+            .entry(canonical_host_id(&binding.instance.node.0).to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(4)));
+        binding.server.set_node_list_slots(list_slots.clone());
         bindings.push(binding);
     }
     registry.configure(bindings.iter().map(|b| b.source.clone()).collect())?;

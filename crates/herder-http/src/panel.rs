@@ -2,6 +2,8 @@ mod chats;
 mod listing;
 #[cfg(test)]
 mod listing_integration;
+#[cfg(test)]
+mod capacity_integration;
 pub use listing::Source;
 mod events;
 mod rag;
