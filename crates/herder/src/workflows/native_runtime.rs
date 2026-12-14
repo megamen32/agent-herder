@@ -1,4 +1,43 @@
 use super::*;
+#[cfg(test)]
+#[path = "native_runtime_tests.rs"]
+pub(super) mod tests;
+
+#[derive(Debug, PartialEq, Eq)]
+enum ObserveAction {
+    Launch,
+    Reconcile,
+    Progress,
+}
+
+fn observe_action(
+    state: ExecutionState,
+    has_receipt: bool,
+    worker_lock_held: bool,
+) -> ObserveAction {
+    if state == ExecutionState::Prepared && !has_receipt {
+        ObserveAction::Launch
+    } else if !worker_lock_held && !has_receipt {
+        ObserveAction::Reconcile
+    } else {
+        ObserveAction::Progress
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchFailure {
+    SpawnFailed,
+    Progress,
+    Unavailable,
+}
+
+fn launch_failure(cancel: &Result<UnlaunchedCancellation, io::Error>) -> LaunchFailure {
+    match cancel {
+        Ok(UnlaunchedCancellation::Cancelled(_)) => LaunchFailure::SpawnFailed,
+        Ok(UnlaunchedCancellation::AlreadyTerminal(_)) => LaunchFailure::Progress,
+        _ => LaunchFailure::Unavailable,
+    }
+}
 
 pub struct NativeExec {
     pub(super) store: ExecutionStore,
@@ -70,7 +109,14 @@ impl NativeExec {
     fn spec_hash(&self, owner: &str, run_id: &str, step_key: &str, hash: &str) -> String {
         self.spec_hash_for_generation(owner, run_id, step_key, hash, self.policy.generation())
     }
-    fn spec_hash_for_generation(&self, owner: &str, run_id: &str, step_key: &str, hash: &str, generation: &str) -> String {
+    fn spec_hash_for_generation(
+        &self,
+        owner: &str,
+        run_id: &str,
+        step_key: &str,
+        hash: &str,
+        generation: &str,
+    ) -> String {
         hex_digest(
             &serde_json::to_vec(&(
                 owner,
@@ -184,15 +230,21 @@ impl NativeExec {
             .status(&descriptor.execution_id)
             .map_err(|_| unavailable(&descriptor.execution_id))?;
         self.verify_record(descriptor, &snapshot.record)?;
-        if snapshot.record.state == ExecutionState::Prepared && snapshot.record.receipt.is_none() {
+        if observe_action(
+            snapshot.record.state,
+            snapshot.record.receipt.is_some(),
+            snapshot.worker_lock_held,
+        ) == ObserveAction::Launch
+        {
             snapshot = match self
                 .store
                 .launch_prepared(&descriptor.execution_id, &self.worker_binary)
             {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
-                    return match self.store.try_cancel_unlaunched(&descriptor.execution_id) {
-                        Ok(UnlaunchedCancellation::Cancelled(_)) => Err(ExecError::new(
+                    let cancellation = self.store.try_cancel_unlaunched(&descriptor.execution_id);
+                    return match launch_failure(&cancellation) {
+                        LaunchFailure::SpawnFailed => Err(ExecError::new(
                             "exec_spawn_failed",
                             format!(
                                 "native process supervisor launch failed: {}",
@@ -200,14 +252,22 @@ impl NativeExec {
                             ),
                         )
                         .with_execution_id(&descriptor.execution_id)),
-                        Ok(UnlaunchedCancellation::AlreadyTerminal(snapshot)) => {
-                            self.progress(descriptor, snapshot)
-                        }
-                        _ => Err(unavailable(&descriptor.execution_id)),
+                        LaunchFailure::Progress => match cancellation {
+                            Ok(UnlaunchedCancellation::AlreadyTerminal(snapshot)) => {
+                                self.progress(descriptor, snapshot)
+                            }
+                            _ => unreachable!(),
+                        },
+                        LaunchFailure::Unavailable => Err(unavailable(&descriptor.execution_id)),
                     };
                 }
             };
-        } else if !snapshot.worker_lock_held && snapshot.record.receipt.is_none() {
+        } else if observe_action(
+            snapshot.record.state,
+            snapshot.record.receipt.is_some(),
+            snapshot.worker_lock_held,
+        ) == ObserveAction::Reconcile
+        {
             snapshot = self
                 .store
                 .reconcile(&descriptor.execution_id)
@@ -246,7 +306,11 @@ impl NativeExec {
             .status(&descriptor.execution_id)
             .map_err(|_| unavailable(&descriptor.execution_id))?;
         self.verify_record(descriptor, &snapshot.record)?;
-        Ok(status_value(descriptor, &snapshot.record, super::super::unix_ms()))
+        Ok(status_value(
+            descriptor,
+            &snapshot.record,
+            super::super::unix_ms(),
+        ))
     }
 
     /// Recover the prepare -> workflow-snapshot crash window using the exact
@@ -286,7 +350,6 @@ impl NativeExec {
         self.verify_record(&descriptor, &snapshot.record)?;
         Ok(Some(descriptor))
     }
-
 }
 
 pub(super) fn unavailable(id: &str) -> ExecError {
@@ -307,13 +370,21 @@ pub(super) fn signal_name(signal: i32) -> String {
         _ => format!("SIG{signal}"),
     }
 }
-pub(super) fn status_value(descriptor: &PreparedExec, record: &ExecutionRecord, now_ms: u64) -> Value {
+pub(super) fn status_value(
+    descriptor: &PreparedExec,
+    record: &ExecutionRecord,
+    now_ms: u64,
+) -> Value {
     let state = match record.receipt.as_ref().map(|receipt| receipt.reason) {
         Some(CompletionReason::Exited) => "completed",
         Some(CompletionReason::Cancelled) => "cancelled",
         Some(CompletionReason::TimedOut) => "timed_out",
-        Some(CompletionReason::LaunchFailed | CompletionReason::LeaseLost
-            | CompletionReason::StorageDenied | CompletionReason::StoragePressure) => "failed",
+        Some(
+            CompletionReason::LaunchFailed
+            | CompletionReason::LeaseLost
+            | CompletionReason::StorageDenied
+            | CompletionReason::StoragePressure,
+        ) => "failed",
         Some(CompletionReason::ObservationLost) => "reconcile_required",
         None => match record.state {
             ExecutionState::Prepared => "prepared",
@@ -340,6 +411,7 @@ pub(super) fn status_value(descriptor: &PreparedExec, record: &ExecutionRecord, 
 }
 
 pub(super) fn elapsed_ms(started: Option<u64>, finished: Option<u64>, now: u64) -> u64 {
-    started.map(|start| finished.unwrap_or(now).saturating_sub(start)).unwrap_or(0)
+    started
+        .map(|start| finished.unwrap_or(now).saturating_sub(start))
+        .unwrap_or(0)
 }
-

@@ -15,7 +15,7 @@ mod native_runtime;
 #[path = "native_stop.rs"]
 mod native_stop;
 pub use self::native_runtime::NativeExec;
-use self::native_runtime::{elapsed_ms, signal_name, status_value, unavailable};
+use self::native_runtime::unavailable;
 use super::native_policy::NativeExecPolicy;
 use crate::{
     auth::identity::{Caller, ConnectionIdentity},
@@ -675,6 +675,7 @@ fn record_exec_answer(result: &mut Value, key: &str, mut answer: ExecJournal) {
 #[cfg(test)]
 mod native_main_integration_tests {
     use super::*;
+    use super::native_runtime::elapsed_ms;
 
     #[test]
     fn native_admission_gate_uses_operation_owner_not_key_prefix() {
