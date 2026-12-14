@@ -31,6 +31,9 @@ pub(super) struct Listing {
 fn wait(elapsed_ms: u128) -> Duration {
     Duration::from_millis(2000u128.saturating_sub(elapsed_ms) as u64)
 }
+fn allow_cached(harness: &str, failed: bool) -> bool {
+    failed && harness != "opencode"
+}
 
 fn merge<'a>(
     sources: impl IntoIterator<Item = (Observation<'a>, bool, bool)>,
@@ -189,7 +192,7 @@ impl Source {
                 Err(_) => (Err("timeout"), false, false),
             };
         // OpenCode's current grants cannot be checked when its native list fails.
-        let cache = if rows.is_err() && self.harness != "opencode" {
+        let cache = if allow_cached(&self.harness, rows.is_err()) {
             self.state.lock().await.cache.clone()
         } else {
             None
@@ -309,6 +312,13 @@ mod tests {
 
     #[test]
     fn deadline_and_cache_boundaries() {
+        for (harness, failed, expected) in [
+            ("opencode", true, false),
+            ("codex", true, true),
+            ("codex", false, false),
+        ] {
+            assert_eq!(allow_cached(harness, failed), expected);
+        }
         assert!(transient("session_list_transport"));
         assert!(!transient("timeout"));
         assert!(!transient("owner_read_timeout"));

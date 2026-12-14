@@ -109,12 +109,24 @@ for line in sys.stdin:
         .unwrap();
     std::thread::spawn(move || for _ in lines {});
     let trace = root.join("second/trace");
+    let mut first_page = Vec::new();
     for args in [json!({"instance_ref":"second"}), json!({})] {
         fs::write(&trace, "").unwrap();
         let page = call(&base, "session_list", args).await;
         let reads = fs::read_to_string(&trace).unwrap().lines().count();
         eprintln!("native reads {reads}");
         assert_eq!(page["sessions"].as_array().unwrap().len(), 50);
+        first_page = page["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                row["address"]["native_session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
         assert!(page["next_cursor"].is_string());
         assert_eq!(reads, 51, "each owner must be enumerated once per list");
     }
@@ -130,4 +142,24 @@ for line in sys.stdin:
         .unwrap();
     eprintln!("HTTP {:?} total={}", start.elapsed(), page["total"]);
     assert_eq!(page["total"], 51);
+    let last = page["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .find(|id| !first_page.iter().any(|first| first == id))
+        .expect("session beyond MCP first page");
+    let response = reqwest::Client::new()
+        .get(format!(
+            "{base}/api/sessions/codex/{last}/details?hostId=secondary"
+        ))
+        .header("cookie", "owner=test")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        response.status().is_success(),
+        "last listed Codex session must open: {}",
+        response.text().await.unwrap()
+    );
 }
