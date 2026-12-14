@@ -4,11 +4,16 @@ const allowClear = (s, text, prior) => typeof prior === 'string' && prior.trim()
 const waitForComposer = (home, {editor, busy}) => !editor || (home && busy), insertCommand = text => text.includes('\n') ? {command: 'insertHTML', value: text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>')} : {command: 'insertText', value: text};
 const pressedMode = selected => selected.length === 0 ? 'chat' : selected.length !== 1 ? null : /^(Chat|Чат)$/i.test(selected[0]) ? 'chat' : /^(Work|Работа)$/i.test(selected[0]) ? 'work' : null;
 const chatToggle = candidates => candidates.find(item => item.visible && /^(Chat|Чат)$/i.test(item.text.trim())) ?? null;
-const baselineBlocker = (available, empty, clean, unsettled) => {
-  if (!available) return 'editor_unavailable';
-  if (!empty) return 'draft_present';
-  if (!clean) return 'attachments_pending';
-  return unsettled ? 'attempt_pending' : null;
+const baselineBlocker = (available, empty, clean, unsettled) =>
+  !available ? 'editor_unavailable' : !empty ? 'draft_present' :
+  !clean ? 'attachments_pending' : unsettled ? 'attempt_pending' : null;
+const draft = editor => {
+  if (typeof editor.value === 'string') return editor.value;
+  // CDP inserts one paragraph per line; innerText adds paragraph spacing.
+  const lines = Array.from(editor.childNodes || []);
+  const plain = p => p.tagName === 'P' && (!p.children.length ||
+    (!p.textContent && p.children.length === 1 && p.children[0].tagName === 'BR'));
+  return lines.length > 1 && lines.every(plain) ? lines.map(p => p.textContent).join('\n') : editor.innerText;
 };
 const attachmentPreflightDecision = ({sameAttempt, outsideSend, contextValid, ready, expired}) => {
   if (sameAttempt !== true) return 'refuse';
@@ -39,7 +44,6 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   const witnessKey = Symbol.for('agent-herder.chatgpt.submission');
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const renderedMessage = () => document.querySelector('[data-message-author-role],[data-user-message-bubble]');
-  const draft = editor => typeof editor.value === 'string' ? editor.value : editor.innerText;
   const empty = editor => !(typeof editor.value === 'string' ? editor.value : editor.textContent);
   const inputs = () => [...document.querySelectorAll('input[type="file"]')];
   const remove = '[data-testid*="remove-file"],[aria-label^="Remove file" i],[aria-label^="Remove attachment" i],' +
@@ -77,8 +81,7 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     const {input, transfer} = batch;
     input.files = transfer.files;
     const change = new Event('change', {bubbles: true});
-    // A second file selection or removal invalidates this transaction even
-    // if its replacement happens to have the same filename.
+    // Reselection invalidates the transaction even with the same filename.
     const options = {capture: true, signal: listeners.signal};
     document.addEventListener('change', event => {
       if (event !== change && event.target.matches?.('input[type="file"]')) batch.changed = true;
@@ -91,8 +94,7 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   };
   const chipHasName = (chip, form, name) => {
     let box = chip;
-    // Some versions expose only the remove control. Its single-file wrapper
-    // contains the filename in a title, an image alt or a line of text.
+    // Some versions expose the filename only in the remove control's wrapper.
     const labelled = node => [node, ...node.querySelectorAll('[title],[alt],[data-file-name],[data-filename]')].some(el =>
       ['title', 'alt', 'data-file-name', 'data-filename'].some(key => el.getAttribute(key) === name));
     while (box && box !== form) {
@@ -144,7 +146,6 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     const [button] = candidates;
     return {editor, form, button: button && !button.disabled && button.getAttribute('aria-disabled') !== 'true' ? button : null};
   };
-  // The mode switch label is localized: English and Russian UIs are known.
   const SWITCH_LABEL = /^(?:Switch mode, current mode|Переключить режим, текущий режим):\s*(.*)$/i;
   const modeControl = () => {
     const buttons = [...document.querySelectorAll('button')].filter(visible);
@@ -175,8 +176,7 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     if (/\bChat\b|Чат/i.test(value)) return 'chat';
     return null;
   };
-  // After Send the site first shows an optimistic /c/local-chatgpt:<uuid> route,
-  // then replaces it with the real chat ID. The local route is not a chat yet.
+  // The optimistic /c/local-chatgpt:<uuid> route is not a real chat yet.
   const localRoute = path => /^\/c\/local-chatgpt(?::|%3A)[0-9a-f-]{36}$/i.test(path);
   const visibleRoute = () => {
     const route = location.pathname.startsWith('/c/') ? location.pathname.slice(3) : null;
@@ -596,5 +596,5 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   } finally {
     if (witness.confirmed || witness.interrupted) witness.navigation?.abort();
   }
-}, {allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendReceiptFresh, insertCommand, pressedMode, chatToggle});
+}, {draft, allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendReceiptFresh, insertCommand, pressedMode, chatToggle});
 })();

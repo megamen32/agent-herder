@@ -97,6 +97,14 @@ test('baseline switches a work-mode home composer to chat', async () => {
     visible: () => true, list: async () => ({items: []}), fail: (_, reason) => { throw Error(reason); }});
   assert.equal(work, false);
 });
+test('Chrome paragraphs preserve blank lines and code indentation without flattening rich drafts', () => {
+  const p = textContent => ({tagName: 'P', textContent, children: textContent ? [] : [{tagName: 'BR'}]});
+  const childNodes = [p('Код'), p(''), p('  a < b')];
+  const editor = {childNodes, innerText: 'Код\n\n\n\n  a < b'};
+  assert.equal(composer.draft(editor), 'Код\n\n  a < b');
+  childNodes[2].children.push({tagName: 'IMG'});
+  assert.equal(composer.draft(editor), editor.innerText);
+});
 test('multiline fill inserts HTML and verifies the draft', async () => {
   const text = 'a<&\nb'; let listener; let call;
   const form = {querySelector: () => null, addEventListener() {}};
