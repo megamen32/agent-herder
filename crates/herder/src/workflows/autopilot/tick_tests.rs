@@ -1,6 +1,89 @@
 use super::super::MISSING_ANSWER;
 use super::*;
 
+#[test]
+fn autopilot_deferred_receipts_survive_busy_tab_and_429() {
+    let h = history();
+    let snapshot = ConversationSnapshot {
+        messages: h.clone(),
+        omitted: Some(false),
+        contiguous_tail_start: None,
+    };
+    for limited in [false, true] {
+        let (mut c, _) = step(record(), &h, None, 0);
+        if limited {
+            (c, _) = tick(
+                c,
+                Observation::RateLimited {
+                    base_ms: 10,
+                    cap_ms: 10,
+                    jitter_ms: 0,
+                },
+                1,
+            );
+        }
+        let ack = reply(&c, "goal");
+        let (c, e) = tick(
+            c,
+            Observation::View {
+                snapshot: &snapshot,
+                status: if limited { Status::Ended } else { Status::Running },
+                roles: &roles(),
+                others: &[],
+                callback: None,
+                receipt: ack,
+            },
+            2,
+        );
+        assert!(e.is_empty());
+        let (c, e) = step(c, &h, None, 11);
+        assert!(matches!(e.as_slice(), [Effect::AskLeader { .. }]));
+        let (mut c, e) = tick(c, Observation::Missing, 1_799_999);
+        assert!(e.is_empty());
+        c.active.as_mut().unwrap().off_requested = true;
+        let (c, e) = tick(c, Observation::Missing, 1_800_000);
+        assert!(matches!(e.as_slice(),[Effect::StopRun{reason,..}] if reason=="disabled by human"));
+        assert!(c.roles.is_none());
+    }
+}
+
+#[test]
+fn autopilot_busy_start_and_stale_review() {
+    let mut h = history();
+    let snapshot = ConversationSnapshot {
+        messages: h.clone(),
+        omitted: Some(false),
+        contiguous_tail_start: None,
+    };
+    let (c, e) = tick(
+        record(),
+        Observation::View {
+            snapshot: &snapshot,
+            status: Status::Running,
+            roles: &roles(),
+            others: &[],
+            callback: None,
+            receipt: None,
+        },
+        0,
+    );
+    assert!(e.is_empty());
+    let (c, _) = step(c, &h, None, 10);
+    let (c, _) = step(c.clone(), &h, reply(&c, "goal"), 20);
+    for verdict in [DONE, FIX] {
+        let mut branch = h.clone();
+        branch.push(msg("manual", "new input"));
+        let (next, e) = step(c.clone(), &branch, reply(&c, verdict), 30);
+        assert!(e.is_empty() && next.runtime.pending.is_empty());
+        branch.push(msg("r3", "fresh"));
+        let (_, e) = step(next, &branch, reply(&c, verdict), 40);
+        assert!(matches!(e.as_slice(),[Effect::AskSummarizer{result_id,..}] if result_id=="r3"));
+    }
+    h.remove(2);
+    let (_, e) = step(c, &h, None, 30);
+    assert!(matches!(e.as_slice(), [Effect::StopRun { .. }]));
+}
+
 fn msg(id: &str, text: &str) -> NormalizedMessage {
     let answer = id.starts_with('r');
     NormalizedMessage {
@@ -187,7 +270,8 @@ fn autopilot_tick_rate_limited() {
         let (next, e) = step(c.clone(), &h, reply(&c, "goal"), now);
         if now < 1010 {
             assert!(e.is_empty());
-            assert_eq!(next.runtime.pending, c.runtime.pending);
+            assert_eq!(next.runtime.pending[0].key, c.runtime.pending[0].key);
+            assert_eq!(next.runtime.pending[0].receipt.as_deref(), Some("goal"));
         } else {
             assert!(matches!(e.as_slice(), [Effect::AskLeader { .. }]));
         }

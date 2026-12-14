@@ -40,6 +40,7 @@ pub struct Run {
 pub struct Intent {
     pub key: String,
     pub effect: Effect,
+    pub receipt: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Effect {
@@ -117,6 +118,7 @@ pub fn tick(
         chat.runtime.pending.push(Intent {
             key,
             effect: effect.clone(),
+            receipt: None,
         });
     }
     (chat, effects)
@@ -146,16 +148,12 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         receipt,
     } = observation
     {
-        let ack = receipt.and_then(|r| {
-            chat.runtime
-                .pending
-                .iter()
-                .position(|p| p.key == r.key)
-                .map(|i| (i, r.body))
-        });
-        if let Some((i, id)) = &ack {
+        if let Some(r) = receipt
+            && let Some(intent) = chat.runtime.pending.iter_mut().find(|p| p.key == r.key)
+        {
+            let id = intent.receipt.get_or_insert(r.body);
             if matches!(
-                chat.runtime.pending[*i].effect,
+                intent.effect,
                 Effect::SendCorrection { .. } | Effect::NotifyPaused(_)
             ) && !id.trim().is_empty()
             {
@@ -179,11 +177,9 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         if matches!(status, Status::Failed(_)) {
             return fail(chat);
         }
-        if let Some((i, _)) = &ack {
-            if matches!(chat.runtime.pending[*i].effect, Effect::StopRun { .. }) {
-                chat.runtime.pending.remove(*i);
-            }
-        }
+        chat.runtime
+            .pending
+            .retain(|p| !matches!(p.effect, Effect::StopRun { .. }) || p.receipt.is_none());
         if chat.runtime.run.is_none() {
             if !chat.runtime.pending.is_empty() || !reserve(chat, roles, others, callback, at) {
                 return vec![];
@@ -191,6 +187,14 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         }
         let run = chat.runtime.run.as_ref().unwrap();
         let messages = &snapshot.messages;
+        if !crate::adapters::chatgpt::passive::snapshot_complete(
+            snapshot.omitted,
+            snapshot.contiguous_tail_start.as_deref(),
+            Some(&run.cursor),
+            messages,
+        ) {
+            return fail(chat);
+        }
         let Some(boundary) = messages.iter().position(|m| m.id == run.cursor) else {
             return fail(chat);
         };
@@ -207,16 +211,28 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
                     && !commands.iter().any(|cmd| cmd.id == m.id)
             })
             .collect();
-        let run = chat.runtime.run.as_mut().unwrap();
-        run.cursor = messages.last().unwrap().id.clone();
+        chat.runtime.run.as_mut().unwrap().cursor = messages.last().unwrap().id.clone();
+        // A confirmed delivery counts even when a later human message supersedes its answer.
+        if let Some(i) = chat
+            .runtime
+            .pending
+            .iter()
+            .position(|p| p.receipt.is_some() && matches!(p.effect, Effect::SendCorrection { .. }))
+        {
+            let intent = chat.runtime.pending.remove(i);
+            if let Some(e) = receive(chat, intent.effect, intent.receipt.unwrap(), at) {
+                return e;
+            }
+        }
         if let Some(last) = human.last() {
+            let run = chat.runtime.run.as_mut().unwrap();
             run.human.extend(human.iter().map(|m| m.text.clone()));
             run.expected_user = Some(last.id.clone());
             run.progress = None;
             chat.runtime.pending.clear();
             apply(chat, Event::HumanInput { at });
             chat.runtime.run.as_mut().unwrap().state.last_progress_at = at;
-        } else if let Some((i, body)) = ack.filter(|(i, _)| *i < chat.runtime.pending.len()) {
+        } else if let Some(i) = chat.runtime.pending.iter().position(|p| p.receipt.is_some()) {
             let effect = &chat.runtime.pending[i].effect;
             if matches!(status, Status::Running)
                 && matches!(effect, Effect::AskLeader { .. } | Effect::AskSummarizer { .. })
@@ -224,7 +240,7 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
                 return vec![];
             }
             let intent = chat.runtime.pending.remove(i);
-            if let Some(effects) = receive(chat, intent.effect, body, at) {
+            if let Some(effects) = receive(chat, intent.effect, intent.receipt.unwrap(), at) {
                 return effects;
             }
         }
