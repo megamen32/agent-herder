@@ -1,6 +1,72 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 
+#[test]
+fn verified_source_requires_one_matching_proof() {
+    let instance = InstanceRef {
+        node: crate::domain::address::NodeRef("node".into()),
+        instance_id: "profile".into(),
+    };
+    let session = SessionRef("session".into());
+    let mut receipt = serde_json::json!({
+        "version":1, "request_key":"key", "instance":instance,
+        "native_session_id":"native", "session_ref":"session"
+    });
+    let row = |raw: &serde_json::Value, payload: &str| {
+        (
+            "key".to_owned(),
+            raw.to_string(),
+            "native".to_owned(),
+            payload.to_owned(),
+        )
+    };
+    let create = row(&receipt, "create-v1:hash");
+    receipt["harness"] = "codex".into();
+    receipt["authority_generation"] = "g".into();
+    let hash = registration_payload(&instance, "codex", "native", None).unwrap();
+    let register = row(&receipt, &format!("register-v1:{hash}"));
+    for (rows, generation, harness, expected) in [
+        (
+            vec![create.clone()],
+            "g",
+            "codex",
+            Some("verified_fresh_root_receipt"),
+        ),
+        (
+            vec![register.clone()],
+            "g",
+            "codex",
+            Some("verified_native_registration"),
+        ),
+        (vec![create, register.clone()], "g", "opencode", None),
+        (vec![register.clone()], "g", "opencode", None),
+        (vec![register], "other", "codex", None),
+        (vec![row(&receipt, "register-v1:wrong")], "g", "codex", None),
+    ] {
+        assert_eq!(
+            verified_source(
+                rows.into_iter().map(Ok),
+                &instance,
+                generation,
+                &session,
+                Some(harness)
+            )
+            .unwrap(),
+            expected
+        );
+    }
+    assert!(matches!(
+        verified_source(
+            [Err(rusqlite::Error::InvalidQuery)],
+            &instance,
+            "g",
+            &session,
+            None
+        ),
+        Err(rusqlite::Error::InvalidQuery)
+    ));
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CreateProof {
