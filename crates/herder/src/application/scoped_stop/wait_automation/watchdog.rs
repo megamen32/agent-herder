@@ -265,12 +265,12 @@ impl WaitAutomationApplication {
             if input.2 != principal {
                 return Ok(());
             }
-            if let Some(key) = s.pending.as_deref()
-                && (input.0 == s.input || input.1 == key)
-            {
+            if let Some(key) = s.pending.as_deref() {
                 use pending::Outcome::*;
-                match pending::inspect(&writer, &human, &address, key, s.generation != generation)?
-                {
+                let displaced = input.0 != s.input && input.1 != key;
+                let outcome =
+                    pending::inspect(&writer, &human, &address, key, s.generation != generation)?;
+                match pending::superseded(outcome, displaced) {
                     Ask(reason) => {
                         if !s.escalated {
                             ask(&questions, &human, key, reason)?;
@@ -428,16 +428,17 @@ impl WaitAutomationApplication {
                 .await;
             let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
             self.source.validate_locked(&delivery_proof, &writer)?;
-            if rejected(&writer, principal, &target.session_ref, &key)?
-                && !questions.has_outstanding(&human)?
-                && Self::blocking_rules_locked(
+            if pending::should_ask(
+                rejected(&writer, principal, &target.session_ref, &key)?,
+                questions.has_outstanding(&human)?,
+                !Self::blocking_rules_locked(
                     &writer,
                     principal,
                     &target.session_ref,
                     &self.source.instance,
                 )?
-                .is_empty()
-            {
+                .is_empty(),
+            ) {
                 ask(
                     &questions,
                     &human,

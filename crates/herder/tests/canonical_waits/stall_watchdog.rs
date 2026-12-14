@@ -3,6 +3,7 @@ use herder::application::scoped_stop::{InterruptAttempt, mcp_stop::BrowserInputI
 
 #[derive(Clone, Copy, PartialEq)]
 enum Case {
+    Superseded,
     PriorManual,
     Wait,
     LostAck,
@@ -72,7 +73,7 @@ impl ApplicationPort for StopBeforeDelivery {
 }
 
 async fn run_ticks(case: Case) {
-    let stop_after_ack = matches!(case, Case::Stop | Case::Wait);
+    let stop_after_ack = matches!(case, Case::Stop | Case::Wait | Case::Superseded);
     let mut o = Owner::new("stall");
     o.source = Arc::new(DependencySource::new(
         o.store.authority(),
@@ -178,11 +179,40 @@ async fn run_ticks(case: Case) {
             assert!(boundary.stopped.load(Ordering::SeqCst));
             assert_eq!(o.native.submits.load(Ordering::SeqCst), 1);
             if case == Case::Wait {
+                let c =
+                    Connection::open(o.store.db.with_extension("human-requests.sqlite")).unwrap();
+                assert_eq!(
+                    c.query_row("SELECT count(*) FROM requests", [], |r| r
+                        .get::<_, usize>(0))
+                        .unwrap(),
+                    0
+                );
                 return;
+            }
+            if case == Case::Superseded {
+                o.native.lost_ack.store(true, Ordering::SeqCst);
+                initial
+                    .call(
+                        &identity(),
+                        catalog::Request::Deliver(catalog::Deliver::Session {
+                            settings: None,
+                            attachments: None,
+                            session_ref: o.session.clone(),
+                            message: "new".into(),
+                            mode: catalog::DeliveryMode::Start,
+                            request_key: "new-input".into(),
+                            sender: None,
+                            expected_turn: None,
+                        }),
+                    )
+                    .await;
             }
             o.store.change("UPDATE settings SET value_json=json_set(value_json,'$.due',0) WHERE setting_key='session-stall' AND scope LIKE '%\"stall\"%'");
             tick().tick(&identity()).await;
-            assert_eq!(o.native.submits.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                o.native.submits.load(Ordering::SeqCst),
+                if case == Case::Superseded { 2 } else { 1 }
+            );
             break;
         }
         if case == Case::Reject {
@@ -211,6 +241,7 @@ async fn watchdog_tick_restarts_three_times_then_asks_once() {
 async fn watchdog_stop_epoch_after_ack_prevents_native_submit() {
     run_ticks(Case::Stop).await;
     run_ticks(Case::Wait).await;
+    run_ticks(Case::Superseded).await;
 }
 
 #[tokio::test]

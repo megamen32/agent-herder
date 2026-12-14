@@ -8,6 +8,35 @@ pub(super) enum Outcome {
     Ask(&'static str),
 }
 
+pub(super) fn should_ask(rejected: bool, question: bool, waiting: bool) -> bool {
+    rejected && !question && !waiting
+}
+
+pub(super) fn superseded(outcome: Outcome, displaced: bool) -> Outcome {
+    match (displaced, outcome) {
+        (true, Outcome::Resume) => Outcome::Ask(
+            "Появился другой ввод. Продолжение остановленного ответа не отправлено. Как поступить?",
+        ),
+        (true, Outcome::Count) => Outcome::Unclaimed,
+        (_, other) => other,
+    }
+}
+
+#[test]
+fn watchdog_escalation_guards() {
+    for (reject, question, waiting, expected) in [
+        (true, false, false, true),
+        (true, true, false, false),
+        (true, false, true, false),
+        (false, false, false, false),
+    ] {
+        assert_eq!(should_ask(reject, question, waiting), expected);
+    }
+    assert!(matches!(superseded(Outcome::Resume, true), Outcome::Ask(_)));
+    assert_eq!(superseded(Outcome::Resume, false), Outcome::Resume);
+    assert_eq!(superseded(Outcome::Count, true), Outcome::Unclaimed);
+}
+
 fn decide_pending(
     interrupt: Option<&str>,
     delivery: Option<&str>,
