@@ -25,18 +25,24 @@ mod tests {
             ("192.168.0.1", false), ("192.169.0.1", true),
             ("127.0.0.1", false), ("126.255.255.255", true),
             ("169.254.0.1", false), ("169.255.0.1", true),
-            ("0.1.2.3", false), ("1.1.1.1", true),
+            ("0.1.2.3", false), ("1.0.0.0", true),
             ("100.64.0.1", false), ("100.128.0.1", true),
             ("198.18.0.1", false), ("198.20.0.1", true),
-            ("192.0.2.1", false), ("192.0.3.1", true),
+            ("192.0.2.1", false), ("192.0.3.0", true),
+            ("198.51.100.1", false), ("198.51.101.0", true),
+            ("203.0.113.1", false), ("203.0.114.0", true),
             ("224.0.0.1", false), ("223.255.255.255", true),
             ("240.0.0.1", false), ("255.255.255.255", false),
-            ("::", false), ("::1", false), ("fc00::1", false), ("fe00::1", true),
-            ("fe80::1", false), ("fec0::1", true), ("ff00::1", false),
-            ("2001:db8::1", false), ("2001:db9::1", true),
+            ("::", false), ("::1", false), ("::2", true), ("fc00::1", false), ("fe00::", true),
+            ("fe80::1", false), ("fec0::", true), ("ff00::1", false), ("feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", true),
+            ("2001:db8::1", false), ("2001:db9::", true),
             ("::ffff:10.0.0.1", false), ("::ffff:1.1.1.1", true),
         ] {
             assert_eq!(public_ip(ip.parse().unwrap()), allowed, "{ip}");
+        }
+        for ipv4 in ["10.0.0.1", "127.0.0.1", "192.0.2.1", "1.1.1.1"] {
+            let ipv4: Ipv4Addr = ipv4.parse().unwrap();
+            assert_eq!(public_ip(IpAddr::V6(ipv4.to_ipv6_mapped())), public_ip(IpAddr::V4(ipv4)));
         }
     }
 
