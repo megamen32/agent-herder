@@ -1,6 +1,6 @@
 mod archive;
-mod normalize;
 mod anchor;
+mod normalize;
 mod reservation;
 #[cfg(test)]
 mod tab_regression;

@@ -168,7 +168,7 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     if (current !== undefined && /^ChatGPT$/i.test(current)) {
       // The hydrated switch calls Chat “ChatGPT”. Confirm the selected regular Chat toggle.
       const selected = [...document.querySelectorAll('button[aria-pressed="true"]')].filter(visible)
-        .map(b => (b.innerText || '').trim());
+        .map(b => (b.innerText || '').trim()).filter(t => /^(Chat|Work|Чат|Работа)$/i.test(t));
       // Inside a conversation the home toggles are absent: the switch label alone names Chat.
       return pressedMode(selected);
     }
