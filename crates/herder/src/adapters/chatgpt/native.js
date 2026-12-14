@@ -14,7 +14,7 @@ async function chatGptNative(operation, request) {
     }
     return response.ok ? response.json() : null;
   };
-  const passive = ['read','list','activity'].includes(request.op);
+  const passive = request.cachePolicy;
   const theme = passive && globalThis.document?.documentElement?.dataset;
   const href = location.href;
   const page = theme?.themeAccountId && theme.themeUserId && {
@@ -60,7 +60,7 @@ async function chatGptNative(operation, request) {
       cache = window[slot] = {account,user,href,entries:new Map()};
     }
     const now = performance.now();
-    for (const [key, entry] of cache.entries) if (now - entry.time >= 15000) cache.entries.delete(key);
+    for (const [key, entry] of cache.entries) if (now - entry.time >= passive.reuse) cache.entries.delete(key);
     if (data) {
       if (cache.entries.size >= 4) cache.entries.delete(cache.entries.keys().next().value);
       cache.entries.set(path, {time:now,data});
@@ -111,9 +111,9 @@ async function chatGptNative(operation, request) {
         const age = Date.now() - state?.dataUpdatedAt;
         // A mounted conversation can stay unchanged for hours. Only use older
         // data for display, never to advance an autopilot cursor or infer idle.
-        const mounted = request.op === 'read' && request.gateDenied && request.displayOnly && row?.isActive?.();
+        const mounted = passive.mounted && row?.isActive?.();
         if (state?.status === 'success' && !state.isInvalidated && state.fetchStatus !== 'fetching' &&
-            age >= 0 && (age < 30000 || mounted) && data?.conversation_id === id && data.mapping?.[data.current_node]) return data;
+            age >= 0 && (age < passive.maxAge || mounted) && data?.conversation_id === id && data.mapping?.[data.current_node]) return data;
         return;
       }
     }
@@ -131,7 +131,7 @@ async function chatGptNative(operation, request) {
     }
   };
   const list = async (offset, limit) => {
-    if (page && offset === 0 && (performance.now() < 30000 || (request.op === 'list' && request.gateDenied))) {
+    if (page && offset === 0 && (performance.now() < passive.maxAge || passive.sidebar)) {
       const loaders = window.__reactRouterDataRouter?.state?.loaderData;
       const history = Object.values(loaders || {}).find(v => v?.sidebarHistory)?.sidebarHistory;
       if (history?.accountId === account) {

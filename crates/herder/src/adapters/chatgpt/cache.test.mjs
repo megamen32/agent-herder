@@ -34,7 +34,7 @@ test('passive snapshots and sidebar work offline, reject stale or unrelated data
     fetch:()=>{calls++;throw Error('offline')}});
   const load = async file => vm.runInContext(`(${await readFile(new URL(file,import.meta.url),'utf8')})`, context);
   const native = await load('native.js'), read = await load('read.js');
-  const run = (op,id='abc')=>native(read,{op,id,limit:10,gateDenied:true,scope:createHash('sha256').update('fixture').digest('hex')});
+  const run = (op,id='abc')=>native(read,{op,id,limit:10,gateDenied:true,cachePolicy:{maxAge:30000,reuse:15000,sidebar:true},scope:createHash('sha256').update('fixture').digest('hex')});
   assert.equal((await run('read')).value?.messages[0]?.id,'m');
   assert.equal((await run('list')).value?.join(),'abc');
   assert.ok((await run('read','other')).error);
