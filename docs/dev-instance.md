@@ -152,8 +152,15 @@ Mcp-Name: <tool name or task id>
 
 ## Owner request admission canary
 
-`owner.request_limit` in a trusted owner profile accepts an integer from 1 to 8
-and defaults to 8. The shared node limit stays at 8. The journal's
+`owner.request_limit` in a trusted owner profile defaults to 8; the process-wide
+`HERDER_OWNER_REQUEST_LIMIT` overrides it. `owner.session_list_node_slots` sets
+the per-node panel session-list limit (default 4), overridden by
+`HERDER_SESSION_LIST_NODE_SLOTS`. Configure the same value for profiles on the
+same node. Both limits are clamped to
+1–64; empty, invalid, or zero values fall back to the applicable default (the
+profile value for an invalid owner environment override). The separate shared
+node limit stays at 8, so raising either limit cannot increase total node
+concurrency beyond that limit. Restart is required to apply changes. The journal's
 `herder_owner_admission` start/end events correlate by process and opaque
 request number. They contain method, owner, principal, timestamp/elapsed time
 and end reason only. A start without an end in the current process is still
