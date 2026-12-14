@@ -70,7 +70,7 @@ async function chatGptNative(operation, request) {
   const get = async path => {
     const hit = recent(path);
     if (hit) return hit;
-    if (passive && request.gateDenied) fail('invalid');
+    if (passive && request.gateDenied) fail('cache_miss');
     if (page && !unchanged()) fail('account');
     if (session === page) {
       session = await loadSession();

@@ -1,4 +1,6 @@
 use super::super::throttle;
+#[cfg(test)]
+use super::super::NormalizedMessage;
 use super::*;
 use ChatGptReadError::InvalidResponse;
 use std::fs::File;
@@ -157,6 +159,13 @@ const DOM: &str = r#"(request,{surface}) => {
   w.navigation?.abort();
   return true;
 }"#;
+
+pub(super) async fn display_turn(reader: &mut ChatGptReader, r: &Value) -> Result<Value, ChatGptReadError> {
+    let observation = dom(reader, json!({"scope":r["scope"],"cachePolicy":r["cachePolicy"],"gateDenied":true})).await?;
+    let snapshot = serde_json::from_str(observation["snapshot"].as_str().ok_or(InvalidResponse)?)
+        .map_err(|_| InvalidResponse)?;
+    turn(r, &snapshot).ok_or(InvalidResponse)
+}
 
 async fn dom(reader: &mut ChatGptReader, args: Value) -> Result<Value, ChatGptReadError> {
     let expression = format!("/* herder.chatgpt.rendered */\n({NATIVE})({DOM},{args})");

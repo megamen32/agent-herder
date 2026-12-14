@@ -251,6 +251,10 @@ fn only_display_can_use_old_mounted_data_during_cooldown() {
 }
 
 impl ChatGptReader {
+    pub async fn read_conversation(&mut self, id: &str) -> Result<Vec<super::NormalizedMessage>, ChatGptReadError> {
+        Ok(self.snapshot(id, true).await?.messages)
+    }
+
     pub(crate) async fn verify_account_pin(&mut self) -> Result<(), ChatGptReadError> {
         let gated = self.cdp.is_bezbrowser();
         let gate = if gated {
