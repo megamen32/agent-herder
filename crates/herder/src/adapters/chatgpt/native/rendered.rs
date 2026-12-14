@@ -220,7 +220,11 @@ enum Outcome {
 
 fn decide(r: &Value, s: &Value, cooldown: bool, now: u64) -> Outcome {
     if let Some(value) = turn(r, s) {
-        return if first(r) {
+        return if first(r) && !s["clicked"].as_u64().is_some_and(|clicked| {
+            now.checked_sub(clicked).is_some_and(|age| age <= 180_000)
+        }) {
+            Outcome::Reject
+        } else if first(r) {
             Outcome::Confirm(value)
         } else {
             Outcome::Return(value)
@@ -359,6 +363,8 @@ mod tests {
     #[test]
     fn exact_first_receipt() {
         let (r, s) = fixture();
+        assert_eq!(decide(&r, &s, false, 180_002), Outcome::Reject);
+        assert_eq!(decide(&r, &s, false, 0), Outcome::Reject);
         assert_eq!(
             turn(&r, &s),
             Some(json!({"id":"chat","messageId":"prompt"}))

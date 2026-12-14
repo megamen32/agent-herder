@@ -178,10 +178,6 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   };
   // The optimistic /c/local-chatgpt:<uuid> route is not a real chat yet.
   const localRoute = path => /^\/c\/local-chatgpt(?::|%3A)[0-9a-f-]{36}$/i.test(path);
-  const visibleRoute = () => {
-    const route = location.pathname.startsWith('/c/') ? location.pathname.slice(3) : null;
-    return validId(route) ? route : null;
-  };
   const ensureChatMode = async pin => {
     let current = null;
     for (let i = 0; i < 120 && !current; ++i) {
@@ -541,7 +537,7 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     return true;
   }
   if (request.op === 'witness') {
-    const candidate = witness?.route ?? visibleRoute();
+    const candidate = witness?.route;
     const route = firstSendWitnessRoute({ticketMatches: witness?.ticket === request.ticket,
       scopeMatches: witness?.scope === request.scope, targetMatches: witness?.target === id, target: id,
       clicked: witness?.clicked, interrupted: witness?.interrupted, route: candidate, knownRoute: witness?.known?.has(candidate),
@@ -562,7 +558,7 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     const bound = () => validId(target) && exact(target) &&
       (!request.observedId || request.observedId === target) &&
       globalThis[witnessKey] === witness &&
-      (id !== null || (!witness.interrupted && (witness.route ?? visibleRoute()) === target &&
+      (id !== null || (!witness.interrupted && !witness.outsideSend && witness.route === target &&
         !witness.known.has(target)));
     if (!bound()) fail('preflight');
     let users;
@@ -584,9 +580,8 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
       const row = now.rows.get(target);
       if (!row) return {id: target, messageId: null}; // History can arrive ahead of the new inventory entry.
       if (row.is_archived || row.is_temporary_chat) fail('preflight');
-      if (witness.complete && now.complete) {
-        if (now.rows.size !== witness.known.size + 1 || [...witness.known].some(key => !now.rows.has(key))) fail('preflight');
-      } else if (!firstSendReceiptFresh({conversationCreated: row.create_time, messageCreated: after[0].created, clickedMs: witness.clicked, allowanceMs: 180_000})) fail('preflight');
+      if (!firstSendReceiptFresh({conversationCreated: row.create_time, messageCreated: after[0].created,
+        clickedMs: witness.clicked, allowanceMs: 180_000})) fail('preflight');
     }
     if (after.length) {
       if (!await sameAccount() || !bound()) fail('preflight');

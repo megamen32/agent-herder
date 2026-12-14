@@ -150,6 +150,44 @@ async fn initializing_for_a_read_never_creates_tabs() {
 }
 
 #[tokio::test]
+async fn unknown_recovery_binds_only_the_receipted_input_even_with_identical_prompts() {
+    struct Recovery(Arc<Browser>, AtomicUsize);
+    impl BrowserMcp for Recovery {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            let expr = args["params"]["expression"].as_str().unwrap_or("");
+            let mut envelope = json!({"origin":"https://chatgpt.com","scope":"a".repeat(64),
+                "path":format!("/c/{REMOTE}"),"href":format!("https://chatgpt.com/c/{REMOTE}")});
+            envelope["value"] = if expr.starts_with("/* herder.chatgpt.rendered") {
+                json!({"snapshot":"{}","now":10})
+            } else if expr.starts_with("/* herder.chatgpt.receipt") {
+                assert!(expr.contains("\"ticket\":\"mine\""));
+                self.1.fetch_add(1, Ordering::SeqCst);
+                json!({"id":REMOTE,"messageId":"mine-input"})
+            } else if expr.starts_with("/* herder.chatgpt.read") {
+                json!({"id":REMOTE,"messages":[{"id":"mine-input","role":"user","text":"same"},
+                    {"id":"other-input","role":"user","text":"same"}]})
+            } else if expr.contains("location.pathname") { Value::Null }
+            else { return self.0.call(tool, args); };
+            Ok(json!({"result":{"value":envelope}}))
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let browser = Arc::new(Recovery(Arc::new(Browser::default()), AtomicUsize::new(0)));
+    let mut config = config(home.path(), browser.0.clone());
+    config.bezbrowser = Some(browser.clone());
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let draft = sessions.drafts.create("fixture").unwrap();
+    sessions.drafts.begin(&draft.id).unwrap();
+    sessions.drafts.arm_chatgpt(&draft.id, "input", "same", "mine", sessions.anchor.target(), vec![]).unwrap();
+    sessions.drafts.uncertain_chatgpt(&draft.id, REMOTE).unwrap();
+    let id = config.provider.public_draft(&draft);
+    let rows = sessions.chatgpt_receipt_messages(&config, &id, "input").await.unwrap();
+    assert_eq!(rows[0]["id"], "mine-input");
+    assert_eq!(sessions.drafts.get(&draft.id).unwrap().first_message.as_deref(), Some("mine-input"));
+    assert_eq!(browser.1.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn repeated_unknown_get_never_creates_tabs() {
     let home = tempfile::tempdir().unwrap();
     let browser = Arc::new(Browser::default());
