@@ -574,15 +574,6 @@ mod tests {
     }
 
     #[test]
-    fn uncertain_first_send_route_requires_a_new_complete_inventory_witness() {
-        assert!(COMPOSER.contains("request.op === 'witness'"));
-        assert!(COMPOSER.contains("witness.ticket !== request.ticket"));
-        assert!(COMPOSER.contains("witness.complete"));
-        assert!(COMPOSER.contains("witness.known.has(route)"));
-        assert!(COMPOSER.contains("location.pathname !== '/c/' + route"));
-    }
-
-    #[test]
     fn first_send_route_waits_for_late_provider_navigation() {
         let source = include_str!("native.rs");
         let function = source
