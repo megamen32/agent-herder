@@ -270,6 +270,40 @@ async fn stop<C: BoundedNativeInterrupt + Send + Sync + 'static>(
         .unwrap()
 }
 
+struct WatchdogControl(AtomicUsize);
+impl BrowserInputInterrupt for WatchdogControl {
+    fn input_message_id(&self, stored: &str) -> Option<String> {
+        stored.strip_prefix("ahap-receipt:v1:").and_then(|v| serde_json::from_str::<Value>(v).ok()).and_then(|v| v["native_id"].as_str().map(str::to_owned))
+    }
+    fn interrupt_input(&self, _: &SessionAddress, _: &str) -> InterruptAttempt {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        InterruptAttempt::Interrupted
+    }
+}
+
+#[test]
+fn watchdog_interrupt_obeys_fences_and_is_idempotent() {
+    let f = Fixture::new("chatgpt");
+    f.input("delivery", "owner", Some(&message("input")), true);
+    let app = f.app("chatgpt");
+    let control = WatchdogControl(AtomicUsize::new(0));
+    let session = SessionRef("s".into());
+    let call = || app.authority.watchdog_interrupt_browser(&identity("owner"), &app.grants, &session, &app.instance, "watchdog-key", "now", "delivery", &control);
+    f.writer().connection().execute("INSERT INTO humanstop_holds(scope_ref,reason,created_at) VALUES('session:s','human','now')", []).unwrap();
+    assert!(call().is_err());
+    assert_eq!(control.0.load(Ordering::SeqCst), 0);
+    f.writer().connection().execute("UPDATE humanstop_holds SET released_at='later'", []).unwrap();
+    assert_eq!(call().unwrap(), InterruptDisposition::InterruptAcknowledged);
+    assert_eq!(call().unwrap(), InterruptDisposition::InterruptAcknowledged);
+    assert_eq!(control.0.load(Ordering::SeqCst), 1);
+    let db = f.writer();
+    let active: i64 = db.connection().query_row("SELECT count(*) FROM humanstop_holds WHERE released_at IS NULL", [], |r| r.get(0)).unwrap();
+    assert_eq!(active, 0);
+    db.connection().execute("UPDATE humanstop_holds SET released_at=NULL, reason='human-later'", []).unwrap();
+    assert!(call().is_err());
+    assert_eq!(control.0.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn browser_interrupt_uses_latest_input_and_replays_its_receipt_after_restart() {
     for harness in ["chatgpt", "zai"] {

@@ -228,6 +228,44 @@ impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
 }
 
 impl ScopedAuthority {
+    /// Interrupt an exact automated delivery without creating or releasing a human hold.
+    pub(crate) fn watchdog_interrupt_browser(
+        &self,
+        identity: &ConnectionIdentity,
+        grants: &[Grant],
+        session: &SessionRef,
+        instance: &InstanceRef,
+        request_key: &str,
+        now: &str,
+        expected_delivery_key: &str,
+        control: &dyn BrowserInputInterrupt,
+    ) -> Result<InterruptDisposition, GateError> {
+        identity.authorize(grants, &PrivateResource::Session(session.clone()), Action::Write)
+            .map_err(|_| GateError::Invalid)?;
+        let Caller::Principal(principal) = identity.caller() else { return Err(GateError::Invalid) };
+        if [request_key, now, expected_delivery_key].iter().any(|s| s.is_empty() || s.len() > 4096 || s.chars().any(char::is_control)) {
+            return Err(GateError::Invalid);
+        }
+        let (_gate, mut writer) = self.lock_wait()?;
+        let tx = writer.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| GateError::Store)?;
+        let target: Option<(String, String)> = tx.query_row(
+            "SELECT b.native_session_id,s.scope_generation FROM humanstop_sessions s JOIN session_bindings b ON b.session_ref=s.session_ref WHERE s.session_ref=?1 AND s.authority_generation=?2 AND b.node_ref=?3 AND b.instance_id=?4 AND length(b.native_session_id)>0 AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=s.session_ref AND scope_ref='global') AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=s.session_ref AND scope_ref='session:'||s.session_ref)",
+            params![session.0,self.generation,instance.node.0,instance.instance_id], |r| Ok((r.get(0)?,r.get(1)?))
+        ).optional().map_err(|_| GateError::Store)?;
+        let (native_session_id, generation) = target.ok_or(GateError::Invalid)?;
+        let address = SessionAddress { instance: instance.clone(), native_session_id };
+        let binding = crate::application::reconcile::ReceiptBinding {
+            intent_id: "watchdog", principal: &principal.id.0, target_ref: &session.0,
+            request_key, address: &address,
+        };
+        if super::scope_held(&tx, &binding)? { return Err(GateError::Unavailable); }
+        let attempt = browser_input::reserve(&tx, control, &session.0, &address, &generation,
+            &principal.id.0, request_key, now, Some(expected_delivery_key))?;
+        tx.commit().map_err(|_| GateError::Store)?;
+        attempt.finish(writer.connection(), control, &address, now)
+    }
+
     /// Wait for the canonical gate, then validate exact scoped membership and
     /// commit the hold under that same guard. No DB transaction spans the wait.
     fn stop_exact_session(
