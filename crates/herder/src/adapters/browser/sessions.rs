@@ -1,4 +1,5 @@
 mod archive;
+mod normalize;
 mod anchor;
 mod reservation;
 #[cfg(test)]
@@ -20,18 +21,15 @@ use crate::{
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use tokio::time::{Duration, Instant, sleep, timeout_at};
-
 // Leave time for target cleanup and for the reply to cross the owner RPC boundary.
 const CLEANUP_BUDGET: Duration = Duration::from_secs(10);
 // Reserve time to close the sender and persist a cleared home draft.
 const DRAFT_CLEANUP_BUDGET: Duration = Duration::from_secs(20);
 const DRAFT_CLOSE_RESERVE: Duration = Duration::from_secs(1);
 const REPLY_MARGIN: Duration = Duration::from_secs(2);
-
 fn poll_deadline() -> Instant {
     Instant::now() + super::BROWSER_RPC_TIMEOUT - CLEANUP_BUDGET - REPLY_MARGIN
 }
-
 enum SessionId<'a> {
     Remote(&'a str),
     Draft(String),
@@ -1235,6 +1233,8 @@ impl Sessions {
         recovery: Option<&RecoveryInput>,
     ) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Unknown};
+        let normalized = (config.provider == Provider::ChatGpt).then(|| normalize::normalize(text));
+        let text = normalized.as_deref().unwrap_or(text);
         let deadline = poll_deadline();
         if recovery.is_some() && !config.provider.supports_guarded_recovery() {
             return Err(BeforeSend);

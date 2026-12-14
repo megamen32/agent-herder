@@ -56,6 +56,63 @@ test('home cleanup rechecks the selected editor immediately before delete', asyn
   }
 });
 const composer = runInNewContext('(() => {\n' + source + '\nreturn useChatGptComposer;\n})()', Object.create(null));
+test('insertion command preserves text and escapes multiline HTML', () => {
+  for (const [text, command, value] of [
+    ['a<&>', 'insertText', 'a<&>'], ['a\nb', 'insertHTML', 'a<br>b'],
+    ['<&>\nx', 'insertHTML', '&lt;&amp;&gt;<br>x'], ['a\n\n&<b>', 'insertHTML', 'a<br><br>&amp;&lt;b&gt;'],
+  ]) {
+    const result = composer.insertCommand(text);
+    assert.equal(result.command, command); assert.equal(result.value, value);
+  }
+});
+test('pressed modes identify chat and work', () => {
+  for (const [selected, expected] of [[[], 'chat'], [['Чат'], 'chat'], [['Работа'], 'work'],
+    [['Work'], 'work'], [['Чат', 'Работа'], null], [['Что-то'], null]])
+    assert.equal(composer.pressedMode(selected), expected);
+});
+test('chat toggle selection is exact and visible', () => {
+  const toggle = (text, visible = true) => ({text, visible});
+  const chat = toggle('Чат');
+  for (const [items, expected] of [[[toggle('Работа'), chat], chat], [[toggle('ChatGPT')], null],
+    [[toggle('Чат и приложения')], null], [[toggle('Чат', false)], null], [[], null]])
+    assert.equal(composer.chatToggle(items), expected);
+});
+test('baseline switches a work-mode home composer to chat', async () => {
+  let work = true;
+  const button = (text, attrs = {}) => ({innerText: text, getAttribute: key => attrs[key] ?? null});
+  const switcher = button('ChatGPT', {'aria-label': 'Переключить режим, текущий режим: ChatGPT'});
+  const chat = button('Чат'); const job = button('Работа');
+  chat.getAttribute = key => key === 'aria-pressed' ? String(!work) : null;
+  job.getAttribute = key => key === 'aria-pressed' ? String(work) : null;
+  chat.click = () => { work = false; };
+  const form = {querySelector: () => null};
+  const editor = {value: '', closest: () => form, getAttribute: () => null};
+  const document = {querySelector: () => null, querySelectorAll: selector =>
+    selector === 'button' ? [switcher, chat, job] : selector === 'button[aria-pressed]' ? [chat, job] :
+      selector === 'button[aria-pressed="true"]' ? [work ? job : chat] : []};
+  const run = runInNewContext(source + '\nuseChatGptComposer', {document, navigation: {}, setTimeout: f => f()});
+  await run({op: 'baseline', scope: 'one', id: null, text: 'hello'}, {
+    exact: () => true, surface: () => ({editor, buttons: []}), sameAccount: async () => true,
+    visible: () => true, list: async () => ({items: []}), fail: (_, reason) => { throw Error(reason); }});
+  assert.equal(work, false);
+});
+test('multiline fill inserts HTML and verifies the draft', async () => {
+  const text = 'a<&\nb'; let listener; let call;
+  const form = {querySelector: () => null, addEventListener() {}};
+  const editor = {innerText: '', textContent: '', closest: () => form, getAttribute: () => null,
+    focus() { document.activeElement = this; }, addEventListener(_, fn) { listener = fn; }, removeEventListener() {}};
+  const button = {form, getAttribute: key => key === 'type' ? 'submit' : null};
+  const mode = {innerText: 'Chat', getAttribute: () => null};
+  const document = {querySelector: () => null, querySelectorAll: selector => selector === 'button' ? [mode] : [],
+    execCommand(command, _, value) { call = [command, value]; editor.innerText = text; editor.textContent = text; listener(); }};
+  const run = runInNewContext(source + '\nuseChatGptComposer', {document, navigation: {}, AbortController, setTimeout: f => f()});
+  const api = {exact: () => true, surface: () => ({editor, buttons: [button]}), sameAccount: async () => true,
+    visible: () => true, list: async () => ({items: []}), fail: (_, reason) => { throw Error(reason); }};
+  const request = {scope: 'one', id: null, text, ticket: 'ticket'};
+  await run({...request, op: 'baseline'}, api);
+  assert.equal(await run({...request, op: 'fill'}, api), true);
+  assert.deepEqual(call, ['insertHTML', 'a&lt;&amp;<br>b']);
+});
 
 test('a fresh home editor can appear before its busy control settles', () => {
   for (const [home, editor, busy, wait] of [
