@@ -23,7 +23,7 @@ import { SessionMetadata } from "./session-metadata.js";
 import { ServiceTierControl, ServiceTierPanel, useServiceTierControl } from "./service-tier-control.js";
 import { AutopilotGoalPanel } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip } from "./native-permission.js";
-import { ComposerQueue, canEditQueuedEntry, deliveryHost, hostOutbox } from "./composer-queue.js";
+import { ComposerQueue, canEditQueuedEntry, continuationEntries, deliveryHost, hostOutbox, UnaddressedQueue, useHostDraft } from "./composer-queue.js";
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
 import { emptyInspectorText, sessionDetailsErrorText } from "./session-error-text.js";
 import { HarnessAutomationSettings, withAutopilotHarness } from "./harness-automation-settings.js";
@@ -969,23 +969,19 @@ function App() {
   const [autopilotPolicySaved, setAutopilotPolicySaved] = React.useState(false);
   const [automationSettings, setAutomationSettings] = React.useState<"autocontinue" | "autopilot" | "launch-policy" | undefined>(() => ["autocontinue","autopilot","launch-policy"].includes(readPage()) ? readPage() as "autocontinue" | "autopilot" | "launch-policy" : undefined);
   const [collapsedChildren, setCollapsedChildren] = React.useState<Set<string>>(new Set());
-  const [composer, setComposer] = React.useState("");
-  const [composerImages, setComposerImages] = React.useState<UploadedImage[]>([]);
-  const [queueEdit,setQueueEdit]=React.useState<{inputId:string;sessionKey:string;expectedText:string;draft:string;images:UploadedImage[];unknown?:boolean}>();
+  const draftHost = details?.session && keyOf(details.session) === activeKey ? details.session.hostId : undefined;
+  const [composer, setComposer] = useHostDraft(activeKey, draftHost, "");
+  const [composerImages, setComposerImages] = useHostDraft<UploadedImage[]>(activeKey, draftHost, []);
+  const [queueEdit,setQueueEdit]=useHostDraft<{inputId:string;sessionKey:string;expectedText:string;draft:string;images:UploadedImage[];unknown?:boolean} | undefined>(activeKey, draftHost, undefined);
   const [queueEditError,setQueueEditError]=React.useState('');
   const [queueEditSaving,setQueueEditSaving]=React.useState(false);
-  React.useEffect(()=>{
-    if(queueEdit&&queueEdit.sessionKey!==activeKey){
-      setComposer(queueEdit.draft);setQueueEdit(undefined);setQueueEditError('');
-    }
-  },[activeKey]);
   const [deliveryMenuOpen, setDeliveryMenuOpen] = React.useState(false);
   const [imageUploading, setImageUploading] = React.useState(false);
   const [imageError, setImageError] = React.useState<string>();
   const imageInputRef = React.useRef<HTMLInputElement>(null);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const composerTextareaRef = React.useRef<HTMLTextAreaElement>(null);
-  React.useEffect(() => { setComposerImages([]); setImageError(undefined); }, [activeKey]);
+  React.useEffect(() => { setImageError(undefined); setQueueEditError(''); }, [activeKey, draftHost]);
   const [loading, setLoading] = React.useState(true);
   const [sessionsRefreshing, setSessionsRefreshing] = React.useState(false);
   const [sessionsTimingMs, setSessionsTimingMs] = React.useState<number>();
@@ -1987,7 +1983,7 @@ function App() {
         return;
       }
       if (action === "resume" && ["codex", "zcode", "fast-agent"].includes(harness)) {
-        const intent = planContinuation(hostOutbox(outboxRef.current, activeSession?.hostId), activeKey);
+        const intent = planContinuation(continuationEntries(outboxRef.current, activeSession?.hostId), activeKey);
         if (!intent.alreadyPending && !messageDispatcherRef.current.hasPending(intent.inputId)) {
           await submitOutboxEntry(activeKey, intent.text, "queue", intent.inputId);
         }
@@ -2187,7 +2183,7 @@ function App() {
     }, { inputId, onCancelled: () => setOutbox((current) => updateOutboxEntry(current, inputId, { status: "ready", note: "Чат остановлен. Это сообщение не отправлено; отправьте его явно, если хотите продолжить." })) });
   };
   const sendMessage = async (mode: DeliveryMode = effectiveDeliveryMode) => {
-    if (!activeKey || readOnlySession || imageUploading || (!composer.trim() && !composerImages.length)) return;
+    if (!activeKey || !draftHost || draftHost !== activeSession?.hostId || readOnlySession || imageUploading || (!composer.trim() && !composerImages.length)) return;
     if(queueEdit){await saveQueueEdit();return;}
     const draft = composer;
     const text = draft.trim() || (activeSession?.harness === "chatgpt" && nativeCapabilities?.stableInputIdRequired ? "" : "Посмотрите прикреплённый файл.");
@@ -2574,6 +2570,7 @@ function App() {
       </div>}
       {!showCreateSession && !showWorkflows && !showStatistics && !showJobs && !showQuota && showScrollToLatest && <button className="scroll-latest" aria-label="Прокрутить к последним" onClick={scrollToBottom}>↓</button>}
       {!showWorkflows && !showStatistics && !showJobs && !showQuota && <div className="composer-stack">
+      <UnaddressedQueue entries={outbox}/>
       <div className="activity-slot">{!showCreateSession && sessionActivity && <div className={`activity-line activity-${sessionActivity.kind}`} role="status" aria-live="polite"><span className="pulse-dot" aria-hidden="true" />{activeSession?.status === "running" && !sending ? <span><ActivityElapsed sinceMs={runningSince} />{sessionActivity.label ? <em className="activity-detail"> · {sessionActivity.label}</em> : null}</span> : <span>{sessionActivity.label}</span>}</div>}</div>
       {!showCreateSession && activeSession?.harness === "zcode" && activeSession.hostId && <QueueProcessingControl target={{hostId:activeSession.hostId,harness:activeSession.harness,sessionId:activeSession.id}} readState={readSessionQueueProcessing} resume={submitSessionQueueProcessing}/>}
       {activeOutbox.length>0&&<ComposerQueue entries={activeOutbox} busy={cancellingOutbox} pending={id=>messageDispatcherRef.current.hasPending(id)} canSteer={entry=>canSteerOutboxEntry(entry,splitKey(entry.sessionKey).harness,harnessAdapters.find(adapter=>adapter.id===splitKey(entry.sessionKey).harness)?.capabilities?.steer===true)} onSteer={id=>void steerOutboxEntry(id)} onCancel={id=>void deleteOutboxEntry(id)} onEdit={id=>void editOutboxEntry(id)} onCheck={entry=>void checkOutboxEntry(entry)} onRetry={id=>void retryOutboxEntry(id)} onDismiss={dismissOutboxEntry}/>}

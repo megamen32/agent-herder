@@ -1,8 +1,41 @@
 import * as React from 'react';
-import {canDeleteOutboxEntry,outboxStatusLabel,type OutboxEntry} from './composer-delivery.js';
+import {canDeleteOutboxEntry,isOutboxUnfinished,outboxStatusLabel,type OutboxEntry} from './composer-delivery.js';
 import './composer-queue.css';
 
 type Address = Pick<OutboxEntry, 'hostId'>;
+
+export const draftKey = (sessionKey?: string, hostId?: string) => JSON.stringify([sessionKey, hostId]);
+
+// Capture the address in the setter too: an upload may finish after a host switch.
+export function useHostDraft<T>(sessionKey: string | undefined, hostId: string | undefined, initial: T) {
+  const key = draftKey(sessionKey, hostId);
+  const [values, setValues] = React.useState<Record<string,T>>({});
+  const update = (value: React.SetStateAction<T>) => setValues(previous => ({
+    ...previous, [key]: typeof value === 'function'
+      ? (value as (prior:T)=>T)(previous[key] ?? initial) : value,
+  }));
+  return [values[key] ?? initial, update] as const;
+}
+
+export function continuationEntries(entries: OutboxEntry[], hostId?: string) {
+  const uncertain = entries.filter(entry => !entry.hostId && entry.status !== 'ready' && isOutboxUnfinished(entry));
+  return uncertain.concat(hostOutbox(entries, hostId));
+}
+
+export function UnaddressedQueue({entries}: {entries: OutboxEntry[]}) {
+  const legacy = entries.filter(entry => !entry.hostId && isOutboxUnfinished(entry));
+  if (!legacy.length) return null;
+  return <details className="composer-queue">
+    <summary>Без подтверждённого адреса ({legacy.length})</summary>
+    <p>Получатель неизвестен. Текст можно скопировать. Проверьте доставку перед повторной отправкой.</p>
+    {legacy.map(entry => <section key={entry.inputId}>
+      <small>{entry.sessionKey} · {outboxStatusLabel(entry.status)}</small>
+      <pre>{entry.text}</pre>
+      {entry.images?.map(image => <a key={image.id} download={image.fileName}
+        href={`/api/session-${image.kind === 'file' ? 'files' : 'images'}/${encodeURIComponent(image.id)}`}>{image.fileName}</a>)}
+    </section>)}
+  </details>;
+}
 
 export function deliveryHost(saved?: Address, selected?: string, catalog?: string) {
   // A legacy entry has no proven recipient, even if the current selection matches its key.
