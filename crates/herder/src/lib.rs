@@ -101,7 +101,6 @@ pub mod application {
     pub mod recent;
     pub mod reconcile;
     pub mod resource;
-    pub mod stall_watchdog;
     pub mod router_quota;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod scoped_stop;
@@ -122,6 +121,7 @@ pub mod domain {
     pub mod completion;
     pub mod recovery;
     pub mod resource;
+    pub mod stall_watchdog;
     pub mod transcript;
     pub mod turn_settings;
 }
