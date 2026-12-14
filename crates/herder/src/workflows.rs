@@ -3062,6 +3062,8 @@ pub struct WorkflowApplication {
     #[cfg(test)]
     immediate_test_effect: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
+    synchronous_test_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    #[cfg(test)]
     immediate_test_write: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     #[cfg(test)]
     immediate_test_before_dispatch: Option<Arc<dyn Fn(&str) + Send + Sync>>,
@@ -4146,6 +4148,8 @@ impl WorkflowApplication {
             #[cfg(test)]
             immediate_test_effect: None,
             #[cfg(test)]
+            synchronous_test_gate: None,
+            #[cfg(test)]
             immediate_test_write: None,
             #[cfg(test)]
             immediate_test_before_dispatch: None,
@@ -4261,6 +4265,8 @@ impl WorkflowApplication {
             slots: Arc::clone(&self.slots),
             #[cfg(test)]
             immediate_test_effect: self.immediate_test_effect.clone(),
+            #[cfg(test)]
+            synchronous_test_gate: self.synchronous_test_gate.clone(),
             #[cfg(test)]
             immediate_test_write: self.immediate_test_write.clone(),
             #[cfg(test)]
@@ -10720,6 +10726,8 @@ fn run_step_with_ask_keys(
         Arc::new(AtomicBool::new(false)),
         None,
         None,
+        #[cfg(test)]
+        None,
     )
 }
 fn run_step_interruptible(
@@ -10730,6 +10738,7 @@ fn run_step_interruptible(
     cancelled: Arc<AtomicBool>,
     cpu: Option<(u64, Arc<AtomicU64>)>,
     native_loader: Option<native_exec::ReplayLoader>,
+    #[cfg(test)] synchronous_test_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 ) -> StepResult {
     let runtime = match Runtime::new() {
         Ok(runtime) => runtime,
@@ -10797,6 +10806,12 @@ fn run_step_interruptible(
     });
 
     let result = context.with(|ctx| {
+        #[cfg(test)]
+        if let Some(gate) = synchronous_test_gate {
+            ctx.globals()
+                .set("__testGate", Func::from(move || gate()))
+                .map_err(|error| error.to_string())?;
+        }
         ctx.globals()
             .set("__call", host_call)
             .map_err(|error| error.to_string())?;
@@ -17255,54 +17270,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn cancellation_interrupts_a_synchronous_step() {
-        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = Arc::clone(&cancelled);
-        let task = tokio::task::spawn_blocking(move || {
-            run_step_interruptible(
-                "async function main() { while (true) {} }",
-                &Journal::new(),
-                &Value::Null,
-                true,
-                flag,
-                None,
-                None,
-            )
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
-        let result = tokio::time::timeout(Duration::from_secs(2), task)
-            .await
-            .expect("step did not stop")
-            .unwrap();
-        assert!(matches!(result, StepResult::Failed(_)));
-    }
-
-    #[tokio::test]
-    async fn long_synchronous_workflow_does_not_block_another_run() {
-        let directory = tempfile::tempdir().unwrap();
-        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let slow = application.jobs.start("workflow", "slow", None).unwrap();
-        let fast = application.jobs.start("workflow", "fast", None).unwrap();
-        let started = std::time::Instant::now();
-        application.spawn_advance(slow.id.clone(), "async function main() { let n = 0; for (let i = 0; i < 20000000; i++) n += i; return n; }".into(), Journal::new());
-        tokio::task::yield_now().await;
-        application.spawn_advance(
-            fast.id.clone(),
-            "async function main() { return 42; }".into(),
-            Journal::new(),
-        );
-        let done = terminal(&application, &fast.id).await;
-        assert_eq!(done.state, JobState::Completed);
-        let slow_record = application.jobs.get(&slow.id).unwrap().unwrap();
-        assert_eq!(slow_record.state, JobState::Running, "{slow_record:?}");
-        assert!(
-            started.elapsed() < Duration::from_millis(600),
-            "fast run was blocked for {:?}",
-            started.elapsed()
-        );
-    }
+    include!("workflows/tests/synchronous.rs");
 
     #[tokio::test]
     async fn waiting_workflow_without_snapshot_fails() {
