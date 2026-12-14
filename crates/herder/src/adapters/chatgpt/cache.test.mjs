@@ -4,6 +4,34 @@ import {webcrypto, createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
 
+test('offline activity and page history reuse never start a second fetch', async () => {
+  const dataset={themeAccountId:'fixture',themeUserId:'user'};
+  const location={origin:'https://chatgpt.com',pathname:'/c/abc',href:'https://chatgpt.com/c/abc'};
+  const data={conversation_id:'abc',current_node:'m',mapping:{m:{message:{id:'m',author:{role:'user'},content:{content_type:'text',parts:['hello']}}}}};
+  let calls=0;
+  const context=vm.createContext({performance,crypto:webcrypto,TextEncoder,TextDecoder,URL,location,setTimeout:(fn,ms)=>setTimeout(fn,ms).unref(),
+    document:{documentElement:{dataset},readyState:'loading',querySelector:()=>null},
+    fetch:async()=>++calls===1?Response.json(data):new Response(null,{status:429,headers:{'Retry-After':'987'}})});
+  vm.runInContext('globalThis.window=globalThis',context);
+  const load=async file=>vm.runInContext(`(${await readFile(new URL(file,import.meta.url),'utf8')})`,context);
+  const native=await load('native.js'),read=await load('read.js');
+  const run=op=>native(read,{op,id:'abc',gateDenied:true,cachePolicy:{localOnly:op==='activity',reuse:15000,maxAge:30000,observeBytes:1048576},scope:createHash('sha256').update('fixture').digest('hex')});
+  assert.equal((await run('activity')).value?.activity,'unknown');
+  const wrapped=context.fetch;
+  assert.equal(calls,0);
+  const response=await context.fetch('/backend-api/conversation/abc');
+  assert.deepEqual(await response.json(),data);
+  assert.equal((await run('read')).value?.messages[0]?.text,'hello');
+  assert.equal(context.fetch,wrapped);
+  assert.equal((await context.fetch('/backend-api/conversation/abc')).status,429);
+  const limited=await run('read');
+  assert.equal(limited.status,429);
+  assert.equal(limited.retryAfter,'987');
+  dataset.themeAccountId='other';
+  assert.ok((await run('read')).error);
+  assert.equal(calls,2);
+});
+
 test('a session recheck propagates 429 and pre-click proof without retry', async () => {
   let calls = 0;
   const native = vm.runInNewContext(`(${await readFile(new URL('native.js',import.meta.url),'utf8')})`, {

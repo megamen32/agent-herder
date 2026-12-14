@@ -67,6 +67,47 @@ async function chatGptNative(operation, request) {
     }
     return cache.entries.get(path)?.data;
   };
+  // Observe the page's own history GET. Never consume the site's stream or change its promise.
+  const hook = Symbol.for('agent-herder.chatgpt.history-observer');
+  const observeBytes = passive?.observeBytes || request.observeBytes;
+  if (observeBytes && typeof window !== 'undefined' && !window[hook]) {
+    const original = window.fetch;
+    const state = {pending:null};
+    const capture = async (response, limit) => {
+      if (!response.ok || response.redirected || !response.headers.get('content-type')?.includes('application/json') ||
+          Number(response.headers.get('content-length')) > limit) return;
+      const reader = response.clone().body?.getReader();
+      if (!reader) return;
+      const decoder = new TextDecoder();
+      let body = '', size = 0;
+      for (;;) {
+        const {done,value} = await reader.read();
+        if (done) return JSON.parse(body + decoder.decode());
+        size += value.byteLength;
+        if (size > limit) { void reader.cancel().catch(()=>{}); return; }
+        body += decoder.decode(value,{stream:true});
+      }
+    };
+    window.fetch = function(input, init) {
+      const result = original.apply(this, arguments);
+      try {
+        const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url, location.href);
+        const id = url.pathname.match(/^\/backend-api\/conversations?\/([\w-]{1,128})$/)?.[1];
+        if (id && url.origin === origin && exact(id) && (init?.method ?? input.method ?? 'GET') === 'GET') {
+          const {themeAccountId,themeUserId} = document.documentElement.dataset;
+          const pending = {id,account:themeAccountId,user:themeUserId,time:performance.now()};
+          state.pending = pending;
+          pending.data = result.then(r => {
+            if (r.status !== 429) return capture(r, observeBytes);
+            pending.limit = {status:429,retryAfter:r.headers.get('Retry-After')?.slice(0,128)};
+          }).catch(()=>undefined);
+          setTimeout(() => { if (state.pending === pending) state.pending = null; }, 15000);
+        }
+      } catch { /* Observation must not disturb the page. */ }
+      return result;
+    };
+    window[hook] = state;
+  }
   const get = async path => {
     const hit = recent(path);
     if (hit) return hit;
@@ -118,9 +159,23 @@ async function chatGptNative(operation, request) {
       }
     }
   };
+  const observedConversation = async id => {
+    const observed = page && window[hook]?.pending;
+    if (observed && observed.id === id && exact(id) && observed.account === account && observed.user === user &&
+        performance.now() - observed.time < passive.reuse) {
+      const data = await Promise.race([observed.data, new Promise(resolve => setTimeout(resolve, 150))]);
+      if (!unchanged()) fail('account');
+      if (window[hook].pending !== observed) fail('cache_miss');
+      if (observed.limit) {
+        window[hook].pending = null;
+        throw Object.assign(new ReadFailure('provider',429), {retryAfter:observed.limit.retryAfter});
+      }
+      if (data?.conversation_id === id && data.mapping?.[data.current_node]) return data;
+    }
+  };
   const conversation = async (id, turns, legacy = false) => {
     if (!validId(id)) fail('invalid');
-    const cached = cachedConversation(id);
+    const cached = cachedConversation(id) || await observedConversation(id);
     if (cached) return cached;
     try {
       return identified(id, await get('/backend-api/conversations/' + encodeURIComponent(id) +
@@ -268,9 +323,10 @@ async function chatGptNative(operation, request) {
     }
     if (nativeActivity(detail) === 'busy') return 'busy';
     if (page && !detail) {
-      detail = cachedConversation(id);
+      detail = cachedConversation(id) || await observedConversation(id);
       if (nativeActivity(detail) !== 'unknown') return nativeActivity(detail);
     }
+    if (passive?.localOnly && request.gateDenied) return 'unknown';
     const rows = (await list(0, 100)).items.filter(row => row?.id === id);
     if (rows.length > 1) fail('invalid');
     const listed = nativeActivity(rows[0]);

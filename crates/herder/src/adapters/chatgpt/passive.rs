@@ -221,10 +221,12 @@ pub struct ConversationSnapshot {
     pub omitted: Option<bool>,
     pub contiguous_tail_start: Option<String>,
 }
+pub(super) const OBSERVE_BYTES: usize = 2 * 1024 * 1024;
 pub(super) fn cache_policy(op: &str, display: bool, denied: bool) -> serde_json::Value {
     match op {
         "read" | "list" | "activity" => json!({
-            "maxAge": 30_000, "reuse": 15_000,
+            "maxAge": 30_000, "reuse": 15_000, "observeBytes": OBSERVE_BYTES,
+            "localOnly": op == "activity",
             "mounted": denied && display && op == "read",
             "sidebar": denied && op == "list",
         }),
@@ -242,6 +244,7 @@ fn only_display_can_use_old_mounted_data_during_cooldown() {
         ("list", false, true, false, true),
     ] {
         let policy = cache_policy(op, display, denied);
+        assert_eq!(policy["localOnly"], op == "activity");
         assert_eq!(policy["mounted"], mounted);
         assert_eq!(policy["sidebar"], sidebar);
     }
