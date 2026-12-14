@@ -69,11 +69,14 @@ test('passive snapshots and sidebar work offline, reject stale or unrelated data
   const watchdogRead = () => native(read,{op:'read',id:'abc',watchdogCacheOnly:true,gateDenied:true,cachePolicy:{maxAge:30000,reuse:15000,localOnly:true,mounted:true,sidebar:false},scope:createHash('sha256').update('fixture').digest('hex')});
   assert.equal((await watchdogRead()).value?.messages[0]?.id,'m');
   assert.equal((await watchdogRead()).value?.watchdog_assistant?.text,'streamed answer');
+  state.data.mapping.m.parent='old';
+  state.data.mapping.old={message:{id:'old',author:{role:'user'},content:{content_type:'text',parts:['older']}}};
+  assert.equal((await watchdogRead()).value?.watchdog_assistant?.input,'m');
   assert.equal((await run('list')).value?.join(),'abc');
   assert.ok((await run('read','other')).error);
   state.dataUpdatedAt -= 120000;
   assert.equal((await run('read')).error,'cache_miss');
-  assert.equal((await watchdogRead()).value?.messages[0]?.id,'m');
+  assert.equal((await watchdogRead()).value?.messages.at(-1)?.id,'m');
   context.document.querySelectorAll = () => [answer,user];
   assert.deepEqual(JSON.parse(JSON.stringify((await watchdogRead()).value.watchdog_assistant)),{input:'m',text:''});
   context.document.querySelectorAll = () => [node('user','other','later'),answer];

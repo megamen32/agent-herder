@@ -1,4 +1,5 @@
 use super::*;
+mod pending;
 use crate::application::{
     human_request::{Question, Scope, Store},
     reconcile::{ReceiptBinding, StoredReceipt, load_native_receipt},
@@ -194,14 +195,17 @@ impl WaitAutomationApplication {
         let Some(_lock) = wake_lock(&self.authority, &lock)? else {
             return Ok(());
         };
-        let mut s: State = {
+        let (mut s, revision): (State, u64) = {
             let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
             match writer
-                .get_setting(&scope, &session.0)
+                .get_setting_versioned(&scope, &session.0)
                 .map_err(|_| "store_unavailable")?
             {
-                Some(raw) => serde_json::from_str(&raw).map_err(|_| "invalid_stall_state")?,
-                None => State::default(),
+                Some((revision, raw)) => (
+                    serde_json::from_str(&raw).map_err(|_| "invalid_stall_state")?,
+                    revision,
+                ),
+                None => (State::default(), 0),
             }
         };
         if now < s.due {
@@ -239,6 +243,7 @@ impl WaitAutomationApplication {
         };
         let input = {
             let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
+            self.source.validate_locked(&proof, &writer)?;
             if questions.has_outstanding(&human)?
                 || !Self::blocking_rules_locked(
                     &writer,
@@ -260,15 +265,35 @@ impl WaitAutomationApplication {
             if input.2 != principal {
                 return Ok(());
             }
+            if let Some(key) = s.pending.as_deref()
+                && (input.0 == s.input || input.1 == key)
+            {
+                use pending::Outcome::*;
+                match pending::inspect(&writer, &human, &address, key, s.generation != generation)?
+                {
+                    Ask(reason) => {
+                        if !s.escalated {
+                            ask(&questions, &human, key, reason)?;
+                        }
+                        s.escalated = true;
+                        s.due = now.saturating_add(interval);
+                        return save(&writer, &s);
+                    }
+                    Count => {
+                        s.attempts = s.attempts.saturating_add(1);
+                        s.pending = None;
+                        s.input = input.0.clone();
+                    }
+                    Unclaimed => s.pending = None,
+                    Resume => {}
+                }
+            }
             input
         };
         if s.generation != generation
             || (s.input != input.0 && s.pending.as_ref() != Some(&input.1))
         {
             s = State::default();
-        } else if s.input != input.0 && s.pending.as_ref() == Some(&input.1) {
-            s.attempts = s.attempts.saturating_add(1);
-            s.pending = None;
         }
         s.generation = generation;
         s.input = input.0.clone();
@@ -293,47 +318,6 @@ impl WaitAutomationApplication {
                 .is_empty()
             {
                 return Ok(());
-            }
-            if let Some(pending) = s.pending.as_deref() {
-                let outcome:Option<String>=writer.connection().query_row(
-                    "SELECT json_extract(value_json,'$.state') FROM settings WHERE scope='stall:interrupt'
-                     AND setting_key=?1 AND json_extract(value_json,'$.intent')=?2",
-                    rusqlite::params![pending,input.0],|r|r.get(0)).optional().map_err(|_|"store_unavailable")?;
-                match outcome.as_deref() {
-                    Some("not_sent") => {
-                        s.attempts = s.attempts.saturating_add(1);
-                        s.pending = None;
-                    }
-                    Some("dispatching" | "unknown") => {
-                        if !s.escalated {
-                            ask(
-                                &questions,
-                                &human,
-                                pending,
-                                "Не удалось подтвердить остановку ChatGPT. Как продолжить работу?",
-                            )?;
-                        }
-                        s.escalated = true;
-                        s.due = now.saturating_add(interval);
-                        return save(&writer, &s);
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(pending) = s.pending.as_deref()
-                && rejected(&writer, principal, &session.0, pending)?
-            {
-                if !s.escalated {
-                    ask(
-                        &questions,
-                        &human,
-                        pending,
-                        "ChatGPT остановлен, но продолжение отклонено. Как продолжить работу?",
-                    )?;
-                }
-                s.escalated = true;
-                s.due = now.saturating_add(interval);
-                return save(&writer, &s);
             }
             let observed_address = proof.owner.address();
             let binding = ReceiptBinding {
@@ -376,12 +360,14 @@ impl WaitAutomationApplication {
                 key.clone()
             } else {
                 let (mut next, action) = advance(s, now, text, interval, cooldown);
-                let key = format!(
-                    "stall-continue:{}",
-                    hex(&Sha256::digest(
-                        json!([scope, session.0, input.0, next.attempts]).to_string()
-                    ))
-                );
+                let key = next.pending.clone().unwrap_or_else(|| {
+                    format!(
+                        "stall-continue:{}",
+                        hex(&Sha256::digest(
+                            json!([scope, session.0, input.0, revision]).to_string()
+                        ))
+                    )
+                });
                 match action {
                     Action::Escalate => {
                         ask(

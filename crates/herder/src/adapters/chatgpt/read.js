@@ -81,7 +81,7 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
     const role = node => node.getAttribute('data-message-author-role');
     const index = nodes.findLastIndex(node => role(node) === 'user');
     const input = nodes[index]?.getAttribute('data-message-id');
-    if (!validId(input) || messages.find(item => item.message.role === 'user')?.message.id !== input) fail('cache_miss');
+    if (!validId(input) || messages.findLast(item => item.message.role === 'user')?.message.id !== input) fail('cache_miss');
     const last = nodes.slice(index + 1).findLast(node => role(node) === 'assistant');
     const text = last?.innerText?.trim() ?? '';
     if (text.length > budget) fail('cache_miss');

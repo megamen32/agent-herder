@@ -3,6 +3,7 @@ use herder::application::scoped_stop::{InterruptAttempt, mcp_stop::BrowserInputI
 
 #[derive(Clone, Copy, PartialEq)]
 enum Case {
+    LostAck,
     Normal,
     Stop,
     NotSent,
@@ -106,6 +107,9 @@ async fn run_ticks(case: Case) {
     o.native
         .reject_submit
         .store(case == Case::Reject, Ordering::SeqCst);
+    o.native
+        .lost_ack
+        .store(case == Case::LostAck, Ordering::SeqCst);
     let browser = Arc::new(Browser(AtomicUsize::new(0), o.native.clone(), case));
     let tick = || {
         let deliver: Arc<dyn ApplicationPort> = if stop_after_ack {
@@ -139,11 +143,18 @@ async fn run_ticks(case: Case) {
             assert_eq!(browser.0.load(Ordering::SeqCst), 0);
             return;
         }
+        if case == Case::LostAck && n == 2 {
+            assert_eq!(browser.0.load(Ordering::SeqCst), 1);
+            break;
+        }
         assert_eq!(browser.0.load(Ordering::SeqCst), n);
         if stop_after_ack {
             assert!(boundary.stopped.load(Ordering::SeqCst));
             assert_eq!(o.native.submits.load(Ordering::SeqCst), 1);
-            return;
+            o.store.change("UPDATE settings SET value_json=json_set(value_json,'$.due',0) WHERE setting_key='session-stall' AND scope LIKE '%\"stall\"%'");
+            tick().tick(&identity()).await;
+            assert_eq!(o.native.submits.load(Ordering::SeqCst), 1);
+            break;
         }
         if case == Case::Reject {
             break;
@@ -174,7 +185,7 @@ async fn watchdog_stop_epoch_after_ack_prevents_native_submit() {
 
 #[tokio::test]
 async fn watchdog_proven_unsent_retries_and_rejected_delivery_escalates() {
-    for case in [Case::Stale, Case::NotSent, Case::Reject] {
+    for case in [Case::Stale, Case::NotSent, Case::Reject, Case::LostAck] {
         run_ticks(case).await;
     }
 }

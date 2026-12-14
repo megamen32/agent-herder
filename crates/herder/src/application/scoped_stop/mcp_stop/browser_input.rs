@@ -144,19 +144,21 @@ pub(super) fn reserve(
     }
     // Manual evidence is immutable. Automatic attempts must leave a proven
     // no-effect input available to the human, but never replay an unknown ACK.
-    let prior:Option<(String,String)>=tx.query_row(
-        "SELECT setting_key,json_extract(value_json,'$.state') FROM settings
+    let prior: Option<(String, String)> = tx
+        .query_row(
+            "SELECT setting_key,json_extract(value_json,'$.state') FROM settings
          WHERE scope='stall:interrupt' AND (json_extract(value_json,'$.intent')=?1 OR
          (json_extract(value_json,'$.session')=?2 AND json_extract(value_json,'$.input')=?3))
-         AND (json_extract(value_json,'$.state')!='not_sent' OR (setting_key=?4 AND NOT ?5)) LIMIT 1",
-        params![intent,session,input,stop_key,manual],|r|Ok((r.get(0)?,r.get(1)?))
-    ).optional().map_err(|_|GateError::Store)?;
-    if let Some((key, state)) = prior {
-        return Ok(Recorded(match state.as_str() {
-            "acknowledged" if manual || key == stop_key => InterruptAcknowledged,
-            "not_sent" => InterruptNotSent,
-            _ => InterruptUnknown,
-        }));
+         ORDER BY revision ASC,rowid DESC LIMIT 1",
+            params![intent, session, input],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| GateError::Store)?;
+    if let Some((key, state)) = prior
+        && let Some(result) = prior_interrupt(&state, manual, key == stop_key)
+    {
+        return Ok(Recorded(result));
     }
     if !manual {
         let record = json!({"intent":intent,"session":session,"input":input,"state":"dispatching"});
@@ -173,6 +175,35 @@ pub(super) fn reserve(
     )
     .map_err(|_| GateError::Store)?;
     Ok(BrowserStop::Reserved { intent, input })
+}
+
+fn prior_interrupt(state: &str, manual: bool, same_key: bool) -> Option<InterruptDisposition> {
+    use InterruptDisposition::*;
+    match state {
+        "acknowledged" if manual || same_key => Some(InterruptAcknowledged),
+        "not_sent" if manual || !same_key => None,
+        "not_sent" => Some(InterruptNotSent),
+        _ => Some(InterruptUnknown),
+    }
+}
+
+#[test]
+fn watchdog_prior_interrupt_table() {
+    use InterruptDisposition::*;
+    for (state, manual, same, expected) in [
+        ("acknowledged", true, false, Some(InterruptAcknowledged)),
+        ("acknowledged", false, true, Some(InterruptAcknowledged)),
+        ("acknowledged", false, false, Some(InterruptUnknown)),
+        ("not_sent", true, false, None),
+        ("not_sent", false, true, Some(InterruptNotSent)),
+        ("not_sent", false, false, None),
+        ("unknown", true, false, Some(InterruptUnknown)),
+        ("unknown", false, true, Some(InterruptUnknown)),
+        ("dispatching", true, true, Some(InterruptUnknown)),
+        ("dispatching", false, false, Some(InterruptUnknown)),
+    ] {
+        assert_eq!(prior_interrupt(state, manual, same), expected);
+    }
 }
 
 impl BrowserStop {

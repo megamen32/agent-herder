@@ -1,0 +1,92 @@
+use super::*;
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Outcome {
+    Unclaimed,
+    Resume,
+    Count,
+    Ask(&'static str),
+}
+
+fn decide_pending(
+    interrupt: Option<&str>,
+    delivery: Option<&str>,
+    receipt: bool,
+    changed: bool,
+) -> Outcome {
+    use Outcome::*;
+    match (interrupt, delivery) {
+        (None, None) => Unclaimed,
+        (Some("not_sent"), None) => Count,
+        (Some("acknowledged"), None) if changed => Ask(
+            "После остановки ChatGPT человек изменил разрешение на работу. Старое продолжение отменено. Как поступить?",
+        ),
+        (Some("acknowledged"), None) => Resume,
+        (Some("acknowledged"), Some("confirmed" | "admitted")) if receipt => Count,
+        (_, Some("rejected")) => {
+            Ask("ChatGPT остановлен, но продолжение отклонено. Как продолжить работу?")
+        }
+        (_, Some("prepared")) => {
+            Ask("ChatGPT остановлен, но продолжение не передано. Как поступить?")
+        }
+        (_, Some(_)) => Ask(
+            "Не удалось подтвердить доставку продолжения в ChatGPT. Проверьте чат перед повтором.",
+        ),
+        _ => Ask("Не удалось подтвердить остановку ChatGPT. Как продолжить работу?"),
+    }
+}
+
+pub(super) fn inspect(
+    writer: &Writer,
+    human: &Scope,
+    address: &SessionAddress,
+    key: &str,
+    changed: bool,
+) -> Result<Outcome> {
+    let c = writer.connection();
+    let interrupt:Option<String>=c.query_row(
+        "SELECT json_extract(value_json,'$.state') FROM settings WHERE scope='stall:interrupt' AND setting_key=?1",
+        [key],|r|r.get(0)).optional().map_err(|_|"store_unavailable")?;
+    let delivery:Option<(String,String)>=c.query_row(
+        "SELECT intent_id,state FROM intents WHERE principal=?1 AND target=?2 AND request_key=?3",
+        rusqlite::params![human.principal,human.session_ref,key],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|"store_unavailable")?;
+    let Some((intent, state)) = delivery else {
+        return Ok(decide_pending(interrupt.as_deref(), None, false, changed));
+    };
+    let binding = ReceiptBinding {
+        intent_id: &intent,
+        principal: &human.principal,
+        target_ref: &human.session_ref,
+        request_key: key,
+        address,
+    };
+    let receipt = load_native_receipt(c, &binding).map_err(|_| "store_unavailable")?;
+    Ok(decide_pending(
+        interrupt.as_deref(),
+        Some(&state),
+        matches!(receipt, StoredReceipt::Found(_)),
+        changed,
+    ))
+}
+
+#[test]
+fn watchdog_pending_outcomes_require_evidence() {
+    use Outcome::*;
+    for (state, receipt, changed, expected) in [
+        (None, false, false, Some(Resume)),
+        (None, false, true, None),
+        (Some("prepared"), false, false, None),
+        (Some("rejected"), false, false, None),
+        (Some("unknown"), true, false, None),
+        (Some("admitted"), false, false, None),
+        (Some("admitted"), true, false, Some(Count)),
+        (Some("confirmed"), true, false, Some(Count)),
+    ] {
+        let result = decide_pending(Some("acknowledged"), state, receipt, changed);
+        if let Some(expected) = expected {
+            assert_eq!(result, expected)
+        } else {
+            assert!(matches!(result, Ask(_)))
+        }
+    }
+}
