@@ -209,7 +209,10 @@ async function chatGptNative(operation, request) {
     if (typeof readRenderedTurn === 'function' && (request.op === 'receipt' || request.op === 'read')) {
       const rendered = readRenderedTurn(request, exact, surface);
       if (rendered) return {origin, scope, value:rendered};
-      if (request.renderOnly) {
+      const attempt = globalThis[Symbol.for('agent-herder.chatgpt.submission')];
+      const settling = request.op === 'receipt' && request.id === null && attempt?.local &&
+        attempt.ticket === request.ticket && !attempt.interrupted && Date.now() - attempt.clicked < 4000;
+      if (request.renderOnly || settling) {
         if (request.op === 'receipt') return {origin, scope, value:{id:request.observedId ?? null, messageId:null}};
         fail('invalid');
       }

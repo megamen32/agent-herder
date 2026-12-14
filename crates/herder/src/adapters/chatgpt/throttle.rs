@@ -98,6 +98,19 @@ pub(super) async fn acquire(profile: &str) -> Option<File> {
     read_allowed(now(), until).then_some(file)
 }
 
+pub(super) fn blocked_result(
+    op: &str,
+    before_click: bool,
+    stored: bool,
+) -> Result<bool, super::ChatGptReadError> {
+    if op == "click" && before_click {
+        return Ok(true);
+    }
+    stored
+        .then_some(false)
+        .ok_or(super::ChatGptReadError::InvalidResponse)
+}
+
 pub(super) fn block(mut file: File, header: Option<&str>) -> std::io::Result<()> {
     let time = now();
     // Keep a cross-process failure marker even if the disk accepts zero bytes.
@@ -105,12 +118,31 @@ pub(super) fn block(mut file: File, header: Option<&str>) -> std::io::Result<()>
     file.rewind()?;
     file.write_all(format!("{:020}", time.saturating_add(delay(header, time))).as_bytes())?;
     file.sync_all()?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.sync_all()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proven_no_click_survives_storage_failure_or_direct_transport() {
+        for (op, proof, stored, expected) in [
+            ("click", true, false, Ok(true)),
+            ("click", true, true, Ok(true)),
+            ("click", false, true, Ok(false)),
+            ("receipt", true, true, Ok(false)),
+            (
+                "read",
+                false,
+                false,
+                Err(super::super::ChatGptReadError::InvalidResponse),
+            ),
+        ] {
+            assert_eq!(blocked_result(op, proof, stored), expected);
+        }
+    }
 
     #[test]
     fn truncated_or_uncommitted_deadlines_never_allow_a_read() {
