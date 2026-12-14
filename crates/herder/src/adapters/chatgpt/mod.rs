@@ -74,11 +74,10 @@ pub struct ChatGptReader {
 
 impl ChatGptReader {
     pub(crate) fn from_extension(cdp: PageConnection, scope: &str, fresh_blank: bool) -> Self {
-        Self {
-            cdp,
-            account_scope: scope.to_owned(),
-            fresh_blank,
-        }
+        Self { cdp, account_scope: scope.to_owned(), fresh_blank }
+    }
+    pub(crate) fn resume_verified_blank(&mut self) {
+        if let PageConnection::Bezbrowser { created, .. } = &mut self.cdp { *created = true; self.fresh_blank = true; }
     }
 
     pub async fn account_scope_for_target(

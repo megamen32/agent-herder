@@ -1,5 +1,6 @@
 mod archive;
 mod anchor;
+mod reservation;
 #[cfg(test)]
 mod tab_regression;
 use super::{
@@ -342,7 +343,9 @@ impl AnswerReadyState {
 /// Created conversations retain their native route in the existing draft store.
 pub(super) struct Sessions {
     anchor: Page,
+    anchor_slot: anchor::Slot,
     writer: Option<(String, Page)>,
+    reserved: std::collections::HashMap<String, Page>,
     drafts: DraftStore,
     answer_ready: Option<AnswerReadyState>,
     retired_releases: Vec<tokio::task::JoinHandle<()>>,
@@ -354,42 +357,21 @@ impl Sessions {
         Self::with_anchor(config, anchor)
     }
 
-    fn with_anchor(config: &Config, anchor: Page) -> Result<Self, RpcError> {
-        let drafts = DraftStore::new(
-            &config.home,
-            config.provider.name(),
-            &config.scope,
-            config
-                .bezbrowser_namespace
-                .as_deref()
-                .unwrap_or(&config.endpoint),
-            &config.identity.node_id,
-            &config.identity.instance_id,
-            &config.identity.browser_context_id,
-        );
-        let drafts = if let Some(legacy_endpoint) = config.bezbrowser_legacy_namespace.as_deref() {
-            let legacy_binding = DraftStore::target_binding(
-                config.provider.name(),
-                &config.scope,
-                legacy_endpoint,
-                &config.identity.node_id,
-                &config.identity.instance_id,
-                &config.identity.browser_context_id,
-            );
-            drafts.with_legacy_target_binding(&legacy_binding)
-        } else {
-            drafts
-        };
+    fn with_anchor(config: &Config, mut anchor: Page) -> Result<Self, RpcError> {
+        let drafts = Self::store(config);
         Ok(Self {
+            anchor_slot: anchor::Slot::new(config, &mut anchor),
             anchor,
             drafts,
             writer: None,
+            reserved: Default::default(),
             answer_ready: None,
             retired_releases: Vec::new(),
         })
     }
 
     pub(super) async fn close(mut self) {
+        for (_, page) in self.reserved.drain() { page.release().await; }
         let _ = self.wait_retired_releases(Instant::now()+CLEANUP_BUDGET).await;
         if let Some((_, page)) = self.writer {
             page.release().await;
@@ -474,7 +456,7 @@ impl Sessions {
 
     pub(super) async fn create(&mut self, config: &Config, title: &str) -> Result<Value, RpcError> {
         self.verify_create_anchor(config).await?;
-        let draft = self.drafts.create(title).map_err(stored_error)?;
+        let draft = self.reserve_draft(config, title).await?;
         Ok(session(
             config,
             &config.provider.public_draft(&draft),
@@ -485,12 +467,16 @@ impl Sessions {
     }
 
     pub(super) async fn list(&mut self, config: &Config, limit: usize) -> Result<Value, RpcError> {
-        let native = self.anchor.list(limit).await?;
-        let drafts = self.drafts.list().map_err(stored_error)?;
-        let bound: HashSet<_> = drafts
-            .iter()
-            .filter_map(|d| d.remote_id.as_deref())
-            .collect();
+        let native = match self.anchor.list(limit).await {
+            Err(RpcError::Unavailable | RpcError::Missing) if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() => Vec::new(),
+            result => result?,
+        };
+        Self::listing(config, limit, native)
+    }
+
+    pub(super) fn listing(config: &Config, limit: usize, native: Vec<String>) -> Result<Value, RpcError> {
+        let drafts = Self::store(config).list().map_err(stored_error)?;
+        let bound: HashSet<_> = drafts.iter().filter_map(|d| d.remote_id.as_deref()).collect();
         let local = drafts.iter().map(|d| {
             session(
                 config,
@@ -650,13 +636,7 @@ impl Sessions {
                     Some(remote) => self.activity(config, remote, draft.target_id.as_deref()).await?,
                     None => local_activity(&draft),
                 };
-                Ok(session(
-                    config,
-                    id,
-                    &draft.title,
-                    activity,
-                    draft.remote_id.as_deref(),
-                ))
+                Ok(session(config, id, &draft.title, activity, draft.remote_id.as_deref()))
             }
         }
     }
@@ -933,6 +913,9 @@ impl Sessions {
         id: &str,
         target: &str,
     ) -> Result<Value, RpcError> {
+        if self.anchor.target() == target && self.anchor.on_route(config.provider, remote).await? {
+            return self.anchor.messages(remote, id, 200).await;
+        }
         if let Some((route, page)) = self.writer.as_mut()
             && route == remote
             && page.target() == target
@@ -1061,6 +1044,8 @@ impl Sessions {
             return Ok(&mut self.anchor);
         }
         let mut page = None;
+        let bound = self.saved_target(config, remote)?;
+        let target = target.or(bound.as_deref());
         if let Some(target) = target.filter(|t| *t != self.anchor.target())
             && let Ok(mut attached) = Page::attach(config, target).await
         {
@@ -1100,18 +1085,23 @@ impl Sessions {
         use BrowserSubmitError::{BeforeSend, Unknown};
         // A reserved draft stays uncertain across a crash or a missing receipt.
         self.drafts.begin(key).map_err(|_| Unknown)?;
-        let mut fresh = match Page::create(config).await {
+        let use_anchor = self.anchor_slot.matches(key);
+        let reserved = if use_anchor { Ok(None) } else if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
+            self.reserved.remove(key).map(Some).ok_or(RpcError::Missing)
+        } else { Page::create(config).await.map(Some) };
+        let mut owned = match reserved {
             Ok(page) => page,
             Err(_) => {
                 self.drafts.reset(key).map_err(|_| Unknown)?;
                 return Err(BrowserSubmitError::Refused(super::Refusal::Page));
             }
         };
+        let fresh = owned.as_mut().unwrap_or(&mut self.anchor);
         let target = fresh.target().to_owned();
         // Set only after the attempt is durably armed; a later read error must
         // never be mistaken for "nothing could have been sent".
         let armed = std::cell::Cell::new(false);
-        let submitted = match &mut fresh {
+        let submitted = match &mut *fresh {
             Page::Zai(page) => {
                 let target = page.identity().target_id.clone();
                 page.submit_with_ticket(None, text, files, |ticket| {
@@ -1145,13 +1135,16 @@ impl Sessions {
                 }
             }),
         };
+        let Some(mut fresh) = owned else {
+            return self.finish_anchor(config, key, deadline, text, armed.get(), submitted).await;
+        };
         match submitted {
             Ok((remote, message)) if valid_route(&remote) && super::valid_label(&message) => {
                 self.drafts
                     .bind(key, &remote, &message, fresh.target())
                     .map_err(|_| Unknown)?;
                 self.release_writer().await;
-                if config.provider == Provider::ChatGpt {
+                if config.provider == Provider::ChatGpt && config.bezbrowser.is_none() {
                     // The sending tab keeps the sent text as the home draft in
                     // memory and would write it back after any cleanup. Close
                     // it first.
@@ -1192,9 +1185,12 @@ impl Sessions {
                 Ok(message)
             }
             Err(error @ (BeforeSend | BrowserSubmitError::Refused(_))) => {
-                fresh.close_created().await;
+                if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
+                    if !armed.get() || fresh.clear_home_draft(text).await { self.reserved.insert(key.to_owned(), fresh); }
+                    else { reservation::invalidate(config, key)?; fresh.close_created().await; }
+                } else { fresh.close_created().await; }
                 self.drafts.reset(key).map_err(|_| Unknown)?;
-                if should_clear_home_draft(config.provider, armed.get()) {
+                if config.bezbrowser.is_none() && should_clear_home_draft(config.provider, armed.get()) {
                     // A refused first send can leave the filled text as the
                     // shared home draft; it would make every later first send
                     // and chat reopen fail. Nothing was sent, so remove it.
@@ -1255,6 +1251,7 @@ impl Sessions {
                 draft = self.drafts.get(&key).map_err(|_| BeforeSend)?;
                 match (&draft.state, draft.remote_id.as_deref()) {
                     (DraftState::Pending, None) if recovery.is_none() => {
+                        self.restore_if_needed(config, &key).await.map_err(|_| BeforeSend)?;
                         return self.first(config, deadline, &key, input, text, files).await;
                     }
                     (DraftState::Admitted, Some(remote)) => (remote, draft.target_id.as_deref()),
@@ -1837,7 +1834,7 @@ mod tests {
         let browser=writer_activity_browser(&["busy","busy"],false,false,Some(gate.clone()));
         let config=activity_config(home.path(),browser.clone());
         let mut sessions=Sessions::open(&config).await.unwrap();
-        let writer=Page::create(&config).await.unwrap();
+        let writer=crate::adapters::browser::tab_open::open(&config, crate::adapters::browser::tab_choice::Intent::Fresh).await.unwrap();
         sessions.writer=Some((TEST_REMOTE.into(),writer));
         let first=sessions.activity(&config,TEST_REMOTE,None).await.unwrap();
         sessions.answer_ready.as_mut().unwrap().active.as_mut().unwrap().refresh(true).await;
@@ -1877,7 +1874,7 @@ mod tests {
         let browser=writer_activity_browser(&["busy","busy","fixture_error","busy"],true,true,None);
         let config=activity_config(home.path(),browser.clone());
         let mut sessions=Sessions::open(&config).await.unwrap();
-        let writer=Page::create(&config).await.unwrap();
+        let writer=crate::adapters::browser::tab_open::open(&config, crate::adapters::browser::tab_choice::Intent::Fresh).await.unwrap();
         let target=writer.target().to_owned();
         sessions.writer=Some((TEST_REMOTE.into(),writer));
         let first=sessions.activity(&config,TEST_REMOTE,None).await;

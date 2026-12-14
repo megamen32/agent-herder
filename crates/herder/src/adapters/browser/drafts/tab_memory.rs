@@ -50,9 +50,21 @@ impl TabMemory {
     }
 
     pub(super) fn remember_tab(&self, route: &str, tab: u64) -> io::Result<()> {
+        self.update(route, Some(tab))
+    }
+
+    pub(super) fn forget_tab(&self, route: &str) -> io::Result<()> {
+        self.update(route, None)
+    }
+
+    fn update(&self, route: &str, tab: Option<u64>) -> io::Result<()> {
         let guard = self.directory(true)?;
         guard.lock()?;
-        let entries = update_entries(self.read()?, route, tab);
+        let mut entries = self.read()?;
+        match tab {
+            Some(id) => entries = update_entries(entries, route, id),
+            None => { entries.remove(route); }
+        }
         let bytes = serde_json::to_vec(&entries).map_err(io::Error::other)?;
         if bytes.len() > 65536 { return Err(io::Error::other("tab memory too large")); }
         let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
