@@ -226,26 +226,6 @@ impl ChatGptReader {
         &self.account_scope
     }
 
-    pub(crate) async fn verify_account_pin(&mut self) -> Result<(), ChatGptReadError> {
-        let gated = self.cdp.is_bezbrowser();
-        let gate = if gated {
-            throttle::acquire(&self.cdp.identity().browser_context_id).await
-        } else { None };
-        let cache_only = gated && gate.is_none();
-        let result = self
-            .cdp
-            .site("account", serde_json::json!({"cacheOnly":cache_only,"usePage":true}), || {
-                format!("({})({cache_only},true)", include_str!("account.js"))
-            })
-            .await
-            .map_err(ChatGptReadError::Cdp)?;
-        if result["status"] == 429 && let Some(file) = gate {
-            throttle::block(file, result["retryAfter"].as_str()).map_err(|_| ChatGptReadError::InvalidResponse)?;
-            return Err(ChatGptReadError::ProviderStatus(429));
-        }
-        check_chatgpt_scope(&result, &self.account_scope)
-    }
-
     pub(crate) async fn verify_chat_mode(&mut self) -> Result<(), ChatGptReadError> {
         let href = self.cdp.href().await.map_err(ChatGptReadError::Cdp)?;
         if href.as_str().is_some_and(native::regular_chat_url) {

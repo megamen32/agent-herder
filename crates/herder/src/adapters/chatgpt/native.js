@@ -7,8 +7,11 @@ async function chatGptNative(operation, request) {
   let limited;
   const loadSession = async () => {
     const response = await fetch('/api/auth/session', options);
-    if (response.status === 429) limited = {origin,scope:request.scope,error:'provider',status:429,
-      retryAfter:response.headers?.get?.('Retry-After')?.slice(0,128)};
+    if (response.status === 429) {
+      limited = {origin,scope:request.scope,error:'provider',status:429,
+        retryAfter:response.headers?.get?.('Retry-After')?.slice(0,128)};
+      throw limited;
+    }
     return response.ok ? response.json() : null;
   };
   const passive = ['read','list','activity'].includes(request.op);
@@ -289,6 +292,7 @@ async function chatGptNative(operation, request) {
     };
     const value = await operation(request, {get, list, activity, conversation, fullConversation, newestFirst, messageText, sameAccount,
       validId, validName, validMime, publicMessage, readFailedBoundary, filesOf, fail, exact, surface, visible});
+    if (limited) return limited;
     if (page && !unchanged()) fail('account');
     return {origin, scope, value, ...(network && {network:true})};
   } catch (error) {
