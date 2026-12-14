@@ -503,8 +503,6 @@ impl WorkflowRepository {
         Ok(result)
     }
 
-    }
-
     /// Saved definitions plus the built-in ones; a saved name is never shadowed.
     pub fn list(&self) -> io::Result<Vec<WorkflowDefinition>> {
         let mut workflows = self.read()?.workflows;
