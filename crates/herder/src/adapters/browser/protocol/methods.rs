@@ -94,3 +94,10 @@ pub(super) fn limit(
             .ok_or(super::RpcError::Invalid),
     }
 }
+#[test]
+fn chatgpt_message_byte_limit() {
+    for (size, accepted) in [(12_000, true), (16_001, false)] {
+        let value = serde_json::json!({"message":"x".repeat(size),"inputId":"key"});
+        assert_eq!(super::send_options(super::Provider::ChatGpt, &value).is_ok(), accepted);
+    }
+}

@@ -295,8 +295,8 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
       location.assign('/c/' + encodeURIComponent(id));
       return true;
     }
-    if (target === null && editor && !empty(editor) && request.priorHome &&
-        !await clearDraft(editor, form, request.priorHome)) fail('preflight', 'draft_present');
+    if (target === null && editor && !empty(editor)) { const prior = (request.priorHomes || []).find(text => text === draft(editor));
+      if (prior === undefined) fail('preflight', 'draft_foreign'); if (!await clearDraft(editor, form, prior)) fail('preflight', 'draft_present'); }
     const blocker = baselineBlocker(Boolean(editor), editor && empty(editor),
       editor && clean(form), editor && unsettled(target, editor));
     if (blocker) fail('preflight', blocker);
