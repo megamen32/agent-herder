@@ -1,5 +1,7 @@
 # Roadmap
 
+- [ ] Stall watchdog: connect the pure decision policy to durable automation/waits and per-session snapshots and retry history; use strictly cache-only ChatGPT reads (including account checks); add 429 backoff, configurable intervals and strategies, fresh-chat context, human escalation, and idempotent stop/continue with a fenced admission that cannot clear a human stop. Verify concurrent stops, uncertain effects and real isolated adapter flow before enabling or merging.
+
 - [ ] ChatGPT Maha: guard against new adapter JavaScript files in CI; keep rendered receipt policy in Rust and browser expressions limited to DOM I/O (#416).
 
 - [x] Panel listing: moved cache replacement, retention and invalidation out of the async worker into a pure, table-tested policy (#353).
