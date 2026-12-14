@@ -1,4 +1,19 @@
 use super::*;
+#[cfg(test)]
+#[path = "cron_host_tests.rs"]
+mod tests;
+
+#[derive(Debug, PartialEq, Eq)]
+enum CronReceiptDecision<'a, T> { UseReceipt(&'a T), Admit, Skip }
+
+fn cron_receipt_decision<'a, T>(current: Option<(&'a T, bool)>, legacy: Option<&'a T>) -> CronReceiptDecision<'a, T> {
+    match (current, legacy) {
+        (Some((receipt, true)), _) => CronReceiptDecision::UseReceipt(receipt),
+        (Some((_, false)), _) => CronReceiptDecision::Skip,
+        (None, Some(receipt)) => CronReceiptDecision::UseReceipt(receipt),
+        (None, None) => CronReceiptDecision::Admit,
+    }
+}
 
 impl WorkflowRepository {
     pub(super) fn claim_due_cron(&self, now: u64) -> io::Result<Vec<CronOccurrence>> {
@@ -64,11 +79,13 @@ impl WorkflowRepository {
         let matches_receipt = |run: &JobRecord| occurrence.matches_admission(run, |revision| {
             revision > 0 && revision <= occurrence.definition_revision
         });
-        let run = match existing {
-            Some(run) => Some(run).filter(|run| matches_receipt(run)).cloned(),
-            None => jobs.iter().find(|run| {
+        let legacy = if existing.is_none() { jobs.iter().find(|run| {
                 run.kind == "workflow" && run.request_key == legacy_key && matches_receipt(run)
-            }).cloned().or_else(|| admit(definition).filter(|run| occurrence.matches_run(run))),
+            }) } else { None };
+        let run = match cron_receipt_decision(existing.map(|run| (run, matches_receipt(run))), legacy) {
+            CronReceiptDecision::UseReceipt(run) => Some(run.clone()),
+            CronReceiptDecision::Admit => admit(definition).filter(|run| occurrence.matches_run(run)),
+            CronReceiptDecision::Skip => None,
         };
         let Some(run) = run else {
             return Ok(());
