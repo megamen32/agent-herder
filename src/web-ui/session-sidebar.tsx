@@ -11,6 +11,11 @@ export function sessionAddress(key: string, hostId?: string, turn?: string) {
   return `#/session/${encodeURIComponent(key)}${query.size ? '?' + query : ''}`;
 }
 
+export function selectedTurn(hash:string, key?:string, hostId?:string) {
+  const linked=sessionTurnLinkFromHash(hash), previous=restoreAddress(hash);
+  return linked && linked.sessionKey===key && !(previous.hostId && hostId && previous.hostId!==hostId) ? linked.turnId : undefined;
+}
+
 export function resolveAddressLink(key:string, hostId:string|undefined, addresses:Parameters<typeof resolveSessionDeepLink>[1], local:string, complete:boolean, sessions:Parameters<typeof resolveSessionDeepLink>[4]) {
   // Host-qualified panel links use the exact server-verified detail route.
   if (hostId && !key.startsWith('mesh:') && /^[^:\x00-\x1f\x7f]+:[^\x00-\x1f\x7f]+$/.test(key)) return {kind:'local' as const,key};

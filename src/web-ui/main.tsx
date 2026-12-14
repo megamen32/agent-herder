@@ -58,7 +58,7 @@ import { groupSessionMessages, joinAssistantTurnMessages } from "./message-group
 import { normalizeSessionMessages } from "./session-message-normalize.js";
 import { projectDeliveredChat, resolveDeliveredImages } from "./delivered-chat.js";
 import { sessionPinKey} from './session-pins.js';
-import {SessionSidebarRow, useSessionPins, sessionAddress, restoreAddress, resolveAddressLink} from './session-sidebar.js';
+import {SessionSidebarRow, useSessionPins, sessionAddress, restoreAddress, resolveAddressLink, selectedTurn} from './session-sidebar.js';
 import {RescanButton} from './rescan-button.js';
 import { DetailsReadGate } from "./details-read-gate.js";
 import { MessageAdmissionDispatcher, appendOutboxEntry, beginOutboxAttempt, canDeleteOutboxEntry, canSteerOutboxEntry, cancelOutcomeOfJob, classifyMessageDelivery, deliveryConnectionFailure, deliveryModeLabel, isOutboxUnfinished, isTerminalJobState, newInputId, outboxStatusLabel, planContinuation, readDefaultDeliveryMode, readDeliveryModePinned, readOutboxJobId, readStoredOutbox, reconcileMessageStatus, removeOutboxEntry, updateOutboxEntry, withOutboxJobId, writeDefaultDeliveryMode, writeDeliveryModePinned, writeStoredOutbox, type CancelOutcome, type DeliveryMode, type OutboxEntry } from "./composer-delivery.js";
@@ -207,8 +207,7 @@ const writePermissionModeAttempts = (hostId: string, harness: string, sessionId:
   catch { /* The server ledger remains authoritative if browser storage is unavailable. */ }
 };
 const writeSessionToHash = (key?: string, hostId?: string) => {
-  const linked=sessionTurnLinkFromHash(window.location.hash);
-  const target = key ? sessionAddress(key,hostId,linked?.sessionKey===key ? linked.turnId : undefined) : `${window.location.pathname}${window.location.search}`;
+  const target = key ? sessionAddress(key,hostId,selectedTurn(window.location.hash,key,hostId)) : `${window.location.pathname}${window.location.search}`;
   if (window.location.hash !== (key ? target : "")) {
     history.replaceState(null, "", key ? target : target || window.location.pathname);
   }
@@ -839,6 +838,7 @@ function App() {
   },[directory.scope]);
   const [selectionRevision, reselect] = React.useReducer((n:number)=>n+1, 0);
   const selectSession = React.useCallback((key: string | undefined, hostId?: string) => {
+    setLinkedTurnId(selectedTurn(window.location.hash,key,hostId));
     detailPin.current = key && hostId ? {key, hostId, scope:scopeRef.current} : undefined;
     if (key && key === activeKeyRef.current) { detailsReadGateRef.current.invalidate(); setDetailsVerified(false); reselect(); }
     writeSessionToHash(key,hostId);

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createElement } from 'react';
-import { sessionAddress, restoreAddress, resolveAddressLink } from '../src/web-ui/session-sidebar.js';
+import { sessionAddress, restoreAddress, resolveAddressLink, selectedTurn } from '../src/web-ui/session-sidebar.js';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { continuationEntries, deliveryHost, hostOutbox, UnaddressedQueue, draftKey, pinnedHost } from '../src/web-ui/composer-queue.js';
 import {
@@ -44,6 +44,13 @@ const entry = (overrides: Partial<OutboxEntry> = {}): OutboxEntry => ({
 });
 
 describe('host-scoped delivery', () => {
+  it('keeps a linked turn only when selecting the same host or confirming an unaddressed link', () => {
+    const key='codex:same';
+    expect(selectedTurn(sessionAddress(key,'A','turn-A'),key,'B')).toBeUndefined();
+    expect(selectedTurn(sessionAddress(key,'A','turn-A'),key,'A')).toBe('turn-A');
+    expect(selectedTurn(sessionAddress(key,undefined,'turn-A'),key,'B')).toBe('turn-A');
+    expect(selectedTurn(sessionAddress(key,'A','turn-A'),'codex:other','A')).toBeUndefined();
+  });
   it('restores a clicked host from a copied link or storage before reading details', () => {
     const key='codex:same', b=sessionAddress(key,'B & C','turn1');
     expect(restoreAddress(b,sessionAddress(key,'A'))).toEqual({key,hostId:'B & C'});

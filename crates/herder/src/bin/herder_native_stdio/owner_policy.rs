@@ -295,6 +295,32 @@ impl herder::application::scoped_stop::create_prompt::FreshSessionGrantPolicy fo
 mod tests {
     use super::*;
     use herder::domain::address::NodeRef;
+    #[test]
+    fn member_grants_keep_exact_principal_session_and_action() {
+        use herder::auth::identity::{Action, Grant, PrincipalId, PrivateResource};
+        let policy = OwnerPolicy {
+            principal: PrincipalId("owner".into()),
+            instance: InstanceRef {
+                node: NodeRef("node".into()),
+                instance_id: "instance".into(),
+            },
+            harness: "codex".into(),
+            generation: "generation".into(),
+            db: Default::default(),
+            gate: Default::default(),
+            existing_sessions: vec![],
+        };
+        for (session, action) in [("first", Action::Read), ("second", Action::Write)] {
+            assert_eq!(
+                policy.member_grant(&SessionRef(session.into()), action),
+                Grant {
+                    principal: PrincipalId("owner".into()),
+                    resource: PrivateResource::Session(SessionRef(session.into())),
+                    action,
+                }
+            );
+        }
+    }
     fn setup() -> (Connection, InstanceRef, SessionRef) {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch("CREATE TABLE intents(principal TEXT,target TEXT,state TEXT,payload_hash TEXT,native_receipt TEXT,request_key TEXT); CREATE TABLE session_bindings(session_ref TEXT,node_ref TEXT,instance_id TEXT,native_session_id TEXT); CREATE TABLE humanstop_sessions(session_ref TEXT,authority_generation TEXT); CREATE TABLE lineage(session_ref TEXT,creator_ref TEXT,parent_ref TEXT,sender_ref TEXT); CREATE TABLE humanstop_authority(singleton INTEGER,generation TEXT); CREATE TABLE humanstop_scopes(session_ref TEXT,scope_ref TEXT); INSERT INTO humanstop_authority VALUES(1,'g'); INSERT INTO session_bindings VALUES('s','n','i','native'); INSERT INTO humanstop_sessions VALUES('s','g'); INSERT INTO lineage VALUES('s','owner',NULL,NULL); INSERT INTO humanstop_scopes VALUES('s','global'),('s','session:s');").unwrap();
