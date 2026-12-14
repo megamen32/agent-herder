@@ -151,7 +151,10 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         if let Some(r) = receipt
             && let Some(intent) = chat.runtime.pending.iter_mut().find(|p| p.key == r.key)
         {
-            let delivery = matches!(intent.effect, Effect::SendCorrection { .. } | Effect::NotifyPaused(_));
+            let delivery = matches!(
+                intent.effect,
+                Effect::SendCorrection { .. } | Effect::NotifyPaused(_)
+            );
             let id = intent.receipt.get_or_insert(r.body);
             if delivery && !id.trim().is_empty() {
                 chat.runtime.own_ids.insert(id.clone());
@@ -211,7 +214,10 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         // Only a keyed receipt can distinguish our delivery from identical manual input.
         // Discovery may advance, but replay this run's suffix after reconciliation.
         for intent in &chat.runtime.pending {
-            if matches!(intent.effect, Effect::SendCorrection { .. } | Effect::NotifyPaused(_)) {
+            if matches!(
+                intent.effect,
+                Effect::SendCorrection { .. } | Effect::NotifyPaused(_)
+            ) {
                 match intent.receipt.as_deref() {
                     Some(id) if id.trim().is_empty() => return fail(chat),
                     None if !human.is_empty() => return vec![],
@@ -239,7 +245,6 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
             run.progress = None;
             chat.runtime.pending.clear();
             apply(chat, Event::HumanInput { at });
-            chat.runtime.run.as_mut().unwrap().state.last_progress_at = at;
         } else if let Some(i) = chat.runtime.pending.iter().position(|p| p.receipt.is_some()) {
             let effect = &chat.runtime.pending[i].effect;
             if matches!(status, Status::Running)
@@ -353,16 +358,22 @@ fn observe_turn(
     }
     let start = &chat.active.as_ref().unwrap().start;
     let source = if let Some(user) = run.expected_user.as_deref() {
-        if let Some(i) = messages.iter().position(|m| m.id == user) {
-            if let Some(last) = messages[i + 1..].last().filter(|m| m.role == Role::Assistant) {
-                let progress = (last.id.clone(), last.text.clone());
-                if run.progress.as_ref() != Some(&progress) {
-                    run.progress = Some(progress);
-                    run.state.last_progress_at = at;
-                }
+        let Some(i) = messages.iter().position(|m| m.id == user) else {
+            return vec![];
+        };
+        // A queued start owns its reply, even after discovery has passed that command.
+        let end = messages[i + 1..]
+            .iter()
+            .position(|m| chat.queue.iter().any(|s| s.command_id == m.id))
+            .map_or(messages.len(), |offset| i + 1 + offset);
+        if let Some(last) = messages[i + 1..end].last().filter(|m| m.role == Role::Assistant) {
+            let progress = (last.id.clone(), last.text.clone());
+            if run.progress.as_ref() != Some(&progress) {
+                run.progress = Some(progress);
+                run.state.last_progress_at = at;
             }
         }
-        messages
+        &messages[..end]
     } else {
         if status == Status::Running {
             return vec![];
