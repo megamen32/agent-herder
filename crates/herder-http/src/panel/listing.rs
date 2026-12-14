@@ -187,10 +187,8 @@ pub(super) fn snapshot_request() -> catalog::Dispatched {
 }
 
 fn transient(code: &str) -> bool {
-    matches!(
-        code,
-        "timeout" | "session_list_transport" | "owner_read_timeout"
-    )
+    // An unfinished read can still return an access refusal.
+    code == "session_list_transport"
 }
 
 fn failure(value: &Value) -> &'static str {
@@ -269,6 +267,8 @@ mod tests {
     #[test]
     fn deadline_and_cache_boundaries() {
         assert!(transient("session_list_transport"));
+        assert!(!transient("timeout"));
+        assert!(!transient("owner_read_timeout"));
         assert!(!transient("source_unavailable"));
         assert!(!transient("owner_busy"));
         assert_eq!(
@@ -288,7 +288,7 @@ mod tests {
         assert_eq!(wait(2001), Duration::ZERO);
         let cached = vec![json!({"id":"old"})];
         let good = Ok(vec![json!({"id":"fresh"})]);
-        let bad = Err("timeout");
+        let bad = Err("session_list_transport");
         let list = merge([
             (("a", good, None), false, false),
             (("b", bad, Some((60_000, cached.clone()))), false, false),
@@ -302,7 +302,7 @@ mod tests {
         assert_eq!(
             list.degraded,
             [
-                json!({"instance":"b","error":"timeout","cached":true}),
+                json!({"instance":"b","error":"session_list_transport","cached":true}),
                 json!({"instance":"c","error":"owner_busy","cached":false})
             ]
         );

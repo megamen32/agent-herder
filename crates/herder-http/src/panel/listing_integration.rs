@@ -57,6 +57,11 @@ async fn both_handlers_keep_the_healthy_owner_while_primary_is_held() {
         harness: "codex".into(),
         host: "node".into(),
     };
+    gate.add_permits(1);
+    let Json(warm) = chats::list(State(panel.clone()), Query(vec![]))
+        .await
+        .unwrap();
+    assert_eq!(warm["sessions"].as_array().unwrap().len(), 2);
     let (a, b) = tokio::join!(
         chats::list(State(panel.clone()), Query(vec![])),
         list(
@@ -69,6 +74,7 @@ async fn both_handlers_keep_the_healthy_owner_while_primary_is_held() {
         assert_eq!(page["partial"], true);
         assert_eq!(page["degraded"][0]["instance"], "slow");
         assert_eq!(page["degraded"][0]["error"], "timeout");
+        assert_eq!(page["degraded"][0]["cached"], false);
         assert_eq!(page["sessions"][0]["harness"], "opencode");
     }
 }

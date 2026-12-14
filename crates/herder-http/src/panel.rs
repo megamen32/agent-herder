@@ -283,6 +283,22 @@ struct Message {
     host_id: Option<String>,
     human_requested: bool,
 }
+fn missing_message_host(sources: usize, host: Option<&str>) -> bool {
+    sources > 1 && host.is_none_or(|value| value.trim().is_empty())
+}
+
+#[test]
+fn multi_source_messages_need_an_explicit_destination() {
+    for (count, host, missing) in [
+        (1, None, false),
+        (2, None, true),
+        (2, Some(" "), true),
+        (2, Some("secondary"), false),
+    ] {
+        assert_eq!(missing_message_host(count, host), missing);
+    }
+}
+
 async fn message(
     State(panel): State<Panel>,
     Path((harness, id)): Path<(String, String)>,
@@ -297,6 +313,9 @@ async fn message(
         "queue" => "queue",
         _ => return Err(error(StatusCode::BAD_REQUEST, "unknown delivery mode")),
     };
+    if missing_message_host(panel.sources.len(), input.host_id.as_deref()) {
+        return Err(error(StatusCode::BAD_REQUEST, "explicit host required"));
+    }
     let (panel, target) = panel
         .target(&harness, input.host_id.as_deref(), &id)
         .await?;

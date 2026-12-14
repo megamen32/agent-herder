@@ -260,6 +260,13 @@ async fn secondary_and_transport() {
     let warm = list().await;
     assert_eq!(warm["sessions"][0]["hostId"], "secondary", "{warm}");
     assert_eq!(warm["total"], 51);
+    let legacy = client
+        .post(format!("{base}/opencode/ses_Live/message"))
+        .json(&json!({"message":"test","mode":"queue","inputId":"legacy","humanRequested":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), 400, "{}", legacy.text().await.unwrap());
     let last = warm["sessions"][50]["id"].as_str().unwrap();
     let last_details = client
         .get(format!("{base}/opencode/{last}/details"))

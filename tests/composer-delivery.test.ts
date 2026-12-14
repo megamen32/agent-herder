@@ -43,6 +43,17 @@ const entry = (overrides: Partial<OutboxEntry> = {}): OutboxEntry => ({
 });
 
 describe('host-scoped delivery', () => {
+  it('expires and caps only delivered or addressed terminal entries', () => {
+    const now = 100_000_000, ttl = 86_400_000;
+    for (const [status,hostId,age,expected] of [
+      ['failed',undefined,ttl+1,1], ['failed','primary',ttl,1], ['failed','primary',ttl+1,0],
+      ['delivered',undefined,ttl,1], ['delivered',undefined,ttl+1,0], ['pending','primary',ttl+1,1],
+    ] as const) expect(pruneOutbox([entry({status,hostId,createdAt:now-age})],now)).toHaveLength(expected);
+    const rows = Array.from({length:51},(_,i)=>entry({status:'failed',inputId:String(i),createdAt:now}));
+    expect(pruneOutbox(rows,now)).toEqual(rows);
+    const addressed = rows.map(row=>({...row,hostId:'primary'}));
+    expect(pruneOutbox(addressed,now)).toEqual(addressed.slice(1));
+  });
   it('pins background reads until the selection or owner scope changes', () => {
     const pin = {key:'same',hostId:'first',scope:'owner'};
     expect(pinnedHost(pin,'same','owner','second')).toBe('first');
