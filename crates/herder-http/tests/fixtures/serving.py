@@ -131,6 +131,9 @@ def http_call(base, method, path, headers=(), body=b""):
     try:
         connection.request(method, path, body=body, headers=dict(headers))
         response = connection.getresponse()
+        if path == "/api/events/stream":
+            response.close()
+            return response.status, dict(response.getheaders()), b""
         return response.status, dict(response.getheaders()), response.read()
     finally:
         connection.close()

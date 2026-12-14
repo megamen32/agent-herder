@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createElement } from 'react';
+import { sessionAddress, restoreAddress } from '../src/web-ui/session-sidebar.js';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { continuationEntries, deliveryHost, hostOutbox, UnaddressedQueue, draftKey, pinnedHost } from '../src/web-ui/composer-queue.js';
 import {
@@ -43,6 +44,14 @@ const entry = (overrides: Partial<OutboxEntry> = {}): OutboxEntry => ({
 });
 
 describe('host-scoped delivery', () => {
+  it('restores a clicked host from a copied link or storage before reading details', () => {
+    const key='codex:same', b=sessionAddress(key,'B & C','turn1');
+    expect(restoreAddress(b,sessionAddress(key,'A'))).toEqual({key,hostId:'B & C'});
+    expect(restoreAddress('',b)).toEqual({key,hostId:'B & C'});
+    expect(restoreAddress('',key)).toEqual({key});
+    expect(restoreAddress(sessionAddress(key),b)).toEqual({key});
+    expect(b).toContain('turn=turn1');
+  });
   it('expires and caps only delivered or addressed terminal entries', () => {
     const now = 100_000_000, ttl = 86_400_000;
     for (const [status,hostId,age,expected] of [

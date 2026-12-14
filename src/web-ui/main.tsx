@@ -58,7 +58,7 @@ import { groupSessionMessages, joinAssistantTurnMessages } from "./message-group
 import { normalizeSessionMessages } from "./session-message-normalize.js";
 import { projectDeliveredChat, resolveDeliveredImages } from "./delivered-chat.js";
 import { sessionPinKey} from './session-pins.js';
-import {SessionSidebarRow, useSessionPins} from './session-sidebar.js';
+import {SessionSidebarRow, useSessionPins, sessionAddress, restoreAddress} from './session-sidebar.js';
 import {RescanButton} from './rescan-button.js';
 import { DetailsReadGate } from "./details-read-gate.js";
 import { MessageAdmissionDispatcher, appendOutboxEntry, beginOutboxAttempt, canDeleteOutboxEntry, canSteerOutboxEntry, cancelOutcomeOfJob, classifyMessageDelivery, deliveryConnectionFailure, deliveryModeLabel, isOutboxUnfinished, isTerminalJobState, newInputId, outboxStatusLabel, planContinuation, readDefaultDeliveryMode, readDeliveryModePinned, readOutboxJobId, readStoredOutbox, reconcileMessageStatus, removeOutboxEntry, updateOutboxEntry, withOutboxJobId, writeDefaultDeliveryMode, writeDeliveryModePinned, writeStoredOutbox, type CancelOutcome, type DeliveryMode, type OutboxEntry } from "./composer-delivery.js";
@@ -182,9 +182,7 @@ const splitKey = (key: string) => {
 };
 
 // deep link: #/session/<harness>:<id> — восстанавливает выбор сессии из URL
-const readSessionFromHash = (): string | undefined => {
-  return sessionTurnLinkFromHash(window.location.hash)?.sessionKey;
-};
+const readSessionFromHash = () => sessionTurnLinkFromHash(window.location.hash)?.sessionKey;
 type HerderPage = "chat" | "statistics" | "search" | "machines" | "projects" | "settings" | "harnesses" | "hooks" | "jobs" | "workflows" | "autopilot" | "autocontinue" | "launch-policy" | "logs" | "quota";
 const GROUP_THINKING_TOOLS_STORAGE_KEY = "agent-herder.group-thinking-tools";
 const readPage = (): HerderPage => {
@@ -208,10 +206,9 @@ const writePermissionModeAttempts = (hostId: string, harness: string, sessionId:
   try { window.localStorage.setItem(permissionModeAttemptsStorageKey(hostId, harness, sessionId), JSON.stringify(attempts.slice(-20))); }
   catch { /* The server ledger remains authoritative if browser storage is unavailable. */ }
 };
-const writeSessionToHash = (key?: string) => {
+const writeSessionToHash = (key?: string, hostId?: string) => {
   const linked=sessionTurnLinkFromHash(window.location.hash);
-  const focus=key&&linked?.sessionKey===key&&linked.turnId?`?turn=${encodeURIComponent(linked.turnId)}`:"";
-  const target = key ? `#/session/${encodeURIComponent(key)}${focus}` : `${window.location.pathname}${window.location.search}`;
+  const target = key ? sessionAddress(key,hostId,linked?.sessionKey===key ? linked.turnId : undefined) : `${window.location.pathname}${window.location.search}`;
   if (window.location.hash !== (key ? target : "")) {
     history.replaceState(null, "", key ? target : target || window.location.pathname);
   }
@@ -829,18 +826,22 @@ function App() {
   const [sessions, setSessions] = React.useState<HerderSession[]>([]);
   const sessionCatalogRef = React.useRef(sessions);
   sessionCatalogRef.current = sessions;
-  const [activeKey, setActiveKey] = React.useState<string | undefined>(() => readSessionFromHash() ?? window.localStorage.getItem("agent-herder.active-session") ?? undefined);
+  const [initialAddress] = React.useState(()=>restoreAddress(window.location.hash,window.localStorage.getItem('agent-herder.active-session')));
+  const [activeKey, setActiveKey] = React.useState(initialAddress.key);
   const [linkedTurnId, setLinkedTurnId] = React.useState<string | undefined>(() => readTurnFromHash());
   const activeKeyRef = React.useRef(activeKey);
   React.useLayoutEffect(() => { activeKeyRef.current = activeKey; }, [activeKey]);
   // сессия, выбранная через deep link (#/session/...) — не сбрасывается фильтром списка
   const [deepLinkKey, setDeepLinkKey] = React.useState<string | undefined>(() => readSessionFromHash());
-  const detailPin = React.useRef<DetailPin | undefined>(undefined);
+  const detailPin = React.useRef<DetailPin | undefined>(initialAddress.key && initialAddress.hostId ? {key:initialAddress.key,hostId:initialAddress.hostId,scope:directory.scope} : undefined);
+  React.useLayoutEffect(()=>{
+    if (directory.scope && detailPin.current?.scope === '') detailPin.current.scope = directory.scope;
+  },[directory.scope]);
   const [selectionRevision, reselect] = React.useReducer((n:number)=>n+1, 0);
   const selectSession = React.useCallback((key: string | undefined, hostId?: string) => {
     detailPin.current = key && hostId ? {key, hostId, scope:scopeRef.current} : undefined;
     if (key && key === activeKeyRef.current) { detailsReadGateRef.current.invalidate(); setDetailsVerified(false); reselect(); }
-    writeSessionToHash(key);
+    writeSessionToHash(key,hostId);
     setDeepLinkKey(key);
     setActiveKey(key);
   }, []);
@@ -1138,7 +1139,7 @@ function App() {
       try {answer=await api<ChatPage>("/api/fleet/chats?"+query);}
       catch {answer=await api<ChatPage>("/api/sessions?panel=1&"+query);}
       if(question.current!==key || requestNumber.current!==id)return false;
-      const rows=append && previous ? [...new Map([...previous.sessions,...answer.sessions].map(row=>[keyOf(row),row])).values()] : answer.sessions;
+      const rows=append && previous ? [...new Map([...previous.sessions,...answer.sessions].map(row=>[draftKey(keyOf(row),row.hostId),row])).values()] : answer.sessions;
       chatPageRef.current={key,page:{...answer,sessions:rows}};
       setChatPage(chatPageRef.current.page);
       setSessions(rows);
@@ -1226,16 +1227,16 @@ function App() {
   React.useEffect(() => { void loadAutopilotPolicy(); }, [loadAutopilotPolicy]);
 
   React.useEffect(() => {
-    if (activeKey) window.localStorage.setItem("agent-herder.active-session", activeKey);
+    const host = activeKey ? pinnedHost(detailPin.current,activeKey,directory.scope) : undefined;
+    if (activeKey) window.localStorage.setItem("agent-herder.active-session", sessionAddress(activeKey,host));
     else window.localStorage.removeItem("agent-herder.active-session");
-    writeSessionToHash(activeKey);
-  }, [activeKey]);
+    writeSessionToHash(activeKey,host);
+  }, [activeKey,selectionRevision,draftHost,directory.scope]);
   React.useEffect(() => {
     const followHash = () => {
-      const key = readSessionFromHash();
+      const {key,hostId} = restoreAddress(window.location.hash);
       setLinkedTurnId(readTurnFromHash());
-      setDeepLinkKey(key);
-      setActiveKey(key);
+      selectSession(key,hostId);
       setRemoteSelection(undefined);
       setMobileView(key ? "chat" : "sessions");
     };

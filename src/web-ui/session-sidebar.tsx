@@ -1,8 +1,23 @@
 import * as React from 'react';
 import {createPortal} from 'react-dom';
 import {readSessionPinState, sessionPinStorage, toggleSessionPin, pinStorageKey, sidebarContext, type SidebarSession} from './session-pins.js';
-import {relativeTimeRu} from './session-list.js';
+import {relativeTimeRu, sessionTurnLinkFromHash} from './session-list.js';
 import './session-sidebar.css';
+
+export function sessionAddress(key: string, hostId?: string, turn?: string) {
+  const query = new URLSearchParams();
+  if (hostId) query.set('hostId',hostId);
+  if (turn) query.set('turn',turn);
+  return `#/session/${encodeURIComponent(key)}${query.size ? '?' + query : ''}`;
+}
+
+export function restoreAddress(hash: string, stored?: string | null) {
+  const source = sessionTurnLinkFromHash(hash) ? hash : stored ?? '';
+  const key = sessionTurnLinkFromHash(source)?.sessionKey;
+  if (!key) return {key: source && !source.startsWith('#') ? source : undefined, hostId: undefined};
+  const hostId = new URLSearchParams(source.split('?')[1] ?? '').get('hostId');
+  return {key, hostId: hostId || undefined};
+}
 
 /**
  * The machine labels the owner knows. A bare "100" says nothing about which
