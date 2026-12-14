@@ -1,5 +1,38 @@
 use super::*;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_preserves_disabled_schedule_when_triggers_move_or_stay() {
+        let triggers = |first, second| serde_json::from_value(json!([
+            {"cron": first}, {"cron": second}
+        ])).unwrap();
+        for (first, second) in [("1 * * * *", "2 * * * *"), ("2 * * * *", "1 * * * *")] {
+            let now = 1_700_000_000_000;
+            let mut file = WorkflowFile::default();
+            let mut definition = WorkflowDefinition {
+                name: "sample".into(), source: "source".into(),
+                triggers: Some(triggers("1 * * * *", "2 * * * *")),
+                revision: 1, updated_at_ms: now, builtin: false,
+            };
+            sync_automations(&mut file, &definition, now, false).unwrap();
+            let disabled = &mut file.automations[0];
+            disabled.enabled = false;
+            disabled.next_fire_at_ms = None;
+            definition.triggers = Some(triggers(first, second));
+            sync_automations(&mut file, &definition, now, false).unwrap();
+            assert_eq!(file.automations.len(), 2);
+            for automation in &file.automations {
+                let disabled = automation.trigger.cron.as_deref() == Some("1 * * * *");
+                assert_eq!(automation.enabled, !disabled);
+                assert_eq!(automation.next_fire_at_ms.is_none(), disabled);
+            }
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct AutomationScheduleDecision {
     pub(super) enabled: bool,
