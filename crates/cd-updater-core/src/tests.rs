@@ -257,9 +257,8 @@ fn can_restart_requires_every_fence_and_drain_fact() {
     }
 }
 
-#[test]
-fn assess_requires_new_generation_and_health_before_accepting() {
-    let healthy = Health {
+fn healthy_generation() -> Health {
+    Health {
         ownership_intact: Some(true),
         rollback_failed: false,
         deadline_expired: false,
@@ -272,7 +271,42 @@ fn assess_requires_new_generation_and_health_before_accepting() {
         resume: Resume::Succeeded,
         admission_closed: None,
         rollback_drain_confirmed: Some(true),
-    };
+    }
+}
+
+#[test]
+fn rollback_after_resume_requires_completed_drain_in_every_state() {
+    for resume in [
+        Resume::NotStarted,
+        Resume::Pending,
+        Resume::Succeeded,
+        Resume::Failed,
+    ] {
+        for drain in [None, Some(false), Some(true)] {
+            let health = Health {
+                resume,
+                deadline_expired: true,
+                admission_closed: Some(true),
+                rollback_drain_confirmed: drain,
+                ..healthy_generation()
+            };
+            let reason = || match resume {
+                Resume::Failed => HealthReason::ResumeFailed,
+                _ => HealthReason::Timeout,
+            };
+            let expected = match drain {
+                Some(true) => HealthDecision::Rollback(reason()),
+                _ => HealthDecision::Stop(HealthReason::RollbackBarrierUnconfirmed),
+            };
+            assert_eq!(rollback_after_resume(&health, reason()), expected);
+            assert_eq!(assess(&health), expected);
+        }
+    }
+}
+
+#[test]
+fn assess_requires_new_generation_and_health_before_accepting() {
+    let healthy = healthy_generation();
     assert_eq!(assess(&healthy), HealthDecision::Accept);
     assert_eq!(
         assess(&Health {
