@@ -314,8 +314,8 @@ async fn secondary_and_transport() {
     let stale = list().await;
     assert_eq!(opened["session"]["hostId"], "secondary");
     assert_eq!(denied["sessions"], json!([]));
-    assert_eq!(stale["sessions"], refreshed["sessions"]);
-    assert_eq!(stale["degraded"][0]["cached"], true);
+    assert_eq!(stale["sessions"], json!([]));
+    assert_eq!(stale["degraded"][0]["cached"], false);
     assert!(
         !client
             .get(details)

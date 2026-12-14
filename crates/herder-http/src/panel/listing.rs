@@ -188,7 +188,8 @@ impl Source {
                 }
                 Err(_) => (Err("timeout"), false, false),
             };
-        let cache = if rows.is_err() {
+        // OpenCode's current grants cannot be checked when its native list fails.
+        let cache = if rows.is_err() && self.harness != "opencode" {
             self.state.lock().await.cache.clone()
         } else {
             None
