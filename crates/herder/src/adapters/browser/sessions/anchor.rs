@@ -1,11 +1,123 @@
-use super::{Config, Page, RpcError, Sessions};
+use super::{BrowserSubmitError, Config, Draft, Page, RpcError, Sessions, stored_error, valid_route};
+use crate::adapters::browser::{tab_choice::Intent, tab_open, valid_label};
 use crate::adapters::{cdp::CdpError, chatgpt::ChatGptReadError};
 
 fn missing_anchor(error: &ChatGptReadError) -> bool {
     matches!(error, ChatGptReadError::Cdp(CdpError::TabNotFound))
 }
 
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Bind(String, String),
+    Reset(BrowserSubmitError, bool),
+    Uncertain,
+}
+
+fn outcome(result: Result<(String, String), BrowserSubmitError>, armed: bool, cleared: bool) -> Outcome {
+    match result {
+        Ok((remote, message)) if valid_route(&remote) && valid_label(&message) => Outcome::Bind(remote, message),
+        Err(error @ (BrowserSubmitError::BeforeSend | BrowserSubmitError::Refused(_))) => Outcome::Reset(error, armed && !cleared),
+        _ => Outcome::Uncertain,
+    }
+}
+
+pub(super) enum Slot {
+    Fresh,
+    Reserved(String),
+    Reader,
+}
+
+impl Slot {
+    pub(super) fn new(config: &Config, page: &mut Page) -> Self {
+        if config.bezbrowser.is_some() && matches!(page, Page::ChatGpt(_)) && page.connection().owns_target() {
+            Self::Fresh
+        } else {
+            Self::Reader
+        }
+    }
+
+    pub(super) fn matches(&self, key: &str) -> bool {
+        matches!(self, Self::Reserved(id) if id == key)
+    }
+}
+
 impl Sessions {
+    pub(super) async fn reserve_draft(&mut self, config: &Config, title: &str) -> Result<Draft, RpcError> {
+        if config.bezbrowser.is_none() || !matches!(self.anchor, Page::ChatGpt(_)) {
+            return self.drafts.create(title).map_err(stored_error);
+        }
+        if matches!(self.anchor_slot, Slot::Fresh) {
+            let draft = super::reservation::reserve(config, &self.drafts, title, &mut self.anchor).await?;
+            self.anchor_slot = Slot::Reserved(draft.id.clone());
+            return Ok(draft);
+        }
+        let mut page = tab_open::open(config, Intent::Fresh).await?;
+        match super::reservation::reserve(config, &self.drafts, title, &mut page).await {
+            Ok(draft) => {
+                self.reserved.insert(draft.id.clone(), page);
+                Ok(draft)
+            }
+            Err(error) => {
+                page.close_created().await;
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn finish_anchor(
+        &mut self, config: &Config, key: &str, deadline: super::Instant, text: &str, armed: bool,
+        submitted: Result<(String, String), BrowserSubmitError>,
+    ) -> Result<String, BrowserSubmitError> {
+        use BrowserSubmitError::{BeforeSend, Refused, Unknown};
+        let cleared = armed && matches!(submitted, Err(BeforeSend | Refused(_))) && self.anchor.clear_home_draft(text).await;
+        match outcome(submitted, armed, cleared) {
+            Outcome::Bind(remote, message) => {
+                self.anchor_slot = Slot::Reader;
+                self.drafts.bind(key, &remote, &message, self.anchor.target()).map_err(|_| Unknown)?;
+                Ok(message)
+            }
+            Outcome::Reset(error, discard) => {
+                if discard {
+                    self.anchor_slot = Slot::Reader;
+                    super::reservation::invalidate(config, key)?;
+                    super::reservation::discard(&mut self.anchor).await;
+                }
+                self.drafts.reset(key).map_err(|_| Unknown)?;
+                Err(error)
+            }
+            Outcome::Uncertain => {
+                self.anchor_slot = Slot::Reader;
+                let ticket = self.drafts.get(key).ok().and_then(|d| d.chatgpt_attempt?.ticket);
+                if let Some(ticket) = ticket
+                    && let Ok(Some(remote)) = self.anchor.first_send_route(&ticket, deadline).await
+                    && valid_route(&remote)
+                {
+                    let _ = self.drafts.uncertain_chatgpt(key, &remote);
+                } else {
+                    let _ = self.drafts.uncertain(key);
+                }
+                Err(Unknown)
+            }
+        }
+    }
+
+    pub(super) fn store(config: &Config) -> super::DraftStore {
+        use super::DraftStore;
+        let identity = &config.identity;
+        let drafts = DraftStore::new(
+            &config.home, config.provider.name(), &config.scope,
+            config.bezbrowser_namespace.as_deref().unwrap_or(&config.endpoint),
+            &identity.node_id, &identity.instance_id, &identity.browser_context_id,
+        );
+        match config.bezbrowser_legacy_namespace.as_deref() {
+            Some(endpoint) => drafts.with_legacy_target_binding(&DraftStore::target_binding(
+                config.provider.name(), &config.scope, endpoint,
+                &identity.node_id, &identity.instance_id, &identity.browser_context_id,
+            )),
+            None => drafts,
+        }
+    }
+
     pub(in crate::adapters::browser) async fn open_read_only(config: &Config) -> Result<Self, RpcError> {
         let anchor = super::super::tab_open::existing_anchor(config).await?;
         Self::with_anchor(config, anchor)
@@ -19,6 +131,7 @@ impl Sessions {
             match page.verify_account_pin().await {
                 Err(error) if missing_anchor(&error) => {
                     self.anchor = Page::anchor(config).await?;
+                    self.anchor_slot = Slot::new(config, &mut self.anchor);
                     return Ok(());
                 }
                 Err(error) => return Err(error.into()),
@@ -33,6 +146,15 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_clean_refusal_can_reuse_an_armed_slot() {
+        use BrowserSubmitError::{BeforeSend, Unknown};
+        for (armed, cleared, discard) in [(false, false, false), (true, false, true), (true, true, false)] {
+            assert_eq!(outcome(Err(BeforeSend), armed, cleared), Outcome::Reset(BeforeSend, discard));
+            assert_eq!(outcome(Err(Unknown), armed, cleared), Outcome::Uncertain);
+        }
+    }
 
     #[test]
     fn missing_anchor_requires_an_explicit_missing_tab() {

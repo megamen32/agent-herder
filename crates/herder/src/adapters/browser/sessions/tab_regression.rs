@@ -5,7 +5,7 @@ use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 const REMOTE: &str = "c0010000-0000-4000-8000-000000000001";
 
 #[derive(Default)]
-struct Browser(AtomicUsize);
+struct Browser(AtomicUsize, std::sync::atomic::AtomicBool, AtomicUsize);
 
 impl BrowserMcp for Browser {
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
@@ -18,7 +18,12 @@ impl BrowserMcp for Browser {
             "browser_tab_claim" => json!({"lease":{"leaseId":"lease-claim"}}),
             "browser_cdp" if args["method"] == "Runtime.evaluate" => {
                 let expr = args["params"]["expression"].as_str().unwrap();
-                let value = if expr.contains("herder.chatgpt.activity") {
+                let value = if expr.contains("herder.reserved") {
+                    json!(!self.1.load(Ordering::SeqCst))
+                } else if expr.contains("herder.chatgpt.baseline") {
+                    self.2.fetch_add(1, Ordering::SeqCst);
+                    json!({"origin":"https://chatgpt.com","scope":"a".repeat(64),"value":[]})
+                } else if expr.contains("herder.chatgpt.activity") {
                     json!({"origin":"https://chatgpt.com","scope":"a".repeat(64),"value":{"id":REMOTE,"activity":"unknown"}})
                 } else if expr.contains("location.pathname") {
                     json!({"origin":"https://chatgpt.com","path":"/","href":"https://chatgpt.com/"})
@@ -78,7 +83,64 @@ async fn repeated_unknown_get_never_creates_tabs() {
 }
 
 #[tokio::test]
-async fn deliberate_send_can_still_create() {
+async fn cold_create_and_first_send_use_one_tab_and_list_preserves_local_drafts() {
+    let home = tempfile::tempdir().unwrap();
+    let browser = Arc::new(Browser::default());
+    let config = config(home.path(), browser.clone());
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    sessions.create(&config, "fixture").await.unwrap();
+    let draft = sessions.drafts.list().unwrap().pop().unwrap();
+    assert!(sessions.anchor_slot.matches(&draft.id));
+    assert_eq!(browser.0.load(Ordering::SeqCst), 1);
+    assert_eq!(sessions.list(&config, 10).await.unwrap().as_array().unwrap().len(), 1);
+    let _ = sessions.send(&config, &config.provider.public_draft(&draft), "input", "hello", &[], None).await;
+    assert_eq!(browser.0.load(Ordering::SeqCst), 1);
+    sessions.create(&config, "second").await.unwrap();
+    assert_eq!(browser.0.load(Ordering::SeqCst), 2);
+    assert_eq!(sessions.reserved.len(), 1);
+}
+
+#[tokio::test]
+async fn confirmed_anchor_send_keeps_the_same_target_without_cleanup_tabs() {
+    let home = tempfile::tempdir().unwrap();
+    let browser = Arc::new(Browser::default());
+    let config = config(home.path(), browser.clone());
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    sessions.create(&config, "fixture").await.unwrap();
+    let draft = sessions.drafts.list().unwrap().pop().unwrap();
+    sessions.drafts.begin(&draft.id).unwrap();
+    sessions.finish_anchor(&config, &draft.id, poll_deadline(), "hello", true,
+        Ok((REMOTE.into(), "message".into()))).await.unwrap();
+    assert_eq!(sessions.drafts.get(&draft.id).unwrap().target_id.as_deref(), Some("bezbrowser-tab-1"));
+    assert_eq!(sessions.saved_target(&config, REMOTE).unwrap().as_deref(), Some("bezbrowser-tab-1"));
+    assert!(!sessions.anchor_slot.matches(&draft.id));
+    assert_eq!(browser.0.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn restart_recovers_only_the_reserved_blank_without_creating() {
+    let home = tempfile::tempdir().unwrap();
+    let browser = Arc::new(Browser::default());
+    let config = config(home.path(), browser.clone());
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    sessions.create(&config, "fixture").await.unwrap();
+    let draft = sessions.drafts.list().unwrap().pop().unwrap();
+    sessions.close().await;
+    browser.1.store(true, Ordering::SeqCst);
+    assert!(matches!(Sessions::for_request(&config, &draft.id).await, Err(RpcError::Identity)));
+    browser.1.store(false, Ordering::SeqCst);
+    let mut resumed = Sessions::for_request(&config, &draft.id).await.unwrap();
+    assert!(resumed.anchor_slot.matches(&draft.id));
+    assert_eq!(resumed.anchor.target(), "bezbrowser-tab-1");
+    let _ = resumed.send(&config, &draft.id, "input", "fixture", &[], None).await;
+    assert_eq!(browser.2.load(Ordering::SeqCst), 1);
+    resumed.close().await;
+    assert!(Sessions::for_request(&config, &draft.id).await.is_err(), "dirty form must not be reclaimed even if its marker survived");
+    assert_eq!(browser.0.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn send_without_a_reserved_tab_never_creates() {
     let home = tempfile::tempdir().unwrap();
     let browser = Arc::new(Browser::default());
     let config = config(home.path(), browser.clone());
@@ -86,5 +148,5 @@ async fn deliberate_send_can_still_create() {
     let draft = sessions.drafts.create("fixture").unwrap();
     let id = config.provider.public_draft(&draft);
     let _ = sessions.send(&config, &id, "input", "hello", &[], None).await;
-    assert_eq!(browser.0.load(Ordering::SeqCst), 2, "send must create a tab");
+    assert_eq!(browser.0.load(Ordering::SeqCst), 1, "only the explicit anchor setup creates");
 }
