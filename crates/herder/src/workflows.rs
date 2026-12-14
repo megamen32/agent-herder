@@ -35,7 +35,7 @@ use std::{
 mod deepseek;
 mod remote_opencode;
 pub mod native_exec;
-pub mod native_policy;
+pub mod native_policy; mod definition; mod builtins; mod trigger_bridge; pub use definition::{WorkflowDefinition, WorkflowRevision, WorkflowAutomation, BlockDefinition}; use definition::validate_definition; use builtins::{BUILTIN_PREFIX, builtin_workflows}; use trigger_bridge::{source_export_object, workflow_triggers_from_source};
 #[cfg(test)]
 use crate::auth::identity::Caller;
 use native_exec::{ExecJournal, NativeExec};
@@ -408,139 +408,6 @@ pub trait WorkflowResourceTransport: Send + Sync {
     ) -> ResourceFuture<'a, ResourceSubscription<'a>>;
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WorkflowDefinition {
-    pub name: String,
-    pub source: String,
-    pub triggers: Option<Vec<crate::mcp::catalog::WorkflowTrigger>>,
-    #[serde(default)]
-    pub revision: u64,
-    #[serde(default)]
-    pub updated_at_ms: u64,
-    /// True only for the definitions compiled into the binary.
-    #[serde(default)]
-    pub builtin: bool,
-}
-
-/// Built-in definitions own this prefix; saved definitions never use it.
-const BUILTIN_PREFIX: &str = "example.";
-
-const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine facade. `workflow_get` with name example.api returns this text.
-// Workflow tools are served by any owner running a workflow engine. Pass instance_ref to select it.
-//
-// A workflow is TypeScript and its default export is the entry point:
-//   export default async function main(args) { /* ... */ return result; }
-// - args is the `args` object of `workflow_run`, or the webhook event of a triggered run.
-// - The return value is the run result, read with `workflow_status`: run.result. A main without
-//   return completes with null; a thrown error fails the run and lands in run.error.
-// - Every call below is journaled by its position in the call order. After a restart the run replays
-//   the journal and only missing calls execute, so keep the call order stable and branch on journaled
-//   values rather than on anything external.
-// - step(name, {deps}, fn) journals a named unit and gives fn a scoped facade `s`; use only s.* calls
-//   inside the body. A changed dependency hash reruns that step. workflow_resume keeps completed work;
-//   replay still requires the same call order, including Promise.all sibling positions.
-// - For concurrent fan-out use Promise.all over task factories; there is no parallel() helper:
-//     const tasks = [() => ask("inspect A"), () => ask("inspect B")];
-//     const results = await Promise.all(tasks.map(task => task()));
-//   Keep the factory order stable because replay identifies calls by their order.
-// - log(), phase(), and report() entries are read from run.metadata.events; status exposes last_report.
-// - artifact(id, content, options) attaches markdown or JSON to run.result.artifacts; large content
-//   is kept in the run directory. workflow artifact returns the complete content.
-// - The same name and args return the existing run instead of starting another.
-// Limits: one mcp() call is 30 s and 64 KiB of output; an agent answer is dispatched at most five
-//   times. CPU execution has no default limit; optionally set limits.cpuMs on workflow_run
-//   or export const limits = { cpuMs: ... } from the workflow.
-// Cancelling a run interrupts its synchronous script and requests a stop for each open child session.
-//   The cancellation events record the outcome of each stop request.
-// Reading outside the sandbox:
-// - git({ op: "branches", path, main }) lists the branches of a repository on this host. It only
-//   reads, the host assembles every git argument, and one call is limited to 20 s.
-// - git({ op: "diff", path, base, head, files, max_bytes }) returns bounded diff hunks and file statistics.
-// - review({ path, base, head, focus, acceptance, mode }) performs a structured bounded or full review through gpt-6.2-sol.
-// - ask(prompt, { effort, schema }) uses model-family effort defaults and validates structured answers.
-//   Codex receives outputSchema; other harnesses receive the schema in the prompt. Invalid answers get
-//   at most two same-session corrections before the route falls back.
-// - herder(tool, args) reads herder's own data in the host process under the caller's rights, for
-//   example herder("session_list", {}). Only operations that read are accepted; 20 s.
-// Native exec() uses the owner's existing local Rust process runtime, without GPTAdmin or AI sessions.
-// It requires trusted owner policy and an unprivileged user. argv is passed literally; request a shell
-// explicitly when needed. Nonzero exit codes resolve normally; configuration/launch failures reject
-// with error.code. A restarted run observes the original execution or reports exec_reconcile_required.
-// Defaults are 120 s, a 60 min maximum, 64 KiB combined output, 1 MiB stdin, 4 processes/run and 8/owner.
-// Configuration may impose tighter limits. Keep concurrent invocation order stable; changed parameters
-// at an existing journal position are rejected. Cancellation waits for the owned process tree to stop.
-// Resource waits require an explicitly attached transport; resource triggers are not implemented.
-// Built-in examples, source included in `workflow_get`: example.lead-branch-debt and
-//   example.lead-sessions-stalled.
-// Definitions named `example.*` are built into the binary and listed with builtin: true."#;
-
-fn builtin_workflows() -> Vec<WorkflowDefinition> {
-    vec![
-        WorkflowDefinition {
-            name: format!("{BUILTIN_PREFIX}api"),
-            source: format!(
-                "{API_NOTES}\n{FACADE_DTS}\nexport default async function main() {{\n  return \"Workflow sandbox API: read the declarations and notes in this source.\";\n}}"
-            ),
-            triggers: None,
-            revision: 1,
-            updated_at_ms: 0,
-            builtin: true,
-        },
-        WorkflowDefinition {
-            name: format!("{BUILTIN_PREFIX}lead-branch-debt"),
-            source: include_str!("../workflows/lead-branch-debt.ts").into(),
-            triggers: None,
-            revision: 1,
-            updated_at_ms: 0,
-            builtin: true,
-        },
-        WorkflowDefinition {
-            name: format!("{BUILTIN_PREFIX}lead-sessions-stalled"),
-            source: include_str!("../workflows/lead-sessions-stalled.ts").into(),
-            triggers: None,
-            revision: 1,
-            updated_at_ms: 0,
-            builtin: true,
-        },
-        WorkflowDefinition {
-            name: format!("{BUILTIN_PREFIX}bezbrowser-inbox"),
-            source: include_str!("../workflows/bezbrowser-inbox.ts").into(),
-            triggers: None,
-            revision: 1,
-            updated_at_ms: 0,
-            builtin: true,
-        },
-    ]
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WorkflowRevision {
-    pub name: String,
-    pub source: String,
-    pub triggers: Option<Vec<crate::mcp::catalog::WorkflowTrigger>>,
-    pub revision: u64,
-    pub created_at_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WorkflowAutomation {
-    pub automation_ref: String,
-    pub workflow: String,
-    pub trigger: crate::mcp::catalog::WorkflowTrigger,
-    pub enabled: bool,
-    pub revision: u64,
-    pub created_at_ms: u64,
-    pub updated_at_ms: u64,
-    #[serde(default)]
-    pub next_fire_at_ms: Option<u64>,
-    #[serde(default)]
-    pub last_fired_at_ms: Option<u64>,
-    #[serde(default)]
-    pub last_run_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diagnostic: Option<String>,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 struct AutomationScheduleDecision {
     enabled: bool,
@@ -699,13 +566,6 @@ impl WorkflowStateEntry {
             last_writer_at_ms: self.last_writer_at_ms,
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BlockDefinition {
-    pub name: String,
-    pub source: String,
-    pub signature: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1666,114 +1526,6 @@ impl BlockRepository {
         output.sync_all()?;
         fs::rename(temporary, &self.path)
     }
-}
-
-fn validate_definition(definition: &WorkflowDefinition) -> io::Result<()> {
-    if definition.name.is_empty() || definition.name.len() > 128 || definition.source.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid workflow definition",
-        ));
-    }
-    validate_source(&definition.source)
-}
-
-/// Extract the object literal after `marker` (for example `export const on`),
-/// tolerating single quotes and bare object keys, as JSON.
-fn source_export_object(source: &str, marker: &str) -> Option<Value> {
-    let start = source.find(marker)?.checked_add(marker.len())?;
-    let equals = source[start..].find('=')?.checked_add(start)?;
-    let object_start = source[equals + 1..].find('{')?.checked_add(equals + 1)?;
-    let mut depth = 0usize;
-    let mut quote = None;
-    let mut object_end = None;
-    for (offset, character) in source[object_start..].char_indices() {
-        match (quote, character) {
-            (Some(current), value) if value == current => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'') => quote = Some(character),
-            (None, '{') => depth += 1,
-            (None, '}') if depth == 1 => {
-                object_end = Some(object_start + offset + 1);
-                break;
-            }
-            (None, '}') if depth > 0 => depth -= 1,
-            _ => {}
-        }
-    }
-    let object = source.get(object_start..object_end?)?;
-    let mut json_object = String::with_capacity(object.len());
-    let mut chars = object.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character == '\'' {
-            json_object.push('"');
-            for value in chars.by_ref() {
-                if value == '\'' {
-                    break;
-                }
-                json_object.push(value);
-            }
-            json_object.push('"');
-        } else {
-            json_object.push(character);
-        }
-    }
-    let mut normalized = String::with_capacity(json_object.len());
-    let mut chars = json_object.chars().peekable();
-    let mut in_string = false;
-    let mut escaped = false;
-    while let Some(character) = chars.next() {
-        if in_string {
-            normalized.push(character);
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                in_string = false;
-            }
-        } else if character == '"' {
-            in_string = true;
-            normalized.push(character);
-        } else if character.is_ascii_alphabetic() || character == '_' {
-            let mut identifier = character.to_string();
-            while let Some(next) = chars.peek().copied()
-                && (next.is_ascii_alphanumeric() || next == '_')
-            {
-                identifier.push(next);
-                chars.next();
-            }
-            if chars.peek() == Some(&':') {
-                normalized.push('"');
-                normalized.push_str(&identifier);
-                normalized.push('"');
-            } else {
-                normalized.push_str(&identifier);
-            }
-        } else {
-            normalized.push(character);
-        }
-    }
-    serde_json::from_str(&normalized.replace(",}", "}")).ok()
-}
-
-fn workflow_triggers_from_source(source: &str) -> Option<Vec<catalog::WorkflowTrigger>> {
-    let object = source_export_object(source, "export const on")?;
-    let webhook = object.get("webhook").cloned();
-    let cron = object
-        .get("cron")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let resource = object
-        .get("resource")
-        .and_then(|value| serde_json::from_value(value.clone()).ok());
-    (webhook.is_some() || cron.is_some() || resource.is_some()).then_some(vec![
-        catalog::WorkflowTrigger {
-            webhook,
-            cron,
-            resource,
-        },
-    ])
 }
 
 /// The per-run leader declaration: `workflow run {leader}` or
