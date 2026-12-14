@@ -131,6 +131,9 @@ def http_call(base, method, path, headers=(), body=b""):
     try:
         connection.request(method, path, body=body, headers=dict(headers))
         response = connection.getresponse()
+        if path == "/api/events/stream":
+            response.close()
+            return response.status, dict(response.getheaders()), b""
         return response.status, dict(response.getheaders()), response.read()
     finally:
         connection.close()
@@ -465,7 +468,10 @@ def oauth_lock():
         watch(headers, "revoke", status, "token_revoked", client["client_id"])
 
         with launcher(None) as unlocked:
-            for path in ("/api/models", "/api/events", "/api/fleet/hosts"):
+            for path in ("/api/events", "/api/events/stream", "/api/sessions", "/api/fleet/chats", "/api/sessions/chatgpt/http-session/details", "/api/sessions/chatgpt/http-session/message-status?inputId=test"):
+                assert request("GET", path, host)[0] == 401, path
+            assert request("POST", "/api/sessions/chatgpt/http-session/message", host)[0] == 401
+            for path in ("/api/models", "/api/fleet/hosts"):
                 unlocked_status, _, unlocked_body = http_call(unlocked, "GET", path)
                 locked_status, _, locked_body = request("GET", path, (("Host", "agent.bezrabotnyi.com"),))
                 assert locked_status == unlocked_status and locked_status != 401, (path, locked_status, unlocked_status)

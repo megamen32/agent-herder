@@ -23,7 +23,7 @@ import { SessionMetadata } from "./session-metadata.js";
 import { ServiceTierControl, ServiceTierPanel, useServiceTierControl } from "./service-tier-control.js";
 import { AutopilotGoalPanel } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip } from "./native-permission.js";
-import { ComposerQueue,canEditQueuedEntry } from "./composer-queue.js";
+import { ComposerQueue, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, UnaddressedQueue, useHostDraft, pinnedHost, type DetailPin } from "./composer-queue.js";
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
 import { emptyInspectorText, sessionDetailsErrorText } from "./session-error-text.js";
 import { HarnessAutomationSettings, withAutopilotHarness } from "./harness-automation-settings.js";
@@ -36,7 +36,7 @@ import "./projects-screen.css";
 import { CodexNavigation } from "./codex-navigation.js";
 import { LogsConsole } from "./logs-console.js";
 import {useFleetDirectory} from './fleet/use-directory.js';
-import {isFleetSessionLink,localSessionReadKey,resolveSessionDeepLink} from './session-list.js';
+import {isFleetSessionLink,localSessionReadKey} from './session-list.js';
 import {mergeActiveActivity} from './active-activity.js';
 import {useActiveActivity} from './use-active-activity.js';
 import {SessionWorkTarget, SessionInspectBlock, type SessionInspectFacts} from './session-work-target.js';
@@ -58,7 +58,7 @@ import { groupSessionMessages, joinAssistantTurnMessages } from "./message-group
 import { normalizeSessionMessages } from "./session-message-normalize.js";
 import { projectDeliveredChat, resolveDeliveredImages } from "./delivered-chat.js";
 import { sessionPinKey} from './session-pins.js';
-import {SessionSidebarRow, useSessionPins} from './session-sidebar.js';
+import {SessionSidebarRow, useSessionPins, sessionAddress, restoreAddress, resolveAddressLink, selectedTurn} from './session-sidebar.js';
 import {RescanButton} from './rescan-button.js';
 import { DetailsReadGate } from "./details-read-gate.js";
 import { MessageAdmissionDispatcher, appendOutboxEntry, beginOutboxAttempt, canDeleteOutboxEntry, canSteerOutboxEntry, cancelOutcomeOfJob, classifyMessageDelivery, deliveryConnectionFailure, deliveryModeLabel, isOutboxUnfinished, isTerminalJobState, newInputId, outboxStatusLabel, planContinuation, readDefaultDeliveryMode, readDeliveryModePinned, readOutboxJobId, readStoredOutbox, reconcileMessageStatus, removeOutboxEntry, updateOutboxEntry, withOutboxJobId, writeDefaultDeliveryMode, writeDeliveryModePinned, writeStoredOutbox, type CancelOutcome, type DeliveryMode, type OutboxEntry } from "./composer-delivery.js";
@@ -182,9 +182,7 @@ const splitKey = (key: string) => {
 };
 
 // deep link: #/session/<harness>:<id> — восстанавливает выбор сессии из URL
-const readSessionFromHash = (): string | undefined => {
-  return sessionTurnLinkFromHash(window.location.hash)?.sessionKey;
-};
+const readSessionFromHash = () => sessionTurnLinkFromHash(window.location.hash)?.sessionKey;
 type HerderPage = "chat" | "statistics" | "search" | "machines" | "projects" | "settings" | "harnesses" | "hooks" | "jobs" | "workflows" | "autopilot" | "autocontinue" | "launch-policy" | "logs" | "quota";
 const GROUP_THINKING_TOOLS_STORAGE_KEY = "agent-herder.group-thinking-tools";
 const readPage = (): HerderPage => {
@@ -208,10 +206,8 @@ const writePermissionModeAttempts = (hostId: string, harness: string, sessionId:
   try { window.localStorage.setItem(permissionModeAttemptsStorageKey(hostId, harness, sessionId), JSON.stringify(attempts.slice(-20))); }
   catch { /* The server ledger remains authoritative if browser storage is unavailable. */ }
 };
-const writeSessionToHash = (key?: string) => {
-  const linked=sessionTurnLinkFromHash(window.location.hash);
-  const focus=key&&linked?.sessionKey===key&&linked.turnId?`?turn=${encodeURIComponent(linked.turnId)}`:"";
-  const target = key ? `#/session/${encodeURIComponent(key)}${focus}` : `${window.location.pathname}${window.location.search}`;
+const writeSessionToHash = (key?: string, hostId?: string) => {
+  const target = key ? sessionAddress(key,hostId,selectedTurn(window.location.hash,key,hostId)) : `${window.location.pathname}${window.location.search}`;
   if (window.location.hash !== (key ? target : "")) {
     history.replaceState(null, "", key ? target : target || window.location.pathname);
   }
@@ -710,10 +706,11 @@ function AutomationSettings({ section, state, draft, saving, error, saved, conti
   </section>;
 }
 
-function SessionList({ scope,onScope,error,pending,entries, pins, pinScope, onPin, pinError, activeKey, loading, refreshing, settings, settingsOpen, searchOpen, searchQuery, options, choicesBySession, choosingRequestId, choiceError, collapsedChildren, onSearchChange, onSettingsChange, onSettingsToggle, onToggleChildren, onSelect, onChoose, onAdvancedSearch, cacheSettings, onCacheSettings, onCacheClear, directoryStatus, onLoadMore, loadedCount, total, onLoadMoreSessions, quickCounts, quickStatus, onQuickStatusChange, isSessionOnAutopilot, }: {
+function SessionList({ scope,onScope,error,pending,entries, pins, pinScope, onPin, pinError, activeKey, activeHost, loading, refreshing, settings, settingsOpen, searchOpen, searchQuery, options, choicesBySession, choosingRequestId, choiceError, collapsedChildren, onSearchChange, onSettingsChange, onSettingsToggle, onToggleChildren, onSelect, onChoose, onAdvancedSearch, cacheSettings, onCacheSettings, onCacheClear, directoryStatus, onLoadMore, loadedCount, total, onLoadMoreSessions, quickCounts, quickStatus, onQuickStatusChange, isSessionOnAutopilot, }: {
   entries: SessionListEntry[];
   pins:readonly string[]; pinScope:string; onPin:(key:string)=>void; pinError:string;
   activeKey?: string;
+  activeHost?: string;
   loading: boolean;
   refreshing: boolean;
   settings: SessionListSettings;
@@ -730,7 +727,7 @@ function SessionList({ scope,onScope,error,pending,entries, pins, pinScope, onPi
   onSettingsChange: (patch: Partial<SessionListSettings>) => void;
   onSettingsToggle: () => void;
   onToggleChildren: (key: string) => void;
-  onSelect: (key: string) => void;
+  onSelect: (key: string, row: SessionListSession) => void;
   onChoose: (requestId: string, choiceId: string) => void;
   scope:string; onScope:(value:string)=>void; error:string; pending:boolean;
   onAdvancedSearch: (query: string) => void;
@@ -779,13 +776,13 @@ function SessionList({ scope,onScope,error,pending,entries, pins, pinScope, onPi
         const awaitingPermission = decision === undefined && session.needsPermission === true;
         const label = decision ? "Ожидает выбора" : awaitingPermission ? "Ждёт вашего решения" : statusLabel(session.status);
         const statusClassValue = decision || awaitingPermission ? "waiting" : statusClass(session.status);
-        return <div className="session-row-wrap" role="listitem" style={{ "--depth": depth } as React.CSSProperties} key={key}>
+        return <div className="session-row-wrap" role="listitem" style={{ "--depth": depth } as React.CSSProperties} key={draftKey(key, session.hostId)}>
           {hasChildren ? <button className="session-fold" aria-label={`Дочерние сессии: ${title}`} onClick={() => onToggleChildren(key)}>{collapsedChildren.has(key) ? "›" : "⌄"}</button> : <span className="session-fold-placeholder" />}
           <div className="session-card">
-            <SessionSidebarRow session={session} title={title} selected={key === activeKey} pinned={pins.includes(sessionPinKey(session) ?? '')}
+            <SessionSidebarRow session={session} title={title} selected={key === activeKey && session.hostId === activeHost} pinned={pins.includes(sessionPinKey(session) ?? '')}
               canPin={!!pinScope && !!sessionPinKey(session)} canMoveToProject={session.harness === "chatgpt" || session.harness === "zai"} onMoveToProject={() => { /* move-to-project: выбор проекта + ChatGPT API — готовится */ }} statusClass={statusClassValue} statusOverride={decision || awaitingPermission ? label : undefined}
               autopilotOn={isSessionOnAutopilot ? isSessionOnAutopilot(session.harness, session.id) : false}
-              onSelect={() => onSelect(key)} onPin={() => {const pin = sessionPinKey(session); if (pin) onPin(pin);}} />
+              onSelect={() => onSelect(key, session)} onPin={() => {const pin = sessionPinKey(session); if (pin) onPin(pin);}} />
             {decision && <div className="choice-card" aria-label={`Варианты автопилота для ${title}`}>
               <strong>Что делать дальше?</strong>
               {decision.choices.map((choice) => <button className="choice-button" aria-label={`Выбрать: ${choice.label}`} disabled={choosingRequestId === decision.requestId} key={choice.choiceId} onClick={() => onChoose(decision.requestId, choice.choiceId)}>{choice.label}</button>)}
@@ -828,15 +825,23 @@ function App() {
   const [sessions, setSessions] = React.useState<HerderSession[]>([]);
   const sessionCatalogRef = React.useRef(sessions);
   sessionCatalogRef.current = sessions;
-  const [activeKey, setActiveKey] = React.useState<string | undefined>(() => readSessionFromHash() ?? window.localStorage.getItem("agent-herder.active-session") ?? undefined);
+  const [initialAddress] = React.useState(()=>restoreAddress(window.location.hash,window.localStorage.getItem('agent-herder.active-session')));
+  const [activeKey, setActiveKey] = React.useState(initialAddress.key);
   const [linkedTurnId, setLinkedTurnId] = React.useState<string | undefined>(() => readTurnFromHash());
   const activeKeyRef = React.useRef(activeKey);
   React.useLayoutEffect(() => { activeKeyRef.current = activeKey; }, [activeKey]);
   // сессия, выбранная через deep link (#/session/...) — не сбрасывается фильтром списка
   const [deepLinkKey, setDeepLinkKey] = React.useState<string | undefined>(() => readSessionFromHash());
-  const selectSession = React.useCallback((key: string | undefined) => {
-    // Protect the explicit click before a pending list refresh can reconcile it.
-    writeSessionToHash(key);
+  const detailPin = React.useRef<DetailPin | undefined>(initialAddress.key && initialAddress.hostId ? {key:initialAddress.key,hostId:initialAddress.hostId,scope:directory.scope} : undefined);
+  React.useLayoutEffect(()=>{
+    if (directory.scope && detailPin.current?.scope === '') detailPin.current.scope = directory.scope;
+  },[directory.scope]);
+  const [selectionRevision, reselect] = React.useReducer((n:number)=>n+1, 0);
+  const selectSession = React.useCallback((key: string | undefined, hostId?: string) => {
+    setLinkedTurnId(selectedTurn(window.location.hash,key,hostId));
+    detailPin.current = key && hostId ? {key, hostId, scope:scopeRef.current} : undefined;
+    if (key && key === activeKeyRef.current) { detailsReadGateRef.current.invalidate(); setDetailsVerified(false); reselect(); }
+    writeSessionToHash(key,hostId);
     setDeepLinkKey(key);
     setActiveKey(key);
   }, []);
@@ -845,7 +850,8 @@ function App() {
   const [detailsHydrating, setDetailsHydrating] = React.useState(false);
   const [detailsError, setDetailsError] = React.useState<string>();
   const linkedKey=externalSessionLink?(deepLinkKey??activeKey):(activeKey?.startsWith('mesh:')?activeKey:undefined);
-  const linkedResolution=React.useMemo(()=>linkedKey?resolveSessionDeepLink(linkedKey,directory.rows.map(row=>row.address),directory.localHostId,!directory.pending&&!directory.partial&&!directory.more,detailsVerified&&details?.session?[...sessions,details.session]:sessions):undefined,[linkedKey,directory.rows,directory.localHostId,directory.pending,directory.partial,directory.more,sessions,detailsVerified,details?.session]);
+  const linkedHost=linkedKey && pinnedHost(detailPin.current,linkedKey,directory.scope);
+  const linkedResolution=React.useMemo(()=>linkedKey?resolveAddressLink(linkedKey,linkedHost,directory.rows.map(row=>row.address),directory.localHostId,!directory.pending&&!directory.partial&&!directory.more,detailsVerified&&details?.session?[...sessions,details.session]:sessions):undefined,[linkedKey,linkedHost,directory.rows,directory.localHostId,directory.pending,directory.partial,directory.more,sessions,detailsVerified,details?.session]);
   const linkedLocalKey=localSessionReadKey(linkedKey??activeKey,linkedResolution);
   const detailsReadGateRef = React.useRef(new DetailsReadGate());
   const [mobileView, setMobileView] = React.useState<"sessions" | "chat">(() => readPage() !== "chat" || readSessionFromHash() ? "chat" : "sessions");
@@ -969,23 +975,19 @@ function App() {
   const [autopilotPolicySaved, setAutopilotPolicySaved] = React.useState(false);
   const [automationSettings, setAutomationSettings] = React.useState<"autocontinue" | "autopilot" | "launch-policy" | undefined>(() => ["autocontinue","autopilot","launch-policy"].includes(readPage()) ? readPage() as "autocontinue" | "autopilot" | "launch-policy" : undefined);
   const [collapsedChildren, setCollapsedChildren] = React.useState<Set<string>>(new Set());
-  const [composer, setComposer] = React.useState("");
-  const [composerImages, setComposerImages] = React.useState<UploadedImage[]>([]);
-  const [queueEdit,setQueueEdit]=React.useState<{inputId:string;sessionKey:string;expectedText:string;draft:string;images:UploadedImage[];unknown?:boolean}>();
+  const draftHost = details?.session && keyOf(details.session) === activeKey ? details.session.hostId : undefined;
+  const [composer, setComposer] = useHostDraft(activeKey, draftHost, "");
+  const [composerImages, setComposerImages] = useHostDraft<UploadedImage[]>(activeKey, draftHost, []);
+  const [queueEdit,setQueueEdit]=useHostDraft<{inputId:string;sessionKey:string;expectedText:string;draft:string;images:UploadedImage[];unknown?:boolean} | undefined>(activeKey, draftHost, undefined);
   const [queueEditError,setQueueEditError]=React.useState('');
   const [queueEditSaving,setQueueEditSaving]=React.useState(false);
-  React.useEffect(()=>{
-    if(queueEdit&&queueEdit.sessionKey!==activeKey){
-      setComposer(queueEdit.draft);setQueueEdit(undefined);setQueueEditError('');
-    }
-  },[activeKey]);
   const [deliveryMenuOpen, setDeliveryMenuOpen] = React.useState(false);
   const [imageUploading, setImageUploading] = React.useState(false);
   const [imageError, setImageError] = React.useState<string>();
   const imageInputRef = React.useRef<HTMLInputElement>(null);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const composerTextareaRef = React.useRef<HTMLTextAreaElement>(null);
-  React.useEffect(() => { setComposerImages([]); setImageError(undefined); }, [activeKey]);
+  React.useEffect(() => { setImageError(undefined); setQueueEditError(''); }, [activeKey, draftHost]);
   const [loading, setLoading] = React.useState(true);
   const [sessionsRefreshing, setSessionsRefreshing] = React.useState(false);
   const [sessionsTimingMs, setSessionsTimingMs] = React.useState<number>();
@@ -1015,7 +1017,7 @@ function App() {
     let polling = false;
     const pollEntry = async (item: OutboxEntry) => {
       try {
-        const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-status?inputId=${encodeURIComponent(item.inputId)}`, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]) });
+        const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-status?inputId=${encodeURIComponent(item.inputId)}${item.hostId ? "&hostId=" + encodeURIComponent(item.hostId) : ""}`, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]) });
         if (!response.ok) throw new Error(`status ${response.status}`);
         const payload: unknown = await response.json().catch(() => undefined);
         const patch = reconcileMessageStatus(payload, response.ok);
@@ -1040,7 +1042,7 @@ function App() {
       if (polling || controller.signal.aborted) return;
       polling = true;
       try {
-        const entries = (outboxRef.current || []).filter((entry) => entry.sessionKey === activeKey && isOutboxUnfinished(entry) && entry.status !== "ready" && entry.status !== "sending" && entry.status !== "unknown");
+        const entries = hostOutbox(outboxRef.current, details?.session.hostId).filter((entry) => entry.sessionKey === activeKey && isOutboxUnfinished(entry) && entry.status !== "ready" && entry.status !== "sending" && entry.status !== "unknown");
         for (const entry of entries) {
           if (controller.signal.aborted) break;
           await pollEntry(entry);
@@ -1050,7 +1052,7 @@ function App() {
     poll();
     const timer = window.setInterval(poll, 2000);
     return () => { window.clearInterval(timer); controller.abort(); };
-  }, [activeKey]);
+  }, [activeKey, details?.session.hostId]);
   // отдельный флаг полёта для кнопки «Продолжить» (resume), не связанный с очередью отправки
   const [resumeSending, setResumeSending] = React.useState(false);
   const [stopSending, setStopSending] = React.useState(false);
@@ -1138,7 +1140,7 @@ function App() {
       try {answer=await api<ChatPage>("/api/fleet/chats?"+query);}
       catch {answer=await api<ChatPage>("/api/sessions?panel=1&"+query);}
       if(question.current!==key || requestNumber.current!==id)return false;
-      const rows=append && previous ? [...new Map([...previous.sessions,...answer.sessions].map(row=>[keyOf(row),row])).values()] : answer.sessions;
+      const rows=append && previous ? [...new Map([...previous.sessions,...answer.sessions].map(row=>[draftKey(keyOf(row),row.hostId),row])).values()] : answer.sessions;
       chatPageRef.current={key,page:{...answer,sessions:rows}};
       setChatPage(chatPageRef.current.page);
       setSessions(rows);
@@ -1226,16 +1228,16 @@ function App() {
   React.useEffect(() => { void loadAutopilotPolicy(); }, [loadAutopilotPolicy]);
 
   React.useEffect(() => {
-    if (activeKey) window.localStorage.setItem("agent-herder.active-session", activeKey);
+    const host = activeKey ? pinnedHost(detailPin.current,activeKey,directory.scope) : undefined;
+    if (activeKey) window.localStorage.setItem("agent-herder.active-session", sessionAddress(activeKey,host));
     else window.localStorage.removeItem("agent-herder.active-session");
-    writeSessionToHash(activeKey);
-  }, [activeKey]);
+    writeSessionToHash(activeKey,host);
+  }, [activeKey,selectionRevision,draftHost,directory.scope,detailsVerified]);
   React.useEffect(() => {
     const followHash = () => {
-      const key = readSessionFromHash();
+      const {key,hostId} = restoreAddress(window.location.hash);
       setLinkedTurnId(readTurnFromHash());
-      setDeepLinkKey(key);
-      setActiveKey(key);
+      selectSession(key,hostId);
       setRemoteSelection(undefined);
       setMobileView(key ? "chat" : "sessions");
     };
@@ -1248,21 +1250,18 @@ function App() {
     if (requestId === undefined) return;
     const { harness, id } = splitKey(key);
     const base = `/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/details`;
-    const runtimeHostId = resolveDetailHost(sessionCatalogRef.current, harness, id, directory.localHostId);
+    const runtimeHostId = pinnedHost(detailPin.current, key, directory.scope, resolveDetailHost(sessionCatalogRef.current, harness, id, directory.localHostId));
     setDetailsError(undefined);
-    if(hydrateFull){setDetailsVerified(false);if(directory.scope&&directory.localHostId){void viewCache.get<SessionDetails>(directory.scope,{hostId:directory.localHostId,harness,nativeSessionId:id}).then(r=>{if(r&&r.value.session?.id===id&&r.value.session?.harness===harness&&detailsReadGateRef.current.isCurrent(requestId)&&!liveLoaded){setDetails({...r.value,messages:normalizeSessionMessages(r.value.messages)});setCachedDetails(true);setDetailsLoading(false);}});}}
+    if(hydrateFull){setDetailsVerified(false);if(directory.scope&&runtimeHostId&&runtimeHostId===directory.localHostId){void viewCache.get<SessionDetails>(directory.scope,{hostId:runtimeHostId,harness,nativeSessionId:id}).then(r=>{if(r&&r.value.session?.hostId===runtimeHostId&&r.value.session.id===id&&r.value.session.harness===harness&&detailsReadGateRef.current.isCurrent(requestId)&&!liveLoaded){setDetails({...r.value,messages:normalizeSessionMessages(r.value.messages)});setCachedDetails(true);setDetailsLoading(false);}});}}
     let liveLoaded=false;
-    // Фоновое обновление по событию (hydrateFull=false) приходит постоянно, пока
-    // активны сессии. Раньше оно гасило details и включало detailsLoading, поэтому
-    // на всё время запроса переписка подменялась заглушкой «Загружаю свежие
-    // сообщения». Полное состояние сбрасываем только при полной загрузке сессии.
+    // Keep the open transcript visible during background refreshes.
     if (hydrateFull) {
       setDetailsFullVerified(false);
       setDetailsLoading(true);
       setDetailsHydrating(false);
       setLatestTimingMs(undefined);
       setHydrateTimingMs(undefined);
-      setDetails((current) => current && keyOf(current.session) === key ? current : null);
+      setDetails((current) => current && runtimeHostId && current.session.hostId === runtimeHostId && keyOf(current.session) === key ? current : null);
     }
     try {
       const latestStartedAt = performance.now();
@@ -1270,11 +1269,12 @@ function App() {
       latest.messages = normalizeSessionMessages(latest.messages);
       if (!detailsReadGateRef.current.isCurrent(requestId)) return;
       if(latest.session?.id!==id||latest.session?.harness!==harness||(runtimeHostId!==undefined&&latest.session?.hostId!==runtimeHostId))throw new Error('Не удалось подтвердить выбранную сессию');
+      detailPin.current = {key, scope:directory.scope, hostId:latest.session.hostId};
       liveLoaded=true;setCachedDetails(false);setDetailsVerified(true);
-      if(directory.scope&&directory.localHostId)void viewCache.put(directory.scope,{hostId:directory.localHostId,harness,nativeSessionId:id},latest);
+      if(directory.scope&&latest.session.hostId&&latest.session.hostId===directory.localHostId)void viewCache.put(directory.scope,{hostId:latest.session.hostId,harness,nativeSessionId:id},latest);
       setLatestTimingMs(performance.now() - latestStartedAt);
       setDetails((current) => {
-        if (hydrateFull || !current || keyOf(current.session) !== key) return latest;
+        if (hydrateFull || !current || current.session.hostId !== latest.session.hostId || keyOf(current.session) !== key) return latest;
         const messages = new Map(current.messages.map((message) => [message.id, message]));
         for (const message of latest.messages) messages.set(message.id, message);
         return { ...current, ...latest, children: latest.children ?? current.children, messages: [...messages.values()].slice(-50) };
@@ -1284,14 +1284,14 @@ function App() {
       setDetailsHydrating(true);
       await new Promise((resolve) => window.setTimeout(resolve, 40));
       const hydrateStartedAt = performance.now();
-      const full = await api<SessionDetails>(`${base}?${detailQuery(50, false, runtimeHostId)}`);
+      const full = await api<SessionDetails>(`${base}?${detailQuery(50, false, latest.session.hostId)}`);
       full.messages = normalizeSessionMessages(full.messages);
       if (!detailsReadGateRef.current.isCurrent(requestId)) return;
       setHydrateTimingMs(performance.now() - hydrateStartedAt);
-      if(full.session?.id!==id||full.session?.harness!==harness||(runtimeHostId!==undefined&&full.session?.hostId!==runtimeHostId))throw new Error('Не удалось подтвердить выбранную сессию');
+      if(full.session?.id!==id||full.session?.harness!==harness||full.session?.hostId!==latest.session.hostId)throw new Error('Не удалось подтвердить выбранную сессию');
       setDetails(full);
       setDetailsFullVerified(true);
-      if(directory.scope&&directory.localHostId)void viewCache.put(directory.scope,{hostId:directory.localHostId,harness,nativeSessionId:id},full);
+      if(directory.scope&&full.session.hostId&&full.session.hostId===directory.localHostId)void viewCache.put(directory.scope,{hostId:full.session.hostId,harness,nativeSessionId:id},full);
     } catch (error) {
       if (!detailsReadGateRef.current.isCurrent(requestId)) return;
       setDetailsError(pendingLookup&&!liveLoaded?'Определяю машину сессии. Часть списка ещё не загружена.':(error as Error).message);
@@ -1316,7 +1316,7 @@ function App() {
       return;
     }
     void loadDetails(linkedLocalKey,true,linkedResolution?.kind==='pending');
-  }, [linkedLocalKey, loadDetails]);
+  }, [linkedLocalKey, loadDetails, selectionRevision]);
   React.useEffect(() => {
     let sessionTimer = 0;
     let jobTimer = 0;
@@ -1385,7 +1385,7 @@ function App() {
 
   const detailTarget = activeKey ? splitKey(activeKey) : undefined;
   const detailAttributes = verifiedDetailAttributes(
-    detailTarget ? { ...detailTarget, hostId: resolveDetailHost(sessions, detailTarget.harness, detailTarget.id, directory.localHostId) } : undefined,
+    detailTarget && activeKey ? { ...detailTarget, hostId: pinnedHost(detailPin.current, activeKey, directory.scope) } : undefined,
     details?.session, detailsVerified && detailsFullVerified && !cachedDetails && !detailsError && !detailsLoading && !detailsHydrating,
   );
   const activeSessionBase = details?.session && keyOf(details.session) === activeKey ? details.session : sessions.find((session) => keyOf(session) === activeKey);
@@ -1601,7 +1601,7 @@ function App() {
   const quickFilterCounts=currentPage?.counts;
   React.useEffect(() => {
     if (!currentPage || activeKey && (activeKey === deepLinkKey || visibleSessionEntries.some(({ session }) => keyOf(session) === activeKey))) return;
-    const first=visibleSessionEntries.find(e=>!e.session.remote);selectSession(first ? keyOf(first.session) : undefined);
+    const first=visibleSessionEntries.find(e=>!e.session.remote);selectSession(first ? keyOf(first.session) : undefined, first?.session.hostId);
   }, [activeKey, visibleSessionEntries, deepLinkKey, selectSession]);
   const chooseAutopilot = async (requestId: string, choiceId: string) => {
     if (choosingRequestId) return;
@@ -1975,7 +1975,7 @@ function App() {
     if (!activeKey || (action === "resume" && resumeSending) || (action === "stop" && stopSending)) return;
     if (action === "resume") setResumeSending(true);
     if (action === "stop") { setStopSending(true); setStopError(undefined); }
-    if (action === "stop") messageDispatcherRef.current.cancelPending(activeKey);
+    if (action === "stop" && activeSession?.hostId) messageDispatcherRef.current.cancelPending(draftKey(activeKey, activeSession.hostId));
     const { harness, id } = splitKey(activeKey);
     try {
       if (action === "stop" && nativeCapabilities?.stableInputIdRequired) {
@@ -1987,7 +1987,7 @@ function App() {
         return;
       }
       if (action === "resume" && ["codex", "zcode", "fast-agent"].includes(harness)) {
-        const intent = planContinuation(outboxRef.current, activeKey);
+        const intent = planContinuation(continuationEntries(outboxRef.current, activeSession?.hostId), activeKey);
         if (!intent.alreadyPending && !messageDispatcherRef.current.hasPending(intent.inputId)) {
           await submitOutboxEntry(activeKey, intent.text, "queue", intent.inputId);
         }
@@ -2083,18 +2083,19 @@ function App() {
   const latestMessage = details?.messages[details.messages.length - 1];
   const latestToolPart = [...(latestMessage?.parts || [])].reverse().find((part) => part.type === "tool_call" || part.type === "tool_result");
   // очередь отправленных сообщений активной сессии; композер остаётся свободным, пока сообщения в полёте
+  const scopedOutbox = React.useMemo(() => hostOutbox(outbox, activeSession?.hostId), [outbox, activeSession?.hostId]);
   const [deliveredImageProof, setDeliveredImageProof] = React.useState<{sessionKey:string;messages:SessionMessage[];entries:OutboxEntry[];matches:Map<string,Set<string>>}>();
   React.useEffect(() => {
     if (!activeKey || !details?.session || keyOf(details.session) !== activeKey) return;
-    const sessionKey=activeKey, messages=details.messages, entries=outbox;
+    const sessionKey=activeKey, messages=details.messages, entries=scopedOutbox;
     let cancelled=false;
     void resolveDeliveredImages(messages,entries,sessionKey).then(matches=>{
       if (!cancelled) setDeliveredImageProof({sessionKey,messages,entries,matches});
     });
     return ()=>{cancelled=true;};
-  }, [activeKey,details?.messages,outbox]);
-  const currentImageProof = deliveredImageProof && deliveredImageProof.sessionKey === activeKey && deliveredImageProof.messages === details?.messages && deliveredImageProof.entries === outbox ? deliveredImageProof.matches : undefined;
-  const chatDelivery = projectDeliveredChat(details?.session && keyOf(details.session) === activeKey ? details.messages : [], outbox, activeKey || '', currentImageProof);
+  }, [activeKey,details?.messages,scopedOutbox]);
+  const currentImageProof = deliveredImageProof && deliveredImageProof.sessionKey === activeKey && deliveredImageProof.messages === details?.messages && deliveredImageProof.entries === scopedOutbox ? deliveredImageProof.matches : undefined;
+  const chatDelivery = projectDeliveredChat(details?.session && keyOf(details.session) === activeKey ? details.messages : [], scopedOutbox, activeKey || '', currentImageProof);
   const activeOutbox = chatDelivery.pending.slice().sort((left, right) => right.createdAt - left.createdAt);
   const nativeCapabilities = harnessAdapters.find(adapter => adapter.id === activeSession?.harness)?.capabilities;
   const supportsSteer = activeSession?.harness === "codex" || nativeCapabilities?.steer === true;
@@ -2146,25 +2147,21 @@ function App() {
         : detailsLoading && activeSession
           ? { kind: "loading", label: "Обновляю состояние сессии…" }
           : undefined;
-  const submitOutboxEntry = async (sessionKey: string, text: string, mode: DeliveryMode, inputId: string, images?: UploadedImage[]) => {
+  const submitOutboxEntry = async (sessionKey: string, text: string, mode: DeliveryMode, inputId: string, images?: UploadedImage[], original?: OutboxEntry) => {
     const { harness, id } = splitKey(sessionKey);
-    const priorHost = outboxRef.current.find(entry => entry.inputId === inputId)?.hostId;
-    const keyed = harnessAdapters.find(adapter => adapter.id === harness)?.capabilities?.stableInputIdRequired;
+    const prior = original ?? outboxRef.current.find(entry => entry.inputId === inputId);
     const selectedHost = detailsVerified && details?.session.harness === harness && details.session.id === id ? details.session.hostId : undefined;
-    const hostId = priorHost ?? (keyed ? selectedHost ?? resolveDetailHost(sessionCatalogRef.current, harness, id, directory.localHostId) : undefined);
+    const hostId = deliveryHost(prior, selectedHost, resolveDetailHost(sessionCatalogRef.current, harness, id));
+    if (prior && !hostId) return setOutbox(current => updateOutboxEntry(current, inputId, { status: "failed", nonRetryable: true, error: "В сохранённой записи нет адреса машины. Откройте нужный чат и создайте новое сообщение." }));
     const next = appendOutboxEntry(outboxRef.current, { inputId, sessionKey, ...(hostId && { hostId }), text, images, mode, createdAt: Date.now(), status: "ready" });
-    outboxRef.current = next;
     setOutbox(next);
     if (!writeStoredOutbox(window.localStorage, next)) {
       setOutbox((current) => updateOutboxEntry(current, inputId, { status: "failed", error: "Не удалось сохранить предпросмотр. Сообщение не отправлено; освободите место в истории отправки." }));
       return;
     }
-    if (keyed && !hostId) {
-      setOutbox(current => updateOutboxEntry(current, inputId, { status: "failed", error: "Не удалось подтвердить машину выбранной сессии." }));
-      return;
-    }
+    if (!hostId) return setOutbox(current => updateOutboxEntry(current, inputId, { status: "failed", nonRetryable: true, error: "Не удалось подтвердить машину выбранной сессии." }));
     shouldFollowRef.current = true; setShowScrollToLatest(false);
-    await messageDispatcherRef.current.run(sessionKey, async () => {
+    await messageDispatcherRef.current.run(draftKey(sessionKey, hostId), async () => {
     const latestEntry=outboxRef.current.find(item=>item.inputId===inputId);
     if(latestEntry){text=latestEntry.text;images=latestEntry.images;}
     const attempted = beginOutboxAttempt(window.localStorage, outboxRef.current, inputId);
@@ -2190,7 +2187,7 @@ function App() {
     }, { inputId, onCancelled: () => setOutbox((current) => updateOutboxEntry(current, inputId, { status: "ready", note: "Чат остановлен. Это сообщение не отправлено; отправьте его явно, если хотите продолжить." })) });
   };
   const sendMessage = async (mode: DeliveryMode = effectiveDeliveryMode) => {
-    if (!activeKey || readOnlySession || imageUploading || (!composer.trim() && !composerImages.length)) return;
+    if (!activeKey || !draftHost || draftHost !== activeSession?.hostId || readOnlySession || imageUploading || (!composer.trim() && !composerImages.length)) return;
     if(queueEdit){await saveQueueEdit();return;}
     const draft = composer;
     const text = draft.trim() || (activeSession?.harness === "chatgpt" && nativeCapabilities?.stableInputIdRequired ? "" : "Посмотрите прикреплённый файл.");
@@ -2224,7 +2221,7 @@ function App() {
   const retryOutboxEntry = async (inputId: string) => {
     const entry = outbox.find((item) => item.inputId === inputId);
     if (!entry || messageDispatcherRef.current.hasPending(inputId) || (entry.status !== "ready" && (entry.status !== "failed" || entry.nonRetryable === true))) return;
-    await submitOutboxEntry(entry.sessionKey, entry.text, entry.mode, entry.inputId, entry.images);
+    await submitOutboxEntry(entry.sessionKey, entry.text, entry.mode, entry.inputId, entry.images, entry);
   };
   const dismissOutboxEntry = (inputId: string) => setOutbox((current) => removeOutboxEntry(current, inputId));
   const cancelQueueEdit=()=>{
@@ -2282,7 +2279,7 @@ function App() {
     if (entry.jobId) return entry.jobId;
     const { harness, id } = splitKey(entry.sessionKey);
     try {
-      const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-status?inputId=${encodeURIComponent(entry.inputId)}`, { signal: AbortSignal.timeout(15_000) });
+      const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-status?inputId=${encodeURIComponent(entry.inputId)}${entry.hostId ? "&hostId=" + encodeURIComponent(entry.hostId) : ""}`, { signal: AbortSignal.timeout(15_000) });
       if (!response.ok) return undefined;
       const jobId = readOutboxJobId(await response.json());
       if (jobId) setOutbox((current) => withOutboxJobId(current, entry.inputId, jobId));
@@ -2324,7 +2321,7 @@ function App() {
   const deleteOutboxEntry = async (inputId: string) => {
     const entry = outboxRef.current.find((item) => item.inputId === inputId);
     if (!entry || !canDeleteOutboxEntry(entry) || !beginOutboxCancel(inputId)) return;
-    messageDispatcherRef.current.cancelInput(entry.sessionKey, inputId);
+    messageDispatcherRef.current.cancelInput(draftKey(entry.sessionKey, entry.hostId), inputId);
     try {
       const outcome = await cancelQueuedDelivery(entry);
       if (outcome === "cancelled" || (outcome === "no-job" && entry.status === "ready")) {
@@ -2342,8 +2339,9 @@ function App() {
   // фактически не ушло — отправляем его повторно как steer с новым inputId.
   const steerOutboxEntry = async (inputId: string) => {
     const entry = outboxRef.current.find((item) => item.inputId === inputId);
+    if (entry && !deliveryHost(entry)) return setOutbox(current => updateOutboxEntry(current, inputId, { status: entry.status, note: "Нет адреса исходной машины. Очередь не изменена." }));
     if (!entry || !canSteerOutboxEntry(entry, splitKey(entry.sessionKey).harness, harnessAdapters.find(adapter => adapter.id === splitKey(entry.sessionKey).harness)?.capabilities?.steer === true) || !beginOutboxCancel(inputId)) return;
-    messageDispatcherRef.current.cancelInput(entry.sessionKey, inputId);
+    messageDispatcherRef.current.cancelInput(draftKey(entry.sessionKey, entry.hostId), inputId);
     try {
       const outcome = await cancelQueuedDelivery(entry);
       if (outcome === "delivered") {
@@ -2355,7 +2353,7 @@ function App() {
         if (outcome !== "no-job" || entry.status !== "ready") return;
       }
       dismissOutboxEntry(inputId);
-      await submitOutboxEntry(entry.sessionKey, entry.text, "steer", newInputId(), entry.images);
+      await submitOutboxEntry(entry.sessionKey, entry.text, "steer", newInputId(), entry.images, entry);
     } finally {
       endOutboxCancel(inputId);
     }
@@ -2363,14 +2361,15 @@ function App() {
   const checkOutboxEntry = async (entry: OutboxEntry) => {
     const { harness, id } = splitKey(entry.sessionKey);
     try {
-      const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-status?inputId=${encodeURIComponent(entry.inputId)}`, { signal: AbortSignal.timeout(15_000) });
-      if (!response.ok) return;
+      const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message-status?inputId=${encodeURIComponent(entry.inputId)}${entry.hostId ? "&hostId=" + encodeURIComponent(entry.hostId) : ""}`, { signal: AbortSignal.timeout(15_000) });
+      if (!response.ok) throw new Error('Receipt unavailable');
       const payload: unknown = await response.json();
       const patch = reconcileMessageStatus(payload, response.ok);
+      if (!entry.hostId) window.alert(outboxStatusLabel(patch.status));
       setOutbox((current) => updateOutboxEntry(current, entry.inputId, patch));
       const checkedJobId = readOutboxJobId(payload);
       if (checkedJobId) setOutbox((current) => withOutboxJobId(current, entry.inputId, checkedJobId));
-    } catch { /* Keep the known outcome; checking never resubmits input. */ }
+    } catch { if (!entry.hostId) window.alert('Квитанция недоступна. Состояние отправки не изменено.'); }
   };
   const scrollToBottom = () => {
     const element = chatScrollRef.current;
@@ -2500,7 +2499,7 @@ function App() {
       onMenu={() => setChatMenuOpen((value) => !value)} menuOpen={chatMenuOpen} />
     {chatMenuOpen && <div className="chat-menu nav-flyout" aria-label="Меню разделов"><button type="button" className="chat-menu-close" aria-label="Закрыть меню" title="Закрыть меню" onClick={() => setChatMenuOpen(false)}>×</button>{chatMenuContent}</div>}
     <SessionList scope={scope} onScope={setScope} error={chatError} pending={!currentPage || currentPage.warming && !currentPage.total} pins={sessionPins.pins} pinScope={directory.scope} onPin={sessionPins.toggle} pinError={sessionPins.error} onAdvancedSearch={(query) => { setAdvancedSearchQuery(query || undefined); setShowSessionSearch(false); setShowSearch(true); setMobileView("chat"); }} cacheSettings={viewCacheSettings} onCacheSettings={changeCacheSettings} onCacheClear={()=>{void viewCache.clear();if(cachedDetails)setDetails(null);setCacheEpoch(n=>n+1);}} directoryStatus={directory.error || (currentPage?.partial?"Показаны сессии доступных машин.":"") ||(directory.pending?"Обновляются названия сессий…":directory.stale?"Показаны сохранённые сессии — обновляю список в фоне.":directory.partial?"Часть машин ещё не передала полный список.":"")} onLoadMore={directory.more&&!directory.pending?()=>void directory.load(true):undefined} entries={visibleSessionEntries} activeKey={remoteSelection?`mesh:${JSON.stringify([remoteSelection.hostId,remoteSelection.harness,remoteSelection.nativeSessionId])}`:activeKey} loading={loading} refreshing={sessionsRefreshing && !loading} settings={effectiveListSettings} settingsOpen={showSessionSettings} searchOpen={showSessionSearch} searchQuery={sessionSearch} options={listOptions} choicesBySession={choicesBySession} choosingRequestId={choosingRequestId} choiceError={choiceError} collapsedChildren={collapsedChildren} onSearchChange={setSessionSearch} onSettingsToggle={() => setShowSessionSettings((value) => !value)} onSettingsChange={(patch) => setListSettings((current) => ({ ...current, ...patch }))} onToggleChildren={(key) => setCollapsedChildren((current) => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); return next; })} loadedCount={currentPage?.sessions.length??0} total={currentPage?.total} onLoadMoreSessions={currentPage?.nextCursor?()=>{void loadMoreSessions();}:undefined} quickCounts={quickFilterCounts} quickStatus={listStatusFilter} onQuickStatusChange={setListStatusFilter} onChoose={(requestId, choiceId) => void chooseAutopilot(requestId, choiceId)}
-      isSessionOnAutopilot={isSessionOnAutopilot} onSelect={(key) => { setShowWorkflows(false); setShowProjects(false); setAutomationSettings(undefined); setShowSearch(false); setShowFleet(false); const selected=sessions.find(s=>keyOf(s)===key);if(selected?.remote&&selected.hostId){setRemoteSelection({hostId:selected.hostId,harness:selected.harness,nativeSessionId:selected.id});setMobileView("chat");return;}setRemoteSelection(undefined);shouldFollowRef.current = true; setShowScrollToLatest(false); setShowStatistics(false); setShowJobs(false); selectSession(key); setMobileView("chat"); }} />
+      activeHost={remoteSelection?.hostId ?? draftHost} isSessionOnAutopilot={isSessionOnAutopilot} onSelect={(key, selected) => { setShowWorkflows(false); setShowProjects(false); setAutomationSettings(undefined); setShowSearch(false); setShowFleet(false); if(selected.remote&&selected.hostId){setRemoteSelection({hostId:selected.hostId,harness:selected.harness,nativeSessionId:selected.id});setMobileView("chat");return;}setRemoteSelection(undefined);shouldFollowRef.current = true; setShowScrollToLatest(false); setShowStatistics(false); setShowJobs(false); selectSession(key, selected.hostId); setMobileView("chat"); }} />
     {showProjects && <SettingsScreen onOpenAutomationSettings={(section) => { setShowProjects(false); setShowLogs(false); setAutomationSettings(section); }} tab={settingsTab} onTabChange={setSettingsTab} onOpenLaunchSettings={() => { setShowProjects(false); setAutomationSettings("launch-policy"); }} />}
     {showLogs && !showWorkflows && !showSearch && !showFleet && !showJobs && !showStatistics && !showProjects && !showQuota && <LogsConsole />}
 {showSearch && <RagSearchView initialQuery={advancedSearchQuery} onInitialQueryApplied={consumeAdvancedSearchInitialQuery} onOpenSession={(harness, id) => { setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); selectSession(`${harness}:${id}`); setMobileView("chat"); }} />}
@@ -2576,6 +2575,7 @@ function App() {
       </div>}
       {!showCreateSession && !showWorkflows && !showStatistics && !showJobs && !showQuota && showScrollToLatest && <button className="scroll-latest" aria-label="Прокрутить к последним" onClick={scrollToBottom}>↓</button>}
       {!showWorkflows && !showStatistics && !showJobs && !showQuota && <div className="composer-stack">
+      <UnaddressedQueue entries={outbox} onReviewed={dismissOutboxEntry} onCheck={checkOutboxEntry}/>
       <div className="activity-slot">{!showCreateSession && sessionActivity && <div className={`activity-line activity-${sessionActivity.kind}`} role="status" aria-live="polite"><span className="pulse-dot" aria-hidden="true" />{activeSession?.status === "running" && !sending ? <span><ActivityElapsed sinceMs={runningSince} />{sessionActivity.label ? <em className="activity-detail"> · {sessionActivity.label}</em> : null}</span> : <span>{sessionActivity.label}</span>}</div>}</div>
       {!showCreateSession && activeSession?.harness === "zcode" && activeSession.hostId && <QueueProcessingControl target={{hostId:activeSession.hostId,harness:activeSession.harness,sessionId:activeSession.id}} readState={readSessionQueueProcessing} resume={submitSessionQueueProcessing}/>}
       {activeOutbox.length>0&&<ComposerQueue entries={activeOutbox} busy={cancellingOutbox} pending={id=>messageDispatcherRef.current.hasPending(id)} canSteer={entry=>canSteerOutboxEntry(entry,splitKey(entry.sessionKey).harness,harnessAdapters.find(adapter=>adapter.id===splitKey(entry.sessionKey).harness)?.capabilities?.steer===true)} onSteer={id=>void steerOutboxEntry(id)} onCancel={id=>void deleteOutboxEntry(id)} onEdit={id=>void editOutboxEntry(id)} onCheck={entry=>void checkOutboxEntry(entry)} onRetry={id=>void retryOutboxEntry(id)} onDismiss={dismissOutboxEntry}/>}

@@ -324,10 +324,8 @@ impl OpenCodeSessionReader {
             .connection
             .request(request_id, Method::GET, path)
             .map_err(map_connection_error)?;
-        let response = request
-            .send()
-            .await
-            .map_err(|error| ReadError(error.to_string()))?;
+        // HTTP errors (especially 401) must never qualify for stale fallback.
+        let response = request.send().await.map_err(|_| ReadError("session_list_transport".into()))?;
         if response.status() == StatusCode::UNAUTHORIZED {
             return Err(ReadError(
                 "OpenCode session list rejected the configured identity".into(),
@@ -339,10 +337,8 @@ impl OpenCodeSessionReader {
                 response.status().as_u16()
             )));
         }
-        let wire: SessionListWire = response
-            .json()
-            .await
-            .map_err(|error| ReadError(error.to_string()))?;
+        let bytes = response.bytes().await.map_err(|_| ReadError("session_list_transport".into()))?;
+        let wire: SessionListWire = serde_json::from_slice(&bytes).map_err(|e| ReadError(e.to_string()))?;
         let mut sessions = Vec::with_capacity(wire.data.len());
         for session in wire.data {
             sessions.push(self.project_session(session)?);

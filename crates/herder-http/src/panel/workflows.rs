@@ -328,6 +328,7 @@ mod tests {
         let database = directory.path().join("owner.db");
         let authority = ScopedAuthority::new(database.clone(), directory.path().join("gate"), "test".into()).unwrap();
         let panel = Panel {
+            sources: Arc::default(),
             server: Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal {
                 id: PrincipalId("test-owner".into()),
             }), None),
@@ -337,8 +338,8 @@ mod tests {
         let oauth = Arc::new(crate::oauth::OAuthService::new(directory.path().join("oauth.json"),
             "http://localhost".into(), "http://localhost/mcp".into()));
         let router = Router::new()
-            .nest("/guarded", super::super::routes(panel.clone(), Some(oauth)))
-            .merge(super::super::routes(panel, None));
+            .nest("/guarded", super::super::routes(panel.clone(), Some(oauth), true))
+            .merge(super::super::routes(panel, None, false));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });

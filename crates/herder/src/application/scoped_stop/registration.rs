@@ -17,6 +17,9 @@ use rusqlite::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+mod listing;
+use listing::CreateProof;
+pub(crate) use listing::ListingProofs;
 
 pub use crate::mcp::catalog::SessionWorkspace as WorkspaceDeclaration;
 
@@ -116,17 +119,6 @@ struct RegistrationProof {
     harness: String,
     authority_generation: String,
     workspace: Option<WorkspaceDeclaration>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateProof {
-    version: u8,
-    request_key: String,
-    instance: InstanceRef,
-    native_session_id: String,
-    session_ref: String,
-    parent_ref: Option<String>,
 }
 
 /// Exact owner membership is backed by one canonical proof under the current
@@ -313,11 +305,19 @@ fn membership_source_inner(
             ))
         },
     )?;
+    verified_source(rows, instance, generation, session, expected_harness)
+}
+
+fn verified_source(
+    rows: impl IntoIterator<Item = rusqlite::Result<(String, String, String, String)>>,
+    instance: &InstanceRef,
+    generation: &str,
+    session: &SessionRef,
+    expected_harness: Option<&str>,
+) -> rusqlite::Result<Option<&'static str>> {
     let mut source = None;
     for row in rows {
         let (key, raw, native, payload) = row?;
-        // A matching JSON string contains this reference literally or uses escapes.
-        // Keep escaped receipts on the normal proof-validation path.
         if raw.len() > 65536
             || (!raw.contains(&session.0) && !raw.contains('\\'))
             || !valid(&key)
@@ -366,8 +366,7 @@ fn membership_source_inner(
             source = Some(matched);
         }
     }
-    // Count all valid canonical proofs before applying the harness check, so
-    // conflicting proofs from two providers remain ambiguous, never a match.
+    // Count conflicting proofs before applying the harness check.
     match source {
         Some((source, observed_harness))
             if expected_harness.is_none_or(|expected| {

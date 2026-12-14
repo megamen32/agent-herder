@@ -87,11 +87,13 @@ async fn panel(production: bool) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let app=Router::new().route("/openapi.json",get(||async{Json(json!({"openapi":"3.1.0","paths":{"/api/session":{"get":{},"post":{}},"/api/event":{"get":{}}}}))}))
+            .route("/check",get(||async{(axum::http::StatusCode::NO_CONTENT,[("X-GPTAdmin-User","test-owner")])}))
             .route("/api/event",get(||async{axum::response::Sse::new(futures_util::stream::pending::<Result<axum::response::sse::Event,std::convert::Infallible>>())}))
             .route("/api/session",get(||async{Json(json!([]))}))
             .route("/api/session/active",get(||async{Json(json!({}))}));
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let second = root.path().join("native.json");
+        cmd.env("AGENT_HERDER_SSO_CHECK_URL", format!("{url}/check"));
         let mut other = cfg.clone();
         // The script would exit immediately. Only the native route can answer discovery.
         other["owner"] = json!({"kind":"opencode","principal":"test-owner","node":"http-node","instance":"native","code_home":root.path(),"cwd":root.path(),"executable":fs::canonicalize("/usr/bin/true").unwrap(),"ahap_script":root.path().join("adapter.py"),"ahap_base_url":url});
@@ -138,9 +140,9 @@ async fn panel(production: bool) {
         .trim()
         .strip_prefix("herder-http: listening on ")
         .unwrap_or_else(|| panic!("fixture startup: {line}"));
-    let response = reqwest::get(format!(
+    let response = reqwest::Client::new().get(format!(
         "http://{addr}/api/fleet/chats?search=target&limit=1"
-    ))
+    )).header("Cookie", "owner=test").send()
     .await
     .unwrap();
     assert_eq!(response.status(), 200);

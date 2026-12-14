@@ -23,6 +23,7 @@ pub(super) fn optional_read_error(code: Option<&str>) -> bool {
                 | "owner_read_timeout"
                 | "owner_read_cooling_down"
                 | "source_unavailable"
+                | "session_list_transport"
                 | "owner_adapter_unavailable"
                 | "scope_busy"
                 | "scope_unavailable"

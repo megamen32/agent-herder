@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { createElement } from 'react';
+import { sessionAddress, restoreAddress, resolveAddressLink, selectedTurn } from '../src/web-ui/session-sidebar.js';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { continuationEntries, deliveryHost, hostOutbox, UnaddressedQueue, draftKey, pinnedHost } from '../src/web-ui/composer-queue.js';
 import {
+  planContinuation,
+  pruneOutbox,
   MessageAdmissionDispatcher,
   cancelOutcomeOfJob,
   appendOutboxEntry,
@@ -35,6 +41,97 @@ class MemoryStorage {
 
 const entry = (overrides: Partial<OutboxEntry> = {}): OutboxEntry => ({
   inputId: "id-1", sessionKey: "codex:s1", text: "задача", mode: "queue", createdAt: Date.now(), status: "sending", ...overrides,
+});
+
+describe('host-scoped delivery', () => {
+  it('keeps a linked turn only when selecting the same host or confirming an unaddressed link', () => {
+    const key='codex:same';
+    expect(selectedTurn(sessionAddress(key,'A','turn-A'),key,'B')).toBeUndefined();
+    expect(selectedTurn(sessionAddress(key,'A','turn-A'),key,'A')).toBe('turn-A');
+    expect(selectedTurn(sessionAddress(key,undefined,'turn-A'),key,'B')).toBe('turn-A');
+    expect(selectedTurn(sessionAddress(key,'A','turn-A'),'codex:other','A')).toBeUndefined();
+  });
+  it('restores a clicked host from a copied link or storage before reading details', () => {
+    const key='codex:same', b=sessionAddress(key,'B & C','turn1');
+    expect(restoreAddress(b,sessionAddress(key,'A'))).toEqual({key,hostId:'B & C'});
+    expect(restoreAddress('',b)).toEqual({key,hostId:'B & C'});
+    expect(restoreAddress('',key)).toEqual({key});
+    expect(restoreAddress(sessionAddress(key),b)).toEqual({key});
+    expect(b).toContain('turn=turn1');
+    const addresses=['A','B'].map(hostId=>({hostId,harness:'codex',nativeSessionId:'same'}));
+    expect(resolveAddressLink(key,undefined,addresses,'A',true,[]).kind).toBe('ambiguous');
+    expect(resolveAddressLink(key,'B',addresses,'A',true,[])).toEqual({kind:'local',key});
+  });
+  it('expires and caps only delivered or addressed terminal entries', () => {
+    const now = 100_000_000, ttl = 86_400_000;
+    for (const [status,hostId,age,expected] of [
+      ['failed',undefined,ttl+1,1], ['failed','primary',ttl,1], ['failed','primary',ttl+1,0],
+      ['delivered',undefined,ttl,1], ['delivered',undefined,ttl+1,0], ['pending','primary',ttl+1,1],
+    ] as const) expect(pruneOutbox([entry({status,hostId,createdAt:now-age})],now)).toHaveLength(expected);
+    const rows = Array.from({length:51},(_,i)=>entry({status:'failed',inputId:String(i),createdAt:now}));
+    expect(pruneOutbox(rows,now)).toEqual(rows);
+    const addressed = rows.map(row=>({...row,hostId:'primary'}));
+    expect(pruneOutbox(addressed,now)).toEqual(addressed.slice(1));
+  });
+  it('pins background reads until the selection or owner scope changes', () => {
+    const pin = {key:'same',hostId:'first',scope:'owner'};
+    expect(pinnedHost(pin,'same','owner','second')).toBe('first');
+    expect(pinnedHost(pin,'other','owner','second')).toBe('second');
+    expect(pinnedHost(pin,'same','other','second')).toBe('second');
+    expect(pinnedHost(undefined,'same','owner','second')).toBe('second');
+  });
+  it('keeps saved addresses independent of the current selection', () => {
+    for (const [saved, selected, expected] of [
+      [{hostId:'secondary'}, 'primary', 'secondary'], [{}, 'primary', undefined],
+      [undefined, 'primary', 'primary'], [undefined, undefined, 'catalog'],
+    ] as const) expect(deliveryHost(saved, selected, 'catalog')).toBe(expected);
+    expect(deliveryHost({})).toBeUndefined();
+  });
+
+  it('keeps pending and delivered entries on their original host', () => {
+    const entries = ['primary', 'secondary', undefined].flatMap(hostId =>
+      ['ready','delivered'].map(status => ({hostId,status})));
+    expect(hostOutbox(entries,'secondary')).toEqual(entries.slice(2,4));
+    expect(hostOutbox(entries,undefined)).toEqual([]);
+  });
+
+  it('isolates drafts and cancels only the stopped host', async () => {
+    const dispatcher = new MessageAdmissionDispatcher();
+    const seen: string[] = [];
+    const keys = ['primary','secondary',undefined].map(host=>draftKey('same',host));
+    expect(new Set(keys).size).toBe(3);
+    const jobs = keys.slice(0,2).map(key=>dispatcher.run(key, async()=>{ seen.push(key); }));
+    dispatcher.cancelPending(keys[1]);
+    await Promise.all(jobs);
+    expect(seen).toEqual([keys[0]]);
+  });
+
+  it('blocks duplicate continuation until local reconciliation', () => {
+    const text = planContinuation([], 'same', ()=>'new').text;
+    const entries = [entry({sessionKey:'same',text,status:'ready',hostId:'primary',inputId:'next'}),
+      entry({sessionKey:'same',text,status:'unknown',inputId:'legacy'})];
+    const blocked = (rows: OutboxEntry[]) => planContinuation(continuationEntries(rows,'primary'),'same',()=>'new').alreadyPending;
+    expect(blocked(entries)).toBe(true);
+    expect(blocked(removeOutboxEntry(entries,'legacy'))).toBe(false);
+    expect(continuationEntries([entry({hostId:'other'})],'primary')).toEqual([]);
+    const html = renderToStaticMarkup(createElement(UnaddressedQueue,{entries,onReviewed:()=>{},onCheck:()=>{}}));
+    expect(html).toContain('Проверить доставку');
+    expect(html).toContain('Сверено');
+  });
+
+  it('recovers unsent text and attachments without dispatch controls', () => {
+    const images = [{id:'abc', fileName:'note.png', mimeType:'image/png', bytes:10, url:'/api/session-images/abc'}];
+    const entries = [entry({status:'ready',text:'unsent draft',images}),entry({hostId:'other',text:'foreign'})];
+    const html = renderToStaticMarkup(createElement(UnaddressedQueue,{entries,onReviewed:()=>{},onCheck:()=>{}}));
+    expect(html).toContain('unsent draft');
+    expect(html).toContain('note.png');
+    expect(html).toContain('Удалить черновик');
+    expect(html).not.toMatch(/foreign|Проверить доставку/);
+    const failed = entry({status:'failed',images,createdAt:0,text:'rejected draft'});
+    const recovered = renderToStaticMarkup(createElement(UnaddressedQueue,{entries:pruneOutbox([failed],Date.now()),onReviewed:()=>{},onCheck:()=>{}}));
+    expect(recovered).toContain('rejected draft');
+    expect(recovered).toContain('note.png');
+  });
 });
 
 describe("composer delivery modes and status labels", () => {

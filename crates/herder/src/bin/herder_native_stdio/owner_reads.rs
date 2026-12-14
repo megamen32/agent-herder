@@ -1327,9 +1327,9 @@ fn paginate_listing(
     let catalog::Request::Sessions(mut scope) = request.clone() else {
         return Err("unsupported_cursor");
     };
-    let catalog::Sessions::List { cursor: bound, .. } = &mut scope else {
-        return Err("unsupported_cursor");
-    };
+    let catalog::Sessions::List { cursor: bound, panel_snapshot, .. } = &mut scope else { return Err("unsupported_cursor"); };
+    // Panel consumes one bounded, authorized snapshot; only MCP needs a cursor.
+    if *panel_snapshot && cursor.is_none() { return Ok(value); }
     *bound = None;
     let snapshot = URL_SAFE_NO_PAD.encode(Sha256::digest(
         json!([principal.id.0, caller_session, instance, scope, &value])
@@ -1384,6 +1384,9 @@ fn registered_corpus_with_limit(
     mine: Option<&DeliveryPeer>,
 ) -> ReadResult<Corpus> {
     let db = read_store(policy)?;
+    let grants = policy.list_grants(&db, identity, instance)?;
+    let authority = ScopedAuthority::new(policy.db.clone(), policy.gate.clone(), policy.generation.clone()).map_err(|_| "scope_unavailable")?;
+    let reader = authority.list_read().map_err(|_| "scope_unavailable")?;
     let mut stmt = db.prepare("SELECT b.session_ref,b.native_session_id FROM session_bindings b JOIN lineage l ON l.session_ref=b.session_ref JOIN humanstop_sessions h ON h.session_ref=b.session_ref WHERE l.creator_ref=?1 AND b.node_ref=?2 AND b.instance_id=?3 AND h.authority_generation=?4 ORDER BY b.session_ref LIMIT ?5")
         .map_err(|_| "scope_unavailable")?;
     let candidates = stmt
@@ -1435,13 +1438,9 @@ fn registered_corpus_with_limit(
                 continue;
             }
         }
-        if !policy
-            .is_member(&db, &session)
-            .map_err(|_| "scope_unavailable")?
-        {
-            continue;
-        }
-        let address = authorize(identity, policy, instance, &session)?;
+        let Some(grant) = grants(&session)? else { continue };
+        let (address, _) = reader.resolve(identity, &[grant], &session, instance)
+            .map_err(|err| if matches!(err, herder::application::scoped_stop::GateError::Busy) { "scope_busy" } else { "scope_unavailable" })?;
         if address.native_session_id != native {
             return Err("scope_unavailable");
         }
@@ -1617,7 +1616,9 @@ fn project_registered_listing(
     )
     .map_err(|_| "scope_unavailable")?;
     let authority = authority.with_caller_session(caller_session.cloned());
+    let reader = authority.list_read().map_err(|_| "scope_unavailable")?;
     let db = read_store(policy)?;
+    let grants = policy.list_grants(&db, identity, instance)?;
     let mut sessions = Vec::with_capacity(corpus.sessions.len());
     for (reference, address) in &corpus.sessions {
         let metadata = observed.get(&address.native_session_id);
@@ -1628,8 +1629,8 @@ fn project_registered_listing(
         {
             continue;
         }
-        let grant = session_read_grant(identity, policy, instance, reference)?;
-        let held = authority
+        let grant = grants(reference)?.ok_or("unauthorized")?;
+        let held = reader
             .human_stop_held(identity, &[grant], reference, instance)
             .map_err(|_| "scope_unavailable")?;
         let native = metadata.cloned().unwrap_or(Value::Null);
@@ -1699,7 +1700,7 @@ pub(super) async fn native_opencode_registered_list(
         let mut observed = BTreeMap::new();
         if !corpus.sessions.is_empty() {
             let page = reader.list_recent_sessions("herder-owner-registered-list", None, CORPUS_LIMIT as u32)
-                .await.map_err(|_| "source_unavailable")?;
+                .await.map_err(|e| if e.0 == "session_list_transport" { "session_list_transport" } else { "source_unavailable" })?;
             for session in page.sessions {
                 let id = session.address.native_session_id;
                 if !corpus.sessions.iter().any(|(_, address)| address.native_session_id == id) {
@@ -1853,14 +1854,12 @@ pub(super) fn codex_registered_list(
                 .map(|reader| reader.profile_home().to_owned());
             let mut partial = false;
             if let Some(rows) = value["sessions"].as_array_mut() {
+                let states = home.as_deref().and_then(|home| {
+                    let ids = rows.iter().filter_map(|row| row["id"].as_str());
+                    herder::adapters::codex::inventory::archived_states(home, ids).ok()
+                });
                 rows.retain_mut(|row| {
-                    let state = home.as_deref().and_then(|home| {
-                        row["id"].as_str().and_then(|id| {
-                            herder::adapters::codex::inventory::archived_state(home, id)
-                                .ok()
-                                .flatten()
-                        })
-                    });
+                    let state = states.as_ref().and_then(|states| states.get(row["id"].as_str()?).copied());
                     row["archived"] = json!(state);
                     if state.is_none() {
                         partial = true;
@@ -2382,7 +2381,7 @@ mod tests {
             archived: None,
             parent: None,
             limit: None,
-            status: None,
+            status: None, panel_snapshot: false,
         })
     }
     fn raw() -> Value {
@@ -3893,7 +3892,7 @@ for line in sys.stdin:
                 archived: None,
                 parent: None,
                 limit: None,
-                status: None,
+                status: None, panel_snapshot: false,
             })
         };
         let native = |method: &str, _: Value| {
@@ -3957,7 +3956,7 @@ for line in sys.stdin:
                 archived: None,
                 parent: parent.map(str::to_owned),
                 limit: None,
-                status: None,
+                status: None, panel_snapshot: false,
             })
         };
         let native = |method: &str, _: Value| {

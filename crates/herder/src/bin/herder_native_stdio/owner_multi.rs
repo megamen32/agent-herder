@@ -103,16 +103,9 @@ fn native_reference_unavailable(authorized: bool, reason: Option<&str>) -> CallT
         denied("session_unavailable")
     }
 }
-pub(super) fn canonical_host_id(value: &str) -> &str {
-    match value {
-        "104.bezrabotnyi.com" | "remote-ssh-discovered:104.bezrabotnyi.com" => {
-            "roomhacker-server-100"
-        }
-        "44.bezrabotnyi.com" | "remote-ssh-discovered:44.bezrabotnyi.com" => "server-44",
-        "88.bezrabotnyi.com" | "remote-ssh-discovered:88.bezrabotnyi.com" => "roomhacker-server-88",
-        other => other,
-    }
-}
+#[path = "owner_multi/host_identity.rs"]
+mod host_identity;
+pub(super) use host_identity::canonical_host_id;
 impl MultiOwner {
     /// The canonical session_ref of a native session id, when exactly one
     /// harness on one node has it registered.
@@ -304,7 +297,7 @@ impl MultiOwner {
     async fn route_call(
         &self,
         request: CallToolRequestParams,
-        ctx: RequestContext<RoleServer>,
+        mut ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.clone().unwrap_or_default();
         let route_name = herder::mcp::catalog::routed_tool(request.name.as_ref());
@@ -788,6 +781,9 @@ impl MultiOwner {
         };
         let node = args.get("node_ref").and_then(Value::as_str);
         let paged_search = (field == "hits" && !indexed) || field == "sessions";
+        if field == "sessions" {
+            ctx.extensions.insert(herder::mcp::transport::FleetSnapshot);
+        }
         let mut source_request = request.clone();
         if paged_search && let Some(arguments) = source_request.arguments.as_mut() {
             arguments.remove("cursor");
@@ -806,15 +802,12 @@ impl MultiOwner {
                         || matches!(binding.harness.as_str(), "codex" | "zcode" | "opencode"))
             })
             .map(|binding| {
-                let call = binding
-                    .server
-                    .call_tool(source_request.clone(), ctx.clone());
+                let call = binding.server.call_tool(source_request.clone(), ctx.clone());
                 async move { (binding, call.await) }
             });
         let mut failed_sources = Vec::new();
         for (binding, result) in futures_util::future::join_all(reads).await {
-            let result = result?;
-            let CallToolResponse::Complete(result) = result else {
+            let CallToolResponse::Complete(result) = result? else {
                 return Err(unavailable());
             };
             if result.is_error == Some(true) {
@@ -1173,12 +1166,17 @@ async fn build_bindings(
     let results = futures_util::future::join_all(pending).await;
     let mut bindings = Vec::with_capacity(results.len());
     let mut nodes = std::collections::HashMap::new();
+    let mut node_lists = std::collections::HashMap::new();
     for result in results {
         let mut binding = result??;
         let slots = nodes
             .entry(canonical_host_id(&binding.instance.node.0).to_owned())
             .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(8)));
         binding.server.set_node_slots(slots.clone());
+        let list_slots = node_lists
+            .entry(canonical_host_id(&binding.instance.node.0).to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(4)));
+        binding.server.set_node_list_slots(list_slots.clone());
         bindings.push(binding);
     }
     registry.configure(bindings.iter().map(|b| b.source.clone()).collect())?;

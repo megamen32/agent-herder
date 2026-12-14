@@ -412,7 +412,15 @@ async fn serve_http<H: ServerHandler + 'static>(
         sender,
         peers,
     });
+    let sources = if readers.is_empty() {
+        vec![panel::Source::new(&fleet.profile, &node, &harness, server.clone())]
+    } else {
+        readers.iter().map(|(host, id, kind, reader)| {
+            panel::Source::new(id, host, kind, Arc::new(reader.clone()))
+        }).collect()
+    };
     let production = ownership.bind(&fleet.peers[0], &readers).await?;
+    let guard_sessions = auth_mode == "oauth" || (auth_mode == "none" && sources.len() > 1);
     let mut routes = Router::new()
         .nest_service("/mcp", service)
         .merge(preflight::routes(fleet.clone(), readers, production))
@@ -425,11 +433,13 @@ async fn serve_http<H: ServerHandler + 'static>(
         ))
         .merge(panel::routes(
             panel::Panel {
+                sources: Arc::new(sources),
                 server: server.clone(),
                 harness,
                 host: node,
             },
             workflow_sso,
+            guard_sessions,
         ));
     if let Some(root) = web {
         if !root.join("index.html").is_file() {
