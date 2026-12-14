@@ -4,6 +4,11 @@ import './composer-queue.css';
 
 type Address = Pick<OutboxEntry, 'hostId'>;
 
+export type DetailPin = {key:string; scope:unknown; hostId?:string};
+export function pinnedHost(pin: DetailPin | undefined, key: string, scope: unknown, candidate?: string) {
+  return pin?.key === key && pin.scope === scope ? pin.hostId ?? candidate : candidate;
+}
+
 export const draftKey = (sessionKey?: string, hostId?: string) => JSON.stringify([sessionKey, hostId]);
 
 // Capture the address in the setter too: an upload may finish after a host switch.
@@ -22,7 +27,7 @@ export function continuationEntries(entries: OutboxEntry[], hostId?: string) {
   return uncertain.concat(hostOutbox(entries, hostId));
 }
 
-export function UnaddressedQueue({entries, onReviewed}: {entries: OutboxEntry[]; onReviewed: (id:string)=>void}) {
+export function UnaddressedQueue({entries, onReviewed, onCheck}: {entries: OutboxEntry[]; onReviewed: (id:string)=>void; onCheck:(entry:OutboxEntry)=>void}) {
   const legacy = entries.filter(entry => !entry.hostId && isOutboxUnfinished(entry));
   if (!legacy.length) return null;
   return <details className="composer-queue">
@@ -31,6 +36,7 @@ export function UnaddressedQueue({entries, onReviewed}: {entries: OutboxEntry[];
     {legacy.map(entry => <section key={entry.inputId}>
       <small>{entry.sessionKey} · {outboxStatusLabel(entry.status)}</small>
       <pre>{entry.text}</pre>
+      {entry.status !== 'ready' && <button type="button" onClick={()=>onCheck(entry)}>Проверить доставку</button>}
       {entry.status !== 'ready' && <button type="button" onClick={() => {
         if (window.confirm('Вы проверили доставку? Запись будет удалена только из этого браузера. Это не отменит и не повторит отправку.')) onReviewed(entry.inputId);
       }}>Сверено — удалить локально</button>}

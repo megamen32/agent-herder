@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { continuationEntries, deliveryHost, hostOutbox, UnaddressedQueue, draftKey } from '../src/web-ui/composer-queue.js';
+import { continuationEntries, deliveryHost, hostOutbox, UnaddressedQueue, draftKey, pinnedHost } from '../src/web-ui/composer-queue.js';
 import {
   planContinuation,
   MessageAdmissionDispatcher,
@@ -42,6 +42,13 @@ const entry = (overrides: Partial<OutboxEntry> = {}): OutboxEntry => ({
 });
 
 describe('host-scoped delivery', () => {
+  it('pins background reads until the selection or owner scope changes', () => {
+    const pin = {key:'same',hostId:'first',scope:'owner'};
+    expect(pinnedHost(pin,'same','owner','second')).toBe('first');
+    expect(pinnedHost(pin,'other','owner','second')).toBe('second');
+    expect(pinnedHost(pin,'same','other','second')).toBe('second');
+    expect(pinnedHost(undefined,'same','owner','second')).toBe('second');
+  });
   it('keeps saved addresses independent of the current selection', () => {
     for (const [saved, selected, expected] of [
       [{hostId:'secondary'}, 'primary', 'secondary'], [{}, 'primary', undefined],
@@ -76,14 +83,15 @@ describe('host-scoped delivery', () => {
     expect(blocked(entries)).toBe(true);
     expect(blocked(removeOutboxEntry(entries,'legacy'))).toBe(false);
     expect(continuationEntries([entry({hostId:'other'})],'primary')).toEqual([]);
-    const html = renderToStaticMarkup(createElement(UnaddressedQueue,{entries,onReviewed:()=>{}}));
+    const html = renderToStaticMarkup(createElement(UnaddressedQueue,{entries,onReviewed:()=>{},onCheck:()=>{}}));
+    expect(html).toContain('Проверить доставку');
     expect(html).toContain('Сверено');
   });
 
   it('recovers unsent text and attachments without dispatch controls', () => {
     const images = [{id:'abc', fileName:'note.png', mimeType:'image/png', bytes:10, url:'/api/session-images/abc'}];
     const entries = [entry({status:'ready',text:'unsent draft',images}),entry({hostId:'other',text:'foreign'})];
-    const html = renderToStaticMarkup(createElement(UnaddressedQueue,{entries,onReviewed:()=>{}}));
+    const html = renderToStaticMarkup(createElement(UnaddressedQueue,{entries,onReviewed:()=>{},onCheck:()=>{}}));
     expect(html).toContain('unsent draft');
     expect(html).toContain('note.png');
     expect(html).not.toMatch(/foreign|<button/);
