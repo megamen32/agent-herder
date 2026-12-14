@@ -224,6 +224,42 @@ async fn run_ticks(case: Case) {
         );
     }
     let c = Connection::open(o.store.db.with_extension("human-requests.sqlite")).unwrap();
+    if case == Case::Reject {
+        use herder::application::human_request::{Scope, Store, delivery_key};
+        let raw: String = c
+            .query_row("SELECT scope FROM requests", [], |r| r.get(0))
+            .unwrap();
+        let scope: Scope = serde_json::from_str(&raw).unwrap();
+        let questions = Store::open(&o.store.db.with_extension("human-requests.sqlite")).unwrap();
+        let id = questions.pending(&scope).unwrap().request_id;
+        questions
+            .admit(&scope, &id, "6944969d-ac29-5003-fba0-a545f0c2891c")
+            .unwrap();
+        o.native.reject_submit.store(false, Ordering::SeqCst);
+        initial
+            .call(
+                &identity(),
+                catalog::Request::Deliver(catalog::Deliver::Session {
+                    settings: None,
+                    attachments: None,
+                    session_ref: o.session.clone(),
+                    message: "answer".into(),
+                    mode: catalog::DeliveryMode::Start,
+                    request_key: delivery_key(&id),
+                    sender: None,
+                    expected_turn: None,
+                }),
+            )
+            .await;
+        questions
+            .confirm(&scope, &id, &serde_json::json!({"native_id":"reply"}))
+            .unwrap();
+        for _ in 0..2 {
+            o.store.change("UPDATE settings SET value_json=json_set(value_json,'$.due',0,'$.at',1,'$.last_restart',1) WHERE setting_key='session-stall' AND scope LIKE '%\"stall\"%'");
+            tick().tick(&identity()).await;
+        }
+        assert_eq!(browser.0.load(Ordering::SeqCst), 2);
+    }
     assert_eq!(
         c.query_row("SELECT count(*) FROM requests", [], |r| r
             .get::<_, usize>(0))

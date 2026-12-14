@@ -265,7 +265,11 @@ impl WaitAutomationApplication {
             if input.2 != principal {
                 return Ok(());
             }
-            if let Some(key) = s.pending.as_deref() {
+            if let Some(key) = s.pending.as_deref()
+                && questions.resumed_for_key(&human, key)?
+            {
+                s = State::default();
+            } else if let Some(key) = s.pending.as_deref() {
                 use pending::Outcome::*;
                 let displaced = input.0 != s.input && input.1 != key;
                 let outcome =

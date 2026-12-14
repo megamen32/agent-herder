@@ -6,6 +6,10 @@ use std::path::Path;
 pub struct Store(Connection);
 
 impl Store {
+    pub(crate) fn resumed_for_key(&self,scope:&Scope,key:&str)->Result<bool>{
+        let namespace=serde_json::to_string(scope).map_err(|_|"invalid_scope")?;
+        self.0.query_row("SELECT EXISTS(SELECT 1 FROM requests WHERE scope=?1 AND creation_key=?2 AND receipt IS NOT NULL AND resolution IS NOT NULL)",params![namespace,key],|r|r.get(0)).map_err(|_|"store_unavailable")
+    }
     pub fn pending(&self, scope:&Scope)->Result<Record>{
         let namespace=serde_json::to_string(scope).map_err(|_|"invalid_scope")?;
         let id:String=self.0.query_row(
@@ -264,9 +268,12 @@ mod tests {
         );
         let pending = store.admit(&scope, &id, "different").unwrap();
         assert_eq!(pending.status, "resuming");
+        assert!(!store.resumed_for_key(&scope,"key").unwrap());
         assert_eq!(pending.resolution_ref.as_deref(), Some(canonical));
         let receipt = json!({"native_id":"native-input","target":"n"});
         store.confirm(&scope, &id, &receipt).unwrap();
+        assert!(store.resumed_for_key(&scope,"key").unwrap());
+        assert!(!store.resumed_for_key(&foreign,"key").unwrap());
         drop(store);
         let final_record = Store::open(&path).unwrap().get(&scope, &id).unwrap();
         assert_eq!(final_record.status, "resumed");
