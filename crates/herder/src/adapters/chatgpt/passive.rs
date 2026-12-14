@@ -221,10 +221,62 @@ pub struct ConversationSnapshot {
     pub omitted: Option<bool>,
     pub contiguous_tail_start: Option<String>,
 }
+pub(super) fn cache_policy(op: &str, display: bool, denied: bool) -> serde_json::Value {
+    match op {
+        "read" | "list" | "activity" => json!({
+            "maxAge": 30_000, "reuse": 15_000,
+            "mounted": denied && display && op == "read",
+            "sidebar": denied && op == "list",
+        }),
+        _ => serde_json::Value::Null,
+    }
+}
+
+#[test]
+fn only_display_can_use_old_mounted_data_during_cooldown() {
+    for (op, display, denied, mounted, sidebar) in [
+        ("read", true, true, true, false),
+        ("read", true, false, false, false),
+        ("read", false, true, false, false),
+        ("activity", true, true, false, false),
+        ("list", false, true, false, true),
+    ] {
+        let policy = cache_policy(op, display, denied);
+        assert_eq!(policy["mounted"], mounted);
+        assert_eq!(policy["sidebar"], sidebar);
+    }
+    for op in ["click", "recovery", "receipt", "baseline"] {
+        assert!(cache_policy(op, true, true).is_null());
+    }
+}
+
 impl ChatGptReader {
+    pub async fn read_conversation(&mut self, id: &str) -> Result<Vec<super::NormalizedMessage>, ChatGptReadError> {
+        Ok(self.snapshot(id, true).await?.messages)
+    }
+
+    pub(crate) async fn verify_account_pin(&mut self) -> Result<(), ChatGptReadError> {
+        let gated = self.cdp.is_bezbrowser();
+        let gate = if gated {
+            super::throttle::admission(&self.cdp.identity().browser_context_id).await.flatten()
+        } else { None };
+        let cache_only = gated && gate.is_none();
+        let result = self.cdp.site("account", json!({"cacheOnly":cache_only,"usePage":true}), || {
+            format!("({})({cache_only},true)", include_str!("account.js"))
+        }).await.map_err(ChatGptReadError::Cdp)?;
+        if result["status"] == 429 && let Some(file) = gate {
+            super::throttle::block(file, result["retryAfter"].as_str()).map_err(|_| ChatGptReadError::InvalidResponse)?;
+            return Err(ChatGptReadError::ProviderStatus(429));
+        }
+        super::check_chatgpt_scope(&result, &self.account_scope)
+    }
+
     pub async fn read_conversation_snapshot(&mut self, id: &str) -> Result<ConversationSnapshot, ChatGptReadError> {
+        self.snapshot(id, false).await
+    }
+    pub(super) async fn snapshot(&mut self, id: &str, display_only: bool) -> Result<ConversationSnapshot, ChatGptReadError> {
         super::native::check_id(id)?;
-        let mut value = self.native("read", json!({"id": id})).await?;
+        let mut value = self.native("read", json!({"id": id, "displayOnly":display_only})).await?;
         if value["id"].as_str() != Some(id) {
             return Err(ChatGptReadError::Normalize(super::NormalizeError::ConversationMismatch));
         }

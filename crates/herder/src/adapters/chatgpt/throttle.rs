@@ -36,6 +36,13 @@ fn delay(header: Option<&str>, now: u64) -> u64 {
         .max(600)
 }
 
+fn backoff(attempt: u8, entropy: u64, header: Option<&str>, time: u64) -> u64 {
+    let base = 600_u64 << attempt.min(4);
+    (base + entropy % (base / 4))
+        .min(9600)
+        .max(delay(header, time))
+}
+
 fn read_allowed(now: u64, until: u64) -> bool {
     now >= until
 }
@@ -53,6 +60,38 @@ fn now() -> u64 {
         .elapsed()
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(not(test))]
+fn shared_root() -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let uid = unsafe { libc::geteuid() };
+    let runtime = std::path::PathBuf::from(format!("/run/user/{uid}"));
+    if runtime.try_exists().ok()? {
+        return Some(runtime);
+    }
+    // macOS and headless workers can lack a runtime directory. HOME is per worker.
+    let mut entry = std::mem::MaybeUninit::uninit();
+    let mut buffer = [0u8; 16384];
+    let mut result = std::ptr::null_mut();
+    // SAFETY: getpwuid_r writes into our buffers. Copy pw_dir before they expire.
+    let bytes = unsafe {
+        if libc::getpwuid_r(
+            uid,
+            entry.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        ) != 0
+            || result.is_null()
+            || (*result).pw_dir.is_null()
+        {
+            return None;
+        }
+        std::ffi::CStr::from_ptr((*result).pw_dir).to_bytes()
+    };
+    let home = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
+    home.is_absolute().then_some(home)
 }
 
 // AHAP workers are separate processes. Keep the lock across the provider call.
@@ -76,6 +115,20 @@ pub(super) async fn admission(profile: &str) -> Option<Option<File>> {
         .map(|b| format!("{b:02x}"))
         .collect();
     let path = root.join(format!(".herder-read-{key}"));
+    // Native workers have private HOME directories; autopilot runs in the HTTP process.
+    #[cfg(not(test))]
+    let path = {
+        let shared = shared_root()?.join(path.file_name()?);
+        if shared != path && path.try_exists().ok()? {
+            let old = std::fs::read_to_string(&path).ok()?;
+            if !read_allowed(now(), state(&old)?.0)
+                || path.metadata().ok()?.permissions().mode() & 0o200 == 0
+            {
+                return None;
+            }
+        }
+        shared
+    };
     let mut file = File::options()
         .read(true)
         .write(true)
@@ -100,8 +153,29 @@ pub(super) async fn admission(profile: &str) -> Option<Option<File>> {
     }
     let mut text = String::new();
     file.read_to_string(&mut text).ok()?;
-    let until = deadline_value(&text)?;
+    let until = state(&text)?.0;
     Some(read_allowed(now(), until).then_some(file))
+}
+
+fn state(text: &str) -> Option<(u64, u8)> {
+    if let Some((deadline, attempt)) = text.split_once(':') {
+        if !matches!(attempt.as_bytes(), [b'1'..=b'4']) {
+            return None;
+        }
+        return Some((
+            deadline_value(deadline).filter(|_| deadline.len() == 20)?,
+            attempt.parse().ok()?,
+        ));
+    }
+    Some((deadline_value(text)?, 0))
+}
+
+pub(super) fn success(file: File) -> std::io::Result<()> {
+    if file.metadata()?.len() > 0 {
+        file.set_len(0)?;
+        file.sync_all()?;
+    }
+    Ok(())
 }
 
 pub(super) fn blocked_result(
@@ -122,7 +196,18 @@ pub(super) fn block(mut file: File, header: Option<&str>) -> std::io::Result<()>
     // Keep a cross-process failure marker even if the disk accepts zero bytes.
     file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
     file.rewind()?;
-    file.write_all(format!("{:020}", time.saturating_add(delay(header, time))).as_bytes())?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    let (_, attempt) = state(&text).ok_or(std::io::ErrorKind::InvalidData)?;
+    let entropy = SystemTime::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .subsec_nanos();
+    let until = time.saturating_add(backoff(attempt, entropy.into(), header, time));
+    file.rewind()?;
+    write!(file, "{until:020}:{}", attempt.saturating_add(1).min(4))?;
+    let len = file.stream_position()?;
+    file.set_len(len)?;
     file.sync_all()?;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     file.sync_all()
@@ -131,6 +216,50 @@ pub(super) fn block(mut file: File, header: Option<&str>) -> std::io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cooldown_formats_fail_closed_on_invalid_counters() {
+        for (text, expected) in [
+            ("", Some((0, 0))),
+            ("00000000000000000015", Some((15, 0))),
+            ("00000000000000000015:1", Some((15, 1))),
+            ("00000000000000000015:4", Some((15, 4))),
+            ("15:1", None),
+            (":1", None),
+            ("00000000000000000015:", None),
+            ("00000000000000000015:0", None),
+            ("00000000000000000015:5", None),
+            ("00000000000000000015:01", None),
+            ("00000000000000000015:+1", None),
+            ("00000000000000000015:1:2", None),
+            ("99999999999999999999:1", None),
+        ] {
+            assert_eq!(state(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn exponential_delay_caps_jitters_and_respects_longer_server_windows() {
+        assert_eq!(backoff(0, 0, None, 0), 600);
+        assert_eq!(backoff(1, 0, None, 0), 1200);
+        assert!(backoff(1, 42, None, 0) > 1200);
+        assert_eq!(backoff(255, u64::MAX, None, 0), 9600);
+        assert_eq!(backoff(2, 0, Some("12000"), 0), 12000);
+    }
+
+    #[tokio::test]
+    async fn repeated_limits_persist_and_success_resets_the_counter() {
+        let file = acquire("reset").await.unwrap();
+        let mut observer = file.try_clone().unwrap();
+        block(file, None).unwrap();
+        block(observer.try_clone().unwrap(), None).unwrap();
+        observer.rewind().unwrap();
+        let mut value = String::new();
+        observer.read_to_string(&mut value).unwrap();
+        assert_eq!(state(&value).unwrap().1, 2);
+        success(observer).unwrap();
+        assert_eq!(acquire("reset").await.unwrap().metadata().unwrap().len(), 0);
+    }
 
     #[test]
     fn proven_no_click_survives_storage_failure_or_direct_transport() {

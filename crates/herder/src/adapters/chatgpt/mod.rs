@@ -226,17 +226,6 @@ impl ChatGptReader {
         &self.account_scope
     }
 
-    pub(crate) async fn verify_account_pin(&mut self) -> Result<(), ChatGptReadError> {
-        let result = self
-            .cdp
-            .site("account", Value::Null, || {
-                CHATGPT_ACCOUNT_SCOPE_EXPRESSION.into()
-            })
-            .await
-            .map_err(ChatGptReadError::Cdp)?;
-        check_chatgpt_scope(&result, &self.account_scope)
-    }
-
     pub(crate) async fn verify_chat_mode(&mut self) -> Result<(), ChatGptReadError> {
         let href = self.cdp.href().await.map_err(ChatGptReadError::Cdp)?;
         if href.as_str().is_some_and(native::regular_chat_url) {
@@ -275,7 +264,7 @@ impl ChatGptReader {
                     },
                 })?;
         for _ in 0..30 {
-            match self.read_conversation(&conversation_id).await {
+            match self.read_conversation_snapshot(&conversation_id).await.map(|s| s.messages) {
                 Ok(messages) if response_seen(&messages, &input_id, expected_response_marker) => {
                     return Ok(ChatGptSendReceipt {
                         conversation_id,

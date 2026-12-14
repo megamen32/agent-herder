@@ -1,4 +1,6 @@
 use super::super::throttle;
+#[cfg(test)]
+use super::super::NormalizedMessage;
 use super::*;
 use ChatGptReadError::InvalidResponse;
 use std::fs::File;
@@ -158,6 +160,13 @@ const DOM: &str = r#"(request,{surface}) => {
   return true;
 }"#;
 
+pub(super) async fn display_turn(reader: &mut ChatGptReader, r: &Value) -> Result<Value, ChatGptReadError> {
+    let observation = dom(reader, json!({"scope":r["scope"],"cachePolicy":r["cachePolicy"],"gateDenied":true})).await?;
+    let snapshot = serde_json::from_str(observation["snapshot"].as_str().ok_or(InvalidResponse)?)
+        .map_err(|_| InvalidResponse)?;
+    turn(r, &snapshot).ok_or(InvalidResponse)
+}
+
 async fn dom(reader: &mut ChatGptReader, args: Value) -> Result<Value, ChatGptReadError> {
     let expression = format!("/* herder.chatgpt.rendered */\n({NATIVE})({DOM},{args})");
     let mut result = reader
@@ -235,9 +244,7 @@ pub(super) async fn admit(
     r: &mut Value,
 ) -> Result<Admission, ChatGptReadError> {
     let op = r["op"].as_str().ok_or(InvalidResponse)?;
-    if reader.cdp.is_extension() {
-        return Ok(Admission::Native(None));
-    }
+    let extension = reader.cdp.is_extension();
     let gated = reader.cdp.is_bezbrowser() && throttle::needs_gate(op, !r["recovery"].is_null());
     let admission = if gated {
         throttle::admission(&reader.cdp.identity().browser_context_id).await
@@ -247,6 +254,15 @@ pub(super) async fn admit(
     let cooldown = gated && matches!(admission, Some(None));
     let next = action(r, admission.is_some(), cooldown);
     let gate = admission.flatten();
+    let policy = super::super::passive::cache_policy(op, r["displayOnly"] == true, cooldown);
+    if !policy.is_null() {
+        r["cachePolicy"] = policy;
+        r["gateDenied"] = json!(gated && gate.is_none());
+        return Ok(Admission::Native(gate));
+    }
+    if extension {
+        return Ok(Admission::Native(None));
+    }
     match next {
         Action::Native => return Ok(Admission::Native(gate)),
         Action::GuardClick => {

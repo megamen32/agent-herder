@@ -1,5 +1,5 @@
   if (provider === "chatgpt") {
-    if (op === "account") return chatGptAccount();
+    if (op === "account") return chatGptAccount(params?.cacheOnly, params?.usePage);
     const run = (action, args = params) => {
       const read = ["list", "read", "activity", "recovery"].includes(action);
       const handler = read ? readChatGpt
