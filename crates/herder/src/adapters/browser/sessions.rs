@@ -1083,7 +1083,7 @@ impl Sessions {
         files: &[BrowserAttachment],
     ) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Unknown};
-        // A reserved draft stays uncertain across a crash or a missing receipt.
+        let _home = (config.provider == Provider::ChatGpt).then(|| self.drafts.home_lease()).transpose().map_err(|_| BeforeSend)?;
         self.drafts.begin(key).map_err(|_| Unknown)?;
         let use_anchor = self.anchor_slot.matches(key);
         let reserved = if use_anchor { Ok(None) } else if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
@@ -1115,7 +1115,7 @@ impl Sessions {
             Page::DeepSeek(_) => Err(BeforeSend),
             page @ Page::ChatGpt(_) => timeout_at(
                 deadline,
-                page.submit_first(text, files, input, |boundary, ticket| {
+                page.submit_first(text, files, input, self.drafts.baseline_proof(deadline), |boundary, ticket| {
                     self.drafts
                         .arm_chatgpt(key, input, text, ticket, &target, boundary.to_vec())
                         .inspect(|_| {

@@ -5,6 +5,56 @@ import {test} from 'node:test';
 import {runInNewContext} from 'node:vm';
 
 const source = await readFile(new URL('composer.js', import.meta.url), 'utf8');
+test('cleanup requires every observed guard and exact nonblank text', () => {
+  const state = {editor: true, form: true, clean: true, settled: true, focused: true, selected: true, account: true};
+  assert.equal(composer.allowClear(state, ' prior', ' prior'), true);
+  for (const key of Object.keys(state)) assert.equal(composer.allowClear({...state, [key]: false}, 'a', 'a'), false);
+  for (const [text, prior] of [['a', 'a '], [' ', ' '], ['', undefined]]) assert.equal(composer.allowClear(state, text, prior), false);
+});
+test('fresh baseline uses only prior evidence, even when the new prompt matches', async () => {
+  for (const [priorHome, value, allowed, clearBefore = Number.MAX_SAFE_INTEGER] of [
+    ['prior', 'prior', false, 1],
+    [undefined, 'new', false], ['prior', 'new', false], ['prior', 'prior ', false], ['prior', 'prior', true],
+  ]) {
+    const form = {querySelector: () => null};
+    const editor = {value, closest: () => form, getAttribute: () => null, focus() {},
+      select() { this.selectionStart = 0; this.selectionEnd = value.length; }};
+    const mode = {innerText: 'Chat', getAttribute: () => null};
+    const document = {activeElement: editor, querySelector: () => null,
+      querySelectorAll: selector => selector === 'button' ? [mode] : [],
+      execCommand(command) { assert.equal(command, 'delete'); editor.value = ''; }};
+    const run = runInNewContext(source + '\nuseChatGptComposer', {document, navigation: {}, setTimeout: f => f()});
+    const result = run({op: 'baseline', scope: 'one', id: null, text: 'new', priorHome, clearBefore}, {
+      exact: () => true, surface: () => ({editor, buttons: []}), sameAccount: async () => true,
+      visible: () => true, list: async () => ({items: []}), fail: (_, reason) => { throw Error(reason); }});
+    if (allowed) assert.equal((await result).length, 0);
+    else await assert.rejects(result, /draft_present/);
+    assert.equal(editor.value, allowed ? '' : value);
+  }
+});
+test('home cleanup rechecks the selected editor immediately before delete', async () => {
+  for (const change of ['foreign', 'attachment', 'route', 'selection', 'retyped', 'none']) {
+    let route = true, attached = false, deletes = 0;
+    const form = {querySelector: () => attached};
+    const editor = {value: 'prior', closest: () => form, getAttribute: () => null, focus() {},
+      select() {
+        this.selectionStart = 0;
+        this.selectionEnd = change === 'selection' ? 1 : this.value.length;
+        if (change === 'foreign') this.value = 'other';
+        if (change === 'attachment') attached = true;
+        if (change === 'route') route = false;
+      }};
+    const document = {activeElement: editor, querySelector: () => null, querySelectorAll: () => [],
+      execCommand() { deletes++; editor.value = ''; }};
+    const run = runInNewContext(source + '\nuseChatGptComposer', {document, setTimeout: f => { if (change === 'retyped') editor.value = 'prior'; f(); }});
+    const result = await run({op: 'clearDraft', scope: 'one', id: null, text: 'prior'}, {
+      exact: () => route, surface: () => ({editor, buttons: []}), sameAccount: async () => assert.fail('native already authenticated explicit cleanup')});
+    const deleted = change === 'none' || change === 'retyped';
+    assert.equal(deletes, Number(deleted), change);
+    assert.equal(result, deleted);
+    if (change === 'retyped') assert.equal(editor.value, 'prior');
+  }
+});
 const composer = runInNewContext('(() => {\n' + source + '\nreturn useChatGptComposer;\n})()', Object.create(null));
 
 test('a fresh home editor can appear before its busy control settles', () => {

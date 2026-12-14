@@ -1,4 +1,6 @@
 const useChatGptComposer = (() => {
+const allowClear = (s, text, prior) => typeof prior === 'string' && prior.trim().length > 0 &&
+  text === prior && s.editor && s.form && s.clean && s.settled && s.account && s.focused && s.selected;
 const waitForComposer = (home, {editor, busy}) => !editor || (home && busy);
 const baselineBlocker = (available, empty, clean, unsettled) => {
   if (!available) return 'editor_unavailable';
@@ -235,19 +237,41 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   // The site keeps the home composer draft across tabs, and a Send from a
   // background tab can leave it behind. Clear it only when it is exactly the
   // text Herder just sent, so a person's own draft is never touched.
-  if (request.op === 'clearDraft') {
-    for (let i = 0; i < 120 && exact(null) && !surface().editor; ++i) await pause(100);
-    const {editor, form} = controls(null);
-    if (!editor || !clean(form) || typeof text !== 'string' || !text.trim() || draft(editor) !== text) return false;
+  const clearDraft = async (editor, form, prior) => {
+    if (!editor || !form) return false;
+    const unchanged = (account, focused = true, selected = true) => {
+      const current = controls(null);
+      return allowClear({editor: current.editor === editor, form: current.form === form,
+        clean: clean(form), settled: !unsettled(null, editor), account, focused, selected}, draft(editor), prior);
+    };
+    if (!unchanged(true)) return false;
+    // Explicit cleanup already passed native session validation; only baseline reuses old evidence.
+    const account = request.op === 'clearDraft' || await sameAccount();
+    if (!unchanged(account)) return false;
     editor.focus();
-    if (draft(editor) !== text || !clean(form)) return false;
-    if (typeof editor.select === 'function') editor.select();
-    else getSelection().selectAllChildren(editor);
+    if (!unchanged(account, document.activeElement === editor)) return false;
+    let selected;
+    if (typeof editor.select === 'function') {
+      editor.select();
+      selected = editor.selectionStart === 0 && editor.selectionEnd === prior.length;
+    } else {
+      const selection = getSelection();
+      selection.selectAllChildren(editor);
+      selected = selection.rangeCount === 1 && selection.anchorNode === editor && selection.anchorOffset === 0 &&
+          selection.focusNode === editor && selection.focusOffset === editor.childNodes.length;
+    }
+    if (!unchanged(account, document.activeElement === editor, selected)) return false;
+    if (request.op === 'baseline' && !(Date.now() < request.clearBefore)) return false;
     document.execCommand('delete');
     if (!empty(editor)) return false;
     // The site persists the draft asynchronously; keep the page alive for it.
     await pause(2000);
-    return true;
+    return request.op === 'clearDraft' || (controls(null).editor === editor && empty(editor) && clean(form));
+  };
+  if (request.op === 'clearDraft') {
+    for (let i = 0; i < 120 && exact(null) && !surface().editor; ++i) await pause(100);
+    const {editor, form} = controls(null);
+    return clearDraft(editor, form, text);
   }
   if (request.op === 'open' || request.op === 'baseline') {
     const target = request.op === 'open' ? null : id;
@@ -262,6 +286,8 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
       location.assign('/c/' + encodeURIComponent(id));
       return true;
     }
+    if (target === null && editor && !empty(editor) && request.priorHome &&
+        !await clearDraft(editor, form, request.priorHome)) fail('preflight', 'draft_present');
     const blocker = baselineBlocker(Boolean(editor), editor && empty(editor),
       editor && clean(form), editor && unsettled(target, editor));
     if (blocker) fail('preflight', blocker);
@@ -565,5 +591,5 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   } finally {
     if (witness.confirmed || witness.interrupted) witness.navigation?.abort();
   }
-}, {waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision});
+}, {allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision});
 })();
