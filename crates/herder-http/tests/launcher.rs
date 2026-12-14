@@ -53,7 +53,11 @@ fn scenario(mode: &str) {
     writer.migrate_search_v4(&pin).unwrap();
     drop(pin);
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    fs::copy(fixtures.join("adapter.py"), root.path().join("adapter.py")).unwrap();
+    fs::copy(
+        env!("CARGO_BIN_EXE_http-test-peer"),
+        root.path().join("peer"),
+    )
+    .unwrap();
     let status = Command::new("python3")
         .arg(fixtures.join("serving.py"))
         .arg(env!("CARGO_BIN_EXE_herder-http"))
