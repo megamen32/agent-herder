@@ -36,32 +36,13 @@ pub(super) fn reserve(
     use BrowserStop::Recorded;
     use InterruptDisposition::*;
 
-    // Dispatch claims for a session are serialized. Reconciliation can update an
-    // older intent long after a later handoff. Only receipt-only legacy deliveries
-    // need intent insertion order as a fallback. A newer possible handoff with no
-    // usable receipt (including another principal's input) blocks older receipts.
-    let latest: Option<(String, String, String, Option<String>)> = tx
-        .query_row(
-            "WITH candidates AS (
-            SELECT i.intent_id,i.request_key,i.principal,i.rowid AS intent_order,
-                   d.scope_generation,d.rowid AS dispatch_order
-            FROM intents i LEFT JOIN humanstop_dispatches d ON d.intent_id=i.intent_id
-            WHERE i.target=?1 AND i.state IN ('dispatching','admitted','confirmed','unknown')
-              AND (d.phase IN ('handing_off','finished')
-                   OR (d.intent_id IS NULL AND i.payload_hash LIKE 'sha256-dispatch-v1:%'))
-         )
-         SELECT intent_id,request_key,principal,scope_generation FROM candidates
-         WHERE dispatch_order IS NULL OR dispatch_order=(SELECT max(dispatch_order) FROM candidates)
-         ORDER BY intent_order DESC LIMIT 1",
-            [session],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()
-        .map_err(|_| GateError::Store)?;
+    let latest = latest_input(tx, session)?;
     // A workflow's automatic cleanup must not select a different input
     // even if the same session is now running another delivery.
     if let Some(expected) = expected_delivery_key
-        && latest.as_ref().is_some_and(|(_, key, _, _)| key != expected)
+        && latest
+            .as_ref()
+            .is_some_and(|(_, key, _, _)| key != expected)
     {
         return Ok(Recorded(InterruptUnknown));
     }
@@ -189,4 +170,29 @@ impl BrowserStop {
         }
         Ok(disposition)
     }
+}
+
+pub(crate) type Input = (String, String, String, Option<String>);
+pub(crate) fn latest_input(tx: &Connection, session: &str) -> Result<Option<Input>, GateError> {
+    // Dispatch claims for a session are serialized. Reconciliation can update an
+    // older intent long after a later handoff. Only receipt-only legacy deliveries
+    // need intent insertion order as a fallback. A newer possible handoff with no
+    // usable receipt (including another principal's input) blocks older receipts.
+    tx.query_row(
+        "WITH candidates AS (
+            SELECT i.intent_id,i.request_key,i.principal,i.rowid AS intent_order,
+                   d.scope_generation,d.rowid AS dispatch_order
+            FROM intents i LEFT JOIN humanstop_dispatches d ON d.intent_id=i.intent_id
+            WHERE i.target=?1 AND i.state IN ('dispatching','admitted','confirmed','unknown')
+              AND (d.phase IN ('handing_off','finished')
+                   OR (d.intent_id IS NULL AND i.payload_hash LIKE 'sha256-dispatch-v1:%'))
+         )
+         SELECT intent_id,request_key,principal,scope_generation FROM candidates
+         WHERE dispatch_order IS NULL OR dispatch_order=(SELECT max(dispatch_order) FROM candidates)
+         ORDER BY intent_order DESC LIMIT 1",
+        [session],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )
+    .optional()
+    .map_err(|_| GateError::Store)
 }

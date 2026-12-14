@@ -2052,7 +2052,7 @@ pub(super) fn wake_cancelled(
     key: &str,
 ) -> std::result::Result<bool, super::GateError> {
     let Some(reference) = key.strip_prefix("wait-wake:") else {
-        return Ok(false);
+        return super::mcp_stop::stall::cancelled(c, principal, target, key);
     };
     let scope = WaitAutomationApplication::scope(principal);
     let raw: String = c
