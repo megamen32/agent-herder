@@ -2,6 +2,14 @@ use super::{AhapOpenCode, ReadError, Value, json, valid_native_id};
 use crate::application::scoped_stop::wait_automation::{NativeTurn, native_turn};
 use std::collections::{HashMap, HashSet};
 
+// Automatic enrollments store a typed AHAP receipt, manual ones a native input.
+pub(crate) fn chatgpt_callback_input(raw: &str) -> Option<String> {
+    match super::ReceiptReference::decode(raw).ok()? {
+        super::ReceiptReference::Message(id) => Some(id),
+        super::ReceiptReference::Turn(_) => None,
+    }
+}
+
 pub(super) fn read(
     port: &AhapOpenCode,
     session: &str,
@@ -74,6 +82,19 @@ fn completed(history: &Value, session: &str, user: &str) -> Option<NativeTurn> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chatgpt_cloud_completion_uses_one_native_input_for_auto_and_manual_enrollment() {
+        for (raw, expected) in [
+            (r#"ahap-receipt:v1:{"kind":"message","native_id":"input"}"#, Some("input")),
+            ("input", Some("input")),
+            (r#"ahap-receipt:v1:{"kind":"turn","native_id":"input"}"#, None),
+            ("ahap-receipt:v1:bad", None),
+            ("", None),
+        ] {
+            assert_eq!(chatgpt_callback_input(raw).as_deref(), expected);
+        }
+    }
 
     #[test]
     fn chatgpt_callback_rejects_foreign_streaming_and_ambiguous_history() {
