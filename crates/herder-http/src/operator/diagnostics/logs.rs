@@ -36,8 +36,19 @@ fn redact(message: &str) -> String {
             text = masked;
         }
     }
-    text.chars()
+    text.replace("\r\n", "\n")
+        .chars()
         .take(2000)
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+fn single_line(text: &str) -> String {
+    text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }
@@ -48,6 +59,7 @@ struct LogEntry {
     priority: u8,
     level: &'static str,
     pid: Option<u32>,
+    unit: &'static str,
     target: String,
     message: String,
 }
@@ -89,7 +101,8 @@ fn parse_journal_line(line: &[u8]) -> Option<LogEntry> {
         priority,
         level,
         pid,
-        target: redact(target),
+        unit: UNIT,
+        target: single_line(&redact(target)),
         message,
     })
 }
@@ -167,13 +180,13 @@ fn response(input: &[u8], q: &LogQuery, at: &str) -> Value {
         .iter()
         .map(|row| {
             let e = &row.first;
-            let mut line = format!(
-                "{} {} {} {}",
-                e.time,
-                e.level.to_ascii_uppercase(),
-                e.target,
-                e.message
-            );
+            let mut line = format!("{} {} {}", e.time, e.level.to_ascii_uppercase(), e.unit,);
+            if e.target != e.unit {
+                line.push(' ');
+                line.push_str(&e.target);
+            }
+            line.push(' ');
+            line.push_str(&single_line(&e.message));
             if row.count > 1 {
                 line.push_str(&format!(" ×{}", row.count));
             }
@@ -306,6 +319,69 @@ mod tests {
     }
 
     #[test]
+    fn journal_response_preserves_text_unit_and_multiline_rows() {
+        let input = [
+            json!({
+                "__REALTIME_TIMESTAMP": "0",
+                "PRIORITY": "6",
+                "_PID": "42",
+                "SYSLOG_IDENTIFIER": "herder-http",
+                "MESSAGE": "worker started\r\nnext step\tready",
+            }),
+            json!({
+                "__REALTIME_TIMESTAMP": "1000000",
+                "PRIORITY": "3",
+                "_PID": "43",
+                "MESSAGE": [111, 111, 112, 115, 10, 255],
+            }),
+            json!({
+                "__REALTIME_TIMESTAMP": "2000000",
+                "PRIORITY": "4",
+                "SYSLOG_IDENTIFIER": "herder-http",
+                "MESSAGE": "password=synthetic-value\nworker stopped",
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let q = LogQuery {
+            lines: None,
+            since: None,
+            level: None,
+        };
+        let data = response(input.as_bytes(), &q, "now");
+        assert_eq!(data["rows"][0]["unit"], UNIT);
+        assert_eq!(data["rows"][0]["level"], "info");
+        assert_eq!(data["rows"][0]["time"], "1970-01-01T00:00:00+00:00");
+        assert_eq!(
+            data["rows"][0]["message"],
+            "worker started\nnext step\tready"
+        );
+        assert_eq!(
+            data["lines"][0],
+            "1970-01-01T00:00:00+00:00 INFO agent-herder.service herder-http worker started next step ready"
+        );
+        assert_eq!(data["rows"][1]["message"], "oops\n�");
+        assert_eq!(
+            data["lines"][1],
+            "1970-01-01T00:00:01+00:00 ERROR agent-herder.service oops �"
+        );
+        assert_eq!(
+            data["rows"][2]["message"],
+            "password=[REDACTED]\nworker stopped"
+        );
+        assert!(!data.to_string().contains("synthetic-value"));
+    }
+
+    #[test]
+    fn flattened_lines_keep_legacy_records_on_one_line() {
+        for (input, expected) in [("plain", "plain"), ("a\nb\tc", "a b c"), ("a\r\nb", "a  b")] {
+            assert_eq!(single_line(input), expected);
+        }
+    }
+
+    #[test]
     fn response_groups_adjacent_entries_and_filters_by_severity() {
         let input = [("4","one"),("4","one"),("2","token=hidden"),("4","one"),("6","two"),("7","three")].iter().enumerate().map(|(i,(p,m))| json!({"__REALTIME_TIMESTAMP":i.to_string(),"PRIORITY":p,"SYSLOG_IDENTIFIER":"svc","MESSAGE":m}).to_string()).collect::<Vec<_>>().join("\n");
         for (level, expected) in [("debug", 5), ("info", 4), ("warn", 3), ("error", 1)] {
@@ -326,7 +402,7 @@ mod tests {
                 );
                 assert_eq!(
                     data["lines"][0],
-                    "1970-01-01T00:00:00+00:00 WARN svc one ×2"
+                    "1970-01-01T00:00:00+00:00 WARN agent-herder.service svc one ×2"
                 );
             }
         }
