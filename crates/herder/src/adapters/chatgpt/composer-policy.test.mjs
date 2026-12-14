@@ -105,6 +105,21 @@ test('Chrome paragraphs preserve blank lines and code indentation without flatte
   childNodes[2].children.push({tagName: 'IMG'});
   assert.equal(composer.draft(editor), editor.innerText);
 });
+test('CDP paragraphs keep exact Unicode and generated URL labels, not arbitrary rich content', () => {
+  const url = 'https://example.org/web-ui/logs?mode=full';
+  const link = {tagName:'SPAN', textContent:url, innerText:url,
+    hasAttribute: name => name === 'data-rich-text-generated-autolink',
+    getAttribute: name => name === 'text-link-href' ? url : null};
+  const line = `Проверь «Логи…» ('tool -o json') / route=x. ${'Длинная строка '.repeat(14)}`;
+  const p = (textContent, children=[]) => ({tagName:'P', textContent, children});
+  for (const [child, plain] of [[link,true], [{...link,hasAttribute:()=>false},false],
+    [{...link,getAttribute:()=>url+'/other'},false], [{...link,innerText:'alias'},false],
+    [{...link,tagName:'IMG'},false], [{tagName:'BR'},false]]) {
+    const lines = [p('1) '+line),p('',[{tagName:'BR'}]),p(`2) ${url} ${line}`,[child]),p('3) '+line)];
+    const innerText = lines.map(l=>l.textContent).join('\n\n');
+    assert.equal(composer.draft({childNodes:lines, innerText}), plain ? lines.map(l=>l.textContent).join('\n') : innerText);
+  }
+});
 test('multiline fill inserts HTML and verifies the draft', async () => {
   const text = 'a<&\nb'; let listener; let call;
   const form = {querySelector: () => null, addEventListener() {}};
