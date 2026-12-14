@@ -3325,6 +3325,8 @@ pub struct WorkflowApplication {
     #[cfg(test)]
     immediate_test_effect: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
+    synchronous_test_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    #[cfg(test)]
     immediate_test_write: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     #[cfg(test)]
     immediate_test_before_dispatch: Option<Arc<dyn Fn(&str) + Send + Sync>>,
@@ -4409,6 +4411,8 @@ impl WorkflowApplication {
             #[cfg(test)]
             immediate_test_effect: None,
             #[cfg(test)]
+            synchronous_test_gate: None,
+            #[cfg(test)]
             immediate_test_write: None,
             #[cfg(test)]
             immediate_test_before_dispatch: None,
@@ -4524,6 +4528,8 @@ impl WorkflowApplication {
             slots: Arc::clone(&self.slots),
             #[cfg(test)]
             immediate_test_effect: self.immediate_test_effect.clone(),
+            #[cfg(test)]
+            synchronous_test_gate: self.synchronous_test_gate.clone(),
             #[cfg(test)]
             immediate_test_write: self.immediate_test_write.clone(),
             #[cfg(test)]
@@ -10983,6 +10989,8 @@ fn run_step_with_ask_keys(
         Arc::new(AtomicBool::new(false)),
         None,
         None,
+        #[cfg(test)]
+        None,
     )
 }
 fn run_step_interruptible(
@@ -10993,6 +11001,7 @@ fn run_step_interruptible(
     cancelled: Arc<AtomicBool>,
     cpu: Option<(u64, Arc<AtomicU64>)>,
     native_loader: Option<native_exec::ReplayLoader>,
+    #[cfg(test)] synchronous_test_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 ) -> StepResult {
     let runtime = match Runtime::new() {
         Ok(runtime) => runtime,
@@ -11060,6 +11069,12 @@ fn run_step_interruptible(
     });
 
     let result = context.with(|ctx| {
+        #[cfg(test)]
+        if let Some(gate) = synchronous_test_gate {
+            ctx.globals()
+                .set("__testGate", Func::from(move || gate()))
+                .map_err(|error| error.to_string())?;
+        }
         ctx.globals()
             .set("__call", host_call)
             .map_err(|error| error.to_string())?;
@@ -17531,6 +17546,7 @@ mod tests {
                 flag,
                 None,
                 None,
+                None,
             )
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -17545,12 +17561,26 @@ mod tests {
     #[tokio::test]
     async fn long_synchronous_workflow_does_not_block_another_run() {
         let directory = tempfile::tempdir().unwrap();
-        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let mut application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        // Running is recorded before dispatch. Signal from inside the synchronous JS frame.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::clone(&entered);
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
+        application.synchronous_test_gate = Some(Arc::new(move || {
+            signal.notify_one();
+            wait.lock().unwrap().recv_timeout(Duration::from_secs(10)).is_ok()
+        }));
         let slow = application.jobs.start("workflow", "slow", None).unwrap();
         let fast = application.jobs.start("workflow", "fast", None).unwrap();
-        let started = std::time::Instant::now();
-        application.spawn_advance(slow.id.clone(), "async function main() { let n = 0; for (let i = 0; i < 20000000; i++) n += i; return n; }".into(), Journal::new());
-        tokio::task::yield_now().await;
+        application.spawn_advance(
+            slow.id.clone(),
+            "async function main() { return __testGate(); }".into(),
+            Journal::new(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("slow script never entered the synchronous gate");
         application.spawn_advance(
             fast.id.clone(),
             "async function main() { return 42; }".into(),
@@ -17558,13 +17588,13 @@ mod tests {
         );
         let done = terminal(&application, &fast.id).await;
         assert_eq!(done.state, JobState::Completed);
+        assert_eq!(done.result, Some(json!(42)));
         let slow_record = application.jobs.get(&slow.id).unwrap().unwrap();
         assert_eq!(slow_record.state, JobState::Running, "{slow_record:?}");
-        assert!(
-            started.elapsed() < Duration::from_millis(600),
-            "fast run was blocked for {:?}",
-            started.elapsed()
-        );
+        release.send(()).expect("slow script timed out before fast completion");
+        let finished = terminal(&application, &slow.id).await;
+        assert_eq!(finished.state, JobState::Completed);
+        assert_eq!(finished.result, Some(json!(true)));
     }
 
     #[tokio::test]

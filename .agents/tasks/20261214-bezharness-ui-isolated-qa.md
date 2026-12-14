@@ -1,5 +1,10 @@
 # BezHarness isolated UI acceptance
 
+## Workflow concurrency CI follow-up — 2026-12-14
+
+- The workflow owner confirmed no overlap before editing. The PR base `6d71c727` and `68a499c1` had identical `crates/herder` trees. Base job 151265144129 and sibling head job 151294846169 passed; PR job 151294860776 failed only the 600 ms wall-clock assertion at 680.57 ms, after fast completion and slow-running assertions passed. The runner's actual delay source is unknown.
+- RED: suspending only the isolated test process for 700 ms at first worker launch reproduced the same failure at 786.68 ms. GREEN: under the same pause the test passed in 0.95 s. A test-only synchronous JS gate now proves actual entry, fast completion with 42 before release, and slow completion after release. A timeout cannot satisfy the gate. Both neighboring cancellation scenarios passed. No production dispatch change.
+
 - Candidate UI: `0556bffb2f31fb97e7a6554810aaf9fe21f8151c`; pinned UI: `50b320fea97486a65b2ae4efb12428919e6f2f19`.
 - The old synthetic idle timestamp fell outside the 24-hour recent-session filter. Both browser scenarios saw the session, read its history, sent a synthetic message and saw its reply after using the current UTC time.
 - Both complete launcher scenarios then timed out after 25 seconds on `session_resume`. The test launcher left its child stdout and stderr pipes unread while the browser exercised the UI.
