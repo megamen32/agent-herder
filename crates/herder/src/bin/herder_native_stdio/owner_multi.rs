@@ -304,7 +304,7 @@ impl MultiOwner {
     async fn route_call(
         &self,
         request: CallToolRequestParams,
-        ctx: RequestContext<RoleServer>,
+        mut ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.clone().unwrap_or_default();
         let route_name = herder::mcp::catalog::routed_tool(request.name.as_ref());
@@ -788,6 +788,9 @@ impl MultiOwner {
         };
         let node = args.get("node_ref").and_then(Value::as_str);
         let paged_search = (field == "hits" && !indexed) || field == "sessions";
+        if field == "sessions" {
+            ctx.extensions.insert(herder::mcp::transport::FleetSnapshot);
+        }
         let mut source_request = request.clone();
         if paged_search && let Some(arguments) = source_request.arguments.as_mut() {
             arguments.remove("cursor");
@@ -806,15 +809,12 @@ impl MultiOwner {
                         || matches!(binding.harness.as_str(), "codex" | "zcode" | "opencode"))
             })
             .map(|binding| {
-                let call = binding
-                    .server
-                    .call_tool(source_request.clone(), ctx.clone());
+                let call = binding.server.call_tool(source_request.clone(), ctx.clone());
                 async move { (binding, call.await) }
             });
         let mut failed_sources = Vec::new();
         for (binding, result) in futures_util::future::join_all(reads).await {
-            let result = result?;
-            let CallToolResponse::Complete(result) = result else {
+            let CallToolResponse::Complete(result) = result? else {
                 return Err(unavailable());
             };
             if result.is_error == Some(true) {

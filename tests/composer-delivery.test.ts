@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createElement } from 'react';
-import { sessionAddress, restoreAddress } from '../src/web-ui/session-sidebar.js';
+import { sessionAddress, restoreAddress, resolveAddressLink } from '../src/web-ui/session-sidebar.js';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { continuationEntries, deliveryHost, hostOutbox, UnaddressedQueue, draftKey, pinnedHost } from '../src/web-ui/composer-queue.js';
 import {
@@ -51,6 +51,9 @@ describe('host-scoped delivery', () => {
     expect(restoreAddress('',key)).toEqual({key});
     expect(restoreAddress(sessionAddress(key),b)).toEqual({key});
     expect(b).toContain('turn=turn1');
+    const addresses=['A','B'].map(hostId=>({hostId,harness:'codex',nativeSessionId:'same'}));
+    expect(resolveAddressLink(key,undefined,addresses,'A',true,[]).kind).toBe('ambiguous');
+    expect(resolveAddressLink(key,'B',addresses,'A',true,[])).toEqual({kind:'local',key});
   });
   it('expires and caps only delivered or addressed terminal entries', () => {
     const now = 100_000_000, ttl = 86_400_000;

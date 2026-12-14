@@ -1,7 +1,7 @@
 import * as React from 'react';
 import {createPortal} from 'react-dom';
 import {readSessionPinState, sessionPinStorage, toggleSessionPin, pinStorageKey, sidebarContext, type SidebarSession} from './session-pins.js';
-import {relativeTimeRu, sessionTurnLinkFromHash} from './session-list.js';
+import {relativeTimeRu, resolveSessionDeepLink, sessionTurnLinkFromHash} from './session-list.js';
 import './session-sidebar.css';
 
 export function sessionAddress(key: string, hostId?: string, turn?: string) {
@@ -9,6 +9,12 @@ export function sessionAddress(key: string, hostId?: string, turn?: string) {
   if (hostId) query.set('hostId',hostId);
   if (turn) query.set('turn',turn);
   return `#/session/${encodeURIComponent(key)}${query.size ? '?' + query : ''}`;
+}
+
+export function resolveAddressLink(key:string, hostId:string|undefined, addresses:Parameters<typeof resolveSessionDeepLink>[1], local:string, complete:boolean, sessions:Parameters<typeof resolveSessionDeepLink>[4]) {
+  // Host-qualified panel links use the exact server-verified detail route.
+  if (hostId && !key.startsWith('mesh:') && /^[^:\x00-\x1f\x7f]+:[^\x00-\x1f\x7f]+$/.test(key)) return {kind:'local' as const,key};
+  return resolveSessionDeepLink(key,addresses,local,complete,sessions);
 }
 
 export function restoreAddress(hash: string, stored?: string | null) {

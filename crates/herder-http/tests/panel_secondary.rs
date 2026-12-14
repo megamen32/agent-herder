@@ -14,6 +14,9 @@ use std::{
 };
 
 struct Server(Child);
+
+#[path = "fixtures/mcp_lists.rs"]
+mod mcp_lists;
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -22,7 +25,7 @@ impl Drop for Server {
 }
 
 // Seed the private authority only. The scenario below uses public HTTP exclusively.
-fn seed(root: &Path) {
+fn seed(root: &Path, harness: &'static str) {
     use herder::{
         application::{
             scoped_stop::{
@@ -38,13 +41,13 @@ fn seed(root: &Path) {
         },
         store::Writer,
     };
-    struct Probe(InstanceRef);
+    struct Probe(InstanceRef, &'static str);
     impl BoundedSessionProbe for Probe {
         fn instance(&self) -> &InstanceRef {
             &self.0
         }
         fn harness(&self) -> &str {
-            "opencode"
+            self.1
         }
         fn probe_session(&self, id: &str) -> Result<SessionSnapshot, ()> {
             Ok(SessionSnapshot {
@@ -95,7 +98,7 @@ fn seed(root: &Path) {
     let probe = Probe(InstanceRef {
         node: NodeRef("secondary".into()),
         instance_id: "second".into(),
-    });
+    }, harness);
     let principal = PrincipalId("owner".into());
     let who = ConnectionIdentity::new(
         Caller::Principal(VerifiedPrincipal {
@@ -176,7 +179,7 @@ async fn secondary_and_transport() {
         .tempdir_in(std::env::var_os("HOME").unwrap())
         .unwrap();
     let root = dir.path();
-    seed(root);
+    seed(root, "opencode");
     let mode = Arc::new(AtomicU8::new(0));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());

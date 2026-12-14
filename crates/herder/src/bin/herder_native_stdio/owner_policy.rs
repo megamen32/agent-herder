@@ -5,7 +5,7 @@
 pub(super) mod models;
 
 use herder::domain::address::{InstanceRef, SessionRef};
-use rusqlite::{Connection, params};
+use rusqlite::{params, Connection};
 /// True only for one consistent native-create or native-registration proof.
 /// Both paths retain the pinned authority, exact principal, immutable mapping
 /// and sealed HumanStop checks; registration is not a native-create claim.
@@ -176,6 +176,57 @@ impl OwnerPolicy {
         Ok(self.membership_source(db, session)?.is_some())
     }
 
+    /// Only for a pinned list transaction. Rebuild after native observation.
+    pub(super) fn list_grants<'a>(
+        &'a self,
+        db: &'a Connection,
+        identity: &herder::auth::identity::ConnectionIdentity,
+        instance: &InstanceRef,
+    ) -> Result<
+        impl Fn(&SessionRef) -> Result<Option<herder::auth::identity::Grant>, &'static str> + 'a,
+        &'static str,
+    > {
+        use herder::auth::identity::{Action, Caller};
+        if !matches!(identity.caller(), Caller::Principal(p) if p.id == self.principal)
+            || instance != &self.instance
+        {
+            return Err("unauthorized");
+        }
+        let proofs = (self.harness == "codex")
+            .then(|| {
+                herder::application::scoped_stop::registration::ListingProofs::load(
+                    db,
+                    &self.principal.0,
+                    &self.instance,
+                    &self.generation,
+                    &self.harness,
+                )
+            })
+            .transpose()
+            .map_err(|_| "policy_unavailable")?;
+        Ok(move |session: &SessionRef| {
+            let member = match &proofs {
+                Some(index) => index.member(session),
+                None => self.is_member(db, session),
+            }
+            .map_err(|_| "scope_unavailable")?;
+            Ok(member.then(|| self.member_grant(session, Action::Read)))
+        })
+    }
+
+    fn member_grant(
+        &self,
+        session: &SessionRef,
+        action: herder::auth::identity::Action,
+    ) -> herder::auth::identity::Grant {
+        use herder::auth::identity::{Grant, PrivateResource};
+        Grant {
+            principal: self.principal.clone(),
+            resource: PrivateResource::Session(session.clone()),
+            action,
+        }
+    }
+
     fn grant(
         &self,
         principal: &herder::auth::identity::PrincipalId,
@@ -183,7 +234,6 @@ impl OwnerPolicy {
         session: &SessionRef,
         action: herder::auth::identity::Action,
     ) -> Result<Option<herder::auth::identity::Grant>, ()> {
-        use herder::auth::identity::{Grant, PrivateResource};
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         if principal != &self.principal || instance != &self.instance {
             return Ok(None);
@@ -220,11 +270,7 @@ impl OwnerPolicy {
             return Err(());
         }
         c.execute_batch("COMMIT").map_err(|_| ())?;
-        Ok(matches.then(|| Grant {
-            principal: principal.clone(),
-            resource: PrivateResource::Session(session.clone()),
-            action,
-        }))
+        Ok(matches.then(|| self.member_grant(session, action)))
     }
 }
 impl herder::application::scoped_stop::create_prompt::FreshSessionGrantPolicy for OwnerPolicy {
@@ -268,6 +314,28 @@ mod tests {
         .unwrap();
         (c, i, SessionRef("s".into()))
     }
+    #[test]
+    fn indexed_listing_matches_single_read_membership() {
+        for change in [
+            "SELECT 1",
+            "UPDATE intents SET native_receipt=replace(native_receipt,'\"s\"','\"\\u0073\"')",
+            "INSERT INTO intents SELECT * FROM intents",
+            "UPDATE lineage SET sender_ref='owner-explicit-existing-session'",
+            "UPDATE lineage SET creator_ref='other'",
+            "DELETE FROM humanstop_scopes WHERE scope_ref='global'",
+            "UPDATE humanstop_sessions SET authority_generation='other'",
+            "UPDATE session_bindings SET native_session_id='changed'",
+            "INSERT INTO intents SELECT principal,target,state,'owner-enroll-v1:x',native_receipt,request_key FROM intents",
+        ] {
+            let (db, instance, session) = setup();
+            db.execute_batch(change).unwrap();
+            let indexed = herder::application::scoped_stop::registration::ListingProofs::load(
+                &db, "owner", &instance, "g", "codex",
+            ).unwrap();
+            assert_eq!(indexed.member(&session).unwrap(), is_member(&db,"owner",&instance,"g",&session).unwrap(), "{change}");
+        }
+    }
+
     #[test]
     fn exact_receipt_rejects_other_identity_generation_and_binding() {
         let (c, i, s) = setup();

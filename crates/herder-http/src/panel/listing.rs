@@ -1,6 +1,6 @@
-use super::{Arc, Panel, ScopedTaskServer, Value, catalog, json};
+use super::{catalog, json, Arc, Panel, ScopedTaskServer, Value};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{watch, Mutex};
 
 type Rows = Vec<Value>;
 type Read = Result<Rows, &'static str>;
@@ -62,6 +62,27 @@ fn merge<'a>(
                 }
             }
         }
+    }
+    // The panel cannot address two registrations with the same host, harness and ID.
+    let address = |row: &Value| {
+        Some((
+            row["hostId"].as_str()?.to_owned(),
+            row["harness"].as_str()?.to_owned(),
+            row["id"].as_str()?.to_owned(),
+        ))
+    };
+    let mut seen = std::collections::HashSet::new();
+    let duplicates: std::collections::HashSet<_> = list
+        .rows
+        .iter()
+        .filter_map(address)
+        .filter(|key| !seen.insert(key.clone()))
+        .collect();
+    if !duplicates.is_empty() {
+        list.rows
+            .retain(|row| address(row).is_none_or(|key| !duplicates.contains(&key)));
+        list.degraded
+            .push(json!({"error":"ambiguous_instance","cached":false}));
     }
     list
 }
@@ -254,18 +275,35 @@ mod tests {
         assert!(partial && !warm);
         assert!(project(&Value::Null, "x", "y").0.is_err());
         let now = Instant::now();
-        assert!(
-            merge(
-                [(
-                    ("a", Err("owner_refused"), Some((now, vec![json!(1)]))),
+        assert!(merge(
+            [(
+                ("a", Err("owner_refused"), Some((now, vec![json!(1)]))),
+                false,
+                false
+            )],
+            now
+        )
+        .rows
+        .is_empty());
+    }
+
+    #[test]
+    fn ambiguous_panel_addresses_are_not_offered_as_clickable_chats() {
+        let row = json!({"hostId":"a","harness":"codex","id":"same"});
+        let other = json!({"hostId":"b","harness":"codex","id":"same"});
+        let result = merge(
+            [
+                (
+                    ("first", Ok(vec![row.clone(), other.clone()]), None),
                     false,
-                    false
-                )],
-                now
-            )
-            .rows
-            .is_empty()
+                    false,
+                ),
+                (("second", Ok(vec![row]), None), false, false),
+            ],
+            Instant::now(),
         );
+        assert_eq!(result.rows, [other]);
+        assert_eq!(result.degraded[0]["error"], "ambiguous_instance");
     }
 
     #[test]

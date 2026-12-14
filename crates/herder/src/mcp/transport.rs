@@ -36,6 +36,8 @@ pub type ApplicationFuture<'a> = Pin<Box<dyn Future<Output = Option<CallToolResu
 
 #[derive(Clone)]
 pub struct OpenCodeCallerSession(pub catalog::DeliveryPeer);
+#[derive(Clone)]
+pub struct FleetSnapshot;
 
 pub trait ApplicationPort: Send + Sync + 'static {
     /// None means this operation has no handler and must have no effect.
@@ -954,11 +956,8 @@ impl ServerHandler for NativeServer {
                 .get::<http::request::Parts>()
                 .and_then(|parts| parts.extensions.get::<OpenCodeCallerSession>())
         {
-            // This resolves the caller's declared session under the owner's principal; it is not transport-verified self binding.
-            server.identity = server
-                .identity
-                .clone()
-                .with_caller_session(Some(parent.0.clone()));
+            // Declared parent, not transport-verified self binding.
+            server.identity = server.identity.clone().with_caller_session(Some(parent.0.clone()));
         }
         let mut request = request;
         crate::application::human_request::accept_input(&mut request)?;
@@ -979,13 +978,12 @@ impl ServerHandler for NativeServer {
             );
         }
         let input = crate::mcp::await_turn::normalize_arguments(&request.name, raw_input);
-        let parsed = match catalog::dispatch(&request.name, input) {
+        let mut parsed = match catalog::dispatch(&request.name, input) {
             Ok(parsed) => parsed,
             Err(catalog::DispatchError::UnknownTool) => {
                 return Err(ErrorData::invalid_params("unknown tool", None));
             }
-            // A tool-level error reaches the model, which can correct its
-            // arguments; a JSON-RPC error is often dropped by proxies.
+            // Return correctable argument errors to the model.
             Err(error) => {
                 let detail = match error {
                     catalog::DispatchError::InvalidInput(error) => error.to_string(),
@@ -998,10 +996,11 @@ impl ServerHandler for NativeServer {
                 .into());
             }
         };
-        if matches!(
-            &parsed.request,
-            catalog::Request::Session(catalog::Session::Context { session_ref: None })
-        ) && let Err(error) = self.identity.require_self(None)
+        if let catalog::Request::Sessions(catalog::Sessions::List { panel_snapshot, .. }) = &mut parsed.request {
+            *panel_snapshot = ctx.extensions.get::<FleetSnapshot>().is_some();
+        }
+        if matches!(&parsed.request, catalog::Request::Session(catalog::Session::Context { session_ref: None }))
+            && let Err(error) = self.identity.require_self(None)
         {
             let (code, message) = match error {
                 IdentityError::Unauthorized => ("unauthorized", "verified caller required"),
