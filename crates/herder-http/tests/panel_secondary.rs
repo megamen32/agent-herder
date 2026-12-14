@@ -193,6 +193,10 @@ async fn secondary_and_transport() {
             ));
     let native = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let mut command = Command::new(env!("CARGO_BIN_EXE_herder-http"));
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("TMPDIR", root);
     let sso = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     command
         .env(
@@ -239,6 +243,10 @@ async fn secondary_and_transport() {
         })
         .unwrap();
     assert_eq!(reqwest::get(&base).await.unwrap().status(), 401);
+    let events = base.replace("/sessions", "/events");
+    for url in [&events, &format!("{events}/stream")] {
+        assert_eq!(reqwest::get(url).await.unwrap().status(), 401);
+    }
     let client = reqwest::Client::builder()
         .default_headers(
             [(reqwest::header::COOKIE, "owner=test".parse().unwrap())]
@@ -258,6 +266,7 @@ async fn secondary_and_transport() {
             .unwrap()
     };
     let warm = list().await;
+    assert_eq!(client.get(&events).send().await.unwrap().status(), 200);
     assert_eq!(warm["sessions"][0]["hostId"], "secondary", "{warm}");
     assert_eq!(warm["total"], 51);
     let legacy = client

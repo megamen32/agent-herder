@@ -383,6 +383,8 @@ pub fn routes(
     guard_sessions: bool,
 ) -> Router {
     let sessions = Router::new()
+        .route("/api/events", get(events::list))
+        .route("/api/events/stream", get(events::subscribe))
         .route("/api/fleet/chats", get(chats::list))
         .route("/api/sessions/rescan", post(chats::rescan))
         .route("/api/sessions", get(list))
@@ -414,8 +416,6 @@ pub fn routes(
         .route("/api/rag/search", post(rag::search))
         .route("/api/rag/search/stream", post(rag::subscribe))
         .merge(sessions)
-        .route("/api/events", get(events::list))
-        .route("/api/events/stream", get(events::subscribe))
         .route("/api/models", get(models))
         .merge(workflows)
         .layer(axum::Extension(events::Journal::new()))

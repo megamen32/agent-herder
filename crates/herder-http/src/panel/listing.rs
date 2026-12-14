@@ -20,7 +20,7 @@ fn refresh(result: &Snapshot) -> Refresh {
         _ => Refresh::Clear,
     }
 }
-type Observation<'a> = (&'a str, Read, Option<(u128, Rows)>);
+type Observation<'a> = (&'a str, Read, Option<(Instant, Rows)>);
 
 pub(super) struct Listing {
     pub rows: Rows,
@@ -32,7 +32,10 @@ fn wait(elapsed_ms: u128) -> Duration {
     Duration::from_millis(2000u128.saturating_sub(elapsed_ms) as u64)
 }
 
-fn merge<'a>(sources: impl IntoIterator<Item = (Observation<'a>, bool, bool)>) -> Listing {
+fn merge<'a>(
+    sources: impl IntoIterator<Item = (Observation<'a>, bool, bool)>,
+    now: Instant,
+) -> Listing {
     let mut list = Listing {
         rows: vec![],
         degraded: vec![],
@@ -49,7 +52,9 @@ fn merge<'a>(sources: impl IntoIterator<Item = (Observation<'a>, bool, bool)>) -
                 list.rows.extend(rows);
             }
             Err(error) => {
-                let fallback = cache.filter(|(age, _)| *age <= 60_000 && transient(error));
+                let fallback = cache.filter(|(at, _)| {
+                    now.duration_since(*at) <= Duration::from_secs(60) && transient(error)
+                });
                 list.degraded
                     .push(json!({"instance":instance,"error":error,"cached":fallback.is_some()}));
                 if let Some((_, rows)) = fallback {
@@ -163,12 +168,7 @@ impl Source {
                 Err(_) => (Err("timeout"), false, false),
             };
         let cache = if rows.is_err() {
-            self.state
-                .lock()
-                .await
-                .cache
-                .as_ref()
-                .map(|(at, rows)| (at.elapsed().as_millis(), rows.clone()))
+            self.state.lock().await.cache.clone()
         } else {
             None
         };
@@ -208,7 +208,7 @@ impl Panel {
         let start = Instant::now();
         let results =
             futures_util::future::join_all(self.sources.iter().map(|s| s.observe(start))).await;
-        merge(results)
+        merge(results, Instant::now())
     }
 }
 
@@ -253,12 +253,16 @@ mod tests {
         assert_eq!(rows[0]["harness"], "codex");
         assert!(partial && !warm);
         assert!(project(&Value::Null, "x", "y").0.is_err());
+        let now = Instant::now();
         assert!(
-            merge([(
-                ("a", Err("owner_refused"), Some((0, vec![json!(1)]))),
-                false,
-                false
-            )])
+            merge(
+                [(
+                    ("a", Err("owner_refused"), Some((now, vec![json!(1)]))),
+                    false,
+                    false
+                )],
+                now
+            )
             .rows
             .is_empty()
         );
@@ -289,26 +293,38 @@ mod tests {
         let cached = vec![json!({"id":"old"})];
         let good = Ok(vec![json!({"id":"fresh"})]);
         let bad = Err("session_list_transport");
-        let list = merge([
-            (("a", good, None), false, false),
-            (("b", bad, Some((60_000, cached.clone()))), false, false),
-            (
-                ("c", Err("owner_busy"), Some((60_001, cached))),
-                false,
-                false,
-            ),
-        ]);
+        let at = Instant::now();
+        let now = at + Duration::from_secs(60);
+        let list = merge(
+            [
+                (("a", good, None), false, false),
+                (("b", bad, Some((at, cached.clone()))), false, false),
+                (
+                    (
+                        "c",
+                        Err("session_list_transport"),
+                        Some((at - Duration::from_secs(1), cached)),
+                    ),
+                    false,
+                    false,
+                ),
+            ],
+            now,
+        );
         assert_eq!(list.rows, [json!({"id":"fresh"}), json!({"id":"old"})]);
         assert_eq!(
             list.degraded,
             [
                 json!({"instance":"b","error":"session_list_transport","cached":true}),
-                json!({"instance":"c","error":"owner_busy","cached":false})
+                json!({"instance":"c","error":"session_list_transport","cached":false})
             ]
         );
-        let empty = merge([(("a", Ok(vec![]), Some((0, vec![json!(1)]))), false, false)]);
+        let empty = merge(
+            [(("a", Ok(vec![]), Some((now, vec![json!(1)]))), false, false)],
+            now,
+        );
         assert!(empty.rows.is_empty() && empty.degraded.is_empty());
-        let warm = merge([(("b", Ok(vec![]), None), true, true)]);
+        let warm = merge([(("b", Ok(vec![]), None), true, true)], now);
         assert!(warm.warming && warm.degraded[0]["error"] == "partial");
     }
 }
