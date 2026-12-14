@@ -1,7 +1,9 @@
 const useChatGptComposer = (() => {
 const allowClear = (s, text, prior) => typeof prior === 'string' && prior.trim().length > 0 &&
   text === prior && s.editor && s.form && s.clean && s.settled && s.account && s.focused && s.selected;
-const waitForComposer = (home, {editor, busy}) => !editor || (home && busy);
+const waitForComposer = (home, {editor, busy}) => !editor || (home && busy), insertCommand = text => text.includes('\n') ? {command: 'insertHTML', value: text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>')} : {command: 'insertText', value: text};
+const pressedMode = selected => selected.length === 0 ? 'chat' : selected.length !== 1 ? null : /^(Chat|Чат)$/i.test(selected[0]) ? 'chat' : /^(Work|Работа)$/i.test(selected[0]) ? 'work' : null;
+const chatToggle = candidates => candidates.find(item => item.visible && /^(Chat|Чат)$/i.test(item.text.trim())) ?? null;
 const baselineBlocker = (available, empty, clean, unsettled) => {
   if (!available) return 'editor_unavailable';
   if (!empty) return 'draft_present';
@@ -168,8 +170,7 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
       const selected = [...document.querySelectorAll('button[aria-pressed="true"]')].filter(visible)
         .map(b => (b.innerText || '').trim()).filter(t => /^(Chat|Work|Чат|Работа)$/i.test(t));
       // Inside a conversation the home toggles are absent: the switch label alone names Chat.
-      if (selected.length === 0) return 'chat';
-      return selected.length === 1 && /^(Chat|Чат)$/i.test(selected[0]) ? 'chat' : null;
+      return pressedMode(selected);
     }
     if (/\bChat\b|Чат/i.test(value)) return 'chat';
     return null;
@@ -189,14 +190,13 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     }
     if (current === 'chat') return true;
     if (current !== 'work' || !pin) return false;
-    const control = modeControl();
-    control.click();
-    await pause(100);
-    const chat = [...document.querySelectorAll('button,[role="menuitem"]')].find(element =>
-      visible(element) && /^(Chat|Чат)$/i.test((element.innerText || element.getAttribute('aria-label') || '').trim()));
+    let chat = chatToggle([...document.querySelectorAll('button[aria-pressed]')].map(element => ({element, visible: visible(element), text: element.innerText || ''})))?.element;
+    if (!chat) {
+      modeControl().click(); await pause(100);
+      chat = [...document.querySelectorAll('button,[role="menuitem"]')].find(element => visible(element) && /^(Chat|Чат)$/i.test((element.innerText || element.getAttribute('aria-label') || '').trim()));
+    }
     if (!chat) return false;
-    chat.click();
-    await pause(100);
+    chat.click(); await pause(100);
     return modeName() === 'chat';
   };
   // Keep the ordered user IDs even for messages that have no visible text.
@@ -446,7 +446,7 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
       let accepted = false;
       const input = () => { accepted = true; };
       editor.addEventListener('input', input);
-      try { document.execCommand('insertText', false, text); }
+      try { const {command, value} = insertCommand(text); document.execCommand(command, false, value); }
       finally { editor.removeEventListener('input', input); }
       if (witness.outsideSend) return 'unknown';
       if (!accepted) return false;
@@ -596,5 +596,5 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   } finally {
     if (witness.confirmed || witness.interrupted) witness.navigation?.abort();
   }
-}, {allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendReceiptFresh});
+}, {allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendReceiptFresh, insertCommand, pressedMode, chatToggle});
 })();
