@@ -2,6 +2,17 @@ import * as React from 'react';
 import {canDeleteOutboxEntry,outboxStatusLabel,type OutboxEntry} from './composer-delivery.js';
 import './composer-queue.css';
 
+type Address = Pick<OutboxEntry, 'hostId'>;
+
+export function deliveryHost(saved?: Address, selected?: string, catalog?: string) {
+  // A legacy entry has no proven recipient, even if the current selection matches its key.
+  return saved ? saved.hostId : selected ?? catalog;
+}
+
+export function hostOutbox<T extends Address>(entries: readonly T[], hostId?: string): T[] {
+  return hostId ? entries.filter(entry => entry.hostId === hostId) : [];
+}
+
 export const canEditQueuedEntry=(entry:OutboxEntry)=>entry.mode==='queue'&&(
   entry.status==='ready'||Boolean(entry.jobId)&&['deferred','pending'].includes(entry.status));
 

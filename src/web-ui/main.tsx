@@ -23,7 +23,7 @@ import { SessionMetadata } from "./session-metadata.js";
 import { ServiceTierControl, ServiceTierPanel, useServiceTierControl } from "./service-tier-control.js";
 import { AutopilotGoalPanel } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip } from "./native-permission.js";
-import { ComposerQueue,canEditQueuedEntry } from "./composer-queue.js";
+import { ComposerQueue, canEditQueuedEntry, deliveryHost, hostOutbox } from "./composer-queue.js";
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
 import { emptyInspectorText, sessionDetailsErrorText } from "./session-error-text.js";
 import { HarnessAutomationSettings, withAutopilotHarness } from "./harness-automation-settings.js";
@@ -1040,7 +1040,7 @@ function App() {
       if (polling || controller.signal.aborted) return;
       polling = true;
       try {
-        const entries = (outboxRef.current || []).filter((entry) => entry.sessionKey === activeKey && isOutboxUnfinished(entry) && entry.status !== "ready" && entry.status !== "sending" && entry.status !== "unknown");
+        const entries = hostOutbox(outboxRef.current, details?.session.hostId).filter((entry) => entry.sessionKey === activeKey && isOutboxUnfinished(entry) && entry.status !== "ready" && entry.status !== "sending" && entry.status !== "unknown");
         for (const entry of entries) {
           if (controller.signal.aborted) break;
           await pollEntry(entry);
@@ -1050,7 +1050,7 @@ function App() {
     poll();
     const timer = window.setInterval(poll, 2000);
     return () => { window.clearInterval(timer); controller.abort(); };
-  }, [activeKey]);
+  }, [activeKey, details?.session.hostId]);
   // отдельный флаг полёта для кнопки «Продолжить» (resume), не связанный с очередью отправки
   const [resumeSending, setResumeSending] = React.useState(false);
   const [stopSending, setStopSending] = React.useState(false);
@@ -1987,7 +1987,7 @@ function App() {
         return;
       }
       if (action === "resume" && ["codex", "zcode", "fast-agent"].includes(harness)) {
-        const intent = planContinuation(outboxRef.current, activeKey);
+        const intent = planContinuation(hostOutbox(outboxRef.current, activeSession?.hostId), activeKey);
         if (!intent.alreadyPending && !messageDispatcherRef.current.hasPending(intent.inputId)) {
           await submitOutboxEntry(activeKey, intent.text, "queue", intent.inputId);
         }
@@ -2083,18 +2083,19 @@ function App() {
   const latestMessage = details?.messages[details.messages.length - 1];
   const latestToolPart = [...(latestMessage?.parts || [])].reverse().find((part) => part.type === "tool_call" || part.type === "tool_result");
   // очередь отправленных сообщений активной сессии; композер остаётся свободным, пока сообщения в полёте
+  const scopedOutbox = React.useMemo(() => hostOutbox(outbox, activeSession?.hostId), [outbox, activeSession?.hostId]);
   const [deliveredImageProof, setDeliveredImageProof] = React.useState<{sessionKey:string;messages:SessionMessage[];entries:OutboxEntry[];matches:Map<string,Set<string>>}>();
   React.useEffect(() => {
     if (!activeKey || !details?.session || keyOf(details.session) !== activeKey) return;
-    const sessionKey=activeKey, messages=details.messages, entries=outbox;
+    const sessionKey=activeKey, messages=details.messages, entries=scopedOutbox;
     let cancelled=false;
     void resolveDeliveredImages(messages,entries,sessionKey).then(matches=>{
       if (!cancelled) setDeliveredImageProof({sessionKey,messages,entries,matches});
     });
     return ()=>{cancelled=true;};
-  }, [activeKey,details?.messages,outbox]);
-  const currentImageProof = deliveredImageProof && deliveredImageProof.sessionKey === activeKey && deliveredImageProof.messages === details?.messages && deliveredImageProof.entries === outbox ? deliveredImageProof.matches : undefined;
-  const chatDelivery = projectDeliveredChat(details?.session && keyOf(details.session) === activeKey ? details.messages : [], outbox, activeKey || '', currentImageProof);
+  }, [activeKey,details?.messages,scopedOutbox]);
+  const currentImageProof = deliveredImageProof && deliveredImageProof.sessionKey === activeKey && deliveredImageProof.messages === details?.messages && deliveredImageProof.entries === scopedOutbox ? deliveredImageProof.matches : undefined;
+  const chatDelivery = projectDeliveredChat(details?.session && keyOf(details.session) === activeKey ? details.messages : [], scopedOutbox, activeKey || '', currentImageProof);
   const activeOutbox = chatDelivery.pending.slice().sort((left, right) => right.createdAt - left.createdAt);
   const nativeCapabilities = harnessAdapters.find(adapter => adapter.id === activeSession?.harness)?.capabilities;
   const supportsSteer = activeSession?.harness === "codex" || nativeCapabilities?.steer === true;
@@ -2149,11 +2150,10 @@ function App() {
   const submitOutboxEntry = async (sessionKey: string, text: string, mode: DeliveryMode, inputId: string, images?: UploadedImage[], original?: OutboxEntry) => {
     const { harness, id } = splitKey(sessionKey);
     const prior = original ?? outboxRef.current.find(entry => entry.inputId === inputId);
-    if (prior && !prior.hostId) return setOutbox(current => updateOutboxEntry(current, inputId, { status: "failed", nonRetryable: true, error: "В сохранённой записи нет адреса машины. Откройте нужный чат и создайте новое сообщение." }));
     const selectedHost = detailsVerified && details?.session.harness === harness && details.session.id === id ? details.session.hostId : undefined;
-    const hostId = prior?.hostId ?? selectedHost ?? resolveDetailHost(sessionCatalogRef.current, harness, id);
+    const hostId = deliveryHost(prior, selectedHost, resolveDetailHost(sessionCatalogRef.current, harness, id));
+    if (prior && !hostId) return setOutbox(current => updateOutboxEntry(current, inputId, { status: "failed", nonRetryable: true, error: "В сохранённой записи нет адреса машины. Откройте нужный чат и создайте новое сообщение." }));
     const next = appendOutboxEntry(outboxRef.current, { inputId, sessionKey, ...(hostId && { hostId }), text, images, mode, createdAt: Date.now(), status: "ready" });
-    outboxRef.current = next;
     setOutbox(next);
     if (!writeStoredOutbox(window.localStorage, next)) {
       setOutbox((current) => updateOutboxEntry(current, inputId, { status: "failed", error: "Не удалось сохранить предпросмотр. Сообщение не отправлено; освободите место в истории отправки." }));
@@ -2339,7 +2339,7 @@ function App() {
   // фактически не ушло — отправляем его повторно как steer с новым inputId.
   const steerOutboxEntry = async (inputId: string) => {
     const entry = outboxRef.current.find((item) => item.inputId === inputId);
-    if (entry && !entry.hostId) { setOutbox(current => updateOutboxEntry(current, inputId, { status: entry.status, note: "Нет адреса исходной машины. Очередь не изменена." })); return; }
+    if (entry && !deliveryHost(entry)) return setOutbox(current => updateOutboxEntry(current, inputId, { status: entry.status, note: "Нет адреса исходной машины. Очередь не изменена." }));
     if (!entry || !canSteerOutboxEntry(entry, splitKey(entry.sessionKey).harness, harnessAdapters.find(adapter => adapter.id === splitKey(entry.sessionKey).harness)?.capabilities?.steer === true) || !beginOutboxCancel(inputId)) return;
     messageDispatcherRef.current.cancelInput(entry.sessionKey, inputId);
     try {
