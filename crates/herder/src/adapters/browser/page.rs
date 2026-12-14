@@ -524,15 +524,13 @@ impl PageConnection {
         }
     }
 
+    pub(super) async fn close_idle(&mut self, expected: u64) -> Result<(), CdpError> {
+        let Self::Bezbrowser { mcp, browser_id, tab, lease, .. } = self else { return Err(CdpError::Protocol) };
+        if *tab != expected { return Err(CdpError::Protocol); }
+        call_mcp_blocking(mcp.clone(), "browser_tabs", json!({"action":"close", "browserId":browser_id,"tabId":tab,"leaseId":lease.id})).await.map(|_| ())
+    }
     async fn command(&mut self, method: &str, params: Value) -> Result<Value, CdpError> {
-        let Self::Bezbrowser {
-            mcp,
-            browser_id,
-            session_id: lease_session_id,
-            tab,
-            lease,
-            ..
-        } = self
+        let Self::Bezbrowser { mcp, browser_id, session_id: lease_session_id, tab, lease, .. } = self
         else {
             return Err(CdpError::Protocol);
         };

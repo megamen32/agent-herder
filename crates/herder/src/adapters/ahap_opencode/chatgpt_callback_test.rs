@@ -1,4 +1,13 @@
 #[test]
+fn only_explicit_chatgpt_capacity_refusal_proves_non_submission() {
+    assert!(matches!(transport_failure(AhapError::ChatGptTabLimit),
+        SubmitError::DefinitelyNotSent {reason} if reason.contains("tab limit")));
+    for error in [AhapError::Remote, AhapError::OutcomeUnknown] {
+        assert!(matches!(transport_failure(error), SubmitError::OutcomeUnknown {..}));
+    }
+}
+
+#[test]
 fn chatgpt_callback_reads_one_bound_history_without_native_last_turn() {
     use crate::application::scoped_stop::wait_automation::{NativeTurnReader, NativeTurnStatus};
     let (dir, adapter) = setup_with_policy("callback", "chatgpt", SendMode::Queue, "chat").unwrap();

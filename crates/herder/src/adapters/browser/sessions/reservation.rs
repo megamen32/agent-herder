@@ -73,6 +73,11 @@ impl Sessions {
             page.release().await;
         }
         if let Some(remote) = remote {
+            if sending && let Some(page) = super::completed::reopen(config, &drafts, &remote).await? {
+                let mut sessions = Self::with_anchor(config, page)?;
+                sessions.anchor_slot = anchor::Slot::Reader;
+                return Ok(sessions);
+            }
             match tab_open::open(config, super::super::tab_choice::Intent::Conversation(&remote)).await {
                 Ok(page) => return Self::with_anchor(config, page),
                 Err(RpcError::Missing | RpcError::Unavailable) => (),
