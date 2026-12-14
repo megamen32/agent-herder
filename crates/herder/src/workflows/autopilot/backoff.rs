@@ -1,5 +1,5 @@
 //! Decisions only; no polling or requests are started by this module.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Backoff { pub failures: u32, pub until_ms: u64 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

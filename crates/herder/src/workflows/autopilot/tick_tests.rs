@@ -1,52 +1,131 @@
 use super::*;
+use super::super::MISSING_ANSWER;
 
-fn record() -> Run {
-    Run::new("run".into(), 0)
+fn msg(id: &str, text: &str) -> NormalizedMessage {
+    let answer = id.starts_with('r');
+    NormalizedMessage { id:id.into(), text:text.into(), role:if answer { Role::Assistant } else { Role::User }, attachments:vec![], create_time:None, model:None, phase:None, completion_status:answer.then(||"finished_successfully".into()), end_turn:answer.then_some(true) }
+}
+fn roles() -> Reservation {
+    Reservation { worker:"p/c".into(), summarizer:"s".into(), leader:"l".into() }
+}
+fn record() -> ChatRecord {
+    let mut c = ChatRecord::new("p","c");
+    c.cursor = Some(String::new());
+    c
+}
+fn history() -> Vec<NormalizedMessage> {
+    vec![msg("r","original"),msg("a","/autopilot hint"),msg("reply","ignored")]
+}
+fn step(c:ChatRecord, messages:&[NormalizedMessage], receipt:Option<Receipt>, now:u64) -> (ChatRecord,Vec<Effect>) {
+    let snapshot = ConversationSnapshot { messages:messages.to_vec(), omitted:Some(false), contiguous_tail_start:None };
+    let (next,effects) = tick(c,Observation::View { snapshot:&snapshot, status:Status::Ended, roles:&roles(), others:&[], callback:Some("thread"), receipt },now);
+    let restored = serde_json::from_slice(&serde_json::to_vec(&next).unwrap()).unwrap();
+    assert_eq!(next,restored);
+    (restored,effects)
+}
+fn reply(c:&ChatRecord,body:&str) -> Option<Receipt> {
+    Some(Receipt { key:c.runtime.pending[0].key.clone(), body:body.into() })
+}
+const BLOCK:&str = r#"{"verdict":"blocked","next_prompt":null,"reason":"clarify"}"#;
+const FIX:&str = r#"{"verdict":"continue","next_prompt":"fix","reason":null}"#;
+const DONE:&str = r#"{"verdict":"done","next_prompt":null,"reason":null}"#;
+
+#[test]
+fn autopilot_recovery_roundtrip_and_two_corrections() {
+    let mut h = history();
+    let (mut c,mut effects) = step(record(),&h,None,0);
+    for (i,id,text) in [(0,"r","original"),(1,"r1","second"),(2,"r2","third")] {
+        assert!(matches!(&effects[..],[Effect::AskSummarizer{result_id,..}] if result_id==id));
+        let pending = c.runtime.pending.clone();
+        (c,effects)=step(c,&h,None,1+i*10);
+        assert!(effects.is_empty());
+        assert_eq!(c.runtime.pending,pending);
+        let summary=reply(&c,"goal");
+        (c,effects)=step(c,&h,summary,2+i*10);
+        assert!(matches!(&effects[..],[Effect::AskLeader{prompt,..}] if prompt.contains(text) && prompt.contains("hint")));
+        let body=match i {0=>FIX,1=>r#"{"verdict":"continue","next_prompt":"again","reason":null}"#,_=>DONE};
+        let verdict=reply(&c,body);
+        (c,effects)=step(c,&h,verdict.clone(),3+i*10);
+        if i==2 {break;}
+        let key=autopilot_loop::delivery_key(&c.active.as_ref().unwrap().start.manual_key,id);
+        assert!(matches!(&effects[..],[Effect::SendCorrection{delivery_key,..}] if delivery_key==&key));
+        let pending=c.runtime.pending.clone();
+        (c,effects)=step(c,&h,verdict,4+i*10);
+        assert!(effects.is_empty());
+        assert_eq!(pending,c.runtime.pending);
+        let uid=format!("u{i}");
+        let receipt=reply(&c,&uid);
+        h.push(msg(&uid,if i==0 {"fix"} else {"again"}));
+        h.push(msg(if i==0 {"r1"} else {"r2"},if i==0 {"second"} else {"third"}));
+        (c,effects)=step(c,&h,receipt,5+i*10);
+        assert_eq!(c.runtime.run.as_ref().unwrap().state.correction_count,i as usize+1);
+    }
+    assert!(matches!(&effects[..],[Effect::StopRun{reason,..}] if reason=="done"));
+    assert!(c.active.is_none() && c.roles.is_none());
 }
 
 #[test]
-fn autopilot_tick_blocked_human_and_rate_limit() {
-    let (run, effects) = tick(record(), Input::StartBlocked("missing".into()), 0);
-    assert_eq!(effects, vec![Effect::NotifyPaused("missing".into())]);
-    let (run, effects) = tick(run, Input::HumanInput("human".into()), 1000);
-    assert!(effects.is_empty());
-    assert!(matches!(run.state.phase, Phase::Waiting));
-    let (run, effects) = tick(run, Input::RateLimited { base_ms: 1000, cap_ms: 4000, jitter_ms: 0 }, 1000);
-    assert_eq!(effects, vec![Effect::Backoff { until: 2000 }]);
-    let (run, effects) = tick(run, Input::Result { id: "r".into(), fingerprint: "answer".into() }, 1999);
-    assert_eq!(effects, vec![Effect::Backoff { until: 2000 }]);
-    let (_, effects) = tick(run, Input::Result { id: "r".into(), fingerprint: "answer".into() }, 2000);
-    assert_eq!(effects, vec![Effect::AskSummarizer { result_id: "r".into() }]);
+fn autopilot_tick_pause_deadline_and_manual_resume() {
+    for (now,expired) in [(86_399_999,false),(86_400_000,true)] {
+        let mut h=history();
+        let (c,_)=step(record(),&h,None,0);
+        let (c,_)=step(c.clone(),&h,reply(&c,"goal"),0);
+        let (c,e)=step(c.clone(),&h,reply(&c,BLOCK),0);
+        assert!(matches!(&e[..],[Effect::NotifyPaused(_),Effect::CallbackClaude{..}]));
+        h.push(msg("own","notice"));
+        h.push(msg("reply2","ignore"));
+        let (c,e)=step(c.clone(),&h,reply(&c,"own"),10);
+        assert!(e.is_empty());
+        assert_eq!(c.runtime.pending.len(),1);
+        h.extend([msg("h1","one"),msg("h2","two"),msg("r2","new")]);
+        let (c,e)=step(c,&h,None,now);
+        if expired {assert!(matches!(&e[..],[Effect::StopRun{reason,..}] if reason=="pause expired"));}
+        else {assert!(matches!(&e[..],[Effect::AskSummarizer{result_id,..}] if result_id=="r2"));assert_eq!(c.runtime.run.unwrap().human,["one","two"]);}
+    }
 }
 
 #[test]
-fn autopilot_tick_duplicate_correction_is_not_sent() {
-    let (run, _) = tick(record(), Input::Result { id: "r".into(), fingerprint: "answer".into() }, 0);
-    let (run, _) = tick(run, Input::SummaryReady { result_id: "r".into() }, 0);
-    let verdict = Input::Verdict { result_id: "r".into(), verdict: Verdict::Continue("fix".into()) };
-    let (run, effects) = tick(run, verdict.clone(), 0);
-    assert_eq!(effects, vec![Effect::SendCorrection { text: "fix".into(), delivery_key: autopilot_loop::delivery_key("run", "r") }]);
-    let (_, effects) = tick(run, verdict, 0);
-    assert!(effects.is_empty());
+fn autopilot_tick_off_cancels_b_and_fences_old_verdict() {
+    for second in [false,true] {
+        let mut h=history();
+        let (c,_)=step(record(),&h,None,0);
+        let (c,_)=step(c.clone(),&h,reply(&c,"goal"),1);
+        h.extend([msg("off","/autopilot off"),msg("b","/autopilot")]);
+        if second {h.push(msg("off2","/autopilot off"));}
+        let (c,e)=step(c.clone(),&h,reply(&c,FIX),2);
+        assert!(matches!(&e[..],[Effect::StopRun{run_key,..}] if run_key==&super::super::manual_key("p","c","a")));
+        assert_eq!(c.queue.len(),usize::from(!second));
+        let (c,_)=step(c.clone(),&h,reply(&c,"ok"),3);
+        assert_eq!(c.active.map(|a|a.start.command_id),(!second).then(||"b".into()));
+    }
 }
 
 #[test]
-fn autopilot_tick_off_precedes_backoff_and_expiration() {
-    let (run, _) = tick(record(), Input::RateLimited { base_ms: 9999, cap_ms: 9999, jitter_ms: 0 }, 0);
-    let (_, effects) = tick(run, Input::Off, 1);
-    assert!(matches!(effects.as_slice(), [Effect::StopRun { .. }]));
-    let (run, _) = tick(record(), Input::StartBlocked("missing".into()), 0);
-    let (_, effects) = tick(run, Input::Idle, 86_400_000);
-    assert!(matches!(effects.as_slice(), [Effect::StopRun { .. }]));
+fn autopilot_tick_rate_limited() {
+    let h=history();
+    let (c,_)=step(record(),&h,None,0);
+    let (mut c,e)=tick(c,Observation::RateLimited{base_ms:1000,cap_ms:2000,jitter_ms:0},10);
+    assert_eq!(e,[Effect::Backoff{until:1010}]);
+    for now in [11,1009,1010] {
+        let (next,e)=step(c.clone(),&h,reply(&c,"goal"),now);
+        if now<1010 {assert!(e.is_empty());assert_eq!(next.runtime.pending,c.runtime.pending);}
+        else {assert!(matches!(e.as_slice(),[Effect::AskLeader{..}]));}
+        c=next;
+    }
 }
 
 #[test]
-fn autopilot_snapshot_record_delivers_off_without_tab() {
-    let start = super::super::Start { command_id: "a".into(), manual_key: "run".into(), hint: None, preceding: vec![], previous_answer: None, blocked_reason: None };
-    let mut chat = super::super::ChatRecord::new("p", "c");
-    chat.active = Some(super::super::Active { start, off_requested: true, run_id: None });
-    let record = TickRecord { chat, run: Some(record()), own_ids: Default::default(), callback_claude: false };
-    let (record, effects) = tick_snapshot(record, None, 1000);
-    assert!(matches!(effects.as_slice(), [Effect::StopRun { .. }]));
-    assert!(matches!(record.run.unwrap().state.phase, Phase::Stopped { .. }));
+fn autopilot_tick_missing_answer_and_role_conflicts() {
+    let h=&history()[1..];
+    let (_,e)=step(record(),h,None,0);
+    assert!(matches!(&e[..],[Effect::NotifyPaused(reason),..] if reason==MISSING_ANSWER));
+    for (s,l,other,ok) in [("s","s","w",false),("p/c","l","w",false),("s","p/c","w",false),("s","l","s",false),("s","l","l",false),("s","l","p/c",false),("s","l","w",true)] {
+        let candidate=Reservation{summarizer:s.into(),leader:l.into(),..roles()};
+        let other=Reservation{worker:other.into(),..roles()};
+        let snapshot=ConversationSnapshot{messages:history(),omitted:Some(false),contiguous_tail_start:None};
+        let (c,e)=tick(record(),Observation::View{snapshot:&snapshot,status:Status::Ended,roles:&candidate,others:&[other],callback:None,receipt:None},0);
+        assert_eq!(c.roles.is_some(),ok);
+        assert_eq!(!e.is_empty(),ok);
+        assert_eq!(c.queue.len(),usize::from(!ok));
+    }
 }
