@@ -562,36 +562,7 @@ impl WorkflowRepository {
     fn read_with_format(path: &Path) -> io::Result<(WorkflowFile, bool)> {
         match fs::read(path) {
             Ok(bytes) => {
-                let (mut file, legacy) = match serde_json::from_slice(&bytes).map_err(invalid_data)? {
-                    StoredWorkflows::Current(envelope) => (envelope.herder_workflows_v2, false),
-                    StoredWorkflows::Legacy(file) => (file, true),
-                    StoredWorkflows::LegacyTypeScript(rows) => {
-                        let workflows = rows
-                            .into_iter()
-                            .map(|row| {
-                                let updated_at_ms = chrono::DateTime::parse_from_rfc3339(&row.updated_at)
-                                    .map_err(invalid_data)?
-                                    .timestamp_millis();
-                                Ok(WorkflowDefinition {
-                                    name: row.name,
-                                    source: row.source,
-                                    triggers: None,
-                                    revision: 1,
-                                    updated_at_ms: u64::try_from(updated_at_ms).map_err(invalid_data)?,
-                                    builtin: false,
-                                })
-                            })
-                            .collect::<io::Result<_>>()?;
-                        (WorkflowFile { workflows, ..WorkflowFile::default() }, true)
-                    }
-                };
-                for workflow in &mut file.workflows {
-                    workflow.revision = workflow.revision.max(1);
-                    if workflow.triggers.is_none() {
-                        workflow.triggers = workflow_triggers_from_source(&workflow.source);
-                    }
-                }
-                Ok((file, legacy))
+                definition::file_format::decode(&bytes)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((WorkflowFile::default(), false)),
             Err(error) => Err(error),
