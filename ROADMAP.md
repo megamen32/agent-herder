@@ -1,6 +1,7 @@
 # Roadmap
 
 - [ ] Stall watchdog: connect the pure decision policy to durable automation/waits and per-session snapshots and retry history; use strictly cache-only ChatGPT reads (including account checks); add 429 backoff, configurable intervals and strategies, fresh-chat context, human escalation, and idempotent stop/continue with a fenced admission that cannot clear a human stop. Verify concurrent stops, uncertain effects and real isolated adapter flow before enabling or merging.
+- [ ] Stall watchdog follow-up: other harnesses must default to unsupported/Noop until they have individually verified passive observations and fenced interruption. For fresh-chat recovery, atomically bind the new chat and its first prompt to the original session's human-stop scope; ordinary `session_create` currently checks only the global stop and treats the parent as attribution, not a fence. Account for legacy question/stop stores before enabling automatic effects.
 
 - [ ] ChatGPT Maha: guard against new adapter JavaScript files in CI; keep rendered receipt policy in Rust and browser expressions limited to DOM I/O (#416).
 
