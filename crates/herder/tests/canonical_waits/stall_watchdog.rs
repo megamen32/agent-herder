@@ -15,8 +15,24 @@ impl BrowserInputInterrupt for Browser {
     }
 }
 
-#[tokio::test]
-async fn watchdog_tick_restarts_three_times_then_asks_once() {
+struct StopBeforeDelivery {
+    owner: Arc<Owner>,
+    inner: Arc<dyn ApplicationPort>,
+    stopped: AtomicBool,
+}
+impl ApplicationPort for StopBeforeDelivery {
+    fn call<'a>(
+        &'a self,
+        id: &'a ConnectionIdentity,
+        req: catalog::Request,
+    ) -> herder::mcp::transport::ApplicationFuture<'a> {
+        self.owner.stop_and_release();
+        self.stopped.store(true, Ordering::SeqCst);
+        self.inner.call(id, req)
+    }
+}
+
+async fn run_ticks(stop_after_ack: bool) {
     let mut o = Owner::new("stall");
     o.source = Arc::new(DependencySource::new(
         o.store.authority(),
@@ -39,6 +55,7 @@ async fn watchdog_tick_restarts_three_times_then_asks_once() {
     .with_delivery_mode(SendMode::Start)
     .unwrap()
     .with_policy(o.policy.clone());
+    let initial = Arc::new(initial);
     let result = initial
         .call(
             &identity(),
@@ -55,15 +72,34 @@ async fn watchdog_tick_restarts_three_times_then_asks_once() {
         )
         .await;
     assert_eq!(o.native.submits.load(Ordering::SeqCst), 1, "{result:?}");
+    let o = Arc::new(o);
+    let boundary = Arc::new(StopBeforeDelivery {
+        owner: o.clone(),
+        inner: initial.clone(),
+        stopped: AtomicBool::new(false),
+    });
     let browser = Arc::new(Browser(AtomicUsize::new(0)));
     let tick = || {
-        Arc::try_unwrap(o.app(registry(&[&o])))
-            .ok()
-            .unwrap()
-            .with_stall_watchdog(
-                browser.clone(),
-                Some(r#"[{"session_ref":"session-stall"}]"#),
-            )
+        let deliver: Arc<dyn ApplicationPort> = if stop_after_ack {
+            boundary.clone()
+        } else {
+            initial.clone()
+        };
+        WaitAutomationApplication::new(
+            o.source.clone(),
+            registry(&[&o]),
+            deliver,
+            catalog::DeliveryMode::Start,
+            Arc::new(ScopedReceiptReconciler::new(
+                o.store.authority(),
+                o.native.clone(),
+            )),
+            o.policy.clone(),
+        )
+        .with_stall_watchdog(
+            browser.clone(),
+            Some(r#"[{"session_ref":"session-stall"}]"#),
+        )
     };
     tick().tick(&identity()).await;
     tick().tick(&identity()).await;
@@ -72,6 +108,11 @@ async fn watchdog_tick_restarts_three_times_then_asks_once() {
         o.store.change("UPDATE settings SET value_json=json_set(value_json,'$.due',0,'$.at',1,'$.last_restart',1) WHERE setting_key='session-stall' AND scope LIKE '%\"stall\"%'");
         tick().tick(&identity()).await;
         assert_eq!(browser.0.load(Ordering::SeqCst), n);
+        if stop_after_ack {
+            assert!(boundary.stopped.load(Ordering::SeqCst));
+            assert_eq!(o.native.submits.load(Ordering::SeqCst), 1);
+            return;
+        }
         assert_eq!(o.native.submits.load(Ordering::SeqCst), n + 1);
     }
     let c = Connection::open(o.store.db.with_extension("human-requests.sqlite")).unwrap();
@@ -81,4 +122,14 @@ async fn watchdog_tick_restarts_three_times_then_asks_once() {
             .unwrap(),
         1
     );
+}
+
+#[tokio::test]
+async fn watchdog_tick_restarts_three_times_then_asks_once() {
+    run_ticks(false).await;
+}
+
+#[tokio::test]
+async fn watchdog_stop_epoch_after_ack_prevents_native_submit() {
+    run_ticks(true).await;
 }

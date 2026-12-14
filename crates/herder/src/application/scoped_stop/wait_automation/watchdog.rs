@@ -33,6 +33,20 @@ struct State {
     due: u64,
     pending: Option<String>,
 }
+fn undelivered_ack(writer: &Writer, principal: &str, session: &str, key: &str) -> Result<bool> {
+    let c = writer.connection();
+    let attempted:bool=c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM intents WHERE principal=?1 AND target=?2 AND request_key=?3)",
+        rusqlite::params![principal,session,key],|r|r.get(0)
+    ).map_err(|_|"store_unavailable")?;
+    if attempted {
+        return Ok(false);
+    }
+    crate::application::scoped_stop::mcp_stop::stall::cancelled(c, principal, session, key)
+        .map(|blocked| !blocked)
+        .map_err(|_| "store_unavailable")
+}
+
 fn runtime(action: Action) -> Action {
     match action {
         Action::StartFreshChat => Action::Escalate,
@@ -250,38 +264,37 @@ impl WaitAutomationApplication {
             };
             // A crash after the interrupt ACK may leave an idle page and no delivery intent.
             // Resume only that exact handoff; never infer an ACK from idle alone.
-            if value["status"]=="idle" && let Some(key)=s.pending.as_ref()
-                && input.1!=*key && writer.connection().query_row(
-                    "SELECT EXISTS(SELECT 1 FROM humanstop_interrupts WHERE intent_id=?1 AND state='acknowledged')
-                     AND NOT EXISTS(SELECT 1 FROM intents WHERE principal=?2 AND target=?3 AND request_key=?4)",
-                    rusqlite::params![input.0,principal,session.0,key],|r|r.get::<_,bool>(0)
-                ).map_err(|_|"store_unavailable")? && !crate::application::scoped_stop::mcp_stop::stall::cancelled(writer.connection(),principal,&session.0,key).map_err(|_|"store_unavailable")? {
-                s.due=now.saturating_add(interval);
-                save(&writer,&s)?;
+            if value["status"] == "idle"
+                && let Some(key) = s.pending.as_ref()
+                && input.1 != *key
+                && undelivered_ack(&writer, principal, &session.0, key)?
+            {
+                s.due = now.saturating_add(interval);
+                save(&writer, &s)?;
                 key.clone()
             } else {
-            let (mut next, action) = advance(s, now, text, interval, cooldown);
-            let key = format!(
-                "stall-continue:{}",
-                hex(&Sha256::digest(
-                    json!([scope, session.0, input.0, next.generation]).to_string()
-                ))
-            );
-            match action {
-                Action::Escalate => {
-                    questions.create(&human,&key,&Question{
+                let (mut next, action) = advance(s, now, text, interval, cooldown);
+                let key = format!(
+                    "stall-continue:{}",
+                    hex(&Sha256::digest(
+                        json!([scope, session.0, input.0]).to_string()
+                    ))
+                );
+                match action {
+                    Action::Escalate => {
+                        questions.create(&human,&key,&Question{
                         kind:Default::default(),incident_ref:None,
                         question:"ChatGPT не продвигается после трёх попыток продолжения. Как поступить?".into()
                     })?;
-                    return save(&writer, &next);
+                        return save(&writer, &next);
+                    }
+                    Action::StopAndContinue => {
+                        next.pending = Some(key.clone());
+                        save(&writer, &next)?;
+                        key
+                    }
+                    _ => return save(&writer, &next),
                 }
-                Action::StopAndContinue => {
-                    next.pending = Some(key.clone());
-                    save(&writer, &next)?;
-                    key
-                }
-                _ => return save(&writer, &next),
-            }
             }
         };
         self.require_automatic_continuation(&session.0).await?;

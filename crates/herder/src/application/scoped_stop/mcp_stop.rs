@@ -231,7 +231,7 @@ impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
 
 impl ScopedAuthority {
     /// Interrupt an exact automated delivery without creating or releasing a human hold.
-    pub(crate) fn watchdog_interrupt_browser(
+    pub(super) fn watchdog_interrupt_browser(
         &self,
         identity: &ConnectionIdentity,
         grants: &[Grant],
