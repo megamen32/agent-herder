@@ -1,17 +1,41 @@
 use super::*;
 use herder::application::scoped_stop::{InterruptAttempt, mcp_stop::BrowserInputInterrupt};
 
-struct Browser(AtomicUsize);
+#[derive(Clone, Copy, PartialEq)]
+enum Case {
+    Normal,
+    Stop,
+    NotSent,
+    Reject,
+    Stale,
+}
+struct Browser(AtomicUsize, Arc<Native>, Case);
 impl BrowserInputInterrupt for Browser {
+    fn watchdog_supported(&self) -> bool {
+        true
+    }
     fn watchdog_observe(&self, _: &SessionAddress) -> Option<Value> {
-        Some(serde_json::json!({"status":"running","assistant":"unchanged"}))
+        let input = format!(
+            "fixture-{}",
+            self.1.last_key.lock().unwrap().as_ref().unwrap()
+        );
+        let input = if self.2 == Case::Stale {
+            "earlier".to_string()
+        } else {
+            input
+        };
+        Some(serde_json::json!({"status":"running","assistant":"unchanged","input":input}))
     }
     fn input_message_id(&self, id: &str) -> Option<String> {
         Some(id.into())
     }
     fn interrupt_input(&self, _: &SessionAddress, _: &str) -> InterruptAttempt {
         self.0.fetch_add(1, Ordering::SeqCst);
-        InterruptAttempt::Interrupted
+        if self.2 == Case::NotSent {
+            InterruptAttempt::DefinitelyNotSent
+        } else {
+            InterruptAttempt::Interrupted
+        }
     }
 }
 
@@ -32,7 +56,8 @@ impl ApplicationPort for StopBeforeDelivery {
     }
 }
 
-async fn run_ticks(stop_after_ack: bool) {
+async fn run_ticks(case: Case) {
+    let stop_after_ack = case == Case::Stop;
     let mut o = Owner::new("stall");
     o.source = Arc::new(DependencySource::new(
         o.store.authority(),
@@ -78,7 +103,10 @@ async fn run_ticks(stop_after_ack: bool) {
         inner: initial.clone(),
         stopped: AtomicBool::new(false),
     });
-    let browser = Arc::new(Browser(AtomicUsize::new(0)));
+    o.native
+        .reject_submit
+        .store(case == Case::Reject, Ordering::SeqCst);
+    let browser = Arc::new(Browser(AtomicUsize::new(0), o.native.clone(), case));
     let tick = || {
         let deliver: Arc<dyn ApplicationPort> = if stop_after_ack {
             boundary.clone()
@@ -107,13 +135,23 @@ async fn run_ticks(stop_after_ack: bool) {
     for n in [1, 2, 3, 3, 3] {
         o.store.change("UPDATE settings SET value_json=json_set(value_json,'$.due',0,'$.at',1,'$.last_restart',1) WHERE setting_key='session-stall' AND scope LIKE '%\"stall\"%'");
         tick().tick(&identity()).await;
+        if case == Case::Stale {
+            assert_eq!(browser.0.load(Ordering::SeqCst), 0);
+            return;
+        }
         assert_eq!(browser.0.load(Ordering::SeqCst), n);
         if stop_after_ack {
             assert!(boundary.stopped.load(Ordering::SeqCst));
             assert_eq!(o.native.submits.load(Ordering::SeqCst), 1);
             return;
         }
-        assert_eq!(o.native.submits.load(Ordering::SeqCst), n + 1);
+        if case == Case::Reject {
+            break;
+        }
+        assert_eq!(
+            o.native.submits.load(Ordering::SeqCst),
+            if case == Case::NotSent { 1 } else { n + 1 }
+        );
     }
     let c = Connection::open(o.store.db.with_extension("human-requests.sqlite")).unwrap();
     assert_eq!(
@@ -126,10 +164,17 @@ async fn run_ticks(stop_after_ack: bool) {
 
 #[tokio::test]
 async fn watchdog_tick_restarts_three_times_then_asks_once() {
-    run_ticks(false).await;
+    run_ticks(Case::Normal).await;
 }
 
 #[tokio::test]
 async fn watchdog_stop_epoch_after_ack_prevents_native_submit() {
-    run_ticks(true).await;
+    run_ticks(Case::Stop).await;
+}
+
+#[tokio::test]
+async fn watchdog_proven_unsent_retries_and_rejected_delivery_escalates() {
+    for case in [Case::Stale, Case::NotSent, Case::Reject] {
+        run_ticks(case).await;
+    }
 }

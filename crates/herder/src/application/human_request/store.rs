@@ -6,6 +6,14 @@ use std::path::Path;
 pub struct Store(Connection);
 
 impl Store {
+    pub fn pending(&self, scope:&Scope)->Result<Record>{
+        let namespace=serde_json::to_string(scope).map_err(|_|"invalid_scope")?;
+        let id:String=self.0.query_row(
+            "SELECT id FROM requests WHERE scope=?1 AND receipt IS NULL AND NOT EXISTS
+             (SELECT 1 FROM request_waits WHERE request_id=id AND timed_out=1) ORDER BY rowid LIMIT 1",
+            [namespace],|r|r.get(0)).optional().map_err(|_|"store_unavailable")?.ok_or("request_not_found")?;
+        self.get(scope,&id)
+    }
     pub fn has_outstanding(&self, scope: &Scope) -> Result<bool> {
         self.0.query_row(
             "SELECT EXISTS(SELECT 1 FROM requests r WHERE json_extract(r.scope,'$.generation')=?1 AND json_extract(r.scope,'$.instance')=?2 AND json_extract(r.scope,'$.session_ref')=?3 AND json_extract(r.scope,'$.native_session_id')=?4 AND r.receipt IS NULL AND NOT EXISTS(SELECT 1 FROM request_waits w WHERE w.request_id=r.id AND w.timed_out=1))",
@@ -212,6 +220,8 @@ mod tests {
         };
         let store = Store::open(&path).unwrap();
         let id = store.create(&scope, "key", &question).unwrap().request_id;
+        assert_eq!(store.pending(&scope).unwrap().request_id,id);
+        assert!(store.pending(&Scope{principal:"other".into(),..scope.clone()}).is_err());
         assert_eq!(
             store.create(&scope, "key", &question).unwrap().request_id,
             id

@@ -336,7 +336,7 @@ impl ChatGptReader {
         id: &str,
         display_only: bool,
         cache_only: bool,
-    ) -> Result<(ConversationSnapshot, Option<String>), ChatGptReadError> {
+    ) -> Result<(ConversationSnapshot, Option<(String,String)>), ChatGptReadError> {
         super::native::check_id(id)?;
         let mut value = self
             .native(
@@ -353,8 +353,8 @@ impl ChatGptReader {
         let contiguous_tail_start = value["contiguous_tail_start"].as_str().map(str::to_owned);
         let messages = serde_json::from_value(value["messages"].take())
             .map_err(|_| ChatGptReadError::InvalidResponse)?;
-        let live = value["watchdog_assistant"]["text"].as_str().map(str::to_owned);
-        if cache_only && live.as_ref().is_none_or(|text| text.is_empty()) {
+        let live = value["watchdog_assistant"]["input"].as_str().zip(value["watchdog_assistant"]["text"].as_str()).map(|(input,text)|(input.to_owned(),text.to_owned()));
+        if cache_only && live.is_none() {
             return Err(ChatGptReadError::InvalidResponse);
         }
         Ok((ConversationSnapshot {
@@ -389,11 +389,11 @@ impl PassiveReader {
     pub async fn read_cached_activity(&mut self) -> Result<crate::adapters::browser::BrowserActivity, PassiveError> {
         self.reader.session_activity(&self.conversation).await.map_err(|error| classify_read_error(&error))
     }
-    pub async fn read_cached_conversation(&mut self) -> Result<(ConversationSnapshot, String), PassiveError> {
+    pub async fn read_cached_conversation(&mut self) -> Result<(String, String), PassiveError> {
         self.reader
             .snapshot_mode(&self.conversation, false, true)
             .await
-            .and_then(|(snapshot, live)| live.map(|text| (snapshot, text)).ok_or(ChatGptReadError::InvalidResponse))
+            .and_then(|(_, live)| live.ok_or(ChatGptReadError::InvalidResponse))
             .map_err(|error| classify_read_error(&error))
     }
     pub async fn read_conversation(&mut self) -> Result<ConversationSnapshot, PassiveError> {

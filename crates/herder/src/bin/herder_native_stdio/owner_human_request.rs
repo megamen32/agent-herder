@@ -92,7 +92,9 @@ async fn handle(
             ..
         } => {
             // Serialize question creation with automated interrupts of this owner.
-            let (_gate, _writer) = authority.lock_bounded(std::time::Duration::from_secs(5))
+            let authority=authority.clone();
+            let (_gate, _writer) = tokio::task::spawn_blocking(move ||authority.lock_bounded(std::time::Duration::from_secs(5)))
+                .await.map_err(|_|"scope_unavailable")?
                 .map_err(|_| "scope_unavailable")?;
             let record = store.create(
                 &scope,
@@ -110,7 +112,7 @@ async fn handle(
             include_answer,
             ..
         } => {
-            let record = store.get(&scope, &request_id)?;
+            let record = if request_id=="pending" {store.pending(&scope)?} else {store.get(&scope, &request_id)?};
             let include = include_answer.unwrap_or(false);
             let mut result = view(record.clone(), include);
             if include {

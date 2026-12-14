@@ -57,13 +57,15 @@ test('passive snapshots and sidebar work offline, reject stale or unrelated data
   let calls = 0;
   const context = vm.createContext({crypto:webcrypto,TextEncoder,performance, setTimeout,clearTimeout,
     location:{origin:'https://chatgpt.com',pathname:'/c/abc',href:'https://chatgpt.com/c/abc'},
-    document:{documentElement:{dataset},querySelector:()=>({__reactFiberTest:{memoizedProps:{client}}}),querySelectorAll:()=>[{getAttribute:()=> 'live',innerText:'streamed answer'}]},
+    document:{documentElement:{dataset},querySelector:()=>({__reactFiberTest:{memoizedProps:{client}}}),querySelectorAll:()=>[user,answer]},
     window:{__reactRouterDataRouter:{state:{loaderData:{root:{sidebarHistory}}}}},
     fetch:()=>{calls++;throw Error('offline')}});
   const load = async file => vm.runInContext(`(${await readFile(new URL(file,import.meta.url),'utf8')})`, context);
   const native = await load('native.js'), read = await load('read.js');
   const run = (op,id='abc')=>native(read,{op,id,limit:10,gateDenied:true,cachePolicy:{maxAge:30000,reuse:15000,sidebar:true},scope:createHash('sha256').update('fixture').digest('hex')});
   assert.equal((await run('read')).value?.messages[0]?.id,'m');
+  const node = (role,id,innerText) => ({getAttribute:key=>key==='data-message-id'?id:role,innerText});
+  const user=node('user','m','hello'), answer=node('assistant','live','streamed answer');
   const watchdogRead = () => native(read,{op:'read',id:'abc',watchdogCacheOnly:true,gateDenied:true,cachePolicy:{maxAge:30000,reuse:15000,localOnly:true,mounted:true,sidebar:false},scope:createHash('sha256').update('fixture').digest('hex')});
   assert.equal((await watchdogRead()).value?.messages[0]?.id,'m');
   assert.equal((await watchdogRead()).value?.watchdog_assistant?.text,'streamed answer');
@@ -72,6 +74,10 @@ test('passive snapshots and sidebar work offline, reject stale or unrelated data
   state.dataUpdatedAt -= 120000;
   assert.equal((await run('read')).error,'cache_miss');
   assert.equal((await watchdogRead()).value?.messages[0]?.id,'m');
+  context.document.querySelectorAll = () => [answer,user];
+  assert.deepEqual(JSON.parse(JSON.stringify((await watchdogRead()).value.watchdog_assistant)),{input:'m',text:''});
+  context.document.querySelectorAll = () => [node('user','other','later'),answer];
+  assert.equal((await watchdogRead()).error,'cache_miss');
   context.document.querySelectorAll = () => [];
   assert.equal((await watchdogRead()).error,'cache_miss');
   dataset.themeAccountId = 'other';

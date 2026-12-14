@@ -819,7 +819,7 @@ pub const FLAT: &[Flat] = &[
         name: "human_request_get",
         tool: "human_request",
         action: Some("get"),
-        description: "Read a durable human request and optional answer.",
+        description: "Read a durable human request and optional answer. Use request_id=pending to discover the oldest outstanding request and its exact ID for this session.",
         read_only: true,
     },
     Flat {

@@ -1,6 +1,7 @@
 use super::*;
 use crate::application::{
     human_request::{Question, Scope, Store},
+    reconcile::{ReceiptBinding, StoredReceipt, load_native_receipt},
     scoped_stop::{
         InterruptDisposition,
         mcp_stop::{BrowserInputInterrupt, latest_input},
@@ -32,6 +33,28 @@ struct State {
     failures: u32,
     due: u64,
     pending: Option<String>,
+    #[serde(default)]
+    interrupted_sample: bool,
+}
+fn ask(questions: &Store, human: &Scope, key: &str, question: &str) -> Result<()> {
+    let record = questions.create(
+        human,
+        key,
+        &Question {
+            kind: Default::default(),
+            incident_ref: None,
+            question: question.into(),
+        },
+    )?;
+    eprintln!(
+        "ChatGPT stall watchdog: human_request_get session_ref={} request_id={}",
+        human.session_ref, record.request_id
+    );
+    Ok(())
+}
+
+fn rejected(writer: &Writer, principal: &str, session: &str, key: &str) -> Result<bool> {
+    writer.connection().query_row("SELECT EXISTS(SELECT 1 FROM intents WHERE principal=?1 AND target=?2 AND request_key=?3 AND state='rejected')",rusqlite::params![principal,session,key],|r|r.get(0)).map_err(|_|"store_unavailable")
 }
 fn undelivered_ack(writer: &Writer, principal: &str, session: &str, key: &str) -> Result<bool> {
     let c = writer.connection();
@@ -60,9 +83,7 @@ fn advance(
     interval: u64,
     cooldown: u64,
 ) -> (State, Action) {
-    let hash = text
-        .filter(|t| !t.trim().is_empty())
-        .map(|t| hex(&Sha256::digest(t.as_bytes())));
+    let hash = text.map(|t| hex(&Sha256::digest(t.as_bytes())));
     let snapshot = |message, at| Snapshot {
         message,
         at,
@@ -71,7 +92,10 @@ fn advance(
         human_stop: false,
     };
     let action = runtime(decide(
-        s.hash.as_deref().map(|h| snapshot(Some(h), s.at)),
+        s.hash
+            .as_deref()
+            .filter(|_| !s.interrupted_sample)
+            .map(|h| snapshot(Some(h), s.at)),
         snapshot(hash.as_deref(), now),
         now,
         Config {
@@ -86,18 +110,21 @@ fn advance(
             escalated: s.escalated,
         },
     ));
-    if s.hash != hash {
+    s.interrupted_sample = false;
+    if s.hash != hash && hash.is_some() {
         s.attempts = 0;
         s.escalated = false;
     }
     if action == Action::StopAndContinue {
-        s.attempts += 1;
         s.last_restart = Some(now);
     }
     if action == Action::Escalate {
         s.escalated = true;
     }
-    if action != Action::Noop || hash.is_none() {
+    if hash.is_none() {
+        s.interrupted_sample = true;
+    }
+    if action != Action::Noop {
         s.at = now;
         s.hash = hash;
     }
@@ -123,8 +150,17 @@ impl WaitAutomationApplication {
     ) -> Self {
         if self.source.harness() == "chatgpt"
             && let Some(raw) = raw
-            && let Ok(targets) = serde_json::from_str::<Vec<Target>>(raw)
         {
+            if !control.watchdog_supported() {
+                eprintln!(
+                    "ChatGPT stall watchdog disabled: transport needs watchdogObserve and cancelTurn"
+                );
+                return self;
+            }
+            let Ok(targets) = serde_json::from_str::<Vec<Target>>(raw) else {
+                eprintln!("Invalid AGENT_HERDER_STALL_WATCHDOG targets");
+                return self;
+            };
             self.watchdog = Some(Watchdog { control, targets });
         }
         self
@@ -212,8 +248,7 @@ impl WaitAutomationApplication {
                 )?
                 .is_empty()
             {
-                s.hash = None;
-                s.pending = None;
+                s.interrupted_sample = true;
                 s.due = now.saturating_add(interval);
                 return save(&writer, &s);
             }
@@ -231,6 +266,9 @@ impl WaitAutomationApplication {
             || (s.input != input.0 && s.pending.as_ref() != Some(&input.1))
         {
             s = State::default();
+        } else if s.input != input.0 && s.pending.as_ref() == Some(&input.1) {
+            s.attempts = s.attempts.saturating_add(1);
+            s.pending = None;
         }
         s.generation = generation;
         s.input = input.0.clone();
@@ -246,15 +284,79 @@ impl WaitAutomationApplication {
                 .as_ref()
                 != Some(&input)
                 || questions.has_outstanding(&human)?
+                || !Self::blocking_rules_locked(
+                    &writer,
+                    principal,
+                    &session.0,
+                    &self.source.instance,
+                )?
+                .is_empty()
             {
                 return Ok(());
             }
-            let Some(value) =
-                observation.filter(|v| matches!(v["status"].as_str(), Some("running" | "idle")))
-            else {
+            if let Some(pending) = s.pending.as_deref() {
+                let outcome:Option<String>=writer.connection().query_row(
+                    "SELECT json_extract(value_json,'$.state') FROM settings WHERE scope='stall:interrupt'
+                     AND setting_key=?1 AND json_extract(value_json,'$.intent')=?2",
+                    rusqlite::params![pending,input.0],|r|r.get(0)).optional().map_err(|_|"store_unavailable")?;
+                match outcome.as_deref() {
+                    Some("not_sent") => {
+                        s.attempts = s.attempts.saturating_add(1);
+                        s.pending = None;
+                    }
+                    Some("dispatching" | "unknown") => {
+                        if !s.escalated {
+                            ask(
+                                &questions,
+                                &human,
+                                pending,
+                                "Не удалось подтвердить остановку ChatGPT. Как продолжить работу?",
+                            )?;
+                        }
+                        s.escalated = true;
+                        s.due = now.saturating_add(interval);
+                        return save(&writer, &s);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(pending) = s.pending.as_deref()
+                && rejected(&writer, principal, &session.0, pending)?
+            {
+                if !s.escalated {
+                    ask(
+                        &questions,
+                        &human,
+                        pending,
+                        "ChatGPT остановлен, но продолжение отклонено. Как продолжить работу?",
+                    )?;
+                }
+                s.escalated = true;
+                s.due = now.saturating_add(interval);
+                return save(&writer, &s);
+            }
+            let observed_address = proof.owner.address();
+            let binding = ReceiptBinding {
+                intent_id: &input.0,
+                principal,
+                target_ref: &session.0,
+                request_key: &input.1,
+                address: &observed_address,
+            };
+            let stored = load_native_receipt(writer.connection(), &binding)
+                .map_err(|_| "store_unavailable")?;
+            let expected = match stored {
+                StoredReceipt::Found(r) => w.control.input_message_id(&r.native_id),
+                _ => None,
+            };
+            let Some(value) = observation.filter(|v| {
+                expected.is_some()
+                    && v["input"].as_str() == expected.as_deref()
+                    && matches!(v["status"].as_str(), Some("running" | "idle"))
+            }) else {
                 s.failures = (s.failures + 1).min(10);
                 s.due = now.saturating_add(interval.saturating_mul(1 << s.failures));
-                s.hash = None;
+                s.interrupted_sample = true;
                 return save(&writer, &s);
             };
             let text = if value["status"] == "running" {
@@ -277,15 +379,17 @@ impl WaitAutomationApplication {
                 let key = format!(
                     "stall-continue:{}",
                     hex(&Sha256::digest(
-                        json!([scope, session.0, input.0]).to_string()
+                        json!([scope, session.0, input.0, next.attempts]).to_string()
                     ))
                 );
                 match action {
                     Action::Escalate => {
-                        questions.create(&human,&key,&Question{
-                        kind:Default::default(),incident_ref:None,
-                        question:"ChatGPT не продвигается после трёх попыток продолжения. Как поступить?".into()
-                    })?;
+                        ask(
+                            &questions,
+                            &human,
+                            &key,
+                            "ChatGPT не продвигается после трёх попыток продолжения. Как поступить?",
+                        )?;
                         return save(&writer, &next);
                     }
                     Action::StopAndContinue => {
@@ -303,6 +407,7 @@ impl WaitAutomationApplication {
         let control = w.control.clone();
         let identity = id.clone();
         let stop_key = key.clone();
+        let delivery_proof = proof.clone();
         let result = tokio::task::spawn_blocking(move || {
             authority.watchdog_interrupt_browser(
                 &identity,
@@ -319,7 +424,8 @@ impl WaitAutomationApplication {
         .await
         .map_err(|_| "interrupt_failed")?;
         if matches!(result, Ok(InterruptDisposition::InterruptAcknowledged)) {
-            self.deliver
+            let response = self
+                .deliver
                 .call(
                     id,
                     catalog::Request::Deliver(catalog::Deliver::Session {
@@ -328,12 +434,26 @@ impl WaitAutomationApplication {
                         session_ref: target.session_ref.clone(),
                         message: "продолжи".into(),
                         mode: self.delivery_mode.clone(),
-                        request_key: key,
+                        request_key: key.clone(),
                         sender: None,
                         expected_turn: None,
                     }),
                 )
                 .await;
+            let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
+            self.source.validate_locked(&delivery_proof, &writer)?;
+            if rejected(&writer, principal, &target.session_ref, &key)?
+                && !questions.has_outstanding(&human)?
+            {
+                ask(
+                    &questions,
+                    &human,
+                    &key,
+                    "ChatGPT остановлен, но продолжение отклонено. Как продолжить работу?",
+                )?;
+            } else if response.is_none_or(|r| r.is_error == Some(true)) {
+                return Err("continuation_not_confirmed");
+            }
         }
         Ok(())
     }
@@ -357,7 +477,20 @@ fn watchdog_debounces_escalates_once_and_resets_on_progress() {
         let (next, actual) = advance(state, now, Some(text), 10, 20);
         assert_eq!(actual, action, "at {now}");
         state = next;
+        if actual == Action::StopAndContinue {
+            state.attempts += 1;
+        }
     }
     assert_eq!(state.attempts, 1);
     assert_eq!(runtime(Action::StartFreshChat), Action::Escalate);
+}
+
+#[test]
+fn watchdog_missing_sample_requires_new_baseline_without_resetting_attempts() {
+    let (mut state, _) = advance(State::default(), 1, Some(""), 10, 10);
+    state.attempts = 3;
+    state.interrupted_sample = true;
+    let (state, action) = advance(state, 11, Some(""), 10, 10);
+    assert_eq!(action, Action::TakeSnapshot);
+    assert_eq!(advance(state, 21, Some(""), 10, 10).1, Action::Escalate);
 }

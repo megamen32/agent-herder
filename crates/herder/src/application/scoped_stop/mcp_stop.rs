@@ -297,6 +297,15 @@ impl ScopedAuthority {
             instance: instance.clone(),
             native_session_id,
         };
+        if self
+            .migration_for_address(&tx, &address, request_key)?
+            .blocked
+            || self
+                .migration_for_address(&tx, &address, expected_delivery_key)?
+                .blocked
+        {
+            return Err(GateError::Unavailable);
+        }
         let binding = crate::application::reconcile::ReceiptBinding {
             intent_id: "watchdog",
             principal: &principal.id.0,
@@ -339,6 +348,7 @@ impl ScopedAuthority {
             request_key,
             now,
             Some(expected_delivery_key),
+            false,
         )?;
         stall::pin(&tx, &binding, &generation, request_key, now)?;
         tx.commit().map_err(|_| GateError::Store)?;
@@ -405,6 +415,7 @@ impl ScopedAuthority {
                 request_key,
                 now,
                 expected_delivery_key,
+                true,
             )?;
             // Commit both the hold and the interrupt fence before the one AHAP call.
             // The pinned gate stays held across native I/O and its durable outcome.

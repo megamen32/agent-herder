@@ -11,6 +11,9 @@ use serde_json::json;
 
 /// An instance-bound browser port. The receipt codec belongs to the adapter.
 pub trait BrowserInputInterrupt: Send + Sync {
+    fn watchdog_supported(&self) -> bool {
+        false
+    }
     fn watchdog_observe(&self, _address: &SessionAddress) -> Option<serde_json::Value> {
         None
     }
@@ -22,6 +25,7 @@ pub trait BrowserInputInterrupt: Send + Sync {
 pub(super) enum BrowserStop {
     Recorded(InterruptDisposition),
     Reserved { intent: String, input: String },
+    Automatic { key: String, input: String },
 }
 
 /// Called inside the hold transaction under the pinned handoff gate.
@@ -35,6 +39,7 @@ pub(super) fn reserve(
     stop_key: &str,
     now: &str,
     expected_delivery_key: Option<&str>,
+    manual: bool,
 ) -> Result<BrowserStop, GateError> {
     use BrowserStop::Recorded;
     use InterruptDisposition::*;
@@ -124,6 +129,9 @@ pub(super) fn reserve(
         .optional()
         .map_err(|_| GateError::Store)?;
     if let Some((previous_session, previous_input, state)) = previous {
+        if !manual {
+            return Ok(Recorded(InterruptUnknown));
+        }
         return Ok(Recorded(match state.as_str() {
             "acknowledged" if previous_session == session && previous_input == input => {
                 InterruptAcknowledged
@@ -133,6 +141,30 @@ pub(super) fn reserve(
             }
             _ => InterruptUnknown,
         }));
+    }
+    // Manual evidence is immutable. Automatic attempts must leave a proven
+    // no-effect input available to the human, but never replay an unknown ACK.
+    let prior:Option<(String,String)>=tx.query_row(
+        "SELECT setting_key,json_extract(value_json,'$.state') FROM settings
+         WHERE scope='stall:interrupt' AND (json_extract(value_json,'$.intent')=?1 OR
+         (json_extract(value_json,'$.session')=?2 AND json_extract(value_json,'$.input')=?3))
+         AND (json_extract(value_json,'$.state')!='not_sent' OR (setting_key=?4 AND NOT ?5)) LIMIT 1",
+        params![intent,session,input,stop_key,manual],|r|Ok((r.get(0)?,r.get(1)?))
+    ).optional().map_err(|_|GateError::Store)?;
+    if let Some((key, state)) = prior {
+        return Ok(Recorded(match state.as_str() {
+            "acknowledged" if manual || key == stop_key => InterruptAcknowledged,
+            "not_sent" => InterruptNotSent,
+            _ => InterruptUnknown,
+        }));
+    }
+    if !manual {
+        let record = json!({"intent":intent,"session":session,"input":input,"state":"dispatching"});
+        tx.execute("INSERT INTO settings(scope,setting_key,value_json,revision,updated_at) VALUES('stall:interrupt',?1,?2,1,?3)",params![stop_key,record.to_string(),now]).map_err(|_|GateError::Store)?;
+        return Ok(BrowserStop::Automatic {
+            key: stop_key.into(),
+            input,
+        });
     }
     tx.execute(
         "INSERT INTO humanstop_interrupts(intent_id,session_ref,native_turn_id,state,updated_at)
@@ -151,9 +183,10 @@ impl BrowserStop {
         address: &SessionAddress,
         now: &str,
     ) -> Result<InterruptDisposition, GateError> {
-        let (intent, input) = match self {
+        let (intent, input, automatic) = match self {
             Self::Recorded(disposition) => return Ok(disposition),
-            Self::Reserved { intent, input } => (intent, input),
+            Self::Reserved { intent, input } => (intent, input, false),
+            Self::Automatic { key, input } => (key, input, true),
         };
         let (state, disposition) = match control.interrupt_input(address, &input) {
             InterruptAttempt::Interrupted => {
@@ -164,8 +197,10 @@ impl BrowserStop {
             }
             InterruptAttempt::OutcomeUnknown => ("unknown", InterruptDisposition::InterruptUnknown),
         };
-        let updated = db.execute(
-            "UPDATE humanstop_interrupts SET state=?2,updated_at=?3 WHERE intent_id=?1 AND state='dispatching'",
+        let updated = db.execute(if automatic {
+            "UPDATE settings SET value_json=json_set(value_json,'$.state',?2),revision=revision+1,updated_at=?3
+             WHERE scope='stall:interrupt' AND setting_key=?1 AND json_extract(value_json,'$.state')='dispatching'"
+        } else {"UPDATE humanstop_interrupts SET state=?2,updated_at=?3 WHERE intent_id=?1 AND state='dispatching'"},
             params![intent, state, now],
         ).map_err(|_| GateError::Store)?;
         if updated != 1 {

@@ -26,13 +26,13 @@ pub(super) async fn observe(config: &Config, params: &Value) -> Result<Value, Rp
     let snapshot = reader.read_cached_conversation().await;
     let activity = reader.read_cached_activity().await;
     reader.close().await;
-    let (_, assistant) = snapshot.map_err(|_| RpcError::Unavailable)?;
+    let (input, assistant) = snapshot.map_err(|_| RpcError::Unavailable)?;
     let status = match activity.map_err(|_| RpcError::Unavailable)? {
         crate::adapters::browser::BrowserActivity::Busy => "running",
         crate::adapters::browser::BrowserActivity::Idle => "idle",
         crate::adapters::browser::BrowserActivity::Unknown => "unknown",
     };
-    Ok(json!({"id":session_id(params)?,"status":status,"assistant":assistant}))
+    Ok(json!({"id":session_id(params)?,"status":status,"input":input,"assistant":assistant}))
 }
 
 #[test]

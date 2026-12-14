@@ -24,6 +24,11 @@ fn valid_input(id: &str) -> bool {
 }
 
 impl BrowserInputInterrupt for AhapOpenCode {
+    fn watchdog_supported(&self) -> bool {
+        self.policy.harness == "chatgpt"
+            && self.supports_browser_interrupt()
+            && self.client.supports("watchdogObserve")
+    }
     fn watchdog_observe(&self, address: &SessionAddress) -> Option<Value> {
         if self.policy.harness != "chatgpt"
             || !self.matches(address)

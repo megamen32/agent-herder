@@ -77,11 +77,15 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
   let watchdog_assistant;
   if (request.watchdogCacheOnly) {
     if (!exact(id)) fail('identity');
-    const nodes = document.querySelectorAll('main [data-message-author-role="assistant"][data-message-id]');
-    const last = nodes[nodes.length - 1];
-    const messageId = last?.getAttribute('data-message-id'), text = last?.innerText?.trim();
-    if (!validId(messageId) || !text || text.length > budget) fail('cache_miss');
-    watchdog_assistant = {id: messageId, text};
+    const nodes = Array.from(document.querySelectorAll('main [data-message-author-role][data-message-id]'));
+    const role = node => node.getAttribute('data-message-author-role');
+    const index = nodes.findLastIndex(node => role(node) === 'user');
+    const input = nodes[index]?.getAttribute('data-message-id');
+    if (!validId(input) || messages.find(item => item.message.role === 'user')?.message.id !== input) fail('cache_miss');
+    const last = nodes.slice(index + 1).findLast(node => role(node) === 'assistant');
+    const text = last?.innerText?.trim() ?? '';
+    if (text.length > budget) fail('cache_miss');
+    watchdog_assistant = {input, text};
   }
   if (!await sameAccount()) fail('account');
   return {id, messages: messages.map(item => item.message), omitted: count === 180 || messages.length !== count || traversed === 1024,
