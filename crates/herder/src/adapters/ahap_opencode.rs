@@ -3,7 +3,7 @@
 #[path = "zcode/recovery.rs"]
 mod admission_readback;
 mod browser_interrupt;
-mod chatgpt_callback;
+pub(crate) mod chatgpt_callback;
 use crate::{
     adapters::{
         ahap::{AhapClient, AhapError},

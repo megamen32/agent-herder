@@ -88,6 +88,7 @@ fn sse_events(buffer: &mut Vec<u8>, chunk: &[u8]) -> Vec<Value> {
 #[derive(Clone, Copy)]
 enum ScanKind<'a> {
     Full,
+    ChatGpt,
     Reactive(&'a HashSet<DirtySession>),
     Legacy,
 }
@@ -95,6 +96,7 @@ enum ScanKind<'a> {
 fn scan_includes(kind: ScanKind<'_>, owner: &BoundOwner, native_session_id: &str) -> bool {
     match kind {
         ScanKind::Full => true,
+        ScanKind::ChatGpt => owner.harness == "chatgpt",
         ScanKind::Legacy => owner.callback_events.is_none() && owner.harness != "chatgpt",
         ScanKind::Reactive(dirty) => dirty
             .iter()
@@ -176,15 +178,18 @@ fn tracked_children(binding: &BoundOwner) -> Result<Vec<TrackedChild>, &'static 
         )
         .map_err(|_| "callback_store_unavailable")?;
     let mut result = Vec::new();
+    let mut inputs = HashSet::new();
     for row in rows {
         let (reference, raw, native_session_id, explicit) =
             row.map_err(|_| "callback_store_unavailable")?;
         let (parent, completion) = if explicit {
-            let Ok(callback) = serde_json::from_str::<CloudCompletion>(&raw) else {
-                continue;
-            };
-            if !is_claude_web(&callback.sender) {
-                continue;
+            let Ok(mut callback) = serde_json::from_str::<CloudCompletion>(&raw) else { continue };
+            if !is_claude_web(&callback.sender) { continue; }
+            if binding.harness == "chatgpt" {
+                use herder::adapters::ahap_opencode::chatgpt_callback::chatgpt_callback_input;
+                let Some(input) = chatgpt_callback_input(&callback.turn_id) else { continue };
+                if !inputs.insert((reference.clone(), input.clone(), callback.sender.clone())) { continue; }
+                callback.turn_id = input;
             }
             (Some(callback.sender.clone()), Some(callback))
         } else {
@@ -201,11 +206,8 @@ fn tracked_children(binding: &BoundOwner) -> Result<Vec<TrackedChild>, &'static 
                 reference,
                 parent,
                 completion,
-                target: herder::mcp::catalog::DeliveryPeer {
-                    host_id: binding.instance.node.0.clone(),
-                    harness: binding.harness.clone(),
-                    native_session_id,
-                },
+                target: herder::mcp::catalog::DeliveryPeer { native_session_id,
+                    host_id: binding.instance.node.0.clone(), harness: binding.harness.clone() },
             });
         }
     }
@@ -498,6 +500,7 @@ fn select_for_scan<K: Clone + Eq + std::hash::Hash>(
     pending: &mut VecDeque<K>,
     kind: ScanKind<'_>,
 ) -> HashSet<K> {
+    if matches!(kind, ScanKind::ChatGpt) { return HashSet::new(); }
     if matches!(kind, ScanKind::Reactive(_)) {
         return rows
             .iter()
@@ -651,27 +654,12 @@ fn scan(
             })
             .collect();
         for tracked_child in children {
-            let key = registration_key(
-                &policy.db,
-                &policy.generation,
-                &policy.principal.0,
-                &tracked_child,
-            );
+            let key = registration_key(&policy.db, &policy.generation, &policy.principal.0, &tracked_child);
             let included =
                 scan_includes(kind, child_owner, &tracked_child.target.native_session_id);
-            let selected_child = if !included {
-                false
-            } else if child_owner.callback_control.is_some() {
-                selected.remove(&key)
-            } else {
-                true
-            };
-            let TrackedChild {
-                reference,
-                parent,
-                target,
-                completion,
-            } = tracked_child;
+            let selected_child = included && (!matches!(kind, ScanKind::ChatGpt) || tracked_child.completion.is_some())
+                && (child_owner.callback_control.is_none() || selected.remove(&key));
+            let TrackedChild { reference, parent, target, completion } = tracked_child;
             if cyclic(&target, &edges[&policy.principal.0]) {
                 continue;
             }
@@ -1229,10 +1217,14 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
         // Timer-only owners have no watcher clone, so retain the sender here.
         let _wake_guard = wake_tx;
         let mut legacy = tokio::time::interval(Duration::from_secs(2));
+        let mut chatgpt = tokio::time::interval(Duration::from_secs(45));
+        chatgpt.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        chatgpt.reset();
         let mut fallback = tokio::time::interval(Duration::from_secs(5 * 60));
         loop {
             let kind = tokio::select! {
                 _ = legacy.tick() => ScanKind::Legacy,
+                _ = chatgpt.tick() => ScanKind::ChatGpt,
                 _ = fallback.tick() => ScanKind::Full,
                 wake = wake_rx.recv() => match wake {
                     Some(CallbackWake::Full) => ScanKind::Full,
@@ -1540,6 +1532,8 @@ mod tests {
             select_for_scan(&[(1, true, true)], &mut pending, ScanKind::Reactive(&dirty));
 
         assert_eq!(selected, HashSet::from([1]));
+        assert_eq!(pending, VecDeque::from([9, 10]));
+        assert!(select_for_scan(&[(1, true, true)], &mut pending, ScanKind::ChatGpt).is_empty());
         assert_eq!(pending, VecDeque::from([9, 10]));
     }
 
