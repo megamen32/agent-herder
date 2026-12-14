@@ -33,6 +33,8 @@ const firstSendWitnessRoute = ({ticketMatches, scopeMatches, targetMatches, targ
   interrupted, route, knownRoute, locationMatches}) =>
   ticketMatches && scopeMatches && targetMatches && target === null && clicked &&
   !interrupted && route && !knownRoute && locationMatches ? route : null;
+const firstSendBound = ({target, route, known, interrupted, outsideSend}) =>
+  !interrupted && !outsideSend && route === target && !known;
 const firstSendReceiptFresh = ({conversationCreated, messageCreated, clickedMs, allowanceMs}) => {
   const conversationMs = typeof conversationCreated === 'string' ? Date.parse(conversationCreated) :
     Number.isFinite(conversationCreated) ? conversationCreated * 1000 : NaN;
@@ -178,10 +180,6 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   };
   // The optimistic /c/local-chatgpt:<uuid> route is not a real chat yet.
   const localRoute = path => /^\/c\/local-chatgpt(?::|%3A)[0-9a-f-]{36}$/i.test(path);
-  const visibleRoute = () => {
-    const route = location.pathname.startsWith('/c/') ? location.pathname.slice(3) : null;
-    return validId(route) ? route : null;
-  };
   const ensureChatMode = async pin => {
     let current = null;
     for (let i = 0; i < 120 && !current; ++i) {
@@ -541,7 +539,7 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     return true;
   }
   if (request.op === 'witness') {
-    const candidate = witness?.route ?? visibleRoute();
+    const candidate = witness?.route;
     const route = firstSendWitnessRoute({ticketMatches: witness?.ticket === request.ticket,
       scopeMatches: witness?.scope === request.scope, targetMatches: witness?.target === id, target: id,
       clicked: witness?.clicked, interrupted: witness?.interrupted, route: candidate, knownRoute: witness?.known?.has(candidate),
@@ -562,8 +560,8 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     const bound = () => validId(target) && exact(target) &&
       (!request.observedId || request.observedId === target) &&
       globalThis[witnessKey] === witness &&
-      (id !== null || (!witness.interrupted && (witness.route ?? visibleRoute()) === target &&
-        !witness.known.has(target)));
+      (id !== null || firstSendBound({target, route: witness.route, known: witness.known.has(target),
+        interrupted: witness.interrupted, outsideSend: witness.outsideSend}));
     if (!bound()) fail('preflight');
     let users;
     try { users = await userTail(target, witness.expected); }
@@ -584,9 +582,8 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
       const row = now.rows.get(target);
       if (!row) return {id: target, messageId: null}; // History can arrive ahead of the new inventory entry.
       if (row.is_archived || row.is_temporary_chat) fail('preflight');
-      if (witness.complete && now.complete) {
-        if (now.rows.size !== witness.known.size + 1 || [...witness.known].some(key => !now.rows.has(key))) fail('preflight');
-      } else if (!firstSendReceiptFresh({conversationCreated: row.create_time, messageCreated: after[0].created, clickedMs: witness.clicked, allowanceMs: 180_000})) fail('preflight');
+      if (!firstSendReceiptFresh({conversationCreated: row.create_time, messageCreated: after[0].created,
+        clickedMs: witness.clicked, allowanceMs: 180_000})) fail('preflight');
     }
     if (after.length) {
       if (!await sameAccount() || !bound()) fail('preflight');
@@ -596,5 +593,5 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   } finally {
     if (witness.confirmed || witness.interrupted) witness.navigation?.abort();
   }
-}, {draft, allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendReceiptFresh, insertCommand, pressedMode, chatToggle});
+}, {draft, allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendBound, firstSendReceiptFresh, insertCommand, pressedMode, chatToggle});
 })();

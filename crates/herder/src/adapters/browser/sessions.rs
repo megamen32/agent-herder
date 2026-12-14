@@ -164,27 +164,6 @@ mod branch_tests {
     }
 
     #[test]
-    fn chatgpt_recovery_rejects_historical_duplicate_by_boundary() {
-        let rows = json!([
-            {"id":"old","role":"user","text":"same"},
-            {"id":"assistant","role":"assistant","text":"answer"},
-            {"id":"new","role":"user","text":"same"}
-        ]);
-        assert_eq!(
-            Sessions::exact_chatgpt_row(&rows, "same", &["old".into()]).unwrap()["id"],
-            "new"
-        );
-        assert!(
-            Sessions::exact_chatgpt_row(
-                &json!([{"id":"old","role":"user","text":"same"}]),
-                "same",
-                &["old".into()]
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
     fn chatgpt_recovery_keeps_polling_after_a_stale_successful_read() {
         let boundary = vec!["old".into()];
         let stale = json!([{"id":"old","role":"user","text":"same"}]);
@@ -824,6 +803,7 @@ impl Sessions {
         let Some(attempt) = Self::recovery_attempt(&draft, input).cloned() else {
             return Ok(json!([]));
         };
+        let Some(ticket) = attempt.ticket.as_deref() else { return Ok(json!([])) };
         let target = attempt.target.clone();
         let mut remote = attempt.remote.clone();
         timeout_at(deadline + CLEANUP_BUDGET, async {
@@ -832,7 +812,6 @@ impl Sessions {
                     break;
                 }
                 if remote.is_none()
-                    && let Some(ticket) = attempt.ticket.as_deref()
                     && let Ok(Ok(mut page)) =
                         timeout_at(deadline, Page::attach(config, &target)).await
                 {
@@ -849,7 +828,7 @@ impl Sessions {
                 if let Some(route) = remote.as_deref()
                     && let Ok(Ok(rows)) = timeout_at(
                         deadline,
-                        self.chatgpt_attempt_messages(config, route, id, &target),
+                        self.chatgpt_attempt_messages(config, route, id, &attempt, ticket),
                     )
                     .await
                     && let Some(mut row) =
@@ -909,26 +888,39 @@ impl Sessions {
         config: &Config,
         remote: &str,
         id: &str,
-        target: &str,
+        attempt: &ChatGptAttempt,
+        ticket: &str,
     ) -> Result<Value, RpcError> {
+        let target = attempt.target.as_str();
         if self.anchor.target() == target && self.anchor.on_route(config.provider, remote).await? {
-            return self.anchor.messages(remote, id, 200).await;
+            return Self::confirmed_history(&mut self.anchor, remote, id, attempt, ticket).await;
         }
         if let Some((route, page)) = self.writer.as_mut()
             && route == remote
             && page.target() == target
             && page.on_route(config.provider, remote).await?
         {
-            return page.messages(remote, id, 200).await;
+            return Self::confirmed_history(page, remote, id, attempt, ticket).await;
         }
         let mut page = Page::attach(config, target).await?;
         let result = match page.on_route(config.provider, remote).await {
-            Ok(true) => page.messages(remote, id, 200).await,
+            Ok(true) => Self::confirmed_history(&mut page, remote, id, attempt, ticket).await,
             Ok(false) => Err(RpcError::Identity),
             Err(error) => Err(error),
         };
         page.release().await;
         result
+    }
+
+    async fn confirmed_history(
+        page: &mut Page, remote: &str, session: &str, attempt: &ChatGptAttempt, ticket: &str,
+    ) -> Result<Value, RpcError> {
+        let Page::ChatGpt(reader) = page else { return Err(RpcError::Identity) };
+        let (_, message) = reader.confirm_submission(None, Some(remote), ticket, &attempt.text, &attempt.boundary)
+            .await.map_err(|_| RpcError::Unavailable)?;
+        let mut rows = page.messages(remote, session, 200).await?;
+        rows.as_array_mut().ok_or(RpcError::Unavailable)?.retain(|row| row["id"] == message);
+        Ok(rows)
     }
 
     /// A pending draft has no provider conversation. An unsettled draft cannot

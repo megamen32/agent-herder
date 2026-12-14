@@ -187,6 +187,40 @@ for (const [name, overrides, expected] of [
   });
 }
 
+test('receipt binding accepts only the uninterrupted new route from this send', () => {
+  const base = {target: 'a', route: 'a', known: false, interrupted: false, outsideSend: false};
+  for (const [changes, ok] of [[{}, true], [{route: 'b'}, false], [{route: null}, false],
+    [{outsideSend: true}, false], [{interrupted: true}, false], [{known: true}, false]])
+    assert.equal(composer.firstSendBound({...base, ...changes}), ok);
+});
+test('first-send receipt after unknown requires this navigation, fresh history and the exact prompt', async () => {
+  const clicked = 1797263243246, route = 'new-chat';
+  const known = new Set(Array.from({length: 100}, (_, i) => `known-${i}`));
+  for (const [name, delta, valid] of [
+    ['old conversation outside first 100', {age: 86400}, false],
+    ['same visible URL without navigation', {route: null}, false],
+    ['parallel identical prompt in another tab', {ticket: 'other'}, false],
+    ['parallel unrelated conversation added', {complete: true}, true],
+    ['different prompt', {text: 'other'}, false],
+    ['same attempt after unknown', {}, true],
+  ]) {
+    const context = {location: {pathname: '/c/' + route}};
+    context[Symbol.for('agent-herder.chatgpt.submission')] = {target: null, scope: 'a', ticket: 'mine',
+      clicked, route, expected: [], known, complete: false, ...delta};
+    const run = runInNewContext(source + '\nuseChatGptComposer', context);
+    const time = clicked / 1000 - (delta.age ?? 0);
+    const api = {exact: id => id === route, validId: Boolean, sameAccount: async () => true,
+      conversation: async () => [{id: 'input', author: {role: 'user'}, create_time: time}],
+      newestFirst: rows => rows, filesOf: () => [], messageText: () => delta.text ?? 'same',
+      list: async () => ({items: [{id: route, create_time: time}, {id: 'parallel'}], total: 2}),
+      fail: reason => { throw Error(reason); }};
+    const req = {id: null, scope: 'a', ticket: 'mine', before: [], text: 'same'};
+    if (delta.route === null) assert.equal(await run({...req, op: 'witness'}, api), null);
+    const result = run({...req, op: 'receipt', observedId: route}, api);
+    if (valid) assert.equal((await result).messageId, 'input', name);
+    else await assert.rejects(result, /preflight/, name);
+  }
+});
 test('first-send witness accepts the observed new route with full or partial inventory', () => {
   const route = 'fresh';
   const facts = {ticketMatches: true, scopeMatches: true, targetMatches: true, target: null, clicked: true,

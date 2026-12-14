@@ -220,11 +220,15 @@ enum Outcome {
 
 fn decide(r: &Value, s: &Value, cooldown: bool, now: u64) -> Outcome {
     if let Some(value) = turn(r, s) {
-        return if first(r) {
-            Outcome::Confirm(value)
-        } else {
-            Outcome::Return(value)
-        };
+        if !first(r) {
+            return Outcome::Return(value);
+        }
+        match s["clicked"].as_u64().and_then(|click| now.checked_sub(click)) {
+            None => return Outcome::Reject,
+            Some(0..=180_000) => return Outcome::Confirm(value),
+            // Older DOM evidence needs the provider timestamps from the native receipt.
+            Some(_) => (),
+        }
     }
     if r["op"] == "read"
         || s["locals"]
@@ -359,6 +363,9 @@ mod tests {
     #[test]
     fn exact_first_receipt() {
         let (r, s) = fixture();
+        assert_eq!(decide(&r, &s, false, 180_002), Outcome::Native);
+        assert_eq!(decide(&r, &s, true, 180_002), Outcome::Return(pending(&r)));
+        assert_eq!(decide(&r, &s, false, 0), Outcome::Reject);
         assert_eq!(
             turn(&r, &s),
             Some(json!({"id":"chat","messageId":"prompt"}))
