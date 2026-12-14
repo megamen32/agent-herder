@@ -22,7 +22,10 @@ const uploadReservationDecision = ({sameAttempt, outsideSend, definiteFailure, s
   return definiteFailure === true && sameReservation === true && contextReady === true &&
     captured === false && changed === false && hasFiles === false && hasPreview === false ? 'release' : 'keep';
 };
-
+const firstSendWitnessRoute = ({ticketMatches, scopeMatches, targetMatches, target, clicked,
+  interrupted, route, knownRoute, locationMatches}) =>
+  ticketMatches && scopeMatches && targetMatches && target === null && clicked &&
+  !interrupted && route && !knownRoute && locationMatches ? route : null;
 return Object.assign(async function useChatGptComposer(request, {list, activity, conversation, newestFirst, messageText, readFailedBoundary, filesOf, validId, exact, surface, visible, sameAccount, fail}) {
   const {id, text} = request;
   const witnessKey = Symbol.for('agent-herder.chatgpt.submission');
@@ -532,10 +535,12 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     return true;
   }
   if (request.op === 'witness') {
-    const route = witness?.route ?? visibleRoute();
-    if (!witness?.clicked || witness.ticket !== request.ticket || witness.target !== id || witness.scope !== request.scope ||
-        witness.interrupted || id !== null || !route || !witness.complete ||
-        witness.known.has(route) || location.pathname !== '/c/' + route) return null;
+    const candidate = witness?.route ?? visibleRoute();
+    const route = firstSendWitnessRoute({ticketMatches: witness?.ticket === request.ticket,
+      scopeMatches: witness?.scope === request.scope, targetMatches: witness?.target === id, target: id,
+      clicked: witness?.clicked, interrupted: witness?.interrupted, route: candidate, knownRoute: witness?.known?.has(candidate),
+      locationMatches: location.pathname === '/c/' + candidate, complete: witness?.complete}); // Receipt proves freshness.
+    if (route === null) return null;
     witness.route = route;
     return {route};
   }
@@ -591,5 +596,5 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   } finally {
     if (witness.confirmed || witness.interrupted) witness.navigation?.abort();
   }
-}, {allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision});
+}, {allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute});
 })();

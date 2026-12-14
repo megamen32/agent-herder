@@ -120,3 +120,24 @@ for (const [name, overrides, expected] of [
     assert.equal(composer.uploadReservationDecision(facts), expected);
   });
 }
+
+test('first-send witness accepts the observed new route with full or partial inventory', () => {
+  const route = 'fresh';
+  const facts = {ticketMatches: true, scopeMatches: true, targetMatches: true, target: null, clicked: true,
+    interrupted: false, route, knownRoute: false, locationMatches: true, complete: true};
+  for (const [name, overrides, expected] of [
+    ['complete inventory, new route', {}, route],
+    ['partial inventory, new route', {complete: false}, route],
+    ['unknown coverage, new route', {complete: undefined}, route],
+    ['complete inventory, known route', {knownRoute: true}, null],
+    ['partial inventory, known route', {complete: false, knownRoute: true}, null],
+    ['different ticket', {ticketMatches: false}, null],
+    ['different scope', {scopeMatches: false}, null],
+    ['different target', {targetMatches: false}, null],
+    ['existing conversation target', {target: 'existing'}, null],
+    ['send not clicked', {clicked: false}, null],
+    ['navigation interrupted', {interrupted: true}, null],
+    ['no route observed', {route: null}, null],
+    ['different location path', {locationMatches: false}, null],
+  ]) assert.equal(composer.firstSendWitnessRoute({...facts, ...overrides}), expected, name);
+});
