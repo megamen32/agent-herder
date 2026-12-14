@@ -241,6 +241,7 @@ impl ScopedAuthority {
         now: &str,
         expected_delivery_key: &str,
         control: &dyn BrowserInputInterrupt,
+        observed: Option<&super::wait_sources::SessionProof>,
     ) -> Result<InterruptDisposition, GateError> {
         identity
             .authorize(
@@ -259,6 +260,25 @@ impl ScopedAuthority {
             return Err(GateError::Invalid);
         }
         let (_gate, mut writer) = self.lock_wait()?;
+        if !super::wait_automation::WaitAutomationApplication::blocking_rules_locked(
+            &writer,
+            &principal.id.0,
+            &session.0,
+            instance,
+        )
+        .map_err(|_| GateError::Store)?
+        .is_empty()
+        {
+            return Err(GateError::Unavailable);
+        }
+        if let Some(proof) = observed
+            && (proof.session_ref != session.0
+                || proof.stop_epochs
+                    != super::wait_sources::stop_epochs(writer.connection(), &session.0)
+                        .map_err(|_| GateError::Store)?)
+        {
+            return Err(GateError::Unavailable);
+        }
         let tx = writer
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -268,6 +288,11 @@ impl ScopedAuthority {
             params![session.0,self.generation,instance.node.0,instance.instance_id], |r| Ok((r.get(0)?,r.get(1)?))
         ).optional().map_err(|_| GateError::Store)?;
         let (native_session_id, generation) = target.ok_or(GateError::Invalid)?;
+        if observed.is_some_and(|p| {
+            p.scope_generation != generation || p.owner.native_session_id != native_session_id
+        }) {
+            return Err(GateError::Unavailable);
+        }
         let address = SessionAddress {
             instance: instance.clone(),
             native_session_id,

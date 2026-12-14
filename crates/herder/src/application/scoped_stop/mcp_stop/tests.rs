@@ -302,6 +302,7 @@ fn watchdog_stop_then_release_cancels_reserved_continue() {
             "now",
             "delivery",
             &control,
+            None,
         )
     };
     assert_eq!(call().unwrap(), InterruptDisposition::InterruptAcknowledged);
@@ -341,6 +342,7 @@ fn watchdog_interrupt_obeys_fences_and_is_idempotent() {
             "now",
             "delivery",
             &control,
+            None,
         )
     };
     f.writer().connection().execute("INSERT INTO humanstop_holds(scope_ref,reason,created_at) VALUES('session:s','human','now')", []).unwrap();

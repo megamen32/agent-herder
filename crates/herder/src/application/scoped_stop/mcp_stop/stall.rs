@@ -49,9 +49,22 @@ pub(crate) fn cancelled(
     if !key.starts_with("stall-continue:") {
         return Ok(false);
     }
-    let (generation,instance,native_session_id):(String,String,String)=c.query_row("SELECT s.scope_generation,b.instance_id,b.native_session_id FROM humanstop_sessions s JOIN session_bindings b USING(session_ref) WHERE s.session_ref=?1",[target],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|_|GateError::Store)?;
+    let (generation,instance,native_session_id):(String,String,String)=c.query_row(
+        "SELECT s.scope_generation,b.instance_id,b.native_session_id
+         FROM humanstop_sessions s JOIN session_bindings b USING(session_ref) WHERE s.session_ref=?1",
+        [target],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+    ).map_err(|_|GateError::Store)?;
     let expected = fence(c, principal, target, &generation)?;
-    let valid:Option<bool>=c.query_row("SELECT value_json=?2 AND EXISTS(SELECT 1 FROM humanstop_interrupts WHERE intent_id=json_extract(?2,'$[4]') AND state='acknowledged') FROM settings WHERE scope='stall:fence' AND setting_key=?1",params![key,expected],|r|r.get(0)).optional().map_err(|_|GateError::Store)?;
+    let valid: Option<bool> = c
+        .query_row(
+            "SELECT value_json=?2 AND EXISTS(SELECT 1 FROM humanstop_interrupts
+         WHERE intent_id=json_extract(?2,'$[4]') AND state='acknowledged')
+         FROM settings WHERE scope='stall:fence' AND setting_key=?1",
+            params![key, expected],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| GateError::Store)?;
     if valid != Some(true) {
         return Ok(true);
     }

@@ -934,8 +934,7 @@ pub fn build_with_registry(
         ));
     }
     let deliver = Arc::new(deliver);
-    // The exposed delivery application remains a user prompt. Only background
-    // process/wait/child completions use the adapter's typed automatic seam.
+    // Only background deliveries use the adapter's typed automatic seam.
     let mut automatic_deliver = ScopedDeliverApplication::new(
         authority.clone(),
         instance.clone(),
@@ -1027,6 +1026,7 @@ pub fn build_with_registry(
             policy.clone(),
         )
         .with_workflow_jobs(Some(workflow_jobs))
+        .with_stall_watchdog(adapter.clone(), std::env::var("AGENT_HERDER_STALL_WATCHDOG").ok().as_deref())
         .with_automatic_continuation(automatic_continuation)
         .with_recovery_handoff(handoff, adapter.clone()),
     );
