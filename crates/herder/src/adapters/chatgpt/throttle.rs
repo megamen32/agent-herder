@@ -95,7 +95,13 @@ fn shared_root() -> Option<std::path::PathBuf> {
 }
 
 // AHAP workers are separate processes. Keep the lock across the provider call.
-pub(super) async fn acquire(profile: &str) -> Option<File> {
+#[cfg(test)]
+async fn acquire(profile: &str) -> Option<File> {
+    admission(profile).await.flatten()
+}
+
+// None means unavailable; only Some(None) proves a persisted cooldown.
+pub(super) async fn admission(profile: &str) -> Option<Option<File>> {
     #[cfg(test)]
     let root = {
         thread_local! { static HOME: tempfile::TempDir = tempfile::tempdir().unwrap(); }
@@ -148,7 +154,7 @@ pub(super) async fn acquire(profile: &str) -> Option<File> {
     let mut text = String::new();
     file.read_to_string(&mut text).ok()?;
     let until = state(&text)?.0;
-    read_allowed(now(), until).then_some(file)
+    Some(read_allowed(now(), until).then_some(file))
 }
 
 fn state(text: &str) -> Option<(u64, u8)> {
@@ -320,14 +326,14 @@ mod tests {
         assert!(block(readonly, None).is_err());
         drop(gate);
         assert!(next.await.is_none());
-        assert!(acquire(profile).await.is_none());
+        assert!(admission(profile).await.is_none());
     }
 
     #[tokio::test]
     async fn cooldown_survives_unlock_and_does_not_block_another_account() {
         let scope = "a".repeat(64);
         let gate = acquire(&scope).await.unwrap();
-        let next = acquire(&scope);
+        let next = admission(&scope);
         tokio::pin!(next);
         tokio::select! {
             biased;
@@ -335,7 +341,7 @@ mod tests {
             _ = std::future::ready(()) => {}
         }
         block(gate, Some("1200")).unwrap();
-        assert!(next.await.is_none());
+        assert!(matches!(next.await, Some(None)));
         assert!(acquire(&"b".repeat(64)).await.is_some());
     }
 

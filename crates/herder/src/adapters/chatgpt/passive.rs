@@ -221,7 +221,7 @@ pub struct ConversationSnapshot {
     pub omitted: Option<bool>,
     pub contiguous_tail_start: Option<String>,
 }
-fn cache_policy(op: &str, display: bool, denied: bool) -> serde_json::Value {
+pub(super) fn cache_policy(op: &str, display: bool, denied: bool) -> serde_json::Value {
     match op {
         "read" | "list" | "activity" => json!({
             "maxAge": 30_000, "reuse": 15_000,
@@ -254,7 +254,7 @@ impl ChatGptReader {
     pub(crate) async fn verify_account_pin(&mut self) -> Result<(), ChatGptReadError> {
         let gated = self.cdp.is_bezbrowser();
         let gate = if gated {
-            super::throttle::acquire(&self.cdp.identity().browser_context_id).await
+            super::throttle::admission(&self.cdp.identity().browser_context_id).await.flatten()
         } else { None };
         let cache_only = gated && gate.is_none();
         let result = self.cdp.site("account", json!({"cacheOnly":cache_only,"usePage":true}), || {
@@ -265,20 +265,6 @@ impl ChatGptReader {
             return Err(ChatGptReadError::ProviderStatus(429));
         }
         super::check_chatgpt_scope(&result, &self.account_scope)
-    }
-
-    pub(super) async fn read_gate(&mut self, op: &str, args: &mut serde_json::Value) -> Result<Option<std::fs::File>, ChatGptReadError> {
-        let gated = self.cdp.is_bezbrowser() && super::throttle::needs_gate(op, !args["recovery"].is_null());
-        let file = if gated {
-            super::throttle::acquire(&self.cdp.identity().browser_context_id).await
-        } else { None };
-        let denied = gated && file.is_none();
-        args["cachePolicy"] = cache_policy(op, args["displayOnly"] == true, denied);
-        if denied {
-            if !matches!(op, "click" | "read" | "list" | "activity") { return Err(ChatGptReadError::InvalidResponse); }
-            args["gateDenied"] = json!(true);
-        }
-        Ok(file)
     }
 
     pub async fn read_conversation_snapshot(&mut self, id: &str) -> Result<ConversationSnapshot, ChatGptReadError> {
