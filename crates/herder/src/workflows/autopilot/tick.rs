@@ -151,12 +151,9 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         if let Some(r) = receipt
             && let Some(intent) = chat.runtime.pending.iter_mut().find(|p| p.key == r.key)
         {
+            let delivery = matches!(intent.effect, Effect::SendCorrection { .. } | Effect::NotifyPaused(_));
             let id = intent.receipt.get_or_insert(r.body);
-            if matches!(
-                intent.effect,
-                Effect::SendCorrection { .. } | Effect::NotifyPaused(_)
-            ) && !id.trim().is_empty()
-            {
+            if delivery && !id.trim().is_empty() {
                 chat.runtime.own_ids.insert(id.clone());
             }
         }
@@ -211,6 +208,17 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
                     && !commands.iter().any(|cmd| cmd.id == m.id)
             })
             .collect();
+        // Only a keyed receipt can distinguish our delivery from identical manual input.
+        // Discovery may advance, but replay this run's suffix after reconciliation.
+        for intent in &chat.runtime.pending {
+            if matches!(intent.effect, Effect::SendCorrection { .. } | Effect::NotifyPaused(_)) {
+                match intent.receipt.as_deref() {
+                    Some(id) if id.trim().is_empty() => return fail(chat),
+                    None if !human.is_empty() => return vec![],
+                    _ => {}
+                }
+            }
+        }
         chat.runtime.run.as_mut().unwrap().cursor = messages.last().unwrap().id.clone();
         // A confirmed delivery counts even when a later human message supersedes its answer.
         if let Some(i) = chat
