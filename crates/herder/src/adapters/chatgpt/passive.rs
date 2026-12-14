@@ -382,6 +382,9 @@ pub fn snapshot_complete(
     }
 }
 impl PassiveReader {
+    pub async fn read_cached_activity(&mut self) -> Result<crate::adapters::browser::BrowserActivity, PassiveError> {
+        self.reader.session_activity(&self.conversation).await.map_err(|error| classify_read_error(&error))
+    }
     pub async fn read_cached_conversation(&mut self) -> Result<ConversationSnapshot, PassiveError> {
         self.reader
             .snapshot_mode(&self.conversation, false, true)

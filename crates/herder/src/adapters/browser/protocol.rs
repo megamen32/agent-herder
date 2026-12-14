@@ -68,6 +68,20 @@ fn session_id(params: &Value) -> Result<&str, RpcError> {
         .ok_or(RpcError::Invalid)
 }
 
+fn watchdog_id(id: &str) -> Option<&str> {
+    let id = id.strip_prefix("chatgpt::").unwrap_or(id);
+    (!id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')).then_some(id)
+}
+
+#[test]
+fn watchdog_accepts_only_exact_chatgpt_conversation_ids() {
+    assert_eq!(watchdog_id("chatgpt::abc-123"), Some("abc-123"));
+    assert_eq!(watchdog_id("abc-123"), Some("abc-123"));
+    for bad in ["zai::abc", "draft%3Aabc", "abc/def", "", "abc?x"] {
+        assert_eq!(watchdog_id(bad), None);
+    }
+}
+
 fn native_id<'a>(params: &'a Value, key: &str) -> Result<&'a str, RpcError> {
     params[key]
         .as_str()
@@ -166,6 +180,26 @@ impl Runner {
             return Ok(Value::Null);
         }
         if !self.ready { return Err(RpcError::Protocol); }
+        if method == "watchdogObserve" {
+            let id = watchdog_id(session_id(params)?).ok_or(RpcError::Invalid)?;
+            let mcp = config.bezbrowser.clone().ok_or(RpcError::Unsupported)?;
+            let browser = config.browser_id.as_deref().ok_or(RpcError::Unavailable)?;
+            let mut reader = crate::adapters::chatgpt::passive::observe_cached(
+                mcp, config.identity.clone(), browser, id, &config.scope,
+            ).await.map_err(|_| RpcError::Unavailable)?.ok_or(RpcError::Missing)?;
+            let snapshot = reader.read_cached_conversation().await;
+            let activity = reader.read_cached_activity().await;
+            reader.close().await;
+            let snapshot = snapshot.map_err(|_| RpcError::Unavailable)?;
+            let activity = activity.map_err(|_| RpcError::Unavailable)?;
+            let status = match activity {
+                super::BrowserActivity::Busy => "running",
+                super::BrowserActivity::Idle => "idle",
+                super::BrowserActivity::Unknown => "unknown",
+            };
+            let last = snapshot.messages.iter().rev().find(|message| message.role == crate::adapters::chatgpt::Role::Assistant);
+            return Ok(json!({"id":session_id(params)?,"status":status,"assistant":last.map(|message| &message.text),"messages":snapshot.messages,"omitted":snapshot.omitted}));
+        }
         if method == "listSessions" {
                 let options = params.get("options");
                 if options.is_some_and(|v| !v.is_object()) {
