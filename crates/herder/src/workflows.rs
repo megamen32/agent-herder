@@ -34,7 +34,7 @@ use std::{
 
 mod deepseek;
 mod remote_opencode;
-pub mod native_exec; mod provider_error; mod retry; mod timers; use provider_error::{AskError, classify, session_is_gone, quota_reset_ms, has_status}; use retry::retry_at; use timers::timer_deadlines; mod state; mod state_store; use state::apply_state_write; mod graph; pub use graph::definition_graph; mod blocks; mod block_store; pub use block_store::BlockRepository; pub use blocks::{compose_source, github_wait_ci, resource_wait, bezbrowser_wait_inbox}; use blocks::{validate_fragment, block_declaration}; mod facade; mod compiler; pub use compiler::{validate_source, compile_workflow}; use facade::FACADE_DTS; #[cfg(test)] use compiler::{typescript_module, TYPESCRIPT_DRIVER};
+pub mod native_exec; mod schedule; mod cron_host; use schedule::*; mod provider_error; mod retry; mod timers; use provider_error::{AskError, classify, session_is_gone, quota_reset_ms, has_status}; use retry::retry_at; use timers::timer_deadlines; mod state; mod state_store; use state::apply_state_write; mod graph; pub use graph::{definition_graph, execution_graph}; mod blocks; mod block_store; pub use block_store::BlockRepository; pub use blocks::{compose_source, github_wait_ci, resource_wait, bezbrowser_wait_inbox}; use blocks::{validate_fragment, block_declaration}; mod facade; mod compiler; pub use compiler::{validate_source, compile_workflow}; use facade::FACADE_DTS; #[cfg(test)] use compiler::{typescript_module, TYPESCRIPT_DRIVER};
 pub mod native_policy; mod definition; mod builtins; mod trigger_bridge; pub use definition::{WorkflowDefinition, WorkflowRevision, WorkflowAutomation, BlockDefinition}; use definition::validate_definition; use builtins::{BUILTIN_PREFIX, builtin_workflows}; use trigger_bridge::{source_export_object, workflow_triggers_from_source};
 #[cfg(test)]
 use crate::auth::identity::Caller;
@@ -159,121 +159,6 @@ pub trait WorkflowResourceTransport: Send + Sync {
         target: &'a str,
         uri: &'a str,
     ) -> ResourceFuture<'a, ResourceSubscription<'a>>;
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct AutomationScheduleDecision {
-    enabled: bool,
-    next_fire_at_ms: Option<u64>,
-    diagnostic: Option<String>,
-}
-
-fn automation_schedule_decision(
-    enabled: bool,
-    has_webhook: bool,
-    previous_diagnostic: Option<&str>,
-    next_fire: Result<Option<u64>, String>,
-) -> Result<AutomationScheduleDecision, String> {
-    if !enabled {
-        return Ok(AutomationScheduleDecision {
-            enabled: false, next_fire_at_ms: None,
-            diagnostic: previous_diagnostic.map(str::to_owned),
-        });
-    }
-    match next_fire {
-        Ok(next) => Ok(AutomationScheduleDecision {
-            enabled: true, next_fire_at_ms: next, diagnostic: None,
-        }),
-        Err(error) if has_webhook => Ok(AutomationScheduleDecision {
-            enabled: true, next_fire_at_ms: None, diagnostic: Some(error),
-        }),
-        Err(error) => Err(error),
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct CronAdmissionReceipt {
-    scheduled_at_ms: u64,
-    run_id: String,
-    next_fire_at_ms: Option<u64>,
-    diagnostic: Option<String>,
-}
-
-fn cron_admission_receipt(
-    scheduled_at_ms: u64,
-    run_id: &str,
-    next_fire: Result<Option<u64>, String>,
-) -> CronAdmissionReceipt {
-    let (next_fire_at_ms, diagnostic) = match next_fire {
-        Ok(next) => (next, None),
-        Err(error) => (None, Some(error)),
-    };
-    CronAdmissionReceipt { scheduled_at_ms, run_id: run_id.to_owned(), next_fire_at_ms, diagnostic }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SelectedAdmissionDecision {
-    Admit,
-    SkipDisabledWebhook,
-    DefinitionChanged,
-}
-
-fn selected_admission_decision(
-    definition_matches: bool,
-    matching_enabled_webhook: Option<bool>,
-) -> SelectedAdmissionDecision {
-    if !definition_matches {
-        SelectedAdmissionDecision::DefinitionChanged
-    } else if matching_enabled_webhook == Some(false) {
-        SelectedAdmissionDecision::SkipDisabledWebhook
-    } else {
-        SelectedAdmissionDecision::Admit
-    }
-}
-
-fn has_enabled_webhook(automations: &[WorkflowAutomation], workflow: &str, event: &Value) -> bool {
-    automations.iter().any(|automation| {
-        automation.enabled && automation.workflow == workflow
-            && automation.trigger.webhook.as_ref().is_some_and(|webhook| webhook_matches(webhook, event))
-    })
-}
-
-struct CronOccurrence {
-    automation_ref: String,
-    automation_revision: u64,
-    definition_revision: u64,
-    scheduled_at_ms: u64,
-}
-
-impl CronOccurrence {
-    fn request_key(&self, workflow: &str) -> String {
-        format!("{workflow}:cron:{}", digest(self.event().to_string().as_bytes()))
-    }
-
-    fn legacy_request_key(&self, workflow: &str) -> String {
-        format!("{workflow}:{}", digest(self.event().to_string().as_bytes()))
-    }
-
-    fn event(&self) -> Value {
-        json!({
-            "source": "cron",
-            "event": "schedule",
-            "automation_ref": self.automation_ref,
-            "payload": {"scheduled_at_ms": self.scheduled_at_ms},
-        })
-    }
-
-    fn matches_run(&self, run: &JobRecord) -> bool {
-        self.matches_admission(run, |revision| revision == self.definition_revision)
-    }
-
-    fn matches_admission(&self, run: &JobRecord, matches_revision: impl FnOnce(u64) -> bool) -> bool {
-        run.metadata.as_ref().is_some_and(|metadata| {
-            metadata["cron_automation_revision"].as_u64() == Some(self.automation_revision)
-                && metadata["args"] == self.event()
-                && metadata["definition_revision"].as_u64().is_some_and(matches_revision)
-        })
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -618,89 +503,6 @@ impl WorkflowRepository {
         Ok(result)
     }
 
-    fn claim_due_cron(&self, now: u64) -> io::Result<Vec<CronOccurrence>> {
-        let _guard = self.lock.lock().map_err(lock_error)?;
-        let file = self.read()?;
-        let mut due = Vec::new();
-        for automation in &file.automations {
-            let Some(scheduled_at) = automation.next_fire_at_ms else {
-                continue;
-            };
-            if automation.enabled && scheduled_at <= now
-                && let Some(definition) = file.workflows.iter().find(|item| item.name == automation.workflow)
-            {
-                due.push(CronOccurrence {
-                    automation_ref: automation.automation_ref.clone(),
-                    automation_revision: automation.revision,
-                    definition_revision: definition.revision,
-                    scheduled_at_ms: scheduled_at,
-                });
-            }
-        }
-        Ok(due)
-    }
-
-    fn admit_cron(
-        &self,
-        occurrence: &CronOccurrence,
-        jobs: &JobRegistry,
-        admit: impl FnOnce(&WorkflowDefinition) -> Option<JobRecord>,
-    ) -> io::Result<()> {
-        self.admit_cron_with_next_fire(occurrence, jobs, admit, |trigger, scheduled_at| {
-            next_workflow_cron(trigger, unix_ms().max(scheduled_at))
-        })
-    }
-
-    fn admit_cron_with_next_fire(
-        &self,
-        occurrence: &CronOccurrence,
-        jobs: &JobRegistry,
-        admit: impl FnOnce(&WorkflowDefinition) -> Option<JobRecord>,
-        calculate_next: impl FnOnce(&crate::mcp::catalog::WorkflowTrigger, u64) -> io::Result<Option<u64>>,
-    ) -> io::Result<()> {
-        let _guard = self.lock.lock().map_err(lock_error)?;
-        let _file_guard = self.lock_file()?;
-        let mut file = self.read()?;
-        let scheduled_at = occurrence.scheduled_at_ms;
-        let Some(automation) = file.automations.iter_mut().find(|item| {
-            item.automation_ref == occurrence.automation_ref
-                && item.revision == occurrence.automation_revision
-                && item.enabled
-                && item.next_fire_at_ms == Some(scheduled_at)
-        }) else { return Ok(()); };
-        let Some(definition) = file.workflows.iter().find(|item| {
-            item.name == automation.workflow && item.revision == occurrence.definition_revision
-        }) else { return Ok(()); };
-        // Recover the durable admission before compiling or starting the current definition.
-        let request_key = occurrence.request_key(&definition.name);
-        let jobs = jobs.list()?;
-        let existing = jobs.iter().find(|job| {
-            job.kind == "workflow" && job.request_key == request_key
-        });
-        let legacy_key = occurrence.legacy_request_key(&definition.name);
-        let matches_receipt = |run: &JobRecord| occurrence.matches_admission(run, |revision| {
-            revision > 0 && revision <= occurrence.definition_revision
-        });
-        let run = match existing {
-            Some(run) => Some(run).filter(|run| matches_receipt(run)).cloned(),
-            None => jobs.iter().find(|run| {
-                run.kind == "workflow" && run.request_key == legacy_key && matches_receipt(run)
-            }).cloned().or_else(|| admit(definition).filter(|run| occurrence.matches_run(run))),
-        };
-        let Some(run) = run else {
-            return Ok(());
-        };
-        let receipt = cron_admission_receipt(
-            scheduled_at, &run.id,
-            calculate_next(&automation.trigger, scheduled_at).map_err(|error| error.to_string()),
-        );
-        automation.last_fired_at_ms = Some(receipt.scheduled_at_ms);
-        automation.last_run_id = Some(receipt.run_id);
-        automation.next_fire_at_ms = receipt.next_fire_at_ms;
-        automation.diagnostic = receipt.diagnostic;
-        self.write(&file)
-    }
-
     /// Saved definitions plus the built-in ones; a saved name is never shadowed.
     pub fn list(&self) -> io::Result<Vec<WorkflowDefinition>> {
         let mut workflows = self.read()?.workflows;
@@ -847,99 +649,6 @@ impl WorkflowRepository {
         output.persist(&self.path).map_err(|error| error.error)?;
         Ok(())
     }
-}
-
-fn sync_automations(
-    file: &mut WorkflowFile,
-    definition: &WorkflowDefinition,
-    now: u64,
-    allow_invalid: bool,
-) -> io::Result<()> {
-    let prefix = format!("workflow:{}:", digest(definition.name.as_bytes()));
-    let previous: BTreeMap<String, WorkflowAutomation> = file
-        .automations
-        .iter()
-        .filter(|item| item.workflow == definition.name)
-        .cloned()
-        .map(|item| (item.automation_ref.clone(), item))
-        .collect();
-    for automation in previous.values() {
-        file.automation_revisions.insert(automation.automation_ref.clone(), automation.revision);
-    }
-    file.automations
-        .retain(|item| item.workflow != definition.name);
-    let triggers = definition.triggers.clone().unwrap_or_default();
-    let mut moved: Vec<_> = previous.values().filter(|existing| {
-        let slot = existing.automation_ref.strip_prefix(&prefix).and_then(|index| index.parse::<usize>().ok());
-        slot.and_then(|index| triggers.get(index)) != Some(&existing.trigger)
-    }).collect();
-    for (index, trigger) in triggers.iter().cloned().enumerate() {
-        let automation_ref = format!("{prefix}{index}");
-        let (next_fire_at_ms, diagnostic) = match next_workflow_cron(&trigger, now) {
-            Ok(next) => (next, None),
-            Err(error) if allow_invalid => (None, Some(error.to_string())),
-            Err(error) => return Err(error),
-        };
-        let same_slot = previous.get(&automation_ref);
-        let exact = same_slot.filter(|existing| existing.trigger == trigger);
-        let matching = exact.or_else(|| moved.iter().position(|existing| existing.trigger == trigger).map(|index| moved.remove(index)));
-        let existing = matching.or_else(|| same_slot.filter(|existing| !triggers.contains(&existing.trigger)));
-        let mut automation = match existing {
-            Some(existing) if exact.is_some() => existing.clone(),
-            Some(existing) => WorkflowAutomation {
-                revision: file.automation_revisions.get(&automation_ref).copied().unwrap_or(0) + 1,
-                automation_ref,
-                trigger,
-                updated_at_ms: now,
-                next_fire_at_ms: if existing.enabled
-                    && (existing.trigger.cron.is_none() || existing.next_fire_at_ms.is_some())
-                { next_fire_at_ms } else { None },
-                ..existing.clone()
-            },
-            None => WorkflowAutomation {
-                revision: file.automation_revisions.get(&automation_ref).copied().unwrap_or(0) + 1,
-                automation_ref,
-                workflow: definition.name.clone(),
-                enabled: !allow_invalid || trigger.cron.is_none() || trigger.webhook.is_some(),
-                trigger,
-                created_at_ms: now,
-                updated_at_ms: now,
-                next_fire_at_ms: if allow_invalid { None } else { next_fire_at_ms },
-                last_fired_at_ms: None,
-                last_run_id: None,
-                diagnostic: None,
-            },
-        };
-        if diagnostic.is_some() {
-            automation.enabled &= automation.trigger.webhook.is_some();
-            automation.next_fire_at_ms = None;
-        }
-        automation.diagnostic = diagnostic;
-        file.automations.push(automation);
-    }
-    Ok(())
-}
-
-fn next_workflow_cron(
-    trigger: &crate::mcp::catalog::WorkflowTrigger,
-    after: u64,
-) -> io::Result<Option<u64>> {
-    trigger
-        .cron
-        .as_deref()
-        .map(|expression| {
-            let schedule = crate::application::scoped_stop::wait_automation::parse_cron(expression)
-                .map_err(|code| io::Error::new(io::ErrorKind::InvalidInput, code))?;
-            // Workflow schedules must have an annual occurrence. 2001 and 2002 are
-            // ordinary years, so the existing 366-day search cannot accept a
-            // leap-only schedule merely because the current date precedes Feb 29.
-            const ORDINARY_YEAR_START_MS: u64 = 978_307_200_000; // 2001-01-01 UTC
-            schedule.next_fire(ORDINARY_YEAR_START_MS, "UTC")
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "workflow_cron_interval_unsupported"))?;
-            schedule.next_fire(after, "UTC")
-                .map_err(|code| io::Error::new(io::ErrorKind::InvalidInput, code))
-        })
-        .transpose()
 }
 
 fn lock_error<T>(_: std::sync::PoisonError<T>) -> io::Error {
@@ -8115,32 +7824,6 @@ fn create_error_text(content: &Value) -> Option<String> {
     )
 }
 
-fn webhook_matches(trigger: &Value, event: &Value) -> bool {
-    if trigger
-        .get("source")
-        .is_some_and(|source| source != &event["source"])
-    {
-        return false;
-    }
-    if trigger
-        .get("event")
-        .is_some_and(|kind| kind != &event["event"])
-    {
-        return false;
-    }
-    trigger
-        .get("match")
-        .and_then(Value::as_object)
-        .is_none_or(|fields| {
-            fields
-                .iter()
-                .all(|(key, value)| event["payload"].get(key) == Some(value))
-        })
-}
-
-pub fn execution_graph(run: &JobRecord) -> Value {
-    graph::execution_graph_input(graph::GraphInput { id: &run.id, metadata: run.metadata.as_ref().unwrap_or(&Value::Null), result: run.result.as_ref().unwrap_or(&Value::Null), completed: run.state == JobState::Completed })
-}
 fn signed_finding(job: &JobRecord) -> bool {
     job.kind == "workflow" && job.request_key.starts_with("coderabbit-fix:github:")
 }
