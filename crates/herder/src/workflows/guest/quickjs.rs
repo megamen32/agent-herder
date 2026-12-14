@@ -1,6 +1,9 @@
 use super::super::*;
 use super::prelude::PRELUDE;
 use rquickjs::{Context, Runtime, Value as JsValue, function::Func};
+#[cfg(test)]
+#[path = "quickjs_tests.rs"]
+mod tests;
 
 #[derive(Default)]
 struct HostState {
@@ -201,17 +204,18 @@ if (typeof limits !== "undefined" && limits && Number.isSafeInteger(limits.cpuMs
             .unwrap_or(0);
         return StepResult::Failed(format!("cpu_budget_exceeded: {limit}"));
     }
+    let pending = if matches!(result, Ok((None, None))) {
+        state.lock().expect("workflow host state is not poisoned").pending.clone()
+    } else { Vec::new() };
+    replay_result(result, pending)
+}
+fn replay_result(result: Result<(Option<String>, Option<Value>), String>, pending: Vec<PendingCall>) -> StepResult {
     match result {
         Err(error) => StepResult::Failed(error),
         Ok((Some(error), _)) => StepResult::Failed(error),
         Ok((None, Some(value))) => StepResult::Completed(value),
         // No result and nothing pending means main returned undefined: the run is complete.
         Ok((None, None)) => {
-            let pending = state
-                .lock()
-                .expect("workflow host state is not poisoned")
-                .pending
-                .clone();
             if pending.is_empty() {
                 StepResult::Completed(Value::Null)
             } else {
