@@ -187,6 +187,12 @@ for (const [name, overrides, expected] of [
   });
 }
 
+test('receipt binding accepts only the uninterrupted new route from this send', () => {
+  const base = {target: 'a', route: 'a', known: false, interrupted: false, outsideSend: false};
+  for (const [changes, ok] of [[{}, true], [{route: 'b'}, false], [{route: null}, false],
+    [{outsideSend: true}, false], [{interrupted: true}, false], [{known: true}, false]])
+    assert.equal(composer.firstSendBound({...base, ...changes}), ok);
+});
 test('first-send receipt after unknown requires this navigation, fresh history and the exact prompt', async () => {
   const clicked = 1797263243246, route = 'new-chat';
   const known = new Set(Array.from({length: 100}, (_, i) => `known-${i}`));

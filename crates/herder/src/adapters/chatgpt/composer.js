@@ -33,6 +33,8 @@ const firstSendWitnessRoute = ({ticketMatches, scopeMatches, targetMatches, targ
   interrupted, route, knownRoute, locationMatches}) =>
   ticketMatches && scopeMatches && targetMatches && target === null && clicked &&
   !interrupted && route && !knownRoute && locationMatches ? route : null;
+const firstSendBound = ({target, route, known, interrupted, outsideSend}) =>
+  !interrupted && !outsideSend && route === target && !known;
 const firstSendReceiptFresh = ({conversationCreated, messageCreated, clickedMs, allowanceMs}) => {
   const conversationMs = typeof conversationCreated === 'string' ? Date.parse(conversationCreated) :
     Number.isFinite(conversationCreated) ? conversationCreated * 1000 : NaN;
@@ -558,8 +560,8 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     const bound = () => validId(target) && exact(target) &&
       (!request.observedId || request.observedId === target) &&
       globalThis[witnessKey] === witness &&
-      (id !== null || (!witness.interrupted && !witness.outsideSend && witness.route === target &&
-        !witness.known.has(target)));
+      (id !== null || firstSendBound({target, route: witness.route, known: witness.known.has(target),
+        interrupted: witness.interrupted, outsideSend: witness.outsideSend}));
     if (!bound()) fail('preflight');
     let users;
     try { users = await userTail(target, witness.expected); }
@@ -591,5 +593,5 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   } finally {
     if (witness.confirmed || witness.interrupted) witness.navigation?.abort();
   }
-}, {draft, allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendReceiptFresh, insertCommand, pressedMode, chatToggle});
+}, {draft, allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendBound, firstSendReceiptFresh, insertCommand, pressedMode, chatToggle});
 })();
