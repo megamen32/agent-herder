@@ -302,6 +302,11 @@ fn watchdog_interrupt_obeys_fences_and_is_idempotent() {
     db.connection().execute("UPDATE humanstop_holds SET released_at=NULL, reason='human-later'", []).unwrap();
     assert!(call().is_err());
     assert_eq!(control.0.load(Ordering::SeqCst), 1);
+    db.connection().execute("UPDATE humanstop_holds SET released_at='later'", []).unwrap();
+    let requests = crate::application::human_request::Store::open(&f.dir.join("state.human-requests.sqlite")).unwrap();
+    requests.create(&crate::application::human_request::Scope { principal: "other".into(), generation: "generation".into(), instance: "profile".into(), session_ref: "s".into(), native_session_id: f.address.native_session_id.clone() }, "human-question", &crate::application::human_request::Question { kind: Default::default(), question: "Need a decision".into(), incident_ref: None }).unwrap();
+    assert!(call().is_err());
+    assert_eq!(control.0.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

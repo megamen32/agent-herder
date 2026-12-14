@@ -91,6 +91,9 @@ async fn handle(
             incident_ref,
             ..
         } => {
+            // Serialize question creation with automated interrupts of this owner.
+            let (_gate, _writer) = authority.lock_bounded(std::time::Duration::from_secs(5))
+                .map_err(|_| "scope_unavailable")?;
             let record = store.create(
                 &scope,
                 &request_key,

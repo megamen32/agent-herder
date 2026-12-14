@@ -260,6 +260,22 @@ impl ScopedAuthority {
             request_key, address: &address,
         };
         if super::scope_held(&tx, &binding)? { return Err(GateError::Unavailable); }
+        let request_path = self.db.with_extension("human-requests.sqlite");
+        match std::fs::symlink_metadata(&request_path) {
+            Ok(metadata) if metadata.file_type().is_file() => {
+                let scope = crate::application::human_request::Scope {
+                    principal: principal.id.0.clone(), generation: generation.clone(),
+                    instance: instance.instance_id.clone(), session_ref: session.0.clone(),
+                    native_session_id: address.native_session_id.clone(),
+                };
+                let store = crate::application::human_request::Store::open(&request_path).map_err(|_| GateError::Unavailable)?;
+                if store.has_outstanding(&scope).map_err(|_| GateError::Unavailable)? {
+                    return Err(GateError::Unavailable);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Err(GateError::Unavailable),
+        }
         let attempt = browser_input::reserve(&tx, control, &session.0, &address, &generation,
             &principal.id.0, request_key, now, Some(expected_delivery_key))?;
         tx.commit().map_err(|_| GateError::Store)?;

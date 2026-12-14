@@ -6,6 +6,12 @@ use std::path::Path;
 pub struct Store(Connection);
 
 impl Store {
+    pub fn has_outstanding(&self, scope: &Scope) -> Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM requests r WHERE json_extract(r.scope,'$.generation')=?1 AND json_extract(r.scope,'$.instance')=?2 AND json_extract(r.scope,'$.session_ref')=?3 AND json_extract(r.scope,'$.native_session_id')=?4 AND r.receipt IS NULL AND NOT EXISTS(SELECT 1 FROM request_waits w WHERE w.request_id=r.id AND w.timed_out=1))",
+            params![scope.generation, scope.instance, scope.session_ref, scope.native_session_id], |r| r.get(0),
+        ).map_err(|_| "human_request_store_unavailable")
+    }
     /// Independent package database alongside the protected owner authority.
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path).map_err(|_| "human_request_store_unavailable")?;
