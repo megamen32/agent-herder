@@ -1,3 +1,4 @@
+mod rendered;
 use std::{collections::HashSet, hash::{BuildHasher, RandomState}, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -11,7 +12,7 @@ use crate::adapters::browser::{
     validate_attachments,
 };
 
-const NATIVE: &str = concat!("(() => {\n", include_str!("rendered.js"), "\nreturn (", include_str!("native.js"), "\n);})()");
+const NATIVE: &str = include_str!("native.js");
 const READ: &str = include_str!("read.js");
 const COMPOSER: &str = concat!(
     "(() => {\n",
@@ -55,50 +56,21 @@ impl ChatGptReader {
             "download" => DOWNLOAD,
             _ => COMPOSER,
         };
-        let gate = if self.cdp.is_bezbrowser() && super::throttle::needs_gate(op, !args["recovery"].is_null()) {
-            let file = super::throttle::acquire(&self.cdp.identity().browser_context_id).await;
-            if file.is_none() { match op {
-                "read" | "receipt" => args["renderOnly"] = json!(true),
-                "click" => args["gateDenied"] = json!(true),
-                _ => return Err(ChatGptReadError::InvalidResponse),
-            }}
-            file
-        } else { None };
-        args["op"] = json!(op);
-        args["scope"] = json!(&self.account_scope);
-        if op == "fill" {
-            args["cdpInput"] = json!(true);
-        }
-        if op == "click" && self.cdp.is_bezbrowser() {
-            args["cdpClick"] = json!(true);
-        }
+        rendered::prepare(&mut args, op, &self.account_scope, self.cdp.is_bezbrowser());
+        let gate = match rendered::admit(self, &mut args).await? {
+            rendered::Admission::Native(file) => file,
+            rendered::Admission::Return(value) => return Ok(value),
+        };
         let expression = || format!("/* herder.chatgpt.{op} */\n({NATIVE})({operation},\n{args})");
         let mut result = self
             .cdp
             .site(op, args.clone(), expression)
             .await
             .map_err(ChatGptReadError::Cdp)?;
-        match result["origin"].as_str() {
-            Some(ORIGIN) => {}
-            Some(_) => return Err(ChatGptReadError::WrongOrigin),
-            None => return Err(ChatGptReadError::InvalidResponse),
-        }
-        if result["error"] == "account" {
-            return Err(ChatGptReadError::AccountMismatch);
-        }
-        match result["scope"].as_str() {
-            Some(scope) if scope == self.account_scope => {}
-            Some(_) => return Err(ChatGptReadError::AccountMismatch),
-            None => return Err(ChatGptReadError::InvalidResponse),
-        }
+        rendered::validate(&result, &self.account_scope)?;
         if result["error"] == "provider" && result["status"] == 429 {
-            let gated = gate.is_some();
-            let stored = gate.is_none_or(|file| super::throttle::block(file, result["retryAfter"].as_str()).is_ok());
-            if gated && stored && op == "receipt" && args["id"].is_null() {
-                return Ok(json!({"id":args["observedId"],"messageId":null}));
-            }
-            if super::throttle::blocked_result(op, result["beforeClick"] == true, stored)? {
-                return Ok(Value::Bool(false));
+            if let Some(value) = rendered::blocked(gate, &args, &result)? {
+                return Ok(value);
             }
         }
         match result["error"].as_str() {

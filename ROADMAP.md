@@ -1,5 +1,7 @@
 # Roadmap
 
+- [ ] ChatGPT Maha: guard against new adapter JavaScript files in CI; keep rendered receipt policy in Rust and browser expressions limited to DOM I/O (#416).
+
 - [ ] ChatGPT Maha: verify recovery after a lost anchor and stage-specific pre-send refusals on the installed native adapter, without replaying uncertain sends.
 
 - [ ] Rollout: [import legacy cadence rows](docs/cadence-scheduler.md) on each owner and verify the first wait receipt before retiring the fenced store.
