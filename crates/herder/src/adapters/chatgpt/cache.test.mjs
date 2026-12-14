@@ -72,6 +72,8 @@ test('passive snapshots and sidebar work offline, reject stale or unrelated data
   state.dataUpdatedAt -= 120000;
   assert.equal((await run('read')).error,'cache_miss');
   assert.equal((await watchdogRead()).value?.messages[0]?.id,'m');
+  context.document.querySelectorAll = () => [];
+  assert.equal((await watchdogRead()).error,'cache_miss');
   dataset.themeAccountId = 'other';
   assert.ok((await run('list')).error);
   assert.equal(calls,0);
