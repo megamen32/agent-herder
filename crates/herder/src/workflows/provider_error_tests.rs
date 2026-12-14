@@ -9,3 +9,10 @@ fn classification_preserves_quota_permanent_and_transient() {
         assert_eq!(quota_reset_ms(error), expected);
     }
 }
+
+#[test]
+fn missing_session_markers_are_case_insensitive() {
+    for (message, expected) in [("THREAD NOT FOUND", true), ("Thread Is Archived", true), ("thread archived", true), ("Session Not Found", true), ("network timeout", false)] {
+        assert_eq!(session_is_gone(message), expected, "{message}");
+    }
+}
