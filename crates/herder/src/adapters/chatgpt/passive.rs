@@ -105,7 +105,16 @@ mod tests {
             select_target(&[good.clone(), good], &expected),
             Err(SelectError::Duplicate)
         );
-        assert_eq!(select_target(&[tab("1", "p", "https://chatgpt.com/c/abc"), tab("2", "p", "https://chatgpt.com/c/abc?x=1")], &expected), Ok(Some("1".into())));
+        assert_eq!(
+            select_target(
+                &[
+                    tab("1", "p", "https://chatgpt.com/c/abc"),
+                    tab("2", "p", "https://chatgpt.com/c/abc?x=1")
+                ],
+                &expected
+            ),
+            Ok(Some("1".into()))
+        );
         let mut changed = tab("1", "p", "https://chatgpt.com/c/abc");
         changed.account = "other".into();
         assert_eq!(
@@ -189,7 +198,9 @@ pub fn select_target(
     };
     let mut urls = std::collections::HashSet::from([target.url.as_str()]);
     for other in matched {
-        if !urls.insert(&other.url) { return Err(SelectError::Duplicate); }
+        if !urls.insert(&other.url) {
+            return Err(SelectError::Duplicate);
+        }
     }
     if target.account != request.account {
         return Err(SelectError::AccountChanged);
@@ -234,6 +245,11 @@ pub(super) fn cache_policy(op: &str, display: bool, denied: bool) -> serde_json:
     }
 }
 
+pub(super) fn watchdog_cache_policy() -> serde_json::Value {
+    json!({"maxAge": 30_000, "reuse": 15_000, "observeBytes": OBSERVE_BYTES,
+        "localOnly": true, "mounted": false, "sidebar": false})
+}
+
 #[test]
 fn only_display_can_use_old_mounted_data_during_cooldown() {
     for (op, display, denied, mounted, sidebar) in [
@@ -253,57 +269,126 @@ fn only_display_can_use_old_mounted_data_during_cooldown() {
     }
 }
 
+#[test]
+fn watchdog_cache_policy_never_permits_network() {
+    let policy = watchdog_cache_policy();
+    assert_eq!(policy["localOnly"], true);
+    assert_eq!(policy["mounted"], false);
+    assert_eq!(policy["sidebar"], false);
+}
+
 impl ChatGptReader {
-    pub async fn read_conversation(&mut self, id: &str) -> Result<Vec<super::NormalizedMessage>, ChatGptReadError> {
+    pub async fn read_conversation(
+        &mut self,
+        id: &str,
+    ) -> Result<Vec<super::NormalizedMessage>, ChatGptReadError> {
         Ok(self.snapshot(id, true).await?.messages)
     }
 
     pub(crate) async fn verify_account_pin(&mut self) -> Result<(), ChatGptReadError> {
+        self.verify_account_pin_mode(false).await
+    }
+
+    async fn verify_account_pin_mode(&mut self, local_only: bool) -> Result<(), ChatGptReadError> {
         let gated = self.cdp.is_bezbrowser();
-        let gate = if gated {
-            super::throttle::admission(&self.cdp.identity().browser_context_id).await.flatten()
-        } else { None };
-        let cache_only = gated && gate.is_none();
-        let result = self.cdp.site("account", json!({"cacheOnly":cache_only,"usePage":true}), || {
-            format!("({})({cache_only},true)", include_str!("account.js"))
-        }).await.map_err(ChatGptReadError::Cdp)?;
-        if result["status"] == 429 && let Some(file) = gate {
-            super::throttle::block(file, result["retryAfter"].as_str()).map_err(|_| ChatGptReadError::InvalidResponse)?;
+        let gate = if gated && !local_only {
+            super::throttle::admission(&self.cdp.identity().browser_context_id)
+                .await
+                .flatten()
+        } else {
+            None
+        };
+        let cache_only = local_only || (gated && gate.is_none());
+        let result = self
+            .cdp
+            .site(
+                "account",
+                json!({"cacheOnly":cache_only,"usePage":true}),
+                || format!("({})({cache_only},true)", include_str!("account.js")),
+            )
+            .await
+            .map_err(ChatGptReadError::Cdp)?;
+        if result["status"] == 429
+            && let Some(file) = gate
+        {
+            super::throttle::block(file, result["retryAfter"].as_str())
+                .map_err(|_| ChatGptReadError::InvalidResponse)?;
             return Err(ChatGptReadError::ProviderStatus(429));
         }
         super::check_chatgpt_scope(&result, &self.account_scope)
     }
 
-    pub async fn read_conversation_snapshot(&mut self, id: &str) -> Result<ConversationSnapshot, ChatGptReadError> {
+    pub async fn read_conversation_snapshot(
+        &mut self,
+        id: &str,
+    ) -> Result<ConversationSnapshot, ChatGptReadError> {
         self.snapshot(id, false).await
     }
-    pub(super) async fn snapshot(&mut self, id: &str, display_only: bool) -> Result<ConversationSnapshot, ChatGptReadError> {
+    pub(super) async fn snapshot(
+        &mut self,
+        id: &str,
+        display_only: bool,
+    ) -> Result<ConversationSnapshot, ChatGptReadError> {
+        self.snapshot_mode(id, display_only, false).await
+    }
+    async fn snapshot_mode(
+        &mut self,
+        id: &str,
+        display_only: bool,
+        cache_only: bool,
+    ) -> Result<ConversationSnapshot, ChatGptReadError> {
         super::native::check_id(id)?;
-        let mut value = self.native("read", json!({"id": id, "displayOnly":display_only})).await?;
+        let mut value = self
+            .native(
+                "read",
+                json!({"id": id, "displayOnly":display_only,"watchdogCacheOnly":cache_only}),
+            )
+            .await?;
         if value["id"].as_str() != Some(id) {
-            return Err(ChatGptReadError::Normalize(super::NormalizeError::ConversationMismatch));
+            return Err(ChatGptReadError::Normalize(
+                super::NormalizeError::ConversationMismatch,
+            ));
         }
         let omitted = value["omitted"].as_bool();
         let contiguous_tail_start = value["contiguous_tail_start"].as_str().map(str::to_owned);
         let messages = serde_json::from_value(value["messages"].take())
             .map_err(|_| ChatGptReadError::InvalidResponse)?;
-        Ok(ConversationSnapshot { messages, omitted, contiguous_tail_start })
+        Ok(ConversationSnapshot {
+            messages,
+            omitted,
+            contiguous_tail_start,
+        })
     }
 }
-pub fn snapshot_complete(omitted: Option<bool>, tail: Option<&str>, cursor: Option<&str>, messages: &[super::NormalizedMessage]) -> bool {
+pub fn snapshot_complete(
+    omitted: Option<bool>,
+    tail: Option<&str>,
+    cursor: Option<&str>,
+    messages: &[super::NormalizedMessage],
+) -> bool {
     let Some(cursor) = cursor else { return false };
-    if cursor.is_empty() { return omitted == Some(false); }
-    let Some(index) = messages.iter().position(|message| message.id == cursor) else { return false };
+    if cursor.is_empty() {
+        return omitted == Some(false);
+    }
+    let Some(index) = messages.iter().position(|message| message.id == cursor) else {
+        return false;
+    };
     match omitted {
         Some(false) => true,
-        Some(true) => tail.and_then(|id| messages.iter().position(|message| message.id == id)).is_some_and(|start| start <= index),
+        Some(true) => tail
+            .and_then(|id| messages.iter().position(|message| message.id == id))
+            .is_some_and(|start| start <= index),
         None => false,
     }
 }
 impl PassiveReader {
-    pub async fn read_conversation(
-        &mut self,
-    ) -> Result<ConversationSnapshot, PassiveError> {
+    pub async fn read_cached_conversation(&mut self) -> Result<ConversationSnapshot, PassiveError> {
+        self.reader
+            .snapshot_mode(&self.conversation, false, true)
+            .await
+            .map_err(|error| classify_read_error(&error))
+    }
+    pub async fn read_conversation(&mut self) -> Result<ConversationSnapshot, PassiveError> {
         self.reader
             .read_conversation_snapshot(&self.conversation)
             .await
@@ -324,6 +409,27 @@ pub async fn observe(
     browser_id: &str,
     conversation: &str,
     account: &str,
+) -> Result<Option<PassiveReader>, PassiveError> {
+    observe_mode(mcp, identity, browser_id, conversation, account, false).await
+}
+
+pub async fn observe_cached(
+    mcp: Arc<dyn BrowserMcp + Send + Sync>,
+    identity: CdpTargetIdentity,
+    browser_id: &str,
+    conversation: &str,
+    account: &str,
+) -> Result<Option<PassiveReader>, PassiveError> {
+    observe_mode(mcp, identity, browser_id, conversation, account, true).await
+}
+
+async fn observe_mode(
+    mcp: Arc<dyn BrowserMcp + Send + Sync>,
+    identity: CdpTargetIdentity,
+    browser_id: &str,
+    conversation: &str,
+    account: &str,
+    cache_only: bool,
 ) -> Result<Option<PassiveReader>, PassiveError> {
     let browser = browser_id.to_owned();
     let transport = mcp.clone();
@@ -391,7 +497,7 @@ pub async fn observe(
         reader.close().await;
         return Ok(None);
     }
-    if let Err(error) = reader.verify_account_pin().await {
+    if let Err(error) = reader.verify_account_pin_mode(cache_only).await {
         reader.close().await;
         return Err(classify_read_error(&error));
     }
