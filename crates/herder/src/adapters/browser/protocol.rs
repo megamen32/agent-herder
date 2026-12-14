@@ -190,15 +190,14 @@ impl Runner {
             let snapshot = reader.read_cached_conversation().await;
             let activity = reader.read_cached_activity().await;
             reader.close().await;
-            let snapshot = snapshot.map_err(|_| RpcError::Unavailable)?;
+            let (snapshot, assistant) = snapshot.map_err(|_| RpcError::Unavailable)?;
             let activity = activity.map_err(|_| RpcError::Unavailable)?;
             let status = match activity {
                 super::BrowserActivity::Busy => "running",
                 super::BrowserActivity::Idle => "idle",
                 super::BrowserActivity::Unknown => "unknown",
             };
-            let last = snapshot.messages.iter().rev().find(|message| message.role == crate::adapters::chatgpt::Role::Assistant);
-            return Ok(json!({"id":session_id(params)?,"status":status,"assistant":last.map(|message| &message.text),"messages":snapshot.messages,"omitted":snapshot.omitted}));
+            return Ok(json!({"id":session_id(params)?,"status":status,"assistant":assistant,"messages":snapshot.messages,"omitted":snapshot.omitted}));
         }
         if method == "listSessions" {
                 let options = params.get("options");

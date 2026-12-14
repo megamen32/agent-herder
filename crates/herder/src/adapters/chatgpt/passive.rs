@@ -247,7 +247,7 @@ pub(super) fn cache_policy(op: &str, display: bool, denied: bool) -> serde_json:
 
 pub(super) fn watchdog_cache_policy() -> serde_json::Value {
     json!({"maxAge": 30_000, "reuse": 15_000, "observeBytes": OBSERVE_BYTES,
-        "localOnly": true, "mounted": false, "sidebar": false})
+        "localOnly": true, "mounted": true, "sidebar": false})
 }
 
 #[test]
@@ -273,7 +273,7 @@ fn only_display_can_use_old_mounted_data_during_cooldown() {
 fn watchdog_cache_policy_never_permits_network() {
     let policy = watchdog_cache_policy();
     assert_eq!(policy["localOnly"], true);
-    assert_eq!(policy["mounted"], false);
+    assert_eq!(policy["mounted"], true);
     assert_eq!(policy["sidebar"], false);
 }
 
@@ -329,14 +329,14 @@ impl ChatGptReader {
         id: &str,
         display_only: bool,
     ) -> Result<ConversationSnapshot, ChatGptReadError> {
-        self.snapshot_mode(id, display_only, false).await
+        self.snapshot_mode(id, display_only, false).await.map(|(snapshot, _)| snapshot)
     }
     async fn snapshot_mode(
         &mut self,
         id: &str,
         display_only: bool,
         cache_only: bool,
-    ) -> Result<ConversationSnapshot, ChatGptReadError> {
+    ) -> Result<(ConversationSnapshot, Option<String>), ChatGptReadError> {
         super::native::check_id(id)?;
         let mut value = self
             .native(
@@ -353,11 +353,15 @@ impl ChatGptReader {
         let contiguous_tail_start = value["contiguous_tail_start"].as_str().map(str::to_owned);
         let messages = serde_json::from_value(value["messages"].take())
             .map_err(|_| ChatGptReadError::InvalidResponse)?;
-        Ok(ConversationSnapshot {
+        let live = value["watchdog_assistant"]["text"].as_str().map(str::to_owned);
+        if cache_only && live.as_ref().is_none_or(|text| text.is_empty()) {
+            return Err(ChatGptReadError::InvalidResponse);
+        }
+        Ok((ConversationSnapshot {
             messages,
             omitted,
             contiguous_tail_start,
-        })
+        }, live))
     }
 }
 pub fn snapshot_complete(
@@ -385,10 +389,11 @@ impl PassiveReader {
     pub async fn read_cached_activity(&mut self) -> Result<crate::adapters::browser::BrowserActivity, PassiveError> {
         self.reader.session_activity(&self.conversation).await.map_err(|error| classify_read_error(&error))
     }
-    pub async fn read_cached_conversation(&mut self) -> Result<ConversationSnapshot, PassiveError> {
+    pub async fn read_cached_conversation(&mut self) -> Result<(ConversationSnapshot, String), PassiveError> {
         self.reader
             .snapshot_mode(&self.conversation, false, true)
             .await
+            .and_then(|(snapshot, live)| live.map(|text| (snapshot, text)).ok_or(ChatGptReadError::InvalidResponse))
             .map_err(|error| classify_read_error(&error))
     }
     pub async fn read_conversation(&mut self) -> Result<ConversationSnapshot, PassiveError> {

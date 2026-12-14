@@ -7,7 +7,7 @@ function contiguousTailStart(messages) {
   }
   return contiguous ? messages[messages.length - contiguous].message.id : null;
 }
-async function readChatGpt(request, {list, activity, conversation, newestFirst, messageText, validId, publicMessage, readFailedBoundary, filesOf, sameAccount, fail}) {
+async function readChatGpt(request, {list, activity, conversation, newestFirst, messageText, validId, publicMessage, readFailedBoundary, filesOf, sameAccount, fail, exact}) {
   if (request.op === 'list') {
     const ids = new Set();
     const size = Math.min(100, request.limit);
@@ -74,9 +74,18 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
     messages.push(item);
   }
   messages.sort((a, b) => b.order - a.order);
+  let watchdog_assistant;
+  if (request.watchdogCacheOnly) {
+    if (!exact(id)) fail('identity');
+    const nodes = document.querySelectorAll('main [data-message-author-role="assistant"][data-message-id]');
+    const last = nodes[nodes.length - 1];
+    const messageId = last?.getAttribute('data-message-id'), text = last?.innerText?.trim();
+    if (!validId(messageId) || !text || text.length > budget) fail('cache_miss');
+    watchdog_assistant = {id: messageId, text};
+  }
   if (!await sameAccount()) fail('account');
   return {id, messages: messages.map(item => item.message), omitted: count === 180 || messages.length !== count || traversed === 1024,
-    contiguous_tail_start: contiguousTailStart(messages)};
+    contiguous_tail_start: contiguousTailStart(messages), ...(watchdog_assistant && {watchdog_assistant})};
 }
 return readChatGpt;
 })()
