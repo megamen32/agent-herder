@@ -39,6 +39,8 @@ pub struct ChatRecord {
     pub queue: Vec<Start>,
     #[serde(default)]
     pub roles: Option<roles::Reservation>,
+    #[serde(default)]
+    pub runtime: tick::Runtime,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +74,7 @@ impl ChatRecord {
             active: None,
             queue: Vec::new(),
             roles: None,
+            runtime: Default::default(),
         }
     }
 }
