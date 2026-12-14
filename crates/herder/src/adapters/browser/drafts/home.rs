@@ -35,6 +35,9 @@ pub(super) fn save_transition(
 ) -> io::Result<()> {
     let arming = matches!(change, Transition::ArmChatGpt(..));
     let mut next = record.transition(provider, change)?;
+    if next.chatgpt_attempt.is_none() {
+        next.extra.remove(ORDER);
+    }
     if !arming {
         return save(dir, guard, &next);
     }
@@ -171,6 +174,18 @@ fn home_proof_requires_confirmed_input_in_same_profile_after_restart() {
     };
     let store = reopen("one");
     let id = store.create("home").unwrap().id;
+    store.begin(&id).unwrap();
+    store
+        .arm_chatgpt(&id, "cancelled", "cancelled", "ticket0", "tab0", vec![])
+        .unwrap();
+    store.reset(&id).unwrap();
+    let (provider, dir, _guard) = store.directory(false).unwrap();
+    assert!(
+        !read_record(&dir, provider, &id)
+            .unwrap()
+            .extra
+            .contains_key(ORDER)
+    );
     let other = store.create("second").unwrap().id;
     store.begin(&other).unwrap();
     store
