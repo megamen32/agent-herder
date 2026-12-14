@@ -11,7 +11,7 @@ use crate::adapters::browser::{
     validate_attachments,
 };
 
-const NATIVE: &str = include_str!("native.js");
+const NATIVE: &str = concat!("(() => {\n", include_str!("rendered.js"), "\nreturn (", include_str!("native.js"), "\n);})()");
 const READ: &str = include_str!("read.js");
 const COMPOSER: &str = concat!(
     "(() => {\n",
@@ -22,17 +22,7 @@ const CANCEL: &str = include_str!("cancel.js");
 const DOWNLOAD: &str = include_str!("download.js");
 const ORIGIN: &str = "https://chatgpt.com";
 
-pub(super) fn regular_chat_url(href: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(href) else {
-        return false;
-    };
-    url.origin().ascii_serialization() == ORIGIN
-        && url.query().is_none()
-        && url.fragment().is_none()
-        && (url.path() == "/" || url.path().strip_prefix("/c/").is_some_and(native_id))
-}
-
-pub(super) use super::read_error::{check_id, native_id};
+pub(super) use super::read_error::{check_id, native_id, regular_chat_url};
 use super::read_error::{baseline_error, upload_refusal_is_before_send};
 
 fn upload_descriptors(files: &[BrowserAttachment]) -> Result<Value, BrowserSubmitError> {
@@ -67,7 +57,11 @@ impl ChatGptReader {
         };
         let gate = if self.cdp.is_bezbrowser() && super::throttle::needs_gate(op, !args["recovery"].is_null()) {
             let file = super::throttle::acquire(&self.cdp.identity().browser_context_id).await;
-            if file.is_none() { if op != "click" { return Err(ChatGptReadError::InvalidResponse); } args["gateDenied"] = json!(true); }
+            if file.is_none() { match op {
+                "read" | "receipt" => args["renderOnly"] = json!(true),
+                "click" => args["gateDenied"] = json!(true),
+                _ => return Err(ChatGptReadError::InvalidResponse),
+            }}
             file
         } else { None };
         args["op"] = json!(op);
@@ -99,6 +93,7 @@ impl ChatGptReader {
         }
         if result["error"] == "provider" && result["status"] == 429 && let Some(file) = gate {
             super::throttle::block(file, result["retryAfter"].as_str()).map_err(|_| ChatGptReadError::InvalidResponse)?;
+            if op == "receipt" && args["id"].is_null() { return Ok(json!({"id":args["observedId"],"messageId":null})); }
             if op == "click" && result["beforeClick"] == true {
                 return Ok(Value::Bool(false));
             }

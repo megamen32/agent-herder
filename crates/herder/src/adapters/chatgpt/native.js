@@ -206,6 +206,14 @@ async function chatGptNative(operation, request) {
       const observed = await loadSession();
       return observed?.account?.id === account && (!userioBound || observed.user?.id === user);
     };
+    if (typeof readRenderedTurn === 'function' && (request.op === 'receipt' || request.op === 'read')) {
+      const rendered = readRenderedTurn(request, exact, surface);
+      if (rendered) return {origin, scope, value:rendered};
+      if (request.renderOnly) {
+        if (request.op === 'receipt') return {origin, scope, value:{id:request.observedId ?? null, messageId:null}};
+        fail('invalid');
+      }
+    }
     const value = await operation(request, {get, list, activity, conversation, fullConversation, newestFirst, messageText, sameAccount,
       validId, validName, validMime, publicMessage, readFailedBoundary, filesOf, fail, exact, surface, visible});
     return {origin, scope, value};

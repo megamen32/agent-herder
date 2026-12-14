@@ -483,7 +483,12 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
         const next = url.pathname.slice(3);
         if (witness.route === null && localRoute(url.pathname) && url.origin === location.origin &&
             !url.search && !url.hash && !event.userInitiated && event.navigationType !== 'traverse' &&
-            !event.sourceElement?.closest('a')) return;
+            !event.sourceElement?.closest('a')) {
+          const local = decodeURIComponent(next);
+          if (witness.local && witness.local !== local) witness.interrupted = true;
+          witness.local = local;
+          return;
+        }
         if (event.userInitiated || event.navigationType === 'traverse' || event.sourceElement?.closest('a') ||
             url.origin !== location.origin || url.search || url.hash) witness.interrupted = true;
         if (url.pathname !== '/' || witness.route !== null) {
