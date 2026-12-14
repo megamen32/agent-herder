@@ -11,7 +11,9 @@ const draft = editor => {
   if (typeof editor.value === 'string') return editor.value;
   // CDP inserts one paragraph per line; innerText adds paragraph spacing.
   const lines = Array.from(editor.childNodes || []);
-  const plain = p => p.tagName === 'P' && (!p.children.length ||
+  const autoLink = el => el.tagName === 'SPAN' && el.hasAttribute('data-rich-text-generated-autolink') &&
+    el.textContent && el.innerText === el.textContent && el.getAttribute('text-link-href') === el.textContent;
+  const plain = p => p.tagName === 'P' && (Array.from(p.children).every(autoLink) ||
     (!p.textContent && p.children.length === 1 && p.children[0].tagName === 'BR'));
   return lines.length > 1 && lines.every(plain) ? lines.map(p => p.textContent).join('\n') : editor.innerText;
 };
