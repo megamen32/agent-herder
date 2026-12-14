@@ -6,7 +6,7 @@ use serde::Deserialize;
 #[path = "autopilot_review/tests.rs"]
 mod tests;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Done,
     Continue(String),

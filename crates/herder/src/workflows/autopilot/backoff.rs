@@ -20,6 +20,12 @@ pub fn poll(state: Backoff, now_ms: u64) -> Poll {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn autopilot_success_resets_all_states() {
+        for state in [Backoff::default(), Backoff { failures: 3, until_ms: 999 }, Backoff { failures: u32::MAX, until_ms: u64::MAX }] {
+            assert_eq!(success(state), Backoff::default());
+        }
+    }
 
     #[test]
     fn autopilot_backoff_increases_caps_jitters_and_resets() {

@@ -94,8 +94,8 @@ pub fn save_chat(repository: &WorkflowRepository, workflow: &str, record: &ChatR
             if state.secret { return Err(io::Error::other("autopilot chat state is secret")); }
             serde_json::from_value::<ChatRecord>(state.value.clone()).map(|chat| chat.roles).map_err(io::Error::other)
         }).transpose()?.flatten() } else { None };
-    let reserved: Vec<_> = file.state.iter().filter(|state| !(state.workflow == workflow && state.key == key) && !state.secret)
-        .filter_map(|state| super::roles::reservation_from_entry(&state.key, &state.value)).collect();
+    let reserved: Vec<_> = file.state.iter().filter(|state| !(state.workflow == workflow && state.key == key))
+        .filter_map(|state| super::roles::reservation_entry(&state.key, &state.value, state.secret)).collect();
     match super::roles::save_decision(record.active.is_some(), previous_roles.as_ref(), record.roles.as_ref(), &reserved) {
         super::roles::SaveDecision::Save => {},
         super::roles::SaveDecision::Conflict => return Ok(false),
