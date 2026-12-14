@@ -745,7 +745,7 @@ impl DraftStore {
         {
             return Ok(());
         }
-        save(&dir, &guard, &record.transition(provider, change)?)
+        home::save_transition(&dir, &guard, provider, record, change)
     }
 
     pub(super) fn begin(&self, id: &str) -> io::Result<()> {

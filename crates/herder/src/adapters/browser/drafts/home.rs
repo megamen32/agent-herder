@@ -1,16 +1,74 @@
 use super::*;
 
-// Creation order is not send order. Any unresolved attempt can be the latest send.
-fn confirmed_home_input(drafts: Vec<Draft>, binding: &str) -> Option<String> {
-    let mut attempts = drafts.into_iter().filter(|d| d.chatgpt_attempt.is_some());
-    let draft = attempts.next()?;
-    if attempts.any(|d| d.state != DraftState::Admitted) {
-        return None;
+const ORDER: &str = "chatGptArmOrder";
+
+fn attempts(dir: &Path, provider: Provider) -> io::Result<Vec<(u64, Record)>> {
+    let mut rows = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|s| s.strip_suffix(".json"))
+            .filter(|s| uuid(s))
+        else {
+            continue;
+        };
+        let record = read_record(dir, provider, &format!("draft:{id}"))?;
+        if record.chatgpt_attempt.is_some() {
+            let order = match record.extra.get(ORDER) {
+                Some(n) => n.as_u64().ok_or_else(invalid_record)?,
+                None => 0,
+            };
+            rows.push((order, record));
+        }
     }
+    Ok(rows)
+}
+
+// The account lock serializes arming. Legacy attempts precede every stamped one.
+pub(super) fn save_transition(
+    dir: &Path,
+    guard: &File,
+    provider: Provider,
+    record: Record,
+    change: Transition<'_>,
+) -> io::Result<()> {
+    let arming = matches!(change, Transition::ArmChatGpt(..));
+    let mut next = record.transition(provider, change)?;
+    if !arming {
+        return save(dir, guard, &next);
+    }
+    let last = attempts(dir, provider)?
+        .into_iter()
+        .map(|(n, _)| n)
+        .max()
+        .unwrap_or(0);
+    next.extra.insert(
+        ORDER.into(),
+        last.checked_add(1).ok_or_else(invalid_record)?.into(),
+    );
+    save(dir, guard, &next)
+}
+
+fn confirmed_home_input(drafts: Vec<(u64, Draft)>, binding: &str) -> Option<String> {
+    let mut latest = None;
+    let mut seen = std::collections::BTreeSet::new();
+    for (order, draft) in drafts {
+        if draft.chatgpt_attempt.is_none() {
+            continue;
+        }
+        if draft.state != DraftState::Admitted || (order != 0 && !seen.insert(order)) {
+            return None;
+        }
+        if order > 0 && latest.as_ref().is_none_or(|(n, _)| order > *n) {
+            latest = Some((order, draft));
+        }
+    }
+    let (_, draft) = latest?;
     let attempt = draft.chatgpt_attempt?;
-    (draft.state == DraftState::Admitted
-        && attempt.binding == binding
-        && draft.target_id.as_ref() == Some(&attempt.target)
+    (attempt.binding == binding
+        && draft.target_id.is_some()
+        && !attempt.target.is_empty()
         && draft.first_message.is_some()
         && draft.remote_id.is_some()
         && !attempt.input.trim().is_empty()
@@ -20,7 +78,23 @@ fn confirmed_home_input(drafts: Vec<Draft>, binding: &str) -> Option<String> {
 
 impl DraftStore {
     pub(in crate::adapters::browser) fn home_proof(&self) -> Option<String> {
-        confirmed_home_input(self.list().ok()?, &self.target_binding)
+        let (provider, dir, guard) = self.directory(false).ok()?;
+        guard.lock_shared().ok()?;
+        let drafts = attempts(&dir, provider)
+            .ok()?
+            .into_iter()
+            .map(|(n, r)| {
+                (
+                    n,
+                    r.into_draft(
+                        provider,
+                        &self.target_binding,
+                        self.legacy_target_binding.as_deref(),
+                    ),
+                )
+            })
+            .collect();
+        confirmed_home_input(drafts, &self.target_binding)
     }
 }
 
@@ -49,19 +123,33 @@ fn unresolved_attempt_blocks_older_proof() {
         ..confirmed.clone()
     };
     assert_eq!(
-        confirmed_home_input(vec![unknown.clone(), confirmed.clone()], "profile"),
+        confirmed_home_input(
+            vec![(0, unknown.clone()), (1, confirmed.clone())],
+            "profile"
+        ),
         None
     );
     assert_eq!(
-        confirmed_home_input(vec![confirmed.clone(), unknown], "profile"),
+        confirmed_home_input(vec![(1, confirmed.clone()), (2, unknown)], "profile"),
         None
     );
     assert_eq!(
-        confirmed_home_input(vec![confirmed.clone()], "foreign"),
+        confirmed_home_input(vec![(1, confirmed.clone())], "foreign"),
         None
     );
     assert_eq!(
-        confirmed_home_input(vec![confirmed], "profile").as_deref(),
+        confirmed_home_input(vec![(0, confirmed.clone())], "profile"),
+        None
+    );
+    assert_eq!(
+        confirmed_home_input(
+            vec![(1, confirmed.clone()), (1, confirmed.clone())],
+            "profile"
+        ),
+        None
+    );
+    assert_eq!(
+        confirmed_home_input(vec![(1, confirmed)], "profile").as_deref(),
         Some("prior")
     );
 }
@@ -84,6 +172,19 @@ fn home_proof_requires_confirmed_input_in_same_profile_after_restart() {
     };
     let store = reopen("one");
     let id = store.create("home").unwrap().id;
+    let other = store.create("second").unwrap().id;
+    store.begin(&other).unwrap();
+    store
+        .arm_chatgpt(&other, "other", "older", "ticket2", "tab2", vec![])
+        .unwrap();
+    store
+        .bind(
+            &other,
+            "c0010000-0000-4000-8000-000000000002",
+            "message2",
+            "tab2",
+        )
+        .unwrap();
     store.begin(&id).unwrap();
     store
         .arm_chatgpt(&id, "input", "prior\n", "ticket", "tab", vec![])
@@ -97,6 +198,8 @@ fn home_proof_requires_confirmed_input_in_same_profile_after_restart() {
             "tab",
         )
         .unwrap();
+    assert_eq!(store.home_proof().as_deref(), Some("prior\n"));
+    store.retarget(&id, "tab", "reopened").unwrap();
     drop(store);
     assert_eq!(reopen("two").home_proof(), None);
     assert_eq!(reopen("one").home_proof().as_deref(), Some("prior\n"));

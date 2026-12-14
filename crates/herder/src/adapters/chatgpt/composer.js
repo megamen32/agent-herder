@@ -1,4 +1,6 @@
 const useChatGptComposer = (() => {
+const allowClear = (s, text, prior) => typeof prior === 'string' && prior.trim().length > 0 &&
+  text === prior && s.editor && s.form && s.clean && s.settled && s.account && s.focused && s.selected;
 const waitForComposer = (home, {editor, busy}) => !editor || (home && busy);
 const baselineBlocker = (available, empty, clean, unsettled) => {
   if (!available) return 'editor_unavailable';
@@ -236,25 +238,28 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   // background tab can leave it behind. Clear it only when it is exactly the
   // text Herder just sent, so a person's own draft is never touched.
   const clearDraft = async (editor, form, prior) => {
-    const unchanged = () => {
+    if (!editor || !form) return false;
+    const unchanged = (account, focused = true, selected = true) => {
       const current = controls(null);
-      return current.editor === editor && current.form === form && clean(form) &&
-        !unsettled(null, editor) && draft(editor) === prior;
+      return allowClear({editor: current.editor === editor, form: current.form === form,
+        clean: clean(form), settled: !unsettled(null, editor), account, focused, selected}, draft(editor), prior);
     };
-    if (!editor || typeof prior !== 'string' || !prior.trim() || !unchanged() ||
-        !await sameAccount() || !unchanged()) return false;
+    if (!unchanged(true)) return false;
+    const account = await sameAccount();
+    if (!unchanged(account)) return false;
     editor.focus();
-    if (!unchanged() || document.activeElement !== editor) return false;
+    if (!unchanged(account, document.activeElement === editor)) return false;
+    let selected;
     if (typeof editor.select === 'function') {
       editor.select();
-      if (editor.selectionStart !== 0 || editor.selectionEnd !== prior.length) return false;
+      selected = editor.selectionStart === 0 && editor.selectionEnd === prior.length;
     } else {
       const selection = getSelection();
       selection.selectAllChildren(editor);
-      if (selection.rangeCount !== 1 || selection.anchorNode !== editor || selection.anchorOffset !== 0 ||
-          selection.focusNode !== editor || selection.focusOffset !== editor.childNodes.length) return false;
+      selected = selection.rangeCount === 1 && selection.anchorNode === editor && selection.anchorOffset === 0 &&
+          selection.focusNode === editor && selection.focusOffset === editor.childNodes.length;
     }
-    if (document.activeElement !== editor || !unchanged()) return false;
+    if (!unchanged(account, document.activeElement === editor, selected)) return false;
     document.execCommand('delete');
     if (!empty(editor)) return false;
     // The site persists the draft asynchronously; keep the page alive for it.
@@ -584,5 +589,5 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   } finally {
     if (witness.confirmed || witness.interrupted) witness.navigation?.abort();
   }
-}, {waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision});
+}, {allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision});
 })();

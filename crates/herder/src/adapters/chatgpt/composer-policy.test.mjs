@@ -5,6 +5,12 @@ import {test} from 'node:test';
 import {runInNewContext} from 'node:vm';
 
 const source = await readFile(new URL('composer.js', import.meta.url), 'utf8');
+test('cleanup requires every observed guard and exact nonblank text', () => {
+  const state = {editor: true, form: true, clean: true, settled: true, focused: true, selected: true, account: true};
+  assert.equal(composer.allowClear(state, ' prior', ' prior'), true);
+  for (const key of Object.keys(state)) assert.equal(composer.allowClear({...state, [key]: false}, 'a', 'a'), false);
+  for (const [text, prior] of [['a', 'a '], [' ', ' '], ['', undefined]]) assert.equal(composer.allowClear(state, text, prior), false);
+});
 test('fresh baseline uses only prior evidence, even when the new prompt matches', async () => {
   for (const [priorHome, value, allowed] of [
     [undefined, 'new', false], ['prior', 'new', false], ['prior', 'prior ', false], ['prior', 'prior', true],
