@@ -931,7 +931,7 @@ fn pure_user(row: &Value) -> bool {
 
 // A delivered synthetic continuation is the input to its own failed turn.
 // Only our session-bound, deterministic queue metadata can substitute for a user.
-fn recovery_input(row: &Value, sid: &str) -> bool {
+pub(crate) fn recovery_input(row: &Value, sid: &str) -> bool {
     if pure_user(row) {
         return true;
     }
@@ -1016,7 +1016,7 @@ fn valid_model_component(value: &str) -> bool {
             .any(|ch| ch.is_whitespace() || ch.is_control())
 }
 
-fn recovery_id(sid: &str, key: &str) -> Option<String> {
+pub(crate) fn recovery_id(sid: &str, key: &str) -> Option<String> {
     let suffix = key
         .strip_prefix(KEY_PREFIX)
         .or_else(|| key.strip_prefix(WAIT_WAKE_PREFIX))
