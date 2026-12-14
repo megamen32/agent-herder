@@ -1,0 +1,152 @@
+use super::*;
+#[cfg(test)]
+#[path = "compiler_tests.rs"]
+mod tests;
+
+pub fn validate_source(source: &str) -> io::Result<()> {
+    compile_workflow(source).map(|_| ())
+}
+
+pub(super) const TYPESCRIPT_DRIVER: &str = r#"
+const fs = require('fs');
+const ts = require(process.argv[1]);
+const sourcePath = process.argv[2];
+const facadePath = process.argv[3];
+const source = fs.readFileSync(sourcePath, 'utf8');
+const typecheckSource = source.replace(/\bglobalThis\./g, 'workflowGlobal.');
+fs.writeFileSync(sourcePath + '.typecheck.ts', typecheckSource);
+const options = {
+  strict: true,
+  target: ts.ScriptTarget.ES2020,
+  module: ts.ModuleKind.ESNext,
+  lib: ['lib.es2020.d.ts'],
+  noEmit: true,
+  skipLibCheck: true,
+};
+const typecheckPath = require('path').resolve(sourcePath + '.typecheck.ts');
+const program = ts.createProgram([typecheckPath, facadePath], options);
+const diagnostics = ts.getPreEmitDiagnostics(program).filter(d => !d.file || d.file.fileName === typecheckPath);
+if (diagnostics.length) {
+  const host = { getCanonicalFileName: f => f, getCurrentDirectory: () => require('path').dirname(typecheckPath), getNewLine: () => '\n' };
+  process.stderr.write(ts.formatDiagnostics(diagnostics, host));
+  process.exit(2);
+}
+const parsed = program.getSourceFile(typecheckPath);
+const checker = program.getTypeChecker();
+const facadeCalls = new Set(['ask','agent','mcp','deliver','callback','sleep','wait','git','herder','log','phase','now','step','artifact','report','exec']);
+const bareStepCalls = [];
+const isFacadeSymbol = identifier => {
+  const symbol = checker.getSymbolAtLocation(identifier);
+  return symbol?.declarations?.some(declaration => declaration.getSourceFile().fileName === facadePath) ?? false;
+};
+const inspectStepBody = body => {
+  const visit = node => {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && facadeCalls.has(node.expression.text) && isFacadeSymbol(node.expression)) {
+      const pos = parsed.getLineAndCharacterOfPosition(node.expression.getStart(parsed));
+      bareStepCalls.push(`${sourcePath}:${pos.line + 1}:${pos.character + 1} ${node.expression.text}() inside step body; use s.${node.expression.text}()`);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(body);
+};
+const findSteps = node => {
+  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'step' && isFacadeSymbol(node.expression)) {
+    const body = node.arguments[node.arguments.length - 1];
+    if ((ts.isArrowFunction(body) || ts.isFunctionExpression(body)) && body.body) inspectStepBody(body.body);
+  }
+  ts.forEachChild(node, findSteps);
+};
+findSteps(parsed);
+if (bareStepCalls.length) {
+  process.stderr.write(bareStepCalls.join('\n') + '\n');
+  process.exit(2);
+}
+const limitsDeclaration = ts.createSourceFile(sourcePath, source, ts.ScriptTarget.ES2020, true).statements.find(s => ts.isVariableStatement(s)
+  && s.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)
+  && s.declarationList.declarations.some(d => ts.isIdentifier(d.name) && d.name.text === 'limits'));
+const instrumented = limitsDeclaration
+  ? source.slice(0, limitsDeclaration.end) + '\nif (limits && Number.isSafeInteger(limits.cpuMs) && limits.cpuMs >= 0) __setCpuLimit(limits.cpuMs);\n' + source.slice(limitsDeclaration.end)
+  : source;
+const runnable = instrumented
+  .replace(/export\s+default\s+/g, 'globalThis.main = ')
+  .replace(/export\s+(?=(const|let|var|function|class)\b)/g, '');
+process.stdout.write(ts.transpileModule(runnable, {
+  compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.None },
+}).outputText);
+"#;
+
+pub(super) fn typescript_module() -> Option<PathBuf> {
+    let configured = std::env::var_os("AGENT_HERDER_TYPESCRIPT_MODULE").map(PathBuf::from);
+    let discovered = std::env::current_dir().ok().into_iter().flat_map(|dir| {
+        dir.ancestors()
+            .map(|ancestor| ancestor.join("node_modules/typescript/lib/typescript.js"))
+            .collect::<Vec<_>>()
+    });
+    configured
+        .into_iter()
+        .chain(discovered)
+        .find(|path| path.is_file())
+}
+
+pub fn compile_workflow(source: &str) -> io::Result<String> {
+    if let Some(message) = preflight(source) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+    }
+    let module = typescript_module().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "TypeScript compiler is unavailable: start herder from a checkout with node_modules/typescript or set AGENT_HERDER_TYPESCRIPT_MODULE",
+        )
+    })?;
+    let directory = tempfile::tempdir()?;
+    let source_path = directory.path().join("workflow.ts");
+    let facade_path = directory.path().join("workflow-facade.d.ts");
+    fs::write(&source_path, source)?;
+    fs::write(&facade_path, FACADE_DTS)?;
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(TYPESCRIPT_DRIVER)
+        .arg(&module)
+        .arg(&source_path)
+        .arg(&facade_path)
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        // The driver reports positions relative to its temporary directory: the author sees workflow.ts lines.
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            if detail.is_empty() {
+                "workflow typecheck failed".into()
+            } else {
+                detail
+            },
+        ));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+
+fn preflight(source: &str) -> Option<&'static str> {
+    for (needle, message) in [
+        (
+            "Date.now",
+            "Date.now is unavailable in workflows; use now()",
+        ),
+        ("Math.random", "Math.random is unavailable in workflows"),
+        (
+            "setTimeout",
+            "timers are unavailable in workflows; use sleep()",
+        ),
+        (
+            "setInterval",
+            "timers are unavailable in workflows; use sleep()",
+        ),
+    ] {
+        if source.contains(needle) {
+            return Some(message);
+        }
+    }
+    None
+}
