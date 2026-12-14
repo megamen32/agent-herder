@@ -28,7 +28,13 @@ fn mismatch_never_reads_native_receipt() {
     let seen = count.clone();
     let loader: native_exec::ReplayLoader = Arc::new(move |_| { seen.fetch_add(1, Ordering::SeqCst); Ok(json!(7)) });
     for (input, expected, reads) in [(json!({"argv":["other"]}), false, 0), (args, true, 1)] {
-        assert_eq!(journal_response(&value, &input, Some(&loader))["ok"], expected);
+        let response = journal_response(&value, &input, Some(&loader));
+        assert_eq!(response["ok"], expected);
+        if expected { assert_eq!(response["value"], 7); }
         assert_eq!(count.load(Ordering::SeqCst), reads);
     }
+    let failed: native_exec::ReplayLoader = Arc::new(|_| Err(native_exec::ExecError::new("receipt_denied", "no")));
+    let response = journal_response(&value, &json!({"argv":["one"]}), Some(&failed));
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["error"]["code"], "receipt_denied");
 }
