@@ -2,7 +2,6 @@ use super::*;
 
 const ORDER: &str = "chatGptArmOrder";
 const PRIOR: &str = "chatGptPriorUnordered";
-const DEFERRED: &str = "chatGptDeferredCleanup";
 
 fn unordered(rows: &[(u64, Record)]) -> serde_json::Value {
     let mut ids: Vec<_> = rows
@@ -59,7 +58,6 @@ pub(super) fn save_transition(
     if !arming {
         return save(dir, guard, &next);
     }
-    next.extra.remove(DEFERRED);
     let order = attempts(dir, provider).ok().and_then(|rows| {
         next.extra.insert(PRIOR.into(), unordered(&rows));
         rows.into_iter()
@@ -98,58 +96,30 @@ fn confirmed_home_input(drafts: Vec<(u64, Draft)>, binding: &str) -> Option<Stri
     .then_some(attempt.text)
 }
 
+fn cutoff(now: i64, remaining: u128) -> Option<i64> {
+    let budget = i64::try_from(remaining).ok()?.checked_sub(1000)?;
+    if budget <= 0 {
+        return None;
+    }
+    now.checked_add(budget)
+}
+
+#[test]
+fn cutoff_reserves_time_before_timeout() {
+    for (ms, expected) in [(0, None), (1000, None), (1001, Some(11)), (u128::MAX, None)] {
+        assert_eq!(cutoff(10, ms), expected);
+    }
+}
+
 impl DraftStore {
-    pub(in crate::adapters::browser) fn defer_cleanup(
-        &self,
-        key: &str,
-        target: &str,
-        text: &str,
-    ) -> io::Result<()> {
-        let (provider, dir, guard) = self.directory(false)?;
-        guard.lock()?;
-        let mut r = read_record(&dir, provider, key)?;
-        let a = r.chatgpt_attempt.as_ref().ok_or_else(conflict)?;
-        if r.state != DraftState::Sending
-            || a.binding != self.target_binding
-            || a.target != target
-            || a.text != text
-        {
-            return Err(conflict());
-        }
-        r.extra.insert(
-            DEFERRED.into(),
-            serde_json::json!({"binding":a.binding,"target":target,"text":text}),
-        );
-        save(&dir, &guard, &r)
-    }
-
-    pub(in crate::adapters::browser) fn deferred(&self, key: &str, target: &str) -> Option<String> {
-        let (provider, dir, guard) = self.directory(false).ok()?;
-        guard.lock_shared().ok()?;
-        let r = read_record(&dir, provider, key).ok()?;
-        let d = r.extra.get(DEFERRED)?;
-        if d["binding"] != self.target_binding
-            || d["target"] != target
-            || attempts(&dir, provider)
-                .ok()?
-                .iter()
-                .any(|(_, row)| row.state != DraftState::Admitted)
-        {
-            return None;
-        }
-        Some(d["text"].as_str()?.to_owned())
-    }
-
     pub(in crate::adapters::browser) fn baseline_proof(
         &self,
-        key: &str,
-        target: &str,
         deadline: tokio::time::Instant,
     ) -> Option<(String, i64)> {
-        let text = self.deferred(key, target).or_else(|| self.home_proof())?;
+        let text = self.home_proof()?;
         let now = Utc::now().timestamp_millis();
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        Some((text, now + remaining.as_millis() as i64 - 1000))
+        Some((text, cutoff(now, remaining.as_millis())?))
     }
 
     pub(in crate::adapters::browser) fn home_lease(&self) -> io::Result<File> {
@@ -321,11 +291,8 @@ fn home_proof_requires_confirmed_input_in_same_profile_after_restart() {
     store
         .arm_chatgpt(&id, "cancelled", "cancelled", "ticket0", "tab0", vec![])
         .unwrap();
-    store.defer_cleanup(&id, "tab0", "cancelled").unwrap();
     store.reset(&id).unwrap();
-    assert_eq!(store.deferred(&id, "tab0").as_deref(), Some("cancelled"));
-    assert_eq!(store.deferred(&id, "tab1"), None);
-    assert_eq!(reopen("two").deferred(&id, "tab0"), None);
+    assert_eq!(store.home_proof(), None);
     let (provider, dir, _guard) = store.directory(false).unwrap();
     assert!(
         !read_record(&dir, provider, &id)

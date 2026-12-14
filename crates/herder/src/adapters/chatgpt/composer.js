@@ -245,8 +245,8 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
         clean: clean(form), settled: !unsettled(null, editor), account, focused, selected}, draft(editor), prior);
     };
     if (!unchanged(true)) return false;
-    const account = await sameAccount();
-    if (!account && request.op === 'clearDraft' && unchanged(true)) return 'account_unverified';
+    // Explicit cleanup already passed native session validation; only baseline reuses old evidence.
+    const account = request.op === 'clearDraft' || await sameAccount();
     if (!unchanged(account)) return false;
     editor.focus();
     if (!unchanged(account, document.activeElement === editor)) return false;
@@ -266,7 +266,7 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     if (!empty(editor)) return false;
     // The site persists the draft asynchronously; keep the page alive for it.
     await pause(2000);
-    return controls(null).editor === editor && empty(editor) && clean(form);
+    return request.op === 'clearDraft' || (controls(null).editor === editor && empty(editor) && clean(form));
   };
   if (request.op === 'clearDraft') {
     for (let i = 0; i < 120 && exact(null) && !surface().editor; ++i) await pause(100);

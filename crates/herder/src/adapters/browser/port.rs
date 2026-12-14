@@ -297,7 +297,7 @@ impl Page {
 
     pub(super) async fn clear_home_draft(&mut self, text: &str) -> bool {
         match self {
-            Self::ChatGpt(page) => page.clear_home_draft(text).await.is_ok_and(|v| v == true),
+            Self::ChatGpt(page) => page.clear_home_draft(text).await.unwrap_or(false),
             Self::DeepSeek(_) => false,
             Self::Zai(_) => false,
         }
