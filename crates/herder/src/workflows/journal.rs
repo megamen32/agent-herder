@@ -109,7 +109,7 @@ pub(super) fn journal_response(
             response
         }
         JournalValue::Exec { native_exec: saved, .. } => {
-            let loaded = if saved.options_hash == native_exec::options_hash(args) && saved.prepared.is_some() {
+            let loaded = if should_read_receipt(saved, args) {
                 native_loader.map(|loader| loader(saved))
             } else { None };
             let transient = apply_loaded_receipt(saved, loaded);
@@ -118,6 +118,9 @@ pub(super) fn journal_response(
         JournalValue::Ok { value, .. } => json!({"done": true, "ok": true, "value": value}),
         JournalValue::Err { error, .. } => json!({"done": true, "ok": false, "error": error}),
     }
+}
+fn should_read_receipt(saved: &ExecJournal, args: &Value) -> bool {
+    saved.options_hash == native_exec::options_hash(args) && saved.prepared.is_some()
 }
 fn apply_loaded_receipt(saved: &ExecJournal, loaded: Option<Result<Value, native_exec::ExecError>>) -> ExecJournal {
     let mut transient = saved.clone();

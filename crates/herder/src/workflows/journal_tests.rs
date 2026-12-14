@@ -38,3 +38,14 @@ fn mismatch_never_reads_native_receipt() {
     assert_eq!(response["ok"], false);
     assert_eq!(response["error"]["code"], "receipt_denied");
 }
+
+#[test]
+fn receipt_read_requires_matching_arguments_and_prepared_execution() {
+    let args = json!({"argv":["one"]});
+    let prepared = native_exec::PreparedExec { execution_id: "id".into(), options_hash: native_exec::options_hash(&args), principal: "p".into(), instance: "i".into(), run_id: "r".into(), step_key: "s".into(), policy_generation: "g".into(), timeout_ms: 1 };
+    let ready = ExecJournal::completed(prepared);
+    let missing = ExecJournal::failed(native_exec::options_hash(&args), native_exec::ExecError::new("denied", "no"));
+    for (saved, input, expected) in [(&ready, args.clone(), true), (&ready, json!({"argv":["other"]}), false), (&missing, args, false)] {
+        assert_eq!(should_read_receipt(saved, &input), expected);
+    }
+}
