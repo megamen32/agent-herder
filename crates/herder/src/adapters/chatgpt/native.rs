@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-use super::{CdpError, ChatGptReadError, ChatGptReader, NormalizeError, NormalizedMessage};
+use super::{CdpError, ChatGptReadError, ChatGptReader, NormalizeError};
 use crate::adapters::browser::{
     BrowserActivity, BrowserAttachment, BrowserSubmitError, MAX_ATTACHMENT_BYTES, RecoveryInput,
     validate_attachments,
@@ -68,7 +68,12 @@ impl ChatGptReader {
             .await
             .map_err(ChatGptReadError::Cdp)?;
         rendered::validate(&result, &self.account_scope)?;
-        if result["error"] == "provider" && result["status"] == 429 {
+        if result["error"] == "cache_miss" && args["cachePolicy"]["mounted"] == true {
+            return rendered::display_turn(self, &args).await;
+        }
+        if result["error"].is_null() && result["network"] == true && let Some(file) = gate {
+            super::throttle::success(file).map_err(|_| ChatGptReadError::InvalidResponse)?;
+        } else if result["error"] == "provider" && result["status"] == 429 {
             if let Some(value) = rendered::blocked(gate, &args, &result)? {
                 return Ok(value);
             }
@@ -110,13 +115,6 @@ impl ChatGptReader {
             return Err(ChatGptReadError::InvalidResponse);
         }
         Ok(ids)
-    }
-
-    pub async fn read_conversation(
-        &mut self,
-        id: &str,
-    ) -> Result<Vec<NormalizedMessage>, ChatGptReadError> {
-        Ok(self.read_conversation_snapshot(id).await?.messages)
     }
 
     pub async fn session_activity(
