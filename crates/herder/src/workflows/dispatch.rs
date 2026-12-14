@@ -84,6 +84,8 @@ impl WorkflowApplication {
             if self.is_cancelling(&id) {
                 abort.store(true, Ordering::Relaxed);
             }
+            #[cfg(test)]
+            let synchronous_test_gate = self.synchronous_test_gate.clone();
             let (step, elapsed) = tokio::task::spawn_blocking(move || {
                 let started = Instant::now();
                 let step = run_step_interruptible(
@@ -94,6 +96,8 @@ impl WorkflowApplication {
                     abort,
                     Some((used, step_limit)),
                     Some(native_loader),
+                    #[cfg(test)]
+                    synchronous_test_gate,
                 );
                 (
                     step,
