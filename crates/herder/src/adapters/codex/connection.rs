@@ -1420,7 +1420,7 @@ fn read_responses(stdout: impl io::Read, sender: mpsc::Sender<Result<Value, Inco
     }
 }
 
-fn resolve_socket(path: &Path, uid: u32) -> io::Result<PathBuf> {
+pub(super) fn resolve_socket(path: &Path, uid: u32) -> io::Result<PathBuf> {
     validate_socket_path(path)?;
     let configured = fs::symlink_metadata(path)?;
     if !configured.is_symlink() && !configured.file_type().is_socket() {

@@ -18,6 +18,7 @@ pub mod adapters {
     pub mod acp_port;
     pub mod hermes_port;
     pub mod codex {
+        pub mod transport;
         pub mod connection;
         pub mod control;
         pub mod create;

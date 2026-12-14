@@ -1893,12 +1893,16 @@ fn codex_process(
             owner.cwd.clone(),
         ),
     };
+    let socket_path = herder::adapters::codex::transport::socket_path(
+        owner.ahap_env.get("AHAP_CODEX_SOCKET").map(Into::into),
+        &code_home,
+    );
     Ok(CodexInstance {
         instance_id: instance.instance_id.clone(),
         executable,
         code_home,
         cwd,
-        socket_path: owner.ahap_env.get("AHAP_CODEX_SOCKET").map(Into::into),
+        socket_path,
     })
 }
 
