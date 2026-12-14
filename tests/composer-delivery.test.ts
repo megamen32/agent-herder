@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { continuationEntries, deliveryHost, hostOutbox, UnaddressedQueue, draftKey, pinnedHost } from '../src/web-ui/composer-queue.js';
 import {
   planContinuation,
+  pruneOutbox,
   MessageAdmissionDispatcher,
   cancelOutcomeOfJob,
   appendOutboxEntry,
@@ -94,7 +95,12 @@ describe('host-scoped delivery', () => {
     const html = renderToStaticMarkup(createElement(UnaddressedQueue,{entries,onReviewed:()=>{},onCheck:()=>{}}));
     expect(html).toContain('unsent draft');
     expect(html).toContain('note.png');
-    expect(html).not.toMatch(/foreign|<button/);
+    expect(html).toContain('Удалить черновик');
+    expect(html).not.toMatch(/foreign|Проверить доставку/);
+    const failed = entry({status:'failed',images,createdAt:0,text:'rejected draft'});
+    const recovered = renderToStaticMarkup(createElement(UnaddressedQueue,{entries:pruneOutbox([failed],Date.now()),onReviewed:()=>{},onCheck:()=>{}}));
+    expect(recovered).toContain('rejected draft');
+    expect(recovered).toContain('note.png');
   });
 });
 

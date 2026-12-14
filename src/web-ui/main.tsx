@@ -1248,7 +1248,6 @@ function App() {
     const { harness, id } = splitKey(key);
     const base = `/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/details`;
     const runtimeHostId = pinnedHost(detailPin.current, key, directory.scope, resolveDetailHost(sessionCatalogRef.current, harness, id, directory.localHostId));
-    detailPin.current = {key, scope:directory.scope, hostId:runtimeHostId};
     setDetailsError(undefined);
     if(hydrateFull){setDetailsVerified(false);if(directory.scope&&runtimeHostId){void viewCache.get<SessionDetails>(directory.scope,{hostId:runtimeHostId,harness,nativeSessionId:id}).then(r=>{if(r&&r.value.session?.hostId===runtimeHostId&&r.value.session.id===id&&r.value.session.harness===harness&&detailsReadGateRef.current.isCurrent(requestId)&&!liveLoaded){setDetails({...r.value,messages:normalizeSessionMessages(r.value.messages)});setCachedDetails(true);setDetailsLoading(false);}});}}
     let liveLoaded=false;

@@ -28,7 +28,7 @@ export function continuationEntries(entries: OutboxEntry[], hostId?: string) {
 }
 
 export function UnaddressedQueue({entries, onReviewed, onCheck}: {entries: OutboxEntry[]; onReviewed: (id:string)=>void; onCheck:(entry:OutboxEntry)=>void}) {
-  const legacy = entries.filter(entry => !entry.hostId && isOutboxUnfinished(entry));
+  const legacy = entries.filter(entry => !entry.hostId && entry.status !== 'delivered');
   if (!legacy.length) return null;
   return <details className="composer-queue">
     <summary>Без подтверждённого адреса ({legacy.length})</summary>
@@ -37,9 +37,9 @@ export function UnaddressedQueue({entries, onReviewed, onCheck}: {entries: Outbo
       <small>{entry.sessionKey} · {outboxStatusLabel(entry.status)}</small>
       <pre>{entry.text}</pre>
       {entry.status !== 'ready' && <button type="button" onClick={()=>onCheck(entry)}>Проверить доставку</button>}
-      {entry.status !== 'ready' && <button type="button" onClick={() => {
-        if (window.confirm('Вы проверили доставку? Запись будет удалена только из этого браузера. Это не отменит и не повторит отправку.')) onReviewed(entry.inputId);
-      }}>Сверено — удалить локально</button>}
+      <button type="button" onClick={() => {
+        if (window.confirm(entry.status === 'ready' ? 'Удалить неотправленный черновик и его вложения из этого браузера?' : 'Вы проверили доставку? Запись будет удалена только из этого браузера. Это не отменит и не повторит отправку.')) onReviewed(entry.inputId);
+      }}>{entry.status === 'ready' ? 'Удалить черновик' : 'Сверено — удалить локально'}</button>
       {entry.images?.map(image => <a key={image.id} download={image.fileName}
         href={`/api/session-${image.kind === 'file' ? 'files' : 'images'}/${encodeURIComponent(image.id)}`}>{image.fileName}</a>)}
     </section>)}
