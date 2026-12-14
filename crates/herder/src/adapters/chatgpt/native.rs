@@ -347,7 +347,7 @@ impl ChatGptReader {
         attachments: &[BrowserAttachment],
         recovery: Option<&RecoveryInput>,
         request_key: Option<&str>,
-        prior_home: Option<String>,
+        prior_home: Option<(String, i64)>,
         arm_attempt: Option<&mut dyn FnMut(&[String], &str) -> Result<(), BrowserSubmitError>>,
     ) -> Result<(String, String), BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Refused, Unknown};
@@ -392,8 +392,8 @@ impl ChatGptReader {
         let args =
             json!({"id": conversation_id, "text": text, "ticket": ticket, "recovery": recovery});
         let mut baseline = args.clone();
-        if conversation_id.is_none() && let Some(prior) = prior_home {
-            baseline["priorHome"] = Value::String(prior);
+        if conversation_id.is_none() && let Some((prior, until)) = prior_home {
+            baseline["priorHome"] = Value::String(prior); baseline["clearBefore"] = until.into();
         }
         let value = self
             .native("baseline", baseline)

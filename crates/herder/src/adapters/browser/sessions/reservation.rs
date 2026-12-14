@@ -5,10 +5,14 @@ pub(super) fn retain(cleared: bool, owned: bool) -> bool {
     cleared || owned
 }
 
-pub(super) async fn cleanup_or_owned(page: &mut Page, key: &str, text: &str) -> bool {
-    let Page::ChatGpt(chat) = page else { return false };
-    let Ok(result) = chat.clear_home_draft(text).await else { return false };
-    retain(result == true, result == "account_unverified" && marker(page, key, false).await)
+pub(super) async fn cleanup_or_owned(store: &DraftStore, page: &mut Page, key: &str, text: &str) -> Result<bool, BrowserSubmitError> {
+    let Page::ChatGpt(chat) = page else { return Ok(false) };
+    let Ok(result) = chat.clear_home_draft(text).await else { return Ok(false) };
+    let deferred = result == "account_unverified" && marker(page, key, false).await;
+    if deferred {
+        store.defer_cleanup(key, page.target(), text).map_err(|_| BrowserSubmitError::Unknown)?;
+    }
+    Ok(retain(result == true, deferred))
 }
 
 // Chrome keeps sessionStorage per tab. A recycled tab number alone is never ownership.

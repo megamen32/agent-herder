@@ -1115,7 +1115,7 @@ impl Sessions {
             Page::DeepSeek(_) => Err(BeforeSend),
             page @ Page::ChatGpt(_) => timeout_at(
                 deadline,
-                page.submit_first(text, files, input, self.drafts.home_proof(), |boundary, ticket| {
+                page.submit_first(text, files, input, self.drafts.baseline_proof(key, &target, deadline), |boundary, ticket| {
                     self.drafts
                         .arm_chatgpt(key, input, text, ticket, &target, boundary.to_vec())
                         .inspect(|_| {
@@ -1186,7 +1186,7 @@ impl Sessions {
             }
             Err(error @ (BeforeSend | BrowserSubmitError::Refused(_))) => {
                 if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
-                    if !armed.get() || reservation::cleanup_or_owned(&mut fresh, key, text).await { self.reserved.insert(key.to_owned(), fresh); }
+                    if !armed.get() || reservation::cleanup_or_owned(&self.drafts, &mut fresh, key, text).await? { self.reserved.insert(key.to_owned(), fresh); }
                     else { reservation::invalidate(config, key)?; fresh.close_created().await; }
                 } else { fresh.close_created().await; }
                 self.drafts.reset(key).map_err(|_| Unknown)?;

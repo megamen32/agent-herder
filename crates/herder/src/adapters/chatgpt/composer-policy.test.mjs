@@ -12,7 +12,8 @@ test('cleanup requires every observed guard and exact nonblank text', () => {
   for (const [text, prior] of [['a', 'a '], [' ', ' '], ['', undefined]]) assert.equal(composer.allowClear(state, text, prior), false);
 });
 test('fresh baseline uses only prior evidence, even when the new prompt matches', async () => {
-  for (const [priorHome, value, allowed] of [
+  for (const [priorHome, value, allowed, clearBefore = Number.MAX_SAFE_INTEGER] of [
+    ['prior', 'prior', false, 1],
     [undefined, 'new', false], ['prior', 'new', false], ['prior', 'prior ', false], ['prior', 'prior', true],
   ]) {
     const form = {querySelector: () => null};
@@ -23,7 +24,7 @@ test('fresh baseline uses only prior evidence, even when the new prompt matches'
       querySelectorAll: selector => selector === 'button' ? [mode] : [],
       execCommand(command) { assert.equal(command, 'delete'); editor.value = ''; }};
     const run = runInNewContext(source + '\nuseChatGptComposer', {document, navigation: {}, setTimeout: f => f()});
-    const result = run({op: 'baseline', scope: 'one', id: null, text: 'new', priorHome}, {
+    const result = run({op: 'baseline', scope: 'one', id: null, text: 'new', priorHome, clearBefore}, {
       exact: () => true, surface: () => ({editor, buttons: []}), sameAccount: async () => true,
       visible: () => true, list: async () => ({items: []}), fail: (_, reason) => { throw Error(reason); }});
     if (allowed) assert.equal((await result).length, 0);

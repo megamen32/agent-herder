@@ -482,7 +482,7 @@ impl Page {
         text: &str,
         files: &[BrowserAttachment],
         input: &str,
-        prior_home: Option<String>,
+        prior_home: Option<(String, i64)>,
         arm_attempt: F,
     ) -> Result<(String, String), BrowserSubmitError>
     where

@@ -69,7 +69,7 @@ impl Sessions {
         submitted: Result<(String, String), BrowserSubmitError>,
     ) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Refused, Unknown};
-        let retained = armed && matches!(submitted, Err(BeforeSend | Refused(_))) && super::reservation::cleanup_or_owned(&mut self.anchor, key, text).await;
+        let retained = armed && matches!(submitted, Err(BeforeSend | Refused(_))) && super::reservation::cleanup_or_owned(&self.drafts, &mut self.anchor, key, text).await?;
         match outcome(submitted, armed, retained) {
             Outcome::Bind(remote, message) => {
                 self.anchor_slot = Slot::Reader;

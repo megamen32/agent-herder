@@ -261,6 +261,7 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
           selection.focusNode === editor && selection.focusOffset === editor.childNodes.length;
     }
     if (!unchanged(account, document.activeElement === editor, selected)) return false;
+    if (request.op === 'baseline' && !(Date.now() < request.clearBefore)) return false;
     document.execCommand('delete');
     if (!empty(editor)) return false;
     // The site persists the draft asynchronously; keep the page alive for it.
