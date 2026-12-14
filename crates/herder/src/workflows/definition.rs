@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod file_format;
 #[cfg(test)]
 #[path = "definition_tests.rs"]
 mod tests;
