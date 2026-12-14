@@ -206,7 +206,7 @@ async function chatGptNative(operation, request) {
       const observed = await loadSession();
       return observed?.account?.id === account && (!userioBound || observed.user?.id === user);
     };
-    if (typeof readRenderedTurn === 'function' && (request.op === 'receipt' || request.op === 'read')) {
+    if (typeof readRenderedTurn === 'function' && (request.op === 'receipt' || (request.op === 'read' && request.renderOnly))) {
       const rendered = readRenderedTurn(request, exact, surface);
       if (rendered) return {origin, scope, value:rendered};
       const attempt = globalThis[Symbol.for('agent-herder.chatgpt.submission')];

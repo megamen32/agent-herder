@@ -22,13 +22,30 @@ export function renderedFixture({fixture, native, read, composerOperation, scope
     assert.equal((await call('click',{ticket})).value,true);
     await page.evaluate(() => {
       const fetch = window.fetch;
+      window.restoreHistory = () => { window.fetch = fetch; };
       window.fetch = path => { if (path.includes('backend-api')) throw Error('unexpected history read'); return fetch(path); };
       document.body.insertAdjacentHTML('beforeend', `<main>
         <div data-accepted-prompt-id="prompt" data-chatgpt-search-message-ids="prompt"><div data-user-message-bubble><div data-thread-reading-passage>same prompt</div></div></div>
         <div data-response-body="reply"><div data-response-annotation-conversation="local-chatgpt:ee3dcb56-e8f5-425a-9c1a-4a048e2e2996"><div data-dil-response data-dil-message-id="reply">answer</div></div></div></main>`);
     });
     assert.deepEqual((await run('receipt',{id:null,before,ticket,renderOnly:true})).value,{id:'new-chat',messageId:'prompt'});
-    assert.equal((await run('read',{id:'new-chat',renderOnly:true})).value.messages[1].text,'answer');
+    const partial = (await run('read',{id:'new-chat',renderOnly:true})).value;
+    assert.equal(partial.messages[1].text,'answer');
+    assert.equal(partial.omitted,true);
+    await page.evaluate(() => {
+      window.restoreHistory();
+      window.chats['new-chat'] = {conversation_id:'new-chat', messages:[
+        {id:'prompt', author:{role:'user'}, content:{parts:['same prompt']}, create_time:1},
+        {id:'reply', author:{role:'assistant'}, content:{parts:['answer']}, create_time:2},
+        {id:'next', author:{role:'user'}, content:{parts:['follow-up']}, create_time:3},
+      ]};
+    });
+    const full = (await run('read',{id:'new-chat'})).value;
+    assert.equal(full.omitted,false);
+    assert.equal(full.contiguous_tail_start,'prompt');
+    const cursor = full.messages.findIndex(m => m.id === partial.messages[1].id);
+    assert.equal(cursor,1);
+    assert.equal(full.messages[cursor+1].id,'next');
     assert.equal(await page.evaluate(()=>clicks),1);
   });
 }
