@@ -25,7 +25,7 @@ fn attempts(dir: &Path, provider: Provider) -> io::Result<Vec<(u64, Record)>> {
     Ok(rows)
 }
 
-// The account lock serializes arming. Legacy attempts precede every stamped one.
+// The account lock serializes arming. An incomplete scan disables cleanup, not sending.
 pub(super) fn save_transition(
     dir: &Path,
     guard: &File,
@@ -38,15 +38,14 @@ pub(super) fn save_transition(
     if !arming {
         return save(dir, guard, &next);
     }
-    let last = attempts(dir, provider)?
-        .into_iter()
-        .map(|(n, _)| n)
-        .max()
-        .unwrap_or(0);
-    next.extra.insert(
-        ORDER.into(),
-        last.checked_add(1).ok_or_else(invalid_record)?.into(),
-    );
+    let order = attempts(dir, provider).ok().and_then(|rows| {
+        rows.into_iter()
+            .map(|(n, _)| n)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+    });
+    next.extra.insert(ORDER.into(), order.unwrap_or(0).into());
     save(dir, guard, &next)
 }
 
@@ -57,10 +56,10 @@ fn confirmed_home_input(drafts: Vec<(u64, Draft)>, binding: &str) -> Option<Stri
         if draft.chatgpt_attempt.is_none() {
             continue;
         }
-        if draft.state != DraftState::Admitted || (order != 0 && !seen.insert(order)) {
+        if draft.state != DraftState::Admitted || order == 0 || !seen.insert(order) {
             return None;
         }
-        if order > 0 && latest.as_ref().is_none_or(|(n, _)| order > *n) {
+        if latest.as_ref().is_none_or(|(n, _)| order > *n) {
             latest = Some((order, draft));
         }
     }
@@ -203,5 +202,28 @@ fn home_proof_requires_confirmed_input_in_same_profile_after_restart() {
     drop(store);
     assert_eq!(reopen("two").home_proof(), None);
     assert_eq!(reopen("one").home_proof().as_deref(), Some("prior\n"));
+    let store = reopen("one");
+    let fresh = store.create("fresh").unwrap().id;
+    store.begin(&fresh).unwrap();
+    let broken = store
+        .directory(false)
+        .unwrap()
+        .1
+        .join(format!("{}.json", new_uuid().unwrap()));
+    fs::write(&broken, b"{").unwrap();
+    store
+        .arm_chatgpt(&fresh, "fresh", "latest", "ticket3", "tab3", vec![])
+        .unwrap();
+    assert_eq!(store.home_proof(), None);
+    fs::remove_file(broken).unwrap();
+    store
+        .bind(
+            &fresh,
+            "c0010000-0000-4000-8000-000000000003",
+            "message3",
+            "tab3",
+        )
+        .unwrap();
+    assert_eq!(store.home_proof(), None);
     fs::remove_dir_all(root).unwrap();
 }
