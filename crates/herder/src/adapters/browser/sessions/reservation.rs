@@ -18,6 +18,11 @@ pub(super) async fn reserve(config: &Config, store: &DraftStore, title: &str, pa
     store.create_reserved(title, uuid).map_err(stored_error)
 }
 
+pub(super) fn invalidate(config: &Config, key: &str) -> Result<(), BrowserSubmitError> {
+    tab_open::memory(config).map_err(|_| BrowserSubmitError::Unknown)?
+        .forget_tab(key).map_err(|_| BrowserSubmitError::Unknown)
+}
+
 pub(super) async fn discard(page: &mut Page) {
     let _ = page.connection().evaluate("sessionStorage.removeItem('herder.reserved')").await;
 }
