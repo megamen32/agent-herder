@@ -1,6 +1,6 @@
 //! Pure discovery and admission state. No automation is registered here.
 #![allow(dead_code)]
-mod edge; mod off; mod roles; mod discovery; mod backoff; mod ask_queue;
+mod edge; mod off; mod roles; mod discovery; mod backoff; mod ask_queue; mod tick;
 
 use crate::adapters::chatgpt::{
     NormalizedMessage, Role,
@@ -39,6 +39,8 @@ pub struct ChatRecord {
     pub queue: Vec<Start>,
     #[serde(default)]
     pub roles: Option<roles::Reservation>,
+    #[serde(default)]
+    pub runtime: tick::Runtime,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +74,7 @@ impl ChatRecord {
             active: None,
             queue: Vec::new(),
             roles: None,
+            runtime: Default::default(),
         }
     }
 }

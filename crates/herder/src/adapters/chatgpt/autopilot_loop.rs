@@ -7,7 +7,7 @@ mod tests;
 
 pub const PAUSE_SECONDS: u64 = 24 * 60 * 60;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Phase {
     Waiting,
     Reviewing { result_id: String },
@@ -15,14 +15,14 @@ pub enum Phase {
     Stopped { reason: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Correction {
     pub result_id: String,
     pub text: String,
     pub confirmed: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct State {
     pub run_key: String,
     pub phase: Phase,

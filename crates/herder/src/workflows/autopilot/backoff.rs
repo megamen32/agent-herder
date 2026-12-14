@@ -1,5 +1,5 @@
 //! Decisions only; no polling or requests are started by this module.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Backoff { pub failures: u32, pub until_ms: u64 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +20,12 @@ pub fn poll(state: Backoff, now_ms: u64) -> Poll {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn autopilot_success_resets_all_states() {
+        for state in [Backoff::default(), Backoff { failures: 3, until_ms: 999 }, Backoff { failures: u32::MAX, until_ms: u64::MAX }] {
+            assert_eq!(success(state), Backoff::default());
+        }
+    }
 
     #[test]
     fn autopilot_backoff_increases_caps_jitters_and_resets() {

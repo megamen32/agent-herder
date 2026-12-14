@@ -39,6 +39,17 @@ mod tests {
     fn ask(key: &str, session: &str, role: Role) -> Ask {
         Ask { key: key.into(), session: session.into(), role, prompt: format!("prompt-{key}") }
     }
+    #[test]
+    fn autopilot_queue_boundaries() {
+        let empty = Queue::default();
+        for (key, session, valid) in [("", "s", false), ("k", "", false), ("k", "s", true)] {
+            assert_eq!(enqueue(&empty, ask(key, session, Role::Leader)).is_ok(), valid);
+        }
+        assert_eq!(next(&empty, "s"), None);
+        assert!(complete(&empty, "s", "k").is_err());
+        let queue = enqueue(&empty, ask("k", "s", Role::Leader)).unwrap();
+        assert_eq!(complete(&queue, "s", "k").unwrap(), empty);
+    }
 
     #[test]
     fn autopilot_ask_queue_serializes_shared_canonical_sessions() {
