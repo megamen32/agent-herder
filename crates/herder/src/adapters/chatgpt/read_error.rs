@@ -21,6 +21,16 @@ pub(super) fn baseline_error(error: ChatGptReadError) -> BrowserSubmitError {
     })
 }
 
+pub(super) fn regular_chat_url(href: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(href) else {
+        return false;
+    };
+    url.origin().ascii_serialization() == "https://chatgpt.com"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && (url.path() == "/" || url.path().strip_prefix("/c/").is_some_and(native_id))
+}
+
 pub(super) fn native_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128

@@ -444,10 +444,22 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   if (request.op === 'click') {
     if (witness?.ticket === request.ticket && witness?.outsideSend) return 'unknown';
     if (recovery) {
-      const matches = !request.gateDenied && await recoveryMatches().catch(() => false);
+      let limited;
+      const matches = !request.gateDenied && await recoveryMatches().catch(error => {
+        if (error?.status === 429) limited = error;
+        return false;
+      });
+      if (limited || request.gateDenied) {
+        const {editor} = controls(id);
+        const owned = prepared(editor) && !witness.outsideSend && !witness.interrupted &&
+          !witness.draftChanged && draft(editor) === text;
+        if (owned && document.activeElement === editor) document.execCommand('undo');
+        const beforeClick = !!owned && !witness.outsideSend && !witness.clicked && !witness.interrupted;
+        if (limited) throw Object.assign(limited, {beforeClick});
+        return beforeClick ? false : 'unknown';
+      }
       if (witness?.ticket === request.ticket && witness?.outsideSend) return 'unknown';
       const {editor} = controls(id);
-      if (request.gateDenied && (!prepared(editor) || witness.interrupted || witness.draftChanged || draft(editor) !== text)) return 'unknown';
       if (!matches || witness?.draftChanged) {
         if (prepared(editor) && !witness.draftChanged && draft(editor) === text &&
             document.activeElement === editor) document.execCommand('undo');
@@ -471,7 +483,10 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
         const next = url.pathname.slice(3);
         if (witness.route === null && localRoute(url.pathname) && url.origin === location.origin &&
             !url.search && !url.hash && !event.userInitiated && event.navigationType !== 'traverse' &&
-            !event.sourceElement?.closest('a')) return;
+            !event.sourceElement?.closest('a')) {
+          (witness.locals ??= []).push(decodeURIComponent(next));
+          return;
+        }
         if (event.userInitiated || event.navigationType === 'traverse' || event.sourceElement?.closest('a') ||
             url.origin !== location.origin || url.search || url.hash) witness.interrupted = true;
         if (url.pathname !== '/' || witness.route !== null) {

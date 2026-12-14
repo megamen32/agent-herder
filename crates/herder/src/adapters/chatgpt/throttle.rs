@@ -1,7 +1,7 @@
 use std::{
     fs::File,
     io::{Read, Seek, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     time::SystemTime,
 };
 
@@ -40,6 +40,14 @@ fn read_allowed(now: u64, until: u64) -> bool {
     now >= until
 }
 
+fn deadline_value(text: &str) -> Option<u64> {
+    match text.len() {
+        0 => Some(0),
+        20 if text.bytes().all(|b| b.is_ascii_digit()) => text.parse().ok(),
+        _ => None,
+    }
+}
+
 fn now() -> u64 {
     SystemTime::UNIX_EPOCH
         .elapsed()
@@ -48,7 +56,13 @@ fn now() -> u64 {
 }
 
 // AHAP workers are separate processes. Keep the lock across the provider call.
-pub(super) async fn acquire(profile: &str) -> Option<File> {
+#[cfg(test)]
+async fn acquire(profile: &str) -> Option<File> {
+    admission(profile).await.flatten()
+}
+
+// None means unavailable; only Some(None) proves a persisted cooldown.
+pub(super) async fn admission(profile: &str) -> Option<Option<File>> {
     #[cfg(test)]
     let root = {
         thread_local! { static HOME: tempfile::TempDir = tempfile::tempdir().unwrap(); }
@@ -80,25 +94,74 @@ pub(super) async fn acquire(profile: &str) -> Option<File> {
             Err(_) => return None,
         }
     }
+    // A waiter may have opened this file before the previous writer failed.
+    if file.metadata().ok()?.permissions().mode() & 0o200 == 0 {
+        return None;
+    }
     let mut text = String::new();
     file.read_to_string(&mut text).ok()?;
-    let until = if text.is_empty() {
-        0
-    } else {
-        text.parse().ok()?
-    };
-    read_allowed(now(), until).then_some(file)
+    let until = deadline_value(&text)?;
+    Some(read_allowed(now(), until).then_some(file))
+}
+
+pub(super) fn blocked_result(
+    op: &str,
+    before_click: bool,
+    stored: bool,
+) -> Result<bool, super::ChatGptReadError> {
+    if op == "click" && before_click {
+        return Ok(true);
+    }
+    stored
+        .then_some(false)
+        .ok_or(super::ChatGptReadError::InvalidResponse)
 }
 
 pub(super) fn block(mut file: File, header: Option<&str>) -> std::io::Result<()> {
     let time = now();
+    // Keep a cross-process failure marker even if the disk accepts zero bytes.
+    file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
     file.rewind()?;
-    write!(file, "{:020}", time.saturating_add(delay(header, time)))
+    file.write_all(format!("{:020}", time.saturating_add(delay(header, time))).as_bytes())?;
+    file.sync_all()?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.sync_all()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proven_no_click_survives_storage_failure_or_direct_transport() {
+        for (op, proof, stored, expected) in [
+            ("click", true, false, Ok(true)),
+            ("click", true, true, Ok(true)),
+            ("click", false, true, Ok(false)),
+            ("receipt", true, true, Ok(false)),
+            (
+                "read",
+                false,
+                false,
+                Err(super::super::ChatGptReadError::InvalidResponse),
+            ),
+        ] {
+            assert_eq!(blocked_result(op, proof, stored), expected);
+        }
+    }
+
+    #[test]
+    fn truncated_or_uncommitted_deadlines_never_allow_a_read() {
+        for (text, expected) in [
+            ("", Some(0)),
+            ("00000000000000000015", Some(15)),
+            ("0000000000", None),
+            ("!00000000000000000000", None),
+            ("!", None),
+        ] {
+            assert_eq!(deadline_value(text), expected);
+        }
+    }
 
     #[test]
     fn provider_reads_include_attachment_lookup() {
@@ -114,11 +177,34 @@ mod tests {
         assert!(needs_gate("receipt", false));
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn failed_write_blocks_even_a_previously_open_waiter() {
+        let profile = "disk-failure";
+        let gate = acquire(profile).await.unwrap();
+        let readonly = File::open(format!(
+            "/proc/self/fd/{}",
+            std::os::fd::AsRawFd::as_raw_fd(&gate)
+        ))
+        .unwrap();
+        let next = acquire(profile);
+        tokio::pin!(next);
+        tokio::select! {
+            biased;
+            _ = &mut next => panic!("second read entered while locked"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(block(readonly, None).is_err());
+        drop(gate);
+        assert!(next.await.is_none());
+        assert!(admission(profile).await.is_none());
+    }
+
     #[tokio::test]
     async fn cooldown_survives_unlock_and_does_not_block_another_account() {
         let scope = "a".repeat(64);
         let gate = acquire(&scope).await.unwrap();
-        let next = acquire(&scope);
+        let next = admission(&scope);
         tokio::pin!(next);
         tokio::select! {
             biased;
@@ -126,7 +212,7 @@ mod tests {
             _ = std::future::ready(()) => {}
         }
         block(gate, Some("1200")).unwrap();
-        assert!(next.await.is_none());
+        assert!(matches!(next.await, Some(None)));
         assert!(acquire(&"b".repeat(64)).await.is_some());
     }
 

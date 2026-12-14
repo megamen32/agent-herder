@@ -141,6 +141,9 @@ impl Page {
     }
 
     pub(super) async fn create(config: &Config) -> Result<Self, RpcError> {
+        if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
+            return Err(RpcError::Unavailable);
+        }
         if let Some(link) = &config.extension {
             return Self::verified_extension(config, link, None).await;
         }

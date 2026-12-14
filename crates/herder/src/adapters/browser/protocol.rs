@@ -58,7 +58,7 @@ fn capabilities(config: &Config) -> Value {
             "maxAttachments":crate::domain::attachment::MAX_ATTACHMENTS,"maxAttachmentBytes":super::MAX_ATTACHMENT_BYTES}}})
 }
 
-use methods::limit;
+use methods::{limit, message_response};
 pub(super) use methods::stored_error;
 
 fn session_id(params: &Value) -> Result<&str, RpcError> {
@@ -67,8 +67,6 @@ fn session_id(params: &Value) -> Result<&str, RpcError> {
         .filter(|id| !id.is_empty() && id.len() <= 512)
         .ok_or(RpcError::Invalid)
 }
-
-use methods::message_response;
 
 fn native_id<'a>(params: &'a Value, key: &str) -> Result<&'a str, RpcError> {
     params[key]
@@ -168,17 +166,7 @@ impl Runner {
             return Ok(Value::Null);
         }
         if !self.ready { return Err(RpcError::Protocol); }
-        if self.sessions.is_none() {
-            self.sessions = Some(if matches!(method, "createSession" | "sendMessage" | "archiveSession") {
-                Sessions::open(config).await?
-            } else {
-                Sessions::open_read_only(config).await?
-            });
-        }
-        let sessions = self.sessions.as_mut().ok_or(RpcError::Protocol)?;
-        match method {
-            "archiveSession" => sessions.archive(config, session_id(params)?).await,
-            "listSessions" => {
+        if method == "listSessions" {
                 let options = params.get("options");
                 if options.is_some_and(|v| !v.is_object()) {
                     return Err(RpcError::Invalid);
@@ -193,8 +181,34 @@ impl Runner {
                     }
                 }
                 let limit = limit(options.and_then(|v| v.get("limit")), 100, 100)?;
-                sessions.list(config, limit).await
+                if self.sessions.is_none() {
+                    match Sessions::open_read_only(config).await {
+                        Ok(sessions) => self.sessions = Some(sessions),
+                        Err(RpcError::Unavailable | RpcError::Missing) => return Sessions::listing(config, limit, Vec::new()),
+                        Err(error) => return Err(error),
+                    }
+                }
+                return self.sessions.as_mut().ok_or(RpcError::Protocol)?.list(config, limit).await;
+        }
+        if self.sessions.is_none() && method != "createSession" {
+            self.sessions = Some(match Sessions::for_request(config, session_id(params)?, method == "sendMessage").await {
+                Err(RpcError::Missing) if method == "getSession" => return Ok(Value::Null),
+                Err(RpcError::Missing | RpcError::Unavailable | RpcError::Identity) if method == "sendMessage" => return methods::cold_refusal(config.provider, params),
+                result => result?,
+            });
+        }
+        if method == "createSession" {
+            let options = &params["options"];
+            let title = options["name"].as_str().filter(|s| !s.trim().is_empty()).ok_or(RpcError::Invalid)?;
+            if !options["cwd"].as_str().is_some_and(|s| Path::new(s).is_absolute()) {
+                return Err(RpcError::Invalid);
             }
+            if self.sessions.is_none() { self.sessions = Some(Sessions::open(config).await?); }
+            return self.sessions.as_mut().ok_or(RpcError::Protocol)?.create(config, title).await;
+        }
+        let sessions = self.sessions.as_mut().ok_or(RpcError::Protocol)?;
+        match method {
+            "archiveSession" => sessions.archive(config, session_id(params)?).await,
             "getSession" => match sessions.get(config, session_id(params)?).await {
                 Err(RpcError::Missing) => Ok(Value::Null),
                 result => result,
@@ -234,20 +248,6 @@ impl Runner {
                 sessions
                     .recovery_boundary(config, session_id(params)?)
                     .await
-            }
-            "createSession" => {
-                let options = &params["options"];
-                let title = options["name"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or(RpcError::Invalid)?;
-                if !options["cwd"]
-                    .as_str()
-                    .is_some_and(|s| Path::new(s).is_absolute())
-                {
-                    return Err(RpcError::Invalid);
-                }
-                sessions.create(config, title).await
             }
             "cancelTurn" => {
                 let id = session_id(params)?;
@@ -472,8 +472,7 @@ mod tests {
                 fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
                     self.calls.lock().unwrap().push(tool.to_owned());
                     let value = match tool {
-                        "browser_tabs" if args["action"] == "create" =>
-                            json!({"tab":{"tabId":1},"lease":{"leaseId":"lease-1"}}),
+                        "browser_tabs" if args["action"] == "create" => json!({"tab":{"tabId":1},"lease":{"leaseId":"lease-1"}}),
                         "browser_tabs" | "browser_tab_release" => if args["action"] == "list" { json!({"tabs":[],"leases":[]}) } else { Value::Null },
                         "browser_tab_claim" => json!({"lease":{"leaseId":"lease-1"}}),
                         "browser_status" => json!({"browsers":[{"browserId":"fixture","userScripts":"available"}]}),
@@ -484,7 +483,7 @@ mod tests {
                         }
                         "browser_cdp" if args["method"] == "Runtime.evaluate" => {
                             let expression = args["params"]["expression"].as_str().unwrap();
-                            let observed = if expression.contains("herder.answer_ready.observe") {
+                            let observed = if expression.contains("herder.reserved") { json!(true) } else if expression.contains("herder.answer_ready.observe") {
                                 assert_eq!(args["browserId"], "fixture");
                                 assert_eq!(args["tabId"], 1);
                                 assert_eq!(args["leaseId"], "lease-1");
@@ -511,8 +510,7 @@ mod tests {
                                 json!({"origin":"https://chatgpt.com","scope":"0".repeat(64),
                                     "value":{"id":REMOTE,"inputMessageId":"input","stopped":true}})
                             } else if expression.contains("location.pathname") {
-                                json!({"origin":"https://chatgpt.com","path":format!("/c/{REMOTE}"),
-                                    "href":format!("https://chatgpt.com/c/{REMOTE}")})
+                                json!({"origin":"https://chatgpt.com","path":format!("/c/{REMOTE}"),"href":format!("https://chatgpt.com/c/{REMOTE}")})
                             } else {
                                 json!({"origin":"https://chatgpt.com","scope":"0".repeat(64)})
                             };
@@ -540,6 +538,7 @@ mod tests {
             for (id, method, params) in [
                 (1, "initialize", json!({"harness":"chatgpt","ahapVersion":"0.1"})),
                 (2, "init", json!({})),
+                (7, "createSession", json!({"options":{"name":"fixture","cwd":"/fixture"}})),
                 (6, "archiveSession", json!({"id":REMOTE})),
                 (3, "getSession", json!({"id":REMOTE})),
             ] {
