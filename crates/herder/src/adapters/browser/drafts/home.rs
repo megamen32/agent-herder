@@ -1,8 +1,12 @@
 use super::*;
 
-// list() returns newest first. An unresolved attempt blocks older evidence.
+// Creation order is not send order. Any unresolved attempt can be the latest send.
 fn confirmed_home_input(drafts: Vec<Draft>, binding: &str) -> Option<String> {
-    let draft = drafts.into_iter().find(|d| d.chatgpt_attempt.is_some())?;
+    let mut attempts = drafts.into_iter().filter(|d| d.chatgpt_attempt.is_some());
+    let draft = attempts.next()?;
+    if attempts.any(|d| d.state != DraftState::Admitted) {
+        return None;
+    }
     let attempt = draft.chatgpt_attempt?;
     (draft.state == DraftState::Admitted
         && attempt.binding == binding
@@ -45,7 +49,11 @@ fn unresolved_attempt_blocks_older_proof() {
         ..confirmed.clone()
     };
     assert_eq!(
-        confirmed_home_input(vec![unknown, confirmed.clone()], "profile"),
+        confirmed_home_input(vec![unknown.clone(), confirmed.clone()], "profile"),
+        None
+    );
+    assert_eq!(
+        confirmed_home_input(vec![confirmed.clone(), unknown], "profile"),
         None
     );
     assert_eq!(
