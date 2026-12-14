@@ -44,9 +44,18 @@ pub(super) fn inspect(
     changed: bool,
 ) -> Result<Outcome> {
     let c = writer.connection();
-    let interrupt:Option<String>=c.query_row(
-        "SELECT json_extract(value_json,'$.state') FROM settings WHERE scope='stall:interrupt' AND setting_key=?1",
-        [key],|r|r.get(0)).optional().map_err(|_|"store_unavailable")?;
+    // The fence commits with reserve even when a prior manual stop owns the
+    // outcome. Only the absence of both records proves we never reserved.
+    let interrupt: Option<String> = c
+        .query_row(
+            "SELECT COALESCE(json_extract(i.value_json,'$.state'),'unknown') FROM settings f
+         LEFT JOIN settings i ON i.scope='stall:interrupt' AND i.setting_key=f.setting_key
+         WHERE f.scope='stall:fence' AND f.setting_key=?1",
+            [key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| "store_unavailable")?;
     let delivery:Option<(String,String)>=c.query_row(
         "SELECT intent_id,state FROM intents WHERE principal=?1 AND target=?2 AND request_key=?3",
         rusqlite::params![human.principal,human.session_ref,key],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|"store_unavailable")?;

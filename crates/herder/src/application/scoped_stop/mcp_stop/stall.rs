@@ -40,7 +40,7 @@ pub(super) fn pin(
     Ok(())
 }
 
-pub(crate) fn cancelled(
+pub(crate) fn registered(
     c: &Connection,
     principal: &str,
     target: &str,
@@ -49,8 +49,22 @@ pub(crate) fn cancelled(
     if !key.starts_with("stall-continue:") {
         return Ok(false);
     }
-    let registered:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM settings WHERE scope='stall:fence' AND setting_key=?1 AND json_extract(value_json,'$[0]')=?2 AND json_extract(value_json,'$[1]')=?3)",params![key,principal,target],|r|r.get(0)).map_err(|_|GateError::Store)?;
-    if !registered {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE scope='stall:fence' AND setting_key=?1
+        AND json_extract(value_json,'$[0]')=?2 AND json_extract(value_json,'$[1]')=?3)",
+        params![key, principal, target],
+        |r| r.get(0),
+    )
+    .map_err(|_| GateError::Store)
+}
+
+pub(crate) fn cancelled(
+    c: &Connection,
+    principal: &str,
+    target: &str,
+    key: &str,
+) -> Result<bool, GateError> {
+    if !registered(c, principal, target, key)? {
         return Ok(false);
     }
     let (generation,instance,native_session_id):(String,String,String)=c.query_row(

@@ -430,6 +430,13 @@ impl WaitAutomationApplication {
             self.source.validate_locked(&delivery_proof, &writer)?;
             if rejected(&writer, principal, &target.session_ref, &key)?
                 && !questions.has_outstanding(&human)?
+                && Self::blocking_rules_locked(
+                    &writer,
+                    principal,
+                    &target.session_ref,
+                    &self.source.instance,
+                )?
+                .is_empty()
             {
                 ask(
                     &questions,
