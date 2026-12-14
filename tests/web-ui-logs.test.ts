@@ -14,6 +14,9 @@ describe("logs model", () => {
     expect(filterLogs({ rows: [row], lines: [] }, " HTTP ").rows).toEqual([row]);
     expect(filterLogs({ rows: [row], lines: [] }, "FAILED").rows).toEqual([row]);
     expect(filterLogs({ rows: [row], lines: [] }, "missing").rows).toEqual([]);
+    const multiline = { ...row, unit: "agent-herder.service", message: "Request failed\nRetry scheduled" };
+    expect(filterLogs({ rows: [multiline], lines: [] }, "AGENT-HERDER.service").rows).toEqual([multiline]);
+    expect(filterLogs({ rows: [multiline], lines: [] }, "retry scheduled").rows).toEqual([multiline]);
     expect(filterLogs({ rows: null, lines: ["One", "TWO"] }, "two").lines).toEqual(["TWO"]);
   });
   it("formats time without changing its timezone and handles missing values", () => {

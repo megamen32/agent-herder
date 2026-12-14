@@ -75,6 +75,7 @@
 .log-level-info { color: #a7d6ff; background: #203d54; }
 .log-level-debug { color: #c9c9c9; background: #333; }
 .log-target { overflow-wrap: anywhere; color: #a9b5c3; }
+.log-source { display: block; font-size: 11px; opacity: 0.8; }
 .log-message { white-space: pre-wrap; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
 .log-row[open] .log-message { display: block; }
 .log-count { color: #ffd28b; font-weight: 600; white-space: nowrap; }

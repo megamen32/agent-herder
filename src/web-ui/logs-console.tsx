@@ -8,6 +8,7 @@ export type LogRow = {
   priority: number;
   pid: number | null;
   target: string;
+  unit?: string;
   message: string;
   count: number;
 };
@@ -24,7 +25,7 @@ export function filterLogs(content: LogContent, filter: string): LogContent {
   const needle = filter.trim().toLowerCase();
   if (!needle) return content;
   return content.rows !== null
-    ? { rows: content.rows.filter((row) => `${row.message}\n${row.target}`.toLowerCase().includes(needle)), lines: [] }
+    ? { rows: content.rows.filter((row) => `${row.message}\n${row.target}\n${row.unit ?? ""}`.toLowerCase().includes(needle)), lines: [] }
     : { rows: null, lines: content.lines.filter((line) => line.toLowerCase().includes(needle)) };
 }
 
@@ -143,7 +144,10 @@ export function LogsConsole(): React.ReactElement {
             <summary>
               <time dateTime={row.time} title={row.time}>{formatLogTime(row.time)}</time>
               <span className={levelClass(row.level)}>{row.level}</span>
-              <span className="log-target" title={row.target}>{row.target || "—"}</span>
+              <span className="log-target" title={row.target}>
+                {row.unit || row.target || "—"}
+                {row.unit && row.target && row.target !== row.unit && <small className="log-source">{row.target}</small>}
+              </span>
               <span className="log-message">{row.message}{row.count > 1 && <span className="log-count"> ×{row.count}</span>}</span>
             </summary>
           </details>
