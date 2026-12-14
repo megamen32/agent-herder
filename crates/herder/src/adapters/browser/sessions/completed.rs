@@ -2,6 +2,7 @@ use super::super::{tab_choice::TabFact, tab_memory::TabMemory, tab_open};
 use super::*;
 use std::collections::BTreeMap;
 mod observation;
+mod policy;
 
 fn final_answer(rows: &Value) -> Option<&str> {
     let row = rows.as_array()?.last()?;
@@ -54,16 +55,23 @@ impl Sessions {
         {
             let now = chrono::Utc::now().timestamp_millis() as u64;
             let _ = memory.remember_tab(&format!("idle:{remote}:{answer}"), now);
-            if writing {
-                self.release_writer().await;
-                self.drain_completed_hint().await;
-            } else if self.anchor.target() == target
-                && matches!(self.anchor_slot, anchor::Slot::Reader)
-                && memory.remembered_tab("anchor").ok().flatten().is_some()
-                && let Ok(home) = tab_open::existing_anchor(config).await
-            {
-                let old = std::mem::replace(&mut self.anchor, home);
-                old.release().await;
+            match policy::release(
+                writing,
+                self.anchor.target() == target,
+                matches!(self.anchor_slot, anchor::Slot::Reader),
+                memory.remembered_tab("anchor").ok().flatten().is_some(),
+            ) {
+                policy::Release::Writer => {
+                    self.release_writer().await;
+                    self.drain_completed_hint().await;
+                }
+                policy::Release::Swap => {
+                    if let Ok(home) = tab_open::existing_anchor(config).await {
+                        let old = std::mem::replace(&mut self.anchor, home);
+                        old.release().await;
+                    }
+                }
+                policy::Release::Keep => (),
             }
         }
         Ok(rows)
@@ -128,12 +136,7 @@ pub(in crate::adapters::browser) async fn make_room(
             read_at,
         } = candidate;
         let target = format!("bezbrowser-tab-{tab}");
-        let Some(draft) = drafts.iter().find(|d| {
-            d.state == DraftState::Admitted
-                && d.target_id.as_deref() == Some(&target)
-                && d.remote_id.as_deref() == Some(remote)
-                && entries.get(&d.id) == Some(&tab)
-        }) else {
+        let Some(draft) = policy::binding(&drafts, remote, tab, Some(&entries)) else {
             continue;
         };
         let Ok(mut page) = Page::attach(config, &target).await else {
@@ -187,26 +190,11 @@ pub(super) async fn reopen(
     )
     .await
     .map_err(|_| RpcError::Unavailable)?;
-    if listing["browserId"]
-        .as_str()
-        .is_some_and(|b| Some(b) != config.browser_id.as_deref())
-        || listing["tabs"]
-            .as_array()
-            .ok_or(RpcError::Unavailable)?
-            .iter()
-            .any(|t| {
-                t["tabId"] == tab
-                    || t["id"] == tab
-                    || t["url"] == format!("https://chatgpt.com/c/{remote}")
-            })
-    {
+    if !policy::absent(&listing, config.browser_id.as_deref(), tab, remote) {
         return Err(RpcError::Unavailable);
     }
-    let Some(draft) = store.list().map_err(stored_error)?.into_iter().find(|d| {
-        d.state == DraftState::Admitted
-            && d.remote_id.as_deref() == Some(remote)
-            && d.target_id.as_deref() == Some(&previous)
-    }) else {
+    let drafts = store.list().map_err(stored_error)?;
+    let Some(draft) = policy::binding(&drafts, remote, tab, None) else {
         return Ok(None);
     };
     let mut page = tab_open::open(config, super::super::tab_choice::Intent::Fresh).await?;
@@ -232,9 +220,6 @@ pub(super) async fn reopen(
         {
             return Err(RpcError::Unavailable);
         }
-        store
-            .retarget(&draft.id, &previous, page.target())
-            .map_err(stored_error)?;
         Ok(target)
     }
     .await;
@@ -245,6 +230,21 @@ pub(super) async fn reopen(
             return Err(error);
         }
     };
+    if let Err(error) = store.retarget(&draft.id, &previous, page.target()) {
+        // rename may already be visible when the directory sync fails.
+        let observed = store.get(&draft.id).ok().and_then(|d| d.target_id);
+        match policy::publication(observed.as_deref(), page.target()) {
+            policy::Publication::Published => (),
+            policy::Publication::Elsewhere => {
+                page.close_created().await;
+                return Err(stored_error(error));
+            }
+            policy::Publication::Unknown => {
+                page.release().await;
+                return Err(stored_error(error));
+            }
+        }
+    }
     if memory.remember_tab(&draft.id, target).is_ok() {
         let _ = memory.forget_tab(&eviction);
     }
