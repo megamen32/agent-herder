@@ -1,4 +1,4 @@
-// node --test native.test.mjs (PLAYWRIGHT_MODULE may name playwright-core/index.mjs).
+import {renderedFixture} from './rendered.fixture.mjs';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
@@ -227,10 +227,10 @@ test('a visible new route confirms the first receipt after the navigation witnes
     {id: 'fresh', messageId: 'new-user'});
 });
 
+renderedFixture({fixture, native, read, composerOperation, scope, text});
 test('the optimistic local route after Send neither interrupts nor fails the first receipt', async t => {
   const {page, call} = await fixture(t);
-  const ticket = 'attempt-local-route';
-  const before = (await call('baseline', {ticket})).value;
+  const ticket = 'attempt-local-route', before = (await call('baseline', {ticket})).value;
   assert.equal((await call('fill', {ticket, text})).value, true);
   await page.evaluate(() => {
     document.querySelector('form').addEventListener('submit', () =>
