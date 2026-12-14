@@ -154,6 +154,131 @@ const BLOCK: &str = r#"{"verdict":"blocked","next_prompt":null,"reason":"clarify
 const FIX: &str = r#"{"verdict":"continue","next_prompt":"fix","reason":null}"#;
 const DONE: &str = r#"{"verdict":"done","next_prompt":null,"reason":null}"#;
 
+fn after_verdict(body: &str) -> ChatRecord {
+    let h = history();
+    let (c, _) = step(record(), &h, None, 0);
+    let (c, _) = step(c.clone(), &h, reply(&c, "goal"), 0);
+    step(c.clone(), &h, reply(&c, body), 0).0
+}
+
+#[test]
+fn autopilot_correction_receipt_order_preserves_count_and_latest_input() {
+    for late in [false, true] {
+        let mut c = after_verdict(FIX);
+        let ack = reply(&c, "u");
+        let mut h = history();
+        h.extend([
+            msg("u", "fix"),
+            msg("r1", "old"),
+            msg("manual", "clarification"),
+            msg("r2", "fresh"),
+        ]);
+        if late {
+            let (next, e) = step(c.clone(), &h, None, 10);
+            assert!(e.is_empty());
+            assert_eq!(next.runtime.pending, c.runtime.pending);
+            assert_eq!(next.runtime.run.as_ref().unwrap().cursor, "reply");
+            c = next;
+        }
+        let (c, e) = step(c, &h, ack.clone(), 20);
+        assert!(matches!(&e[..], [Effect::AskSummarizer{result_id,..}] if result_id == "r2"));
+        let run = c.runtime.run.as_ref().unwrap();
+        assert_eq!(run.human, ["clarification"]);
+        assert_eq!(run.state.correction_count, 1);
+        let (c, e) = step(c, &h, ack, 30);
+        assert!(e.is_empty());
+        let (_, e) = step(c.clone(), &h, reply(&c, "goal"), 40);
+        assert!(
+            matches!(&e[..], [Effect::AskLeader{prompt,..}] if prompt.contains(r#""sent_corrections":["fix"]"#))
+        );
+    }
+}
+
+#[test]
+fn autopilot_pending_notice_cannot_resume_pause() {
+    let c = after_verdict(BLOCK);
+    let mut h = history();
+    h.extend([
+        msg("notice", "Автопилот на паузе: clarify"),
+        msg("r1", "reply to notice"),
+    ]);
+    let (next, e) = step(c.clone(), &h, None, 10);
+    assert!(e.is_empty());
+    assert_eq!(next.runtime.pending, c.runtime.pending);
+    assert!(matches!(
+        next.runtime.run.as_ref().unwrap().state.phase,
+        Phase::Paused { .. }
+    ));
+    let (next, e) = step(next, &h, reply(&c, "notice"), 20);
+    assert!(e.is_empty());
+    assert!(matches!(
+        next.runtime.run.as_ref().unwrap().state.phase,
+        Phase::Paused { .. }
+    ));
+    h.extend([msg("human", "answer"), msg("r2", "real result")]);
+    let (next, e) = step(next, &h, None, 30);
+    assert!(matches!(&e[..],[Effect::AskSummarizer{result_id,..}] if result_id=="r2"));
+    assert_eq!(next.runtime.run.unwrap().human, ["answer"]);
+}
+
+#[test]
+fn autopilot_queued_command_fences_turn_across_snapshots() {
+    for completed in [false, true] {
+        let c = after_verdict(FIX);
+        let mut h = history();
+        h.push(msg("u", "fix"));
+        if completed {
+            h.push(msg("r1", "result A"));
+        }
+        h.push(msg("b", "/autopilot another"));
+        let (c, e) = step(c.clone(), &h, reply(&c, "u"), 10);
+        if completed {
+            assert!(matches!(&e[..],[Effect::AskSummarizer{result_id,..}] if result_id=="r1"));
+        } else {
+            assert!(e.is_empty());
+        }
+        h.push(msg("rb", "result B"));
+        let (c, e) = step(c, &h, None, 2000);
+        assert!(e.is_empty());
+        assert_eq!(c.queue[0].command_id, "b");
+        assert_eq!(c.active.unwrap().start.command_id, "a");
+        let run = c.runtime.run.unwrap();
+        assert_eq!(run.state.correction_count, 1);
+        assert_eq!(run.state.last_progress_at, 0);
+        assert_eq!(run.result, if completed { "result A" } else { "original" });
+    }
+}
+
+#[test]
+fn autopilot_pause_preserves_remaining_turn_budget() {
+    let mut h = vec![msg("a", "/autopilot")];
+    let snapshot = ConversationSnapshot {
+        messages: h.clone(),
+        omitted: Some(false),
+        contiguous_tail_start: None,
+    };
+    let (c, _) = tick(
+        record(),
+        Observation::View {
+            snapshot: &snapshot,
+            status: Status::Running,
+            roles: &roles(),
+            others: &[],
+            callback: None,
+            receipt: None,
+        },
+        0,
+    );
+    let (c, _) = step(c, &h, None, 1_790_000);
+    h.extend([msg("notice", "paused"), msg("manual", "resume")]);
+    let (c, _) = step(c.clone(), &h, reply(&c, "notice"), 3_600_000);
+    assert_eq!(c.runtime.run.as_ref().unwrap().state.last_progress_at, 1810);
+    let (c, e) = tick(c, Observation::Missing, 3_609_999);
+    assert!(e.is_empty());
+    let (_, e) = tick(c, Observation::Missing, 3_610_000);
+    assert!(matches!(&e[..],[Effect::StopRun{reason,..}] if reason=="progress timed out"));
+}
+
 #[test]
 fn autopilot_recovery_roundtrip_and_two_corrections() {
     let mut h = history();
