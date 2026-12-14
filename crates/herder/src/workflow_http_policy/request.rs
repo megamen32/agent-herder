@@ -16,6 +16,44 @@ mod tests {
             assert_eq!(validate_http_url_with_policy(url, allow_private).is_ok(), allowed, "{url}");
         }
     }
+
+    #[test]
+    fn address_policy_covers_ipv4_ipv6_and_mapped_addresses() {
+        for (ip, allowed) in [
+            ("10.0.0.1", false), ("9.255.255.255", true),
+            ("172.16.0.1", false), ("172.32.0.1", true),
+            ("192.168.0.1", false), ("192.169.0.1", true),
+            ("127.0.0.1", false), ("126.255.255.255", true),
+            ("169.254.0.1", false), ("169.255.0.1", true),
+            ("0.1.2.3", false), ("1.1.1.1", true),
+            ("100.64.0.1", false), ("100.128.0.1", true),
+            ("198.18.0.1", false), ("198.20.0.1", true),
+            ("192.0.2.1", false), ("192.0.3.1", true),
+            ("224.0.0.1", false), ("223.255.255.255", true),
+            ("240.0.0.1", false), ("255.255.255.255", false),
+            ("::", false), ("::1", false), ("fc00::1", false), ("fe00::1", true),
+            ("fe80::1", false), ("fec0::1", true), ("ff00::1", false),
+            ("2001:db8::1", false), ("2001:db9::1", true),
+            ("::ffff:10.0.0.1", false), ("::ffff:1.1.1.1", true),
+        ] {
+            assert_eq!(public_ip(ip.parse().unwrap()), allowed, "{ip}");
+        }
+    }
+
+    #[test]
+    fn address_selection_checks_the_complete_dns_answer() {
+        let public: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let private: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        for (addresses, allow_private, expected) in [
+            (vec![], false, None), (vec![], true, None),
+            (vec![public], false, Some(public)),
+            (vec![public, private], false, None),
+            (vec![public, private], true, Some(public)),
+            (vec![private, public], true, Some(private)),
+        ] {
+            assert_eq!(select_target(&addresses, allow_private).ok(), expected);
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,6 +148,13 @@ pub(in crate::workflows) fn public_ipv6(ip: Ipv6Addr) -> bool {
         && ip.to_ipv4_mapped().is_none_or(public_ipv4)
 }
 
+fn select_target(addresses: &[SocketAddr], allow_private: bool) -> Result<SocketAddr, String> {
+    if addresses.is_empty() || (!allow_private && addresses.iter().any(|address| !public_ip(address.ip()))) {
+        return Err("HTTP target is blocked by SSRF policy".into());
+    }
+    Ok(addresses[0])
+}
+
 pub(in crate::workflows) async fn pinned_target(
     url: &reqwest::Url,
     allow_private: bool,
@@ -124,12 +169,7 @@ pub(in crate::workflows) async fn pinned_target(
         .await
         .map_err(|_| "HTTP target DNS lookup failed".to_owned())?
         .collect();
-    if addresses.is_empty()
-        || (!allow_private && addresses.iter().any(|address| !public_ip(address.ip())))
-    {
-        return Err("HTTP target is blocked by SSRF policy".into());
-    }
-    Ok((host.to_owned(), addresses[0]))
+    Ok((host.to_owned(), select_target(&addresses, allow_private)?))
 }
 
 pub(in crate::workflows) fn resolve_http_value(
