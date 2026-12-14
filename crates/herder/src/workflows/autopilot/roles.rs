@@ -43,6 +43,9 @@ pub fn reservation_from_entry(key: &str, value: &serde_json::Value) -> Option<Re
     let record: super::ChatRecord = serde_json::from_value(value.clone()).ok()?;
     record.roles
 }
+pub fn reservation_entry(key: &str, value: &serde_json::Value, _secret: bool) -> Option<Reservation> {
+    reservation_from_entry(key, value)
+}
 
 pub fn roles_available(candidate: &Roles<'_>, reserved: &[Roles<'_>]) -> bool {
     let distinct = candidate.worker != candidate.summarizer
@@ -78,6 +81,15 @@ mod tests {
         assert_eq!(reservation_from_entry(&super::super::edge::key("p", "c"), &value), Some(role));
         assert_eq!(reservation_from_entry("autopilot/chat/foreign", &value), None);
         assert_eq!(reservation_from_entry("autopilot/chat/foreign", &serde_json::json!({})), None);
+    }
+    #[test]
+    fn autopilot_secret_canonical_reservation_is_not_ignored() {
+        let mut record = super::super::ChatRecord::new("p", "c");
+        record.roles = Some(Reservation { worker: "w".into(), summarizer: "s".into(), leader: "l".into() });
+        let value = serde_json::to_value(record).unwrap();
+        for (key, secret, expected) in [(super::super::edge::key("p", "c"), true, true), ("foreign".into(), true, false), (super::super::edge::key("p", "c"), false, true)] {
+            assert_eq!(reservation_entry(&key, &value, secret).is_some(), expected);
+        }
     }
     use super::*;
 
