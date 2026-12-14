@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { continuationEntries, deliveryHost, hostOutbox, UnaddressedQueue, draftKey } from '../src/web-ui/composer-queue.js';
 import {
+  planContinuation,
   MessageAdmissionDispatcher,
   cancelOutcomeOfJob,
   appendOutboxEntry,
@@ -35,6 +39,55 @@ class MemoryStorage {
 
 const entry = (overrides: Partial<OutboxEntry> = {}): OutboxEntry => ({
   inputId: "id-1", sessionKey: "codex:s1", text: "задача", mode: "queue", createdAt: Date.now(), status: "sending", ...overrides,
+});
+
+describe('host-scoped delivery', () => {
+  it('keeps saved addresses independent of the current selection', () => {
+    for (const [saved, selected, expected] of [
+      [{hostId:'secondary'}, 'primary', 'secondary'], [{}, 'primary', undefined],
+      [undefined, 'primary', 'primary'], [undefined, undefined, 'catalog'],
+    ] as const) expect(deliveryHost(saved, selected, 'catalog')).toBe(expected);
+    expect(deliveryHost({})).toBeUndefined();
+  });
+
+  it('keeps pending and delivered entries on their original host', () => {
+    const entries = ['primary', 'secondary', undefined].flatMap(hostId =>
+      ['ready','delivered'].map(status => ({hostId,status})));
+    expect(hostOutbox(entries,'secondary')).toEqual(entries.slice(2,4));
+    expect(hostOutbox(entries,undefined)).toEqual([]);
+  });
+
+  it('isolates drafts and cancels only the stopped host', async () => {
+    const dispatcher = new MessageAdmissionDispatcher();
+    const seen: string[] = [];
+    const keys = ['primary','secondary',undefined].map(host=>draftKey('same',host));
+    expect(new Set(keys).size).toBe(3);
+    const jobs = keys.slice(0,2).map(key=>dispatcher.run(key, async()=>{ seen.push(key); }));
+    dispatcher.cancelPending(keys[1]);
+    await Promise.all(jobs);
+    expect(seen).toEqual([keys[0]]);
+  });
+
+  it('blocks duplicate continuation until local reconciliation', () => {
+    const text = planContinuation([], 'same', ()=>'new').text;
+    const entries = [entry({sessionKey:'same',text,status:'ready',hostId:'primary',inputId:'next'}),
+      entry({sessionKey:'same',text,status:'unknown',inputId:'legacy'})];
+    const blocked = (rows: OutboxEntry[]) => planContinuation(continuationEntries(rows,'primary'),'same',()=>'new').alreadyPending;
+    expect(blocked(entries)).toBe(true);
+    expect(blocked(removeOutboxEntry(entries,'legacy'))).toBe(false);
+    expect(continuationEntries([entry({hostId:'other'})],'primary')).toEqual([]);
+    const html = renderToStaticMarkup(createElement(UnaddressedQueue,{entries,onReviewed:()=>{}}));
+    expect(html).toContain('Сверено');
+  });
+
+  it('recovers unsent text and attachments without dispatch controls', () => {
+    const images = [{id:'abc', fileName:'note.png', mimeType:'image/png', bytes:10, url:'/api/session-images/abc'}];
+    const entries = [entry({status:'ready',text:'unsent draft',images}),entry({hostId:'other',text:'foreign'})];
+    const html = renderToStaticMarkup(createElement(UnaddressedQueue,{entries,onReviewed:()=>{}}));
+    expect(html).toContain('unsent draft');
+    expect(html).toContain('note.png');
+    expect(html).not.toMatch(/foreign|<button/);
+  });
 });
 
 describe("composer delivery modes and status labels", () => {

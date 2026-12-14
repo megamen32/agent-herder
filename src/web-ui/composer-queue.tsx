@@ -22,7 +22,7 @@ export function continuationEntries(entries: OutboxEntry[], hostId?: string) {
   return uncertain.concat(hostOutbox(entries, hostId));
 }
 
-export function UnaddressedQueue({entries}: {entries: OutboxEntry[]}) {
+export function UnaddressedQueue({entries, onReviewed}: {entries: OutboxEntry[]; onReviewed: (id:string)=>void}) {
   const legacy = entries.filter(entry => !entry.hostId && isOutboxUnfinished(entry));
   if (!legacy.length) return null;
   return <details className="composer-queue">
@@ -31,6 +31,9 @@ export function UnaddressedQueue({entries}: {entries: OutboxEntry[]}) {
     {legacy.map(entry => <section key={entry.inputId}>
       <small>{entry.sessionKey} · {outboxStatusLabel(entry.status)}</small>
       <pre>{entry.text}</pre>
+      {entry.status !== 'ready' && <button type="button" onClick={() => {
+        if (window.confirm('Вы проверили доставку? Запись будет удалена только из этого браузера. Это не отменит и не повторит отправку.')) onReviewed(entry.inputId);
+      }}>Сверено — удалить локально</button>}
       {entry.images?.map(image => <a key={image.id} download={image.fileName}
         href={`/api/session-${image.kind === 'file' ? 'files' : 'images'}/${encodeURIComponent(image.id)}`}>{image.fileName}</a>)}
     </section>)}

@@ -23,7 +23,7 @@ import { SessionMetadata } from "./session-metadata.js";
 import { ServiceTierControl, ServiceTierPanel, useServiceTierControl } from "./service-tier-control.js";
 import { AutopilotGoalPanel } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip } from "./native-permission.js";
-import { ComposerQueue, canEditQueuedEntry, continuationEntries, deliveryHost, hostOutbox, UnaddressedQueue, useHostDraft } from "./composer-queue.js";
+import { ComposerQueue, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, UnaddressedQueue, useHostDraft } from "./composer-queue.js";
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
 import { emptyInspectorText, sessionDetailsErrorText } from "./session-error-text.js";
 import { HarnessAutomationSettings, withAutopilotHarness } from "./harness-automation-settings.js";
@@ -1971,7 +1971,7 @@ function App() {
     if (!activeKey || (action === "resume" && resumeSending) || (action === "stop" && stopSending)) return;
     if (action === "resume") setResumeSending(true);
     if (action === "stop") { setStopSending(true); setStopError(undefined); }
-    if (action === "stop") messageDispatcherRef.current.cancelPending(activeKey);
+    if (action === "stop" && activeSession?.hostId) messageDispatcherRef.current.cancelPending(draftKey(activeKey, activeSession.hostId));
     const { harness, id } = splitKey(activeKey);
     try {
       if (action === "stop" && nativeCapabilities?.stableInputIdRequired) {
@@ -2157,7 +2157,7 @@ function App() {
     }
     if (!hostId) return setOutbox(current => updateOutboxEntry(current, inputId, { status: "failed", nonRetryable: true, error: "Не удалось подтвердить машину выбранной сессии." }));
     shouldFollowRef.current = true; setShowScrollToLatest(false);
-    await messageDispatcherRef.current.run(sessionKey, async () => {
+    await messageDispatcherRef.current.run(draftKey(sessionKey, hostId), async () => {
     const latestEntry=outboxRef.current.find(item=>item.inputId===inputId);
     if(latestEntry){text=latestEntry.text;images=latestEntry.images;}
     const attempted = beginOutboxAttempt(window.localStorage, outboxRef.current, inputId);
@@ -2317,7 +2317,7 @@ function App() {
   const deleteOutboxEntry = async (inputId: string) => {
     const entry = outboxRef.current.find((item) => item.inputId === inputId);
     if (!entry || !canDeleteOutboxEntry(entry) || !beginOutboxCancel(inputId)) return;
-    messageDispatcherRef.current.cancelInput(entry.sessionKey, inputId);
+    messageDispatcherRef.current.cancelInput(draftKey(entry.sessionKey, entry.hostId), inputId);
     try {
       const outcome = await cancelQueuedDelivery(entry);
       if (outcome === "cancelled" || (outcome === "no-job" && entry.status === "ready")) {
@@ -2337,7 +2337,7 @@ function App() {
     const entry = outboxRef.current.find((item) => item.inputId === inputId);
     if (entry && !deliveryHost(entry)) return setOutbox(current => updateOutboxEntry(current, inputId, { status: entry.status, note: "Нет адреса исходной машины. Очередь не изменена." }));
     if (!entry || !canSteerOutboxEntry(entry, splitKey(entry.sessionKey).harness, harnessAdapters.find(adapter => adapter.id === splitKey(entry.sessionKey).harness)?.capabilities?.steer === true) || !beginOutboxCancel(inputId)) return;
-    messageDispatcherRef.current.cancelInput(entry.sessionKey, inputId);
+    messageDispatcherRef.current.cancelInput(draftKey(entry.sessionKey, entry.hostId), inputId);
     try {
       const outcome = await cancelQueuedDelivery(entry);
       if (outcome === "delivered") {
@@ -2570,7 +2570,7 @@ function App() {
       </div>}
       {!showCreateSession && !showWorkflows && !showStatistics && !showJobs && !showQuota && showScrollToLatest && <button className="scroll-latest" aria-label="Прокрутить к последним" onClick={scrollToBottom}>↓</button>}
       {!showWorkflows && !showStatistics && !showJobs && !showQuota && <div className="composer-stack">
-      <UnaddressedQueue entries={outbox}/>
+      <UnaddressedQueue entries={outbox} onReviewed={dismissOutboxEntry}/>
       <div className="activity-slot">{!showCreateSession && sessionActivity && <div className={`activity-line activity-${sessionActivity.kind}`} role="status" aria-live="polite"><span className="pulse-dot" aria-hidden="true" />{activeSession?.status === "running" && !sending ? <span><ActivityElapsed sinceMs={runningSince} />{sessionActivity.label ? <em className="activity-detail"> · {sessionActivity.label}</em> : null}</span> : <span>{sessionActivity.label}</span>}</div>}</div>
       {!showCreateSession && activeSession?.harness === "zcode" && activeSession.hostId && <QueueProcessingControl target={{hostId:activeSession.hostId,harness:activeSession.harness,sessionId:activeSession.id}} readState={readSessionQueueProcessing} resume={submitSessionQueueProcessing}/>}
       {activeOutbox.length>0&&<ComposerQueue entries={activeOutbox} busy={cancellingOutbox} pending={id=>messageDispatcherRef.current.hasPending(id)} canSteer={entry=>canSteerOutboxEntry(entry,splitKey(entry.sessionKey).harness,harnessAdapters.find(adapter=>adapter.id===splitKey(entry.sessionKey).harness)?.capabilities?.steer===true)} onSteer={id=>void steerOutboxEntry(id)} onCancel={id=>void deleteOutboxEntry(id)} onEdit={id=>void editOutboxEntry(id)} onCheck={entry=>void checkOutboxEntry(entry)} onRetry={id=>void retryOutboxEntry(id)} onDismiss={dismissOutboxEntry}/>}
