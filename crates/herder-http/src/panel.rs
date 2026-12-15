@@ -1,9 +1,9 @@
+#[cfg(test)]
+mod capacity_integration;
 mod chats;
 mod listing;
 #[cfg(test)]
 mod listing_integration;
-#[cfg(test)]
-mod capacity_integration;
 pub use listing::Source;
 mod events;
 mod rag;
@@ -404,6 +404,24 @@ pub fn routes(
     } else {
         sessions
     };
+    let readiness = Router::new().route(
+        "/api/rag/qdrant-ready",
+        get(|| async {
+            if herder::rag::qdrant_ready().await {
+                (StatusCode::OK, Json(json!({"ready":true})))
+            } else {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"ready":false})),
+                )
+            }
+        }),
+    );
+    let readiness = if let Some(oauth) = workflow_sso.clone() {
+        readiness.route_layer(middleware::from_fn_with_state(oauth, workflow_owner))
+    } else {
+        readiness
+    };
     let workflows = workflows::routes();
     let workflows = if let Some(oauth) = workflow_sso {
         workflows.route_layer(middleware::from_fn_with_state(oauth, workflow_owner))
@@ -411,6 +429,7 @@ pub fn routes(
         workflows
     };
     Router::new()
+        .merge(readiness)
         .route(
             "/api/rag/settings",
             get(|| async { Json(herder::rag::settings_view()) }),
