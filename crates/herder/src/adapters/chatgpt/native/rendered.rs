@@ -192,16 +192,24 @@ async fn dom(reader: &mut ChatGptReader, args: Value) -> Result<Value, ChatGptRe
 #[derive(Debug, PartialEq)]
 enum Action {
     Native,
-    GuardClick,
+    LocalOnly,
     Observe,
     Pending,
     Reject,
 }
 
 fn action(r: &Value, available: bool, cooldown: bool) -> Action {
+    if !available || cooldown {
+        if first(r) {
+            return Action::Observe;
+        }
+        if r["op"] == "baseline" && r.get("id") == Some(&Value::Null) && r["recovery"].is_null() {
+            return Action::LocalOnly;
+        }
+    }
     if !available || cooldown && r["op"] == "click" {
         return if r["op"] == "click" {
-            Action::GuardClick
+            Action::LocalOnly
         } else {
             Action::Reject
         };
@@ -285,7 +293,7 @@ pub(super) async fn admit(
     }
     match next {
         Action::Native => return Ok(Admission::Native(gate)),
-        Action::GuardClick => {
+        Action::LocalOnly => {
             r["gateDenied"] = json!(true);
             return Ok(Admission::Native(None));
         }
@@ -300,7 +308,7 @@ pub(super) async fn admit(
     match decide(
         r,
         &s,
-        cooldown,
+        cooldown || (gated && gate.is_none()),
         observation["now"].as_u64().ok_or(InvalidResponse)?,
     ) {
         Outcome::Confirm(value) => {
@@ -326,6 +334,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn first_send_keeps_local_checks_and_receipt_when_reads_are_paused() {
+        for (available, cooldown) in [(true, true), (false, false)] {
+            for (op, expected) in [("baseline", Action::LocalOnly), ("receipt", Action::Observe)] {
+                assert_eq!(action(&json!({"op":op,"id":null}), available, cooldown), expected);
+            }
+            for args in [
+                json!({"op":"baseline","id":"old"}),
+                json!({"op":"baseline","id":null,"recovery":{}}),
+            ] {
+                assert_eq!(action(&args, available, cooldown), Action::Reject);
+            }
+        }
+    }
+
+    #[test]
     fn admission_table() {
         for (op, bez, flag) in [
             ("click", true, "cdpClick"),
@@ -345,8 +368,8 @@ mod tests {
             ("read", true, false, Native),
             ("read", true, true, Observe),
             ("read", false, false, Reject),
-            ("click", false, false, GuardClick),
-            ("click", true, true, GuardClick),
+            ("click", false, false, LocalOnly),
+            ("click", true, true, LocalOnly),
             ("receipt", true, true, Pending),
             ("activity", true, true, Reject),
         ] {

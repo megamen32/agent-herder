@@ -71,7 +71,12 @@ impl ChatGptReader {
         if result["error"] == "cache_miss" && args["cachePolicy"]["mounted"] == true {
             return rendered::display_turn(self, &args).await;
         }
-        if result["error"].is_null() && result["network"] == true && let Some(file) = gate {
+        if result["warning"] == "chatgpt_baseline_unavailable" {
+            eprintln!("warning: chatgpt_baseline_unavailable; first send using text and time receipt");
+            if result["status"] == 429 && let Some(file) = gate {
+                if super::throttle::block(file, result["retryAfter"].as_str()).is_err() { eprintln!("warning: could not persist ChatGPT cooldown"); }
+            }
+        } else if result["error"].is_null() && result["network"] == true && let Some(file) = gate {
             super::throttle::success(file).map_err(|_| ChatGptReadError::InvalidResponse)?;
         } else if result["error"] == "provider" && result["status"] == 429 {
             if let Some(value) = rendered::blocked(gate, &args, &result)? {
