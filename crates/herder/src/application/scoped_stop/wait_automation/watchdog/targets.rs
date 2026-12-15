@@ -37,7 +37,7 @@ pub(super) enum Selection {
 }
 
 pub(super) fn select(auto: bool, sample: Sample<'_>, now: u64, interval: u64) -> Selection {
-    if sample.harness != "chatgpt" || sample.held || sample.question {
+    if !crate::adapters::ahap_dispatch::manifest::caps(sample.harness).single_turn || sample.held || sample.question {
         Selection::Skip
     } else if auto && !sample.pending && sample.status != Some("running") {
         Selection::Defer(now.saturating_add(interval))
@@ -61,6 +61,7 @@ fn watchdog_selection() {
     for (harness, status, held, question, expected) in [
         ("chatgpt", Some("running"), false, false, Inspect),
         ("codex", Some("running"), false, false, Skip),
+        ("unknown", Some("running"), false, false, Skip),
         ("chatgpt", Some("idle"), false, false, Defer(30)),
         ("chatgpt", Some("unknown"), false, false, Defer(30)),
         ("chatgpt", Some("busy"), false, false, Defer(30)),
