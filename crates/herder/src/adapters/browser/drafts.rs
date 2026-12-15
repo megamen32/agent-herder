@@ -1265,6 +1265,12 @@ mod tests {
         store.arm_chatgpt(&other,"input-2","text","ticket-2","tab-2",vec![]).unwrap();
         store.uncertain(&other).unwrap();
         approval::check_restart(&home.store("chatgpt"), &other, REMOTE);
+        let clean = store.create("clean").unwrap().id;
+        store.begin(&clean).unwrap();
+        store.arm_chatgpt(&clean,"input-3","text","ticket-3","tab-3",vec![]).unwrap();
+        store.uncertain(&clean).unwrap();
+        store.bind_checked(&clean, REMOTE, "message", "tab-3", None).unwrap();
+        assert!(!store.approval_pending(&clean).unwrap(), "a clean bind leaves no question");
     }
 
     #[test]

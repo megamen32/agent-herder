@@ -150,6 +150,19 @@ impl Sessions {
         .collect();
         // Once the owner has been asked, only their answer for this digest binds.
         let pending = self.drafts.approval_pending(&key).map_err(stored_error)?;
+        let bound = json!({"bound":true,"route":route,"message":message});
+        // A clean candidate with no question binds in one locked transition:
+        // bind_checked(None) fails if a question appeared meanwhile, and then
+        // the owner keeps the decision. No question is recorded on success.
+        if draft.state == DraftState::Uncertain
+            && plan(draft.state, None, Some(&digest), clean && !pending) == Plan::Bind
+            && self
+                .drafts
+                .bind_checked(&key, &route, &message, &a.target, None)
+                .is_ok()
+        {
+            return Ok(bound);
+        }
         // A failed question replacement can leave a different digest on disk.
         // Reconcile it with this observation before applying the scoped answer.
         if draft.state == DraftState::Uncertain {
@@ -158,7 +171,8 @@ impl Sessions {
                 .map_err(stored_error)?;
         }
         let ask = json!({"route":route,"text":a.text,"digest":digest});
-        match plan(draft.state, confirm, Some(&digest), clean && !pending) {
+        // Past this point the question is recorded, so only the owner's answer binds.
+        match plan(draft.state, confirm, Some(&digest), false) {
             Plan::Bind => (),
             Plan::Ask => return Ok(ask),
             _ => return Err(RpcError::Identity),
@@ -170,7 +184,7 @@ impl Sessions {
                 .drafts
                 .bind_checked(&key, &route, &message, &a.target, Some(&digest))
             {
-                Ok(()) => json!({"bound":true,"route":route,"message":message}),
+                Ok(()) => bound,
                 Err(_) if draft.state == DraftState::Uncertain => ask,
                 Err(error) => return Err(stored_error(error)),
             },
