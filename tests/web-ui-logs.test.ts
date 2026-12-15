@@ -3,7 +3,7 @@ import {
   chipFields, filterEvents, formatLogTime, inferLevel, levelClass, lineToRow, logFacets, mergeEvents, messageTemplate,
   parseKeyValues, parseMessage, splitOutcome, responseRows, sessionRefs, summarizePatterns, tailWindow, toEvent,
   type LogFilter, type LogLevel, type LogRow,
-} from "../src/web-ui/logs-model.js";
+} from "../src/web-ui/logs-console.js";
 
 const base: LogRow = { time: "2026-12-15T22:35:00+00:00", last_time: "2026-12-15T22:35:00+00:00", level: "info", priority: 6, pid: 7, target: "herder-http", unit: "agent-herder.service", message: "", count: 1 };
 const row = (message: string, extra: Partial<LogRow> = {}): LogRow => ({ ...base, message, ...extra });
