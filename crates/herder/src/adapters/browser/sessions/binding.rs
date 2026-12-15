@@ -111,12 +111,16 @@ impl Sessions {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
+        // A failed question replacement can leave a different digest on disk.
+        // Reconcile it with this observation before applying the scoped answer.
+        if draft.state == DraftState::Uncertain {
+            self.drafts
+                .require_approval(&key, ticket, &digest)
+                .map_err(stored_error)?;
+        }
         match plan(draft.state, confirm, Some(&digest)) {
             Plan::Bind => (),
             Plan::Ask => {
-                self.drafts
-                    .require_approval(&key, ticket, &digest)
-                    .map_err(stored_error)?;
                 return Ok(json!({"route":route,"text":a.text,"digest":digest}));
             }
             _ => return Err(RpcError::Identity),

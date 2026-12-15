@@ -21,6 +21,9 @@ pub(super) fn check_restart(store: &DraftStore, id: &str, route: &str) {
         Some("ticket-2")
     );
     store.require_approval(id, "ticket-2", "expected").unwrap();
+    // The replacement question rolled back; the verified original candidate is visible again.
+    store.require_approval(id, "ticket-2", "replacement").unwrap();
+    store.require_approval(id, "ticket-2", "expected").unwrap();
     assert!(store.bind(id, route, "message", "tab-2").is_err());
     assert!(
         store

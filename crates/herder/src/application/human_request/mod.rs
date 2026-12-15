@@ -13,6 +13,11 @@ pub type Result<T> = std::result::Result<T, &'static str>;
 pub fn binding_question(candidate: &Value, input: &str) -> Option<Question> {
     let route = candidate["route"].as_str();
     let text = candidate["text"].as_str()?;
+    let text = if text.is_empty() {
+        "[вложение без текста]"
+    } else {
+        text
+    };
     let digest = candidate["digest"].as_str()?;
     let preview: String = text.chars().take(850).collect();
     let suffix = if preview == text { "" } else { "…" };

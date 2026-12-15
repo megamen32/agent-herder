@@ -184,8 +184,11 @@ fn candidate(s: &Value, scope: &str, ticket: &str, text: &str) -> Option<(String
         && s["ticket"] == ticket
         && s["clicked"].as_u64()? > 0
         && s.get("target")?.is_null()
-        && s["text"] == text
-        && !text.is_empty())
+        && if text.is_empty() {
+            s["expected"].as_u64()? > 0 && (s["text"].is_null() || s["text"] == "")
+        } else {
+            s["text"] == text
+        })
     .then(|| (route.into(), user.into()))
 }
 
@@ -198,6 +201,12 @@ fn visible_candidate_is_not_the_navigation_witness() {
     );
     assert_eq!(candidate(&s, "a", "other", "prompt"), None);
     assert_eq!(candidate(&s, "a", "t", "other"), None);
+    let mut attachment = s;
+    attachment["text"] = Value::Null;
+    assert!(candidate(&attachment, "a", "t", "").is_none());
+    attachment["expected"] = json!(1);
+    assert!(candidate(&attachment, "a", "t", "").is_some());
+    assert!(candidate(&attachment, "a", "other", "").is_none());
 }
 
 impl ChatGptReader {

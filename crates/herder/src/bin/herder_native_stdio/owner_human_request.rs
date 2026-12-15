@@ -220,6 +220,9 @@ async fn handle(
             return Err("human_stop_held");
         }
         let record = store.admit(&scope, &id, &reference)?;
+        if record.receipt.is_some() {
+            return Ok(view(record,false));
+        }
         if record.resolution_ref != pending.resolution_ref {
             return Err("resolution_changed");
         }
