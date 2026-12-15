@@ -27,7 +27,7 @@
 - [ ] Review the existing npm dependency audit findings reported by `npm ci` (5 moderate, 11 high, 2 critical) and update affected dependencies after assessing impact.
 
 - [ ] Перенести AHAP-раннеры на Rust: припаркованные изменения TypeScript не проходят архитектурный запрет на новые и увеличенные файлы в `src/`; сохранить обработку событий и отсутствие повторов мутаций.
-- [ ] При переносе launcher на Rust передавать в решения снимок capabilities из initialize соответствующего адаптера; необъявленные возможности остаются выключенными.
+- [ ] Подключить quota/models caps к launcher при переносе TS launcher: передавать снимок capabilities из initialize адаптера; необъявленные возможности остаются выключенными.
 
 - [ ] **Установить семантический автопилот Codex после автопродолжателя и проверить его на рабочем сервере.**
   - [x] Rust восстанавливает прерванный ход Codex на сохранённой модели. Стенды Codex и OpenCode сверяют нативную квитанцию, проверяют разрешённый запасной маршрут и отсутствие повторной отправки после перезапуска. [Codex](tests/native/codex_recovery_stand.py) · [OpenCode](tests/native/opencode_recovery_stand.py)
