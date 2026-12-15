@@ -107,18 +107,19 @@ fn owner_request_limit<'de, D: serde::Deserializer<'de>>(
     }
     Ok(value)
 }
+use super::owner_enroll::profiles::{profile as adapter, Reader, THREAD_OWNER};
 impl OwnerProfile {
     pub fn is_extra_harness(&self) -> bool {
-        herder::application::scoped_stop::registration::extra_harness_kind(&self.kind)
+        adapter(&self.kind).reader != Reader::None
     }
 
     /// The protected profile has already selected and validated the child.
     pub fn has_ahap_runner(&self) -> bool {
-        self.ahap_script.is_some() || matches!(self.kind.as_str(), "chatgpt" | "deepseek" | "zai")
+        self.ahap_script.is_some() || adapter(&self.kind).browser
     }
 
     pub fn has_native_codex_binding(&self) -> bool {
-        self.kind == "codex"
+        adapter(&self.kind).thread_binding
             && ["AHAP_CODEX_BIN", "CODEX_HOME", "AHAP_CODEX_CWD"]
                 .iter()
                 .all(|name| self.ahap_env.contains_key(*name))
@@ -128,12 +129,12 @@ impl OwnerProfile {
 /// Only adapter configuration crosses the process boundary. Process loader,
 /// identity and HOME variables are set by the composition, never this map.
 fn allowed_adapter_env(kind: &str, name: &str) -> bool {
-    match kind {
-        "opencode" => matches!(
+    match adapter(kind) {
+        p if p.http_binding => matches!(
             name,
             "AHAP_OPENCODE_PASSWORD" | "AHAP_OPENCODE_MODEL" | "OPENCODE_SERVER_USERNAME"
         ),
-        "codex" => matches!(
+        p if p.thread_binding => matches!(
             name,
             "AHAP_CODEX_SOCKET"
                 | "AHAP_CODEX_BIN"
@@ -143,7 +144,7 @@ fn allowed_adapter_env(kind: &str, name: &str) -> bool {
                 | "OPENCODEX_API_AUTH_TOKEN"
                 | "AGENT_HERDER_WORKLOAD_ISOLATION"
         ),
-        "zcode" => matches!(
+        p if p.native_queue => matches!(
             name,
             "AHAP_ZCODE_SERVER_NODE"
                 | "AHAP_ZCODE_SERVER_ENTRY"
@@ -151,7 +152,7 @@ fn allowed_adapter_env(kind: &str, name: &str) -> bool {
                 | "AHAP_ZCODE_TRANSPORT"
                 | "AHAP_ZCODE_CREATE_MODEL"
         ),
-        "chatgpt" | "deepseek" | "zai" => matches!(
+        p if p.browser => matches!(
             name,
             "AHAP_BROWSER_TRANSPORT"
                 | "AHAP_BEZBROWSER_CONFIG"
@@ -194,7 +195,7 @@ fn invalid_browser_binding() -> io::Error {
 }
 
 fn validate_codex_native_binding(owner: &OwnerProfile) -> io::Result<()> {
-    if owner.kind != "codex" || owner.ahap_script.is_none() {
+    if !adapter(&owner.kind).thread_binding || owner.ahap_script.is_none() {
         return Ok(());
     }
     let has_binding = ["AHAP_CODEX_BIN", "CODEX_HOME", "AHAP_CODEX_CWD"]
@@ -605,7 +606,7 @@ fn validate_vibe_binding(env: &BTreeMap<String, String>) -> io::Result<()> {
 }
 
 fn codex_kind() -> String {
-    "codex".into()
+    THREAD_OWNER.into()
 }
 
 #[derive(Clone)]
@@ -685,7 +686,7 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
     {
         owner.caller_session = Some(herder::mcp::catalog::DeliveryPeer {
             host_id: owner.node.clone(),
-            harness: "codex".into(),
+            harness: THREAD_OWNER.into(),
             native_session_id: id,
         });
     }
@@ -709,37 +710,37 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
     {
         return Err(invalid().into());
     }
-    match owner.kind.as_str() {
-        _ if owner.is_extra_harness() => {
-            let external = matches!(owner.kind.as_str(), "external" | "external-ahap");
+    let caps = adapter(&owner.kind);
+    match caps.reader {
+        reader if reader != Reader::None => {
+            let external = reader == Reader::External;
             if owner.ahap_base_url.is_some()
                 || (!external && owner.ahap_script.is_some())
                 || !owner
                     .ahap_env
                     .iter()
-                    .all(|(k, v)| match (owner.kind.as_str(), k.as_str()) {
-                        ("fast-agent", "FAST_AGENT_HOME") => Path::new(v).is_absolute(),
-                        ("external" | "external-ahap", "AHAP_HARNESS") => !v.is_empty(),
+                    .all(|(k, v)| match (reader, k.as_str()) {
+                        (Reader::Yaml, "FAST_AGENT_HOME") => Path::new(v).is_absolute(),
+                        (Reader::External, "AHAP_HARNESS") => !v.is_empty(),
                         _ => false,
                     })
             {
                 return Err(invalid().into());
             }
-            if external || matches!(owner.kind.as_str(), "acp" | "hermes") {
+            if external || matches!(reader, Reader::Acp | Reader::Mcp) {
                 trusted_executable(&owner.executable)?;
             }
             if let Some(script) = &owner.ahap_script {
                 trusted_executable(script)?;
             }
         }
-        "codex"
-            if owner.ahap_script.is_none()
+        _ if caps.thread_binding && owner.ahap_script.is_none()
                 && owner.ahap_base_url.is_none()
                 && owner.ahap_env.is_empty() => {}
-        "chatgpt" | "deepseek" | "zai" if owner.ahap_script.is_none() => {
+        _ if caps.browser && owner.ahap_script.is_none() => {
             validate_native_browser(&owner)?
         }
-        "opencode" if owner.ahap_script.is_none() && owner.ahap_base_url.is_some() => {
+        _ if caps.http_binding && owner.ahap_script.is_none() && owner.ahap_base_url.is_some() => {
             trusted_executable(&owner.executable)?;
             let url = reqwest::Url::parse(owner.ahap_base_url.as_deref().ok_or_else(invalid)?)?;
             if !matches!(url.scheme(), "http" | "https")
@@ -761,13 +762,13 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
                 }
             }
         }
-        "opencode" | "codex" | "zcode" | "claude" | "chatgpt" | "deepseek" | "zai" => {
+        _ if caps.http_binding || caps.thread_binding || caps.native_queue || caps.web_inventory || caps.browser => {
             trusted_executable(&owner.executable)?;
             if !owner.ahap_script.as_ref().is_some_and(|p| p.is_absolute()) {
                 return Err(invalid().into());
             }
             trusted_executable(owner.ahap_script.as_ref().ok_or_else(invalid)?)?;
-            if owner.kind == "opencode" {
+            if caps.http_binding {
                 let url = reqwest::Url::parse(owner.ahap_base_url.as_deref().ok_or_else(invalid)?)?;
                 if !matches!(url.scheme(), "http" | "https")
                     || url.host_str().is_none()
@@ -795,7 +796,7 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
                         format!("unsupported adapter environment key {key}; use the documented keys for owner.kind, without process loader or identity overrides")).into());
                 }
             }
-            if matches!(owner.kind.as_str(), "chatgpt" | "deepseek" | "zai") {
+            if caps.browser {
                 validate_browser_binding(&owner.ahap_env)?;
             }
         }
@@ -804,12 +805,12 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
     validate_existing_sessions(&owner)?;
     validate_codex_native_binding(&owner)?;
     if owner.codex_autopilot.as_ref().is_some_and(|pilot| {
-        owner.kind != "codex" || !pilot.valid() || !owner.ahap_env.contains_key("AHAP_CODEX_SOCKET")
+        !caps.thread_binding || !pilot.valid() || !owner.ahap_env.contains_key("AHAP_CODEX_SOCKET")
     }) {
         return Err(invalid().into());
     }
     if owner.codex_recovery.as_ref().is_some_and(|recovery| {
-        owner.kind != "codex"
+        !caps.thread_binding
             || !recovery.valid()
             || (owner.ahap_script.is_some() && !owner.ahap_env.contains_key("AHAP_CODEX_BIN"))
             || (recovery.runner == RecoveryRunner::Service
@@ -822,15 +823,15 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
         return Err(invalid().into());
     }
     if owner.opencode_recovery.as_ref().is_some_and(|recovery| {
-        owner.kind != "opencode"
+        !caps.http_binding
             || owner.ahap_script.is_some()
             || owner.ahap_base_url.is_none()
-            || !recovery.valid_for("opencode")
+            || !recovery.valid_for(&owner.kind)
     }) {
         return Err(invalid().into());
     }
     if owner.browser_recovery.as_ref().is_some_and(|recovery| {
-        !matches!(owner.kind.as_str(), "chatgpt" | "deepseek" | "zai")
+        !caps.browser
             || owner.ahap_script.is_some()
             || !recovery.valid_for_browser()
     }) {
@@ -852,7 +853,7 @@ fn validate_existing_sessions(owner: &OwnerProfile) -> io::Result<()> {
     if owner.existing_sessions.is_empty() {
         return Ok(());
     }
-    if owner.kind != "chatgpt" || owner.existing_sessions.len() > 256 {
+    if !adapter(&owner.kind).enroll || owner.existing_sessions.len() > 256 {
         return Err(invalid());
     }
     let scope = owner
@@ -992,9 +993,8 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile), Box<dyn std::
         authority = authority.with_caller_session(owner.caller_session.clone());
     }
     if let Some(owner) = &p.owner
-        && ((matches!(owner.kind.as_str(), "chatgpt" | "deepseek" | "zai")
-            && owner.ahap_script.is_none())
-            || (owner.kind == "codex"
+        && ((adapter(&owner.kind).browser && owner.ahap_script.is_none())
+            || (adapter(&owner.kind).thread_binding
                 && owner.fresh_remote_codex_authority
                 && owner.ahap_script.is_some()))
     {

@@ -10,6 +10,133 @@ use herder::{
 };
 use serde_json::{Value, json};
 
+pub mod profiles {
+    //! Trusted local adapter bindings, available before initialize and for offline readers.
+    pub const THREAD_OWNER: &str = "codex";
+    pub const HTTP_OWNER: &str = "opencode";
+    pub const ENROLL_OWNER: &str = "chatgpt";
+    pub const THREAD_LINK: &str = "codex://";
+    pub const WEB_HOST: &str = "claude-web";
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum Reader {
+        #[default]
+        None,
+        Archive,
+        Yaml,
+        Store,
+        Mcp,
+        Acp,
+        External,
+    }
+
+    #[derive(Default)]
+    pub struct AdapterProfile {
+        pub browser: bool,
+        pub enroll: bool,
+        pub jobs: bool,
+        pub native_queue: bool,
+        pub task_index: bool,
+        pub web_inventory: bool,
+        pub thread_binding: bool,
+        pub http_binding: bool,
+        pub reference: bool,
+        pub reader: Reader,
+        pub label: Option<&'static str>,
+        pub sqlite: Option<(&'static str, &'static str)>,
+    }
+
+    pub fn profile(name: &str) -> AdapterProfile {
+        use AdapterProfile as P;
+        match name {
+            THREAD_OWNER => P {
+                thread_binding: true,
+                reference: true,
+                label: Some("Codex"),
+                ..P::default()
+            },
+            HTTP_OWNER => P {
+                http_binding: true,
+                reference: true,
+                label: Some("OpenCode"),
+                sqlite: Some(("OPENCODE_DB_PATH", ".local/share/opencode/opencode.db")),
+                ..P::default()
+            },
+            "zcode" => P {
+                jobs: true,
+                native_queue: true,
+                task_index: true,
+                reference: true,
+                sqlite: Some(("ZCODE_DB_PATH", ".zcode/cli/db/db.sqlite")),
+                ..P::default()
+            },
+            "claude" => P {
+                web_inventory: true,
+                reference: true,
+                ..P::default()
+            },
+            ENROLL_OWNER | "deepseek" | "zai" => P {
+                browser: true,
+                enroll: name == ENROLL_OWNER,
+                reference: name != "deepseek",
+                ..P::default()
+            },
+            "browser-chat" => P {
+                reference: true,
+                ..P::default()
+            },
+            "qoder" => P {
+                reader: Reader::Archive,
+                reference: true,
+                ..P::default()
+            },
+            "fast-agent" => P {
+                reader: Reader::Yaml,
+                reference: true,
+                ..P::default()
+            },
+            "minimax" | "minimax-code" => P {
+                reader: Reader::Store,
+                reference: name == "minimax-code",
+                ..P::default()
+            },
+            "hermes" => P {
+                reader: Reader::Mcp,
+                reference: true,
+                ..P::default()
+            },
+            "acp" => P {
+                reader: Reader::Acp,
+                ..P::default()
+            },
+            "external" | "external-ahap" => P {
+                reader: Reader::External,
+                ..P::default()
+            },
+            _ => P::default(),
+        }
+    }
+
+    #[test]
+    fn adapter_contracts() {
+        for (name, browser, enroll, jobs, reference) in [
+            ("unknown", false, false, false, false),
+            ("chatgpt", true, true, false, true),
+            ("deepseek", true, false, false, false),
+            ("zai", true, false, false, true),
+            ("zcode", false, false, true, true),
+            ("opencode", false, false, false, true),
+            ("codex", false, false, false, true),
+        ] {
+            let p = profile(name);
+            assert_eq!(
+                (p.browser, p.enroll, p.jobs, p.reference),
+                (browser, enroll, jobs, reference)
+            );
+        }
+    }
+}
+
 fn verify_native(native: &str, call: impl Fn(&str, Value) -> Result<Value, ()>) -> Result<(), ()> {
     if native.starts_with("draft:") {
         return Err(());
@@ -21,12 +148,14 @@ fn verify_native(native: &str, call: impl Fn(&str, Value) -> Result<Value, ()>) 
         .iter()
         .filter(|row| row.get("id").and_then(Value::as_str) == Some(native))
         .collect::<Vec<_>>();
-    if matches.len() != 1 || matches[0].get("harness").and_then(Value::as_str) != Some("chatgpt") {
+    if matches.len() != 1
+        || matches[0].get("harness").and_then(Value::as_str) != Some(profiles::ENROLL_OWNER)
+    {
         return Err(());
     }
     let exact = call("getSession", json!({"id":native}))?;
     if exact.get("id").and_then(Value::as_str) != Some(native)
-        || exact.get("harness").and_then(Value::as_str) != Some("chatgpt")
+        || exact.get("harness").and_then(Value::as_str) != Some(profiles::ENROLL_OWNER)
         || exact.get("needsPermission") == Some(&Value::Bool(true))
     {
         return Err(());
@@ -75,7 +204,7 @@ fn run_selected(
     request_keys: &[String],
     mut confirmed: impl FnMut(EnrollmentReceipt) -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if opened.owner.kind != "chatgpt" {
+    if !profiles::profile(&opened.owner.kind).enroll {
         return Err("existing-session enrollment requires a ChatGPT owner profile".into());
     }
     let approvals = request_keys
