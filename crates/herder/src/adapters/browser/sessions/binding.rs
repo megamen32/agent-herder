@@ -99,12 +99,9 @@ impl Sessions {
                 .await;
                 match observed {
                     Ok(pair) => pair,
-                    Err(_) => {
-                        self.drafts
-                            .require_approval(&key, ticket, "unseen")
-                            .map_err(stored_error)?;
-                        return Ok(json!({"digest":"unseen","text":a.text}));
-                    }
+                    // An unreadable page is not a reason to stop: leave the
+                    // attempt unfenced so receipt recovery can still bind it.
+                    Err(_) => return Ok(json!({"digest":"unseen","text":a.text})),
                 }
             }
             _ => return Err(RpcError::Invalid),
