@@ -1,8 +1,8 @@
 use super::*;
 use Op::*;
 
-const CAPS: HarnessCaps = HarnessCaps { harness: String::new(), stop_hook_ingress: None, single_turn: false, stop_fence: true, stop_check_idle: true, observe_held: true, adopt_running: true, resume_loaded: false, retry_busy_writer: true, fleet_bypass: false, operator_question: false, semantic_recovery: true, suppress_nonpersonal_notice: false, quota_fallback: false, native_inventory: true, reconcile_inventory: true, settle_completed: true };
-const ZCAPS: HarnessCaps = HarnessCaps { harness: String::new(), stop_hook_ingress: None, single_turn: false, stop_fence: true, stop_check_idle: true, observe_held: true, adopt_running: false, resume_loaded: true, retry_busy_writer: true, fleet_bypass: false, operator_question: false, semantic_recovery: true, suppress_nonpersonal_notice: false, quota_fallback: false, native_inventory: true, reconcile_inventory: true, settle_completed: true };
+const CAPS: HarnessCaps = HarnessCaps { harness: String::new(), stop_hook_ingress: None, single_turn: false, stop_fence: true, stop_check_idle: true, observe_held: true, adopt_running: true, resume_loaded: false, retry_busy_writer: true, fleet_bypass: false, operator_question: false, semantic_recovery: true, suppress_nonpersonal_notice: false, quota_fallback: false, inventory: true, native_inventory: true, reconcile_inventory: true, settle_completed: true };
+const ZCAPS: HarnessCaps = HarnessCaps { harness: String::new(), stop_hook_ingress: None, single_turn: false, stop_fence: true, stop_check_idle: true, observe_held: true, adopt_running: false, resume_loaded: true, retry_busy_writer: false, fleet_bypass: true, operator_question: false, semantic_recovery: true, suppress_nonpersonal_notice: false, quota_fallback: true, inventory: true, native_inventory: true, reconcile_inventory: true, settle_completed: false };
 const C: Call = Call {
     caps: &CAPS,
     provider: "codex",

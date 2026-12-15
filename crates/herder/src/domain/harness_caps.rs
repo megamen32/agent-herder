@@ -64,6 +64,7 @@ pub struct HarnessCaps {
     pub semantic_recovery: bool,
     pub suppress_nonpersonal_notice: bool,
     pub native_inventory: bool,
+    pub inventory: bool,
     pub reconcile_inventory: bool,
     pub settle_completed: bool,
 }
@@ -142,6 +143,7 @@ impl HarnessCaps {
             semantic_recovery: caps.get("semanticRecovery") == Some(&Value::Bool(true)),
             suppress_nonpersonal_notice: caps.get("suppressNonpersonalNotice") == Some(&Value::Bool(true)),
             native_inventory: caps.get("nativeInventory") == Some(&Value::Bool(true)),
+            inventory: caps.get("inventory") == Some(&Value::Bool(true)),
             reconcile_inventory: caps.get("reconcileInventory") == Some(&Value::Bool(true)),
             settle_completed: caps.get("settleCompleted") == Some(&Value::Bool(true)),
         })
@@ -215,9 +217,14 @@ mod tests {
         assert!(!empty.stop_fence);
         assert!(!empty.stop_check_idle);
         assert!(!empty.quota_fallback);
+        assert!(!empty.observe_held && !empty.adopt_running && !empty.resume_loaded);
+        assert!(!empty.retry_busy_writer && !empty.fleet_bypass && !empty.operator_question);
+        assert!(!empty.semantic_recovery && !empty.suppress_nonpersonal_notice);
+        assert!(!empty.inventory && !empty.native_inventory && !empty.reconcile_inventory && !empty.settle_completed);
         let declared = HarnessCaps::from_init(&json!({"harness":"custom","capabilities":{
             "stopFence":true,"stopCheckIdle":true,"quotaFallback":true
-        }})).unwrap();
+        }}))
+        .unwrap();
         assert!(declared.stop_fence && declared.stop_check_idle && declared.quota_fallback);
     }
 
