@@ -1,7 +1,10 @@
 use super::*;
 use Op::*;
 
+const CAPS: HarnessCaps = HarnessCaps { harness: String::new(), stop_hook_ingress: None, single_turn: false, stop_fence: true, stop_check_idle: true, observe_held: true, adopt_running: true, resume_loaded: false, retry_busy_writer: true, fleet_bypass: false, operator_question: false, semantic_recovery: true, suppress_nonpersonal_notice: false, quota_fallback: false, native_inventory: true, reconcile_inventory: true, settle_completed: true };
+const ZCAPS: HarnessCaps = HarnessCaps { harness: String::new(), stop_hook_ingress: None, single_turn: false, stop_fence: true, stop_check_idle: true, observe_held: true, adopt_running: false, resume_loaded: true, retry_busy_writer: true, fleet_bypass: false, operator_question: false, semantic_recovery: true, suppress_nonpersonal_notice: false, quota_fallback: false, native_inventory: true, reconcile_inventory: true, settle_completed: true };
 const C: Call = Call {
+    caps: &CAPS,
     provider: "codex",
     id: "parent",
     human: false,
@@ -11,6 +14,16 @@ const C: Call = Call {
     requested_at: None,
     autopilot: false,
 };
+
+#[test]
+fn stop_policy_follows_declared_capabilities_not_provider_name() {
+    let no_caps = HarnessCaps::default();
+    for (name, caps, idle) in [("codex", &no_caps, false), ("other", &CAPS, true), ("other", &ZCAPS, true)] {
+        let steps = plan(Call { provider: name, caps, ..C }, Stop);
+        assert_eq!(steps.contains(&CheckIdle), idle);
+        assert_eq!(steps.contains(&BlockLocal), idle);
+    }
+}
 
 #[test]
 fn stop_fence_survives_failure_and_archive() {
@@ -36,10 +49,10 @@ fn stop_fence_survives_failure_and_archive() {
 
 #[test]
 fn fresh_prompt_needs_no_blocked_runtime_read() {
-    assert!(!fenced("other"));
-    assert!(release("other", false, false).is_empty());
-    assert!(release("zcode", true, true).is_empty());
-    assert_eq!(release("zcode", true, false), [Release]);
+    assert!(!fenced(&HarnessCaps::default()));
+    assert!(release(&HarnessCaps::default(), false, false).is_empty());
+    assert!(release(&ZCAPS, true, true).is_empty());
+    assert_eq!(release(&ZCAPS, true, false), [Release]);
     assert_eq!(clear_local(false, true), None);
     assert_eq!(clear_local(false, false), Some(ClearLocal));
     assert_eq!(clear_local(true, true), Some(ClearLocal));
@@ -123,7 +136,7 @@ fn duplicate_answer_queries_same_native_identity_only() {
 
 #[test]
 fn loaded_zcode_preserves_queue_and_codex_adopts() {
-    let z = Call { provider: "zcode", human: true, ..C };
+    let z = Call { provider: "zcode", caps: &ZCAPS, human: true, ..C };
     for running in [true, false] {
         assert_eq!(
             resume(z, running, true, true),
@@ -183,7 +196,7 @@ fn recovery_records_before_publish() {
 
 #[test]
 fn stop_before_native_even_on_idle() {
-    let c = Call { provider: "codex", ..Default::default() };
+    let c = Call { message: "", ..C };
     assert_eq!(
         plan(c, Op::Stop),
         [BlockLocal, ClearResume, Hold, InspectTurn, BindHold, Forget, RequireAdapter, CheckIdle]
