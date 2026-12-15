@@ -926,11 +926,6 @@ impl MultiOwner {
                 "coverage":if complete {"complete"} else {"partial"},"complete":complete && next.is_none(),
                 "has_more":next.is_some(),"next_cursor":next,"scope":"configured_owner_instances","sources":sources});
             result[field] = json!(&rows[offset..end]);
-            // A parent asking for its children also hears what each one is doing now.
-            if field == "sessions" && args.get("parent").is_some_and(Value::is_string) && let Some(page) = result[field].as_array_mut() {
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-                result["children"] = herder::application::session_children::annotate(page, now, herder::application::session_children::STALLED_AFTER_MS);
-            }
             return Ok(CallToolResult::structured(result).into());
         }
         let mut value = json!({"complete":complete,"next_cursor":null,"scope":"configured_owner_instances", "sources":sources});
@@ -1034,8 +1029,10 @@ impl ServerHandler for MultiOwner {
         if route_name == "sessions"
             && let Some(mut args) = request.arguments.clone()
             && route_action.as_deref() == Some("list")
-            && (args.contains_key("limit") || args.contains_key("status"))
+            && (args.contains_key("limit") || args.contains_key("status") || args.get("parent").is_some_and(Value::is_string))
         {
+            // A parent asking for its children, on any route, also hears what each one is doing now.
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
             let shape = ListShape {
                 limit: args
                     .remove("limit")
@@ -1044,6 +1041,7 @@ impl ServerHandler for MultiOwner {
                 status: args
                     .remove("status")
                     .and_then(|v| v.as_str().map(str::to_owned)),
+                children_now: args.get("parent").is_some_and(Value::is_string).then_some(now),
             };
             let mut inner = request;
             inner.arguments = Some(args);
@@ -1329,6 +1327,7 @@ mod tests {
 struct ListShape {
     limit: Option<usize>,
     status: Option<String>,
+    children_now: Option<u64>,
 }
 
 impl ListShape {
@@ -1354,7 +1353,9 @@ impl ListShape {
             rows.truncate(limit);
         }
         let shown = rows.len();
+        let children = self.children_now.map(|now| herder::application::session_children::annotate(rows, now, herder::application::session_children::STALLED_AFTER_MS));
         value["matched"] = json!(matched);
+        if let Some(children) = children { value["children"] = children; }
         if shown < matched {
             value["omitted"] = json!(matched - shown);
         }
@@ -1385,15 +1386,13 @@ mod list_shape_tests {
             {"id":"c","status":"idle","lastActivity":3000},
             {"id":"d","status":"idle"},
         ]});
-        let shape = ListShape {
-            limit: Some(2),
-            status: Some("idle".into()),
-        };
+        let shape = ListShape { limit: Some(2), status: Some("idle".into()), children_now: Some(4000) };
         let CallToolResponse::Complete(out) = shape.apply(CallToolResult::structured(rows).into())
         else {
             panic!("complete expected");
         };
         let value = out.structured_content.unwrap();
+        assert_eq!(value["children"]["text"], "2 children: done 2", "{value}");
         let ids: Vec<_> = value["sessions"]
             .as_array()
             .unwrap()

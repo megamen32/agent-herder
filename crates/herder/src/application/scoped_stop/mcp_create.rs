@@ -671,7 +671,7 @@ where
                             .filter(|record| !record.callback_disabled)
                             .and_then(|record| record.parent_session)
                     } else if on_complete != Some(catalog::OnComplete::None) {
-                        sender.clone()
+                        sender.clone().or_else(|| authority.caller_session().cloned())
                     } else {
                         None
                     };
