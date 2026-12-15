@@ -88,7 +88,7 @@ fn sse_events(buffer: &mut Vec<u8>, chunk: &[u8]) -> Vec<Value> {
 #[derive(Clone, Copy)]
 enum ScanKind<'a> {
     Full,
-    ChatGpt,
+    InputPolling,
     Reactive(&'a HashSet<DirtySession>),
     Legacy,
 }
@@ -96,8 +96,8 @@ enum ScanKind<'a> {
 fn scan_includes(kind: ScanKind<'_>, owner: &BoundOwner, native_session_id: &str) -> bool {
     match kind {
         ScanKind::Full => true,
-        ScanKind::ChatGpt => owner.harness == "chatgpt",
-        ScanKind::Legacy => owner.callback_events.is_none() && owner.harness != "chatgpt",
+        ScanKind::InputPolling => profiles::profile(&owner.harness).callback_inputs,
+        ScanKind::Legacy => owner.callback_events.is_none() && !profiles::profile(&owner.harness).callback_inputs,
         ScanKind::Reactive(dirty) => dirty
             .iter()
             .any(|(instance, session)| instance == &owner.instance && session == native_session_id),
@@ -185,7 +185,7 @@ fn tracked_children(binding: &BoundOwner) -> Result<Vec<TrackedChild>, &'static 
         let (parent, completion) = if explicit {
             let Ok(mut callback) = serde_json::from_str::<CloudCompletion>(&raw) else { continue };
             if !is_claude_web(&callback.sender) { continue; }
-            if binding.harness == "chatgpt" {
+            if profiles::profile(&binding.harness).callback_inputs {
                 use herder::adapters::ahap_opencode::chatgpt_callback::chatgpt_callback_input;
                 let Some(input) = chatgpt_callback_input(&callback.turn_id) else { continue };
                 if !inputs.insert((reference.clone(), input.clone(), callback.sender.clone())) { continue; }
@@ -273,7 +273,7 @@ fn callback_parent_route(
     .map(|(reference, address, _)| (reference, address))
 }
 
-use super::owner_callback_turns::ObservedTurn;
+use super::{owner_callback_turns::ObservedTurn, owner_enroll::profiles};
 
 fn cloud_message(harness: &str, name: &str, id: &str, turn: &ObservedTurn) -> String {
     let (outcome, detail) = match turn.status.as_str() {
@@ -310,11 +310,7 @@ fn cloud_message(harness: &str, name: &str, id: &str, turn: &ObservedTurn) -> St
         ),
         _ => ("unknown", turn.status.clone()),
     };
-    let harness = match harness {
-        "opencode" => "OpenCode",
-        "codex" => "Codex",
-        other => other,
-    };
+    let harness = profiles::profile(harness).label.unwrap_or(harness);
     format!("[herder callback] {harness} {name} ({id}) outcome={outcome}: {detail}")
 }
 
@@ -500,7 +496,7 @@ fn select_for_scan<K: Clone + Eq + std::hash::Hash>(
     pending: &mut VecDeque<K>,
     kind: ScanKind<'_>,
 ) -> HashSet<K> {
-    if matches!(kind, ScanKind::ChatGpt) { return HashSet::new(); }
+    if matches!(kind, ScanKind::InputPolling) { return HashSet::new(); }
     if matches!(kind, ScanKind::Reactive(_)) {
         return rows
             .iter()
@@ -657,7 +653,7 @@ fn scan(
             let key = registration_key(&policy.db, &policy.generation, &policy.principal.0, &tracked_child);
             let included =
                 scan_includes(kind, child_owner, &tracked_child.target.native_session_id);
-            let selected_child = included && (!matches!(kind, ScanKind::ChatGpt) || tracked_child.completion.is_some())
+            let selected_child = included && (!matches!(kind, ScanKind::InputPolling) || tracked_child.completion.is_some())
                 && (child_owner.callback_control.is_none() || selected.remove(&key));
             let TrackedChild { reference, parent, target, completion } = tracked_child;
             if cyclic(&target, &edges[&policy.principal.0]) {
@@ -718,7 +714,7 @@ fn scan(
             // A claude.ai parent is addressed by its own sender. Every other
             // parent is addressed by the binding that will deliver to it.
             let parent_ref = if is_claude_web(&parent) {
-                SessionRef(format!("claude-web:{}", parent.native_session_id))
+                SessionRef(format!("{}:{}", profiles::WEB_HOST, parent.native_session_id))
             } else {
                 SessionRef(format!(
                     "callback-parent:{}:{}:{}",
@@ -1217,14 +1213,14 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
         // Timer-only owners have no watcher clone, so retain the sender here.
         let _wake_guard = wake_tx;
         let mut legacy = tokio::time::interval(Duration::from_secs(2));
-        let mut chatgpt = tokio::time::interval(Duration::from_secs(45));
-        chatgpt.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        chatgpt.reset();
+        let mut polling = tokio::time::interval(Duration::from_secs(45));
+        polling.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        polling.reset();
         let mut fallback = tokio::time::interval(Duration::from_secs(5 * 60));
         loop {
             let kind = tokio::select! {
                 _ = legacy.tick() => ScanKind::Legacy,
-                _ = chatgpt.tick() => ScanKind::ChatGpt,
+                _ = polling.tick() => ScanKind::InputPolling,
                 _ = fallback.tick() => ScanKind::Full,
                 wake = wake_rx.recv() => match wake {
                     Some(CallbackWake::Full) => ScanKind::Full,
@@ -1533,7 +1529,7 @@ mod tests {
 
         assert_eq!(selected, HashSet::from([1]));
         assert_eq!(pending, VecDeque::from([9, 10]));
-        assert!(select_for_scan(&[(1, true, true)], &mut pending, ScanKind::ChatGpt).is_empty());
+        assert!(select_for_scan(&[(1, true, true)], &mut pending, ScanKind::InputPolling).is_empty());
         assert_eq!(pending, VecDeque::from([9, 10]));
     }
 

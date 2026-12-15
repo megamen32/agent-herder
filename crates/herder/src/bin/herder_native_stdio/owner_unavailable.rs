@@ -86,7 +86,10 @@ struct App {
 pub(super) fn message_page_complete(harness: &str, page: &serde_json::Value) -> bool {
     match page.get("complete").and_then(serde_json::Value::as_bool) {
         Some(complete) => complete,
-        None => harness == "qoder" && page["partial"] == false,
+        None => {
+            use super::owner_enroll::profiles::{Reader, profile};
+            profile(harness).reader == Reader::Archive && page["partial"] == false
+        }
     }
 }
 

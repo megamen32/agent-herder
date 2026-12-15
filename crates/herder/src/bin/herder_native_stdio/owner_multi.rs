@@ -799,7 +799,7 @@ impl MultiOwner {
             .filter(|binding| {
                 let caps = super::owner_enroll::profiles::profile(&binding.harness);
                 node.is_none_or(|node| node == binding.instance.node.0)
-                    && (!indexed || caps.thread_binding || caps.sqlite.is_some())
+                    && (!indexed || caps.indexed_search)
             })
             .map(|binding| {
                 let call = binding.server.call_tool(source_request.clone(), ctx.clone());

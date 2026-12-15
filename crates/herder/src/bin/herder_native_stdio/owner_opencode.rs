@@ -1,7 +1,8 @@
 //! Trusted owner composition for one pinned AHAP subprocess.
 #[path = "owner_human_request.rs"]
 pub(super) mod human_request;
-use super::{owner_enroll::profiles::{delivery_modes, profile},
+use super::{
+    owner_enroll::profiles::{delivery_modes, profile},
     owner_launch::Ids,
     owner_policy::OwnerPolicy,
     scoped_profile::{OpenedOwner, OwnerProfile},

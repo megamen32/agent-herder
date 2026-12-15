@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 pub mod profiles {
     //! Trusted local adapter bindings, available before initialize and for offline readers.
     pub const THREAD_OWNER: &str = "codex";
+    pub(crate) const BUILTIN_PROVIDERS: &[&str] = &["openai", THREAD_OWNER];
     pub const HTTP_OWNER: &str = "opencode";
     pub const ENROLL_OWNER: &str = "chatgpt";
     pub const THREAD_LINK: &str = "codex://";
@@ -34,6 +35,10 @@ pub mod profiles {
     pub struct AdapterProfile {
         pub browser: bool,
         pub enroll: bool,
+        pub callback_inputs: bool,
+        pub observe_messages: bool,
+        pub rollout: bool,
+        pub indexed_search: bool,
         pub jobs: bool,
         pub native_queue: bool,
         pub task_index: bool,
@@ -51,12 +56,15 @@ pub mod profiles {
         match name {
             THREAD_OWNER => P {
                 thread_binding: true,
+                rollout: true,
+                indexed_search: true,
                 reference: true,
                 label: Some("Codex"),
                 ..P::default()
             },
             HTTP_OWNER => P {
                 http_binding: true,
+                indexed_search: true,
                 reference: true,
                 label: Some("OpenCode"),
                 sqlite: Some(("OPENCODE_DB_PATH", ".local/share/opencode/opencode.db")),
@@ -66,6 +74,7 @@ pub mod profiles {
                 jobs: true,
                 native_queue: true,
                 task_index: true,
+                indexed_search: true,
                 reference: true,
                 sqlite: Some(("ZCODE_DB_PATH", ".zcode/cli/db/db.sqlite")),
                 ..P::default()
@@ -78,6 +87,8 @@ pub mod profiles {
             ENROLL_OWNER | "deepseek" | "zai" => P {
                 browser: true,
                 enroll: name == ENROLL_OWNER,
+                callback_inputs: name == ENROLL_OWNER,
+                observe_messages: name == ENROLL_OWNER,
                 reference: name != "deepseek",
                 ..P::default()
             },
@@ -119,7 +130,10 @@ pub mod profiles {
 
     use herder::domain::adapter::SendMode;
 
-    pub(crate) fn delivery_modes(http_binding: bool, caps: &serde_json::Value) -> (SendMode, SendMode) {
+    pub(crate) fn delivery_modes(
+        http_binding: bool,
+        caps: &serde_json::Value,
+    ) -> (SendMode, SendMode) {
         use SendMode::{Queue, Start};
         if !http_binding {
             (Queue, Queue)
@@ -145,6 +159,31 @@ pub mod profiles {
             (true, v2, (Queue, Start)),
         ] {
             assert_eq!(delivery_modes(bound, &caps), expected);
+        }
+    }
+
+    #[test]
+    fn offline_sources_and_reader_aliases() {
+        for (name, reader) in [
+            ("qoder", Reader::Archive),
+            ("fast-agent", Reader::Yaml),
+            ("minimax", Reader::Store),
+            ("minimax-code", Reader::Store),
+            ("hermes", Reader::Mcp),
+            ("acp", Reader::Acp),
+            ("external", Reader::External),
+            ("external-ahap", Reader::External),
+            ("unknown", Reader::None),
+        ] {
+            let p = profile(name);
+            assert_eq!(p.reader, reader);
+            assert!(!p.indexed_search && !p.rollout && p.sqlite.is_none());
+        }
+        assert!(profile("codex").rollout);
+        assert!(profile("claude").web_inventory);
+        for (name, env) in [("opencode", "OPENCODE_DB_PATH"), ("zcode", "ZCODE_DB_PATH")] {
+            assert_eq!(profile(name).sqlite.unwrap().0, env);
+            assert!(profile(name).indexed_search);
         }
     }
 

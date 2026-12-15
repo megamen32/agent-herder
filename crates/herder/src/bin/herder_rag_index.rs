@@ -90,11 +90,9 @@ fn codex(file: PathBuf) -> Result<Transcript, Error> {
     Ok(t)
 }
 fn sqlite(harness: &str, id: String) -> Result<Transcript, Error> {
-    let (variable, default) = match harness {
-        "zcode" => ("ZCODE_DB_PATH", ".zcode/cli/db/db.sqlite"),
-        "opencode" => ("OPENCODE_DB_PATH", ".local/share/opencode/opencode.db"),
-        _ => return Err("unknown harness".into()),
-    };
+    let (variable, default) = herder::local_owner::owner_enroll::profiles::profile(harness)
+        .sqlite
+        .ok_or("unknown harness")?;
     let path = env::var_os(variable)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(default));
@@ -142,7 +140,7 @@ async fn main() -> Result<(), Error> {
                 .into(),
         );
     };
-    let t = if harness == "codex" {
+    let t = if herder::local_owner::owner_enroll::profiles::profile(harness).rollout {
         codex(source.into())?
     } else {
         sqlite(harness, source.clone())?

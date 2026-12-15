@@ -353,7 +353,7 @@ pub(super) fn observe_messages_at(
     expected: &herder::search::messages::ObservationRevision,
 ) {
     let mut ordered;
-    let rows = if policy.harness == "opencode" {
+    let rows = if super::owner_enroll::profiles::profile(&policy.harness).http_binding {
         ordered = rows.to_vec();
         herder::search::observation::chronological_observations(&mut ordered);
         &ordered[..]
@@ -601,7 +601,7 @@ pub(super) fn handle(
                 return Err("unsupported_cursor");
             }
             let revision = observation_revision(identity, policy, &canonical).ok();
-            let include_observation = policy.harness == "chatgpt";
+            let include_observation = super::owner_enroll::profiles::profile(&policy.harness).observe_messages;
             let mut params = json!({"id":address.native_session_id,"limit":200});
             if include_observation {
                 params["includeIndexObservation"] = json!(true);
@@ -1134,7 +1134,8 @@ fn native_reference(
     instance: &InstanceRef,
 ) -> Option<String> {
     let mut required_harness = None;
-    let value = if supplied.starts_with("codex://") {
+    use super::owner_enroll::profiles;
+    let value = if supplied.starts_with(profiles::THREAD_LINK) {
         let url = reqwest::Url::parse(supplied).ok()?;
         if url.host_str()? != "threads" {
             return None;
@@ -1147,7 +1148,7 @@ fn native_reference(
                 return None;
             }
         }
-        required_harness = Some("codex");
+        required_harness = Some(profiles::THREAD_OWNER);
         decode_reference(url.path().strip_prefix('/')?)?
     } else if supplied.starts_with("https://") || supplied.starts_with("http://") {
         let url = reqwest::Url::parse(supplied).ok()?;
@@ -1166,11 +1167,9 @@ fn native_reference(
         decode_reference(supplied)?
     };
     let (harness, id) = match value.split_once(':') {
-        Some((
-            harness @ ("opencode" | "claude" | "codex" | "qoder" | "hermes" | "zcode"
-            | "fast-agent" | "chatgpt" | "zai" | "minimax-code" | "browser-chat"),
-            id,
-        )) => (Some(harness), id.strip_prefix(':').unwrap_or(id)),
+        Some((harness, id)) if profiles::profile(harness).reference => {
+            (Some(harness), id.strip_prefix(':').unwrap_or(id))
+        }
         _ => (None, value.as_str()),
     };
     if harness
@@ -1712,7 +1711,7 @@ pub(super) async fn native_opencode_registered_list(
                     None => "unknown",
                 };
                 let mut row = json!({
-                    "id":id, "harness":"opencode", "cwd":session.directory, "status":status,
+                    "id":id, "harness":policy.harness, "cwd":session.directory, "status":status,
                     "hostId":instance.node.0, "parentThreadId":session.parent_session_id, "needsPermission":session.needs_permission.unwrap_or(false)
                 });
                 if session.time.updated.is_finite() && session.time.updated >= 0.0
