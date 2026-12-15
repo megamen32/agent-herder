@@ -20,12 +20,16 @@ pub fn definition_graph(name: &str, revision: u64, source: &str) -> Value {
     let mut edges = Vec::new();
     for (index, (operation, offset)) in direct_workflow_calls(source).into_iter().enumerate() {
         let id = format!("operation-{index}");
-        nodes.push(json!({
+        let mut node = json!({
             "id":id,
             "kind":"operation",
             "operation":operation,
             "source_offset":offset,
-        }));
+        });
+        if let Some(label) = literal_argument(source, offset) {
+            node["label"] = json!(label);
+        }
+        nodes.push(node);
         edges.push(json!({"from":"code","to":id,"kind":"contains"}));
     }
     json!({
@@ -129,6 +133,45 @@ pub(super) fn execution_graph_input(run: GraphInput<'_>) -> Value {
         "edges":edges,
         "inspection_only":true,
     })
+}
+
+const LABEL_LIMIT: usize = 80;
+
+/// The first argument of the call at `offset` when it is a plain string literal,
+/// for example `phase("Review")` -> `Review`; template interpolations read as `…`.
+pub(super) fn literal_argument(source: &str, offset: usize) -> Option<String> {
+    let rest = source.get(offset..)?;
+    let rest = rest[rest.find('(')? + 1..].trim_start();
+    let quote = rest
+        .chars()
+        .next()
+        .filter(|quote| matches!(quote, '"' | '\'' | '`'))?;
+    let mut label = String::new();
+    let mut chars = rest[1..].chars();
+    while let Some(character) = chars.next() {
+        match character {
+            '\\' => label.push(chars.next()?),
+            '$' if quote == '`' && chars.clone().next() == Some('{') => {
+                let mut depth = 0usize;
+                for inner in chars.by_ref() {
+                    match inner {
+                        '{' => depth += 1,
+                        '}' if depth == 1 => break,
+                        '}' => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                label.push('…');
+            }
+            '\n' if quote != '`' => return None,
+            character if character == quote => {
+                let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+                return (!label.is_empty()).then(|| label.chars().take(LABEL_LIMIT).collect());
+            }
+            character => label.push(character),
+        }
+    }
+    None
 }
 
 fn call_sequence(key: &str) -> u64 {

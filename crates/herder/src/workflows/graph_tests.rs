@@ -19,3 +19,31 @@ const b = /http\(/; mcp('x');"#;
     assert_eq!(graph["nodes"].as_array().unwrap().len(), 2);
     assert_eq!(graph["nodes"][1]["operation"], "mcp");
 }
+
+#[test]
+fn literal_argument_labels_only_plain_string_literals() {
+    for (source, expected) in [
+        (r#"phase("Review PR")"#, Some("Review PR")),
+        ("phase( 'it\\'s' )", Some("it's")),
+        ("agent(`multi\n  line`)", Some("multi line")),
+        ("agent(`hi ${name} in ${repo({a})}!`)", Some("hi … in …!")),
+        ("agent(prompt)", None),
+        ("agent(\"\")", None),
+        ("agent(\"open", None),
+        ("log(\"a\nb\")", None),
+    ] {
+        assert_eq!(literal_argument(source, 0).as_deref(), expected, "{source}");
+    }
+    let long = format!("phase(\"{}\")", "x".repeat(200));
+    assert_eq!(
+        literal_argument(&long, 0).map(|label| label.len()),
+        Some(LABEL_LIMIT)
+    );
+}
+
+#[test]
+fn definition_graph_labels_operations_from_their_literal_argument() {
+    let graph = definition_graph("sample", 1, "await phase(\"Start\");\nawait agent(task);");
+    assert_eq!(graph["nodes"][1]["label"], "Start");
+    assert!(graph["nodes"][2].get("label").is_none());
+}

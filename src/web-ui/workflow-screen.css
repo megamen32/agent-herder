@@ -144,3 +144,30 @@
   .workflow-loading-dot { animation: none; }
   .workflow-automation header > button span { transition: none; }
 }
+
+.workflow-flow { display: block; max-width: 100%; height: auto; margin: 0 auto 10px; overflow: visible; }
+.workflow-flow marker path { fill: var(--muted); }
+.workflow-flow-edge { fill: none; stroke: var(--border); stroke-width: 1.6; stroke-dasharray: 4 4; }
+.workflow-flow-edge.done { stroke: color-mix(in srgb, var(--status-done) 65%, var(--border)); stroke-dasharray: none; }
+.workflow-flow-node rect { fill: var(--surface-2); stroke: var(--border); stroke-width: 1.2; }
+.workflow-flow-node .workflow-flow-bar { fill: var(--muted); stroke: none; }
+.workflow-flow-kind-agent .workflow-flow-bar { fill: var(--accent); }
+.workflow-flow-kind-phase .workflow-flow-bar, .workflow-flow-kind-trigger .workflow-flow-bar { fill: var(--status-running); }
+.workflow-flow-kind-wait .workflow-flow-bar, .workflow-flow-kind-branch .workflow-flow-bar, .workflow-flow-kind-retry .workflow-flow-bar { fill: var(--status-waiting); }
+.workflow-flow-kind-receipt .workflow-flow-bar, .workflow-flow-kind-end .workflow-flow-bar { fill: var(--status-done); }
+.workflow-flow-completed rect:first-of-type { stroke: color-mix(in srgb, var(--status-done) 55%, var(--border)); }
+.workflow-flow-failed rect:first-of-type { stroke: var(--status-error); fill: color-mix(in srgb, var(--status-error) 10%, var(--surface-2)); }
+.workflow-flow-running rect:first-of-type, .workflow-flow-waiting rect:first-of-type { stroke: var(--status-running); }
+.workflow-flow-unknown rect:first-of-type, .workflow-flow-pending rect:first-of-type { stroke-dasharray: 5 4; }
+.workflow-flow-current rect:first-of-type { stroke: var(--status-running); stroke-width: 2.4; stroke-dasharray: none; animation: workflow-flow-pulse 1.6s ease-in-out infinite; }
+.workflow-flow text { fill: var(--text); font-family: inherit; }
+.workflow-flow-kind { fill: var(--muted) !important; font-size: 9px; letter-spacing: .08em; text-transform: uppercase; }
+.workflow-flow-title { font-size: 12.5px; font-weight: 550; }
+.workflow-flow-status { fill: var(--muted) !important; font-size: 10px; }
+.workflow-flow-current .workflow-flow-status { fill: var(--status-running) !important; }
+.workflow-flow-failed .workflow-flow-status { fill: var(--status-error) !important; }
+.workflow-flow a .workflow-flow-title { fill: var(--accent); }
+.workflow-step-list { margin: 0 0 12px; }
+.workflow-step-list summary { margin-bottom: 8px; color: var(--muted); font-size: 11px; cursor: pointer; }
+@keyframes workflow-flow-pulse { 50% { stroke-opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .workflow-flow-current rect:first-of-type { animation: none; } }
