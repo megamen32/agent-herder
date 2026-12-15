@@ -3,6 +3,7 @@ use herder::application::scoped_stop::{InterruptAttempt, mcp_stop::BrowserInputI
 
 #[derive(Clone, Copy, PartialEq)]
 enum Case {
+    Auto,
     Superseded,
     PriorManual,
     Wait,
@@ -146,7 +147,11 @@ async fn run_ticks(case: Case) {
         )
         .with_stall_watchdog(
             browser.clone(),
-            Some(r#"[{"session_ref":"session-stall"}]"#),
+            Some(if case == Case::Auto {
+                "auto"
+            } else {
+                r#"[{"session_ref":"session-stall"}]"#
+            }),
         )
     };
     tick().tick(&identity()).await;
@@ -270,6 +275,7 @@ async fn run_ticks(case: Case) {
 
 #[tokio::test]
 async fn watchdog_tick_restarts_three_times_then_asks_once() {
+    run_ticks(Case::Auto).await;
     run_ticks(Case::Normal).await;
 }
 
