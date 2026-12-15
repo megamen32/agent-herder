@@ -1,6 +1,6 @@
 //! The TypeScript browser runners and native runners share one JSON file per draft.
 //! Native writers lock the account directory from read through rename and fsync, never during browser I/O.
-mod home;
+mod home; pub(super) mod foreign;
 use super::{Provider, valid_route};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};

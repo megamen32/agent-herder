@@ -1,4 +1,4 @@
-mod rendered;
+mod rendered; mod foreign_draft;
 use std::{collections::HashSet, hash::{BuildHasher, RandomState}, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -53,6 +53,7 @@ impl ChatGptReader {
         let operation = match op {
             "list" | "read" | "activity" | "recovery" => READ,
             "cancel" => CANCEL,
+            "foreignDraft" => foreign_draft::OPERATION,
             "download" => DOWNLOAD,
             _ => COMPOSER,
         };

@@ -1,0 +1,111 @@
+const foreignDraftPlan = ({available, clean, settled, readable, text, action, saved, prior}) => {
+  if (!available || !settled) return 'refuse';
+  if (!clean) return 'attachments';
+  if (!readable) return 'refuse';
+  if (action === 'capture') return text === '' ? 'empty' : 'save';
+  if (action === 'clear') return text === saved && saved !== '' ? 'clear' : 'refuse';
+  if (action === 'restore') return text === saved ? 'already' : text === '' ? 'insert' :
+    typeof prior === 'string' && prior !== '' && text === prior ? 'replace' : 'refuse';
+  return 'refuse';
+};
+
+// Only plain text, paragraph breaks, and the composer's generated autolinks
+// are round-trippable. Rich text, embedded objects, and ambiguous DOM refuse.
+const readableForeignDraft = editor => {
+  const validText = value => !/[\r\0]/.test(value) &&
+    new TextDecoder('utf-8', {fatal:true,ignoreBOM:true}).decode(new TextEncoder().encode(value)) === value;
+  if (typeof editor.value === 'string') return validText(editor.value) ? editor.value : null;
+  const link = node => node.tagName === 'SPAN' && node.hasAttribute('data-rich-text-generated-autolink') &&
+    node.children.length === 0 && node.textContent && node.innerText === node.textContent &&
+    node.getAttribute('text-link-href') === node.textContent;
+  const inline = node => node.nodeType === 3 || node.tagName === 'BR' || link(node);
+  const nodes = Array.from(editor.childNodes);
+  const paragraphs = nodes.every(node => node.tagName === 'P' && Array.from(node.childNodes).every(inline));
+  if (!nodes.every(inline) && !paragraphs) return null;
+  const readLine = node => {
+    const children = Array.from(node.childNodes);
+    if (children.length === 1 && children[0].tagName === 'BR') return '';
+    return children.map(child => child.tagName === 'BR' ? '\n' : child.textContent).join('');
+  };
+  const text = paragraphs ? nodes.map(readLine).join('\n') : readLine(editor);
+  // Chrome leaves a single placeholder BR in an empty contenteditable.
+  if (text === '' && editor.textContent === '' && (nodes.length === 0 ||
+      nodes.length === 1 && (nodes[0].tagName === 'BR' || paragraphs))) return '';
+  // Chromium and the provider must agree about the actual text. Reject
+  // hidden/extra whitespace, unsupported line structure and malformed UTF-16.
+  return validText(text) && text === useChatGptComposer.draft(editor) ? text : null;
+};
+
+async function useForeignDraft(request, {exact, surface, sameAccount}) {
+  const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const preview = '[data-file-id],[data-attachment-id],[data-testid*="file-thumbnail"],[data-testid*="file-preview"],' +
+    '[data-testid*="attachment-preview"],[data-testid*="file-pill"],[data-testid*="attachment-chip"],' +
+    '.group\\/composer-attachment,[data-testid*="remove-file"],[aria-label^="Remove file" i],' +
+    '[aria-label^="Remove attachment" i],[aria-label^="Remove image" i],[aria-label^="Удалить файл" i],' +
+    '[aria-label^="Удалить вложение" i],[aria-label^="Удалить изображение" i]';
+  const snapshot = () => {
+    const {editor, busy} = surface();
+    const form = editor?.closest('form');
+    const w = globalThis[Symbol.for('agent-herder.chatgpt.submission')];
+    const available = exact(null) && !busy && !!form && !editor.disabled && !editor.readOnly &&
+      editor.getAttribute('aria-disabled') !== 'true' &&
+      !document.querySelector('[data-message-author-role],[data-user-message-bubble]');
+    const clean = !!form && !form.querySelector(preview) &&
+      ![...document.querySelectorAll('input[type="file"]')].some(input => input.files?.length) &&
+      !editor.querySelector('img,video,audio,canvas,svg,[contenteditable="false"]');
+    const settled = w?.scope !== request.scope || w.target !== null ||
+      !(w.outsideSend || (w.clicked && !w.confirmed) || (w.editor === editor && w.batch && !w.batch.changed));
+    const text = available && clean ? readableForeignDraft(editor) : null;
+    const decision = foreignDraftPlan({available, clean, settled, readable: text !== null,
+      text, action: request.action, saved: request.text, prior: request.prior});
+    return {editor, form, text, decision, available, clean, settled};
+  };
+  for (let i = 0; i < 60 && exact(null) && !surface().editor; ++i) await pause(100);
+  if (!await sameAccount()) return {status:'refuse'};
+  let current = snapshot();
+  if (request.action === 'capture') return current.decision === 'save'
+    ? {status:'save', text:current.text} : {status:current.decision};
+  if (current.decision === 'already') return {status:'restored'};
+  if (!['clear','insert','replace'].includes(current.decision)) return {status:current.decision};
+  const {editor, form, text, decision} = current;
+  editor.focus();
+  const unchanged = () => {
+    const next = snapshot();
+    return next.editor === editor && next.form === form && next.text === text && next.decision === decision &&
+      document.activeElement === editor;
+  };
+  if (!unchanged()) return {status:'refuse'};
+  if (decision !== 'insert') {
+    let selected;
+    if (typeof editor.select === 'function') {
+      editor.select();
+      selected = editor.selectionStart === 0 && editor.selectionEnd === text.length;
+    } else {
+      const selection = getSelection();
+      selection.selectAllChildren(editor);
+      selected = selection.rangeCount === 1 && selection.anchorNode === editor && selection.anchorOffset === 0 &&
+        selection.focusNode === editor && selection.focusOffset === editor.childNodes.length;
+    }
+    if (!selected || !unchanged()) return {status:'refuse'};
+  }
+  // Replace in one native editing command; never erase a different draft.
+  let input = false;
+  const observed = () => { input = true; };
+  editor.addEventListener('input', observed);
+  try {
+    if (decision === 'clear') document.execCommand('delete');
+    else {
+      const {command, value} = useChatGptComposer.insertCommand(request.text);
+      document.execCommand(command, false, value);
+    }
+  } finally { editor.removeEventListener('input', observed); }
+  const expected = decision === 'clear' ? '' : request.text;
+  if (!input || readableForeignDraft(editor) !== expected) return {status:'refuse'};
+  // The home draft is persisted asynchronously by the provider.
+  await pause(2000);
+  if (!await sameAccount()) return {status:'refuse'};
+  current = snapshot();
+  if (current.editor !== editor || current.form !== form || current.text !== expected ||
+      !current.available || !current.clean || !current.settled) return {status:'refuse'};
+  return {status:decision === 'clear' ? 'cleared' : 'restored'};
+}

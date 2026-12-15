@@ -5,7 +5,7 @@
       const handler = read ? readChatGpt
         : action === "cancel" ? cancelChatGptTurn
         : action === "download" ? downloadChatGptFile
-        : useChatGptComposer;
+        : action === "foreignDraft" ? useForeignDraft : useChatGptComposer;
       return chatGptNative(handler, { ...args, op: action });
     };
     if (op === "recover") {
@@ -30,7 +30,7 @@
       return { status: "unknown" };
     }
     if (["list", "read", "activity", "recovery", "cancel", "download",
-      "opened", "open", "baseline", "fill", "click", "receipt"].includes(op)) {
+      "opened", "open", "baseline", "fill", "click", "receipt", "foreignDraft"].includes(op)) {
       return run(op);
     }
   }

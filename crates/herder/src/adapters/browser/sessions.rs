@@ -1,5 +1,7 @@
 mod archive;
 mod anchor;
+mod first_send;
+mod foreign_draft;
 pub(super) mod completed;
 mod normalize;
 mod reservation;
@@ -325,6 +327,7 @@ pub(super) struct Sessions {
     writer: Option<(String, Page)>,
     reserved: std::collections::HashMap<String, Page>,
     drafts: DraftStore,
+    foreign_warning: Option<Value>,
     answer_ready: Option<AnswerReadyState>,
     retired_releases: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -341,6 +344,7 @@ impl Sessions {
             anchor_slot: anchor::Slot::new(config, &mut anchor),
             anchor,
             drafts,
+            foreign_warning: None,
             writer: None,
             reserved: Default::default(),
             answer_ready: None,
@@ -746,6 +750,9 @@ impl Sessions {
         input: &str,
     ) -> Result<Value, RpcError> {
         let deadline = poll_deadline();
+        if let SessionId::Draft(key) = config.provider.parse_id(id)? {
+            self.recover_foreign_on_access(config, &key).await;
+        }
         if config.extension.is_some() {
             let Some((remote, _)) = self.bound_route(Provider::ChatGpt, id)? else {
                 return Ok(json!([]));
@@ -823,6 +830,7 @@ impl Sessions {
                     self.drafts
                         .bind(&key, route, message, &target)
                         .map_err(stored_error)?;
+                    self.restore_confirmed_foreign(config, &key, Some(&attempt.text)).await;
                     row["inputId"] = json!(input);
                     return Ok(json!([row]));
                 }
@@ -1054,158 +1062,6 @@ impl Sessions {
         Ok(&mut self.writer.insert((remote.to_owned(), page)).1)
     }
 
-    async fn first(
-        &mut self,
-        config: &Config,
-        deadline: Instant,
-        key: &str,
-        input: &str,
-        text: &str,
-        files: &[BrowserAttachment],
-    ) -> Result<String, BrowserSubmitError> {
-        use BrowserSubmitError::{BeforeSend, Unknown};
-        let _home = (config.provider == Provider::ChatGpt).then(|| self.drafts.home_lease()).transpose().map_err(|_| BeforeSend)?;
-        self.drafts.begin(key).map_err(|_| Unknown)?;
-        let use_anchor = self.anchor_slot.matches(key);
-        let reserved = if use_anchor { Ok(None) } else if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
-            self.reserved.remove(key).map(Some).ok_or(RpcError::Missing)
-        } else { Page::create(config).await.map(Some) };
-        let mut owned = match reserved {
-            Ok(page) => page,
-            Err(_) => {
-                self.drafts.reset(key).map_err(|_| Unknown)?;
-                return Err(BrowserSubmitError::Refused(super::Refusal::Page));
-            }
-        };
-        let fresh = owned.as_mut().unwrap_or(&mut self.anchor);
-        let target = fresh.target().to_owned();
-        // Set only after the attempt is durably armed; a later read error must
-        // never be mistaken for "nothing could have been sent".
-        let armed = std::cell::Cell::new(false);
-        let submitted = match &mut *fresh {
-            Page::Zai(page) => {
-                let target = page.identity().target_id.clone();
-                page.submit_with_ticket(None, text, files, |ticket| {
-                    self.drafts
-                        .arm_zai(key, input, &target, ticket)
-                        .map_err(|_| BeforeSend)
-                })
-                .await
-            }
-            Page::DeepSeek(page) if files.is_empty() => page.submit_message(None, text).await,
-            Page::DeepSeek(_) => Err(BeforeSend),
-            page @ Page::ChatGpt(_) => timeout_at(
-                deadline,
-                page.submit_first(text, files, input, self.drafts.baseline_proof(deadline), |boundary, ticket| {
-                    self.drafts
-                        .arm_chatgpt(key, input, text, ticket, &target, boundary.to_vec())
-                        .inspect(|_| {
-                            armed.set(true);
-                        })
-                        .map_err(|_| BeforeSend)
-                }),
-            )
-            .await
-            // A deadline that expires before the attempt was armed cannot have
-            // typed or clicked anything: keep the draft retryable.
-            .unwrap_or_else(|_| {
-                if armed.get() {
-                    Err(Unknown)
-                } else {
-                    Err(BeforeSend)
-                }
-            }),
-        };
-        let Some(mut fresh) = owned else {
-            return self.finish_anchor(config, key, deadline, text, armed.get(), submitted).await;
-        };
-        match submitted {
-            Ok((remote, message)) if valid_route(&remote) && super::valid_label(&message) => {
-                self.drafts
-                    .bind(key, &remote, &message, fresh.target())
-                    .map_err(|_| Unknown)?;
-                self.release_writer().await;
-                if config.provider == Provider::ChatGpt && config.bezbrowser.is_none() {
-                    // The sending tab keeps the sent text as the home draft in
-                    // memory and would write it back after any cleanup. Close
-                    // it first.
-                    // Bounded from now, not from the send deadline, so a fast
-                    // confirmed send is not held back by a slow cleanup.
-                    let cleanup =
-                        (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
-                    let _ = timeout_at(cleanup, fresh.close_created()).await;
-                    clear_home_draft(config, text, cleanup).await;
-                    // Reopen the chat in a fresh tab that loads the cleaned
-                    // state, so Stop and the next send find it at once.
-                    let reopen =
-                        (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
-                    // Each owner call may run in a new process: record the
-                    // new tab, or later status reads cannot find the chat.
-                    if let Ok(Ok(page)) =
-                        timeout_at(reopen, self.writer_for(config, &remote, None)).await
-                    {
-                        let reopened_target = page.target().to_owned();
-                        let expected = target;
-                        let drafts = self.drafts.clone();
-                        let key = key.to_owned();
-                        let saved = timeout_at(
-                            reopen,
-                            tokio::task::spawn_blocking(move || {
-                                drafts.retarget(&key, &expected, &reopened_target)
-                            }),
-                        )
-                        .await;
-                        // A timeout leaves the blocking write in flight. Only a known failure permits cleanup.
-                        if matches!(saved, Ok(Ok(Err(_)))) && let Some((_, page)) = self.writer.take() {
-                            let _ = timeout_at(reopen, page.close_created()).await;
-                        }
-                    }
-                } else {
-                    self.writer = Some((remote, fresh));
-                }
-                Ok(message)
-            }
-            Err(error @ (BeforeSend | BrowserSubmitError::Refused(_))) => {
-                if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
-                    if !armed.get() || fresh.clear_home_draft(text).await { self.reserved.insert(key.to_owned(), fresh); }
-                    else { reservation::invalidate(config, key)?; fresh.close_created().await; }
-                } else { fresh.close_created().await; }
-                self.drafts.reset(key).map_err(|_| Unknown)?;
-                if config.bezbrowser.is_none() && should_clear_home_draft(config.provider, armed.get()) {
-                    // A refused first send can leave the filled text as the
-                    // shared home draft; it would make every later first send
-                    // and chat reopen fail. Nothing was sent, so remove it.
-                    let cleanup =
-                        (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
-                    clear_home_draft(config, text, cleanup).await;
-                }
-                Err(error)
-            }
-            _ => {
-                if config.provider == Provider::ChatGpt
-                    && let Some(ticket) =
-                        self.drafts.get(key).ok().and_then(|draft| {
-                            draft.chatgpt_attempt.and_then(|attempt| attempt.ticket)
-                        })
-                    && let Ok(Some(remote)) = fresh.first_send_route(&ticket, deadline).await
-                    && valid_route(&remote)
-                {
-                    let _ = self.drafts.uncertain_chatgpt(key, &remote);
-                    let _ = timeout_at(deadline + CLEANUP_BUDGET, self.release_writer()).await;
-                    self.writer = Some((remote, fresh));
-                    return Err(Unknown);
-                }
-                // An armed ChatGPT attempt keeps its tab: receipt recovery
-                // must reattach to exactly that target, read-only.
-                let _ = self.drafts.uncertain(key);
-                if should_close_unknown_target(config.provider) && !armed.get() {
-                    let _ = timeout_at(deadline + CLEANUP_BUDGET, fresh.close_created()).await;
-                }
-                Err(Unknown)
-            }
-        }
-    }
-
     pub(super) async fn send(
         &mut self,
         config: &Config,
@@ -1216,6 +1072,7 @@ impl Sessions {
         recovery: Option<&RecoveryInput>,
     ) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Unknown};
+        self.foreign_warning = None;
         let normalized = (config.provider == Provider::ChatGpt).then(|| normalize::normalize(text));
         let text = normalized.as_deref().unwrap_or(text);
         let deadline = poll_deadline();
@@ -1231,6 +1088,9 @@ impl Sessions {
         let (remote, target) = match session {
             SessionId::Remote(remote) => (remote, None),
             SessionId::Draft(key) => {
+                if config.provider == Provider::ChatGpt && self.drafts.get(&key).is_ok_and(|draft| draft.state != DraftState::Pending) {
+                    self.recover_foreign_on_access(config, &key).await;
+                }
                 draft = self.drafts.get(&key).map_err(|_| BeforeSend)?;
                 match (&draft.state, draft.remote_id.as_deref()) {
                     (DraftState::Pending, None) if recovery.is_none() => {

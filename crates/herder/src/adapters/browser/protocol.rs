@@ -304,7 +304,7 @@ impl Runner {
                         "unknown"
                     }
                 };
-                result["admission"] = json!(admission);
+                result["admission"] = json!(admission); if let Some(warning) = sessions.take_foreign_warning() { result["warning"] = warning; }
                 Ok(result)
             }
             _ => Err(RpcError::Unsupported),

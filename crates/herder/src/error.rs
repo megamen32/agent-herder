@@ -62,6 +62,7 @@ pub(crate) fn safe_refusal_reason(reason: &str) -> Option<&'static str> {
         "chatgpt_editor_unavailable" => Some("chatgpt_editor_unavailable"),
         "chatgpt_draft_present" => Some("chatgpt_draft_present"),
         "chatgpt_draft_foreign" => Some("chatgpt_draft_foreign"),
+        "chatgpt_draft_foreign_attachments" => Some("chatgpt_draft_foreign_attachments"),
         "chatgpt_attachments_pending" => Some("chatgpt_attachments_pending"),
         "chatgpt_attempt_pending" => Some("chatgpt_attempt_pending"),
         "chatgpt_mode_unavailable" => Some("chatgpt_mode_unavailable"),
