@@ -38,6 +38,7 @@ fn profile(methods: &[&str]) -> Profile<'static> {
     Profile::new("codex", methods)
         .expect("known AHAP methods")
         .with_stop_hook("codex-stop-hook-v1")
+        .with_launcher_caps(&["quickSnapshotOrNative", "fullList", "quickSkipModels", "nativeParent", "coldCapacityRecovery", "coldInterruptedRecovery", "coldBusyQueue"])
 }
 
 impl super::control::CodexControl {

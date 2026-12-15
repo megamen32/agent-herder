@@ -1,5 +1,139 @@
 use super::*;
 use serde_json::json;
+fn caps(name: &str) -> HarnessCaps {
+    let mut caps = HarnessCaps::default();
+    match name {
+        "codex" => {
+            caps.quick_snapshot_or_native = true;
+            caps.full_list = true;
+            caps.quick_skip_models = true;
+            caps.native_parent = true;
+        }
+        "zcode" => {
+            caps.quick_snapshot = true;
+            caps.quick_direct_first = true;
+            caps.no_session_convert = true;
+        }
+        "minimax-code" => {
+            caps.quick_no_list = true;
+            caps.quick_direct_first = true;
+            caps.quick_direct_only = true;
+            caps.no_session_convert = true;
+        }
+        "opencode" => {
+            caps.live_empty_valid = true;
+            caps.live_empty_complete = true;
+        }
+        "chatgpt" | "zai" => {
+            caps.live_empty_valid = true;
+            caps.live_cache = true;
+            caps.no_session_convert = true;
+        }
+        _ => (),
+    }
+    caps
+}
+
+#[test]
+fn read_decisions_depend_on_capabilities_not_name() {
+    let generic = HarnessCaps::default();
+    assert_eq!(detail_plan(&generic, true, false).list, ListRead::List);
+    assert_eq!(
+        detail_plan(&caps("zcode"), true, false).list,
+        ListRead::Snapshot
+    );
+    let cached = json!({"id":"x","harness":"custom","meta":{"parentThreadId":"p"}});
+    let direct = json!({"id":"direct"});
+    assert_eq!(
+        select_session(
+            &generic,
+            "custom",
+            "x",
+            true,
+            false,
+            Some(&direct),
+            std::slice::from_ref(&cached)
+        ),
+        Some(&cached)
+    );
+    assert_eq!(
+        select_session(
+            &caps("zcode"),
+            "custom",
+            "x",
+            true,
+            false,
+            Some(&direct),
+            std::slice::from_ref(&cached)
+        ),
+        Some(&direct)
+    );
+    assert_eq!(
+        select_session(
+            &caps("minimax-code"),
+            "custom",
+            "x",
+            true,
+            false,
+            None,
+            std::slice::from_ref(&cached)
+        ),
+        None
+    );
+    assert_eq!(
+        lineage(&caps("codex"), "custom", &cached, None)["parentId"],
+        "custom:p"
+    );
+    assert_eq!(
+        lineage(&generic, "custom", &cached, None)["kind"],
+        "external"
+    );
+    let empty = vec![];
+    assert!(
+        history(
+            &generic,
+            "custom",
+            "x",
+            "x",
+            "auto",
+            1,
+            Some(Ok(&empty)),
+            None,
+            None
+        )
+        .warning
+        .is_some()
+    );
+    assert!(
+        history(
+            &caps("opencode"),
+            "custom",
+            "x",
+            "x",
+            "auto",
+            1,
+            Some(Ok(&empty)),
+            None,
+            None
+        )
+        .complete
+    );
+    assert_eq!(
+        history(
+            &caps("chatgpt"),
+            "custom",
+            "x",
+            "x",
+            "auto",
+            1,
+            Some(Ok(&empty)),
+            None,
+            None
+        )
+        .source,
+        "live-cache"
+    );
+}
 
 #[test]
 fn failed_provider_keeps_its_last_good_rows() {
@@ -14,7 +148,7 @@ fn failed_provider_keeps_its_last_good_rows() {
 fn detail_read_policy_preserves_exact_browser_reads_and_codex_fallbacks() {
     for quick in [true, false] {
         assert_eq!(
-            detail_plan("alias", quick, true),
+            detail_plan(&caps("alias"), quick, true),
             DetailPlan {
                 list: ListRead::None,
                 direct_first: true,
@@ -26,18 +160,21 @@ fn detail_read_policy_preserves_exact_browser_reads_and_codex_fallbacks() {
         );
     }
     assert_eq!(
-        detail_plan("minimax-code", true, false).list,
+        detail_plan(&caps("minimax-code"), true, false).list,
         ListRead::None
     );
     assert_eq!(
-        detail_plan("codex", true, false).list,
+        detail_plan(&caps("codex"), true, false).list,
         ListRead::SnapshotOrNative
     );
-    assert_eq!(detail_plan("codex", false, false).list, ListRead::List);
-    assert!(!detail_plan("codex", true, false).direct_first);
-    assert!(detail_plan("zcode", true, false).direct_first);
-    assert!(!detail_plan("codex", true, false).models);
-    assert!(detail_plan("claude", false, false).metrics);
+    assert_eq!(
+        detail_plan(&caps("codex"), false, false).list,
+        ListRead::List
+    );
+    assert!(!detail_plan(&caps("codex"), true, false).direct_first);
+    assert!(detail_plan(&caps("zcode"), true, false).direct_first);
+    assert!(!detail_plan(&caps("codex"), true, false).models);
+    assert!(detail_plan(&caps("claude"), false, false).metrics);
 }
 
 #[test]
@@ -83,14 +220,22 @@ fn projection_filters_without_changing_native_rows() {
 #[test]
 fn live_empty_null_fallback_and_logical_turns() {
     let unavailable = history(
-        "claude", "claude", "alias", "native", "auto", 3, None, None, None,
+        &caps("claude"),
+        "claude",
+        "alias",
+        "native",
+        "auto",
+        3,
+        None,
+        None,
+        None,
     );
     assert!(unavailable.warning.unwrap().contains("claude:native"));
     let empty = vec![];
     assert_eq!(
         history(
+            &caps("opencode"),
             "opencode",
-            "s",
             "s",
             "s",
             "auto",
@@ -103,10 +248,20 @@ fn live_empty_null_fallback_and_logical_turns() {
         "acp-load"
     );
     assert!(
-        history("opencode", "s", "s", "s", "auto", 3, None, None, None)
-            .warning
-            .unwrap()
-            .contains("No readable history")
+        history(
+            &caps("opencode"),
+            "opencode",
+            "s",
+            "s",
+            "auto",
+            3,
+            None,
+            None,
+            None
+        )
+        .warning
+        .unwrap()
+        .contains("No readable history")
     );
     let messages = vec![
         json!({"role":"user","id":"1"}),
@@ -116,8 +271,8 @@ fn live_empty_null_fallback_and_logical_turns() {
         json!({"role":"user","id":"3"}),
     ];
     let result = history(
+        &caps("claude"),
         "claude",
-        "s",
         "s",
         "s",
         "auto",
@@ -130,8 +285,8 @@ fn live_empty_null_fallback_and_logical_turns() {
     assert_eq!(result.messages.len(), 3);
     assert!(result.warning.unwrap().contains("offline"));
     let browser = history(
+        &caps("chatgpt"),
         "chatgpt",
-        "s",
         "s",
         "s",
         "auto",
@@ -149,6 +304,7 @@ fn details_and_native_lineage_contract() {
     let cached = json!({"id":"profile:child","harness":"codex","meta":{"nativeSessionId":"child","parentThreadId":"root","agentRole":"worker"}});
     assert_eq!(
         select_session(
+            &caps("codex"),
             "codex",
             "child",
             true,
@@ -159,13 +315,16 @@ fn details_and_native_lineage_contract() {
         Some(&cached)
     );
     assert_eq!(
-        select_session("missing", "x", false, false, None, &[]),
+        select_session(&caps("missing"), "missing", "x", false, false, None, &[]),
         None
     );
-    let result = lineage("codex", &cached, None);
+    let result = lineage(&caps("codex"), "codex", &cached, None);
     assert_eq!(result["parentId"], "codex:root");
     assert_eq!(result["role"], "worker");
-    assert_eq!(lineage("claude", &cached, None)["kind"], "external");
+    assert_eq!(
+        lineage(&caps("claude"), "claude", &cached, None)["kind"],
+        "external"
+    );
 }
 
 #[test]
