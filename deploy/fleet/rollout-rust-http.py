@@ -23,6 +23,8 @@ sys.path.insert(0, str(ROOT / "deploy/fleet"))
 import fcntl
 import main_guard
 import http_process_pair as pair
+from http_quiescence import (confirm_stopped, release_state, require_unchanged,
+                             rollback_quiescence_action, unit_may_be_stopped)
 CHECK = runpy.run_path(str(Path(__file__).with_name("check-rust-http.py")))
 
 DEFAULT_PUBLIC_ORIGIN = "https://agent.bezrabotnyi.com"
@@ -185,52 +187,22 @@ def verify_process_selection(manifest: dict, release: Path, generation: tuple[in
     return CHECK["check_process_runtime"](manifest, release)
 
 
-def unit_may_be_stopped(status: dict[str, str], cgroup_v2: bool) -> bool:
-    """Decide from observed fields; stopping and post-stop proof stay in the adapter."""
-    return (
-        cgroup_v2
-        and status.get("LoadState") == "loaded"
-        and status.get("TriggeredBy") == ""
-        and (
-            bool(status.get("ControlGroup", ""))
-            or (status.get("ActiveState"), status.get("MainPID"))
-            in {("inactive", "0"), ("failed", "0")}
-        )
-    )
-
-
 def unit_status(unit: str) -> dict[str, str]:
     result = subprocess.run(
         ["systemctl", "--user", "show", unit, "-p", "LoadState", "-p", "ActiveState",
-         "-p", "MainPID", "-p", "ControlGroup", "-p", "TriggeredBy", "-p", "InvocationID"],
+         "-p", "MainPID", "-p", "ControlGroup", "-p", "TriggeredBy", "-p", "InvocationID", "-p", "Result"],
         capture_output=True, text=True, check=True, timeout=10,
     )
     return dict(line.split("=", 1) for line in result.stdout.splitlines())
 
 
-def unit_is_stopped(status: dict[str, str], cgroup_v2: bool) -> bool:
-    return (unit_may_be_stopped(status, cgroup_v2)
-            and (status.get("ActiveState"), status.get("MainPID")) == ("inactive", "0"))
-
-
-def confirm_unit_stopped(unit: str, previous_group: str, cgroup_root: Path = Path("/sys/fs/cgroup")) -> None:
-    after = unit_status(unit)
-    if not unit_is_stopped(after, (cgroup_root / "cgroup.controllers").is_file()):
-        raise ValueError("unit_not_stoppable")
-    for name in {previous_group, after.get("ControlGroup", "")} - {""}:
-        path = cgroup_root / name.lstrip("/") / "cgroup.events"
-        try:
-            events = path.read_text().splitlines()
-        except FileNotFoundError:
-            # A removed cgroup cannot contain descendants.
-            if path.parent.exists():
-                raise ValueError("unit_not_stoppable")
-        else:
-            if "populated 0" not in events:
-                raise ValueError("unit_not_stoppable")
+def confirm_unit_stopped(unit: str, previous_group: str, cgroup_root: Path = Path("/sys/fs/cgroup"), *,
+                         ports: tuple[int, ...] = ()) -> None:
+    confirm_stopped(unit_status(unit), previous_group, cgroup_root, ports)
 
 
 def quiesce_unit(unit: str, cgroup_root: Path = Path("/sys/fs/cgroup"), *,
+                 ports: tuple[int, ...] = (),
                  on_stop: Callable[[str], None] | None = None) -> None:
     before = unit_status(unit)
     group = before.get("ControlGroup", "")
@@ -238,17 +210,14 @@ def quiesce_unit(unit: str, cgroup_root: Path = Path("/sys/fs/cgroup"), *,
         raise ValueError("unit_not_stoppable")
     if on_stop is not None:
         on_stop(group)
-    subprocess.run(["systemctl", "--user", "stop", unit], check=True)
-    confirm_unit_stopped(unit, group, cgroup_root)
-
-def rollback_quiescence_action(quiesced: bool, stop_attempted: bool, candidate_started: bool) -> str:
-    if candidate_started:
-        return "stop_candidate"
-    if quiesced:
-        return "restore"
-    if stop_attempted:
-        return "confirm_previous_stop"
-    return "unchanged"
+    try:
+        subprocess.run(["systemctl", "--user", "stop", unit], check=True)
+    except subprocess.CalledProcessError:
+        # The initial stop is reconciled by apply's recovery path. A failed
+        # candidate stop also needs fresh evidence before restoring the owner.
+        if on_stop is not None:
+            raise
+    confirm_unit_stopped(unit, group, cgroup_root, ports=ports)
 
 
 def canonical_origin(value: str) -> str:
@@ -530,7 +499,8 @@ def same_revision(args: argparse.Namespace) -> dict[str, object]:
 def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
     catalog = args.fleet_dir.expanduser().resolve(strict=True)
     state = paths(catalog, args.unit)
-    old_config = state["config"].read_bytes()
+    previous = release_state(state)
+    old_config, old_dropin, old_link = previous
     current = json.loads(old_config)
     if (not re.fullmatch(r"[a-f0-9]{40}", args.previous_sha)
             or current.get("sourceSha") != args.previous_sha):
@@ -540,10 +510,6 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
     release, manifest = candidate(catalog, args.sha)
     binary = release / "herder-http"
     runtime = pair.manifest_pair(manifest, str(release))
-    old_dropin = state["dropin"].read_bytes() if state["dropin"].exists() else None
-    old_link = os.readlink(state["current"]) if state["current"].is_symlink() else None
-    if old_link is None and state["current"].exists():
-        raise ValueError("rust_current_link_invalid")
     old_runtime, old_release = None, None
     if current.get("runtime") == "rust-http":
         old_release, old_manifest = candidate(catalog, args.previous_sha)
@@ -602,8 +568,15 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         elif value is not None:
             write_atomic(path, value)
     # One last CAS check before the unit is touched.
-    if state["config"].read_bytes() != old_config:
-        raise ValueError("current_release_changed")
+    old_port = current.get("port", port)
+    if old_dropin and current.get("runtime") == "rust-http":
+        if not isinstance(current.get("binary"), str):
+            raise ValueError("rust_launch_snapshot_invalid")
+        old_port, _ = launch_endpoint(old_dropin, Path(current["binary"]), old_runtime)
+    if type(old_port) is not int or not 1 <= old_port <= 65535:
+        raise ValueError("unit_port_invalid")
+    ports = (old_port, port)
+    require_unchanged(state, previous)
     candidate_started = False
     stop_attempted = False
     quiesced = False
@@ -612,7 +585,8 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         nonlocal stop_attempted, previous_group
         stop_attempted, previous_group = True, group
     try:
-        quiesce_unit(args.unit, on_stop=record_stop)
+        quiesce_unit(args.unit, on_stop=record_stop, ports=ports)
+        require_unchanged(state, previous)
         quiesced = True
         write_atomic(state["dropin"], command, 0o600)
         write_atomic(state["config"], config)
@@ -649,19 +623,20 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         recovery = rollback_quiescence_action(quiesced, stop_attempted, candidate_started)
         if recovery == "unchanged":
             raise
-        if json.loads(state["config"].read_text()).get("sourceSha") not in (args.previous_sha, args.sha):
-            raise RuntimeError("release_cleanup_revision_changed")
-        observed_dropin = state["dropin"].read_bytes() if state["dropin"].exists() else None
-        observed_link = os.readlink(state["current"]) if state["current"].is_symlink() else None
-        if (state["config"].read_bytes() not in (old_config, config)
+        observed = release_state(state)
+        observed_config, observed_dropin, observed_link = observed
+        if (observed_config not in (old_config, config)
                 or observed_dropin not in (old_dropin, command)
-                or observed_link not in (old_link, str(release))
-                or (observed_link is None and state["current"].exists())):
+                or observed_link not in (old_link, str(release))):
             raise RuntimeError("rust_rollback_state_changed")
         if recovery == "stop_candidate":
-            quiesce_unit(args.unit)
-        elif recovery == "confirm_previous_stop":
-            confirm_unit_stopped(args.unit, previous_group)
+            require_unchanged(state, (config, command, str(release)))
+            quiesce_unit(args.unit, ports=ports)
+        else:
+            if recovery == "confirm_previous_stop":
+                require_unchanged(state, previous)
+            confirm_unit_stopped(args.unit, previous_group, ports=(old_port,))
+        require_unchanged(state, observed)
         if old_dropin is None:
             state["dropin"].unlink(missing_ok=True)
         else:

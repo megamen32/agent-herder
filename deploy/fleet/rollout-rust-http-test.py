@@ -3,6 +3,7 @@ import fcntl
 from argparse import Namespace
 import json
 import os
+import socket
 from pathlib import Path
 import tempfile
 import unittest
@@ -28,8 +29,21 @@ class ApplyPromotion(unittest.TestCase):
             state = {key: root / key for key in ("config", "current", "dropin")}
             state["config"].write_bytes(json.dumps({"sourceSha": old}).encode())
             args = promotion_args(root, old, new)
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                args.port = probe.getsockname()[1]
+            (root / "cgroup.controllers").touch()
+            (root / "herder.service").mkdir()
+            (root / "herder.service/cgroup.events").write_text("populated 0\n")
+            statuses = iter(["ActiveState=active\nMainPID=42", "ActiveState=failed\nMainPID=0\nResult=timeout"])
+            real_quiesce = rollout.quiesce_unit
             clock = iter([1.0, 1.1, 1.2, 1.3])
             def command(argv, **kwargs):
+                if argv[2] == "show":
+                    self.assertIn("Result", argv)
+                    return Mock(stdout=f"LoadState=loaded\nControlGroup=/herder.service\nTriggeredBy=\n{next(statuses)}\n")
+                if argv[2] == "stop":
+                    return Mock(returncode=0)
                 if argv[-1] == "daemon-reload":
                     return Mock(returncode=0)
                 self.assertEqual(argv, ["systemctl", "--user", "start", args.unit])
@@ -39,7 +53,7 @@ class ApplyPromotion(unittest.TestCase):
                 return Mock(returncode=0)
             with (patch.object(rollout, "paths", return_value=state),
                   patch.object(rollout, "candidate", return_value=(release, {"binary_sha256": "fixture"})),
-                  patch.object(rollout, "quiesce_unit") as quiesce,
+                  patch.object(rollout, "quiesce_unit", side_effect=lambda unit, **kw: real_quiesce(unit, root, **kw)) as quiesce,
                   patch.object(rollout.subprocess, "run", side_effect=command),
                   patch.object(rollout, "active_generation", return_value=(42, "fixture-generation")),
                   patch.object(rollout, "mcp_ready", return_value=True) as ready,
@@ -103,9 +117,11 @@ class ApplyPromotion(unittest.TestCase):
             with (patch.object(rollout, "paths", return_value=state),
                   patch.object(rollout, "candidate", return_value=(release, {"binary_sha256": "fixture"})),
                   patch.object(rollout, "quiesce_unit"),
+                  patch.object(rollout, "confirm_unit_stopped") as confirm,
                   patch.object(rollout.subprocess, "run", side_effect=command)):
                 with self.assertRaises(rollout.subprocess.CalledProcessError):
                     rollout.apply(args, Mock())
+            confirm.assert_called_once()
             self.assertEqual(started, [original])
             self.assertEqual(state["current"].readlink(), root / old)
             self.assertEqual(state["dropin"].read_bytes(), b"previous service configuration")
@@ -198,8 +214,8 @@ class ApplyPromotion(unittest.TestCase):
         for outcome in ("inactive", "active", "readback_error"):
             with self.subTest(outcome=outcome):
                 self.assert_partial_stop_recovery(outcome)
-    def test_stop_error_restores_only_if_fresh_readback_proves_inactive(self):
-        for outcome in ("inactive", "active"):
+    def test_stop_error_restores_only_after_verified_quiescence(self):
+        for outcome in ("inactive", "active", "timeout", "busy", "changed", "populated", "failed", "live_pid"):
             with self.subTest(outcome=outcome):
                 self.assert_partial_stop_recovery(outcome, stop_error=True)
     def assert_partial_stop_recovery(self, outcome, *, stop_error=False):
@@ -213,10 +229,18 @@ class ApplyPromotion(unittest.TestCase):
             state["current"].symlink_to(root / old)
             args = promotion_args(root, old, new)
             # An isolated cgroup root keeps the stop/confirm proofs host-independent.
+            listener = socket.socket()
+            self.addCleanup(listener.close)
+            listener.bind(("127.0.0.1", 0))
+            args.port = listener.getsockname()[1]
+            if outcome == "busy":
+                listener.listen()
+            else:
+                listener.close()
             cgroup = root / "cgroup"
             (cgroup / "herder.service").mkdir(parents=True)
             (cgroup / "cgroup.controllers").touch()
-            (cgroup / "herder.service" / "cgroup.events").write_text("populated 0\n")
+            (cgroup / "herder.service" / "cgroup.events").write_text(f"populated {int(outcome == 'populated')}\n")
             active = "LoadState=loaded\nActiveState=active\nMainPID=42\nControlGroup=/herder.service\nTriggeredBy=\nInvocationID=fixture\n"
             inactive = "LoadState=loaded\nActiveState=inactive\nMainPID=0\nControlGroup=\nTriggeredBy=\n"
             shows, stops, starts = [], [], []
@@ -228,6 +252,12 @@ class ApplyPromotion(unittest.TestCase):
                     if (not stop_error and len(shows) == 2) or outcome == "readback_error":
                         raise rollout.subprocess.CalledProcessError(1, argv)
                     self.assertEqual(len(shows), 2 if stop_error else 3, "read-only recovery is bounded")
+                    if outcome == "changed":
+                        state["dropin"].write_bytes(b"concurrent change")
+                    if outcome not in ("inactive", "active"):
+                        result = "exit-code" if outcome == "failed" else "timeout"
+                        pid = 42 if outcome == "live_pid" else 0
+                        return Mock(stdout=inactive.replace("inactive", "failed").replace("PID=0", f"PID={pid}") + f"Result={result}\n")
                     return Mock(stdout=active if outcome == "active" else inactive)
                 if argv == ["systemctl", "--user", "stop", args.unit]:
                     stops.append(argv)
@@ -246,18 +276,20 @@ class ApplyPromotion(unittest.TestCase):
             real_confirm = rollout.confirm_unit_stopped
             def quiesce(unit, **kwargs):
                 return real_quiesce(unit, cgroup, **kwargs)
-            def confirm(unit, group, *_):
-                return real_confirm(unit, group, cgroup)
+            def confirm(unit, group, *_, **kwargs):
+                return real_confirm(unit, group, cgroup, **kwargs)
             with (patch.object(rollout, "paths", return_value=state),
                   patch.object(rollout, "candidate", return_value=(release, {"binary_sha256": "fixture"})),
                   patch.object(rollout, "quiesce_unit", side_effect=quiesce),
                   patch.object(rollout, "confirm_unit_stopped", side_effect=confirm, create=True),
                   patch.object(rollout.subprocess, "run", side_effect=command)):
-                with self.assertRaises((ValueError, rollout.subprocess.CalledProcessError)):
+                with self.assertRaises((ValueError, RuntimeError, rollout.subprocess.CalledProcessError)):
                     rollout.apply(args, Mock())
             self.assertEqual(len(stops), 1, "an ambiguous stop must never be repeated")
             self.assertEqual(len(shows), 2 if stop_error else 3, "recovery must obtain fresh process evidence")
-            self.assertEqual(starts, [old] if outcome == "inactive" else [])
+            self.assertEqual(starts, [old] if outcome in ("inactive", "timeout") else [])
+            if outcome == "changed":
+                self.assertEqual(state["dropin"].read_bytes(), b"concurrent change")
             self.assertEqual(state["config"].read_bytes(), original)
 class QuiesceAndLock(unittest.TestCase):
     def test_unit_stop_decision_uses_observed_state(self):
@@ -374,7 +406,8 @@ class QuiesceAndLock(unittest.TestCase):
                     rollout.RolloutLock(lock_path)
             with rollout.RolloutLock(lock_path):
                 lock_path.write_text("released and reacquired\n")
-            self.assertIsNone(rollout.RolloutLock(lock_path).assert_healthy())
+            with rollout.RolloutLock(lock_path) as lock:
+                self.assertIsNone(lock.assert_healthy())
 class CatalogSelection(unittest.TestCase):
     def test_target_catalogs(self):
         self.assertEqual(rollout.catalog_tools("flat"), {"discover_instances", "session_list"})

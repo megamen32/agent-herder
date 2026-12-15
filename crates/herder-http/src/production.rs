@@ -29,6 +29,7 @@ struct Binding {
 
 #[derive(Default)]
 pub struct Ownership {
+    pub drain: crate::drain::Drain,
     launcher: Option<PanelLauncher>,
     bindings: Vec<Binding>,
     activation: Option<PathBuf>,
