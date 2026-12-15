@@ -31,6 +31,7 @@ impl Sessions {
         if config.provider == Provider::ChatGpt {
             self.finish_foreign(config, key, text, &result).await;
         }
+        self.foreign_copy = None;
         result
     }
 
@@ -90,6 +91,7 @@ impl Sessions {
                         target: &target,
                     },
                     &armed,
+                    &mut self.foreign_copy,
                 )
                 .await
             }
@@ -102,6 +104,7 @@ impl Sessions {
                 text,
                 armed.get(),
                 &submitted,
+                &mut self.foreign_copy,
             )
             .await
         } else {
@@ -161,7 +164,9 @@ impl Sessions {
                     // Restore into the same home-tab budget that #443 uses
                     // for cleanup, before reopening the conversation.
                     match self.drafts.load_foreign(key) {
-                        Ok(None) => clear_home_draft(config, text, cleanup).await,
+                        Ok(None) if self.foreign_copy.is_none() => {
+                            clear_home_draft(config, text, cleanup).await
+                        }
                         _ => {
                             self.finish_foreign(config, key, text, &Ok(message.clone()))
                                 .await

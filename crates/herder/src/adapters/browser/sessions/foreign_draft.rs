@@ -44,15 +44,18 @@ async fn save_and_clear(
     drafts: &DraftStore,
     key: &str,
     prompt: &str,
+    active: &mut Option<ForeignDraft>,
 ) -> Result<(), BrowserSubmitError> {
     use BrowserSubmitError::Refused;
     let value = operation(page, "capture", None, None)
         .await
         .ok_or(Refused(Refusal::ForeignDraft))?;
     let text = capture_text(&value)?;
-    let copy = drafts
-        .save_foreign(key, text, prompt)
-        .map_err(|_| Refused(Refusal::ForeignDraft))?;
+    let copy = active.insert(
+        drafts
+            .save_foreign(key, text, prompt)
+            .map_err(|_| Refused(Refusal::ForeignDraft))?,
+    );
     let cleared = operation(page, "clear", Some(&copy.text), None).await;
     if cleared
         .as_ref()
@@ -83,6 +86,7 @@ pub(super) async fn submit_first(
     drafts: &DraftStore,
     attempt: FirstSend<'_>,
     armed: &Cell<bool>,
+    active: &mut Option<ForeignDraft>,
 ) -> Result<(String, String), BrowserSubmitError> {
     use BrowserSubmitError::{BeforeSend, Refused, Unknown};
     let FirstSend {
@@ -105,7 +109,7 @@ pub(super) async fn submit_first(
         // A foreign draft was refused before the submission ticket was armed.
         // Do not run a second send after any possible click.
         if result == Err(Refused(Refusal::ForeignDraft)) && !armed.get() {
-            save_and_clear(page, drafts, key, text).await?;
+            save_and_clear(page, drafts, key, text, active).await?;
             result = page
                 .submit_first(
                     text,
@@ -151,11 +155,15 @@ pub(super) async fn restore_refused(
     prompt: &str,
     armed: bool,
     result: &Result<(String, String), BrowserSubmitError>,
+    active: &mut Option<ForeignDraft>,
 ) -> ForeignRefusal {
     if !refused_restore(result) {
         return ForeignRefusal::None;
     }
-    let copy = match drafts.load_foreign(key) {
+    let copy = match active
+        .take()
+        .map_or_else(|| drafts.load_foreign(key), |copy| Ok(Some(copy)))
+    {
         Ok(None) => return ForeignRefusal::None,
         Ok(Some(copy)) => copy,
         Err(_) => return ForeignRefusal::Retained,
@@ -302,7 +310,11 @@ impl Sessions {
         if self.foreign_warning.is_some() {
             return;
         }
-        match self.drafts.load_foreign(key) {
+        let copy = self
+            .foreign_copy
+            .take()
+            .map_or_else(|| self.drafts.load_foreign(key), |copy| Ok(Some(copy)));
+        match copy {
             Ok(None) => (),
             Ok(Some(copy)) if restoration_allowed(result) => {
                 let prior = (result.is_ok() && copy.matches_prompt(prompt)).then_some(prompt);

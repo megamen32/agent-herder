@@ -328,6 +328,7 @@ pub(super) struct Sessions {
     reserved: std::collections::HashMap<String, Page>,
     drafts: DraftStore,
     foreign_warning: Option<Value>,
+    foreign_copy: Option<super::drafts::foreign::ForeignDraft>,
     answer_ready: Option<AnswerReadyState>,
     retired_releases: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -345,6 +346,7 @@ impl Sessions {
             anchor,
             drafts,
             foreign_warning: None,
+            foreign_copy: None,
             writer: None,
             reserved: Default::default(),
             answer_ready: None,
@@ -1073,6 +1075,7 @@ impl Sessions {
     ) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Unknown};
         self.foreign_warning = None;
+        self.foreign_copy = None;
         let normalized = (config.provider == Provider::ChatGpt).then(|| normalize::normalize(text));
         let text = normalized.as_deref().unwrap_or(text);
         let deadline = poll_deadline();
