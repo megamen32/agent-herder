@@ -84,15 +84,26 @@ try {
     editor.innerHTML='<strong>partial text</strong>';
     same((await invoke('capture',null,'approval-4')).status,'ask');
     same((await invoke('discard','unreadable','approval-4')).status,'cleared');
+    same((await invoke('restore',saved)).status,'restored');
+    same((await invoke('capture',null,'late-clear')).status,'save');
+    let unblock;
+    const delayed=new Promise(resolve=>unblock=resolve);
+    const old=useForeignDraft({action:'clear',text:saved,prior:'late-clear',scope:'test-only'},
+      {...deps,sameAccount:()=>delayed});
+    same((await invoke('restore',saved)).status,'restored');
+    unblock(true);
+    same((await old).status,'proceed_with_warning');
+    same((await invoke('capture')).text,saved);
+    same((await invoke('clear',saved)).status,'cleared');
     const complex='  пробелы  & < > 😀\\n\\nследующая строка  ';
     same((await invoke('restore',complex)).status,'restored');
     same((await invoke('capture')).text,complex);
     return {capture:true,clear:true,restore:true,concurrentEditGuard:true,attachmentGuard:true};
   })()`);
   assert.deepEqual(result,{capture:true,clear:true,restore:true,concurrentEditGuard:true,attachmentGuard:true});
-  console.log('PASS: isolated Chrome test tab; capture, clear, byte-exact restore, changed draft and attachment guards. No Send.');
+  console.log('PASS: isolated Chrome test tab; capture, clear, byte-exact restore, changed draft and attachment guards, approved discard and delayed-clear fence. No Send.');
 } finally {
   socket?.close();
   if(chrome.exitCode===null){chrome.kill();await once(chrome,'exit');}
-  await rm(profile,{recursive:true,force:true});
+  await rm(profile,{recursive:true,force:true,maxRetries:8,retryDelay:100});
 }

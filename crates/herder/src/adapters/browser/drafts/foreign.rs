@@ -34,6 +34,36 @@ impl ForeignDraft {
     }
 }
 
+// Atomic no-replace publication, without an nlink=2 crash window.
+fn publish_noreplace(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    #[cfg(target_os = "linux")]
+    let ret = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let ret = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    return Err(io::Error::new(
+        ErrorKind::Unsupported,
+        "atomic no-replace unavailable",
+    ));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 impl DraftStore {
     pub(in crate::adapters::browser) fn foreign_path(&self, key: &str) -> io::Result<PathBuf> {
         let (_, dir, _) = self.directory(false)?;
@@ -124,10 +154,7 @@ impl DraftStore {
         let result = (|| {
             serde_json::to_writer(&mut file, &record).map_err(io::Error::other)?;
             file.sync_all()?;
-            // Hard-link publishing provides no-replace semantics. The temp
-            // is removed before browser mutation and the directory is fsynced.
-            fs::hard_link(&temp, path)?;
-            fs::remove_file(&temp)?;
+            publish_noreplace(&temp, &path)?;
             guard.sync_all()
         })();
         if result.is_err() {

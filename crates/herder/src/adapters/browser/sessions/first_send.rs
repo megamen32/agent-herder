@@ -118,29 +118,34 @@ impl Sessions {
             if foreign_refusal == ForeignRefusal::Retained {
                 self.warn_retained_foreign(key);
             }
+            let replace = config.bezbrowser.is_some()
+                && foreign_refusal == ForeignRefusal::Retained
+                && !timeout_at(
+                    Instant::now() + Duration::from_secs(2),
+                    fresh.connection().href(),
+                )
+                .await
+                .is_ok_and(|r| r.is_ok_and(|href| href == "https://chatgpt.com/"));
+            // Preserve the existing reservation on a confirmed pre-click refusal.
+            // A non-home writer only gets replaced after an exact no-submit reset.
             match owned {
-                Some(fresh)
-                    if config.bezbrowser.is_some()
-                        && foreign_refusal == ForeignRefusal::Restored =>
-                {
+                Some(fresh) if config.bezbrowser.is_some() && !replace => {
                     self.reserved.insert(key.to_owned(), fresh);
                 }
                 Some(fresh) if foreign_refusal == ForeignRefusal::Restored => {
                     fresh.close_created().await
                 }
-                Some(fresh) => {
-                    if config.bezbrowser.is_some() {
-                        reservation::invalidate(config, key)?;
-                    }
-                    fresh.release().await;
-                }
-                None if foreign_refusal == ForeignRefusal::Retained => {
-                    self.anchor_slot = anchor::Slot::Reader;
-                    reservation::invalidate(config, key)?;
-                }
+                Some(fresh) => fresh.release().await,
                 None => (),
             }
             self.drafts.reset(key).map_err(|_| Unknown)?;
+            if replace && let Ok(replacement) = reservation::replace_for_refusal(config, key).await
+            {
+                if self.anchor_slot.matches(key) {
+                    self.anchor_slot = anchor::Slot::Reader;
+                }
+                self.reserved.insert(key.to_owned(), replacement);
+            }
             return Err(submitted.err().unwrap_or(Unknown));
         }
         let Some(mut fresh) = owned else {

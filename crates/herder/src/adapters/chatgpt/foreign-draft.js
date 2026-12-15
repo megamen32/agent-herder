@@ -39,6 +39,15 @@ const readableForeignDraft = editor => {
 
 async function useForeignDraft(request, {exact, surface, sameAccount}) {
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  // A newer native operation, particularly restore, invalidates a delayed
+  // earlier clear even if its CDP caller stopped waiting without cancellation.
+  const operationKey = Symbol.for('agent-herder.chatgpt.foreignDraftOperation');
+  const captureKey = Symbol.for('agent-herder.chatgpt.foreignDraftCapture');
+  const token = {};
+  globalThis[operationKey] = token;
+  const currentOperation = () => globalThis[operationKey] === token;
+  if (request.action === 'restore' || request.action === 'fence') delete globalThis[captureKey];
+  if (request.action === 'fence') return {status:'fenced'};
   const preview = '[data-file-id],[data-attachment-id],[data-testid*="file-thumbnail"],[data-testid*="file-preview"],' +
     '[data-testid*="attachment-preview"],[data-testid*="file-pill"],[data-testid*="attachment-chip"],' +
     '.group\\/composer-attachment,[data-testid*="remove-file"],[aria-label^="Remove file" i],' +
@@ -67,8 +76,8 @@ async function useForeignDraft(request, {exact, surface, sameAccount}) {
   };
   for (let i = 0; i < 60 && exact(null) && !surface().editor; ++i) await pause(100);
   if (!await sameAccount()) return {status:'refuse'};
+  if (!currentOperation()) return {status:'proceed_with_warning'};
   let current = snapshot();
-  const captureKey = Symbol.for('agent-herder.chatgpt.foreignDraftCapture');
   if (request.action === 'capture') {
     globalThis[captureKey] = {scope:request.scope, nonce:request.prior, current};
     return {status:current.decision, text:current.text ?? (current.available && typeof current.raw === "string" ? new TextDecoder().decode(new TextEncoder().encode(current.raw)) : null),
@@ -110,7 +119,7 @@ async function useForeignDraft(request, {exact, surface, sameAccount}) {
         selection.focusNode === editor && selection.focusOffset === editor.childNodes.length;
     }
     const focused = snapshot();
-    if (!selected || document.activeElement !== editor || !focused.available || !focused.settled ||
+    if (!currentOperation() || !selected || document.activeElement !== editor || !focused.available || !focused.settled ||
         focused.editor !== editor || focused.form !== form || focused.html !== current.html ||
         focused.raw !== current.raw || !same(focused.previews,current.previews) || !same(focused.previewHtml,current.previewHtml) || !same(focused.files,current.files))
       return {status:'proceed_with_warning'};
@@ -121,13 +130,21 @@ async function useForeignDraft(request, {exact, surface, sameAccount}) {
     return {status:current.available && current.settled && current.clean && current.text === '' ?
       'cleared' : 'proceed_with_warning'};
   }
+  if (request.action === 'clear') {
+    const captured=globalThis[captureKey];
+    delete globalThis[captureKey];
+    if (!captured || captured.scope !== request.scope || captured.nonce !== request.prior ||
+        captured.current.editor !== current.editor || captured.current.form !== current.form ||
+        captured.current.text !== current.text || captured.current.html !== current.html)
+      return {status:'proceed_with_warning'};
+  }
   if (current.decision === 'already') return {status:'restored'};
   if (!['clear','insert','replace'].includes(current.decision)) return {status:current.decision};
   const {editor, form, text, decision} = current;
   editor.focus();
   const unchanged = () => {
     const next = snapshot();
-    return next.editor === editor && next.form === form && next.text === text && next.decision === decision &&
+    return currentOperation() && next.editor === editor && next.form === form && next.text === text && next.decision === decision &&
       document.activeElement === editor;
   };
   if (!unchanged()) return {status:'refuse'};
@@ -160,6 +177,7 @@ async function useForeignDraft(request, {exact, surface, sameAccount}) {
   // The home draft is persisted asynchronously by the provider.
   await pause(2000);
   if (!await sameAccount()) return {status:'refuse'};
+  if (!currentOperation()) return {status:'proceed_with_warning'};
   current = snapshot();
   if (current.editor !== editor || current.form !== form || current.text !== expected ||
       !current.available || !current.clean || !current.settled) return {status:'refuse'};

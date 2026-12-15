@@ -10,38 +10,12 @@ use confirmation::{Answer, Question};
 
 pub(super) const RESTORE_BUDGET: Duration = Duration::from_secs(8);
 
-fn restoration_allowed(result: &Result<String, BrowserSubmitError>) -> bool {
-    matches!(
-        result,
-        Ok(_) | Err(BrowserSubmitError::BeforeSend | BrowserSubmitError::Refused(_))
-    )
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ForeignDraftPlan {
-    Save(String),
-    Ask(Question, Option<String>),
-    ProceedWithWarning(String),
-    Empty,
-}
-
-fn foreign_draft_plan(value: &Value, durable: Option<bool>) -> ForeignDraftPlan {
-    let text = value["text"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    if value["status"] == "empty" {
-        return ForeignDraftPlan::Empty;
-    }
-    if value["reason"] == "attachments" || value["status"] == "attachments" {
-        return ForeignDraftPlan::Ask(Question::Attachments, text);
-    }
-    match (value["status"].as_str(), text, durable) {
-        (Some("save"), Some(text), Some(false)) => ForeignDraftPlan::ProceedWithWarning(text),
-        (Some("save"), Some(text), _) => ForeignDraftPlan::Save(text),
-        (_, text, _) => ForeignDraftPlan::Ask(Question::Unreadable, text),
-    }
-}
+#[path = "foreign_draft_plan.rs"]
+mod plan;
+use plan::{
+    ForeignDraftPlan, foreign_draft_plan, refused_restore, restoration_allowed,
+    should_prepare_foreign,
+};
 
 fn warning(drafts: &DraftStore, key: &str, code: &str, text: Option<&str>) -> Value {
     let path = drafts.foreign_path(key).ok();
@@ -153,7 +127,7 @@ async fn save_and_clear(
             page,
             "clear",
             active.as_ref().map(|c| c.text.as_str()),
-            None,
+            Some(&nonce),
         )
         .await
     };
@@ -174,6 +148,22 @@ async fn save_and_clear(
             );
         }
         return Ok(());
+    }
+    if cleared.is_none()
+        && !operation(page, "fence", None, None)
+            .await
+            .is_some_and(|v| v["status"] == "fenced")
+    {
+        record_warning(
+            warnings,
+            warning(
+                drafts,
+                key,
+                "chatgpt_foreign_draft_clear_failed",
+                active.as_ref().map(|c| c.text.as_str()),
+            ),
+        );
+        return Err(BrowserSubmitError::BeforeSend);
     }
     // No click is possible at this stage; preserve the old snapshot. A later
     // baseline still enforces empty composer and exact account/route.
@@ -207,7 +197,7 @@ pub(super) async fn submit_first(
     active: &mut Option<ForeignDraft>,
     warnings: &mut Option<Value>,
 ) -> Result<(String, String), BrowserSubmitError> {
-    use BrowserSubmitError::{BeforeSend, Refused, Unknown};
+    use BrowserSubmitError::{BeforeSend, Unknown};
     let FirstSend {
         config: _,
         key,
@@ -228,16 +218,7 @@ pub(super) async fn submit_first(
         let mut result = page.submit_first(text, files, input, prior, &mut arm).await;
         // A foreign draft was refused before the submission ticket was armed.
         // Do not run a second send after any possible click.
-        if matches!(
-            result,
-            Err(Refused(
-                Refusal::ForeignDraft
-                    | Refusal::ForeignDraftAttachments
-                    | Refusal::Attachments
-                    | Refusal::Draft
-            ))
-        ) && !armed.get()
-        {
+        if should_prepare_foreign(&result, armed.get()) {
             save_and_clear(page, drafts, &attempt, active, warnings).await?;
             result = page
                 .submit_first(
@@ -266,13 +247,6 @@ pub(super) enum ForeignRefusal {
     None,
     Restored,
     Retained,
-}
-
-fn refused_restore(result: &Result<(String, String), BrowserSubmitError>) -> bool {
-    matches!(
-        result,
-        Err(BrowserSubmitError::BeforeSend | BrowserSubmitError::Refused(_))
-    )
 }
 
 // When nothing was submitted, the original home tab is still the safest
@@ -309,19 +283,6 @@ pub(super) async fn restore_refused(
     } else {
         *active = Some(copy);
         ForeignRefusal::Retained
-    }
-}
-
-#[test]
-fn refused_restore_table() {
-    use BrowserSubmitError::*;
-    for (result, expected) in [
-        (Ok(("route".into(), "message".into())), false),
-        (Err(BeforeSend), true),
-        (Err(Refused(Refusal::Fill)), true),
-        (Err(Unknown), false),
-    ] {
-        assert_eq!(refused_restore(&result), expected);
     }
 }
 
@@ -458,6 +419,19 @@ impl Sessions {
         prompt: &str,
         result: &Result<String, BrowserSubmitError>,
     ) {
+        if self.foreign_copy.is_none()
+            && self.foreign_warning.as_ref().is_some_and(|w| {
+                matches!(
+                    w["code"].as_str(),
+                    Some(
+                        "chatgpt_foreign_draft_restore_failed"
+                            | "chatgpt_foreign_draft_restore_pending"
+                    )
+                )
+            })
+        {
+            return;
+        }
         let copy = self
             .foreign_copy
             .take()
@@ -539,50 +513,5 @@ impl Sessions {
             Ok(None) => (),
             Err(_) => self.foreign_warning(key, "chatgpt_foreign_draft_restore_failed"),
         }
-    }
-}
-
-#[test]
-fn restoration_policy_table() {
-    use BrowserSubmitError::*;
-    for (result, expected) in [
-        (Ok("message".into()), true),
-        (Err(BeforeSend), true),
-        (Err(Refused(Refusal::ForeignDraft)), true),
-        (Err(Unknown), false),
-    ] {
-        assert_eq!(restoration_allowed(&result), expected);
-    }
-    use ForeignDraftPlan::*;
-    for (value, durable, expected) in [
-        (
-            json!({"status":"save","text":"ёж"}),
-            None,
-            Save("ёж".into()),
-        ),
-        (
-            json!({"status":"save","text":"ёж"}),
-            Some(false),
-            ProceedWithWarning("ёж".into()),
-        ),
-        (json!({"status":"empty"}), None, Empty),
-        (
-            json!({"status":"ask","reason":"attachments","text":"ёж"}),
-            None,
-            Ask(Question::Attachments, Some("ёж".into())),
-        ),
-        (
-            json!({"status":"ask","reason":"unreadable"}),
-            None,
-            Ask(Question::Unreadable, None),
-        ),
-        (
-            json!({"status":"save","text":null}),
-            None,
-            Ask(Question::Unreadable, None),
-        ),
-        (Value::Null, None, Ask(Question::Unreadable, None)),
-    ] {
-        assert_eq!(foreign_draft_plan(&value, durable), expected);
     }
 }
