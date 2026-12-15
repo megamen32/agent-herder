@@ -155,7 +155,7 @@ pub(super) fn literal_argument(source: &str, offset: usize) -> Option<String> {
             '\\' => label.push(decode_escape(&mut chars)?),
             '$' if quote == '`' && chars.peek() == Some(&'{') => {
                 chars.next();
-                skip_interpolation(&mut chars)?;
+                skip_interpolation(&mut chars, 0)?;
                 label.push('…');
             }
             '\n' if quote != '`' => return None,
@@ -189,22 +189,28 @@ fn decode_escape(chars: &mut Chars<'_>) -> Option<char> {
     })
 }
 
+/// Nested template depth past which a label is dropped instead of recursing further.
+const NESTING_LIMIT: usize = 16;
+
 /// Skips a `${...}` body (opening brace consumed), ignoring braces inside nested strings.
-fn skip_interpolation(chars: &mut Chars<'_>) -> Option<()> {
-    let mut depth = 1usize;
+fn skip_interpolation(chars: &mut Chars<'_>, depth: usize) -> Option<()> {
+    if depth >= NESTING_LIMIT {
+        return None;
+    }
+    let mut braces = 1usize;
     while let Some(character) = chars.next() {
         match character {
-            '{' => depth += 1,
-            '}' if depth == 1 => return Some(()),
-            '}' => depth -= 1,
-            '"' | '\'' | '`' => skip_string(chars, character)?,
+            '{' => braces += 1,
+            '}' if braces == 1 => return Some(()),
+            '}' => braces -= 1,
+            '"' | '\'' | '`' => skip_string(chars, character, depth)?,
             _ => {}
         }
     }
     None
 }
 
-fn skip_string(chars: &mut Chars<'_>, quote: char) -> Option<()> {
+fn skip_string(chars: &mut Chars<'_>, quote: char, depth: usize) -> Option<()> {
     while let Some(character) = chars.next() {
         match character {
             '\\' => {
@@ -212,7 +218,7 @@ fn skip_string(chars: &mut Chars<'_>, quote: char) -> Option<()> {
             }
             '$' if quote == '`' && chars.peek() == Some(&'{') => {
                 chars.next();
-                skip_interpolation(chars)?;
+                skip_interpolation(chars, depth + 1)?;
             }
             character if character == quote => return Some(()),
             _ => {}

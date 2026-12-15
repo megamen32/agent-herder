@@ -40,6 +40,12 @@ fn literal_argument_labels_only_plain_string_literals() {
     ] {
         assert_eq!(literal_argument(source, 0).as_deref(), expected, "{source}");
     }
+    let deep = format!(
+        "agent(`a {}{} b`)",
+        "${`".repeat(10_000),
+        "`}".repeat(10_000)
+    );
+    assert_eq!(literal_argument(&deep, 0), None);
     let long = format!("phase(\"{}\")", "x".repeat(200));
     assert_eq!(
         literal_argument(&long, 0).map(|label| label.len()),
