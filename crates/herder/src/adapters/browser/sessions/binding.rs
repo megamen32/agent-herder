@@ -53,7 +53,7 @@ impl Sessions {
         let SessionId::Draft(key) = config.provider.parse_id(id)? else {
             return Err(RpcError::Invalid);
         };
-        let draft = self.drafts.get(&key).map_err(stored_error)?;
+        let draft = self.drafts.approval_draft(&key).map_err(stored_error)?;
         let a = draft
             .chatgpt_attempt
             .as_ref()

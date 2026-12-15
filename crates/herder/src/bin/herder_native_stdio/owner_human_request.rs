@@ -198,6 +198,20 @@ async fn handle(
         .await?
         .ok_or("answer_pending")?;
         let yes = herder::application::human_request::binding_answer(&answer)?;
+        // Serialize the final stop check and binding with HumanStop, after Notice I/O.
+        let gate_authority = authority.clone();
+        let (_gate, _writer) = tokio::task::spawn_blocking(move || {
+            gate_authority.lock_bounded(std::time::Duration::from_secs(5))
+        })
+        .await
+        .map_err(|_| "scope_unavailable")?
+        .map_err(|_| "scope_unavailable")?;
+        let (current, generation) = authority
+            .resolve_session_read(identity, &grants, &session, &policy.instance)
+            .map_err(|_| "scope_unavailable")?;
+        if current != address || generation != scope.generation {
+            return Err("scope_changed");
+        }
         let store = Store::open(&path)?;
         if authority
             .human_stop_held(identity, &grants, &session, &policy.instance)
