@@ -10,54 +10,12 @@ use crate::application::{
 };
 use crate::domain::stall_watchdog::{Action, Config, History, Snapshot, Status, Strategy, decide};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Target {
-    session_ref: String,
-    interval_secs: Option<u64>,
-    cooldown_secs: Option<u64>,
-}
-enum Targets {
-    Auto,
-    Explicit(Vec<Target>),
-}
-
-fn parse_targets(raw: &str) -> Option<Targets> {
-    match raw.trim() {
-        "auto" | r#""auto""# => Some(Targets::Auto),
-        _ => serde_json::from_str(raw).ok().map(Targets::Explicit),
-    }
-}
-
-fn auto_target(harness: &str, status: Option<&str>, held: bool, outstanding: bool) -> bool {
-    harness == "chatgpt" && status == Some("running") && !held && !outstanding
-}
-
-#[test]
-fn watchdog_auto_selection() {
-    for (harness, status, held, outstanding, expected) in [
-        ("chatgpt", Some("running"), false, false, true),
-        ("codex", Some("running"), false, false, false),
-        ("chatgpt", Some("idle"), false, false, false),
-        ("chatgpt", Some("unknown"), false, false, false),
-        ("chatgpt", Some("busy"), false, false, false),
-        ("chatgpt", None, false, false, false),
-        ("chatgpt", Some("running"), true, false, false),
-        ("chatgpt", Some("running"), false, true, false),
-    ] {
-        assert_eq!(
-            auto_target(harness, status, held, outstanding),
-            expected,
-            "{harness} {status:?} {held} {outstanding}"
-        );
-    }
-    assert!(matches!(parse_targets(r#""auto""#), Some(Targets::Auto)));
-    assert!(matches!(parse_targets("[]"), Some(Targets::Explicit(v)) if v.is_empty()));
-    assert!(parse_targets("[{}]").is_none());
-}
+mod targets;
+use targets::{Sample, Selection, Target, Targets, batch, parse_targets, select};
 pub(super) struct Watchdog {
     control: Arc<dyn BrowserInputInterrupt>,
     targets: Targets,
+    cursors: std::sync::Mutex<[String; 2]>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -200,20 +158,29 @@ impl WaitAutomationApplication {
                 eprintln!("Invalid AGENT_HERDER_STALL_WATCHDOG targets");
                 return self;
             };
-            self.watchdog = Some(Watchdog { control, targets });
+            self.watchdog = Some(Watchdog {
+                control,
+                targets,
+                cursors: Default::default(),
+            });
         }
         self
     }
     // Same registered corpus as session_list. Browser listSessions is capped and
     // reports unknown for bound drafts; get activity from the mounted cache below.
-    fn registered_candidates(&self, identity: &ConnectionIdentity) -> Result<Vec<Target>> {
+    fn registered_candidates(
+        &self,
+        identity: &ConnectionIdentity,
+        w: &Watchdog,
+    ) -> Result<Vec<Target>> {
         let principal = self.source.principal(identity)?;
         let instance = &self.source.instance;
         let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
         let mut stmt = writer
             .connection()
             .prepare(
-                "SELECT b.session_ref FROM session_bindings b
+                "SELECT b.session_ref, json_extract(s.value_json,'$.pending') IS NOT NULL
+             FROM session_bindings b
              JOIN lineage l USING(session_ref) JOIN humanstop_sessions h USING(session_ref)
              LEFT JOIN settings s ON s.scope=?5 AND s.setting_key=b.session_ref
              WHERE l.creator_ref=?1 AND b.node_ref=?2 AND b.instance_id=?3
@@ -224,26 +191,38 @@ impl WaitAutomationApplication {
              ORDER BY b.session_ref",
             )
             .map_err(|_| "store_unavailable")?;
-        stmt.query_map(
-            rusqlite::params![
-                principal,
-                instance.node.0,
-                instance.instance_id,
-                self.authority.generation,
-                json!(["stall", principal, instance.instance_id]).to_string(),
-                Utc::now().timestamp()
-            ],
-            |row| {
-                Ok(Target {
-                    session_ref: row.get(0)?,
-                    interval_secs: None,
-                    cooldown_secs: None,
-                })
-            },
-        )
-        .map_err(|_| "store_unavailable")?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(|_| "store_unavailable")
+        let rows = stmt
+            .query_map(
+                rusqlite::params![
+                    principal,
+                    instance.node.0,
+                    instance.instance_id,
+                    self.authority.generation,
+                    json!(["stall", principal, instance.instance_id]).to_string(),
+                    Utc::now().timestamp()
+                ],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .map_err(|_| "store_unavailable")?;
+        let mut queues = [Vec::new(), Vec::new()];
+        for row in rows {
+            let (id, pending) = row.map_err(|_| "store_unavailable")?;
+            queues[usize::from(!pending)].push(id);
+        }
+        let mut cursors = w.cursors.lock().map_err(|_| "scope_unavailable")?;
+        let mut targets = Vec::new();
+        for (queue, cursor) in queues.into_iter().zip(cursors.iter_mut()) {
+            let selected = batch(queue, cursor);
+            if let Some(last) = selected.last() {
+                cursor.clone_from(last);
+            }
+            targets.extend(selected.into_iter().map(|session_ref| Target {
+                session_ref,
+                interval_secs: None,
+                cooldown_secs: None,
+            }));
+        }
+        Ok(targets)
     }
     pub(super) async fn tick_with_watchdog(&self, identity: &ConnectionIdentity) {
         self.reconcile_registered(identity).await;
@@ -251,7 +230,7 @@ impl WaitAutomationApplication {
             let candidates;
             let targets = match &w.targets {
                 Targets::Explicit(targets) => targets,
-                Targets::Auto => match self.registered_candidates(identity) {
+                Targets::Auto => match self.registered_candidates(identity, w) {
                     Ok(rows) => {
                         candidates = rows;
                         &candidates
@@ -408,19 +387,17 @@ impl WaitAutomationApplication {
                 Err("human_stop_active") => true,
                 Err(code) => return Err(code),
             };
-            let outstanding = questions.has_outstanding(&human)?;
-            let eligible = auto_target(
-                self.source.harness(),
-                observation.as_ref().and_then(|v| v["status"].as_str()),
+            let sample = Sample {
+                harness: self.source.harness(),
+                status: observation.as_ref().and_then(|v| v["status"].as_str()),
                 held,
-                outstanding,
-            );
-            if held
-                || outstanding
-                || latest_input(writer.connection(), &session.0)
-                    .map_err(|_| "store_unavailable")?
-                    .as_ref()
-                    != Some(&input)
+                question: questions.has_outstanding(&human)?,
+                pending: s.pending.is_some(),
+            };
+            if latest_input(writer.connection(), &session.0)
+                .map_err(|_| "store_unavailable")?
+                .as_ref()
+                != Some(&input)
                 || !Self::blocking_rules_locked(
                     &writer,
                     principal,
@@ -431,11 +408,14 @@ impl WaitAutomationApplication {
             {
                 return Ok(());
             }
-            // A pending handoff still needs receipt reconciliation, even after idle.
-            if matches!(w.targets, Targets::Auto) && !eligible && s.pending.is_none() {
-                s.interrupted_sample = true;
-                s.due = now.saturating_add(interval);
-                return save(&writer, &s);
+            match select(matches!(w.targets, Targets::Auto), sample, now, interval) {
+                Selection::Skip => return Ok(()),
+                Selection::Defer(due) => {
+                    s.interrupted_sample = true;
+                    s.due = due;
+                    return save(&writer, &s);
+                }
+                Selection::Inspect => {}
             }
             let observed_address = proof.owner.address();
             let binding = ReceiptBinding {

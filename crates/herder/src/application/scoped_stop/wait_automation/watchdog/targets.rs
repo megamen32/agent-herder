@@ -1,0 +1,106 @@
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Target {
+    pub session_ref: String,
+    pub interval_secs: Option<u64>,
+    pub cooldown_secs: Option<u64>,
+}
+
+pub(super) enum Targets {
+    Auto,
+    Explicit(Vec<Target>),
+}
+
+pub(super) fn parse_targets(raw: &str) -> Option<Targets> {
+    match raw.trim() {
+        "auto" | r#""auto""# => Some(Targets::Auto),
+        _ => serde_json::from_str(raw).ok().map(Targets::Explicit),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Sample<'a> {
+    pub harness: &'a str,
+    pub status: Option<&'a str>,
+    pub held: bool,
+    pub question: bool,
+    pub pending: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Selection {
+    Skip,
+    Defer(u64),
+    Inspect,
+}
+
+pub(super) fn select(auto: bool, sample: Sample<'_>, now: u64, interval: u64) -> Selection {
+    if sample.harness != "chatgpt" || sample.held || sample.question {
+        Selection::Skip
+    } else if auto && !sample.pending && sample.status != Some("running") {
+        Selection::Defer(now.saturating_add(interval))
+    } else {
+        // Reconcile an existing interrupt even if the page has since gone idle.
+        Selection::Inspect
+    }
+}
+
+// Each sorted queue gets its own budget so blocked handoffs cannot starve new work.
+pub(super) fn batch(mut rows: Vec<String>, after: &str) -> Vec<String> {
+    let start = rows.partition_point(|id| id.as_str() <= after);
+    rows.rotate_left(start);
+    rows.truncate(4);
+    rows
+}
+
+#[test]
+fn watchdog_selection() {
+    use Selection::*;
+    for (harness, status, held, question, expected) in [
+        ("chatgpt", Some("running"), false, false, Inspect),
+        ("codex", Some("running"), false, false, Skip),
+        ("chatgpt", Some("idle"), false, false, Defer(30)),
+        ("chatgpt", Some("unknown"), false, false, Defer(30)),
+        ("chatgpt", Some("busy"), false, false, Defer(30)),
+        ("chatgpt", None, false, false, Defer(30)),
+        ("chatgpt", Some("running"), true, false, Skip),
+        ("chatgpt", Some("running"), false, true, Skip),
+    ] {
+        for auto in [true, false] {
+            for pending in [true, false] {
+                let wanted = match expected {
+                    Defer(_) if pending || !auto => Inspect,
+                    other => other,
+                };
+                let sample = Sample {
+                    harness,
+                    status,
+                    held,
+                    question,
+                    pending,
+                };
+                assert_eq!(
+                    select(auto, sample, 10, 20),
+                    wanted,
+                    "{sample:?} auto={auto}"
+                );
+            }
+        }
+    }
+    for raw in ["auto", r#""auto""#] {
+        assert!(matches!(parse_targets(raw), Some(Targets::Auto)));
+    }
+    assert!(matches!(parse_targets("[]"), Some(Targets::Explicit(v)) if v.is_empty()));
+    assert!(parse_targets("[{}]").is_none());
+}
+
+#[test]
+fn watchdog_batch_wraps_past_blocked_rows() {
+    for (cursor, expected) in [("", "abcd"), ("d", "eabc"), ("z", "abcd")] {
+        let rows = "abcde".chars().map(|c| c.to_string()).collect();
+        assert_eq!(batch(rows, cursor).concat(), expected);
+    }
+    assert!(batch(vec![], "").is_empty());
+}
