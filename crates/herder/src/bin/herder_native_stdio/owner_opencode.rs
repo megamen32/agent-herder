@@ -1,7 +1,7 @@
 //! Trusted owner composition for one pinned AHAP subprocess.
 #[path = "owner_human_request.rs"]
 pub(super) mod human_request;
-use super::{
+use super::{owner_enroll::profiles::{delivery_modes, profile},
     owner_launch::Ids,
     owner_policy::OwnerPolicy,
     scoped_profile::{OpenedOwner, OwnerProfile},
@@ -45,7 +45,7 @@ use std::{sync::Arc, time::Duration};
 
 fn zcode_queue_request(request: &catalog::Request) -> Option<SessionQueue> {
     let target = |host_id: &str, harness: &str, session_id: &str| {
-        (harness == "zcode").then(|| QueueTarget {
+        profile(harness).native_queue.then(|| QueueTarget {
             host_id: host_id.to_owned(),
             harness: ZcodeHarness::Zcode,
             session_id: session_id.to_owned(),
@@ -92,7 +92,7 @@ impl herder::application::scoped_stop::registration::BoundedSessionProbe for Reg
         &self,
         native_session_id: &str,
     ) -> Result<herder::domain::adapter::SessionSnapshot, ()> {
-        if self.harness == "zcode"
+        if profile(&self.harness).task_index
             && let Some(store) = self
                 .zcode_store
                 .as_ref()
@@ -288,7 +288,7 @@ impl ApplicationPort for App {
                     )),
                 };
             }
-            if self.harness == "zcode"
+            if profile(&self.harness).task_index
                 && let catalog::Request::Session(catalog::Session::Status { session_ref }) =
                     &request
             {
@@ -314,7 +314,7 @@ impl ApplicationPort for App {
                 ),
                 request => request,
             };
-            if self.harness == "zcode"
+            if profile(&self.harness).task_index
                 && let catalog::Request::Sessions(catalog::Sessions::Inventory {
                     node_ref,
                     instance_ref,
@@ -338,7 +338,7 @@ impl ApplicationPort for App {
                     *updated_since_ms,
                 ));
             }
-            if self.harness == "claude"
+            if profile(&self.harness).web_inventory
                 && matches!(
                     &request,
                     catalog::Request::Sessions(catalog::Sessions::List { .. })
@@ -351,7 +351,7 @@ impl ApplicationPort for App {
                     ),
                 });
             }
-            if self.harness == "claude"
+            if profile(&self.harness).web_inventory
                 && let Some(result) =
                     super::owner_claude::inventory(identity, &self.policy, &self.adapter, &request)
             {
@@ -736,7 +736,8 @@ pub(super) fn open_adapter(
         env.push(("AHAP_OPENCODE_BASE_URL".into(), endpoint));
     }
     env.extend(owner.ahap_env.clone());
-    if harness == "opencode"
+    let local = profile(&harness);
+    if local.http_binding
         && !env.iter().any(|(name, _)| name == "AHAP_OPENCODE_PASSWORD")
         && let Some(password) = std::env::var_os("AHAP_OPENCODE_PASSWORD")
     {
@@ -758,9 +759,9 @@ pub(super) fn open_adapter(
         // (inventory, pinned-page lookup, account verification). The outer
         // deadline must not kill a healthy inner call after only 20 seconds.
         // Expiry still poisons the runner and never retries a mutation.
-        timeout: if matches!(harness.as_str(), "chatgpt" | "deepseek" | "zai") {
+        timeout: if local.browser {
             herder::adapters::browser::BROWSER_RPC_TIMEOUT
-        } else if harness == "claude" {
+        } else if local.web_inventory {
             // The SDK waits 30s for the queued user echo. Let it return its
             // receipt timeout while the native turn continues to a terminal reply.
             Duration::from_secs(40)
@@ -772,7 +773,7 @@ pub(super) fn open_adapter(
     // three seconds for core/compat startup after bounded owner handshakes.
     let client = AhapClient::open_bounded_startup(
         config,
-        matches!(harness.as_str(), "chatgpt" | "deepseek" | "zai"),
+        local.browser,
         Duration::from_secs(7),
     )
     .map_err(|error| -> Box<dyn std::error::Error> {
@@ -780,36 +781,8 @@ pub(super) fn open_adapter(
             format!("AHAP {harness} startup failed: {error:?}"),
         ))
     })?;
-    let delivery_mode = if harness == "opencode"
-        && client
-            .capabilities()
-            .get("nativeProtocol")
-            .and_then(serde_json::Value::as_str)
-            != Some("v2")
-    {
-        SendMode::Start
-    } else {
-        SendMode::Queue
-    };
-    // Fresh v2 sessions need their first input admitted before a turn starts.
-    // Continuations still use Queue. Older pinned runners retain their
-    // declared compatibility route until the paired adapter update is installed.
-    let initial_delivery_mode = if harness == "opencode"
-        && client
-            .capabilities()
-            .get("nativeProtocol")
-            .and_then(serde_json::Value::as_str)
-            == Some("v2")
-        && client
-            .capabilities()
-            .get("nativeStartAdmission")
-            .and_then(serde_json::Value::as_str)
-            == Some("steer-before-turn-v1")
-    {
-        SendMode::Start
-    } else {
-        delivery_mode
-    };
+    let (delivery_mode, initial_delivery_mode) =
+        delivery_modes(local.http_binding, client.capabilities());
     let adapter = Arc::new(
         AhapOpenCode::new_with_policy(
             Arc::new(client),
@@ -848,7 +821,8 @@ pub fn build_with_registry(
         }
     };
     let native_queue = super::owner_zcode::NativeQueue::from_profile(&opened.owner, &instance);
-    let zcode_store = (harness == "zcode")
+    let local = profile(&harness);
+    let zcode_store = local.task_index
         .then(|| super::owner_zcode::Store::new(opened.owner.code_home.clone(), instance.clone()));
     let registration_probe = RegistrationProbe {
         adapter: adapter.clone(),
@@ -907,9 +881,9 @@ pub fn build_with_registry(
     )
     .map_err(|_| "invalid create policy")?
     .with_named_cwd(opened.owner.restrict_cwd.then(|| opened.owner.cwd.clone()));
-    let create = Arc::new(match harness.as_str() {
-        "codex" => create.with_codex_owner(policy.principal.0.clone(), opened.owner.restrict_cwd),
-        "opencode" => {
+    let create = Arc::new(match local {
+        p if p.thread_binding => create.with_codex_owner(policy.principal.0.clone(), opened.owner.restrict_cwd),
+        p if p.http_binding => {
             create.with_opencode_owner(policy.principal.0.clone(), opened.owner.restrict_cwd)
         }
         _ => create,

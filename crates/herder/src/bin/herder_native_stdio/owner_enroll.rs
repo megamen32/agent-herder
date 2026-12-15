@@ -117,6 +117,37 @@ pub mod profiles {
         }
     }
 
+    use herder::domain::adapter::SendMode;
+
+    pub(crate) fn delivery_modes(http_binding: bool, caps: &serde_json::Value) -> (SendMode, SendMode) {
+        use SendMode::{Queue, Start};
+        if !http_binding {
+            (Queue, Queue)
+        } else if caps["nativeProtocol"] != "v2" {
+            (Start, Start)
+        } else if caps["nativeStartAdmission"] == "steer-before-turn-v1" {
+            (Queue, Start)
+        } else {
+            (Queue, Queue)
+        }
+    }
+
+    #[test]
+    fn admission_is_negotiated_for_the_bound_transport() {
+        use herder::domain::adapter::SendMode::{Queue, Start};
+        use serde_json::json;
+        let v2 = json!({"nativeProtocol":"v2","nativeStartAdmission":"steer-before-turn-v1"});
+        for (bound, caps, expected) in [
+            (false, json!({}), (Queue, Queue)),
+            (false, v2.clone(), (Queue, Queue)),
+            (true, json!({}), (Start, Start)),
+            (true, json!({"nativeProtocol":"v2"}), (Queue, Queue)),
+            (true, v2, (Queue, Start)),
+        ] {
+            assert_eq!(delivery_modes(bound, &caps), expected);
+        }
+    }
+
     #[test]
     fn adapter_contracts() {
         for (name, browser, enroll, jobs, reference) in [
