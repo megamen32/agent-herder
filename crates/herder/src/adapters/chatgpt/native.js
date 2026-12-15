@@ -202,6 +202,18 @@ async function chatGptNative(operation, request) {
     if (!Array.isArray(data?.items)) fail('invalid');
     return data;
   };
+  const firstInventory = async read => {
+    if (request.recovery) return read();
+    try {
+      if (!request.gateDenied) return await read();
+    } catch (error) {
+      if (['account', 'origin', 'identity', 'preflight'].includes(error.message)) throw error;
+      request.baselineWarning = {status:error.status, retryAfter:error.retryAfter};
+    }
+    request.baselineWarning = {...request.baselineWarning, warning:'chatgpt_baseline_unavailable'};
+    console.warn('ChatGPT: conversation inventory unavailable; verifying first send by text and time.');
+    return null;
+  };
   // The plural endpoint supplies the current branch in display order. The
   // legacy mapping can contain siblings and private tool/analysis branches.
   function* newestFirst(data, limit = 1024) {
@@ -346,11 +358,11 @@ async function chatGptNative(operation, request) {
       const observed = await loadSession();
       return observed?.account?.id === account && (!userioBound || observed.user?.id === user);
     };
-    const value = await operation(request, {get, list, activity, conversation, fullConversation, newestFirst, messageText, sameAccount,
+    const value = await operation(request, {get, list, firstInventory, activity, conversation, fullConversation, newestFirst, messageText, sameAccount,
       validId, validName, validMime, publicMessage, readFailedBoundary, filesOf, fail, exact, surface, visible});
     if (limited) return limited;
     if (page && !unchanged()) fail('account');
-    return {origin, scope, value, ...(network && {network:true})};
+    return {origin, scope, value, ...(network && {network:true}), ...request.baselineWarning};
   } catch (error) {
     if (limited) return limited;
     if (!(error instanceof ReadFailure)) throw error;

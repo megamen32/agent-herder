@@ -1,4 +1,4 @@
-// node --test native.test.mjs (PLAYWRIGHT_MODULE may name playwright-core/index.mjs).
+import {baselineCases} from './first-baseline.test.mjs';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
@@ -61,8 +61,8 @@ async function fixture(t, id = null) {
   return {page, call, guardInput};
 }
 
-// Hold the first picker wait as an explicit ordering barrier. Remaining
-// hydration attempts advance as microtasks, without a ten-second sleep.
+baselineCases(fixture);
+// Block the first picker wait; advance subsequent attempts as microtasks.
 async function holdPickerWait(page) {
   await page.evaluate(() => {
     const original = window.setTimeout.bind(window);
@@ -196,9 +196,9 @@ test('a newly published conversation confirms its own native user ID', async t =
   await page.evaluate(() => {
     document.querySelector('form').addEventListener('submit', () => {
       chats.fresh = {conversation_id: 'fresh', messages: [
-        {id: 'new-user', author: {role: 'user'}, content: {parts: ['same prompt']}, create_time: 2},
+        {id: 'new-user', author: {role: 'user'}, content: {parts: ['same prompt']}, create_time: Date.now()/1000},
       ]};
-      inventory.push({id: 'fresh', create_time: 2, update_time: 2});
+      inventory.push({id: 'fresh', create_time: Date.now()/1000, update_time: Date.now()/1000});
       history.replaceState({}, '', '/c/fresh');
     });
   });
@@ -207,7 +207,7 @@ test('a newly published conversation confirms its own native user ID', async t =
   assert.equal(await page.evaluate(() => clicks), 1);
 });
 
-test('a visible new route confirms the first receipt after the navigation witness is lost', async t => {
+test('a visible new route alone cannot confirm a receipt after the navigation witness is lost', async t => {
   const {page, call} = await fixture(t);
   const ticket = 'attempt-route-readback';
   const before = (await call('baseline', {ticket})).value;
@@ -217,14 +217,13 @@ test('a visible new route confirms the first receipt after the navigation witnes
   assert.deepEqual((await call('receipt', {before, ticket})).value, {id: null, messageId: null});
   await page.evaluate(() => {
     chats.fresh = {conversation_id: 'fresh', messages: [
-      {id: 'new-user', author: {role: 'user'}, content: {parts: ['same prompt']}},
+      {id: 'new-user', author: {role: 'user'}, content: {parts: ['same prompt']}, create_time: Date.now()/1000},
     ]};
-    inventory.push({id: 'fresh', create_time: 2, update_time: 2});
+    inventory.push({id: 'fresh', create_time: Date.now()/1000, update_time: Date.now()/1000});
     history.replaceState({}, '', '/c/fresh');
     globalThis[Symbol.for('agent-herder.chatgpt.submission')].route = null;
   });
-  assert.deepEqual((await call('receipt', {before, ticket})).value,
-    {id: 'fresh', messageId: 'new-user'});
+  assert.equal((await call('receipt', {before, ticket})).error, 'preflight');
 });
 
 test('the optimistic local route after Send neither interrupts nor fails the first receipt', async t => {
@@ -241,9 +240,9 @@ test('the optimistic local route after Send neither interrupts nor fails the fir
   assert.deepEqual((await call('receipt', {before, ticket})).value, {id: null, messageId: null});
   await page.evaluate(() => {
     chats.fresh = {conversation_id: 'fresh', messages: [
-      {id: 'new-user', author: {role: 'user'}, content: {parts: ['same prompt']}, create_time: 2},
+      {id: 'new-user', author: {role: 'user'}, content: {parts: ['same prompt']}, create_time: Date.now()/1000},
     ]};
-    inventory.push({id: 'fresh', create_time: 2, update_time: 2});
+    inventory.push({id: 'fresh', create_time: Date.now()/1000, update_time: Date.now()/1000});
     history.replaceState({}, '', '/c/fresh');
   });
   assert.deepEqual((await call('witness', {ticket})).value, {route: 'fresh'});
@@ -675,11 +674,11 @@ async function remoteUploadFixture(t, clearPicker = false) {
     form.addEventListener('submit', () => {
       chats.fresh = {conversation_id: 'fresh', messages: [
         {id: 'attachment-user', author: {role: 'user'}, content: {parts: ['']},
-          metadata: {attachments: uploads}, create_time: 2},
+          metadata: {attachments: uploads}, create_time: Date.now()/1000},
         {id: 'attachment-answer', author: {role: 'assistant'}, content: {parts: [quote]},
           status: 'finished_successfully', end_turn: true, create_time: 3},
       ]};
-      inventory.push({id: 'fresh', create_time: 2, update_time: 3});
+      inventory.push({id: 'fresh', create_time: Date.now()/1000, update_time: Date.now()/1000});
       history.replaceState({}, '', '/c/fresh');
     });
   }, {clearPicker, quote: uploadQuote});

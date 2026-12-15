@@ -43,7 +43,7 @@ const firstSendReceiptFresh = ({conversationCreated, messageCreated, clickedMs, 
   return Number.isFinite(messageCreated) && Number.isFinite(clickedMs) &&
     [conversationMs, messageCreated * 1000].every(time => Number.isFinite(time) && Math.abs(time - clickedMs) <= allowanceMs);
 };
-return Object.assign(async function useChatGptComposer(request, {list, activity, conversation, newestFirst, messageText, readFailedBoundary, filesOf, validId, exact, surface, visible, sameAccount, fail}) {
+return Object.assign(async function useChatGptComposer(request, {list, firstInventory, activity, conversation, newestFirst, messageText, readFailedBoundary, filesOf, validId, exact, surface, visible, sameAccount, fail}) {
   const {id, text} = request;
   const witnessKey = Symbol.for('agent-herder.chatgpt.submission');
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -222,10 +222,10 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     return users.reverse();
   };
   const inventory = async () => {
-    const {items, total} = await list(0, 100);
+    const {items} = await list(0, 100);
     const rows = new Map(items.map(row => [row?.id, row]));
     if (items.length > 100 || rows.size !== items.length || [...rows.keys()].some(key => !validId(key))) fail('invalid');
-    return {rows, complete: Number.isSafeInteger(total) ? total === items.length : items.length < 100};
+    return rows;
   };
   const unsettled = (target, editor) => {
     const previous = globalThis[witnessKey];
@@ -284,12 +284,8 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   }
   if (request.op === 'open' || request.op === 'baseline') {
     const target = request.op === 'open' ? null : id;
-    // A background-created target may still be hydrating its composer.
     for (let i = 0; i < 120 && exact(target) && waitForComposer(target === null, surface()); ++i) await pause(100);
     const {editor, form} = controls(target);
-    // Opening navigates a Herder tab and sends nothing. The site keeps a home
-    // text draft across navigation, so leftover text must not block it;
-    // pending attachments would be lost and still do.
     if (request.op === 'open') {
       if (!editor || !clean(form) || unsettled(target, editor)) fail('preflight');
       location.assign('/c/' + encodeURIComponent(id));
@@ -303,13 +299,13 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     if (!await ensureChatMode(target === null)) fail('preflight', 'mode_unavailable');
     if (recovery && !await recoveryMatches()) fail('preflight', 'recovery_changed');
     const users = id === null ? [] : await userTail(id);
-    const before = id === null ? await inventory() : null;
+    const before = id === null ? await firstInventory(inventory) : null;
     if (controls(id).editor !== editor || !empty(editor) || !clean(form) || unsettled(id, editor) ||
         (id === null && !globalThis.navigation)) fail('preflight', 'context_changed');
     globalThis[witnessKey]?.navigation?.abort();
     globalThis[witnessKey]?.listeners?.abort();
     globalThis[witnessKey] = {ticket: request.ticket, editor, target: id, scope: request.scope,
-      known: before && new Set(before.rows.keys()), complete: before?.complete, route: null};
+      known: new Set(before?.keys()), degraded: id === null && !before, route: null};
     return users.map(user => user.id);
   }
   const witness = globalThis[witnessKey];
@@ -545,7 +541,7 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     const route = firstSendWitnessRoute({ticketMatches: witness?.ticket === request.ticket,
       scopeMatches: witness?.scope === request.scope, targetMatches: witness?.target === id, target: id,
       clicked: witness?.clicked, interrupted: witness?.interrupted, route: candidate, knownRoute: witness?.known?.has(candidate),
-      locationMatches: location.pathname === '/c/' + candidate, complete: witness?.complete}); // Receipt proves freshness.
+      locationMatches: location.pathname === '/c/' + candidate});
     if (route === null) return null;
     witness.route = route;
     return {route};
@@ -578,10 +574,13 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     if (anchor !== undefined && position === -1) fail('preflight');
     const after = users.slice(position + 1);
     if (after.length > 1 || after.some(m => before.includes(m.id) || !m.matches)) fail('preflight');
-    if (id === null && after.length) {
+    if (id === null && after.length && witness.degraded) {
+      const age = Math.abs(after[0].created * 1000 - witness.clicked);
+      if (!Number.isFinite(after[0].created) || !(age <= 180_000)) fail('preflight');
+    } else if (id === null && after.length) {
       const now = await inventory();
       if (!bound()) fail('preflight');
-      const row = now.rows.get(target);
+      const row = now.get(target);
       if (!row) return {id: target, messageId: null}; // History can arrive ahead of the new inventory entry.
       if (row.is_archived || row.is_temporary_chat) fail('preflight');
       if (!firstSendReceiptFresh({conversationCreated: row.create_time, messageCreated: after[0].created,

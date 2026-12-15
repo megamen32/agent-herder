@@ -27,7 +27,7 @@ test('fresh baseline uses only prior evidence, even when the new prompt matches'
     const run = runInNewContext(source + '\nuseChatGptComposer', {document, navigation: {}, setTimeout: f => f()});
     const result = run({op: 'baseline', scope: 'one', id: null, text: 'new', priorHomes, clearBefore}, {
       exact: () => true, surface: () => ({editor, buttons: []}), sameAccount: async () => true,
-      visible: () => true, list: async () => ({items: []}), fail: (_, reason) => { throw Error(reason); }});
+      visible: () => true, firstInventory: read => read(), list: async () => ({items: []}), fail: (_, reason) => { throw Error(reason); }});
     if (allowed) assert.equal((await result).length, 0);
     else await assert.rejects(result, new RegExp(reason));
     assert.equal(editor.value, allowed ? '' : value);
@@ -94,7 +94,7 @@ test('baseline switches a work-mode home composer to chat', async () => {
   const run = runInNewContext(source + '\nuseChatGptComposer', {document, navigation: {}, setTimeout: f => f()});
   await run({op: 'baseline', scope: 'one', id: null, text: 'hello'}, {
     exact: () => true, surface: () => ({editor, buttons: []}), sameAccount: async () => true,
-    visible: () => true, list: async () => ({items: []}), fail: (_, reason) => { throw Error(reason); }});
+    visible: () => true, firstInventory: read => read(), list: async () => ({items: []}), fail: (_, reason) => { throw Error(reason); }});
   assert.equal(work, false);
 });
 test('Chrome paragraphs preserve blank lines and code indentation without flattening rich drafts', () => {
@@ -131,7 +131,7 @@ test('multiline fill inserts HTML and verifies the draft', async () => {
     execCommand(command, _, value) { call = [command, value]; editor.innerText = text; editor.textContent = text; listener(); }};
   const run = runInNewContext(source + '\nuseChatGptComposer', {document, navigation: {}, AbortController, setTimeout: f => f()});
   const api = {exact: () => true, surface: () => ({editor, buttons: [button]}), sameAccount: async () => true,
-    visible: () => true, list: async () => ({items: []}), fail: (_, reason) => { throw Error(reason); }};
+    visible: () => true, firstInventory: read => read(), list: async () => ({items: []}), fail: (_, reason) => { throw Error(reason); }};
   const request = {scope: 'one', id: null, text, ticket: 'ticket'};
   await run({...request, op: 'baseline'}, api);
   assert.equal(await run({...request, op: 'fill'}, api), true);
