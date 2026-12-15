@@ -4,6 +4,7 @@ use super::super::throttle;
 use super::*;
 use ChatGptReadError::InvalidResponse;
 use std::fs::File;
+mod attachments;
 
 pub(super) enum Admission {
     Native(Option<File>),
@@ -146,7 +147,10 @@ const DOM: &str = r#"(request,{surface}) => {
   const r = one(document,'main [data-response-body]');
   const a = one(r,'[data-dil-response][data-dil-message-id]');
   const passage = one(p,'[data-user-message-bubble] [data-thread-reading-passage]');
-  const snapshot = JSON.stringify({scope:w.scope,ticket:w.ticket,target:w.target,clicked:w.clicked,
+  const shown = [...(p?.querySelectorAll('[data-file-id],[data-attachment-id],[data-file-name],[data-filename]') ?? [])]
+    .filter(el=>!el.parentElement?.closest('[data-file-id],[data-attachment-id],[data-file-name],[data-filename]'))
+    .map(({dataset:d})=>({id:d.fileId??d.attachmentId,name:d.fileName??d.filename,mime_type:d.mimeType,size:Number(d.fileSize)}));
+  const snapshot = JSON.stringify({scope:w.scope,ticket:w.ticket,target:w.target,clicked:w.clicked,wanted:w.expected,shown,
     route:w.route,locals:w.locals,known:w.known?.has(w.route),expected:w.expected?.length,
     interrupted:w.interrupted,outsideSend:w.outsideSend,renderedId:w.renderedId,href:location.href,
     user:p?.dataset.acceptedPromptId,search:p?.dataset.chatgptSearchMessageIds,text:passage?.innerText,
@@ -184,6 +188,7 @@ fn candidate(s: &Value, scope: &str, ticket: &str, text: &str) -> Option<(String
         && s["ticket"] == ticket
         && s["clicked"].as_u64()? > 0
         && s.get("target")?.is_null()
+        && attachments::matches(s)
         && if text.is_empty() {
             s["expected"].as_u64()? > 0 && (s["text"].is_null() || s["text"] == "")
         } else {
@@ -205,6 +210,10 @@ fn visible_candidate_is_not_the_navigation_witness() {
     attachment["text"] = Value::Null;
     assert!(candidate(&attachment, "a", "t", "").is_none());
     attachment["expected"] = json!(1);
+    attachment["wanted"] = json!([{"id":"file-a"}]);
+    attachment["shown"] = json!([{"id":"file-b"}]);
+    assert!(candidate(&attachment, "a", "t", "").is_none());
+    attachment["shown"] = attachment["wanted"].clone();
     assert!(candidate(&attachment, "a", "t", "").is_some());
     assert!(candidate(&attachment, "a", "other", "").is_none());
 }
