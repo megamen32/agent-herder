@@ -297,12 +297,10 @@ impl BoundedNativeHandoff for Native {
                 reason: "lost fixture ACK".into(),
             });
         }
-        Ok(Admission {
-            receipt: NativeReceipt {
-                target: plan.target,
-                native_id: format!("fixture-{}", key.0),
-            },
-        })
+        Ok(Admission::from(NativeReceipt {
+            target: plan.target,
+            native_id: format!("fixture-{}", key.0),
+        }))
     }
 }
 struct Owner {

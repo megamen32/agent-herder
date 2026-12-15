@@ -161,6 +161,7 @@ impl BoundedNativeHandoff for NativeFixture {
     ) -> Result<Admission, SubmitError> {
         self.turns.fetch_add(1, Ordering::SeqCst);
         Ok(Admission {
+            warning: None,
             receipt: NativeReceipt {
                 target: plan.target,
                 native_id: "fixture-turn-c".into(),

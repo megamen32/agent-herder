@@ -381,12 +381,10 @@ impl CodexControl {
                 receipt: None,
                 reason: "Codex continuation omitted distinct turn id".into(),
             })?;
-        Ok(Admission {
-            receipt: NativeReceipt {
-                target: address.clone(),
-                native_id: turn.into(),
-            },
-        })
+        Ok(Admission::from(NativeReceipt {
+            target: address.clone(),
+            native_id: turn.into(),
+        }))
     }
 }
 

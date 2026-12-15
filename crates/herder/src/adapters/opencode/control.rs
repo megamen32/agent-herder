@@ -221,7 +221,7 @@ impl NativeSessionControl for OpenCodeSessionControl {
             ));
         }
 
-        Ok(Admission { receipt })
+        Ok(Admission::from(receipt))
     }
 }
 

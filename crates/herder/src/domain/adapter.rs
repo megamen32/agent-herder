@@ -263,18 +263,10 @@ pub fn decide_send(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestKey(pub String);
 
-/// A native receipt identifies the exact admission for subsequent readback.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NativeReceipt {
-    pub target: SessionAddress,
-    pub native_id: String,
-}
-
-/// Admission is not proof that the message is present in the native turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Admission {
-    pub receipt: NativeReceipt,
-}
+#[path = "adapter_admission.rs"]
+mod admission;
+pub use admission::{Admission, NativeReceipt};
+pub(crate) use admission::foreign_draft_warning;
 
 /// Reviewed browser failure context. It describes where observation stopped,
 /// never whether a native submission may be repeated.

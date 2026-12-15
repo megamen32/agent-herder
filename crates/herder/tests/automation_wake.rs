@@ -241,12 +241,10 @@ impl BoundedNativeHandoff for Native {
     ) -> Result<Admission, SubmitError> {
         assert_eq!(plan.target, self.parent);
         self.submits.fetch_add(1, Ordering::SeqCst);
-        Ok(Admission {
-            receipt: NativeReceipt {
-                target: plan.target,
-                native_id: "wake-native-receipt".into(),
-            },
-        })
+        Ok(Admission::from(NativeReceipt {
+            target: plan.target,
+            native_id: "wake-native-receipt".into(),
+        }))
     }
 }
 struct Terminal {
