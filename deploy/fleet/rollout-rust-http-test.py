@@ -132,7 +132,7 @@ class ApplyPromotion(unittest.TestCase):
             old, new = "a" * 40, "b" * 40
             release = root / new
             state = {key: root / key for key in ("config", "current", "dropin")}
-            original = json.dumps({"sourceSha": old}).encode()
+            original = json.dumps({"sourceSha": old, "port": 19999}).encode()
             state["config"].write_bytes(original)
             state["dropin"].write_bytes(b"previous service configuration")
             state["current"].symlink_to(root / old)
@@ -148,6 +148,8 @@ class ApplyPromotion(unittest.TestCase):
                 return Mock(returncode=0)
             def quiesce(unit, **kwargs):
                 quiesce_calls[0] += 1
+                if quiesce_calls[0] == 2:
+                    self.assertEqual(kwargs["ports"], (19999,))
                 events.append("quiesced")
             with (patch.object(rollout, "paths", return_value=state),
                   patch.object(rollout, "candidate", return_value=(release, {"binary_sha256": "fixture"})),

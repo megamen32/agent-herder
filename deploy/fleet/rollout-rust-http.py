@@ -23,9 +23,8 @@ sys.path.insert(0, str(ROOT / "deploy/fleet"))
 import fcntl
 import main_guard
 import http_process_pair as pair
-from http_quiescence import (confirm_stopped, release_state, require_unchanged,
-                             rollback_quiescence_action, unit_may_be_stopped)
 CHECK = runpy.run_path(str(Path(__file__).with_name("check-rust-http.py")))
+release_state, require_unchanged = CHECK["release_state"], CHECK["require_unchanged"]
 
 DEFAULT_PUBLIC_ORIGIN = "https://agent.bezrabotnyi.com"
 DEFAULT_OWNER_PROFILES = [
@@ -187,6 +186,12 @@ def verify_process_selection(manifest: dict, release: Path, generation: tuple[in
     return CHECK["check_process_runtime"](manifest, release)
 
 
+def unit_may_be_stopped(status: dict[str, str], cgroup_v2: bool) -> bool:
+    idle = status.get("MainPID") == "0" and status.get("ActiveState") in ("inactive", "failed")
+    return (cgroup_v2 and status.get("LoadState") == "loaded" and status.get("TriggeredBy") == ""
+            and (bool(status.get("ControlGroup")) or idle))
+
+
 def unit_status(unit: str) -> dict[str, str]:
     result = subprocess.run(
         ["systemctl", "--user", "show", unit, "-p", "LoadState", "-p", "ActiveState",
@@ -196,9 +201,19 @@ def unit_status(unit: str) -> dict[str, str]:
     return dict(line.split("=", 1) for line in result.stdout.splitlines())
 
 
+def unit_is_stopped(status: dict[str, str], cgroup_v2: bool, timeout_proof: bool = False) -> bool:
+    timed_out = (status.get("ActiveState"), status.get("Result")) == ("failed", "timeout")
+    return (unit_may_be_stopped(status, cgroup_v2) and status.get("MainPID") == "0"
+            and (status.get("ActiveState") == "inactive" or (timed_out and timeout_proof)))
+
+
 def confirm_unit_stopped(unit: str, previous_group: str, cgroup_root: Path = Path("/sys/fs/cgroup"), *,
                          ports: tuple[int, ...] = ()) -> None:
-    confirm_stopped(unit_status(unit), previous_group, cgroup_root, ports)
+    after = unit_status(unit)
+    groups = {previous_group, after.get("ControlGroup", "")} - {""}
+    if not unit_is_stopped(after, (cgroup_root / "cgroup.controllers").is_file(), bool(groups and ports)):
+        raise ValueError("unit_not_stoppable")
+    CHECK["confirm_quiescence"](groups, cgroup_root, ports)
 
 
 def quiesce_unit(unit: str, cgroup_root: Path = Path("/sys/fs/cgroup"), *,
@@ -218,6 +233,14 @@ def quiesce_unit(unit: str, cgroup_root: Path = Path("/sys/fs/cgroup"), *,
         if on_stop is not None:
             raise
     confirm_unit_stopped(unit, group, cgroup_root, ports=ports)
+
+
+def rollback_quiescence_action(quiesced: bool, stop_attempted: bool, candidate_started: bool) -> str:
+    if candidate_started:
+        return "stop_candidate"
+    if quiesced:
+        return "restore"
+    return "confirm_previous_stop" if stop_attempted else "unchanged"
 
 
 def canonical_origin(value: str) -> str:
@@ -631,7 +654,7 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
             raise RuntimeError("rust_rollback_state_changed")
         if recovery == "stop_candidate":
             require_unchanged(state, (config, command, str(release)))
-            quiesce_unit(args.unit, ports=ports)
+            quiesce_unit(args.unit, ports=(old_port,))
         else:
             if recovery == "confirm_previous_stop":
                 require_unchanged(state, previous)

@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import os
+import socket
 import stat
 import sys
 
@@ -198,6 +199,45 @@ def check_candidate(release: Path) -> dict[str, object]:
         raise ValueError("invalid candidate source SHA")
     check_process_runtime(manifest, release)
     return manifest
+
+
+def confirm_quiescence(groups: set[str], cgroup_root: Path, ports: tuple[int, ...]) -> None:
+    for name in groups:
+        path = cgroup_root / name.lstrip("/") / "cgroup.events"
+        try:
+            events = path.read_text().splitlines()
+        except FileNotFoundError:
+            # A removed cgroup cannot contain descendants.
+            if path.parent.exists():
+                raise ValueError("unit_not_stoppable")
+        else:
+            if "populated 0" not in events:
+                raise ValueError("unit_not_stoppable")
+    for port in set(ports):
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("unit_port_invalid")
+        # Match the loopback listener. TIME_WAIT alone must not block a restart.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(("127.0.0.1", port))
+                probe.listen(1)
+            except OSError as error:
+                raise ValueError("unit_port_unavailable") from error
+
+
+def release_state(paths: dict[str, Path]) -> tuple[bytes, bytes | None, str | None]:
+    link = paths["current"]
+    if not link.is_symlink() and link.exists():
+        raise ValueError("rust_current_link_invalid")
+    dropin = paths["dropin"]
+    return (paths["config"].read_bytes(), dropin.read_bytes() if dropin.exists() else None,
+            os.readlink(link) if link.is_symlink() else None)
+
+
+def require_unchanged(paths, expected) -> None:
+    if release_state(paths) != expected:
+        raise RuntimeError("current_release_changed")
 
 
 def main() -> int:

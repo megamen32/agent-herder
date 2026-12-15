@@ -134,16 +134,28 @@ impl Drain {
             .name("http-stop".into())
             .spawn(move || {
                 let mut phase = "http";
+                let mut warning = Some((pending, metrics));
                 loop {
-                    match rx.recv_timeout(remaining(started.elapsed()).1) {
+                    let left = remaining(started.elapsed()).1;
+                    let wait = if warning.is_some() {
+                        left.saturating_sub(Duration::from_secs(1))
+                    } else {
+                        left
+                    };
+                    match rx.recv_timeout(wait) {
                         Ok(next) => phase = next,
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            pending.report(
-                                &format!("hard deadline; forcing exit during {phase}"),
-                                metrics.num_alive_tasks(),
-                            );
-                            std::process::exit(0);
+                            let Some((pending, metrics)) = warning.take() else {
+                                std::process::exit(0);
+                            };
+                            // The deadline must not wait for a full stderr pipe.
+                            let _ = std::thread::Builder::new().spawn(move || {
+                                pending.report(
+                                    &format!("hard deadline approaching during {phase}"),
+                                    metrics.num_alive_tasks(),
+                                );
+                            });
                         }
                     }
                 }
