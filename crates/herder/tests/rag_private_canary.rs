@@ -9,10 +9,12 @@ async fn real_client_reads_synthetic_canary_over_private_gateway() {
     if std::env::var("HERDER_QDRANT_CANARY").as_deref() != Ok("1") {
         return;
     }
+    let url = reqwest::Url::parse(&std::env::var("AGENT_HERDER_QDRANT_URL").unwrap()).unwrap();
+    assert_eq!(url.scheme(), "https");
     assert!(
-        std::env::var("AGENT_HERDER_QDRANT_URL")
-            .unwrap()
-            .starts_with("https://")
+        url.host_str()
+            .and_then(|host| host.parse::<std::net::IpAddr>().ok())
+            .is_some_and(|ip| !ip.is_loopback())
     );
     let ca = std::fs::read(std::env::var_os("AGENT_HERDER_QDRANT_CA_FILE").unwrap()).unwrap();
     let probe = reqwest::Client::builder()
