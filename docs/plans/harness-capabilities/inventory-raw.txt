@@ -1,0 +1,156 @@
+src/application/interface_quota.rs:151:            && (self.kind != "codex" || v["allowed"] == false)
+src/application/launcher_cold.rs:51:        Scan::Zcode => s.provider == "zcode" && row.status != "running",
+src/application/launcher_cold.rs:53:            s.provider == "opencode"
+src/application/launcher_cold.rs:60:            s.provider == "codex"
+src/application/launcher_cold.rs:182:                && provider == "codex"
+src/application/launcher_cold.rs:315:        if !a.busy_writer || b.source.provider != "codex" {
+src/application/launcher_cold.rs:325:        && (b.source.provider != "codex"
+src/application/launcher_read.rs:31:            "zcode" => ListRead::Snapshot,
+src/application/launcher_read.rs:32:            "codex" => ListRead::SnapshotOrNative,
+src/application/launcher_read.rs:35:    } else if provider == "codex" {
+src/application/launcher_read.rs:42:        direct_first: browser || !quick || provider == "zcode" || provider == "minimax-code",
+src/application/launcher_read.rs:43:        models: !browser && (!quick || provider != "codex"),
+src/application/launcher_read.rs:163:    if browser || (quick && provider == "minimax-code") {
+src/application/launcher_read.rs:166:    if quick && provider != "zcode" {
+src/application/launcher_read.rs:179:            (provider == "codex")
+src/application/launcher_read.rs:229:                if !messages.is_empty() || matches!(provider, "opencode" | "chatgpt" | "zai") =>
+src/application/launcher_read.rs:231:                let browser = matches!(provider, "chatgpt" | "zai");
+src/application/launcher_read.rs:236:                    } else if provider == "hermes" {
+src/application/launcher_read.rs:241:                    complete: provider == "opencode" && messages.is_empty(),
+src/application/scoped_stop/mcp_create.rs:379:            let opencode_owner = matches!(owner, Some((_, _, "opencode")));
+src/application/launcher_registry.rs:230:            !matches!(h, "codex" | "zcode")
+src/workflows.rs:502:        .map(|harness| harness.eq_ignore_ascii_case("codex"))
+src/workflows.rs:4669:                let is_codex = host.reader.harness() != "opencode";
+src/workflows.rs:5608:        let local_opencode = remote_instance.is_none() && host.reader.harness() == "opencode";
+src/application/launcher_settings.rs:325:            fallback_for_quota: harness != "codex" && fallback,
+src/application/launcher_settings.rs:381:        if harness == "codex" && fallback == Some(true) {
+src/application/launcher_settings.rs:415:        if harness == "codex" && fallback == Some(true) {
+src/application/model_quotas.rs:38:    if provider == "minimax"
+src/application/model_quotas.rs:64:        "codex" => {
+src/application/model_quotas.rs:111:        "minimax" => {
+src/application/model_quotas.rs:158:        if limited || provider != "codex" {
+src/application/model_quotas.rs:164:            .find(|w| provider != "codex" || w["window"] == "primary_window")
+src/application/model_quotas.rs:312:        "minimax" => (
+src/application/model_quotas.rs:316:        "codex" => (
+src/application/launcher_quota.rs:82:    r.harness == "opencode"
+src/application/launcher_quota.rs:132:        || !matches!(r.harness, "opencode" | "codex" | "zcode")
+src/application/launcher_quota.rs:141:        Kind::Codex429 => r.harness == "codex" && r.wait,
+src/application/launcher_quota.rs:143:            r.harness == "opencode"
+src/application/launcher_quota.rs:148:            r.harness == "opencode"
+src/application/launcher_quota.rs:249:        if r.harness == "codex" || !r.fallback && matches!(mode, Mode::Wait | Mode::Fallback) {
+src/application/launcher_admission.rs:52:        if harness == "zcode" {
+src/application/launcher_admission.rs:181:                    && (s.harness != "opencode" || s.question != Question::Clear))
+src/application/launcher_admission.rs:188:                    || !matches!(s.harness, "codex" | "zcode")
+src/application/launcher_admission.rs:197:                || (s.harness == "opencode" && s.notice_attempt && s.personal == Some(false))
+src/application/launcher_models.rs:213:    resolution.harness == "opencode"
+src/application/launcher_models.rs:265:    if (operator || unavailable) && s.harness != "opencode" {
+src/application/launcher_models.rs:275:    if s.harness == "codex" {
+src/application/launcher_models.rs:278:    if !matches!(s.harness, "opencode" | "zcode")
+src/application/launcher_turn.rs:30:            s.harness == "codex"
+src/application/claude_web_parent.rs:144:        && peer.harness == "claude"
+src/application/completion.rs:179:        || (parent_harness == "openchamber" && binding_harness == "opencode")
+src/application/launcher_mutation.rs:81:    matches!(provider, "codex" | "zcode" | "opencode")
+src/application/launcher_mutation.rs:96:        p.push(if op == Stop && matches!(c.provider, "codex" | "zcode") { CheckIdle } else { Native(op) });
+src/application/launcher_mutation.rs:127:        } else if matches!(c.provider, "codex" | "zcode") {
+src/application/launcher_mutation.rs:203:    if c.provider == "codex" && running && c.human && c.message.is_empty() {
+src/application/launcher_mutation.rs:206:    if c.provider == "zcode" && loaded {
+src/application/launcher_mutation.rs:272:        && c.provider == "codex"
+src/application/launcher_mutation.rs:293:    if !can_query || c.provider == "hermes" || c.id.is_empty() {
+src/application/scoped_stop/session_recovery.rs:134:            && (harness == "codex"
+src/application/scoped_stop/session_recovery.rs:184:            || (harness == "opencode"
+src/application/scoped_stop/recovery_handoff.rs:157:        if harness != "codex" || !self.scans_workspaces() || !valid_native_id(id) {
+src/application/scoped_stop/recovery_handoff.rs:449:                    r.harness == "opencode"
+src/application/scoped_stop/recovery_omniroute.rs:96:    if provider != "codex"
+src/application/scoped_stop/wait_automation/watchdog.rs:148:        if self.source.harness() == "chatgpt"
+src/domain/recovery.rs:27:            "codex" => &self.turn_id,
+src/adapters/ahap_opencode.rs:80:            "chatgpt" => "chatgpt",
+src/adapters/ahap_opencode.rs:82:            "opencode" => "opencode",
+src/adapters/ahap_opencode.rs:359:        adapter.automatic_delivery = self.policy.harness == "opencode";
+src/adapters/ahap_opencode.rs:385:        let cold_queue = self.policy.harness == "zcode"
+src/adapters/ahap_opencode.rs:419:        let unloaded_zcode = self.policy.harness == "zcode"
+src/adapters/ahap_opencode.rs:588:        if self.policy.harness == "chatgpt" {
+src/adapters/ahap_opencode.rs:709:    if harness == "zcode" {
+src/adapters/ahap_opencode.rs:744:        || harness == "opencode" && is_opencode_synthetic_input(row, session))
+src/adapters/ahap_opencode.rs:745:        || (harness == "opencode" && row.get("sessionId").and_then(Value::as_str) != Some(session))
+src/adapters/ahap_opencode.rs:746:        || (harness != "opencode"
+src/adapters/ahap_opencode.rs:750:        || harness == "zcode"
+src/adapters/ahap_opencode.rs:852:        if self.policy.harness == "opencode"
+src/adapters/ahap_opencode.rs:860:        if self.policy.harness == "opencode"
+src/adapters/ahap_opencode.rs:875:        let method = if self.policy.harness == "codex" && extended {
+src/adapters/ahap_opencode.rs:876:            if self.policy.harness != "codex" || !self.client.supports("createSessionWithOptions") {
+src/adapters/ahap_opencode.rs:934:        self.policy.harness == "codex" && self.mutation_ready()
+src/adapters/ahap_opencode.rs:941:        if self.policy.harness != "codex" || !self.matches(address) {
+src/adapters/ahap_opencode.rs:1268:                    || self.policy.harness == "opencode"
+src/adapters/ahap_opencode.rs:1515:                    if harness == "opencode" {
+src/adapters/ahap_opencode.rs:2233:    if harness == "opencode" {
+src/adapters/ahap_opencode.rs:2240:    } else if harness == "zcode" {
+src/domain/adapter.rs:336:            || harness == "chatgpt" && self.stage != "userio_preclick"
+src/application/scoped_stop/wait_automation/watchdog/targets.rs:40:    if sample.harness != "chatgpt" || sample.held || sample.question {
+src/adapters/ahap.rs:165:    if harness != "codex" || !matches!(method, "createSession" | "createSessionWithOptions") {
+src/adapters/ahap.rs:324:                } else if harness == "codex"
+src/adapters/acp_port/runtime.rs:198:                let Some((m, params)) = request(method, id, p, dir, harness == "qoder").filter(|_| job.is_none())
+src/adapters/acp_port/runtime.rs:271:                let (m, params) = request(method, &j.key, &j.call.params, &cwd, harness != "qoder").unwrap();
+src/application/deferred/mod.rs:182:    harness == "codex"
+src/adapters/browser/drafts.rs:572:            "chatgpt" => Some(Provider::ChatGpt),
+src/adapters/ahap_opencode/attachment_decision.rs:7:    if !matches!(harness, "chatgpt" | "deepseek" | "zai") {
+src/adapters/ahap/tab_limit.rs:10:    harness == "chatgpt"
+src/adapters/zcode/recovery.rs:19:    if port.policy.harness == "zcode" {
+src/adapters/zcode/recovery.rs:42:    harness == "claude"
+src/adapters/zcode/recovery.rs:44:        || (harness == "chatgpt" && native_protocol == "bezbrowser")
+src/adapters/external_registry/mod.rs:119:            None if matches!(harness, "chatgpt" | "zai") => return Ok(Route::Ts),
+src/adapters/external_registry/mod.rs:142:            && harness == "claude"
+src/adapters/external_registry/mod.rs:175:    let browser = matches!(harness, "chatgpt" | "zai") && caps.native_protocol.as_deref() == Some("bezbrowser");
+src/bin/herder_native_stdio/owner_enroll.rs:78:    if opened.owner.kind != "chatgpt" {
+src/bin/herder_native_stdio/owner_codex_inventory.rs:36:    if policy.harness != "codex"
+src/bin/import_waits.rs:152:    if a.harness == "claude" && a.host_id.as_deref() == Some("claude-web") {
+src/bin/herder_native_stdio/owner_launch.rs:1887:        Some(((executable, code_home), cwd)) if owner.kind == "codex" => {
+src/bin/herder_native_stdio/owner_launch.rs:1906:    owner.kind == "opencode" && owner.ahap_script.is_none() && owner.ahap_base_url.is_some()
+src/bin/herder_native_stdio/owner_policy.rs:110:        if self.harness != "chatgpt"
+src/bin/herder_native_stdio/owner_policy.rs:195:        let proofs = (self.harness == "codex")
+src/bin/herder_native_stdio/owner_opencode.rs:48:        (harness == "zcode").then(|| QueueTarget {
+src/bin/herder_native_stdio/owner_opencode.rs:95:        if self.harness == "zcode"
+src/bin/herder_native_stdio/owner_opencode.rs:291:            if self.harness == "zcode"
+src/bin/herder_native_stdio/owner_opencode.rs:317:            if self.harness == "zcode"
+src/bin/herder_native_stdio/owner_opencode.rs:341:            if self.harness == "claude"
+src/bin/herder_native_stdio/owner_opencode.rs:354:            if self.harness == "claude"
+src/bin/herder_native_stdio/owner_opencode.rs:739:    if harness == "opencode"
+src/bin/herder_native_stdio/owner_opencode.rs:763:        } else if harness == "claude" {
+src/bin/herder_native_stdio/owner_opencode.rs:783:    let delivery_mode = if harness == "opencode"
+src/bin/herder_native_stdio/owner_opencode.rs:797:    let initial_delivery_mode = if harness == "opencode"
+src/bin/herder_native_stdio/owner_opencode.rs:851:    let zcode_store = (harness == "zcode")
+src/bin/herder_native_stdio/owner_opencode.rs:911:        "codex" => create.with_codex_owner(policy.principal.0.clone(), opened.owner.restrict_cwd),
+src/bin/herder_native_stdio/owner_opencode.rs:912:        "opencode" => {
+src/adapters/ahap_opencode/browser_interrupt.rs:12:            || (self.policy.harness == "claude"
+src/adapters/ahap_opencode/browser_interrupt.rs:28:        self.policy.harness == "chatgpt"
+src/adapters/ahap_opencode/browser_interrupt.rs:33:        if self.policy.harness != "chatgpt"
+src/adapters/ahap_dispatch/mod.rs:68:        let browser = matches!(self.harness, "chatgpt" | "zai");
+src/bin/herder_native_stdio/owner_reads.rs:356:    let rows = if policy.harness == "opencode" {
+src/bin/herder_native_stdio/owner_reads.rs:604:            let include_observation = policy.harness == "chatgpt";
+src/bin/herder_native_stdio/scoped_profile.rs:121:        self.kind == "codex"
+src/bin/herder_native_stdio/scoped_profile.rs:132:        "opencode" => matches!(
+src/bin/herder_native_stdio/scoped_profile.rs:136:        "codex" => matches!(
+src/bin/herder_native_stdio/scoped_profile.rs:146:        "zcode" => matches!(
+src/bin/herder_native_stdio/scoped_profile.rs:197:    if owner.kind != "codex" || owner.ahap_script.is_none() {
+src/bin/herder_native_stdio/scoped_profile.rs:770:            if owner.kind == "opencode" {
+src/bin/herder_native_stdio/scoped_profile.rs:807:        owner.kind != "codex" || !pilot.valid() || !owner.ahap_env.contains_key("AHAP_CODEX_SOCKET")
+src/bin/herder_native_stdio/scoped_profile.rs:812:        owner.kind != "codex"
+src/bin/herder_native_stdio/scoped_profile.rs:825:        owner.kind != "opencode"
+src/bin/herder_native_stdio/scoped_profile.rs:855:    if owner.kind != "chatgpt" || owner.existing_sessions.len() > 256 {
+src/bin/herder_native_stdio/scoped_profile.rs:997:            || (owner.kind == "codex"
+src/bin/herder_rag_index.rs:94:        "zcode" => ("ZCODE_DB_PATH", ".zcode/cli/db/db.sqlite"),
+src/bin/herder_rag_index.rs:95:        "opencode" => ("OPENCODE_DB_PATH", ".local/share/opencode/opencode.db"),
+src/bin/herder_rag_index.rs:145:    let t = if harness == "codex" {
+src/bin/herder_native_stdio/owner_unavailable.rs:89:        None => harness == "qoder" && page["partial"] == false,
+src/bin/herder_native_stdio/owner_extra_harnesses.rs:24:            "qoder" => Profile::QoderArchive {
+src/bin/herder_native_stdio/owner_extra_harnesses.rs:44:                if owner.kind == "hermes" {
+src/bin/herder_native_stdio/owner_zcode.rs:277:    if policy.harness != "zcode"
+src/bin/herder_native_stdio/owner_zcode.rs:348:        if profile.kind != "zcode"
+src/bin/herder_native_stdio/owner_zcode.rs:374:        || policy.harness != "zcode"
+src/bin/herder_native_stdio/owner_models.rs:40:            "zcode" => Self::Zcode(
+src/bin/herder_native_stdio/owner_multi.rs:400:                if queue && binding.harness != "zcode" {
+src/bin/herder_native_stdio/owner_multi.rs:1240:        "job_list" => workflow_engine || harness == "zcode",
+src/bin/herder_native_stdio/owner_callbacks.rs:99:        ScanKind::ChatGpt => owner.harness == "chatgpt",
+src/bin/herder_native_stdio/owner_callbacks.rs:100:        ScanKind::Legacy => owner.callback_events.is_none() && owner.harness != "chatgpt",
+src/bin/herder_native_stdio/owner_callbacks.rs:188:            if binding.harness == "chatgpt" {
+src/bin/herder_native_stdio/owner_callbacks.rs:314:        "opencode" => "OpenCode",
+src/bin/herder_native_stdio/owner_callbacks.rs:315:        "codex" => "Codex",
