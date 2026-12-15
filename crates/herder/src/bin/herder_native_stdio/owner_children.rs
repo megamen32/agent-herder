@@ -13,24 +13,26 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub(super) fn attribution_rows(
-    policy: &OwnerPolicy,
-    corpus: &Corpus,
-    observed: &BTreeMap<String, Value>,
-) -> ReadResult<Vec<OwnedAttribution>> {
-    let db = read_store(policy)?;
-    let mut stmt = db
-        .prepare("SELECT value_json FROM settings WHERE scope=?1 AND setting_key='created_by'")
-        .map_err(|_| "scope_unavailable")?;
-    // A claude.ai parent of a session created before parents were recorded is
-    // still named by the callback enrollment of that session.
-    let mut enrolled = db
-        .prepare("SELECT value_json FROM settings WHERE scope=?1 ORDER BY updated_at LIMIT 1")
-        .map_err(|_| "scope_unavailable")?;
-    let mut rows = Vec::with_capacity(corpus.sessions.len());
-    for (session, address) in &corpus.sessions {
-        let scope = serde_json::json!(["attribution", session.0]).to_string();
-        let raw: Option<String> = stmt
+/// The stored attribution of one session. A claude.ai parent of a session
+/// created before parents were recorded is still named by its callback enrollment.
+struct Records<'db> {
+    created: rusqlite::Statement<'db>,
+    enrolled: rusqlite::Statement<'db>,
+}
+
+impl<'db> Records<'db> {
+    fn new(db: &'db rusqlite::Connection) -> ReadResult<Self> {
+        let prepare = |sql| db.prepare(sql).map_err(|_| "scope_unavailable");
+        Ok(Self {
+            created: prepare("SELECT value_json FROM settings WHERE scope=?1 AND setting_key='created_by'")?,
+            enrolled: prepare("SELECT value_json FROM settings WHERE scope=?1 ORDER BY updated_at LIMIT 1")?,
+        })
+    }
+
+    fn read(&mut self, session_ref: &str) -> ReadResult<AttributionRecord> {
+        let scope = serde_json::json!(["attribution", session_ref]).to_string();
+        let raw: Option<String> = self
+            .created
             .query_row(params![scope], |row| row.get(0))
             .optional()
             .map_err(|_| "scope_unavailable")?;
@@ -39,18 +41,31 @@ pub(super) fn attribution_rows(
                 .map_err(|_| "invalid_attribution_store")?,
             None => AttributionRecord::default(),
         };
-        let mut record = if record.created_by_session.is_none() && record.parent_session.is_none() {
-            let scope = serde_json::json!(["cloud-completion", session.0]).to_string();
-            let sender = enrolled
-                .query_row(params![scope], |row| row.get::<_, String>(0))
-                .optional()
-                .map_err(|_| "scope_unavailable")?
-                .and_then(|raw| serde_json::from_str::<CloudCompletion>(&raw).ok())
-                .map(|callback| callback.sender);
-            with_enrolled_parent(record, sender)
-        } else {
-            record
-        };
+        if record.created_by_session.is_some() || record.parent_session.is_some() {
+            return Ok(record);
+        }
+        let scope = serde_json::json!(["cloud-completion", session_ref]).to_string();
+        let sender = self
+            .enrolled
+            .query_row(params![scope], |row| row.get::<_, String>(0))
+            .optional()
+            .map_err(|_| "scope_unavailable")?
+            .and_then(|raw| serde_json::from_str::<CloudCompletion>(&raw).ok())
+            .map(|callback| callback.sender);
+        Ok(with_enrolled_parent(record, sender))
+    }
+}
+
+pub(super) fn attribution_rows(
+    policy: &OwnerPolicy,
+    corpus: &Corpus,
+    observed: &BTreeMap<String, Value>,
+) -> ReadResult<Vec<OwnedAttribution>> {
+    let db = read_store(policy)?;
+    let mut records = Records::new(&db)?;
+    let mut rows = Vec::with_capacity(corpus.sessions.len());
+    for (session, address) in &corpus.sessions {
+        let mut record = records.read(&session.0)?;
         let target = DeliveryPeer {
             host_id: policy.instance.node.0.clone(),
             harness: policy.harness.clone(),
@@ -72,6 +87,24 @@ pub(super) fn attribution_rows(
         });
     }
     Ok(rows)
+}
+
+/// Names the recorded parent of every listed session that has no native
+/// parent thread, so the web panel can show children under their parent.
+pub(super) fn with_parents(policy: &OwnerPolicy, mut value: Value) -> ReadResult<Value> {
+    let Some(rows) = value["sessions"].as_array_mut() else {
+        return Ok(value);
+    };
+    let db = read_store(policy)?;
+    let mut records = Records::new(&db)?;
+    for row in rows.iter_mut().filter(|row| row["parent"].is_null()) {
+        let Some(reference) = row["session_ref"].as_str() else { continue };
+        let record = records.read(reference)?;
+        if let Some(parent) = record.created_by_session.or(record.parent_session) {
+            row["parentSession"] = serde_json::to_value(parent).map_err(|_| "scope_unavailable")?;
+        }
+    }
+    Ok(value)
 }
 
 /// Keeps the sessions whose creator, recorded parent or native parent thread
@@ -148,12 +181,10 @@ mod tests {
             Ok(json!([{"id":"native-owned"},{"id":"native-new"},{"id":"native-old"}]))
         };
         let result = payload(f.invoke(request, native));
-        result["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| row["session_ref"].as_str().unwrap().to_owned())
-            .collect()
+        let rows = result["sessions"].as_array().unwrap();
+        // Each child also names its parent for the web panel.
+        assert!(rows.iter().all(|row| row["parentSession"]["nativeSessionId"] == CLOUD), "{result}");
+        rows.iter().map(|row| row["session_ref"].as_str().unwrap().to_owned()).collect()
     }
 
     #[test]
