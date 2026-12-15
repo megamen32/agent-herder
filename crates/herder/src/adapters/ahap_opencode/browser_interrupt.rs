@@ -24,6 +24,23 @@ fn valid_input(id: &str) -> bool {
 }
 
 impl BrowserInputInterrupt for AhapOpenCode {
+    fn watchdog_supported(&self) -> bool {
+        self.policy.harness == "chatgpt"
+            && self.supports_browser_interrupt()
+            && self.client.supports("watchdogObserve")
+    }
+    fn watchdog_observe(&self, address: &SessionAddress) -> Option<Value> {
+        if self.policy.harness != "chatgpt"
+            || !self.matches(address)
+            || !self.supports_browser_interrupt()
+        {
+            return None;
+        }
+        let value = self
+            .raw_call("watchdogObserve", json!({"id":address.native_session_id}))
+            .ok()?;
+        (value["id"] == address.native_session_id).then_some(value)
+    }
     fn input_message_id(&self, stored_native_id: &str) -> Option<String> {
         match ReceiptReference::decode(stored_native_id).ok()? {
             ReceiptReference::Message(id) if valid_input(&id) => Some(id),

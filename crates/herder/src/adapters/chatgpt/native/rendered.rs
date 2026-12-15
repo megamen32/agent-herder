@@ -1,6 +1,6 @@
-use super::super::throttle;
 #[cfg(test)]
 use super::super::NormalizedMessage;
+use super::super::throttle;
 use super::*;
 use ChatGptReadError::InvalidResponse;
 use std::fs::File;
@@ -161,8 +161,15 @@ const DOM: &str = r#"(request,{surface}) => {
   return true;
 }"#;
 
-pub(super) async fn display_turn(reader: &mut ChatGptReader, r: &Value) -> Result<Value, ChatGptReadError> {
-    let observation = dom(reader, json!({"scope":r["scope"],"cachePolicy":r["cachePolicy"],"gateDenied":true})).await?;
+pub(super) async fn display_turn(
+    reader: &mut ChatGptReader,
+    r: &Value,
+) -> Result<Value, ChatGptReadError> {
+    let observation = dom(
+        reader,
+        json!({"scope":r["scope"],"cachePolicy":r["cachePolicy"],"gateDenied":true}),
+    )
+    .await?;
     let snapshot = serde_json::from_str(observation["snapshot"].as_str().ok_or(InvalidResponse)?)
         .map_err(|_| InvalidResponse)?;
     turn(r, &snapshot).ok_or(InvalidResponse)
@@ -250,7 +257,10 @@ pub(super) async fn admit(
 ) -> Result<Admission, ChatGptReadError> {
     let op = r["op"].as_str().ok_or(InvalidResponse)?;
     let extension = reader.cdp.is_extension();
-    let gated = reader.cdp.is_bezbrowser() && throttle::needs_gate(op, !r["recovery"].is_null());
+    let cache_only = op == "read" && r["watchdogCacheOnly"] == true;
+    let gated = !cache_only
+        && reader.cdp.is_bezbrowser()
+        && throttle::needs_gate(op, !r["recovery"].is_null());
     let admission = if gated {
         throttle::admission(&reader.cdp.identity().browser_context_id).await
     } else {
@@ -259,11 +269,15 @@ pub(super) async fn admit(
     let cooldown = gated && matches!(admission, Some(None));
     let next = action(r, admission.is_some(), cooldown);
     let gate = admission.flatten();
-    let policy = super::super::passive::cache_policy(op, r["displayOnly"] == true, cooldown);
+    let policy = if cache_only {
+        super::super::passive::watchdog_cache_policy()
+    } else {
+        super::super::passive::cache_policy(op, r["displayOnly"] == true, cooldown)
+    };
     if !policy.is_null() {
         let local_only = gated && policy["localOnly"] == true;
         r["cachePolicy"] = policy;
-        r["gateDenied"] = json!(local_only || (gated && gate.is_none()));
+        r["gateDenied"] = json!(cache_only || local_only || (gated && gate.is_none()));
         return Ok(Admission::Native(gate));
     }
     if extension {

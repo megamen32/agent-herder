@@ -46,7 +46,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use urlobservation::UrlObservation;
-
+mod watchdog;
 #[path = "resume_after.rs"]
 pub mod resume_after;
 #[path = "wait_url_observation.rs"]
@@ -217,6 +217,7 @@ pub struct WaitAutomationApplication {
     recovery_handoff: Option<(LegacyRecoveryHandoff, Arc<dyn RecoveryListing>)>,
     workflow_jobs: Option<Arc<crate::application::automation_jobs::JobRegistry>>,
     external_runtime_available: bool,
+    watchdog: Option<watchdog::Watchdog>,
 }
 impl WaitAutomationApplication {
     pub fn new(
@@ -239,6 +240,7 @@ impl WaitAutomationApplication {
             recovery_handoff: None,
             workflow_jobs: None,
             external_runtime_available: false,
+            watchdog: None,
         }
     }
     pub fn with_automatic_continuation(mut self, allowed: bool) -> Self {
@@ -1628,14 +1630,6 @@ mod cloud_failure_tests {
     }
 }
 
-impl AutomationTick for WaitAutomationApplication {
-    fn tick<'a>(
-        &'a self,
-        identity: &'a ConnectionIdentity,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        Box::pin(self.reconcile_registered(identity))
-    }
-}
 impl ApplicationPort for WaitAutomationApplication {
     fn call<'a>(
         &'a self,
@@ -2052,7 +2046,7 @@ pub(super) fn wake_cancelled(
     key: &str,
 ) -> std::result::Result<bool, super::GateError> {
     let Some(reference) = key.strip_prefix("wait-wake:") else {
-        return Ok(false);
+        return super::mcp_stop::stall::cancelled(c, principal, target, key);
     };
     let scope = WaitAutomationApplication::scope(principal);
     let raw: String = c

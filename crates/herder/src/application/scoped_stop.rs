@@ -861,15 +861,11 @@ impl ScopedAuthority {
         let message = message.into();
         authorize_session(identity, grants, b)?;
         let (_gate, mut writer) = self.lock_bounded(Self::CONTENTION_WAIT)?;
-        let pending_wait = control.requires_clear_waits()
+        let pending_wait = (control.requires_clear_waits()
+            || mcp_stop::stall::registered(writer.connection(), b.principal, b.target_ref, b.request_key)?)
             && !wait_automation::WaitAutomationApplication::blocking_rules_locked(
-                &writer,
-                b.principal,
-                b.target_ref,
-                &b.address.instance,
-            )
-            .map_err(|_| GateError::Store)?
-            .is_empty();
+                &writer, b.principal, b.target_ref, &b.address.instance,
+            ).map_err(|_| GateError::Store)?.is_empty();
         let ancestor_held =
             self.recovery_ancestors_held(&writer, b, control.recovery_ancestors())?;
         let claim_current = control.permits_claim_locked(&writer)?;

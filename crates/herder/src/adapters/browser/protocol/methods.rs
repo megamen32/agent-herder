@@ -52,11 +52,14 @@ pub(super) fn available(provider: Provider, bezbrowser: bool) -> &'static [&'sta
         "cancelTurn",
         "getMessageAttachment",
         "archiveSession",
+        "watchdogObserve",
     ];
-    if bezbrowser && matches!(provider, Provider::ChatGpt | Provider::Zai) {
+    if bezbrowser && provider == Provider::ChatGpt {
         METHODS
-    } else {
+    } else if bezbrowser && provider == Provider::Zai {
         &METHODS[..METHODS.len() - 1]
+    } else {
+        &METHODS[..METHODS.len() - 2]
     }
 }
 
@@ -70,6 +73,15 @@ fn archive_only_on_verified_transport_and_provider() {
                 bez && provider != Provider::DeepSeek
             );
             assert!(methods.contains(&"cancelTurn"));
+        }
+    }
+}
+
+#[test]
+fn watchdog_observation_is_only_advertised_on_chatgpt_bezbrowser() {
+    for provider in [Provider::ChatGpt, Provider::Zai, Provider::DeepSeek] {
+        for bez in [false, true] {
+            assert_eq!(available(provider, bez).contains(&"watchdogObserve"), bez && provider == Provider::ChatGpt);
         }
     }
 }

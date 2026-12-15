@@ -121,6 +121,7 @@ pub mod domain {
     pub mod completion;
     pub mod recovery;
     pub mod resource;
+    pub mod stall_watchdog;
     pub mod transcript;
     pub mod turn_settings;
 }

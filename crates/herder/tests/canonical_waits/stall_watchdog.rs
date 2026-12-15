@@ -1,0 +1,294 @@
+use super::*;
+use herder::application::scoped_stop::{InterruptAttempt, mcp_stop::BrowserInputInterrupt};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Case {
+    Superseded,
+    PriorManual,
+    Wait,
+    LostAck,
+    Normal,
+    Stop,
+    NotSent,
+    Reject,
+    Stale,
+}
+struct Browser(AtomicUsize, Arc<Native>, Case);
+impl BrowserInputInterrupt for Browser {
+    fn watchdog_supported(&self) -> bool {
+        true
+    }
+    fn watchdog_observe(&self, _: &SessionAddress) -> Option<Value> {
+        let input = format!(
+            "fixture-{}",
+            self.1.last_key.lock().unwrap().as_ref().unwrap()
+        );
+        let input = if self.2 == Case::Stale {
+            "earlier".to_string()
+        } else {
+            input
+        };
+        Some(serde_json::json!({"status":"running","assistant":"unchanged","input":input}))
+    }
+    fn input_message_id(&self, id: &str) -> Option<String> {
+        Some(id.into())
+    }
+    fn interrupt_input(&self, _: &SessionAddress, _: &str) -> InterruptAttempt {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        if self.2 == Case::NotSent {
+            InterruptAttempt::DefinitelyNotSent
+        } else {
+            InterruptAttempt::Interrupted
+        }
+    }
+}
+
+struct StopBeforeDelivery {
+    wait: bool,
+    owner: Arc<Owner>,
+    inner: Arc<dyn ApplicationPort>,
+    stopped: AtomicBool,
+}
+impl ApplicationPort for StopBeforeDelivery {
+    fn call<'a>(
+        &'a self,
+        id: &'a ConnectionIdentity,
+        req: catalog::Request,
+    ) -> herder::mcp::transport::ApplicationFuture<'a> {
+        Box::pin(async move {
+            if self.wait {
+                let app = self.owner.app(registry(&[&self.owner]));
+                let timer = self.owner.timer(
+                    "new-wait",
+                    catalog::TimerTrigger::Delay { delay_ms: 60_000 },
+                );
+                reference(&call(&app, timer).await);
+            } else {
+                self.owner.stop_and_release();
+            }
+            self.stopped.store(true, Ordering::SeqCst);
+            self.inner.call(id, req).await
+        })
+    }
+}
+
+async fn run_ticks(case: Case) {
+    let stop_after_ack = matches!(case, Case::Stop | Case::Wait | Case::Superseded);
+    let mut o = Owner::new("stall");
+    o.source = Arc::new(DependencySource::new(
+        o.store.authority(),
+        o.instance.clone(),
+        "chatgpt".into(),
+        PrincipalId("alice".into()),
+        Owner::grants_for(&o.instance),
+        o.policy.clone(),
+        o.native.clone(),
+    ));
+    let initial = ScopedDeliverApplication::new(
+        o.store.authority(),
+        o.instance.clone(),
+        Owner::grants_for(&o.instance),
+        o.native.clone(),
+        o.native.clone(),
+        "9999-12-31T23:59:59Z".into(),
+    )
+    .unwrap()
+    .with_delivery_mode(SendMode::Start)
+    .unwrap()
+    .with_policy(o.policy.clone());
+    let initial = Arc::new(initial);
+    let result = initial
+        .call(
+            &identity(),
+            catalog::Request::Deliver(catalog::Deliver::Session {
+                settings: None,
+                attachments: None,
+                session_ref: o.session.clone(),
+                message: "start".into(),
+                mode: catalog::DeliveryMode::Start,
+                request_key: "first".into(),
+                sender: None,
+                expected_turn: None,
+            }),
+        )
+        .await;
+    assert_eq!(o.native.submits.load(Ordering::SeqCst), 1, "{result:?}");
+    let o = Arc::new(o);
+    let boundary = Arc::new(StopBeforeDelivery {
+        wait: case == Case::Wait,
+        owner: o.clone(),
+        inner: initial.clone(),
+        stopped: AtomicBool::new(false),
+    });
+    o.native
+        .reject_submit
+        .store(case == Case::Reject, Ordering::SeqCst);
+    o.native
+        .lost_ack
+        .store(case == Case::LostAck, Ordering::SeqCst);
+    let browser = Arc::new(Browser(AtomicUsize::new(0), o.native.clone(), case));
+    let tick = || {
+        let deliver: Arc<dyn ApplicationPort> = if stop_after_ack {
+            boundary.clone()
+        } else {
+            initial.clone()
+        };
+        WaitAutomationApplication::new(
+            o.source.clone(),
+            registry(&[&o]),
+            deliver,
+            catalog::DeliveryMode::Start,
+            Arc::new(ScopedReceiptReconciler::new(
+                o.store.authority(),
+                o.native.clone(),
+            )),
+            o.policy.clone(),
+        )
+        .with_stall_watchdog(
+            browser.clone(),
+            Some(r#"[{"session_ref":"session-stall"}]"#),
+        )
+    };
+    tick().tick(&identity()).await;
+    tick().tick(&identity()).await;
+    assert_eq!(browser.0.load(Ordering::SeqCst), 0);
+    if case == Case::PriorManual {
+        o.store.change("INSERT INTO humanstop_interrupts(intent_id,session_ref,native_turn_id,state,updated_at)
+            SELECT intent_id,target,'earlier','not_sent','now' FROM intents WHERE request_key='first'");
+    }
+    for n in [1, 2, 3, 3, 3] {
+        o.store.change("UPDATE settings SET value_json=json_set(value_json,'$.due',0,'$.at',1,'$.last_restart',1) WHERE setting_key='session-stall' AND scope LIKE '%\"stall\"%'");
+        tick().tick(&identity()).await;
+        if case == Case::Stale {
+            assert_eq!(browser.0.load(Ordering::SeqCst), 0);
+            return;
+        }
+        if case == Case::PriorManual {
+            assert_eq!(browser.0.load(Ordering::SeqCst), 0);
+            if n == 2 {
+                break;
+            }
+            continue;
+        }
+        if case == Case::LostAck && n == 2 {
+            assert_eq!(browser.0.load(Ordering::SeqCst), 1);
+            break;
+        }
+        assert_eq!(browser.0.load(Ordering::SeqCst), n);
+        if stop_after_ack {
+            assert!(boundary.stopped.load(Ordering::SeqCst));
+            assert_eq!(o.native.submits.load(Ordering::SeqCst), 1);
+            if case == Case::Wait {
+                let c =
+                    Connection::open(o.store.db.with_extension("human-requests.sqlite")).unwrap();
+                assert_eq!(
+                    c.query_row("SELECT count(*) FROM requests", [], |r| r
+                        .get::<_, usize>(0))
+                        .unwrap(),
+                    0
+                );
+                return;
+            }
+            if case == Case::Superseded {
+                o.native.lost_ack.store(true, Ordering::SeqCst);
+                initial
+                    .call(
+                        &identity(),
+                        catalog::Request::Deliver(catalog::Deliver::Session {
+                            settings: None,
+                            attachments: None,
+                            session_ref: o.session.clone(),
+                            message: "new".into(),
+                            mode: catalog::DeliveryMode::Start,
+                            request_key: "new-input".into(),
+                            sender: None,
+                            expected_turn: None,
+                        }),
+                    )
+                    .await;
+            }
+            o.store.change("UPDATE settings SET value_json=json_set(value_json,'$.due',0) WHERE setting_key='session-stall' AND scope LIKE '%\"stall\"%'");
+            tick().tick(&identity()).await;
+            assert_eq!(
+                o.native.submits.load(Ordering::SeqCst),
+                if case == Case::Superseded { 2 } else { 1 }
+            );
+            break;
+        }
+        if case == Case::Reject {
+            break;
+        }
+        assert_eq!(
+            o.native.submits.load(Ordering::SeqCst),
+            if case == Case::NotSent { 1 } else { n + 1 }
+        );
+    }
+    let c = Connection::open(o.store.db.with_extension("human-requests.sqlite")).unwrap();
+    if case == Case::Reject {
+        use herder::application::human_request::{Scope, Store, delivery_key};
+        let raw: String = c
+            .query_row("SELECT scope FROM requests", [], |r| r.get(0))
+            .unwrap();
+        let scope: Scope = serde_json::from_str(&raw).unwrap();
+        let questions = Store::open(&o.store.db.with_extension("human-requests.sqlite")).unwrap();
+        let id = questions.pending(&scope).unwrap().request_id;
+        questions
+            .admit(&scope, &id, "6944969d-ac29-5003-fba0-a545f0c2891c")
+            .unwrap();
+        o.native.reject_submit.store(false, Ordering::SeqCst);
+        initial
+            .call(
+                &identity(),
+                catalog::Request::Deliver(catalog::Deliver::Session {
+                    settings: None,
+                    attachments: None,
+                    session_ref: o.session.clone(),
+                    message: "answer".into(),
+                    mode: catalog::DeliveryMode::Start,
+                    request_key: delivery_key(&id),
+                    sender: None,
+                    expected_turn: None,
+                }),
+            )
+            .await;
+        questions
+            .confirm(&scope, &id, &serde_json::json!({"native_id":"reply"}))
+            .unwrap();
+        for _ in 0..2 {
+            o.store.change("UPDATE settings SET value_json=json_set(value_json,'$.due',0,'$.at',1,'$.last_restart',1) WHERE setting_key='session-stall' AND scope LIKE '%\"stall\"%'");
+            tick().tick(&identity()).await;
+        }
+        assert_eq!(browser.0.load(Ordering::SeqCst), 2);
+    }
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM requests", [], |r| r
+            .get::<_, usize>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn watchdog_tick_restarts_three_times_then_asks_once() {
+    run_ticks(Case::Normal).await;
+}
+
+#[tokio::test]
+async fn watchdog_stop_epoch_after_ack_prevents_native_submit() {
+    run_ticks(Case::Stop).await;
+    run_ticks(Case::Wait).await;
+    run_ticks(Case::Superseded).await;
+}
+
+#[tokio::test]
+async fn watchdog_proven_unsent_retries_and_rejected_delivery_escalates() {
+    for case in [
+        Case::PriorManual,
+        Case::Stale,
+        Case::NotSent,
+        Case::Reject,
+        Case::LostAck,
+    ] {
+        run_ticks(case).await;
+    }
+}

@@ -6,9 +6,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{io, path::Path};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-
 const MAX_FRAME: usize = 4 * 1024 * 1024;
-mod methods;
+mod methods; mod watchdog;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RpcError {
@@ -166,6 +165,7 @@ impl Runner {
             return Ok(Value::Null);
         }
         if !self.ready { return Err(RpcError::Protocol); }
+        if method == "watchdogObserve" { return watchdog::observe(config, params).await; }
         if method == "listSessions" {
                 let options = params.get("options");
                 if options.is_some_and(|v| !v.is_object()) {

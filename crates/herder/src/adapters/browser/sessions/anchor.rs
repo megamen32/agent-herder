@@ -130,6 +130,14 @@ impl Sessions {
         }
     }
 
+    pub(in crate::adapters::browser) fn cached_route(config: &Config, id: &str) -> Result<String, RpcError> {
+        match config.provider.parse_id(id)? {
+            super::SessionId::Remote(remote) => Ok(remote.to_owned()),
+            super::SessionId::Draft(key) => Self::store(config).get(&key)
+                .map_err(super::stored_error)?.remote_id.ok_or(RpcError::Missing),
+        }
+    }
+
     pub(super) fn store(config: &Config) -> super::DraftStore {
         use super::DraftStore;
         let identity = &config.identity;

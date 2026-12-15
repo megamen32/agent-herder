@@ -4,6 +4,8 @@
 //! metadata as identity. Native interruption is reported only from the exact
 //! Rust owner port and its durable receipt binding.
 mod browser_input;
+pub(super) use browser_input::latest_input;
+pub(super) mod stall;
 #[cfg(test)]
 mod tests;
 pub use browser_input::BrowserInputInterrupt;
@@ -228,6 +230,131 @@ impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
 }
 
 impl ScopedAuthority {
+    /// Interrupt an exact automated delivery without creating or releasing a human hold.
+    pub(super) fn watchdog_interrupt_browser(
+        &self,
+        identity: &ConnectionIdentity,
+        grants: &[Grant],
+        session: &SessionRef,
+        instance: &InstanceRef,
+        request_key: &str,
+        now: &str,
+        expected_delivery_key: &str,
+        control: &dyn BrowserInputInterrupt,
+        observed: Option<&super::wait_sources::SessionProof>,
+    ) -> Result<InterruptDisposition, GateError> {
+        identity
+            .authorize(
+                grants,
+                &PrivateResource::Session(session.clone()),
+                Action::Write,
+            )
+            .map_err(|_| GateError::Invalid)?;
+        let Caller::Principal(principal) = identity.caller() else {
+            return Err(GateError::Invalid);
+        };
+        if [request_key, now, expected_delivery_key]
+            .iter()
+            .any(|s| s.is_empty() || s.len() > 4096 || s.chars().any(char::is_control))
+        {
+            return Err(GateError::Invalid);
+        }
+        let (_gate, mut writer) = self.lock_wait()?;
+        if !super::wait_automation::WaitAutomationApplication::blocking_rules_locked(
+            &writer,
+            &principal.id.0,
+            &session.0,
+            instance,
+        )
+        .map_err(|_| GateError::Store)?
+        .is_empty()
+        {
+            return Err(GateError::Unavailable);
+        }
+        if let Some(proof) = observed
+            && (proof.session_ref != session.0
+                || proof.stop_epochs
+                    != super::wait_sources::stop_epochs(writer.connection(), &session.0)
+                        .map_err(|_| GateError::Store)?)
+        {
+            return Err(GateError::Unavailable);
+        }
+        let tx = writer
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| GateError::Store)?;
+        let target: Option<(String, String)> = tx.query_row(
+            "SELECT b.native_session_id,s.scope_generation FROM humanstop_sessions s JOIN session_bindings b ON b.session_ref=s.session_ref WHERE s.session_ref=?1 AND s.authority_generation=?2 AND b.node_ref=?3 AND b.instance_id=?4 AND length(b.native_session_id)>0 AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=s.session_ref AND scope_ref='global') AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=s.session_ref AND scope_ref='session:'||s.session_ref)",
+            params![session.0,self.generation,instance.node.0,instance.instance_id], |r| Ok((r.get(0)?,r.get(1)?))
+        ).optional().map_err(|_| GateError::Store)?;
+        let (native_session_id, generation) = target.ok_or(GateError::Invalid)?;
+        if observed.is_some_and(|p| {
+            p.scope_generation != generation || p.owner.native_session_id != native_session_id
+        }) {
+            return Err(GateError::Unavailable);
+        }
+        let address = SessionAddress {
+            instance: instance.clone(),
+            native_session_id,
+        };
+        if self
+            .migration_for_address(&tx, &address, request_key)?
+            .blocked
+            || self
+                .migration_for_address(&tx, &address, expected_delivery_key)?
+                .blocked
+        {
+            return Err(GateError::Unavailable);
+        }
+        let binding = crate::application::reconcile::ReceiptBinding {
+            intent_id: "watchdog",
+            principal: &principal.id.0,
+            target_ref: &session.0,
+            request_key: "watchdog-check",
+            address: &address,
+        };
+        if super::scope_held(&tx, &binding)? {
+            return Err(GateError::Unavailable);
+        }
+        let request_path = self.db.with_extension("human-requests.sqlite");
+        match std::fs::symlink_metadata(&request_path) {
+            Ok(metadata) if metadata.file_type().is_file() => {
+                let scope = crate::application::human_request::Scope {
+                    principal: principal.id.0.clone(),
+                    generation: generation.clone(),
+                    instance: instance.instance_id.clone(),
+                    session_ref: session.0.clone(),
+                    native_session_id: address.native_session_id.clone(),
+                };
+                let store = crate::application::human_request::Store::open(&request_path)
+                    .map_err(|_| GateError::Unavailable)?;
+                if store
+                    .has_outstanding(&scope)
+                    .map_err(|_| GateError::Unavailable)?
+                {
+                    return Err(GateError::Unavailable);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Err(GateError::Unavailable),
+        }
+        let attempt = browser_input::reserve(
+            &tx,
+            control,
+            &session.0,
+            &address,
+            &generation,
+            &principal.id.0,
+            request_key,
+            now,
+            Some(expected_delivery_key),
+            false,
+        )?;
+        stall::pin(&tx, &binding, &generation, request_key, now)?;
+        tx.commit().map_err(|_| GateError::Store)?;
+        attempt.finish(writer.connection(), control, &address, now)
+    }
+
     /// Wait for the canonical gate, then validate exact scoped membership and
     /// commit the hold under that same guard. No DB transaction spans the wait.
     fn stop_exact_session(
@@ -288,6 +415,7 @@ impl ScopedAuthority {
                 request_key,
                 now,
                 expected_delivery_key,
+                true,
             )?;
             // Commit both the hold and the interrupt fence before the one AHAP call.
             // The pinned gate stays held across native I/O and its durable outcome.
