@@ -324,8 +324,8 @@ impl BrowserSendDiagnostic {
     }
 
     pub(crate) fn belongs_to(self, harness: &str) -> bool {
-        matches!((harness, self.stage), ("zai", "userio_preclick"))
-            || harness == "chatgpt" && self.stage != "userio_preclick"
+        let caps = crate::adapters::ahap_dispatch::manifest::caps(harness);
+        if self.stage == "userio_preclick" { caps.preclick_diagnostics } else { caps.send_diagnostics }
     }
 }
 

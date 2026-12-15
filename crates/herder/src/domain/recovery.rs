@@ -23,9 +23,10 @@ pub struct RecoveryBoundary {
 impl RecoveryBoundary {
     /// Codex starts turns directly. Queued native recovery receipts identify the input.
     pub(crate) fn receipt_id(&self, harness: &str) -> &str {
-        match harness {
-            "codex" => &self.turn_id,
-            _ => &self.input_item_id,
+        if crate::adapters::ahap_dispatch::manifest::caps(harness).turn_receipt {
+            &self.turn_id
+        } else {
+            &self.input_item_id
         }
     }
 }
