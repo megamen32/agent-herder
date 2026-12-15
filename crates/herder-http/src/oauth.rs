@@ -80,7 +80,7 @@ const REFRESH_TTL: u64 = 30 * 24 * 60 * 60;
 const CODE_TTL: u64 = 120;
 const TRANSACTION_TTL: u64 = 600;
 const LOCAL_ACCESS_TTL: u64 = 365 * 24 * 60 * 60;
-const OWNER_SSO_CHECK: &str = "http://127.0.0.1:18991/check";
+pub(crate) const OWNER_SSO_CHECK: &str = "http://127.0.0.1:18991/check";
 const OWNER_SSO_LOGIN: &str = "https://auth.bezrabotnyi.com/login";
 
 #[derive(Clone)]
@@ -266,6 +266,9 @@ impl OAuthService {
     }
     pub fn resource(&self) -> &str {
         &self.resource
+    }
+    pub(crate) async fn owner_subject(&self) -> String {
+        self.owner_subject.lock().await.clone()
     }
     pub async fn set_owner_subject(&self, subject: String) {
         *self.owner_subject.lock().await = subject;
@@ -523,15 +526,11 @@ impl OAuthService {
             .send()
             .await
             .map_err(|_| "owner_sso_unavailable")?;
-        let identity = response
-            .headers()
-            .get("X-GPTAdmin-User")
-            .and_then(|value| value.to_str().ok());
-        let expected = self.owner_subject.lock().await;
+        let identity = response.headers().get("X-GPTAdmin-User").and_then(|v| v.to_str().ok());
         if response.status() != StatusCode::NO_CONTENT {
             return Err(Denied::new("owner_sso_required", "owner_sso_rejected"));
         }
-        if identity != Some(expected.as_str()) {
+        if identity != Some(self.owner_subject().await.as_str()) {
             return Err(Denied::new("owner_sso_required", "owner_sso_identity_mismatch"));
         }
         Ok(())
