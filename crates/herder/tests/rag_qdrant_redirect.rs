@@ -28,5 +28,5 @@ async fn qdrant_redirect_is_not_treated_as_success() {
         .err()
         .unwrap();
     server.join().unwrap();
-    assert!(error.starts_with("Qdrant collection:"), "{error}");
+    assert_eq!(error, "Qdrant collection: HTTP 307");
 }

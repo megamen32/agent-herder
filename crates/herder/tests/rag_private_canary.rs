@@ -16,6 +16,7 @@ async fn real_client_reads_synthetic_canary_over_private_gateway() {
     );
     let ca = std::fs::read(std::env::var_os("AGENT_HERDER_QDRANT_CA_FILE").unwrap()).unwrap();
     let probe = reqwest::Client::builder()
+        .no_proxy()
         .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(15))
         .add_root_certificate(reqwest::Certificate::from_pem(&ca).unwrap())
@@ -30,6 +31,8 @@ async fn real_client_reads_synthetic_canary_over_private_gateway() {
     }
     let embeddings = TcpListener::bind("127.0.0.1:0").unwrap();
     unsafe {
+        std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:1");
+        std::env::set_var("NO_PROXY", "127.0.0.1");
         std::env::set_var(
             "AGENT_HERDER_EMBEDDING_URL",
             format!("http://{}", embeddings.local_addr().unwrap()),

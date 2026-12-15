@@ -132,6 +132,7 @@ impl VectorIndex {
         let mut builder = Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(180))
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none());
         if let Some(path) = env::var_os("AGENT_HERDER_QDRANT_CA_FILE") {
             let pem = fs::read(path).ok()?;
