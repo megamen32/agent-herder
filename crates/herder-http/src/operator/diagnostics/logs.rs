@@ -55,7 +55,7 @@ fn redact_long_values(text: &str) -> String {
         Regex::new(r#"([\w-]*)(["']?[=:]\s*["']?)([a-zA-Z0-9_+/-]{32,}=*)"#).unwrap()
     });
     static ID_KEY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:^|[_-])(?:id|ref|session|rule|thread|turn|run|execution|job|request|commit|sha|digest)$").unwrap()
+        Regex::new(r"(?i)(?:(?:^|[_-])(?:session|rule|ref|thread|turn|execution)|(?:^|_)(?:request|session|thread|turn|run|job|execution)_id)$").unwrap()
     });
     static HEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{32,64}$").unwrap());
     LONG.replace_all(text, |c: &regex::Captures| {
@@ -474,6 +474,8 @@ mod tests {
             format!("key={session}"),
             format!("session:{}", "A".repeat(40)),
             format!("value: {session}"),
+            format!("digest={session}"),
+            format!("id={session}"),
         ] {
             assert!(redact(&secret).contains("[REDACTED]"), "{secret}");
         }
