@@ -34,7 +34,7 @@ async fn readiness_oauth_disabled() {
 }
 
 #[tokio::test]
-#[ignore = "requires SSO_SOURCE pointing to the isolated simple-cookie-auth checkout"]
+#[ignore = "requires isolated SSO_SOURCE and SSS_SOURCE"]
 async fn readiness_joined_sso() {
     scenario(true,false,None).await;
 }
@@ -42,7 +42,7 @@ async fn readiness_joined_sso() {
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 #[ignore = "requires isolated SSO_SOURCE and SSS_SOURCE"]
 async fn readiness_vault_restart() {
-    scenario(true,false,Some(vault::Flow::Direct)).await;
+    scenario(true,false,Some(vault::Flow::Acknowledged)).await;
 }
 
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
@@ -169,8 +169,7 @@ async fn scenario(real: bool, disabled:bool, vault:Option<vault::Flow>) {
             vault::scan(dir,&log,&secrets);
             return;
         }
-        let a = sso.issue("service:first").await;
-        let b = sso.issue("service:second").await;
+        let [a,b] = vault::approved_pair(dir,&sso).await;
         let first = || ready().bearer_auth(a["token"].as_str().unwrap());
         status(first(), 200).await;
         status(first().header("cookie", &sso.owner), 400).await;

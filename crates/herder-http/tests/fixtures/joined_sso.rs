@@ -165,8 +165,8 @@ impl Authority {
             .await
             .unwrap()
     }
-    pub async fn issue(&self, subject: &str) -> Value {
-        let response = self.action("issue", json!({"approve":true,"subject":subject})).await;
+    pub async fn issue(&self, subject: &str, operation: &str) -> Value {
+        let response = self.action("issue", json!({"approve":true,"subject":subject,"operation_id":operation})).await;
         assert_eq!(response.status(), 201);
         response.json().await.unwrap()
     }
