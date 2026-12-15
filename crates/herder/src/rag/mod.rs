@@ -130,10 +130,16 @@ pub async fn qdrant_ready() -> bool {
         Some(token) => request.bearer_auth(token),
         None => request,
     };
-    request
-        .send()
-        .await
-        .is_ok_and(|response| response.status().is_success())
+    readiness_status(
+        request
+            .send()
+            .await
+            .ok()
+            .map(|response| response.status().as_u16()),
+    )
+}
+fn readiness_status(status: Option<u16>) -> bool {
+    status.is_some_and(|code| (200..300).contains(&code))
 }
 fn validated_qdrant_token(base: &str, token: Option<String>) -> Option<Option<String>> {
     let Some(token) = token else {
@@ -151,7 +157,20 @@ fn validated_qdrant_token(base: &str, token: Option<String>) -> Option<Option<St
 }
 #[cfg(test)]
 mod qdrant_configuration_tests {
-    use super::validated_qdrant_token;
+    use super::{readiness_status, validated_qdrant_token};
+    #[test]
+    fn readiness_requires_a_successful_http_response() {
+        for (status, expected) in [
+            (None, false),
+            (Some(200), true),
+            (Some(204), true),
+            (Some(307), false),
+            (Some(401), false),
+            (Some(503), false),
+        ] {
+            assert_eq!(readiness_status(status), expected);
+        }
+    }
     #[test]
     fn credential_requires_secure_transport_or_loopback() {
         for (url, token, accepted) in [
