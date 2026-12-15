@@ -23,6 +23,9 @@ fn lifecycle_profile_is_partial() {
     let caps = crate::domain::harness_caps::HarnessCaps::from_init(&init).unwrap();
     assert_eq!(caps.stop_hook_ingress.as_deref(), Some("codex-stop-hook-v1"));
     assert!(!caps.single_turn);
+    assert!(caps.quick_snapshot_or_native && caps.full_list && caps.quick_skip_models);
+    assert!(caps.native_parent && caps.cold_capacity_recovery && caps.cold_interrupted_recovery && caps.cold_busy_queue);
+    assert!(!caps.quick_snapshot && !caps.cold_transport_recovery);
 }
 
 #[test]
