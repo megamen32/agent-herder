@@ -89,6 +89,7 @@ pub mod application {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod lease_queue;
     pub mod list;
+    pub mod session_children;
     pub mod model_quotas;
     pub mod models;
     #[cfg(any(target_os = "linux", target_os = "macos"))]

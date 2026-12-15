@@ -639,11 +639,9 @@ where
                     },
                     &options,
                     on_complete == Some(catalog::OnComplete::None),
-                    // A claude.ai sender keeps its explicit enrollment; any
-                    // other sender is the parent the scan will notify.
-                    sender
-                        .as_ref()
-                        .filter(|peer| !crate::application::claude_web_parent::is_claude_web(peer)),
+                    // Every sender is the parent; a claude.ai one keeps its
+                    // explicit enrollment and is not the creator the scan notifies.
+                    sender.as_ref(),
                 )) {
                     Ok(outcome) => outcome,
                     Err(error) if queued => {

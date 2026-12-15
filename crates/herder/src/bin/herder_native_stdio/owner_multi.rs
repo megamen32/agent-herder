@@ -902,11 +902,7 @@ impl MultiOwner {
         if paged_search {
             let mut scope = args.clone();
             let cursor = scope.remove("cursor");
-            let snapshot = URL_SAFE_NO_PAD.encode(Sha256::digest(
-                json!([&self.primary().policy.principal.0, scope, &rows, &sources])
-                    .to_string()
-                    .as_bytes(),
-            ));
+            let snapshot = URL_SAFE_NO_PAD.encode(Sha256::digest(json!([&self.primary().policy.principal.0, scope, &rows, &sources]).to_string().as_bytes()));
             let offset = if let Some(cursor) = cursor.filter(|v| !v.is_null()) {
                 let Some(cursor) = cursor.as_str().filter(|s| s.len() <= 4096) else {
                     return Ok(denied("invalid_cursor"));
@@ -924,14 +920,17 @@ impl MultiOwner {
             } else {
                 0
             };
-            let total = rows.len();
-            let end = offset.saturating_add(50).min(total);
-            let next =
-                (end < total).then(|| URL_SAFE_NO_PAD.encode(json!([snapshot, end]).to_string()));
+            let (total, end) = (rows.len(), offset.saturating_add(50).min(rows.len()));
+            let next = (end < total).then(|| URL_SAFE_NO_PAD.encode(json!([snapshot, end]).to_string()));
             let mut result = json!({"total_hits":total,
                 "coverage":if complete {"complete"} else {"partial"},"complete":complete && next.is_none(),
                 "has_more":next.is_some(),"next_cursor":next,"scope":"configured_owner_instances","sources":sources});
             result[field] = json!(&rows[offset..end]);
+            // A parent asking for its children also hears what each one is doing now.
+            if field == "sessions" && args.get("parent").is_some_and(Value::is_string) && let Some(page) = result[field].as_array_mut() {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+                result["children"] = herder::application::session_children::annotate(page, now, herder::application::session_children::STALLED_AFTER_MS);
+            }
             return Ok(CallToolResult::structured(result).into());
         }
         let mut value = json!({"complete":complete,"next_cursor":null,"scope":"configured_owner_instances", "sources":sources});

@@ -196,7 +196,7 @@ pub const FLAT: &[Flat] = &[
         name: "session_list",
         tool: "sessions",
         action: Some("list"),
-        description: "List registered sessions for an owner instance.",
+        description: "List registered sessions. Your children in one call: pass parent = your own native session ID (a claude.ai thread: its session_… ID); each row then carries activity (state, ageSeconds, doing) and the result a children summary.",
         read_only: true,
     },
     Flat {
