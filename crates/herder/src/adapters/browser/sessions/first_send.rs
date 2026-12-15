@@ -28,7 +28,12 @@ impl Sessions {
         let result = self
             .first_attempt(config, send_deadline, key, input, text, files)
             .await;
-        if config.provider == Provider::ChatGpt {
+        // Definite pre-click refusals already restored (or retained) the
+        // backup on the exact sending tab. Do not retry in another tab after
+        // a lost restore/fence response.
+        if config.provider == Provider::ChatGpt
+            && matches!(result, Ok(_) | Err(BrowserSubmitError::Unknown))
+        {
             self.finish_foreign(config, key, text, &result).await;
         }
         self.foreign_copy = None;
