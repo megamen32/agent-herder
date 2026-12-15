@@ -69,17 +69,12 @@ pub struct ChatGptSendReceipt {
 pub struct ChatGptReader {
     cdp: PageConnection,
     account_scope: String,
-    fresh_blank: bool,
-    /// Model label requested for the next send; `None` uses the owner default.
-    model: Option<String>,
+    fresh_blank: bool, pub(crate) model: Option<String>, // requested for the next send
 }
 
 impl ChatGptReader {
     pub(crate) fn from_extension(cdp: PageConnection, scope: &str, fresh_blank: bool) -> Self {
         Self { cdp, account_scope: scope.to_owned(), fresh_blank, model: None }
-    }
-    pub(crate) fn set_model(&mut self, model: Option<&str>) {
-        self.model = model.map(str::to_owned);
     }
     pub(crate) fn resume_verified_blank(&mut self) {
         if let PageConnection::Bezbrowser { created, .. } = &mut self.cdp { *created = true; self.fresh_blank = true; }
@@ -131,8 +126,7 @@ impl ChatGptReader {
         let mut reader = Self {
             cdp: cdp.into(),
             account_scope: expected_account_scope.to_ascii_lowercase(),
-            fresh_blank: true,
-            model: None,
+            fresh_blank: true, model: None,
         };
         match reader.cdp.wait_for_origin("https://chatgpt.com").await {
             Ok(true) => {}
@@ -176,8 +170,7 @@ impl ChatGptReader {
         Ok(Self {
             cdp: cdp.into(),
             account_scope: expected,
-            fresh_blank: false,
-            model: None,
+            fresh_blank: false, model: None,
         })
     }
 
@@ -221,8 +214,7 @@ impl ChatGptReader {
         Ok(Self {
             cdp: cdp.into(),
             account_scope: expected_account_scope.to_ascii_lowercase(),
-            fresh_blank: false,
-            model: None,
+            fresh_blank: false, model: None,
         })
     }
 

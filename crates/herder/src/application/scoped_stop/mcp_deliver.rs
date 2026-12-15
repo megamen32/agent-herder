@@ -313,12 +313,8 @@ impl<C: BoundedNativeHandoff> BoundedNativeHandoff for KeyBoundHandoff<'_, C> {
     ) -> Result<crate::domain::turn_settings::TurnSettings, SubmitError> {
         self.inner.current_turn_settings(address)
     }
-    fn codex_turn_settings(&self) -> bool {
-        self.inner.codex_turn_settings()
-    }
-    fn model_switch(&self) -> bool {
-        self.inner.model_switch()
-    }
+    fn codex_turn_settings(&self) -> bool { self.inner.codex_turn_settings() }
+    fn model_switch(&self) -> bool { self.inner.model_switch() }
     fn preferred_delivery_mode(&self) -> Option<SendMode> {
         self.inner.preferred_delivery_mode()
     }

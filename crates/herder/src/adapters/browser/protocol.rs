@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{io, path::Path};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 const MAX_FRAME: usize = 4 * 1024 * 1024;
-mod methods; mod watchdog;
+mod methods; mod model; mod watchdog;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RpcError {
@@ -72,24 +72,6 @@ fn native_id<'a>(params: &'a Value, key: &str) -> Result<&'a str, RpcError> {
         .as_str()
         .filter(|s| super::valid_label(s) && s.trim() == *s)
         .ok_or(RpcError::Invalid)
-}
-
-/// Optional model label for this send; only ChatGPT selects it in the page.
-fn send_model(options: &Value) -> Result<Option<&str>, RpcError> {
-    match options.get("model") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(m)) if m.len() <= 200 => Ok(Some(m.as_str())),
-        Some(_) => Err(RpcError::Invalid),
-    }
-}
-
-#[test]
-fn send_model_accepts_only_a_short_label() {
-    assert_eq!(send_model(&json!({})).ok(), Some(None));
-    assert_eq!(send_model(&json!({"model":null})).ok(), Some(None));
-    assert_eq!(send_model(&json!({"model":"6.2 Sol Instant"})).ok(), Some(Some("6.2 Sol Instant")));
-    assert!(send_model(&json!({"model":1})).is_err());
-    assert!(send_model(&json!({"model":"x".repeat(201)})).is_err());
 }
 
 fn send_options(
@@ -300,7 +282,7 @@ impl Runner {
                 let mut result =
                     json!({"inputId":key,"sessionId":id,"harness":config.provider.name()});
                 let admission = match sessions
-                    .send(config, id, key, text, &files, recovery.as_ref(), send_model(&params["options"])?)
+                    .send(config, id, key, text, &files, recovery.as_ref(), model::send_model(&params["options"])?)
                     .await
                 {
                     Ok(native) => {
