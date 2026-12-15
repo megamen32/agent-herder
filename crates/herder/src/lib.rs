@@ -40,6 +40,7 @@ pub mod adapters {
     pub mod chatgpt;
     pub mod deepseek;
     pub mod external_registry;
+    pub mod legacy_launcher;
     pub mod zai;
     pub mod zcode {
         pub mod ahap_projection;

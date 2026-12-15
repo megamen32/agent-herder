@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn registry_decisions_depend_on_flags_not_harness_names() {
+    let mut caps = caps();
+    caps.get_mut("claude").unwrap().inventory = true;
+    caps.get_mut("fast-agent").unwrap().reconcile_inventory = true;
+    caps.get_mut("zcode").unwrap().settle_completed = true;
+    caps.get_mut("codex").unwrap().inventory = false;
+    caps.get_mut("codex").unwrap().reconcile_inventory = false;
+    caps.get_mut("codex").unwrap().settle_completed = false;
+    let mut r = load(vec![], vec![]);
+    assert!(r.upsert(vec![item("claude", "/a")], &caps).is_ok());
+    assert!(r.upsert(vec![item("codex", "/a")], &caps).is_err());
+    r.upsert(vec![item("fast-agent", "/a")], &caps).unwrap();
+    assert_eq!(r.reconcile(&["fast-agent"], &[], &caps), 1);
+    let mut turn = turn();
+    turn["harness"] = json!("zcode");
+    let mut r = load(vec![turn], vec![]);
+    let expected = r.0["sessions"][0].clone();
+    let mut done = item("zcode", "/a");
+    done["verdict"] = json!({"verdict":"completed","confidence":1,"judgedAt":B,"reason":"ok"});
+    assert!(r.settle(&caps, &expected, None, done, true).unwrap());
+    let mut r = load(vec![super::tests::turn()], vec![]);
+    let expected = r.0["sessions"][0].clone();
+    let mut done = item("codex", "/a");
+    done["verdict"] = json!({"verdict":"completed","confidence":1,"judgedAt":B,"reason":"ok"});
+    assert!(!r.settle(&caps, &expected, None, done, true).unwrap());
+    let mut r = load(vec![super::tests::turn()], vec![]);
+    assert_eq!(r.prune(millis(A).unwrap(), &caps).0, 0);
+    caps.get_mut("codex").unwrap().native_inventory = false;
+    assert_eq!(r.prune(millis(A).unwrap(), &caps).0, 1);
+}
+
+#[test]
 fn capabilities_control_each_registry_operation() {
     let declared = caps();
     let none = HashMap::new();
