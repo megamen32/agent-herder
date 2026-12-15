@@ -118,7 +118,7 @@ impl Store {
         Ok(Record {
             request_id: id.into(),
             question: serde_json::from_str(&body).map_err(|_| "store_unavailable")?,
-            status: if expired {
+            status: if expired || receipt.as_deref().is_some_and(|raw| raw.contains(r#""withdrawn":true"#)) {
                 "cancelled"
             } else if receipt.is_some() {
                 "resumed"
@@ -255,11 +255,12 @@ mod tests {
 
         let path = temp("open");
         let store = Store::open(&path).unwrap();
-        store.create(&scope, "handoff:1", &question).unwrap();
+        let record = store.create(&scope, "handoff:1", &question).unwrap();
         assert!(!store.withdraw(&scope, "handoff:other").unwrap());
         assert!(store.has_outstanding(&scope).unwrap(), "another key leaves the question open");
         assert!(store.withdraw(&scope, "handoff:1").unwrap());
         assert!(!store.has_outstanding(&scope).unwrap());
+        assert_eq!(store.get(&scope, &record.request_id).unwrap().status, "cancelled", "a withdrawn question never reads as resumed");
         assert!(!store.withdraw(&scope, "handoff:1").unwrap(), "nothing left to withdraw");
         drop(store);
 

@@ -66,7 +66,7 @@ pub fn is_continue_label(text: &str) -> bool {
 pub fn classify(key: &str, text: &str) -> Handoff {
     let text = printable(text, MAX_TEXT);
     // Only the page's own exact key can name the button in a click.
-    let kind = if !key.is_empty() && printable(key, MAX_KEY) == key && is_continue_label(&text) {
+    let kind = if !key.is_empty() && key.len() <= MAX_KEY && printable(key, MAX_KEY) == key && is_continue_label(&text) {
         "continue"
     } else {
         "other"

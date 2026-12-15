@@ -161,6 +161,14 @@ test('the operation clicks one exact button once and answers only a dialog the c
   foreign.remove();
   await vm.runInContext(`globalThis[Symbol.for('agent-herder.chatgpt.handoff')].clear()`, context);
 
+  // Nested dialog wrappers name one button twice: it is still a single candidate.
+  target.onclick = () => append(main(), '<div aria-modal="true"><div role="dialog"><button data-d-component="button">Cancel</button>' +
+    '<button data-d-component="button">Continue</button></div></div>');
+  assert.deepEqual(plain(await click()), {clicked: true, key, text: 'Продолжить разработку PR 1', confirmed: true}, 'nested dialog wrappers');
+  assert.equal(document.querySelector('[role="dialog"]').querySelectorAll('button')[1].clicks, 1);
+  document.querySelector('[aria-modal]').remove();
+  await vm.runInContext(`globalThis[Symbol.for('agent-herder.chatgpt.handoff')].clear()`, context);
+
   // A new dialog with two candidate buttons, or only a dismissal, is not guessed at.
   for (const [name, html] of [
     ['two candidates', '<div role="alertdialog"><button data-d-component="button">Continue</button><button data-d-component="button">Try faster</button></div>'],
