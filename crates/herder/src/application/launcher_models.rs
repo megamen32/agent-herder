@@ -188,14 +188,13 @@ pub struct Resolution<'a> {
     pub caps: &'a HarnessCaps,
     pub model: &'a str,
     pub leaves: &'a [(&'a str, &'a str)],
+    pub restricted_pattern: &'a str,
 }
 
 fn restricted_allowed(model: &str, resolution: &Resolution<'_>) -> bool {
-    let Some(closed) = resolution
-        .caps
-        .quota_restricted_pattern
-        .as_deref()
-        .and_then(|p| Regex::new(p).ok())
+    let Some(closed) = (!resolution.restricted_pattern.is_empty())
+        .then(|| Regex::new(resolution.restricted_pattern).ok())
+        .flatten()
     else {
         return false;
     };
@@ -330,9 +329,6 @@ mod tests {
             quota_fallback: true,
             quota_operator: true,
             quota_continuation_prefix: Some("omniroute/".into()),
-            quota_restricted_pattern: Some(
-                "(^|[^a-z0-9])(gpt|codex|claude|anthropic)([^a-z]|$)".into(),
-            ),
             ..Default::default()
         };
         let retry = HarnessCaps {
@@ -372,13 +368,22 @@ mod tests {
                 caps: &full,
                 model: A,
                 leaves,
+                restricted_pattern: "(^|[^a-z0-9])(gpt|codex|claude|anthropic)([^a-z]|$)",
             };
             assert!(!restricted_allowed(B, &r));
+            let missing_policy = Resolution {
+                restricted_pattern: "",
+                ..r
+            };
+            assert!(!restricted_allowed(A, &missing_policy));
             let selection = Selection {
                 project: Project::Valid {
                     model_allowed: true,
                     recovery_models: &[A],
-                    operator: OperatorGate::Restricted(Some(r)),
+                    operator: OperatorGate::Restricted(Some(Resolution {
+                        restricted_pattern: "(^|[^a-z0-9])(gpt|codex|claude|anthropic)([^a-z]|$)",
+                        ..missing_policy
+                    })),
                 },
                 ..s
             };

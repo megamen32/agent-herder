@@ -13,31 +13,6 @@ use std::{
 /// response arrives in 1.5-3.4 s, so a shorter budget drops healthy reads.
 const READ_BUDGET: Duration = Duration::from_millis(4000);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Provider {
-    Glm,
-    MiniMax,
-    Codex,
-}
-
-pub fn model_provider(model: &str) -> Option<Provider> {
-    let model = model.to_ascii_lowercase();
-    if model.starts_with("codex/") || model.starts_with("gpt-") {
-        return Some(Provider::Codex);
-    }
-    let route = model
-        .strip_prefix("account:")
-        .or_else(|| model.strip_prefix("omniroute/"))
-        .unwrap_or(&model);
-    match route.split_once('/')?.0 {
-        "glm" | "zai" | "z-ai" | "zai-individual-coding-plan" | "zai-coding-plan" => {
-            Some(Provider::Glm)
-        }
-        "minimax-coding-plan" => Some(Provider::MiniMax),
-        _ => None,
-    }
-}
-
 pub fn adapter(provider: &str, base_url: Option<&str>) -> &'static str {
     let host = base_url
         .and_then(|s| reqwest::Url::parse(s).ok())
@@ -63,6 +38,7 @@ pub fn adapter(provider: &str, base_url: Option<&str>) -> &'static str {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum Source {
     Router(&'static str),
     Plan(&'static str),
@@ -460,6 +436,16 @@ mod tests {
         let v = json!({"state":"reported","limit_reached":true,"allowed":true});
         assert!(!exhausted("codex", &v));
         assert!(exhausted("glm", &v));
+        for (provider, expected) in [
+            ("ocx", Source::Router("ocx")),
+            ("omniroute", Source::Router("omniroute")),
+            ("codex", Source::Plan("codex")),
+            ("zai", Source::Plan("glm")),
+            ("minimax", Source::Plan("minimax")),
+            ("other", Source::Unknown),
+        ] {
+            assert_eq!(source(provider, None).1, expected);
+        }
     }
     #[test]
     fn quota_windows_follow_official_fields() {

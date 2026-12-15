@@ -232,6 +232,13 @@ async fn read_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn undeclared_provider_does_not_read_an_adapter() {
+        let value = read_snapshot("unknown-fixture", "model", None, None).await;
+        assert_eq!(value["state"], "unknown");
+        assert_eq!(value["error_class"], "unrecognized_provider");
+    }
     fn backend(n: Option<u64>) -> BackendQuota {
         let mut b = BackendQuota::unknown("fixture", "unknown");
         b.remaining = n;

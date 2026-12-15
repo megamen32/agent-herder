@@ -47,7 +47,10 @@ fn unadvertised_capabilities_do_not_enable_recovery() {
 
 #[test]
 fn fallback_without_wait_never_retries_original() {
-    let caps = HarnessCaps { quota_fallback: true, ..Default::default() };
+    let caps = HarnessCaps {
+        quota_fallback: true,
+        ..Default::default()
+    };
     let mut r = read(Kind::Quota);
     r.caps = &caps;
     let q = enroll(None, r.proof, r, &[ALT], None, 0).unwrap();
@@ -57,8 +60,14 @@ fn fallback_without_wait_never_retries_original() {
 
 #[test]
 fn operator_capability_works_without_ordinary_fallback() {
-    let caps = HarnessCaps { quota_operator: true, ..Default::default() };
-    let mut r = read(Kind::Cohort { authorization: "approved-key", completed: 0 });
+    let caps = HarnessCaps {
+        quota_operator: true,
+        ..Default::default()
+    };
+    let mut r = read(Kind::Cohort {
+        authorization: "approved-key",
+        completed: 0,
+    });
     r.caps = &caps;
     assert!(enroll(None, r.proof, r, &[ALT], None, 0).is_some());
 }
