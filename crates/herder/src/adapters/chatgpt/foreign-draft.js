@@ -1,12 +1,13 @@
 const foreignDraftPlan = ({available, clean, settled, readable, text, action, saved, prior}) => {
-  if (!available || !settled) return 'refuse';
-  if (!clean) return 'attachments';
-  if (!readable) return 'refuse';
-  if (action === 'capture') return text === '' ? 'empty' : 'save';
-  if (action === 'clear') return text === saved && saved !== '' ? 'clear' : 'refuse';
+  if (action === 'capture') {
+    if (!available || !settled || !clean || !readable) return 'ask';
+    return text === '' ? 'empty' : 'save';
+  }
+  if (!available || !settled || !clean || !readable) return 'proceed_with_warning';
+  if (action === 'clear') return text === saved && saved !== '' ? 'clear' : 'proceed_with_warning';
   if (action === 'restore') return text === saved ? 'already' : text === '' ? 'insert' :
-    typeof prior === 'string' && prior !== '' && text === prior ? 'replace' : 'refuse';
-  return 'refuse';
+    typeof prior === 'string' && prior !== '' && text === prior ? 'replace' : 'proceed_with_warning';
+  return 'proceed_with_warning';
 };
 
 // Only plain text, paragraph breaks, and the composer's generated autolinks
@@ -50,21 +51,76 @@ async function useForeignDraft(request, {exact, surface, sameAccount}) {
     const available = exact(null) && !busy && !!form && !editor.disabled && !editor.readOnly &&
       editor.getAttribute('aria-disabled') !== 'true' &&
       !document.querySelector('[data-message-author-role],[data-user-message-bubble]');
-    const clean = !!form && !form.querySelector(preview) &&
+    const clean = !!editor && !!form && !form.querySelector(preview) &&
       ![...document.querySelectorAll('input[type="file"]')].some(input => input.files?.length) &&
       !editor.querySelector('img,video,audio,canvas,svg,[contenteditable="false"]');
     const settled = w?.scope !== request.scope || w.target !== null ||
       !(w.outsideSend || (w.clicked && !w.confirmed) || (w.editor === editor && w.batch && !w.batch.changed));
-    const text = available && clean ? readableForeignDraft(editor) : null;
+    const text = available ? readableForeignDraft(editor) : null;
     const decision = foreignDraftPlan({available, clean, settled, readable: text !== null,
       text, action: request.action, saved: request.text, prior: request.prior});
-    return {editor, form, text, decision, available, clean, settled};
+    return {editor, form, text, decision, available, clean, settled,
+      html: editor?.innerHTML, raw: editor && useChatGptComposer.draft(editor),
+      previews: form ? [...form.querySelectorAll(preview)] : [],
+      previewHtml: form ? [...form.querySelectorAll(preview)].map(node=>node.outerHTML) : [],
+      files: [...document.querySelectorAll('input[type="file"]')].flatMap(input => [...(input.files || [])])};
   };
   for (let i = 0; i < 60 && exact(null) && !surface().editor; ++i) await pause(100);
   if (!await sameAccount()) return {status:'refuse'};
   let current = snapshot();
-  if (request.action === 'capture') return current.decision === 'save'
-    ? {status:'save', text:current.text} : {status:current.decision};
+  const captureKey = Symbol.for('agent-herder.chatgpt.foreignDraftCapture');
+  if (request.action === 'capture') {
+    globalThis[captureKey] = {scope:request.scope, nonce:request.prior, current};
+    return {status:current.decision, text:current.text ?? (current.available && typeof current.raw === "string" ? new TextDecoder().decode(new TextEncoder().encode(current.raw)) : null),
+      reason:!current.clean && current.editor && current.form ? 'attachments' : 'unreadable'};
+  }
+  if (request.action === 'discard') {
+    const captured = globalThis[captureKey];
+    delete globalThis[captureKey];
+    const before = captured?.current;
+    const same = (a,b) => a.length === b.length && a.every((x,i) => x === b[i]);
+    if (!before || captured.scope !== request.scope || captured.nonce !== request.prior ||
+        !current.available || !current.settled || current.editor !== before.editor ||
+        current.form !== before.form || current.html !== before.html || current.raw !== before.raw ||
+        !same(current.previews,before.previews) || !same(current.previewHtml,before.previewHtml) || !same(current.files,before.files) ||
+        (!current.clean && request.text !== "attachments")) return {status:'proceed_with_warning'};
+    // Loss is explicitly approved for this snapshot, not for later owner edits.
+    const {editor, form} = current;
+    const remove = '[data-testid*="remove-file"],[aria-label^="Remove file" i],[aria-label^="Remove attachment" i],' +
+      '[aria-label^="Remove image" i],[aria-label^="Удалить файл" i],[aria-label^="Удалить вложение" i],[aria-label^="Удалить изображение" i]';
+    for (const button of form.querySelectorAll(remove)) button.click();
+    for (const input of document.querySelectorAll('input[type="file"]')) {
+      if (input.files?.length && (input.form === form || input.closest('form') === form || (!input.form && ['upload-files','upload-photos'].includes(input.id)))) {
+        input.value = '';
+        input.dispatchEvent(new Event('change', {bubbles:true}));
+      }
+    }
+    current = snapshot();
+    if (!current.available || !current.settled || current.editor !== editor || current.form !== form ||
+        current.raw !== before.raw || current.html !== before.html || current.files.length || current.previews.some(node => !editor.contains(node))) return {status:'proceed_with_warning'};
+    editor.focus();
+    let selected;
+    if (typeof editor.select === 'function') {
+      editor.select();
+      selected = editor.selectionStart === 0 && editor.selectionEnd === editor.value.length;
+    } else {
+      const selection = getSelection();
+      selection.selectAllChildren(editor);
+      selected = selection.rangeCount === 1 && selection.anchorNode === editor && selection.anchorOffset === 0 &&
+        selection.focusNode === editor && selection.focusOffset === editor.childNodes.length;
+    }
+    const focused = snapshot();
+    if (!selected || document.activeElement !== editor || !focused.available || !focused.settled ||
+        focused.editor !== editor || focused.form !== form || focused.html !== current.html ||
+        focused.raw !== current.raw || !same(focused.previews,current.previews) || !same(focused.previewHtml,current.previewHtml) || !same(focused.files,current.files))
+      return {status:'proceed_with_warning'};
+    document.execCommand('delete');
+    await pause(2000);
+    if (!await sameAccount()) return {status:'refuse'};
+    current = snapshot();
+    return {status:current.available && current.settled && current.clean && current.text === '' ?
+      'cleared' : 'proceed_with_warning'};
+  }
   if (current.decision === 'already') return {status:'restored'};
   if (!['clear','insert','replace'].includes(current.decision)) return {status:current.decision};
   const {editor, form, text, decision} = current;

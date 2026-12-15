@@ -1015,14 +1015,10 @@ impl ScopedAuthority {
             tx.commit().map_err(|_| GateError::Store)?;
             return Ok(DurableDispatch::BrowserOutcomeUnknown(*diagnostic));
         }
-        let receipt = match outcome {
-            Ok(admission)
-                if admission.receipt.target == *b.address
-                    && !admission.receipt.native_id.is_empty() =>
-            {
-                Some(admission.receipt)
-            }
-            _ => None,
+        let (receipt, warning) = match outcome {
+            Ok(admission) if admission.receipt.target == *b.address && !admission.receipt.native_id.is_empty() =>
+                (Some(admission.receipt), admission.warning),
+            _ => (None, None),
         };
         if let Some(receipt) = receipt {
             let stored =
@@ -1032,6 +1028,9 @@ impl ScopedAuthority {
                 let n=writer.connection().execute("UPDATE intents SET state='admitted',updated_at=?2 WHERE intent_id=?1 AND state='dispatching' AND native_receipt IS NOT NULL", params![b.intent_id,now]).map_err(|_|GateError::Store)?;
                 if n == 1 {
                     writer.connection().execute("UPDATE humanstop_dispatches SET phase='finished',updated_at=?2 WHERE intent_id=?1 AND phase='handing_off'",params![b.intent_id,now]).map_err(|_|GateError::Store)?;
+                    if let Some(warning) = warning {
+                        let _ = writer.connection().execute("UPDATE tasks SET result_json=?2 WHERE task_id=(SELECT task_id FROM intents WHERE intent_id=?1) AND status<>'completed'",params![b.intent_id,serde_json::json!({"native_warning":warning}).to_string()]);
+                    }
                     return Ok(DurableDispatch::Admitted(receipt));
                 }
             }

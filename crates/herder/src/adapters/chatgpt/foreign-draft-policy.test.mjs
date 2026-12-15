@@ -8,22 +8,22 @@ const [composer, source] = await Promise.all(['composer.js','foreign-draft.js']
 const {foreignDraftPlan, readableForeignDraft} = vm.runInNewContext(
   composer + '\n' + source + '\n;({foreignDraftPlan,readableForeignDraft})', {TextEncoder, TextDecoder});
 
-test('foreign draft decisions are fail closed', () => {
+test('foreign draft decisions ask or warn rather than fail closed', () => {
   const base = {available:true, clean:true, settled:true, readable:true, text:'ёж\n—',
     action:'capture', saved:'ёж\n—', prior:'our prompt'};
   for (const [name, facts, expected] of [
     ['safe capture', {}, 'save'], ['empty capture', {text:''}, 'empty'],
-    ['unavailable', {available:false}, 'refuse'], ['busy', {settled:false}, 'refuse'],
-    ['attachments', {clean:false}, 'attachments'], ['partial read', {readable:false}, 'refuse'],
+    ['unavailable', {available:false}, 'ask'], ['busy', {settled:false}, 'ask'],
+    ['attachments', {clean:false}, 'ask'], ['partial read', {readable:false}, 'ask'],
     ['clear exact copy', {action:'clear'}, 'clear'],
-    ['concurrent edit', {action:'clear',text:'changed'}, 'refuse'],
-    ['no clear empty', {action:'clear',text:'',saved:''}, 'refuse'],
+    ['concurrent edit', {action:'clear',text:'changed'}, 'proceed_with_warning'],
+    ['no clear empty', {action:'clear',text:'',saved:''}, 'proceed_with_warning'],
     ['already restored', {action:'restore'}, 'already'],
     ['restore empty', {action:'restore',text:''}, 'insert'],
     ['replace own known prompt', {action:'restore',text:'our prompt'}, 'replace'],
-    ['do not overwrite new foreign draft', {action:'restore',text:'newer'}, 'refuse'],
-    ['do not replace without prior', {action:'restore',text:'our prompt',prior:null}, 'refuse'],
-    ['attachment after save', {action:'restore',clean:false}, 'attachments'],
+    ['do not overwrite new foreign draft', {action:'restore',text:'newer'}, 'proceed_with_warning'],
+    ['do not replace without prior', {action:'restore',text:'our prompt',prior:null}, 'proceed_with_warning'],
+    ['attachment after save', {action:'restore',clean:false}, 'proceed_with_warning'],
   ]) assert.equal(foreignDraftPlan({...base,...facts}), expected, name);
 });
 

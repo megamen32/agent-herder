@@ -70,6 +70,37 @@ impl DraftStore {
         Ok(Some(record))
     }
 
+    pub(in crate::adapters::browser) fn foreign_memory(
+        &self,
+        key: &str,
+        text: String,
+        prompt: &str,
+    ) -> ForeignDraft {
+        ForeignDraft {
+            binding: self.target_binding.clone(),
+            key: key.into(),
+            sha256: digest(&text),
+            prompt_sha256: digest(prompt),
+            text,
+        }
+    }
+
+    pub(in crate::adapters::browser) fn remove_matching_foreign(
+        &self,
+        key: &str,
+        copy: &ForeignDraft,
+    ) -> io::Result<()> {
+        match self.load_foreign(key)? {
+            None => Ok(()),
+            Some(saved)
+                if saved.sha256 == copy.sha256 && saved.prompt_sha256 == copy.prompt_sha256 =>
+            {
+                self.remove_foreign(key)
+            }
+            Some(_) => Ok(()), // a different recovery copy belongs to the earlier attempt
+        }
+    }
+
     // Caller holds the home lease. create_new + fsync before any browser mutation,
     // and no replacement of an older unresolved copy.
     pub(in crate::adapters::browser) fn save_foreign(
@@ -79,13 +110,7 @@ impl DraftStore {
         prompt: &str,
     ) -> io::Result<ForeignDraft> {
         let (_, dir, guard) = self.directory(false)?;
-        let record = ForeignDraft {
-            binding: self.target_binding.clone(),
-            key: key.into(),
-            sha256: digest(&text),
-            prompt_sha256: digest(prompt),
-            text,
-        };
+        let record = self.foreign_memory(key, text, prompt);
         if !valid(&record, key, &self.target_binding) {
             return Err(invalid_record());
         }

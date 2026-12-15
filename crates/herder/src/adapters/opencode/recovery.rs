@@ -526,9 +526,7 @@ impl OpenCodeSessionControl {
         if !inbox_matches(&wire.data, sid, &id, &key.0, Some(message)) {
             return Err(unconfirmed());
         }
-        Ok(Admission {
-            receipt: native_receipt(target, id),
-        })
+        Ok(Admission::from(native_receipt(target, id)))
     }
 
     /// Recover an ACK from the exact projected message or the durable pending inbox.

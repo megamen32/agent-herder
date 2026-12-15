@@ -83,6 +83,7 @@ impl Sessions {
                     page,
                     &self.drafts,
                     FirstSend {
+                        config,
                         key,
                         input,
                         text,
@@ -92,6 +93,7 @@ impl Sessions {
                     },
                     &armed,
                     &mut self.foreign_copy,
+                    &mut self.foreign_warning,
                 )
                 .await
             }
@@ -114,7 +116,7 @@ impl Sessions {
         // owner's text or discard a home tab containing the owner's new edit.
         if foreign_refusal != ForeignRefusal::None {
             if foreign_refusal == ForeignRefusal::Retained {
-                self.foreign_warning(key, "chatgpt_foreign_draft_restore_failed");
+                self.warn_retained_foreign(key);
             }
             match owned {
                 Some(fresh)

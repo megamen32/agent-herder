@@ -4,6 +4,9 @@ use crate::adapters::browser::{
     drafts::foreign::{ForeignDraft, ForeignRecovery},
 };
 use std::cell::Cell;
+#[path = "foreign_confirmation.rs"]
+mod confirmation;
+use confirmation::{Answer, Question};
 
 pub(super) const RESTORE_BUDGET: Duration = Duration::from_secs(8);
 
@@ -14,17 +17,55 @@ fn restoration_allowed(result: &Result<String, BrowserSubmitError>) -> bool {
     )
 }
 
-fn capture_text(value: &Value) -> Result<String, BrowserSubmitError> {
-    use BrowserSubmitError::Refused;
-    match value["status"].as_str() {
-        Some("attachments") => Err(Refused(Refusal::ForeignDraftAttachments)),
-        Some("save") => value["text"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 128 * 1024)
-            .map(str::to_owned)
-            .ok_or(Refused(Refusal::ForeignDraft)),
-        _ => Err(Refused(Refusal::ForeignDraft)),
+#[derive(Debug, PartialEq, Eq)]
+enum ForeignDraftPlan {
+    Save(String),
+    Ask(Question, Option<String>),
+    ProceedWithWarning(String),
+    Empty,
+}
+
+fn foreign_draft_plan(value: &Value, durable: Option<bool>) -> ForeignDraftPlan {
+    let text = value["text"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if value["status"] == "empty" {
+        return ForeignDraftPlan::Empty;
     }
+    if value["reason"] == "attachments" || value["status"] == "attachments" {
+        return ForeignDraftPlan::Ask(Question::Attachments, text);
+    }
+    match (value["status"].as_str(), text, durable) {
+        (Some("save"), Some(text), Some(false)) => ForeignDraftPlan::ProceedWithWarning(text),
+        (Some("save"), Some(text), _) => ForeignDraftPlan::Save(text),
+        (_, text, _) => ForeignDraftPlan::Ask(Question::Unreadable, text),
+    }
+}
+
+fn warning(drafts: &DraftStore, key: &str, code: &str, text: Option<&str>) -> Value {
+    let path = drafts.foreign_path(key).ok();
+    let saved = drafts.load_foreign(key).ok().flatten();
+    let path = path.filter(|_| {
+        saved
+            .as_ref()
+            .is_some_and(|copy| text.is_none_or(|t| copy.text == t))
+    });
+    json!({"code":code,"path":path,"text":text})
+}
+
+fn record_warning(slot: &mut Option<Value>, value: Value) {
+    // Keep earlier warnings when the restore produces a more important one.
+    // Never log the foreign draft text.
+    eprintln!(
+        "{}",
+        json!({"code":value["code"],"path":value["path"],"request_id":value["request_id"]})
+    );
+    let mut value = value;
+    if let Some(previous) = slot.take() {
+        value["previous_warning"] = previous;
+    }
+    *slot = Some(value);
 }
 
 async fn operation(
@@ -42,37 +83,114 @@ async fn operation(
 async fn save_and_clear(
     page: &mut Page,
     drafts: &DraftStore,
-    key: &str,
-    prompt: &str,
+    attempt: &FirstSend<'_>,
     active: &mut Option<ForeignDraft>,
+    warnings: &mut Option<Value>,
 ) -> Result<(), BrowserSubmitError> {
     use BrowserSubmitError::Refused;
-    let value = operation(page, "capture", None, None)
+    let key = attempt.key;
+    let nonce =
+        crate::adapters::browser::drafts::new_uuid().map_err(|_| BrowserSubmitError::BeforeSend)?;
+    let value = operation(page, "capture", None, Some(&nonce))
         .await
-        .ok_or(Refused(Refusal::ForeignDraft))?;
-    let text = capture_text(&value)?;
-    let copy = active.insert(
-        drafts
-            .save_foreign(key, text, prompt)
-            .map_err(|_| Refused(Refusal::ForeignDraft))?,
-    );
-    let cleared = operation(page, "clear", Some(&copy.text), None).await;
-    if cleared
-        .as_ref()
-        .is_some_and(|value| value["status"] == "cleared")
-    {
-        Ok(())
-    } else if cleared
-        .as_ref()
-        .is_some_and(|value| value["status"] == "attachments")
-    {
-        Err(Refused(Refusal::ForeignDraftAttachments))
-    } else {
-        Err(Refused(Refusal::ForeignDraft))
+        .unwrap_or(Value::Null);
+    let (text, ask) = match foreign_draft_plan(&value, None) {
+        ForeignDraftPlan::Empty => return Ok(()),
+        ForeignDraftPlan::Save(text) => (Some(text), None),
+        ForeignDraftPlan::Ask(question, text) => (text, Some(question)),
+        ForeignDraftPlan::ProceedWithWarning(_) => unreachable!(),
+    };
+    if let Some(question) = ask {
+        let until = attempt
+            .deadline
+            .checked_sub(Duration::from_secs(35))
+            .unwrap_or(attempt.deadline)
+            .min(Instant::now() + Duration::from_secs(45));
+        let answer = confirmation::ask(attempt.config, key, &nonce, question, until).await;
+        if answer != Answer::Continue {
+            let code = match answer {
+                Answer::Cancel => "chatgpt_foreign_draft_cancelled",
+                Answer::Unavailable => "chatgpt_foreign_draft_confirmation_unavailable",
+                _ => "chatgpt_foreign_draft_confirmation_pending",
+            };
+            let mut value = warning(drafts, key, code, None);
+            value["request_id"] = json!(nonce);
+            record_warning(warnings, value);
+            return Err(Refused(match answer {
+                Answer::Cancel => Refusal::ForeignDraftCancelled,
+                Answer::Unavailable => Refusal::ForeignDraftConfirmationUnavailable,
+                _ => Refusal::ForeignDraftConfirmationPending,
+            }));
+        }
     }
+    if let Some(text) = text {
+        let copy = match drafts.save_foreign(key, text.clone(), attempt.text) {
+            Ok(copy) => copy,
+            Err(_) => {
+                let ForeignDraftPlan::ProceedWithWarning(text) =
+                    foreign_draft_plan(&json!({"status":"save","text":text}), Some(false))
+                else {
+                    unreachable!()
+                };
+                record_warning(
+                    warnings,
+                    warning(drafts, key, "chatgpt_foreign_draft_save_failed", None),
+                );
+                drafts.foreign_memory(key, text, attempt.text)
+            }
+        };
+        *active = Some(copy);
+    }
+    let cleared = if let Some(question) = ask {
+        let consent = if question == Question::Attachments {
+            "attachments"
+        } else {
+            "unreadable"
+        };
+        operation(page, "discard", Some(consent), Some(&nonce)).await
+    } else {
+        operation(
+            page,
+            "clear",
+            active.as_ref().map(|c| c.text.as_str()),
+            None,
+        )
+        .await
+    };
+    if cleared.as_ref().is_some_and(|v| v["status"] == "cleared") {
+        if let Some(question) = ask {
+            record_warning(
+                warnings,
+                warning(
+                    drafts,
+                    key,
+                    if question == Question::Attachments {
+                        "chatgpt_foreign_draft_attachments_discarded"
+                    } else {
+                        "chatgpt_foreign_draft_unreadable"
+                    },
+                    None,
+                ),
+            );
+        }
+        return Ok(());
+    }
+    // No click is possible at this stage; preserve the old snapshot. A later
+    // baseline still enforces empty composer and exact account/route.
+    record_warning(
+        warnings,
+        warning(
+            drafts,
+            key,
+            "chatgpt_foreign_draft_clear_failed",
+            active.as_ref().map(|c| c.text.as_str()),
+        ),
+    );
+    Ok(())
 }
 
 pub(super) struct FirstSend<'a> {
+    pub config: &'a Config,
     pub key: &'a str,
     pub input: &'a str,
     pub text: &'a str,
@@ -87,9 +205,11 @@ pub(super) async fn submit_first(
     attempt: FirstSend<'_>,
     armed: &Cell<bool>,
     active: &mut Option<ForeignDraft>,
+    warnings: &mut Option<Value>,
 ) -> Result<(String, String), BrowserSubmitError> {
     use BrowserSubmitError::{BeforeSend, Refused, Unknown};
     let FirstSend {
+        config: _,
         key,
         input,
         text,
@@ -108,8 +228,17 @@ pub(super) async fn submit_first(
         let mut result = page.submit_first(text, files, input, prior, &mut arm).await;
         // A foreign draft was refused before the submission ticket was armed.
         // Do not run a second send after any possible click.
-        if result == Err(Refused(Refusal::ForeignDraft)) && !armed.get() {
-            save_and_clear(page, drafts, key, text, active).await?;
+        if matches!(
+            result,
+            Err(Refused(
+                Refusal::ForeignDraft
+                    | Refusal::ForeignDraftAttachments
+                    | Refusal::Attachments
+                    | Refusal::Draft
+            ))
+        ) && !armed.get()
+        {
+            save_and_clear(page, drafts, &attempt, active, warnings).await?;
             result = page
                 .submit_first(
                     text,
@@ -175,9 +304,10 @@ pub(super) async fn restore_refused(
     )
     .await
     .is_ok_and(|value| value.is_some_and(|v| v["status"] == "restored"));
-    if restored && drafts.remove_foreign(key).is_ok() {
+    if restored && drafts.remove_matching_foreign(key, &copy).is_ok() {
         ForeignRefusal::Restored
     } else {
+        *active = Some(copy);
         ForeignRefusal::Retained
     }
 }
@@ -200,13 +330,29 @@ impl Sessions {
         self.foreign_warning.take()
     }
 
+    pub(super) fn warn_retained_foreign(&mut self, key: &str) {
+        record_warning(
+            &mut self.foreign_warning,
+            warning(
+                &self.drafts,
+                key,
+                "chatgpt_foreign_draft_restore_failed",
+                self.foreign_copy.as_ref().map(|c| c.text.as_str()),
+            ),
+        );
+    }
+
     pub(super) fn foreign_warning(&mut self, key: &str, code: &str) {
-        let path = self.drafts.foreign_path(key).ok();
-        let warning = json!({"code":code, "path":path});
-        // The outer AHAP consumer may not expose optional warning fields.
-        // Emit the same metadata on stderr, never the draft itself.
-        eprintln!("{warning}");
-        self.foreign_warning = Some(warning);
+        let copy = self.drafts.load_foreign(key).ok().flatten();
+        record_warning(
+            &mut self.foreign_warning,
+            warning(
+                &self.drafts,
+                key,
+                code,
+                copy.as_ref().map(|c| c.text.as_str()),
+            ),
+        );
     }
 
     // Reuse an existing home anchor if available. Otherwise the BezBrowser
@@ -267,11 +413,19 @@ impl Sessions {
         prior: Option<&str>,
     ) -> bool {
         if self.restore_in_home(config, &copy, prior).await
-            && self.drafts.remove_foreign(key).is_ok()
+            && self.drafts.remove_matching_foreign(key, &copy).is_ok()
         {
             true
         } else {
-            self.foreign_warning(key, "chatgpt_foreign_draft_restore_failed");
+            record_warning(
+                &mut self.foreign_warning,
+                warning(
+                    &self.drafts,
+                    key,
+                    "chatgpt_foreign_draft_restore_failed",
+                    Some(&copy.text),
+                ),
+            );
             false
         }
     }
@@ -287,15 +441,12 @@ impl Sessions {
         match self.drafts.load_foreign(key) {
             Ok(None) => Ok(()),
             Ok(Some(copy)) => {
-                if self.restore_copy(config, key, copy, None).await {
-                    Ok(())
-                } else {
-                    Err(BrowserSubmitError::Refused(Refusal::ForeignDraft))
-                }
+                self.restore_copy(config, key, copy, None).await;
+                Ok(())
             }
             Err(_) => {
                 self.foreign_warning(key, "chatgpt_foreign_draft_restore_failed");
-                Err(BrowserSubmitError::Refused(Refusal::ForeignDraft))
+                Ok(())
             }
         }
     }
@@ -307,9 +458,6 @@ impl Sessions {
         prompt: &str,
         result: &Result<String, BrowserSubmitError>,
     ) {
-        if self.foreign_warning.is_some() {
-            return;
-        }
         let copy = self
             .foreign_copy
             .take()
@@ -320,7 +468,15 @@ impl Sessions {
                 let prior = (result.is_ok() && copy.matches_prompt(prompt)).then_some(prompt);
                 self.restore_copy(config, key, copy, prior).await;
             }
-            Ok(Some(_)) => self.foreign_warning(key, "chatgpt_foreign_draft_restore_pending"),
+            Ok(Some(copy)) => record_warning(
+                &mut self.foreign_warning,
+                warning(
+                    &self.drafts,
+                    key,
+                    "chatgpt_foreign_draft_restore_pending",
+                    Some(&copy.text),
+                ),
+            ),
             Err(_) => self.foreign_warning(key, "chatgpt_foreign_draft_restore_failed"),
         }
     }
@@ -397,25 +553,36 @@ fn restoration_policy_table() {
     ] {
         assert_eq!(restoration_allowed(&result), expected);
     }
-    for (value, expected) in [
-        (json!({"status":"save","text":"ёж\n—"}), Ok("ёж\n—".into())),
+    use ForeignDraftPlan::*;
+    for (value, durable, expected) in [
         (
-            json!({"status":"save","text":""}),
-            Err(Refused(Refusal::ForeignDraft)),
+            json!({"status":"save","text":"ёж"}),
+            None,
+            Save("ёж".into()),
+        ),
+        (
+            json!({"status":"save","text":"ёж"}),
+            Some(false),
+            ProceedWithWarning("ёж".into()),
+        ),
+        (json!({"status":"empty"}), None, Empty),
+        (
+            json!({"status":"ask","reason":"attachments","text":"ёж"}),
+            None,
+            Ask(Question::Attachments, Some("ёж".into())),
+        ),
+        (
+            json!({"status":"ask","reason":"unreadable"}),
+            None,
+            Ask(Question::Unreadable, None),
         ),
         (
             json!({"status":"save","text":null}),
-            Err(Refused(Refusal::ForeignDraft)),
+            None,
+            Ask(Question::Unreadable, None),
         ),
-        (
-            json!({"status":"attachments"}),
-            Err(Refused(Refusal::ForeignDraftAttachments)),
-        ),
-        (
-            json!({"status":"refuse"}),
-            Err(Refused(Refusal::ForeignDraft)),
-        ),
+        (Value::Null, None, Ask(Question::Unreadable, None)),
     ] {
-        assert_eq!(capture_text(&value), expected);
+        assert_eq!(foreign_draft_plan(&value, durable), expected);
     }
 }

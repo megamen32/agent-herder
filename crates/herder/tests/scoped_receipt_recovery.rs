@@ -378,12 +378,10 @@ impl BoundedNativeHandoff for NextControl {
         assert_eq!(message, "next payload");
         assert_eq!(key.0, "next-key");
         self.0.set(self.0.get() + 1);
-        Ok(Admission {
-            receipt: NativeReceipt {
-                target: plan.target,
-                native_id: "next-native-message".into(),
-            },
-        })
+        Ok(Admission::from(NativeReceipt {
+            target: plan.target,
+            native_id: "next-native-message".into(),
+        }))
     }
 }
 struct Reader {
@@ -1352,12 +1350,10 @@ impl BoundedNativeHandoff for CanonicalKeyNative {
         _: &RequestKey,
     ) -> Result<Admission, SubmitError> {
         self.submissions.fetch_add(1, Ordering::SeqCst);
-        Ok(Admission {
-            receipt: NativeReceipt {
-                target: plan.target,
-                native_id: "native-global-key".into(),
-            },
-        })
+        Ok(Admission::from(NativeReceipt {
+            target: plan.target,
+            native_id: "native-global-key".into(),
+        }))
     }
 }
 fn global_keys(fixture: &Fixture) -> Arc<herder::application::delivery_keys::DeliveryKeyRegistry> {

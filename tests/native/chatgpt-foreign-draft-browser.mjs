@@ -57,14 +57,33 @@ try {
     same((await invoke('clear',saved)).status,'cleared');
     same((await invoke('restore',saved)).status,'restored');
     same((await invoke('capture')).text,saved);
-    same((await invoke('clear','different')).status,'refuse');
+    same((await invoke('clear','different')).status,'proceed_with_warning');
     same((await invoke('capture')).text,saved);
     const attachment=document.createElement('div');attachment.dataset.fileId='fixture';editor.parentElement.append(attachment);
-    same((await invoke('capture')).status,'attachments');
-    same((await invoke('clear',saved)).status,'attachments');
+    same((await invoke('capture')).status,'ask');
+    same((await invoke('clear',saved)).status,'proceed_with_warning');
     attachment.remove();
     same((await invoke('capture')).text,saved);
     same((await invoke('clear',saved)).status,'cleared');
+    // Confirmed discard is bound to the same captured DOM and scope.
+    same((await invoke('restore',saved)).status,'restored');
+    const chip=document.createElement('div');chip.dataset.fileId='approved';
+    const remove=document.createElement('button');remove.type='button';remove.setAttribute('aria-label','Remove file');
+    remove.onclick=()=>chip.remove();chip.append(remove);editor.parentElement.append(chip);
+    same((await invoke('capture',null,'approval-1')).status,'ask');
+    same((await invoke('discard','attachments','wrong-approval')).status,'proceed_with_warning');
+    same((await invoke('capture',null,'approval-2')).status,'ask');
+    editor.append('new owner edit');
+    same((await invoke('discard','attachments','approval-2')).status,'proceed_with_warning');
+    same(chip.isConnected,true);
+    same((await invoke('capture',null,'approval-3')).status,'ask');
+    same((await invoke('discard','attachments','approval-3')).status,'cleared');
+    same(chip.isConnected,false);
+    // Unsupported markup is an ask; confirmation permits discarding the
+    // exact snapshot, not sending the original owner content.
+    editor.innerHTML='<strong>partial text</strong>';
+    same((await invoke('capture',null,'approval-4')).status,'ask');
+    same((await invoke('discard','unreadable','approval-4')).status,'cleared');
     const complex='  пробелы  & < > 😀\\n\\nследующая строка  ';
     same((await invoke('restore',complex)).status,'restored');
     same((await invoke('capture')).text,complex);
