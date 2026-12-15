@@ -2,6 +2,7 @@
 //! reads before admission, after the gate and immediately before the effect.
 use super::launcher_identity::SessionKeys;
 use serde_json::Value;
+use crate::domain::harness_caps::HarnessCaps;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
@@ -42,14 +43,14 @@ pub enum Fleet<'a> {
 }
 
 impl Fleet<'_> {
-    fn allows(&self, op: Operation, harness: &str, id: &str, now_ms: i64) -> bool {
+    fn allows(&self, op: Operation, caps: &HarnessCaps, id: &str, now_ms: i64) -> bool {
         if matches!(self, Self::Unconfigured) {
             return true;
         }
         if matches!(op, Operation::Create | Operation::Rollover) {
             return false;
         }
-        if harness == "zcode" {
+        if caps.fleet_bypass {
             return true;
         }
         let Self::Campaign {
@@ -99,6 +100,7 @@ pub enum Question {
 pub struct Snapshot<'a> {
     pub keys: Option<SessionKeys>,
     pub harness: &'a str,
+    pub caps: HarnessCaps,
     pub id: &'a str,
     pub thread_source: Option<&'a str>,
     pub local_owner: bool,
@@ -178,14 +180,14 @@ pub fn decide(op: Operation, sources: &[[Snapshot<'_>; 3]], now_ms: i64) -> Deci
                 || s.permission
                 || matches!(s.question, Question::Pending | Question::Unreadable)
                 || (op == OperatorSend
-                    && (s.harness != "opencode" || s.question != Question::Clear))
-                || !s.fleet.allows(op, s.harness, s.id, now_ms)
+                    && (!s.caps.operator_question || s.question != Question::Clear))
+                || !s.fleet.allows(op, &s.caps, s.id, now_ms)
             {
                 return Defer;
             }
             if semantic {
                 if s.semantic_hold
-                    || !matches!(s.harness, "codex" | "zcode")
+                    || !s.caps.semantic_recovery
                     || !s.policy_enabled
                     || !s.personal.unwrap_or(s.target_allowed)
                 {
@@ -194,7 +196,7 @@ pub fn decide(op: Operation, sources: &[[Snapshot<'_>; 3]], now_ms: i64) -> Deci
             } else if !s.recovery_enabled
                 || !s.retryable
                 || (s.active && !s.stalled)
-                || (s.harness == "opencode" && s.notice_attempt && s.personal == Some(false))
+                || (s.caps.suppress_nonpersonal_notice && s.notice_attempt && s.personal == Some(false))
             {
                 return Defer;
             } else if let (Some(expected), Some(last)) = (reads[0].expected_turn, s.last_turn) {
@@ -226,6 +228,7 @@ mod tests {
             last_turn: Some("t1"),
             keys: session_keys("codex", "s", "/work", None),
             harness: "codex",
+            caps: HarnessCaps { semantic_recovery: true, ..Default::default() },
             id: "s",
             local_owner: true,
             wait: Some(false),
@@ -286,6 +289,7 @@ mod tests {
     fn operator_requires_fresh_question_read_and_rearmed_notice() {
         let open = || Snapshot {
             harness: "opencode",
+            caps: HarnessCaps { operator_question: true, suppress_nonpersonal_notice: true, ..Default::default() },
             keys: session_keys("opencode", "s", "/work", None),
             ..ready()
         };
@@ -416,7 +420,7 @@ mod tests {
                 observed_ms: Some(0),
                 state,
             };
-            fleet.allows(op, "codex", "s", age)
+            fleet.allows(op, &HarnessCaps::default(), "s", age)
         };
         assert!(check(Resume, false, 1_800_000, &state));
         for age in [-60_001, 1_800_001] {
@@ -468,7 +472,8 @@ mod tests {
                 &json!({"heavy":{"admission":"DENIED"},"registry":{}})
             ));
         }
-        assert!(Fleet::Changed.allows(Send, "zcode", "s", 0));
-        assert!(!Fleet::Changed.allows(Create, "zcode", "s", 0));
+        let caps = HarnessCaps { fleet_bypass: true, ..Default::default() };
+        assert!(Fleet::Changed.allows(Send, &caps, "s", 0));
+        assert!(!Fleet::Changed.allows(Create, &caps, "s", 0));
     }
 }

@@ -25,6 +25,7 @@ fn late_completion_only_cancels_matching_reserved_recovery() {
 #[test]
 fn adoption_requires_two_switches_and_fresh_exact_running_turn() {
     let s = Snapshot {
+        caps: &HarnessCaps { adopt_running: true, ..Default::default() },
         harness: "codex",
         session: "s",
         cwd: "/a",

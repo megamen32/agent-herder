@@ -186,6 +186,13 @@ fn admit(harness: &str, capabilities: &Value, required: &[&str]) -> Result<(), A
 }
 
 pub struct Connected(AhapClient);
+impl Connected {
+    pub fn harness_caps(&self) -> Result<crate::domain::harness_caps::HarnessCaps, &'static str> {
+        crate::domain::harness_caps::HarnessCaps::from_init(&serde_json::json!({
+            "harness": self.0.harness(), "capabilities": self.0.capabilities()
+        }))
+    }
+}
 
 impl Candidate {
     pub fn open_reader(self) -> Result<PendingReader, AhapError> {

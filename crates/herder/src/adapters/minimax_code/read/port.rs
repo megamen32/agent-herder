@@ -189,7 +189,7 @@ pub fn serve() -> io::Result<()> {
             .build()
             .map_err(io::Error::other)?,
     };
-    let profile = Profile::new("minimax-code", METHODS).unwrap().with_launcher_caps(&["quickNoList", "quickDirectFirst", "quickDirectOnly", "noSessionConvert"]);
+    let profile = Profile::new("minimax-code", METHODS).unwrap().with_launcher_caps(&["quickNoList", "quickDirectFirst", "quickDirectOnly", "noSessionConvert", "quotaFallback"]);
     stdio::serve(&profile, io::stdin().lock(), io::stdout().lock(), |c| port.invoke(c))
 }
 #[test]

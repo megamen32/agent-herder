@@ -53,6 +53,20 @@ pub struct HarnessCaps {
     pub quota_operator: bool,
     pub quota_retry_429: bool,
     pub quota_continuation_prefix: Option<String>,
+    pub stop_fence: bool,
+    pub stop_check_idle: bool,
+    pub observe_held: bool,
+    pub adopt_running: bool,
+    pub resume_loaded: bool,
+    pub retry_busy_writer: bool,
+    pub fleet_bypass: bool,
+    pub operator_question: bool,
+    pub semantic_recovery: bool,
+    pub suppress_nonpersonal_notice: bool,
+    pub native_inventory: bool,
+    pub inventory: bool,
+    pub reconcile_inventory: bool,
+    pub settle_completed: bool,
 }
 
 impl HarnessCaps {
@@ -118,6 +132,20 @@ impl HarnessCaps {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            stop_fence: caps.get("stopFence") == Some(&Value::Bool(true)),
+            stop_check_idle: caps.get("stopCheckIdle") == Some(&Value::Bool(true)),
+            observe_held: caps.get("observeHeld") == Some(&Value::Bool(true)),
+            adopt_running: caps.get("adoptRunning") == Some(&Value::Bool(true)),
+            resume_loaded: caps.get("resumeLoaded") == Some(&Value::Bool(true)),
+            retry_busy_writer: caps.get("retryBusyWriter") == Some(&Value::Bool(true)),
+            fleet_bypass: caps.get("fleetBypass") == Some(&Value::Bool(true)),
+            operator_question: caps.get("operatorQuestion") == Some(&Value::Bool(true)),
+            semantic_recovery: caps.get("semanticRecovery") == Some(&Value::Bool(true)),
+            suppress_nonpersonal_notice: caps.get("suppressNonpersonalNotice") == Some(&Value::Bool(true)),
+            native_inventory: caps.get("nativeInventory") == Some(&Value::Bool(true)),
+            inventory: caps.get("inventory") == Some(&Value::Bool(true)),
+            reconcile_inventory: caps.get("reconcileInventory") == Some(&Value::Bool(true)),
+            settle_completed: caps.get("settleCompleted") == Some(&Value::Bool(true)),
         })
     }
 }
@@ -183,6 +211,22 @@ pub fn judge_applicable(caps: &HarnessCaps, enabled: bool, selector: Option<(&st
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn launcher_capabilities_are_explicit_and_default_false() {
+        let empty = HarnessCaps::from_init(&json!({"harness":"custom","capabilities":{}})).unwrap();
+        assert!(!empty.stop_fence);
+        assert!(!empty.stop_check_idle);
+        assert!(!empty.quota_fallback);
+        assert!(!empty.observe_held && !empty.adopt_running && !empty.resume_loaded);
+        assert!(!empty.retry_busy_writer && !empty.fleet_bypass && !empty.operator_question);
+        assert!(!empty.semantic_recovery && !empty.suppress_nonpersonal_notice);
+        assert!(!empty.inventory && !empty.native_inventory && !empty.reconcile_inventory && !empty.settle_completed);
+        let declared = HarnessCaps::from_init(&json!({"harness":"custom","capabilities":{
+            "stopFence":true,"stopCheckIdle":true,"quotaFallback":true
+        }}))
+        .unwrap();
+        assert!(declared.stop_fence && declared.stop_check_idle && declared.quota_fallback);
+    }
 
     #[test]
     fn launcher_features_are_explicit_and_default_to_false() {

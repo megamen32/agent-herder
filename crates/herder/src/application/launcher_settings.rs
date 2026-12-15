@@ -252,6 +252,7 @@ impl Settings {
     }
     pub fn effective(
         &self,
+        caps: &crate::domain::harness_caps::HarnessCaps,
         harness: &str,
         id: &str,
         cwd: &str,
@@ -322,7 +323,7 @@ impl Settings {
             cwd: out_cwd,
             updated_at,
             wait_for_quota: wait,
-            fallback_for_quota: harness != "codex" && fallback,
+            fallback_for_quota: caps.quota_fallback && fallback,
             quota_source,
             quota_override,
         })
@@ -371,6 +372,7 @@ impl Settings {
     }
     pub fn set_harness_quota(
         &mut self,
+        caps: &crate::domain::harness_caps::HarnessCaps,
         harness: &str,
         wait: Option<bool>,
         fallback: Option<bool>,
@@ -378,8 +380,8 @@ impl Settings {
     ) -> Result<(), &'static str> {
         key(harness, "validation", ".")?;
         timestamp(now)?;
-        if harness == "codex" && fallback == Some(true) {
-            return Err("Codex supports original-model quota waiting only");
+        if !caps.quota_fallback && fallback == Some(true) {
+            return Err("adapter does not support quota fallback");
         }
         let prior = self
             .wait_for_quota_harnesses
@@ -403,6 +405,7 @@ impl Settings {
     }
     pub fn set_session_quota(
         &mut self,
+        caps: &crate::domain::harness_caps::HarnessCaps,
         harness: &str,
         id: &str,
         cwd: &str,
@@ -412,8 +415,8 @@ impl Settings {
     ) -> Result<(), &'static str> {
         let (base, cwd) = key(harness, id, cwd)?;
         timestamp(now)?;
-        if harness == "codex" && fallback == Some(true) {
-            return Err("Codex supports original-model quota waiting only");
+        if !caps.quota_fallback && fallback == Some(true) {
+            return Err("adapter does not support quota fallback");
         }
         let prior = self
             .wait_for_quota_sessions

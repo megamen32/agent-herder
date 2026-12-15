@@ -28,6 +28,9 @@ fn lifecycle_profile_is_partial() {
     assert!(caps.quick_snapshot_or_native && caps.full_list && caps.quick_skip_models);
     assert!(caps.native_parent && caps.cold_capacity_recovery && caps.cold_interrupted_recovery && caps.cold_busy_queue);
     assert!(!caps.quick_snapshot && !caps.cold_transport_recovery);
+    assert!(caps.stop_fence && caps.stop_check_idle && caps.observe_held && caps.adopt_running && caps.retry_busy_writer);
+    assert!(caps.semantic_recovery && caps.inventory && caps.native_inventory && caps.reconcile_inventory && caps.settle_completed);
+    assert!(!caps.quota_fallback && !caps.resume_loaded && !caps.fleet_bypass && !caps.operator_question);
 }
 
 #[test]

@@ -4,6 +4,7 @@ use chrono::{DateTime, SecondsFormat};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use crate::domain::harness_caps::HarnessCaps;
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -36,9 +37,6 @@ fn date(r: &mut Value, k: &'static str) -> Result<()> {
     Ok(())
 }
 
-fn native(r: &Value) -> bool {
-    matches!(text(r, "harness"), "codex" | "zcode" | "opencode")
-}
 
 fn key(r: &Value) -> (&str, &str, &str) {
     (
@@ -108,8 +106,7 @@ fn session(r: &mut Value) -> Result<()> {
 
 fn inventory(r: &mut Value) -> Result<()> {
     let cohort = identity(r)?;
-    if (!native(r) && r["harness"] != "fast-agent")
-        || !matches!(
+    if !matches!(
             text(r, "status"),
             "running" | "idle" | "needs_input" | "stopped" | "error"
         )
@@ -214,30 +211,33 @@ impl Registry {
         n - rows.len()
     }
 
-    pub fn prune(&mut self, cutoff_ms: i64) -> (usize, usize) {
+    pub fn prune(&mut self, cutoff_ms: i64, caps: &HashMap<String, HarnessCaps>) -> (usize, usize) {
         (
-            self.retain("sessions", |r| native(r) || r["quotaRecovery"].is_object()),
+            self.retain("sessions", |r| caps.get(text(r, "harness")).is_none_or(|c| c.native_inventory) || r["quotaRecovery"].is_object()),
             self.retain("inventory", |r| {
-                native(r) && millis(text(r, "lastActivity")).is_ok_and(|ms| ms >= cutoff_ms)
+                caps.get(text(r, "harness")).is_none_or(|c| c.native_inventory && millis(text(r, "lastActivity")).is_ok_and(|ms| ms >= cutoff_ms))
             }),
         )
     }
 
-    pub fn reconcile(&mut self, harnesses: &[&str], keys: &[&str]) -> usize {
+    pub fn reconcile(&mut self, harnesses: &[&str], keys: &[&str], caps: &HashMap<String, HarnessCaps>) -> usize {
         let keys: HashSet<_> = keys.iter().copied().collect();
         self.retain("inventory", |r| {
             let (h, id, w) = key(r);
-            !matches!(h, "codex" | "zcode")
+            !caps.get(h).is_some_and(|c| c.reconcile_inventory)
                 || !harnesses.contains(&h)
                 || keys.contains(format!("{h}:{id}:{w}").as_str())
         })
     }
 
-    pub fn upsert(&mut self, mut batch: Vec<Value>) -> Result<()> {
+    pub fn upsert(&mut self, mut batch: Vec<Value>, caps: &HashMap<String, HarnessCaps>) -> Result<()> {
         if batch.is_empty() {
             return Ok(());
         }
-        batch.iter_mut().try_for_each(inventory)?;
+        for row in &mut batch {
+            if !caps.get(text(row, "harness")).is_some_and(|c| c.inventory) { return Err("invalid inventory"); }
+            inventory(row)?;
+        }
         if self.0.get("inventory").is_none() {
             self.0["inventory"] = json!([]);
         }
@@ -265,6 +265,7 @@ impl Registry {
 
     pub fn settle(
         &mut self,
+        caps: &HashMap<String, HarnessCaps>,
         expected: &Value,
         previous: Option<&Value>,
         mut done: Value,
@@ -272,7 +273,7 @@ impl Registry {
     ) -> Result<bool> {
         inventory(&mut done)?;
         if !current
-            || expected["harness"] != "codex"
+            || !caps.get(text(expected, "harness")).is_some_and(|c| c.settle_completed)
             || text(expected, "activeTurnId").is_empty()
             || key(expected) != key(&done)
             || done["verdict"]["verdict"] != "completed"
@@ -291,7 +292,7 @@ impl Registry {
             return Ok(false);
         }
         let i = sessions.iter().position(|r| r == expected).unwrap();
-        self.upsert(vec![done])?;
+        self.upsert(vec![done], caps)?;
         self.0["sessions"].as_array_mut().unwrap().remove(i);
         Ok(true)
     }
@@ -437,139 +438,4 @@ impl Registry {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    const A: &str = "2026-01-01T00:00:00.000Z";
-    const B: &str = "2026-01-02T00:00:00.000Z";
-
-    fn turn() -> Value {
-        json!({"sessionId":"same","harness":"codex","cwd":"/a","state":"active",
-            "startedAt":A,"updatedAt":A,"attempts":0,"activeTurnId":"original","activeInputId":"i1"})
-    }
-
-    fn item(harness: &str, cwd: &str) -> Value {
-        json!({"sessionId":"same","harness":harness,"cwd":cwd,"title":"Task","status":"idle",
-            "lastActivity":B,"observedAt":A,"transcriptTail":"old"})
-    }
-
-    fn load(turns: Vec<Value>, items: Vec<Value>) -> Registry {
-        Registry::import(json!({"version":1,"sessions":turns,"inventory":items})).unwrap()
-    }
-
-    #[test]
-    fn restart_keeps_adopted_and_failed_native_identity_and_disconnect_admission() {
-        let mut row = turn();
-        row["harness"] = json!("zcode");
-        let first = load(vec![row], vec![]);
-        assert!(first.latest("zcode", "same", Some("/b"), false).is_none());
-        let active = first.latest("zcode", "same", Some("/a"), false).unwrap();
-        let mut row = active.clone();
-        assert_eq!(row["generationId"], "legacy");
-        assert_eq!(row["activeTurnId"], "original");
-        for cause in ["turn.failed", "process.disconnected"] {
-            row["recoveryCause"] = json!(cause);
-            row["recoveryTurnId"] = row["activeTurnId"].clone();
-            row["recoveryInputId"] = row["activeInputId"].clone();
-            row["acceptedAt"] = json!(B);
-            let file = json!({"version":1,"sessions":[row],"sourceBindings":[row]});
-            let restarted = Registry::import(file.clone()).unwrap();
-            let failed = restarted.latest("zcode", "same", None, true).unwrap();
-            assert_eq!(failed["recoveryInputId"], "i1");
-            assert_eq!(restarted.into_file(), file);
-        }
-    }
-
-    #[test]
-    fn batch_and_snapshot_are_workspace_and_provider_scoped() {
-        let a = item("zcode", "/a");
-        let mut refreshed = a.clone();
-        refreshed["title"] = json!("refreshed");
-        let mut r = load(vec![], vec![item("codex", "/b")]);
-        r.upsert(vec![a, item("zcode", "/b"), refreshed]).unwrap();
-        assert_eq!(r.reconcile(&["zcode"], &["zcode:same:/a"]), 1);
-        assert_eq!(r.0["inventory"][1]["title"], "refreshed");
-        assert_eq!(r.0["inventory"][0]["harness"], "codex");
-    }
-
-    #[test]
-    fn prune_includes_cutoff_and_opencode() {
-        let mut old = item("codex", "/old");
-        old["lastActivity"] = json!(A);
-        let mut other = turn();
-        other["harness"] = json!("claude");
-        let mut r = load(
-            vec![turn(), other],
-            vec![old, item("fast-agent", "/f"), item("opencode", "/a")],
-        );
-        assert_eq!(r.prune(millis(B).unwrap()), (1, 2));
-        assert_eq!(r.0["inventory"][0]["harness"], "opencode");
-    }
-
-    #[test]
-    fn explicit_migration_combines_safety_and_recency_but_invalidates_ghost_evidence() {
-        let mut blocked = turn();
-        blocked["nonRetryableAdmission"] = json!(true);
-        let mut latest = turn();
-        latest["cwd"] = json!("/b");
-        latest["updatedAt"] = json!(B);
-        latest["generationId"] = json!("g2");
-        latest["attempts"] = json!(3);
-        latest["state"] = json!("exhausted");
-        latest["acceptedAt"] = json!(B);
-        let mut ghost = item("codex", "/a");
-        ghost["verdict"] =
-            json!({"verdict":"completed","confidence":1,"judgedAt":B,"reason":"old"});
-        let mut r = load(vec![blocked, latest], vec![ghost, item("zcode", "/a")]);
-        let mut target = item("codex", "/new/../canonical");
-        target["workspaceIdentity"] = json!("/w");
-        target["progressFingerprint"] = json!("3|hello|tool-idle");
-        assert_eq!(r.migrate(target.clone(), B).unwrap(), (2, 1));
-        assert_eq!(r.migrate(target, B).unwrap(), (0, 0));
-        let row = &r.0["sessions"][0];
-        assert_eq!(row["state"], "active");
-        assert_eq!(row["generationId"], "g2");
-        assert_eq!(row["attempts"], 3);
-        assert_eq!(row["acceptedAt"], B);
-        assert_eq!(row["cwd"], "/canonical");
-        let rewritten = &r.0["inventory"][1];
-        assert!(rewritten.get("verdict").is_none());
-        assert_eq!(rewritten["transcriptTail"], "");
-        assert_eq!(rewritten["observedAt"], B);
-    }
-
-    #[test]
-    fn invalid_import_or_partial_batch_fails_closed() {
-        for file in [
-            json!({"version":2,"sessions":[]}),
-            json!({"version":1,"sessions":[{}]}),
-            json!({"version":1,"sessions":[],"inventory":null}),
-        ] {
-            assert!(Registry::import(file).is_err());
-        }
-        let mut r = load(vec![], vec![]);
-        assert!(r.upsert(vec![item("codex", "/a"), json!({})]).is_err());
-        assert_eq!(r.0["inventory"], json!([]));
-    }
-
-    #[test]
-    fn stale_completion_cannot_replace_a_new_turn_or_inventory() {
-        let start = load(vec![turn()], vec![]);
-        let expected = &start.0["sessions"][0];
-        let mut done = item("codex", "/a");
-        done["verdict"] = json!({"verdict":"completed","confidence":1,"judgedAt":B,"reason":"ok"});
-        let mut newer = turn();
-        newer["activeTurnId"] = json!("new");
-        for mut r in [
-            load(vec![newer], vec![]),
-            load(vec![turn()], vec![item("codex", "/a")]),
-        ] {
-            let before = r.clone();
-            assert!(!r.settle(expected, None, done.clone(), true).unwrap());
-            assert_eq!(r, before);
-        }
-        let mut r = start.clone();
-        assert!(!r.settle(expected, None, done.clone(), false).unwrap());
-        assert!(r.settle(expected, None, done, true).unwrap());
-        assert_eq!(r.0["sessions"], json!([]));
-    }
-}
+mod tests;
