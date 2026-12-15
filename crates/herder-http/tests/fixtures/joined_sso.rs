@@ -1,4 +1,4 @@
-use super::{Command, Server, Stdio, Value, json};
+use super::{Command, Server, Value, json};
 use reqwest::{
     Client, Response,
     header::{HeaderMap, SET_COOKIE},
@@ -98,8 +98,8 @@ impl Authority {
                 .env("SSO_SERVICE_GRANTS_AUDIT_MAX_BYTES", "1048576")
                 .env("SSO_SERVICE_GRANTS_STATE_MAX_BYTES", "1048576")
                 .env("SSO_SERVICE_GRANTS_TRUSTED_PEERS", "127.0.0.1")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stdout(fs::File::create(dir.join("sso.out")).unwrap())
+                .stderr(fs::File::create(dir.join("sso.err")).unwrap())
                 .spawn()
                 .unwrap(),
         );

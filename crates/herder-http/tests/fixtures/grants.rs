@@ -26,23 +26,32 @@ impl Drop for Server {
 
 #[tokio::test]
 async fn readiness_grants() {
-    scenario(false,false).await;
+    scenario(false,false,false).await;
 }
 #[tokio::test]
 async fn readiness_oauth_disabled() {
-    scenario(false,true).await;
+    scenario(false,true,false).await;
 }
 
 #[tokio::test]
 #[ignore = "requires SSO_SOURCE pointing to the isolated simple-cookie-auth checkout"]
 async fn readiness_joined_sso() {
-    scenario(true,false).await;
+    scenario(true,false,false).await;
 }
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[ignore = "requires isolated SSO_SOURCE and SSS_SOURCE"]
+async fn readiness_vault_restart() {
+    scenario(true,false,true).await;
+}
+
+#[path = "vault.rs"]
+mod vault;
 
 #[path = "joined_sso.rs"]
 mod joined;
 
-async fn scenario(real: bool, disabled:bool) {
+async fn scenario(real: bool, disabled:bool, vault:bool) {
     let root = super::isolated_root();
     let dir = root.path();
     let profile = dir.join("owner.json");
@@ -101,6 +110,7 @@ async fn scenario(real: bool, disabled:bool) {
                 "--trusted-owner-profile",
             ])
             .arg(profile)
+            .stdout(std::fs::File::create(dir.join("herder.out")).unwrap())
             .args(disabled.then(||["--auth-config".into(),dir.join("none")]).into_iter().flatten())
             .stderr(Stdio::piped())
             .spawn()
@@ -143,6 +153,16 @@ async fn scenario(real: bool, disabled:bool) {
     }
     status(ready().bearer_auth("invalid"), 401).await;
     if let Some(sso) = sso {
+        if vault {
+            let secrets=vault::exercise(dir,&base,&sso).await;
+            assert_eq!(reads.load(SeqCst),2);
+            server.0.kill().unwrap();
+            let log=std::io::read_to_string(stderr).unwrap();
+            assert_eq!(log.matches("readiness subject=service:vault ").count(),2);
+            drop(sso);
+            vault::scan(dir,&log,&secrets);
+            return;
+        }
         let a = sso.issue("service:first").await;
         let b = sso.issue("service:second").await;
         let first = || ready().bearer_auth(a["token"].as_str().unwrap());
