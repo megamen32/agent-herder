@@ -316,12 +316,10 @@ impl BoundedNativeHandoff for Control {
                 let _ = proceed.lock().unwrap().recv();
             }
         }
-        Ok(Admission {
-            receipt: NativeReceipt {
-                target: plan.target,
-                native_id: format!("turn-{}", self.calls.load(Ordering::SeqCst)),
-            },
-        })
+        Ok(Admission::from(NativeReceipt {
+            target: plan.target,
+            native_id: format!("turn-{}", self.calls.load(Ordering::SeqCst)),
+        }))
     }
 }
 

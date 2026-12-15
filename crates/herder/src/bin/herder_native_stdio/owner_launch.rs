@@ -317,12 +317,10 @@ impl BoundedNativeHandoff for Control {
                 .map_err(|error| SubmitError::DefinitelyNotSent {
                     reason: format!("failed to start queued Codex delivery: {error}"),
                 })?;
-            return Ok(Admission {
-                receipt: NativeReceipt {
-                    target: plan.target,
-                    native_id: format!("queued:{}", key.0),
-                },
-            });
+            return Ok(Admission::from(NativeReceipt {
+                target: plan.target,
+                native_id: format!("queued:{}", key.0),
+            }));
         }
         self.create.native_control().submit_with_settings(
             plan,

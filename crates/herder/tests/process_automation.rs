@@ -497,12 +497,10 @@ impl BoundedNativeHandoff for Native {
                 reason: "injected ACK loss after native effect".into(),
             });
         }
-        Ok(Admission {
-            receipt: NativeReceipt {
-                target: plan.target,
-                native_id: "fixture-wake".into(),
-            },
-        })
+        Ok(Admission::from(NativeReceipt {
+            target: plan.target,
+            native_id: "fixture-wake".into(),
+        }))
     }
 }
 fn application(

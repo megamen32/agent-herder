@@ -1059,12 +1059,10 @@ impl CodexControl {
                 reason: "Codex turn/steer response did not match expectedTurnId".into(),
             });
         }
-        Ok(Admission {
-            receipt: NativeReceipt {
-                target: plan.target,
-                native_id: native_id.to_owned(),
-            },
-        })
+        Ok(Admission::from(NativeReceipt {
+            target: plan.target,
+            native_id: native_id.to_owned(),
+        }))
     }
 }
 
