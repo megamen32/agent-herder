@@ -1,0 +1,434 @@
+//! Continuation effects of the stall watchdog. A stalled turn is interrupted
+//! first; a finished turn that did not report completion continues at once.
+use super::*;
+use crate::application::claude_web_parent::is_claude_web;
+use crate::application::scoped_stop::attribution::AttributionRecord;
+use crate::domain::auto_continue::{
+    self as policy, Mode, NOT_CONFIRMED, NOT_DELIVERED, Observation, Plan,
+};
+use crate::domain::stall_watchdog::Status;
+
+pub(super) const KEY: &str = "auto-continue:";
+type Input = (String, String, String, Option<String>);
+
+#[derive(Clone, Copy)]
+pub(super) struct Config {
+    pub mode: Mode,
+    pub max: u32,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            mode: Mode::NotifyParent,
+            max: policy::DEFAULT_MAX_CONTINUES,
+        }
+    }
+}
+
+/// The fences of one stall check, kept for the decisions made under its lock.
+#[derive(Clone)]
+pub(super) struct Turn {
+    pub human: Scope,
+    pub scope: String,
+    pub session: String,
+    pub revision: u64,
+    pub now: u64,
+    pub interval: u64,
+    pub max: u32,
+}
+
+pub(super) fn save(
+    writer: &Writer,
+    scope: &str,
+    session: &str,
+    s: &State,
+    now: u64,
+) -> Result<()> {
+    let raw = serde_json::to_string(s).map_err(|_| "invalid_stall_state")?;
+    writer
+        .connection()
+        .execute(
+            "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
+             VALUES(?1,?2,?3,1,?4) ON CONFLICT(scope,setting_key) DO UPDATE SET
+             value_json=excluded.value_json,revision=revision+1,updated_at=excluded.updated_at",
+            rusqlite::params![scope, session, raw, now.to_string()],
+        )
+        .map_err(|_| "store_unavailable")?;
+    Ok(())
+}
+
+/// A claude.ai parent drives the chat itself: it reads each answer through an
+/// explicit enrollment that a later line would hide, so its sessions are left alone.
+fn cloud_parent(record: &AttributionRecord) -> bool {
+    [&record.created_by_session, &record.parent_session]
+        .into_iter()
+        .flatten()
+        .any(is_claude_web)
+}
+
+/// Only a session with a session parent to notify continues on its own by default.
+fn notify_parent(record: &AttributionRecord) -> bool {
+    !record.callback_disabled
+        && [&record.created_by_session, &record.parent_session]
+            .into_iter()
+            .flatten()
+            .any(|peer| !is_claude_web(peer))
+}
+
+impl Watchdog {
+    /// A single-turn adapter only, and by default only a session created with
+    /// `on_complete=notify_parent` for a parent session.
+    pub(super) fn enabled(&self, harness: &str, c: &rusqlite::Connection, session: &str) -> Result<bool> {
+        use crate::adapters::ahap_dispatch::manifest;
+        if !manifest::caps(harness).single_turn {
+            return Ok(false);
+        }
+        let raw: Option<String> = c
+            .query_row(
+                "SELECT value_json FROM settings WHERE scope=?1 AND setting_key='created_by'",
+                rusqlite::params![json!(["attribution", session]).to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| "store_unavailable")?;
+        let record = raw.as_deref().and_then(|raw| serde_json::from_str::<AttributionRecord>(raw).ok());
+        if record.as_ref().is_some_and(cloud_parent) {
+            return Ok(false);
+        }
+        Ok(policy::enabled(self.auto.mode, record.as_ref().map(notify_parent)))
+    }
+}
+
+/// What the tick does after looking at a continuation sent on an earlier tick.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Reconciled {
+    /// Go on with the latest input.
+    Proceed,
+    /// State saved, nothing to do before the next check.
+    Stop,
+    /// It never left; the same key may be sent again.
+    Redeliver,
+}
+
+pub(super) fn reconcile(
+    turn: &Turn,
+    questions: &Store,
+    writer: &Writer,
+    principal: &str,
+    address: &SessionAddress,
+    input: &Input,
+    s: &mut State,
+) -> Result<Reconciled> {
+    use policy::Pending::*;
+    use Reconciled::*;
+    let key = s.pending.clone().unwrap_or_default();
+    let delivery: Option<(String, String)> = writer
+        .connection()
+        .query_row(
+            "SELECT intent_id,state FROM intents WHERE principal=?1 AND target=?2 AND request_key=?3",
+            rusqlite::params![principal, turn.session, key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| "store_unavailable")?;
+    let receipt = delivery.as_ref().is_some_and(|(intent, _)| {
+        matches!(
+            load_native_receipt(
+                writer.connection(),
+                &ReceiptBinding {
+                    intent_id: intent,
+                    principal,
+                    target_ref: &turn.session,
+                    request_key: &key,
+                    address,
+                },
+            ),
+            Ok(StoredReceipt::Found(_))
+        )
+    });
+    // Another input took over only when the latest one is neither ours nor the one we watched.
+    match policy::pending(
+        input.1 == key,
+        input.0 != s.input && input.1 != key,
+        delivery.as_ref().map(|(_, state)| state.as_str()),
+        receipt,
+    ) {
+        // The continuation is the latest input now; its history carries over.
+        Delivered => {
+            s.pending = None;
+            s.input = input.0.clone();
+            s.auto.attempts = 0;
+            s.auto.waits = 0;
+            return Ok(Proceed);
+        }
+        Displaced => {
+            s.pending = None;
+            return Ok(Proceed);
+        }
+        // Nothing was sent, so the same key may be; the caller decides whether to.
+        NotSent => {
+            s.auto.waits = 0;
+            return Ok(Redeliver);
+        }
+        Wait => s.due = turn.now.saturating_add(policy::POLL),
+        // Nobody else reconciles this key: a handoff that does not finish is brought to a person.
+        HandingOff => {
+            s.auto.waits = s.auto.waits.saturating_add(1);
+            if policy::waited_out(s.auto.waits) {
+                ask(questions, &turn.human, &key, NOT_CONFIRMED)?;
+                s.auto.asked = true;
+                s.due = turn.now.saturating_add(policy::delay(true, false, turn.interval));
+            } else {
+                s.due = turn.now.saturating_add(policy::POLL);
+            }
+        }
+        Ask => {
+            if !s.auto.asked {
+                ask(questions, &turn.human, &key, NOT_CONFIRMED)?;
+            }
+            s.auto.asked = true;
+            s.due = turn.now.saturating_add(policy::delay(true, false, turn.interval));
+        }
+    }
+    save(writer, &turn.scope, &turn.session, s, turn.now)?;
+    Ok(Stop)
+}
+
+/// One stall check that ended in a continuation to deliver.
+#[derive(Clone, Copy)]
+pub(super) struct Delivery<'a> {
+    pub id: &'a ConnectionIdentity,
+    pub watchdog: &'a Watchdog,
+    pub target: &'a Target,
+    pub proof: &'a SessionProof,
+    pub human: &'a Scope,
+    pub principal: &'a str,
+    pub session: &'a SessionRef,
+    pub input_key: &'a str,
+    pub now: u64,
+}
+
+impl WaitAutomationApplication {
+    /// Deliver one continuation: after an acknowledged stall interrupt, or at
+    /// once for a finished turn that did not report completion.
+    pub(super) async fn deliver_continuation(
+        &self,
+        d: Delivery<'_>,
+        key: &str,
+        questions: Store,
+    ) -> Result<()> {
+        let Delivery {
+            id,
+            watchdog: w,
+            target,
+            proof,
+            human,
+            principal,
+            session,
+            input_key,
+            now,
+        } = d;
+        self.require_automatic_continuation(&session.0).await?;
+        // A finished turn needs no interrupt; only a stalled one is stopped first.
+        let automatic = key.starts_with(KEY);
+        let delivery_proof = proof.clone();
+        let acknowledged = if automatic {
+            true
+        } else {
+            let grants = self.source.grants(id, session, true)?;
+            let authority = self.authority.clone();
+            let control = w.control.clone();
+            let identity = id.clone();
+            let session = session.clone();
+            let stop_key = key.to_string();
+            let now = now.to_string();
+            let input_key = input_key.to_string();
+            let proof = proof.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                authority.watchdog_interrupt_browser(
+                    &identity,
+                    &grants,
+                    &session,
+                    &proof.owner.address().instance,
+                    &stop_key,
+                    &now,
+                    &input_key,
+                    control.as_ref(),
+                    Some(&proof),
+                )
+            })
+            .await
+            .map_err(|_| "interrupt_failed")?;
+            matches!(result, Ok(InterruptDisposition::InterruptAcknowledged))
+        };
+        if !acknowledged {
+            return Ok(());
+        }
+        let response = self
+            .deliver
+            .call(
+                id,
+                catalog::Request::Deliver(catalog::Deliver::Session {
+                    settings: None,
+                    attachments: None,
+                    session_ref: target.session_ref.clone(),
+                    message: if automatic {
+                        policy::PROMPT.into()
+                    } else {
+                        "продолжи".into()
+                    },
+                    mode: self.delivery_mode.clone(),
+                    request_key: key.to_string(),
+                    sender: None,
+                    expected_turn: None,
+                }),
+            )
+            .await;
+        let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
+        self.source.validate_locked(&delivery_proof, &writer)?;
+        if pending::should_ask(
+            rejected(&writer, principal, &target.session_ref, key)?,
+            questions.has_outstanding(human)?,
+            !Self::blocking_rules_locked(
+                &writer,
+                principal,
+                &target.session_ref,
+                &self.source.instance,
+            )?
+            .is_empty(),
+        ) {
+            ask(
+                &questions,
+                human,
+                key,
+                if automatic {
+                    "«Продолжай» не доставлено в ChatGPT. Как продолжить работу?"
+                } else {
+                    "ChatGPT остановлен, но продолжение отклонено. Как продолжить работу?"
+                },
+            )?;
+        } else if response.is_none_or(|r| r.is_error == Some(true)) {
+            return Err("continuation_not_confirmed");
+        }
+        Ok(())
+    }
+}
+/// Send again a delivery that never left, under the same key. The pause grows
+/// with every attempt, and a person decides once it would cover the stall interval.
+/// `Ok(None)`: saved, nothing to deliver.
+pub(super) fn retry(
+    turn: &Turn,
+    questions: &Store,
+    writer: &Writer,
+    s: &mut State,
+) -> Result<Option<String>> {
+    let key = s.pending.clone().unwrap_or_default();
+    if policy::gave_up(s.auto.attempts, turn.interval) {
+        if !s.auto.asked {
+            ask(questions, &turn.human, &key, NOT_DELIVERED)?;
+        }
+        s.auto.asked = true;
+        s.due = turn.now.saturating_add(policy::delay(true, false, turn.interval));
+        save(writer, &turn.scope, &turn.session, s, turn.now)?;
+        return Ok(None);
+    }
+    s.auto.attempts = s.auto.attempts.saturating_add(1);
+    s.auto.waits = 0;
+    s.due = turn
+        .now
+        .saturating_add(policy::attempt_delay(s.auto.attempts, turn.interval));
+    save(writer, &turn.scope, &turn.session, s, turn.now)?;
+    Ok(Some(key))
+}
+
+/// Apply the pure plan to a finished answer. `Ok(None)`: saved, nothing to deliver.
+pub(super) fn admit(
+    turn: &Turn,
+    questions: &Store,
+    writer: &Writer,
+    s: &mut State,
+    intent: &str,
+    answer: &str,
+    held: bool,
+) -> Result<Option<String>> {
+    let (plan, history) = policy::plan(
+        Observation {
+            status: Status::Idle,
+            answer,
+            human_stop: held,
+            human_question: false,
+        },
+        &hex(&Sha256::digest(answer.as_bytes())),
+        &s.auto,
+        turn.max,
+    );
+    let asked = std::mem::replace(&mut s.auto, history).asked;
+    s.due = turn
+        .now
+        .saturating_add(policy::delay(true, plan == Plan::Continue, turn.interval));
+    let key = format!(
+        "{KEY}{}",
+        hex(&Sha256::digest(
+            json!([turn.scope, turn.session, intent, turn.revision]).to_string()
+        ))
+    );
+    // The key stays pending after a question so that the person's resume resets the history.
+    if matches!(plan, Plan::Continue | Plan::Ask(_)) {
+        s.pending = Some(key.clone());
+    }
+    s.auto.waits = 0;
+    if plan == Plan::Continue {
+        s.auto.attempts = 1;
+    }
+    if let Plan::Ask(reason) = plan
+        && !asked
+    {
+        ask(questions, &turn.human, &key, &policy::question(reason, answer))?;
+    }
+    save(writer, &turn.scope, &turn.session, s, turn.now)?;
+    Ok((plan == Plan::Continue).then_some(key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::catalog::DeliveryPeer;
+
+    fn record(parent: Option<(&str, &str)>, callback_disabled: bool) -> AttributionRecord {
+        let peer = parent.map(|(harness, host_id)| DeliveryPeer {
+            host_id: host_id.into(),
+            harness: harness.into(),
+            native_session_id: "session_parent".into(),
+        });
+        AttributionRecord {
+            callback_disabled,
+            created_by_session: peer.clone(),
+            parent_session: peer,
+            first_delivered_by_session: None,
+            created_by_label: None,
+        }
+    }
+
+    #[test]
+    fn a_claude_ai_parent_drives_its_own_chat_and_an_agent_parent_is_notified() {
+        let agent = record(Some(("codex", "node")), false);
+        let (root, silent, chat, muted_chat, misplaced) = (
+            record(None, false),
+            record(Some(("codex", "node")), true),
+            record(Some(("claude", "claude-web")), false),
+            record(Some(("claude", "claude-web")), true),
+            record(Some(("claude", "node")), false),
+        );
+        for (record, cloud, notify) in [
+            (&agent, false, true),
+            (&root, false, false),
+            (&silent, false, false),
+            (&chat, true, false),
+            (&muted_chat, true, false),
+            (&misplaced, false, true),
+        ] {
+            assert_eq!(cloud_parent(record), cloud, "{record:?}");
+            assert_eq!(notify_parent(record), notify, "{record:?}");
+        }
+    }
+}

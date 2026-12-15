@@ -27,6 +27,8 @@ pub(super) struct Sample<'a> {
     pub held: bool,
     pub question: bool,
     pub pending: bool,
+    /// Auto-continue applies to this session, so a finished turn needs a look.
+    pub continuation: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +41,7 @@ pub(super) enum Selection {
 pub(super) fn select(auto: bool, sample: Sample<'_>, now: u64, interval: u64) -> Selection {
     if !crate::adapters::ahap_dispatch::manifest::caps(sample.harness).single_turn || sample.held || sample.question {
         Selection::Skip
-    } else if auto && !sample.pending && sample.status != Some("running") {
+    } else if auto && !sample.pending && sample.status != Some("running") && !sample.continuation {
         Selection::Defer(now.saturating_add(interval))
     } else {
         // Reconcile an existing interrupt even if the page has since gone idle.
@@ -71,22 +73,26 @@ fn watchdog_selection() {
     ] {
         for auto in [true, false] {
             for pending in [true, false] {
-                let wanted = match expected {
-                    Defer(_) if pending || !auto => Inspect,
-                    other => other,
-                };
-                let sample = Sample {
-                    harness,
-                    status,
-                    held,
-                    question,
-                    pending,
-                };
-                assert_eq!(
-                    select(auto, sample, 10, 20),
-                    wanted,
-                    "{sample:?} auto={auto}"
-                );
+                for continuation in [true, false] {
+                    // A session that continues on its own is inspected even at rest.
+                    let wanted = match expected {
+                        Defer(_) if pending || !auto || continuation => Inspect,
+                        other => other,
+                    };
+                    let sample = Sample {
+                        harness,
+                        status,
+                        held,
+                        question,
+                        pending,
+                        continuation,
+                    };
+                    assert_eq!(
+                        select(auto, sample, 10, 20),
+                        wanted,
+                        "{sample:?} auto={auto}"
+                    );
+                }
             }
         }
     }

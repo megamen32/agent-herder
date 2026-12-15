@@ -23,10 +23,18 @@ pub(super) async fn observe(config: &Config, params: &Value) -> Result<Value, Rp
     .await
     .map_err(|_| RpcError::Unavailable)?
     .ok_or(RpcError::Missing)?;
+    // Text and activity are separate page reads: a settled status is trusted
+    // only when it held on both sides of the text read.
+    let before = reader.read_cached_activity().await;
     let snapshot = reader.read_cached_conversation().await;
-    let activity = reader.read_cached_activity().await;
+    let after = reader.read_cached_activity().await;
     reader.close().await;
     let (input, assistant) = snapshot.map_err(|_| RpcError::Unavailable)?;
+    let activity = match (before, after) {
+        (Ok(before), Ok(after)) if before == after => Ok(before),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+        _ => Ok(crate::adapters::browser::BrowserActivity::Unknown),
+    };
     let status = match activity.map_err(|_| RpcError::Unavailable)? {
         crate::adapters::browser::BrowserActivity::Busy => "running",
         crate::adapters::browser::BrowserActivity::Idle => "idle",
