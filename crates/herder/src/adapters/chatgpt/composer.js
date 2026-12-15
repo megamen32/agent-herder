@@ -6,6 +6,12 @@ const pressedMode = selected => selected.length === 0 ? 'chat' : selected.length
 const chatToggle = candidates => candidates.find(item => item.visible && /^(Chat|Чат)$/i.test(item.text.trim())) ?? null;
 // Accounts without the Chat/Work switch send as is; a present one must say Chat.
 const chatModeDecision = ({present, mode, pin}) => !present || mode === 'chat' ? 'proceed' : mode === 'work' && pin ? 'switch' : 'refuse';
+// Only the free Instant model is unlimited. Fail open: an unknown picker sends as is.
+const INSTANT = /\bInstant\b/i, THINKING = /Thinking|Думающ|Лёгк|Light|Heavy|Pro\b/i;
+const isInstant = ({effort, text}) => effort === 'none' || (effort == null && INSTANT.test(text || '') && !THINKING.test(text || ''));
+const instantModelDecision = picker => !picker ? 'proceed' : isInstant(picker) ? 'proceed' : 'switch';
+const instantOption = items => items.find(item => item.visible && INSTANT.test(item.text) && !THINKING.test(item.text)) ?? null;
+const instantFamily = items => items.find(item => item.visible && /\bSol\b/i.test(item.text) && !INSTANT.test(item.text)) ?? null;
 const baselineBlocker = (available, empty, clean, unsettled) =>
   !available ? 'editor_unavailable' : !empty ? 'draft_present' :
   !clean ? 'attachments_pending' : unsettled ? 'attempt_pending' : null;
@@ -182,6 +188,27 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
     if (/\bChat\b|Чат/i.test(value)) return 'chat';
     return null;
   };
+  const modelPicker = () => [...document.querySelectorAll('[data-selected-reasoning-effort],button[data-testid*="model-switcher"]')].find(visible) ?? null;
+  const pickerState = button => button && {effort: button.getAttribute('data-selected-reasoning-effort'), text: button.innerText || button.getAttribute('aria-label') || ''};
+  const menuItems = () => [...document.querySelectorAll('[role="menuitem"],[role="menuitemradio"],[role="option"],[data-testid^="model-switcher-"]')]
+    .map(element => ({element, visible: visible(element), text: (element.innerText || element.getAttribute('aria-label') || '').trim()}));
+  // Best effort: a missing or unfamiliar picker never blocks the send.
+  const ensureInstantModel = async () => {
+    const picker = modelPicker();
+    if (instantModelDecision(pickerState(picker)) === 'proceed') return true;
+    try {
+      picker.click(); await pause(150);
+      let option = instantOption(menuItems());
+      const family = option ? null : instantFamily(menuItems());
+      if (family) { family.element.click(); await pause(150); option = instantOption(menuItems()); }
+      if (option) { option.element.click(); await pause(150); }
+      if (document.querySelector('[role="menu"]')) document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+      await pause(50);
+    } catch {}
+    const ok = isInstant(pickerState(modelPicker()) || {});
+    if (!ok) globalThis.console?.warn?.('agent-herder: ChatGPT Instant model not selected; sending with the current model');
+    return ok;
+  };
   // The optimistic /c/local-chatgpt:<uuid> route is not a real chat yet.
   const localRoute = path => /^\/c\/local-chatgpt(?::|%3A)[0-9a-f-]{36}$/i.test(path);
   const ensureChatMode = async pin => {
@@ -294,6 +321,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
       editor && clean(form), editor && unsettled(target, editor));
     if (blocker) fail('preflight', blocker);
     if (!await ensureChatMode(target === null)) fail('preflight', 'mode_unavailable');
+    await ensureInstantModel();
     if (recovery && !await recoveryMatches()) fail('preflight', 'recovery_changed');
     const users = id === null ? [] : await userTail(id);
     const before = id === null ? await firstInventory(inventory) : null;
@@ -593,5 +621,5 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
   } finally {
     if (witness.confirmed || witness.interrupted) witness.navigation?.abort();
   }
-}, {draft, allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendBound, firstSendReceiptFresh, insertCommand, pressedMode, chatToggle, chatModeDecision});
+}, {draft, allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendBound, firstSendReceiptFresh, insertCommand, pressedMode, chatToggle, chatModeDecision, isInstant, instantModelDecision, instantOption, instantFamily});
 })();

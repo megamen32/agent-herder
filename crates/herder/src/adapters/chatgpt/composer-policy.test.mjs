@@ -108,6 +108,24 @@ test('a missing mode switch sends as is; a present one must say Chat', () => {
     ['unreadable switch', true, null, true, 'refuse'],
   ]) assert.equal(composer.chatModeDecision({present, mode, pin}), expected, name);
 });
+test('only the free Instant model sends without switching; no picker sends as is', () => {
+  for (const [name, picker, expected] of [
+    ['picker absent', null, 'proceed'],
+    ['effort none', {effort: 'none', text: '6.2 Sol'}, 'proceed'],
+    ['Instant label without effort', {effort: null, text: '6.2 Sol Instant'}, 'proceed'],
+    ['paid Astra light', {effort: 'low', text: '6.3 Astra Лёгкий'}, 'switch'],
+    ['Thinking label', {effort: null, text: 'Thinking'}, 'switch'],
+    ['unknown label', {effort: null, text: 'ChatGPT'}, 'switch'],
+  ]) assert.equal(composer.instantModelDecision(picker), expected, name);
+});
+test('the Instant option is visible and not a reasoning tier; Sol opens its submenu', () => {
+  const item = (text, visible = true) => ({text, visible});
+  const items = [item('6.3 Astra Лёгкий'), item('Instant', false), item('6.2 Sol Instant'), item('Thinking')];
+  assert.equal(composer.instantOption(items), items[2]);
+  assert.equal(composer.instantOption([item('Thinking'), item('Pro')]), null);
+  assert.equal(composer.instantFamily([item('6.3 Astra'), item('6.2 Sol')])?.text, '6.2 Sol');
+  assert.equal(composer.instantFamily([item('6.2 Sol Instant')]), null);
+});
 test('a composer without the mode switch proceeds without waiting', async () => {
   const form = {querySelector: () => null};
   const editor = {value: '', closest: () => form, getAttribute: () => null};
