@@ -233,15 +233,11 @@ async fn handle(
                 let question =
                     herder::application::human_request::binding_question(&candidate, input)
                         .ok_or("invalid_candidate")?;
-                let next = store.create(
-                    &scope,
-                    &format!("binding:{id}:{}", candidate["digest"]),
-                    &question,
-                )?;
-                store.confirm(
+                let next = store.supersede(
                     &scope,
                     &id,
-                    &json!({"bound":false,"superseded_by":next.request_id}),
+                    &format!("binding:{id}:{}", candidate["digest"]),
+                    &question,
                 )?;
                 return Ok(view(next, false));
             }
