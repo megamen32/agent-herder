@@ -13,7 +13,9 @@ use crate::application::{
 use crate::domain::auto_continue::{delay, fresh_input, retry_due};
 use crate::domain::stall_watchdog::{Action, Config, History, Snapshot, Status, Strategy, decide};
 
-mod handoff; mod targets;
+mod handoff;
+mod targets;
+mod tick;
 use advance::advance;
 use auto_continue::Turn;
 use targets::{Sample, Selection, Target, Targets, batch, parse_targets, select};
@@ -22,6 +24,7 @@ pub(super) struct Watchdog {
     targets: Targets,
     cursors: std::sync::Mutex<[String; 2]>,
     handoff: std::sync::Mutex<String>,
+    empty_ticks: std::sync::atomic::AtomicUsize,
     auto: auto_continue::Config,
 }
 
@@ -94,8 +97,14 @@ impl WaitAutomationApplication {
     ) -> Self {
         // A GenUI handoff is watched even when the stall watchdog itself is off.
         if crate::adapters::ahap_dispatch::manifest::caps(self.source.harness()).gen_ui_handoff {
-            self.watchdog = Some(Watchdog { control: control.clone(), targets: Targets::Explicit(Vec::new()),
-                cursors: Default::default(), handoff: Default::default(), auto: Default::default() });
+            self.watchdog = Some(Watchdog {
+                control: control.clone(),
+                targets: Targets::Explicit(Vec::new()),
+                cursors: Default::default(),
+                handoff: Default::default(),
+                empty_ticks: Default::default(),
+                auto: Default::default(),
+            });
         }
         if crate::adapters::ahap_dispatch::manifest::caps(self.source.harness()).single_turn
             && let Some(raw) = raw
@@ -115,6 +124,7 @@ impl WaitAutomationApplication {
                 targets,
                 cursors: Default::default(),
                 handoff: Default::default(),
+                empty_ticks: Default::default(),
                 auto: Default::default(),
             });
         }
@@ -188,36 +198,12 @@ impl WaitAutomationApplication {
         }
         Ok(targets)
     }
-    pub(super) async fn tick_with_watchdog(&self, identity: &ConnectionIdentity) {
-        self.reconcile_registered(identity).await;
-        self.tick_handoffs(identity).await;
-        if let Some(w) = &self.watchdog {
-            let candidates;
-            let targets = match &w.targets {
-                Targets::Explicit(targets) => targets,
-                Targets::Auto => match self.registered_candidates(identity, w) {
-                    Ok(rows) => {
-                        candidates = rows;
-                        &candidates
-                    }
-                    Err(code) => {
-                        eprintln!("stall watchdog: {code}");
-                        return;
-                    }
-                },
-            };
-            for target in targets {
-                if let Err(code) = self.check_stall(identity, w, target).await {
-                    eprintln!("stall watchdog: {code}");
-                }
-            }
-        }
-    }
     async fn check_stall(
         &self,
         id: &ConnectionIdentity,
         w: &Watchdog,
         target: &Target,
+        log: &mut tick::TickLog,
     ) -> Result<()> {
         let principal = self.source.principal(id)?;
         let session = SessionRef(target.session_ref.clone());
@@ -500,6 +486,7 @@ impl WaitAutomationApplication {
                 key.clone()
             } else {
                 let (mut next, action) = advance(s, now, text, interval, cooldown);
+                log.record(&target.session_ref, &action);
                 // A session that continues on its own is watched closely until it settles.
                 next.due = now.saturating_add(delay(
                     enabled,
