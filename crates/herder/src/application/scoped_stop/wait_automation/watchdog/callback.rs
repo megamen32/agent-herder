@@ -168,18 +168,22 @@ pub(super) fn carry_enrollments(
     };
     let value = serde_json::to_string(&item).map_err(|_| "store_unavailable")?;
     let tx = c.unchecked_transaction().map_err(|_| "store_unavailable")?;
-    tx.execute(
-        "DELETE FROM settings WHERE scope=?1 AND setting_key=?2",
-        rusqlite::params![scope, from],
-    )
-    .map_err(|_| "store_unavailable")?;
-    // An enrollment already stored for the continuation is kept as it is.
-    tx.execute(
-        "INSERT OR IGNORE INTO settings(scope,setting_key,value_json,revision,updated_at)
-         VALUES(?1,?2,?3,1,?4)",
-        rusqlite::params![scope, turn_id, value, now.to_string()],
-    )
-    .map_err(|_| "store_unavailable")?;
+    // A chat already enrolled for the continuation keeps its row, and then the
+    // carried one stays on its input too, so no recipient is lost.
+    let inserted = tx
+        .execute(
+            "INSERT OR IGNORE INTO settings(scope,setting_key,value_json,revision,updated_at)
+             VALUES(?1,?2,?3,1,?4)",
+            rusqlite::params![scope, turn_id, value, now.to_string()],
+        )
+        .map_err(|_| "store_unavailable")?;
+    if inserted == 1 {
+        tx.execute(
+            "DELETE FROM settings WHERE scope=?1 AND setting_key=?2",
+            rusqlite::params![scope, from],
+        )
+        .map_err(|_| "store_unavailable")?;
+    }
     tx.commit().map_err(|_| "store_unavailable")
 }
 
