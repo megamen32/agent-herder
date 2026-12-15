@@ -35,11 +35,13 @@ pub fn binding_question(candidate: &Value, input: &str) -> Option<Question> {
     })
 }
 
-/// After a fresh send herder asks the owner only about a visible candidate it
-/// could not bind. A bound chat needs nothing, and an unreadable page is left to
-/// receipt recovery instead of a question that would stop the session (fail open).
+/// After a fresh send herder asks the owner only about a candidate it could not
+/// bind. A bound chat needs nothing, and an unreadable page that receipt recovery
+/// can still bind is left to it instead of a question that stops the session.
 pub fn binding_needs_owner(candidate: &Value) -> bool {
-    candidate["bound"] != true && candidate["digest"].as_str().is_some_and(|d| d != "unseen")
+    candidate["bound"] != true
+        && candidate["recovery"] != true
+        && candidate["digest"].as_str().is_some()
 }
 
 #[test]
@@ -48,7 +50,8 @@ fn a_fresh_send_asks_only_about_an_unbound_visible_candidate() {
     assert!(!binding_needs_owner(
         &json!({"bound":true,"route":"r","message":"m"})
     ));
-    assert!(!binding_needs_owner(&json!({"digest":"unseen","text":"t"})));
+    assert!(!binding_needs_owner(&json!({"digest":"unseen","text":"t","recovery":true})));
+    assert!(binding_needs_owner(&json!({"digest":"unseen","text":"t"})));
     assert!(!binding_needs_owner(&json!({})));
     assert!(binding_needs_owner(
         &json!({"route":"r","text":"t","digest":"abc"})
