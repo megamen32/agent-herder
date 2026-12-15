@@ -310,8 +310,7 @@ impl ClaudeCliCloudSessionSender {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let mut child = command
-            .spawn()
+        let mut child = spawn_retrying_busy(&mut command)
             .map_err(|_| ParentSinkError::unknown("cloud_sender_unreachable"))?;
         let (send, receive) = std::sync::mpsc::channel();
         let mut stdout = child.stdout.take().expect("piped stdout");
@@ -417,6 +416,25 @@ impl<S: CloudSessionSender> ClaudeWebParent<'_, S> {
             Err(ParentSinkError::unknown("cloud_send_unconfirmed"))
         }
     }
+}
+
+/// A fork in another thread can briefly hold a just-written executable open for
+/// writing (ETXTBSY); that is transient, so retry a few times before giving up.
+fn spawn_retrying_busy(command: &mut Command) -> std::io::Result<std::process::Child> {
+    let mut attempt = 0;
+    loop {
+        match command.spawn() {
+            Err(error) if busy_is_retryable(error.kind(), attempt) => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(20 * attempt as u64));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn busy_is_retryable(kind: std::io::ErrorKind, attempt: u32) -> bool {
+    kind == std::io::ErrorKind::ExecutableFileBusy && attempt < 5
 }
 
 #[cfg(test)]
@@ -627,6 +645,15 @@ mod tests {
         assert_eq!(result.unwrap_err().code, "cloud_send_timeout");
         assert!(start.elapsed() < Duration::from_secs(2));
         std::fs::remove_file(script).unwrap();
+    }
+
+    #[test]
+    fn only_a_busy_executable_is_retried_and_only_a_few_times() {
+        use std::io::ErrorKind::{ExecutableFileBusy, NotFound};
+        assert!(super::busy_is_retryable(ExecutableFileBusy, 0));
+        assert!(super::busy_is_retryable(ExecutableFileBusy, 4));
+        assert!(!super::busy_is_retryable(ExecutableFileBusy, 5));
+        assert!(!super::busy_is_retryable(NotFound, 0));
     }
 
     #[test]
