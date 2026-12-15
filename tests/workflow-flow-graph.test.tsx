@@ -18,7 +18,7 @@ describe("workflow flow graph", () => {
     { name: "running run marks the first unfinished step", steps: [step("a", "completed"), step("b", "pending"), step("c", "pending")], run: "running" as const, ids: ["flow:start", "a", "b", "c", "flow:end"], current: "b", end: "pending" },
     { name: "active run with all calls done waits at the end", steps: [step("a", "completed")], run: "waiting" as const, ids: ["flow:start", "a", "flow:end"], current: "flow:end", end: "pending" },
     { name: "finished run has no current step", steps: [step("a", "completed")], run: "completed" as const, ids: ["flow:start", "a", "flow:end"], current: undefined, end: "completed" },
-    { name: "run trace hides log events but keeps other events", steps: [step("call:0", "completed"), { ...step("event-0", "unknown", "code"), label: "log" }, { ...step("event-1", "unknown", "phase"), label: "phase" }], run: "completed" as const, ids: ["flow:start", "call:0", "event-1", "flow:end"], current: undefined, end: "completed" },
+    { name: "run trace leaves events to the list view", steps: [step("call:0", "completed"), { ...step("event-0", "unknown", "code"), label: "log" }, { ...step("event-1", "unknown", "phase"), label: "phase" }], run: "completed" as const, ids: ["flow:start", "call:0", "flow:end"], current: undefined, end: "completed" },
     { name: "cancelled run ends as failed", steps: [], run: "cancelled" as const, ids: ["flow:start", "flow:end"], current: undefined, end: "failed" },
   ])("$name", ({ steps, run, ids, current, end }) => {
     const nodes = flowNodes(steps, run);

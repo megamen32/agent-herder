@@ -27,7 +27,7 @@ pub fn definition_graph(name: &str, revision: u64, source: &str) -> Value {
             "source_offset":offset,
         });
         if let Some(label) = literal_argument(source, offset) {
-            node["label"] = json!(label);
+            node["label"] = json!(format!("{operation}: {label}"));
         }
         nodes.push(node);
         edges.push(json!({"from":"code","to":id,"kind":"contains"}));
@@ -137,30 +137,25 @@ pub(super) fn execution_graph_input(run: GraphInput<'_>) -> Value {
 
 const LABEL_LIMIT: usize = 80;
 
-/// The first argument of the call at `offset` when it is a plain string literal,
+type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+
+/// The first argument of the call at `offset` when it is a string literal,
 /// for example `phase("Review")` -> `Review`; template interpolations read as `…`.
+/// Escapes are decoded and whitespace collapsed; the source is never executed.
 pub(super) fn literal_argument(source: &str, offset: usize) -> Option<String> {
     let rest = source.get(offset..)?;
     let rest = rest[rest.find('(')? + 1..].trim_start();
-    let quote = rest
-        .chars()
+    let mut chars = rest.chars().peekable();
+    let quote = chars
         .next()
         .filter(|quote| matches!(quote, '"' | '\'' | '`'))?;
     let mut label = String::new();
-    let mut chars = rest[1..].chars();
     while let Some(character) = chars.next() {
         match character {
-            '\\' => label.push(chars.next()?),
-            '$' if quote == '`' && chars.clone().next() == Some('{') => {
-                let mut depth = 0usize;
-                for inner in chars.by_ref() {
-                    match inner {
-                        '{' => depth += 1,
-                        '}' if depth == 1 => break,
-                        '}' => depth = depth.saturating_sub(1),
-                        _ => {}
-                    }
-                }
+            '\\' => label.push(decode_escape(&mut chars)?),
+            '$' if quote == '`' && chars.peek() == Some(&'{') => {
+                chars.next();
+                skip_interpolation(&mut chars)?;
                 label.push('…');
             }
             '\n' if quote != '`' => return None,
@@ -169,6 +164,58 @@ pub(super) fn literal_argument(source: &str, offset: usize) -> Option<String> {
                 return (!label.is_empty()).then(|| label.chars().take(LABEL_LIMIT).collect());
             }
             character => label.push(character),
+        }
+    }
+    None
+}
+
+/// Decodes one escape after `\`; unknown or invalid code points become U+FFFD.
+fn decode_escape(chars: &mut Chars<'_>) -> Option<char> {
+    let hex = |digits: String| {
+        u32::from_str_radix(&digits, 16)
+            .ok()
+            .and_then(char::from_u32)
+            .unwrap_or(char::REPLACEMENT_CHARACTER)
+    };
+    Some(match chars.next()? {
+        'n' | 'r' | 't' | 'v' | 'f' => ' ',
+        'x' => hex(chars.by_ref().take(2).collect()),
+        'u' if chars.peek() == Some(&'{') => {
+            chars.next();
+            hex(chars.by_ref().take_while(|digit| *digit != '}').collect())
+        }
+        'u' => hex(chars.by_ref().take(4).collect()),
+        other => other,
+    })
+}
+
+/// Skips a `${...}` body (opening brace consumed), ignoring braces inside nested strings.
+fn skip_interpolation(chars: &mut Chars<'_>) -> Option<()> {
+    let mut depth = 1usize;
+    while let Some(character) = chars.next() {
+        match character {
+            '{' => depth += 1,
+            '}' if depth == 1 => return Some(()),
+            '}' => depth -= 1,
+            '"' | '\'' | '`' => skip_string(chars, character)?,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn skip_string(chars: &mut Chars<'_>, quote: char) -> Option<()> {
+    while let Some(character) = chars.next() {
+        match character {
+            '\\' => {
+                chars.next()?;
+            }
+            '$' if quote == '`' && chars.peek() == Some(&'{') => {
+                chars.next();
+                skip_interpolation(chars)?;
+            }
+            character if character == quote => return Some(()),
+            _ => {}
         }
     }
     None

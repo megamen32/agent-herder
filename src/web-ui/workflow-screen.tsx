@@ -80,7 +80,7 @@ export const clipLabel = (text: string, limit = 42): string => text.length <= li
 /** Pure: steps (declared or traced) plus run status -> a start..end chain with the current step marked. */
 export function flowNodes(steps: WorkflowStep[], runStatus?: WorkflowRunStatus): Array<Omit<FlowNode, "x" | "y">> {
   const actual = runStatus !== undefined;
-  const body = actual ? steps.filter((step) => !(step.id.startsWith("event-") && step.label === "log")) : steps.length < 2 ? steps : steps.filter((step) => step.id !== "code");
+  const body = actual ? steps.filter((step) => !step.id.startsWith("event-")) : steps.length < 2 ? steps : steps.filter((step) => step.id !== "code");
   const active = actual && ACTIVE_RUN.includes(runStatus);
   const end: FlowStatus = !actual ? "unknown" : FINISHED_AS[runStatus] ?? "pending";
   const nodes = [

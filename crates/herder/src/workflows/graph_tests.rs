@@ -31,6 +31,12 @@ fn literal_argument_labels_only_plain_string_literals() {
         ("agent(\"\")", None),
         ("agent(\"open", None),
         ("log(\"a\nb\")", None),
+        (r#"phase("Review\nPR")"#, Some("Review PR")),
+        (r#"phase("caf\u00e9 \u{1F600} \x41")"#, Some("café 😀 A")),
+        (r#"phase("bad \uZZZZ")"#, Some("bad \u{FFFD}")),
+        (r#"agent(`hi ${"}"} tail`)"#, Some("hi … tail")),
+        (r#"agent(`hi ${"{"} tail`)"#, Some("hi … tail")),
+        (r#"agent(`a ${`x ${y}`} b`)"#, Some("a … b")),
     ] {
         assert_eq!(literal_argument(source, 0).as_deref(), expected, "{source}");
     }
@@ -44,6 +50,6 @@ fn literal_argument_labels_only_plain_string_literals() {
 #[test]
 fn definition_graph_labels_operations_from_their_literal_argument() {
     let graph = definition_graph("sample", 1, "await phase(\"Start\");\nawait agent(task);");
-    assert_eq!(graph["nodes"][1]["label"], "Start");
+    assert_eq!(graph["nodes"][1]["label"], "phase: Start");
     assert!(graph["nodes"][2].get("label").is_none());
 }
