@@ -7,6 +7,7 @@ pub mod adapters {
     pub mod ahap;
     pub mod ahap_contract;
     pub mod ahap_dispatch;
+    pub mod profiles;
     pub mod ahap_opencode;
     pub mod browser;
     pub mod cdp;

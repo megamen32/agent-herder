@@ -41,10 +41,7 @@ pub struct OwnedAttribution {
 }
 
 pub(crate) fn scope_address(peer: &DeliveryPeer) -> (&str, &str, &str) {
-    let harness = match peer.harness.as_str() {
-        "openchamber" => "opencode",
-        harness => harness,
-    };
+    let harness = crate::adapters::ahap_dispatch::manifest::callback_owner(&peer.harness);
     (&peer.host_id, harness, &peer.native_session_id)
 }
 

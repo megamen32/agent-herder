@@ -54,7 +54,7 @@ fn audit(path: &str, database: &str) -> Result<Value, Box<dyn std::error::Error>
         .iter()
         .enumerate()
     {
-        if record["harness"] != "opencode" || record["deliveryPending"] != true {
+        if !record["harness"].as_str().is_some_and(|id| crate::adapters::profiles::profile(id).delivery_audit) || record["deliveryPending"] != true {
             continue;
         }
         let sid = record["sessionId"].as_str().ok_or("missing session ID")?;

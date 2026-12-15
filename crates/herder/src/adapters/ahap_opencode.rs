@@ -1186,7 +1186,7 @@ impl AhapOpenCode {
                 reason: "native input receipt unavailable or invalid".into(),
             });
         }
-        Ok(Admission { warning: crate::domain::adapter::foreign_draft_warning(&self.policy.harness, &key.0, &target.native_session_id, &result),
+        Ok(Admission { warning: crate::domain::adapter::foreign_draft_warning(self.capabilities()["foreignDraftWarnings"] == true, &self.policy.harness, &key.0, &target.native_session_id, &result),
             receipt: NativeReceipt {
                 target,
                 native_id: id.unwrap(),
