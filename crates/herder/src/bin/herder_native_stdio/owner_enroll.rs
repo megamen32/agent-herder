@@ -10,7 +10,208 @@ use herder::{
 };
 use serde_json::{Value, json};
 
-fn verify_native(native: &str, call: impl Fn(&str, Value) -> Result<Value, ()>) -> Result<(), ()> {
+pub mod profiles {
+    //! Trusted local adapter bindings, available before initialize and for offline readers.
+    pub const THREAD_OWNER: &str = "codex";
+    pub(crate) const BUILTIN_PROVIDERS: &[&str] = &["openai", THREAD_OWNER];
+    pub const HTTP_OWNER: &str = "opencode";
+    const ENROLL_OWNER: &str = "chatgpt";
+    pub const THREAD_LINK: &str = "codex://";
+    pub const WEB_HOST: &str = "claude-web";
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum Reader {
+        #[default]
+        None,
+        Archive,
+        Yaml,
+        Store,
+        Mcp,
+        Acp,
+        External,
+    }
+
+    #[derive(Default)]
+    pub struct AdapterProfile {
+        pub browser: bool,
+        pub enroll: bool,
+        pub callback_inputs: bool,
+        pub observe_messages: bool,
+        pub rollout: bool,
+        pub indexed_search: bool,
+        pub jobs: bool,
+        pub native_queue: bool,
+        pub task_index: bool,
+        pub web_inventory: bool,
+        pub thread_binding: bool,
+        pub http_binding: bool,
+        pub reference: bool,
+        pub reader: Reader,
+        pub label: Option<&'static str>,
+        pub sqlite: Option<(&'static str, &'static str)>,
+    }
+
+    pub fn profile(name: &str) -> AdapterProfile {
+        use AdapterProfile as P;
+        match name {
+            THREAD_OWNER => P {
+                thread_binding: true,
+                rollout: true,
+                indexed_search: true,
+                reference: true,
+                label: Some("Codex"),
+                ..P::default()
+            },
+            HTTP_OWNER => P {
+                http_binding: true,
+                indexed_search: true,
+                reference: true,
+                label: Some("OpenCode"),
+                sqlite: Some(("OPENCODE_DB_PATH", ".local/share/opencode/opencode.db")),
+                ..P::default()
+            },
+            "zcode" => P {
+                jobs: true,
+                native_queue: true,
+                task_index: true,
+                indexed_search: true,
+                reference: true,
+                sqlite: Some(("ZCODE_DB_PATH", ".zcode/cli/db/db.sqlite")),
+                ..P::default()
+            },
+            "claude" => P {
+                web_inventory: true,
+                reference: true,
+                ..P::default()
+            },
+            ENROLL_OWNER | "deepseek" | "zai" => P {
+                browser: true,
+                enroll: name == ENROLL_OWNER,
+                callback_inputs: name == ENROLL_OWNER,
+                observe_messages: name == ENROLL_OWNER,
+                reference: name != "deepseek",
+                ..P::default()
+            },
+            "browser-chat" => P {
+                reference: true,
+                ..P::default()
+            },
+            "qoder" => P {
+                reader: Reader::Archive,
+                reference: true,
+                ..P::default()
+            },
+            "fast-agent" => P {
+                reader: Reader::Yaml,
+                reference: true,
+                ..P::default()
+            },
+            "minimax" | "minimax-code" => P {
+                reader: Reader::Store,
+                reference: name == "minimax-code",
+                ..P::default()
+            },
+            "hermes" => P {
+                reader: Reader::Mcp,
+                reference: true,
+                ..P::default()
+            },
+            "acp" => P {
+                reader: Reader::Acp,
+                ..P::default()
+            },
+            "external" | "external-ahap" => P {
+                reader: Reader::External,
+                ..P::default()
+            },
+            _ => P::default(),
+        }
+    }
+
+    use herder::domain::adapter::SendMode;
+
+    pub(crate) fn delivery_modes(
+        http_binding: bool,
+        caps: &serde_json::Value,
+    ) -> (SendMode, SendMode) {
+        use SendMode::{Queue, Start};
+        if !http_binding {
+            (Queue, Queue)
+        } else if caps["nativeProtocol"] != "v2" {
+            (Start, Start)
+        } else if caps["nativeStartAdmission"] == "steer-before-turn-v1" {
+            (Queue, Start)
+        } else {
+            (Queue, Queue)
+        }
+    }
+
+    #[test]
+    fn admission_is_negotiated_for_the_bound_transport() {
+        use herder::domain::adapter::SendMode::{Queue, Start};
+        use serde_json::json;
+        let v2 = json!({"nativeProtocol":"v2","nativeStartAdmission":"steer-before-turn-v1"});
+        for (bound, caps, expected) in [
+            (false, json!({}), (Queue, Queue)),
+            (false, v2.clone(), (Queue, Queue)),
+            (true, json!({}), (Start, Start)),
+            (true, json!({"nativeProtocol":"v2"}), (Queue, Queue)),
+            (true, v2, (Queue, Start)),
+        ] {
+            assert_eq!(delivery_modes(bound, &caps), expected);
+        }
+    }
+
+    #[test]
+    fn offline_sources_and_reader_aliases() {
+        for (name, reader) in [
+            ("qoder", Reader::Archive),
+            ("fast-agent", Reader::Yaml),
+            ("minimax", Reader::Store),
+            ("minimax-code", Reader::Store),
+            ("hermes", Reader::Mcp),
+            ("acp", Reader::Acp),
+            ("external", Reader::External),
+            ("external-ahap", Reader::External),
+            ("unknown", Reader::None),
+        ] {
+            let p = profile(name);
+            assert_eq!(p.reader, reader);
+            assert!(!p.indexed_search && !p.rollout && p.sqlite.is_none());
+        }
+        assert!(profile("codex").rollout);
+        assert!(profile("claude").web_inventory);
+        for (name, env) in [("opencode", "OPENCODE_DB_PATH"), ("zcode", "ZCODE_DB_PATH")] {
+            assert_eq!(profile(name).sqlite.unwrap().0, env);
+            assert!(profile(name).indexed_search);
+        }
+    }
+
+    #[test]
+    fn adapter_contracts() {
+        for (name, browser, enroll, jobs, reference) in [
+            ("unknown", false, false, false, false),
+            ("chatgpt", true, true, false, true),
+            ("deepseek", true, false, false, false),
+            ("zai", true, false, false, true),
+            ("zcode", false, false, true, true),
+            ("opencode", false, false, false, true),
+            ("codex", false, false, false, true),
+        ] {
+            let p = profile(name);
+            assert_eq!(
+                (p.browser, p.enroll, p.jobs, p.reference),
+                (browser, enroll, jobs, reference)
+            );
+        }
+    }
+}
+
+fn verify_native(
+    owner: &str,
+    native: &str,
+    call: impl Fn(&str, Value) -> Result<Value, ()>,
+) -> Result<(), ()> {
     if native.starts_with("draft:") {
         return Err(());
     }
@@ -21,12 +222,14 @@ fn verify_native(native: &str, call: impl Fn(&str, Value) -> Result<Value, ()>) 
         .iter()
         .filter(|row| row.get("id").and_then(Value::as_str) == Some(native))
         .collect::<Vec<_>>();
-    if matches.len() != 1 || matches[0].get("harness").and_then(Value::as_str) != Some("chatgpt") {
+    if matches.len() != 1
+        || matches[0].get("harness").and_then(Value::as_str) != Some(owner)
+    {
         return Err(());
     }
     let exact = call("getSession", json!({"id":native}))?;
     if exact.get("id").and_then(Value::as_str) != Some(native)
-        || exact.get("harness").and_then(Value::as_str) != Some("chatgpt")
+        || exact.get("harness").and_then(Value::as_str) != Some(owner)
         || exact.get("needsPermission") == Some(&Value::Bool(true))
     {
         return Err(());
@@ -75,7 +278,7 @@ fn run_selected(
     request_keys: &[String],
     mut confirmed: impl FnMut(EnrollmentReceipt) -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if opened.owner.kind != "chatgpt" {
+    if !profiles::profile(&opened.owner.kind).enroll {
         return Err("existing-session enrollment requires a ChatGPT owner profile".into());
     }
     let approvals = request_keys
@@ -124,7 +327,7 @@ fn run_selected(
     for approval in approvals {
         let receipt = opened.authority.enroll_existing_session(
             &identity, &grants, &instance, approval, &Ids, &Ids,
-            || verify_native(&approval.native_session_id,
+            || verify_native(&opened.owner.kind, &approval.native_session_id,
                 |method, params| adapter.raw_call(method, params).map_err(|_| ())),
         ).map_err(|error| format!(
             "existing-session enrollment refused ({error:?}); no native create or send was attempted"
@@ -143,12 +346,12 @@ mod tests {
     #[test]
     fn reads_exact_canonical_session_without_writes() {
         let calls = RefCell::new(Vec::new());
-        verify_native("dot~conversation", |method, params| {
+        verify_native("second-owner", "dot~conversation", |method, params| {
             calls.borrow_mut().push(method.to_string());
             Ok(match method {
-                "listSessions" => json!([{"id":"dot~conversation","harness":"chatgpt"}]),
+                "listSessions" => json!([{"id":"dot~conversation","harness":"second-owner"}]),
                 "getSession" if params["id"] == "dot~conversation" => {
-                    json!({"id":"dot~conversation","harness":"chatgpt","needsPermission":false})
+                    json!({"id":"dot~conversation","harness":"second-owner","needsPermission":false})
                 }
                 _ => panic!("enrollment must not create, send, or use aliases"),
             })
@@ -165,7 +368,7 @@ mod tests {
         ] {
             let calls = RefCell::new(0);
             assert!(
-                verify_native("native", |method, _| {
+                verify_native("chatgpt", "native", |method, _| {
                     assert_eq!(method, "listSessions");
                     *calls.borrow_mut() += 1;
                     Ok(listed.clone())
@@ -175,7 +378,7 @@ mod tests {
             assert_eq!(*calls.borrow(), 1);
         }
         assert!(
-            verify_native("draft:alias", |_, _| panic!(
+            verify_native("chatgpt", "draft:alias", |_, _| panic!(
                 "draft aliases are not native identities"
             ))
             .is_err()
@@ -190,7 +393,7 @@ mod tests {
             json!({"id":"native","harness":"chatgpt","needsPermission":true}),
         ] {
             assert!(
-                verify_native("native", |method, _| Ok(if method == "listSessions" {
+                verify_native("chatgpt", "native", |method, _| Ok(if method == "listSessions" {
                     json!([{"id":"native","harness":"chatgpt"}])
                 } else {
                     exact.clone()

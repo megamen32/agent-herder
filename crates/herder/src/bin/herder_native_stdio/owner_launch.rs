@@ -1,5 +1,5 @@
 //! Explicit single-principal local-owner composition. Never used by default.
-use super::{native_reader::NativeReader, owner_policy::OwnerPolicy, scoped_profile::OpenedOwner};
+use super::{native_reader::NativeReader, owner_enroll::profiles, owner_policy::OwnerPolicy, scoped_profile::OpenedOwner};
 use herder::store::Writer;
 use herder::{
     adapters::codex::{
@@ -360,7 +360,7 @@ impl BoundedSessionProbe for Control {
     }
 
     fn harness(&self) -> &str {
-        "codex"
+        profiles::THREAD_OWNER
     }
 
     fn probe_session(&self, native_session_id: &str) -> Result<SessionSnapshot, ()> {
@@ -1110,7 +1110,7 @@ impl ApplicationPort for OwnerApp {
                     let raw = json!({"lineage":super::owner_reads::export_lineage(identity,&self.policy,&canonical)?,"source":{"kind":"native-file","location":path,"format":"jsonl"},"complete":true,"timestampCoverage":"native","currentTask":thread["currentTask"],"lastActivityAt":thread["updatedAt"].as_i64().and_then(|s|s.checked_mul(1000))});
                     let mut result = super::transcript_archive::Archive {
                         workspace: &self.workspace,
-                        harness: "codex",
+                        harness: &self.policy.harness,
                         host: &self.instance.node.0,
                         id: &address.native_session_id,
                         session_ref: &canonical.0,
@@ -1143,7 +1143,7 @@ impl ApplicationPort for OwnerApp {
                             .unwrap_or_else(|| {
                                 (
                                     saved
-                                        .filter(|p| !matches!(p.as_str(), "openai" | "codex"))
+                                        .filter(|p| !profiles::BUILTIN_PROVIDERS.contains(&p.as_str()))
                                         .unwrap_or_default(),
                                     None,
                                 )
@@ -1655,7 +1655,7 @@ fn build_owner(
         existing_sessions: Vec::new(),
         principal,
         instance: instance.clone(),
-        harness: "codex".into(),
+        harness: profiles::THREAD_OWNER.into(),
         generation: opened.generation,
         db: opened.database,
         gate: opened.gate,
@@ -1715,7 +1715,7 @@ fn build_owner(
     let source = Arc::new(DependencySource::new(
         authority.clone(),
         instance.clone(),
-        "codex".into(),
+        profiles::THREAD_OWNER.into(),
         policy.principal.clone(),
         grants.clone(),
         policy.clone(),
@@ -1859,7 +1859,7 @@ fn build_owner(
         legacy_workflow_owner: opened.legacy_workflow_owner,
         autopilot,
         process,
-        harness: "codex".into(),
+        harness: profiles::THREAD_OWNER.into(),
         session_recovery,
         waits,
         source,
@@ -1882,7 +1882,7 @@ fn codex_process(
         .zip(owner.ahap_env.get("CODEX_HOME"))
         .zip(owner.ahap_env.get("AHAP_CODEX_CWD"));
     let (executable, code_home, cwd) = match binding {
-        Some(((executable, code_home), cwd)) if owner.kind == "codex" => {
+        Some(((executable, code_home), cwd)) if profiles::profile(&owner.kind).thread_binding => {
             (executable.into(), code_home.into(), cwd.into())
         }
         _ => (
@@ -1901,5 +1901,5 @@ fn codex_process(
 }
 
 pub(super) fn has_native_opencode_binding(owner: &super::scoped_profile::OwnerProfile) -> bool {
-    owner.kind == "opencode" && owner.ahap_script.is_none() && owner.ahap_base_url.is_some()
+    profiles::profile(&owner.kind).http_binding && owner.ahap_script.is_none() && owner.ahap_base_url.is_some()
 }

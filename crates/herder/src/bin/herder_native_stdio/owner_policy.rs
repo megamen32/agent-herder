@@ -107,7 +107,7 @@ impl OwnerPolicy {
                 &self.harness,
             );
         }
-        if self.harness != "chatgpt"
+        if !super::owner_enroll::profiles::profile(&self.harness).enroll
             || self.existing_sessions.is_empty()
             || registration::public_provenance_present(
                 db,
@@ -192,7 +192,7 @@ impl OwnerPolicy {
         {
             return Err("unauthorized");
         }
-        let proofs = (self.harness == "codex")
+        let proofs = super::owner_enroll::profiles::profile(&self.harness).thread_binding
             .then(|| {
                 herder::application::scoped_stop::registration::ListingProofs::load(
                     db,

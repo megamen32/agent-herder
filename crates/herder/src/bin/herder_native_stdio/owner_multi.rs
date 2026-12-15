@@ -397,7 +397,7 @@ impl MultiOwner {
             let host = args.get("hostId").and_then(Value::as_str);
             let mut selected = None;
             for binding in self.bindings.iter() {
-                if queue && binding.harness != "zcode" {
+                if queue && !super::owner_enroll::profiles::profile(&binding.harness).native_queue {
                     continue;
                 }
                 if host.is_some_and(|h| {
@@ -797,9 +797,9 @@ impl MultiOwner {
             .bindings
             .iter()
             .filter(|binding| {
+                let caps = super::owner_enroll::profiles::profile(&binding.harness);
                 node.is_none_or(|node| node == binding.instance.node.0)
-                    && (!indexed
-                        || matches!(binding.harness.as_str(), "codex" | "zcode" | "opencode"))
+                    && (!indexed || caps.indexed_search)
             })
             .map(|binding| {
                 let call = binding.server.call_tool(source_request.clone(), ctx.clone());
@@ -1237,7 +1237,7 @@ pub(super) async fn serve_bindings(
 fn serves_listing(tool: &str, workflow_engine: bool, harness: &str) -> bool {
     match tool {
         "workflow" | "workflow_block" => workflow_engine,
-        "job_list" => workflow_engine || harness == "zcode",
+        "job_list" => workflow_engine || super::owner_enroll::profiles::profile(harness).jobs,
         _ => false,
     }
 }
