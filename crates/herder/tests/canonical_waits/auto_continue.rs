@@ -88,8 +88,11 @@ enum Case {
     OffAfterRefusal,
     /// The adapter takes the message and loses the acknowledgement.
     LostAck,
-    /// A person chatting from claude.ai is the parent.
+    /// A claude.ai chat is the parent: it is continued like any other and its
+    /// callback enrollment moves to the continuation.
     CloudParent,
+    /// Without a parent a person is asked about a question.
+    QuestionWithoutParent,
     /// Four different answers in a row keep going: a new answer is progress.
     Progress,
     /// Every delivery fails before any intent exists.
@@ -141,7 +144,7 @@ async fn run(case: Case) {
         Case::CloudParent => r#"{"hostId":"claude-web","harness":"claude","nativeSessionId":"session_parent"}"#,
         _ => r#"{"hostId":"node","harness":"codex","nativeSessionId":"parent"}"#,
     };
-    if case != Case::Unattributed {
+    if !matches!(case, Case::Unattributed | Case::QuestionWithoutParent) {
         // The session was created with on_complete=notify_parent for a parent.
         o.store.change(&format!(
             "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at) VALUES('{}','created_by','{{\"callback_disabled\":false,\"created_by_session\":{parent},\"parent_session\":null,\"first_delivered_by_session\":null,\"created_by_label\":null}}',1,'now') ON CONFLICT(scope,setting_key) DO UPDATE SET value_json=excluded.value_json",
@@ -154,7 +157,7 @@ async fn run(case: Case) {
         status: Mutex::new(if case == Case::Resting { "idle" } else { "running" }),
         answer: Mutex::new(
             match case {
-                Case::Question => "Какой вариант: A или B?",
+                Case::Question | Case::QuestionWithoutParent => "Какой вариант: A или B?",
                 _ => "шаг один",
             }
             .into(),
@@ -181,7 +184,7 @@ async fn run(case: Case) {
     // The operator may switch the mode between two checks.
     let mode = Mutex::new(match case {
         Case::Off => Some("off"),
-        Case::Limit | Case::Question | Case::CloudParent => Some("all"),
+        Case::Limit | Case::Question | Case::QuestionWithoutParent => Some("all"),
         _ => None,
     });
     let tick = || {
@@ -216,6 +219,43 @@ async fn run(case: Case) {
         o.store.change("UPDATE settings SET value_json=json_set(value_json,'$.due',0) WHERE setting_key='session-auto' AND scope LIKE '%\"stall\"%'")
     };
     let answer = |text: &str| *page.answer.lock().unwrap() = text.to_owned();
+    let auto = || -> Value {
+        let state: String = Connection::open(&o.store.db)
+            .unwrap()
+            .query_row(
+                "SELECT value_json FROM settings WHERE scope LIKE '%stall%' AND setting_key='session-auto'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str::<Value>(&state).unwrap()["auto"].clone()
+    };
+    let latest = || -> String {
+        Connection::open(&o.store.db)
+            .unwrap()
+            .query_row(
+                "SELECT intent_id FROM intents WHERE target='session-auto' ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let enrolled = || -> Vec<String> {
+        let c = Connection::open(&o.store.db).unwrap();
+        let mut stmt = c
+            .prepare("SELECT setting_key FROM settings WHERE scope=?1 ORDER BY rowid")
+            .unwrap();
+        stmt.query_map([serde_json::json!(["cloud-completion", o.session.clone()]).to_string()], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    if case == Case::CloudParent {
+        o.store.change(&format!(
+            "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at) VALUES('{}','first','{{\"sender\":{parent},\"turn_id\":\"first\",\"name\":null}}',1,'now')",
+            serde_json::json!(["cloud-completion", o.session.clone()]),
+        ));
+    }
     if case == Case::Held {
         o.store
             .authority()
@@ -234,7 +274,7 @@ async fn run(case: Case) {
     due();
     tick().tick(&identity()).await;
     let continuations = match case {
-        Case::Continue | Case::Stalled | Case::Limit | Case::LostAck | Case::Progress => 1,
+        Case::Continue | Case::Stalled | Case::Limit | Case::LostAck | Case::Progress | Case::CloudParent => 1,
         _ => 0,
     };
     assert_eq!(sent().len(), continuations, "{case:?}");
@@ -243,12 +283,22 @@ async fn run(case: Case) {
         assert!(sent()[0].0.starts_with("auto-continue:"), "{}", sent()[0].0);
     }
     let questions = match case {
-        Case::Question => 1,
+        Case::QuestionWithoutParent => 1,
         _ => 0,
     };
     assert_eq!(requests().len(), questions, "{case:?}");
-    if case == Case::Question {
+    if case == Case::QuestionWithoutParent {
         assert!(requests()[0].contains("Какой вариант: A или B?"), "{}", requests()[0]);
+        assert_eq!(auto()["settled"], latest(), "a question settles the answer");
+        assert!(auto()["note"].is_null());
+    }
+    // A parent is told why its child stopped instead of a person being asked.
+    if case == Case::Question {
+        assert_eq!(auto()["settled"], latest());
+        assert!(auto()["note"].as_str().unwrap().contains("вопрос"), "{}", auto());
+    }
+    if continuations == 1 {
+        assert_ne!(auto()["settled"], latest(), "a continued answer is not final");
     }
     match case {
         // The next turn runs, then finishes with a completion report.
@@ -262,6 +312,24 @@ async fn run(case: Case) {
             due();
             tick().tick(&identity()).await;
             assert_eq!(sent().len(), 1, "nothing follows a completion report");
+            assert_eq!(auto()["settled"], latest(), "the completion report is final");
+        }
+        // The enrollment follows the continuation, and its final answer settles.
+        Case::CloudParent => {
+            assert_eq!(enrolled(), ["first"]);
+            *page.status.lock().unwrap() = "running";
+            due();
+            tick().tick(&identity()).await;
+            let moved = enrolled();
+            assert_eq!(moved.len(), 1);
+            assert_ne!(moved[0], "first", "the enrollment moved to the continuation");
+            *page.status.lock().unwrap() = "idle";
+            answer("ГОТОВО: ✅ всё сделано");
+            due();
+            tick().tick(&identity()).await;
+            assert_eq!(sent().len(), 1);
+            assert_eq!(auto()["settled"], latest());
+            assert_eq!(enrolled(), moved);
         }
         // The same answer after every «продолжай» is no progress: three, then a person decides.
         Case::Stalled => {
@@ -273,12 +341,12 @@ async fn run(case: Case) {
             assert!(requests().is_empty());
             due();
             tick().tick(&identity()).await;
-            assert_eq!(sent().len(), 3, "a question replaces the fourth continuation");
-            assert!(requests()[0].contains("шаг один"), "{}", requests()[0]);
-            // Asked once for this answer.
+            assert_eq!(sent().len(), 3, "the parent hears it in place of a fourth continuation");
+            assert_eq!(auto()["settled"], latest());
+            assert!(auto()["note"].as_str().unwrap().contains("без продвижения"), "{}", auto());
             due();
             tick().tick(&identity()).await;
-            assert_eq!(requests().len(), 1);
+            assert!(requests().is_empty(), "the parent answers, not a person");
             assert_eq!(sent().len(), 3);
         }
         // Every answer is new, so only the configured limit stops it.
@@ -292,8 +360,8 @@ async fn run(case: Case) {
             due();
             tick().tick(&identity()).await;
             assert_eq!(sent().len(), 2);
-            assert_eq!(requests().len(), 1);
-            assert!(requests()[0].contains("шаг три"), "{}", requests()[0]);
+            assert!(requests().is_empty());
+            assert!(auto()["note"].as_str().unwrap().contains("предел"), "{}", auto());
         }
         // The same key is sent again, and the history resumes once it is delivered.
         Case::Retry => {
@@ -309,19 +377,11 @@ async fn run(case: Case) {
             assert_eq!(sent().len(), 2);
             assert_ne!(sent()[1].0, refused[0]);
             assert!(requests().is_empty());
-            let c = Connection::open(&o.store.db).unwrap();
-            let state: String = c
-                .query_row(
-                    "SELECT value_json FROM settings WHERE scope LIKE '%stall%' AND setting_key='session-auto'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            let auto = &serde_json::from_str::<Value>(&state).unwrap()["auto"];
+            let auto = auto();
             // The stored digest is the digest of the known answer, computed once for "шаг один".
             assert_eq!(
                 auto,
-                &serde_json::json!({"continued": 2, "stalled": 1, "answer": "265c8a947c3ed925b187d0e20663d495a57f7c5121d95f32e2a4f38459d81e71", "asked": false, "fresh": true, "attempts": 1, "waits": 0, "order": auto["order"]})
+                serde_json::json!({"continued": 2, "stalled": 1, "answer": "265c8a947c3ed925b187d0e20663d495a57f7c5121d95f32e2a4f38459d81e71", "asked": false, "fresh": true, "attempts": 1, "waits": 0, "order": auto["order"], "settled": null, "note": null})
             );
         }
         // A new answer each time is progress: the fourth still continues and nobody is asked.
@@ -421,6 +481,7 @@ async fn auto_continue_sends_continue_until_the_turn_reports_completion() {
 async fn auto_continue_asks_a_person_at_the_limit_or_on_a_question() {
     run(Case::Limit).await;
     run(Case::Question).await;
+    run(Case::QuestionWithoutParent).await;
 }
 
 #[tokio::test]

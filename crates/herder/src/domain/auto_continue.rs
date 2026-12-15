@@ -5,6 +5,7 @@ use super::stall_watchdog::Status;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
+pub mod callback;
 
 /// The message that asks for the next step.
 pub const PROMPT: &str = "продолжай";
@@ -97,6 +98,10 @@ pub struct History {
     /// Order of the newest input the watchdog has seen. A turn is new only
     /// when its input is newer than this, never when an older input returns.
     pub order: i64,
+    /// The input whose answer is final: it will not be continued, so its parent hears it.
+    pub settled: Option<String>,
+    /// Why a final answer still needs its parent, carried into the parent's callback.
+    pub note: Option<String>,
 }
 
 static DONE: LazyLock<Regex> = LazyLock::new(|| {

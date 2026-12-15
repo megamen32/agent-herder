@@ -5,6 +5,8 @@ use super::{
 };
 #[path = "owner_callbacks/retry.rs"]
 mod retry;
+#[path = "owner_callbacks/hold.rs"]
+mod hold;
 use retry::{CallbackStamp, busy_stamp, callback_stamp, unchanged};
 use herder::{
     application::{
@@ -400,37 +402,6 @@ mod callback_tests {
     }
 }
 
-/// A chat parent hears only the newest outcome of a child. Every message lands
-/// in a person's chat, so turns a newer turn already superseded are history:
-/// a restart forgets which children it has read and would otherwise replay
-/// each old failure as a fresh message.
-fn reportable<T>(turns: impl Iterator<Item = T>, chat_parent: bool) -> Vec<T> {
-    if chat_parent {
-        turns.last().into_iter().collect()
-    } else {
-        turns.collect()
-    }
-}
-
-#[cfg(test)]
-mod reportable_tests {
-    use super::reportable;
-
-    #[test]
-    fn a_chat_parent_hears_only_the_newest_outcome() {
-        assert_eq!(
-            reportable(["old", "older", "newest"].into_iter(), true),
-            ["newest"]
-        );
-        assert!(reportable(std::iter::empty::<&str>(), true).is_empty());
-    }
-
-    #[test]
-    fn a_session_parent_still_hears_every_turn() {
-        assert_eq!(reportable(["a", "b"].into_iter(), false), ["a", "b"]);
-    }
-}
-
 /// Full thread reads are the expensive part of a tick. A start or a restart
 /// spreads its first pass over several ticks instead of holding one tick for
 /// every child.
@@ -721,13 +692,15 @@ fn scan(
                     parent.harness, parent.host_id, parent.native_session_id
                 ))
             };
+            let gate = hold::gate(child_owner, &reference);
             let wanted = observation.turns.into_iter().filter(|turn| {
                 !(completion.as_ref().is_some_and(|callback| {
                     callback.turn_id != turn.enrolled_turn || turn.status == "needs_input"
                 }) || (completion.is_none()
-                    && explicit.contains(&(reference.clone(), turn.enrolled_turn.clone()))))
+                    && explicit.contains(&(reference.clone(), turn.enrolled_turn.clone())))
+                    || hold::held(&reference, &gate, &turn.status, now()))
             });
-            for turn in reportable(wanted, is_claude_web(&parent)) {
+            for turn in hold::reportable(wanted, is_claude_web(&parent)) {
                 let body = if is_claude_web(&parent) {
                     let name = completion
                         .as_ref()
@@ -770,7 +743,7 @@ fn scan(
                     core.accept_payload(
                         &event,
                         json!({
-                            "message": format!("{prefix}{body}"),
+                            "message": format!("{prefix}{body}{}", hold::note(&gate)),
                             "parent_peer": parent,
                             "title": turn.title,
                         }),

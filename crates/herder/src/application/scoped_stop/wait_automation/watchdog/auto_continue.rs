@@ -1,7 +1,6 @@
 //! Continuation effects of the stall watchdog. A stalled turn is interrupted
 //! first; a finished turn that did not report completion continues at once.
 use super::*;
-use crate::application::claude_web_parent::is_claude_web;
 use crate::application::scoped_stop::attribution::AttributionRecord;
 use crate::domain::auto_continue::{
     self as policy, Mode, NOT_CONFIRMED, NOT_DELIVERED, Observation, Plan,
@@ -57,31 +56,23 @@ pub(super) fn save(
     Ok(())
 }
 
-/// A claude.ai parent drives the chat itself: it reads each answer through an
-/// explicit enrollment that a later line would hide, so its sessions are left alone.
-fn cloud_parent(record: &AttributionRecord) -> bool {
-    [&record.created_by_session, &record.parent_session]
-        .into_iter()
-        .flatten()
-        .any(is_claude_web)
-}
-
-/// Only a session with a session parent to notify continues on its own by default.
+/// A session with a parent to notify continues on its own by default: an
+/// agent that created it, or a claude.ai chat that enrolled for its callback.
+/// The parent hears the final answer only, so it never has to say «продолжай».
 fn notify_parent(record: &AttributionRecord) -> bool {
     !record.callback_disabled
         && [&record.created_by_session, &record.parent_session]
             .into_iter()
-            .flatten()
-            .any(|peer| !is_claude_web(peer))
+            .any(Option::is_some)
 }
 
 impl Watchdog {
-    /// A single-turn adapter only, and by default only a session created with
-    /// `on_complete=notify_parent` for a parent session.
-    pub(super) fn enabled(&self, harness: &str, c: &rusqlite::Connection, session: &str) -> Result<bool> {
+    /// A single-turn adapter only, and by default only a session with a parent
+    /// to notify. Returns whether it continues and whether that parent hears it.
+    pub(super) fn enabled(&self, harness: &str, c: &rusqlite::Connection, session: &str) -> Result<Audience> {
         use crate::adapters::ahap_dispatch::manifest;
         if !manifest::caps(harness).single_turn {
-            return Ok(false);
+            return Ok(Audience::default());
         }
         let raw: Option<String> = c
             .query_row(
@@ -92,11 +83,18 @@ impl Watchdog {
             .optional()
             .map_err(|_| "store_unavailable")?;
         let record = raw.as_deref().and_then(|raw| serde_json::from_str::<AttributionRecord>(raw).ok());
-        if record.as_ref().is_some_and(cloud_parent) {
-            return Ok(false);
-        }
-        Ok(policy::enabled(self.auto.mode, record.as_ref().map(notify_parent)))
+        let parent = record.as_ref().is_some_and(notify_parent)
+            || super::callback::cloud_enrolled(c, session)?;
+        let enabled = policy::enabled(self.auto.mode, Some(parent));
+        Ok(Audience { enabled, parent: enabled && parent })
     }
+}
+
+/// Whether a session continues on its own, and whether a parent hears its final answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Audience {
+    pub enabled: bool,
+    pub parent: bool,
 }
 
 /// What the tick does after looking at a continuation sent on an earlier tick.
@@ -131,30 +129,37 @@ pub(super) fn reconcile(
         )
         .optional()
         .map_err(|_| "store_unavailable")?;
-    let receipt = delivery.as_ref().is_some_and(|(intent, _)| {
-        matches!(
-            load_native_receipt(
-                writer.connection(),
-                &ReceiptBinding {
-                    intent_id: intent,
-                    principal,
-                    target_ref: &turn.session,
-                    request_key: &key,
-                    address,
-                },
-            ),
-            Ok(StoredReceipt::Found(_))
-        )
+    let receipt = delivery.as_ref().and_then(|(intent, _)| {
+        match load_native_receipt(
+            writer.connection(),
+            &ReceiptBinding {
+                intent_id: intent,
+                principal,
+                target_ref: &turn.session,
+                request_key: &key,
+                address,
+            },
+        ) {
+            Ok(StoredReceipt::Found(receipt)) => Some(receipt.native_id),
+            _ => None,
+        }
     });
     // Another input took over only when the latest one is neither ours nor the one we watched.
     match policy::pending(
         input.1 == key,
         input.0 != s.input && input.1 != key,
         delivery.as_ref().map(|(_, state)| state.as_str()),
-        receipt,
+        receipt.is_some(),
     ) {
         // The continuation is the latest input now; its history carries over.
         Delivered => {
+            // A claude.ai parent waits for the answer that follows it now.
+            super::callback::carry_enrollments(
+                writer.connection(),
+                &turn.session,
+                receipt.as_deref().unwrap_or_default(),
+                turn.now,
+            )?;
             s.pending = None;
             s.input = input.0.clone();
             s.auto.attempts = 0;
@@ -350,7 +355,15 @@ pub(super) fn admit(
     intent: &str,
     answer: &str,
     held: bool,
+    parent: bool,
 ) -> Result<Option<String>> {
+    // A settled answer stays final until a newer input arrives.
+    if s.auto.settled.as_deref() == Some(intent) && !held {
+        s.due = turn.now.saturating_add(policy::delay(true, false, turn.interval));
+        save(writer, &turn.scope, &turn.session, s, turn.now)?;
+        return Ok(None);
+    }
+    let fresh = s.auto.fresh;
     let (plan, history) = policy::plan(
         Observation {
             status: Status::Idle,
@@ -372,8 +385,17 @@ pub(super) fn admit(
             json!([turn.scope, turn.session, intent, turn.revision]).to_string()
         ))
     );
-    // The key stays pending after a question so that the person's resume resets the history.
-    if matches!(plan, Plan::Continue | Plan::Ask(_)) {
+    // The parent hears a final answer once; an answer it is asked about tells it why.
+    if policy::callback::settles(plan, fresh) {
+        s.auto.settled = Some(intent.to_owned());
+        s.auto.note = match plan {
+            Plan::Ask(reason) if parent => Some(policy::callback::note(reason).to_owned()),
+            _ => None,
+        };
+    }
+    // The key stays pending after a question so that the person's resume resets
+    // the history. A parent answers in place of a person: its next input does.
+    if plan == Plan::Continue || matches!(plan, Plan::Ask(_)) && !parent {
         s.pending = Some(key.clone());
     }
     s.auto.waits = 0;
@@ -382,6 +404,7 @@ pub(super) fn admit(
     }
     if let Plan::Ask(reason) = plan
         && !asked
+        && !parent
     {
         ask(questions, &turn.human, &key, &policy::question(reason, answer))?;
     }
@@ -410,25 +433,16 @@ mod tests {
     }
 
     #[test]
-    fn a_claude_ai_parent_drives_its_own_chat_and_an_agent_parent_is_notified() {
-        let agent = record(Some(("codex", "node")), false);
-        let (root, silent, chat, muted_chat, misplaced) = (
-            record(None, false),
-            record(Some(("codex", "node")), true),
-            record(Some(("claude", "claude-web")), false),
-            record(Some(("claude", "claude-web")), true),
-            record(Some(("claude", "node")), false),
-        );
-        for (record, cloud, notify) in [
-            (&agent, false, true),
-            (&root, false, false),
-            (&silent, false, false),
-            (&chat, true, false),
-            (&muted_chat, true, false),
-            (&misplaced, false, true),
+    fn any_parent_is_notified_unless_its_callback_is_disabled() {
+        for (record, notify) in [
+            (record(Some(("codex", "node")), false), true),
+            (record(None, false), false),
+            (record(Some(("codex", "node")), true), false),
+            (record(Some(("claude", "claude-web")), false), true),
+            (record(Some(("claude", "claude-web")), true), false),
+            (record(Some(("claude", "node")), false), true),
         ] {
-            assert_eq!(cloud_parent(record), cloud, "{record:?}");
-            assert_eq!(notify_parent(record), notify, "{record:?}");
+            assert_eq!(notify_parent(&record), notify, "{record:?}");
         }
     }
 }

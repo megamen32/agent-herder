@@ -1,6 +1,7 @@
 use super::*;
 mod advance;
 mod auto_continue;
+pub mod callback;
 mod pending;
 use crate::application::{
     human_request::{Question, Scope, Store},
@@ -267,13 +268,14 @@ impl WaitAutomationApplication {
             interval,
             max: w.auto.max,
         };
-        let enabled;
+        let (enabled, parent);
         let mut again = None;
         let input_order;
         let input = {
             let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
             self.source.validate_locked(&proof, &writer)?;
-            enabled = w.enabled(self.source.harness(), writer.connection(), &session.0)?;
+            let audience = w.enabled(self.source.harness(), writer.connection(), &session.0)?;
+            (enabled, parent) = (audience.enabled, audience.parent);
             if questions.has_outstanding(&human)?
                 || !Self::blocking_rules_locked(
                     &writer,
@@ -460,6 +462,7 @@ impl WaitAutomationApplication {
                     &input.0,
                     value["assistant"].as_str().unwrap_or_default(),
                     held,
+                    parent,
                 )? {
                     Some(key) => Some(key),
                     None => return Ok(()),
