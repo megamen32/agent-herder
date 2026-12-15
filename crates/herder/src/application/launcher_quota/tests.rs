@@ -3,7 +3,7 @@ use super::*;
 const MODEL: &str = "omniroute/a";
 const ALT: &str = "omniroute/b";
 static FULL: std::sync::LazyLock<HarnessCaps> = std::sync::LazyLock::new(|| HarnessCaps {
-    quota_wait: true, quota_fallback: true, quota_operator: true, ..Default::default()
+    quota_wait: true, quota_fallback: true, quota_operator: true, quota_continuation_prefix: Some("omniroute/".into()), ..Default::default()
 });
 static RETRY: std::sync::LazyLock<HarnessCaps> = std::sync::LazyLock::new(|| HarnessCaps {
     quota_wait: true, quota_retry_429: true, ..Default::default()

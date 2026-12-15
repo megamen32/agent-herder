@@ -198,20 +198,20 @@ async fn read_snapshot(
     base_url: Option<String>,
     home: Option<PathBuf>,
 ) -> Value {
-    let kind = adapter(provider, base_url.as_deref());
+    let (kind, source) = crate::adapters::quota_providers::source(provider, base_url.as_deref());
     let model = model.to_owned();
     let result = bounded(move || async move {
-        Ok(match kind {
-            "ocx" | "omniroute" => {
+        Ok(match source {
+            crate::adapters::quota_providers::Source::Router(router) => {
                 RouterSource {
-                    router: kind,
+                    router,
                     model,
                 }
                 .read()
                 .await
             }
-            "unknown" => Pool::unknown("unrecognized_provider"),
-            _ => PlanSource { kind, home }.read().await,
+            crate::adapters::quota_providers::Source::Unknown => Pool::unknown("unrecognized_provider"),
+            crate::adapters::quota_providers::Source::Plan(kind) => PlanSource { kind, home }.read().await,
         })
     })
     .await;

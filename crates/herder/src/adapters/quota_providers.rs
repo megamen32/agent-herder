@@ -13,8 +13,10 @@ use std::{
 /// response arrives in 1.5-3.4 s, so a shorter budget drops healthy reads.
 const READ_BUDGET: Duration = Duration::from_millis(4000);
 
-pub fn model_provider(model: &str) -> Option<crate::application::launcher_models::Provider> {
-    use crate::application::launcher_models::Provider;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Provider { Glm, MiniMax, Codex }
+
+pub fn model_provider(model: &str) -> Option<Provider> {
     let model = model.to_ascii_lowercase();
     if model.starts_with("codex/") || model.starts_with("gpt-") { return Some(Provider::Codex); }
     let route = model.strip_prefix("account:").or_else(|| model.strip_prefix("omniroute/")).unwrap_or(&model);
@@ -40,6 +42,22 @@ pub fn adapter(provider: &str, base_url: Option<&str>) -> &'static str {
         "minimax" | "minimax-coding-plan" => "minimax",
         _ => "unknown",
     }
+}
+
+pub enum Source {
+    Router(&'static str),
+    Plan(&'static str),
+    Unknown,
+}
+
+pub fn source(provider: &str, base_url: Option<&str>) -> (&'static str, Source) {
+    let kind = adapter(provider, base_url);
+    let source = match kind {
+        "ocx" | "omniroute" => Source::Router(kind),
+        "unknown" => Source::Unknown,
+        _ => Source::Plan(kind),
+    };
+    (kind, source)
 }
 
 pub fn exhausted(kind: &str, result: &Value) -> bool {

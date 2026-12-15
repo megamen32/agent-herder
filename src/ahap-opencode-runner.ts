@@ -78,8 +78,7 @@ export async function serveOpenCodeAhap(
       write({ jsonrpc: "2.0", id, result: {
         harness: "opencode",
         name: "OpenCode bounded adapter",
-        capabilities: {
-          quotaWait: true, quotaFallback: true, quotaOperator: true,
+        capabilities: { quotaWait: true, quotaFallback: true, quotaOperator: true, quotaContinuationPrefix: "omniroute/", quotaRestrictedPattern: "(^|[^a-z0-9])(gpt|codex|claude|anthropic)([^a-z]|$)",
           methods: [...new Set([
             ...METHODS,
             ...legacyReadMethods(adapter),

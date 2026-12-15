@@ -253,7 +253,7 @@ pub fn enroll<'a>(
         } else {
             configured
         };
-    let models = candidates(fallback, current, mode);
+    let models = candidates(fallback, current, mode, r.caps.quota_continuation_prefix.as_deref());
     if models.is_empty()
         || matches!(mode, Mode::Cohort | Mode::Continuation)
             && !models.iter().any(|m| r.allowed.contains(m))

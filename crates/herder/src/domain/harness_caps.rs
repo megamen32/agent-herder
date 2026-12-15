@@ -52,6 +52,8 @@ pub struct HarnessCaps {
     pub quota_fallback: bool,
     pub quota_operator: bool,
     pub quota_retry_429: bool,
+    pub quota_continuation_prefix: Option<String>,
+    pub quota_restricted_pattern: Option<String>,
 }
 
 impl HarnessCaps {
@@ -112,6 +114,8 @@ impl HarnessCaps {
             quota_fallback: caps.get("quotaFallback") == Some(&Value::Bool(true)),
             quota_operator: caps.get("quotaOperator") == Some(&Value::Bool(true)),
             quota_retry_429: caps.get("quotaRetry429") == Some(&Value::Bool(true)),
+            quota_continuation_prefix: caps.get("quotaContinuationPrefix").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
+            quota_restricted_pattern: caps.get("quotaRestrictedPattern").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
         })
     }
 }
