@@ -10,36 +10,43 @@ enum Plan {
     Conflict,
 }
 
+/// A verified candidate already proves the attempt: our own ticket, our click,
+/// the exact rendered input and a fresh conversation route. Bind it without a
+/// question; ask the owner only when the page could not be observed.
 fn plan(state: DraftState, confirm: Option<&str>, digest: Option<&str>) -> Plan {
     use Plan::*;
     match (state, confirm, digest) {
         (DraftState::Uncertain, _, None) => Observe,
         (DraftState::Admitted, Some(_), None) => Replay,
-        (DraftState::Admitted | DraftState::Uncertain, Some(answer), Some(actual))
-            if answer == actual && actual != "unseen" =>
-        {
-            Bind
-        }
-        (DraftState::Uncertain, _, Some(_)) => Ask,
+        (DraftState::Uncertain, _, Some("unseen")) => Ask,
+        (DraftState::Uncertain, _, Some(_)) => Bind,
+        (DraftState::Admitted, Some(answer), Some(actual)) if answer == actual => Bind,
         _ => Conflict,
     }
 }
 
 #[test]
-fn approval_is_specific_to_the_visible_candidate() {
+fn verified_candidate_binds_without_a_question() {
     use DraftState::*;
     use Plan::*;
     for (state, answer, digest, expected) in [
         (Uncertain, None, None, Observe),
         (Admitted, Some("a"), None, Replay),
-        (Uncertain, Some("a"), Some("b"), Ask),
+        (Uncertain, None, Some("a"), Bind),
+        (Uncertain, Some("a"), Some("b"), Bind),
         (Uncertain, Some("a"), Some("a"), Bind),
+        (Uncertain, None, Some("unseen"), Ask),
         (Uncertain, Some("unseen"), Some("unseen"), Ask),
         (Admitted, Some("a"), Some("b"), Conflict),
+        (Admitted, None, Some("a"), Conflict),
         (Pending, None, None, Conflict),
         (Admitted, Some("a"), Some("a"), Bind),
     ] {
-        assert_eq!(plan(state, answer, digest), expected);
+        assert_eq!(
+            plan(state, answer, digest),
+            expected,
+            "{state:?} {answer:?} {digest:?}"
+        );
     }
 }
 

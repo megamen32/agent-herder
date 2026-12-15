@@ -112,9 +112,12 @@ carry provider JSON. Internal signed delivery claims are not public send options
 ### ChatGPT browser owner extension
 
 The protected owner uses the optional `chatgptBinding` capability with the original
-draft `id` and `input`. It returns a candidate route, text and digest. Only after
-verifying the human answer does the owner send `confirm` with that digest. A changed
-candidate requires a new question. This operation never sends a chat message and is
+draft `id` and `input`. When the page shows a verified candidate (this attempt's own
+ticket and click, the exact rendered input and its attachments, a fresh `/c/` route),
+the adapter binds it at once and returns `{bound:true,route,message}`: a chat herder
+just created never needs a question. Only when the page cannot be observed does it
+return `{digest:"unseen",text}`, and the owner asks the human; a later `confirm`
+re-observes and binds the verified candidate. This operation never sends a chat message and is
 not a generic HarnessAdapter tool.
 
 ## Methods (HarnessAdapter)
