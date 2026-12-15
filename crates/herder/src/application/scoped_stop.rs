@@ -96,6 +96,11 @@ pub trait BoundedNativeHandoff {
     fn codex_turn_settings(&self) -> bool {
         false
     }
+    /// The adapter selects a model on every send (`browserFeatures.modelSwitch`),
+    /// so a requested model alone is a valid per-turn setting.
+    fn model_switch(&self) -> bool {
+        false
+    }
 
     /// The mode this adapter prefers when the caller did not name a supported
     /// one. Trusted composition, never an MCP argument.
@@ -104,7 +109,7 @@ pub trait BoundedNativeHandoff {
     }
 
     fn check_attachment_support(&self, payload: SendPayload<'_>) -> Result<(), GateError> {
-        if payload.settings.is_some() && !self.codex_turn_settings() {
+        if !settings_supported(payload.settings, self.codex_turn_settings(), self.model_switch()) {
             return Err(GateError::SettingsUnsupported);
         }
         if payload.attachments().is_empty() {
@@ -264,6 +269,37 @@ pub trait BoundedFreshRootCreate {
 /// Generation is issued by trusted server composition, not an MCP argument.
 pub trait ScopeGenerationIssuer {
     fn issue(&self) -> Result<String, ()>;
+}
+
+/// Codex takes every turn setting; a model-switching adapter takes a model alone.
+fn settings_supported(
+    settings: Option<&crate::domain::turn_settings::TurnSettings>,
+    codex: bool,
+    model_switch: bool,
+) -> bool {
+    use crate::domain::turn_settings::TurnSettings;
+    match settings {
+        None => true,
+        Some(_) if codex => true,
+        Some(s) => model_switch && s.model.is_some() && *s == TurnSettings { model: s.model.clone(), ..TurnSettings::default() },
+    }
+}
+
+#[test]
+fn only_a_model_reaches_a_model_switching_adapter() {
+    use crate::domain::turn_settings::TurnSettings;
+    let model = TurnSettings { model: Some("6.2 Sol Instant".into()), ..TurnSettings::default() };
+    let effort = TurnSettings { reasoning_effort: Some("low".into()), ..model.clone() };
+    for (settings, codex, switch, expected) in [
+        (None, false, false, true),
+        (Some(&effort), true, false, true),
+        (Some(&model), false, true, true),
+        (Some(&model), false, false, false),
+        (Some(&effort), false, true, false),
+        (Some(&TurnSettings::default()), false, true, false),
+    ] {
+        assert_eq!(settings_supported(settings, codex, switch), expected);
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

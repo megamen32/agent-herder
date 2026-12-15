@@ -933,6 +933,9 @@ impl BoundedNativeHandoff for AhapOpenCode {
     fn codex_turn_settings(&self) -> bool {
         self.policy.harness == "codex" && self.mutation_ready()
     }
+    fn model_switch(&self) -> bool {
+        self.capabilities()["browserFeatures"]["modelSwitch"] == true && self.mutation_ready()
+    }
     fn current_turn_settings(
         &self,
         address: &SessionAddress,
@@ -1094,6 +1097,11 @@ impl BoundedNativeHandoff for AhapOpenCode {
                 options["serviceTier"] = json!(tier);
             }
         }
+        if options.get("model").is_none()
+            && let Some(model) = requested_model(self.capabilities(), payload.settings)
+        {
+            options["model"] = json!(model);
+        }
         if let Some(turn) = &plan.expected_turn {
             options["expectedTurnId"] = json!(turn);
         }
@@ -1103,6 +1111,36 @@ impl BoundedNativeHandoff for AhapOpenCode {
         self.send_message(plan.target, options, key, None)
     }
 }
+/// An adapter that selects a model on every send (`browserFeatures.modelSwitch`)
+/// receives the requested session or workflow model as is; it selects it or
+/// falls back to its own default and says so. Other adapters keep their rules.
+fn requested_model<'a>(
+    capabilities: &Value,
+    settings: Option<&'a crate::domain::turn_settings::TurnSettings>,
+) -> Option<&'a str> {
+    (capabilities["browserFeatures"]["modelSwitch"] == true)
+        .then(|| settings?.model.as_deref())
+        .flatten()
+        .filter(|model| !model.trim().is_empty())
+}
+
+#[test]
+fn requested_model_reaches_only_adapters_that_switch_models() {
+    use crate::domain::turn_settings::TurnSettings;
+    let settings = |model: Option<&str>| TurnSettings {
+        model: model.map(str::to_owned),
+        ..TurnSettings::default()
+    };
+    let switch = json!({"browserFeatures":{"modelSwitch":true}});
+    let wanted = settings(Some("6.3 Astra Лёгкий"));
+    assert_eq!(requested_model(&switch, Some(&wanted)), Some("6.3 Astra Лёгкий"));
+    assert_eq!(requested_model(&json!({"browserFeatures":{"modelSwitch":false}}), Some(&wanted)), None);
+    assert_eq!(requested_model(&json!({}), Some(&wanted)), None);
+    assert_eq!(requested_model(&switch, None), None);
+    assert_eq!(requested_model(&switch, Some(&settings(None))), None);
+    assert_eq!(requested_model(&switch, Some(&settings(Some(" ")))), None);
+}
+
 impl AhapOpenCode {
     fn send_message(
         &self,

@@ -316,6 +316,9 @@ impl<C: BoundedNativeHandoff> BoundedNativeHandoff for KeyBoundHandoff<'_, C> {
     fn codex_turn_settings(&self) -> bool {
         self.inner.codex_turn_settings()
     }
+    fn model_switch(&self) -> bool {
+        self.inner.model_switch()
+    }
     fn preferred_delivery_mode(&self) -> Option<SendMode> {
         self.inner.preferred_delivery_mode()
     }
