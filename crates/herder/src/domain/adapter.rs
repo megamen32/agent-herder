@@ -324,8 +324,8 @@ impl BrowserSendDiagnostic {
     }
 
     pub(crate) fn belongs_to(self, harness: &str) -> bool {
-        matches!((harness, self.stage), ("zai", "userio_preclick"))
-            || harness == "chatgpt" && self.stage != "userio_preclick"
+        let caps = crate::adapters::ahap_dispatch::manifest::caps(harness);
+        if self.stage == "userio_preclick" { caps.preclick_diagnostics } else { caps.send_diagnostics }
     }
 }
 
@@ -358,8 +358,7 @@ pub struct ReadError(pub String);
 pub trait NativeSessionReader {
     async fn snapshot(&self, target: &SessionAddress) -> Result<SessionSnapshot, ReadError>;
     async fn reconcile(&self, receipt: &NativeReceipt) -> Result<Observation, ReadError>;
-    /// An already persisted recovery admission may have additional native evidence.
-    /// Lost ACKs and UNKNOWN intents use the ordinary reconciliation path.
+    fn chatgpt_binding(&self, _target:&SessionAddress, _input:&str, _confirm:Option<&str>) -> Option<serde_json::Value> { None }
     async fn reconcile_admitted_recovery(
         &self,
         receipt: &NativeReceipt,

@@ -511,7 +511,43 @@ def https_origin():
     }]
 
 
-{"none":serving,"forward-auth":forward,"oidc":oidc,"oauth-lock":oauth_lock,"https-origin":https_origin}[mode]()
+def qdrant_readiness():
+    requests = []
+    class Qdrant(BaseHTTPRequestHandler):
+        def log_message(self, *_): pass
+        def do_GET(self):
+            requests.append((self.path, self.headers.get("Authorization")))
+            self.send_response(200 if requests[-1][1] == "Bearer synthetic-private-credential" else 401)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"result":{"status":"green"},"status":"ok"}')
+    server = ThreadingHTTPServer(("127.0.0.1",0), Qdrant)
+    thread = threading.Thread(target=server.serve_forever,daemon=True); thread.start()
+    token = root / "qdrant-token"; token.write_text("synthetic-private-credential")
+    os.environ["AGENT_HERDER_QDRANT_URL"] = f"http://127.0.0.1:{server.server_port}"
+    os.environ["AGENT_HERDER_QDRANT_TOKEN_FILE"] = str(token)
+    try:
+        with launcher(None, sso=True) as base:
+            status, _, _ = http_call(base, "GET", "/api/rag/qdrant-ready")
+            assert status == 401 and not requests
+            owner = (("Cookie", "owner=fixture-private-sso"),)
+            status, _, body = http_call(base, "GET", "/api/rag/qdrant-ready", owner)
+            assert status == 200 and json.loads(body)["ready"] is True, (status,body)
+            token.write_text("synthetic-wrong-credential")
+            status, _, body = http_call(base, "GET", "/api/rag/qdrant-ready", owner)
+            assert status == 503 and json.loads(body)["ready"] is False, (status,body)
+            assert b"synthetic" not in body
+        assert requests == [("/collections/agent_herder_sessions_v1_kalm3840_v2", "Bearer synthetic-private-credential"), ("/collections/agent_herder_sessions_v1_kalm3840_v2", "Bearer synthetic-wrong-credential")], requests
+    finally:
+        server.shutdown(); server.server_close(); thread.join()
+
+def qdrant_real():
+    with launcher(None, sso=True) as base:
+        owner = (("Cookie", "owner=fixture-private-sso"),)
+        status, _, body = http_call(base, "GET", "/api/rag/qdrant-ready", owner)
+        assert status == 200 and json.loads(body)["ready"] is True, (status,body)
+
+{"none":serving,"forward-auth":forward,"oidc":oidc,"oauth-lock":oauth_lock,"https-origin":https_origin,"qdrant-readiness":qdrant_readiness,"qdrant-real":qdrant_real}[mode]()
 
 record("Checked response bodies and launcher stdout/stderr for fixture tokens and secret marker.")
 if artifact:

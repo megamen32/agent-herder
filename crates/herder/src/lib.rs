@@ -1,6 +1,9 @@
 //! Shared building blocks for the Herder daemon.
 pub mod pr_patch;
 pub mod adapters {
+    pub mod quota_providers;
+    mod legacy_autopilot;
+    pub(crate) use legacy_autopilot::legacy_autopilot_harness;
     pub mod ahap;
     pub mod ahap_contract;
     pub mod ahap_dispatch;
@@ -37,6 +40,7 @@ pub mod adapters {
     pub mod chatgpt;
     pub mod deepseek;
     pub mod external_registry;
+    pub mod legacy_launcher;
     pub mod zai;
     pub mod zcode {
         pub mod ahap_projection;
@@ -115,6 +119,7 @@ pub mod auth {
 pub mod cli;
 pub mod config;
 pub mod domain {
+    pub mod harness_caps;
     pub mod adapter;
     pub mod address;
     pub mod attachment;

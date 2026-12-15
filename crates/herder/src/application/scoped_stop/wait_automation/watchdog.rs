@@ -151,7 +151,7 @@ impl WaitAutomationApplication {
             self.watchdog = Some(Watchdog { control: control.clone(), targets: Targets::Explicit(Vec::new()),
                 cursors: Default::default(), handoff: Default::default() });
         }
-        if self.source.harness() == "chatgpt"
+        if crate::adapters::ahap_dispatch::manifest::caps(self.source.harness()).single_turn
             && let Some(raw) = raw
         {
             if !control.watchdog_supported() {

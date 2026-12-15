@@ -4,6 +4,8 @@ const allowClear = (s, text, prior) => typeof prior === 'string' && prior.trim()
 const waitForComposer = (home, {editor, busy}) => !editor || (home && busy), insertCommand = text => text.includes('\n') ? {command: 'insertHTML', value: text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>')} : {command: 'insertText', value: text};
 const pressedMode = selected => selected.length === 0 ? 'chat' : selected.length !== 1 ? null : /^(Chat|Чат)$/i.test(selected[0]) ? 'chat' : /^(Work|Работа)$/i.test(selected[0]) ? 'work' : null;
 const chatToggle = candidates => candidates.find(item => item.visible && /^(Chat|Чат)$/i.test(item.text.trim())) ?? null;
+// Accounts without the Chat/Work switch send as is; a present one must say Chat.
+const chatModeDecision = ({present, mode, pin}) => !present || mode === 'chat' ? 'proceed' : mode === 'work' && pin ? 'switch' : 'refuse';
 const baselineBlocker = (available, empty, clean, unsettled) =>
   !available ? 'editor_unavailable' : !empty ? 'draft_present' :
   !clean ? 'attachments_pending' : unsettled ? 'attempt_pending' : null;
@@ -34,9 +36,9 @@ const uploadReservationDecision = ({sameAttempt, outsideSend, definiteFailure, s
 const firstSendWitnessRoute = ({ticketMatches, scopeMatches, targetMatches, target, clicked,
   interrupted, route, knownRoute, locationMatches}) =>
   ticketMatches && scopeMatches && targetMatches && target === null && clicked &&
-  !interrupted && route && !knownRoute && locationMatches ? route : null;
+  !interrupted && route && knownRoute === false && locationMatches ? route : null;
 const firstSendBound = ({target, route, known, interrupted, outsideSend}) =>
-  !interrupted && !outsideSend && route === target && !known;
+  !interrupted && !outsideSend && route === target && known === false;
 const firstSendReceiptFresh = ({conversationCreated, messageCreated, clickedMs, allowanceMs}) => {
   const conversationMs = typeof conversationCreated === 'string' ? Date.parse(conversationCreated) :
     Number.isFinite(conversationCreated) ? conversationCreated * 1000 : NaN;
@@ -183,13 +185,8 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
   // The optimistic /c/local-chatgpt:<uuid> route is not a real chat yet.
   const localRoute = path => /^\/c\/local-chatgpt(?::|%3A)[0-9a-f-]{36}$/i.test(path);
   const ensureChatMode = async pin => {
-    let current = null;
-    for (let i = 0; i < 120 && !current; ++i) {
-      current = modeName();
-      if (!current) await pause(100);
-    }
-    if (current === 'chat') return true;
-    if (current !== 'work' || !pin) return false;
+    const decision = chatModeDecision({present: Boolean(modeControl()), mode: modeName(), pin});
+    if (decision !== 'switch') return decision === 'proceed';
     let chat = chatToggle([...document.querySelectorAll('button[aria-pressed]')].map(element => ({element, visible: visible(element), text: element.innerText || ''})))?.element;
     if (!chat) {
       modeControl().click(); await pause(100);
@@ -558,7 +555,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
     const bound = () => validId(target) && exact(target) &&
       (!request.observedId || request.observedId === target) &&
       globalThis[witnessKey] === witness &&
-      (id !== null || firstSendBound({target, route: witness.route, known: witness.known.has(target),
+      (id !== null || firstSendBound({target, route: witness.route, known: witness.known?.has(target),
         interrupted: witness.interrupted, outsideSend: witness.outsideSend}));
     if (!bound()) fail('preflight');
     let users;
@@ -588,11 +585,13 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
     }
     if (after.length) {
       if (!await sameAccount() || !bound()) fail('preflight');
+      if (id === null && Array.from(globalThis.document?.querySelectorAll('main [data-accepted-prompt-id]') ?? [])
+        .some(node => node.getAttribute('data-accepted-prompt-id') !== after[0].id)) fail('preflight');
       witness.confirmed = true;
     }
     return {id: target, messageId: after[0]?.id ?? null};
   } finally {
     if (witness.confirmed || witness.interrupted) witness.navigation?.abort();
   }
-}, {draft, allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendBound, firstSendReceiptFresh, insertCommand, pressedMode, chatToggle});
+}, {draft, allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendBound, firstSendReceiptFresh, insertCommand, pressedMode, chatToggle, chatModeDecision});
 })();

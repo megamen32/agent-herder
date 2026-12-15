@@ -40,6 +40,14 @@ impl Store {
     }
 
     pub fn create(&self, scope: &Scope, key: &str, question: &Question) -> Result<Record> {
+        self.create_replacing(scope,key,question,None)
+    }
+
+    pub fn supersede(&self,scope:&Scope,old:&str,key:&str,question:&Question)->Result<Record>{
+        self.create_replacing(scope,key,question,Some(old))
+    }
+
+    fn create_replacing(&self,scope:&Scope,key:&str,question:&Question,old:Option<&str>)->Result<Record>{
         if key.is_empty()
             || key.len() > 4096
             || question.question.trim().is_empty()
@@ -65,6 +73,12 @@ impl Store {
             .optional()
             .map_err(|_| "store_unavailable")?
             .ok_or("idempotency_conflict")?;
+        if let Some(old)=old {
+            let receipt=serde_json::json!({"bound":false,"superseded_by":id});
+            let changed=tx.execute("UPDATE requests SET receipt=?3 WHERE scope=?1 AND id=?2 AND id!=?4 AND resolution IS NOT NULL AND receipt IS NULL",
+                params![namespace,old,receipt.to_string(),id]).map_err(|_|"store_unavailable")?;
+            if changed!=1 {return Err("resolution_changed");}
+        }
         tx.commit().map_err(|_| "store_unavailable")?;
         self.get(scope, &id)
     }
@@ -332,6 +346,13 @@ mod tests {
         store.confirm(&scope, &id, &receipt).unwrap();
         assert!(store.resumed_for_key(&scope,"key").unwrap());
         assert!(!store.resumed_for_key(&foreign,"key").unwrap());
+        assert!(store.supersede(&scope,&id,"orphan",&changed).is_err());
+        assert!(store.pending(&scope).is_err());
+        let old=store.create(&scope,"old",&question).unwrap();
+        store.admit(&scope,&old.request_id,"answer").unwrap();
+        let next=store.supersede(&scope,&old.request_id,"new",&changed).unwrap();
+        assert_eq!(store.pending(&scope).unwrap().request_id,next.request_id);
+        assert_eq!(store.get(&scope,&old.request_id).unwrap().receipt.unwrap()["superseded_by"],next.request_id);
         drop(store);
         let final_record = Store::open(&path).unwrap().get(&scope, &id).unwrap();
         assert_eq!(final_record.status, "resumed");

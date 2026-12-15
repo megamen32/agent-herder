@@ -189,7 +189,8 @@ impl WaitAutomationApplication {
     }
 
     pub(super) async fn tick_handoffs(&self, identity: &ConnectionIdentity) {
-        if self.watchdog.is_none() {
+        // Only a ChatGPT adapter reports handoffs; other harnesses with a stall watchdog skip this.
+        if self.source.harness() != "chatgpt" || self.watchdog.is_none() {
             return;
         }
         let now = Utc::now().timestamp() as u64;

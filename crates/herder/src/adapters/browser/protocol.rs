@@ -47,14 +47,14 @@ fn capabilities(config: &Config) -> Value {
         "direct-cdp"
     };
     let methods = methods::available(provider, transport == "bezbrowser");
-    json!({"harness":provider.name(),"name":match provider { Provider::ChatGpt => "ChatGPT", Provider::DeepSeek => "DeepSeek", Provider::Zai => "Z.ai" },
-        "capabilities":{"nativeProtocol":transport,"methods":methods,"deliveryModes":["queue"],
+    crate::adapters::ahap_dispatch::manifest::browser_init(json!({"harness":provider.name(),"name":match provider { Provider::ChatGpt => "ChatGPT", Provider::DeepSeek => "DeepSeek", Provider::Zai => "Z.ai" },
+        "capabilities":{"singleTurn":false,"liveEmptyValid":matches!(provider, Provider::ChatGpt | Provider::Zai),"liveCache":matches!(provider, Provider::ChatGpt | Provider::Zai),"noSessionConvert":matches!(provider, Provider::ChatGpt | Provider::Zai),"quotaFallback":true,"nativeProtocol":transport,"methods":methods,"deliveryModes":["queue"],
         "controlCapabilities":{"cancelTurn":true,"permissionReply":false,"steer":false},
         "browserFeatures":{"projects":false,"modelSwitch":false,"attachments":true,
             "accountArchiveViaCdp":methods.contains(&"archiveSession"),
             "guardedRecovery":provider.supports_guarded_recovery(),
             "attachmentCaptionRequired":provider.requires_attachment_caption(),
-            "maxAttachments":crate::domain::attachment::MAX_ATTACHMENTS,"maxAttachmentBytes":super::MAX_ATTACHMENT_BYTES}}})
+            "maxAttachments":crate::domain::attachment::MAX_ATTACHMENTS,"maxAttachmentBytes":super::MAX_ATTACHMENT_BYTES}}}))
 }
 
 use methods::{limit, message_response};
@@ -208,7 +208,7 @@ impl Runner {
         }
         let sessions = self.sessions.as_mut().ok_or(RpcError::Protocol)?;
         match method {
-            "archiveSession" => sessions.archive(config, session_id(params)?).await,
+            "chatgptBinding" => sessions.binding(config, session_id(params)?, params).await, "archiveSession" => sessions.archive(config, session_id(params)?).await,
             "getSession" => match sessions.get(config, session_id(params)?).await {
                 Err(RpcError::Missing) => Ok(Value::Null),
                 result => result,
@@ -643,13 +643,13 @@ mod tests {
                 .await
                 .unwrap();
             let frames: Vec<Value> = serde_json::Deserializer::from_slice(&output)
-                .into_iter()
-                .collect::<Result<_, _>>()
-                .unwrap();
+                .into_iter().collect::<Result<_, _>>().unwrap();
             assert_eq!(frames.len(), 6);
             assert_eq!(frames[0]["error"]["code"], -32001);
             assert_eq!(frames[1]["error"]["code"], -32600);
             assert_eq!(frames[2]["result"]["harness"], provider.name());
+            let caps = crate::domain::harness_caps::HarnessCaps::from_init(&frames[2]["result"]).unwrap();
+            assert_eq!(caps.single_turn, matches!(provider, Provider::ChatGpt));
             assert_eq!(frames[3]["error"]["code"], -32600);
             assert_eq!(frames[4]["error"]["code"], -32601);
             assert_eq!(frames[5]["result"], Value::Null);

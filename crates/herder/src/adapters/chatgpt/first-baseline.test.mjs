@@ -2,6 +2,38 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 
 export function baselineCases(fixture) {
+  for (const scenario of ['old outside 100', 'parallel manual', 'missing known', 'stale witness', 'partial matching']) {
+    test(`first conversation binding: ${scenario}`, async t => {
+      const {page, call} = await fixture(t);
+      const ticket = 'first-binding';
+      await page.evaluate(() => {
+        inventory = Array.from({length:100}, (_, i) => ({id:`old-${i}`}));
+        const original = fetch;
+        window.fetch = async path => new URL(path,location.href).pathname === '/backend-api/conversations'
+          ? Response.json({items:inventory,total:150}) : original(path);
+      });
+      assert.deepEqual((await call('baseline', {ticket})).value, []);
+      assert.equal((await call('fill', {ticket})).value, true);
+      assert.equal((await call('click', {ticket})).value, true);
+      await page.evaluate(scenario => {
+        const w = globalThis[Symbol.for('agent-herder.chatgpt.submission')];
+        const time = Date.now()/1000;
+        inventory.pop(); inventory.unshift({id:'candidate',create_time:time-(scenario==='old outside 100'?86400:0)});
+        chats.candidate = {conversation_id:'candidate',messages:[{id:'input-id',author:{role:'user'},
+          content:{parts:['same prompt']},create_time:time}]};
+        history.replaceState({}, '', '/c/candidate');
+        if (scenario === 'missing known') delete w.known;
+        if (scenario === 'stale witness') w.route = 'previous';
+        const user = scenario === 'parallel manual' ? 'other-id' : 'input-id';
+        document.body.insertAdjacentHTML('beforeend', `<main><div data-accepted-prompt-id="${user}"><div data-user-message-bubble><div data-thread-reading-passage>same prompt</div></div></div></main>`);
+      },scenario);
+      if (['missing known','stale witness'].includes(scenario)) assert.equal((await call('witness',{ticket})).value, null);
+      const result = await call('receipt', {ticket,before:[]});
+      if (scenario === 'partial matching') assert.equal(result.value?.messageId, 'input-id');
+      else assert.equal(result.error, 'preflight');
+      assert.equal(await page.evaluate(() => clicks), 1);
+    });
+  }
   for (const mode of ['paused', '429', 'offline', 'stale', 'wrong text']) {
     test(`first send without inventory: ${mode}`, async t => {
       const {page, call} = await fixture(t);

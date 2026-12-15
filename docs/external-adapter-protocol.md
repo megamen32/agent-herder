@@ -75,6 +75,9 @@ effects or closed enum values requires a new negotiated version.
 strings. It alone enables dispatch. `name` is optional for legacy peers.
 Other capability fields are optional:
 
+- `stopHook: {"ingressId":"example-v1"}` identifies the adapter's stop ingress for judge selectors. Omission disables stop-hook judging.
+- `singleTurn: true` declares single-turn operation. Omission means false. This flag alone does not enable automatic continuation.
+
 - `deliveryModes`: subset of `queue`, `sync`, `steer`, `start`.
 - `controlCapabilities`: partial boolean map of `stableInputIdRequired`,
   `imageInput`, `fileInput`, `steer`, `cancelTurn`, `detach`, `resume`,
@@ -104,6 +107,14 @@ IDs are opaque nonempty strings. Limits are positive integers; use absolute
 workspace paths. `bytes_base64` is standard Base64 of raw bytes. Session
 metadata, event data, native tool inputs, opaque settings and error details may
 carry provider JSON. Internal signed delivery claims are not public send options.
+
+### ChatGPT browser owner extension
+
+The protected owner uses the optional `chatgptBinding` capability with the original
+draft `id` and `input`. It returns a candidate route, text and digest. Only after
+verifying the human answer does the owner send `confirm` with that digest. A changed
+candidate requires a new question. This operation never sends a chat message and is
+not a generic HarnessAdapter tool.
 
 ## Methods (HarnessAdapter)
 

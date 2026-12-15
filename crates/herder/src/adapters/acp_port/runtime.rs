@@ -104,6 +104,7 @@ pub fn serve() -> io::Result<()> {
         let permissions = env::var_os("ACP_HUMAN_DB").is_some() && env::var_os("ACP_HUMAN_SCOPES").is_some();
         let profile =
             Profile::new(&harness, &methods(&init["result"]["agentCapabilities"], permissions)).map_err(|_| invalid)?;
+        let profile = if harness == "codex" { profile } else { profile.with_launcher_caps(&["quotaFallback"]) };
         let mut conn = Connection::new(Delivery::from_setting(env::var("AHAP_EVENT_DELIVERY").ok().as_deref()));
         std::thread::spawn(move || {
             for input in stdio::frames(io::stdin().lock()).map_while(Result::ok) {

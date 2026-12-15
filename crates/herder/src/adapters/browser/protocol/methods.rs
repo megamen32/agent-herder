@@ -53,15 +53,16 @@ pub(super) fn available(provider: Provider, bezbrowser: bool) -> &'static [&'sta
         "getMessageAttachment",
         "archiveSession",
         "watchdogObserve",
+        "chatgptBinding",
         "sessionHandoff",
         "clickHandoff",
     ];
     if bezbrowser && provider == Provider::ChatGpt {
         METHODS
     } else if bezbrowser && provider == Provider::Zai {
-        &METHODS[..METHODS.len() - 3]
-    } else {
         &METHODS[..METHODS.len() - 4]
+    } else {
+        &METHODS[..METHODS.len() - 5]
     }
 }
 

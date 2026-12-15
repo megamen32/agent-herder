@@ -140,8 +140,7 @@ pub struct CloudCompletion {
 }
 
 pub fn is_claude_web(peer: &DeliveryPeer) -> bool {
-    peer.host_id == "claude-web"
-        && peer.harness == "claude"
+    crate::adapters::ahap_dispatch::manifest::caps(&peer.harness).cloud_parent_host.as_deref() == Some(peer.host_id.as_str())
         && valid_session(&peer.native_session_id)
 }
 
