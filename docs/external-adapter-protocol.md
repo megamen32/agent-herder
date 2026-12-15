@@ -105,6 +105,14 @@ workspace paths. `bytes_base64` is standard Base64 of raw bytes. Session
 metadata, event data, native tool inputs, opaque settings and error details may
 carry provider JSON. Internal signed delivery claims are not public send options.
 
+### ChatGPT browser owner extension
+
+The protected owner uses the optional `chatgptBinding` capability with the original
+draft `id` and `input`. It returns a candidate route, text and digest. Only after
+verifying the human answer does the owner send `confirm` with that digest. A changed
+candidate requires a new question. This operation never sends a chat message and is
+not a generic HarnessAdapter tool.
+
 ## Methods (HarnessAdapter)
 
 `initialize({ahapVersion:"0.1",harness}) → {harness,name?,capabilities:{methods:string[],…}}`
@@ -173,7 +181,6 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `detach` | id | ControlResult | O | once |
 | `terminate` | id | ControlResult | O | once |
 | `archiveSession` | id | ControlResult | O | once |
-| `chatgptBinding` | id, input, confirm? | visible route, text and digest or bound receipt | O | same original input only |
 | `unarchiveSession` | id | ControlResult | O | once |
 | `compactSession` | id, options:CompactSessionOptions | ControlResult | O | once |
 | `recover` | id, message? | ControlResult | O | once |
