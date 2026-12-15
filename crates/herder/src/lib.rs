@@ -124,6 +124,7 @@ pub mod domain {
     pub mod adapter;
     pub mod address;
     pub mod attachment;
+    pub mod auto_continue;
     pub mod completion;
     pub mod recovery;
     pub mod resource;

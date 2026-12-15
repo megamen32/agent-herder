@@ -298,3 +298,5 @@ async fn watchdog_proven_unsent_retries_and_rejected_delivery_escalates() {
         run_ticks(case).await;
     }
 }
+// A finished turn continues on the same tick; the stand is shared.
+#[path = "auto_continue.rs"] mod auto_continue;
