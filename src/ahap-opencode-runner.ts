@@ -79,6 +79,7 @@ export async function serveOpenCodeAhap(
         harness: "opencode",
         name: "OpenCode bounded adapter",
         capabilities: {
+          quotaWait: true, quotaFallback: true, quotaOperator: true,
           methods: [...new Set([
             ...METHODS,
             ...legacyReadMethods(adapter),

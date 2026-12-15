@@ -43,6 +43,7 @@ pub struct Profile<'a> {
     local_manifest: bool,
     stop_hook: Option<&'a str>,
     launcher_caps: &'a [&'a str],
+    quota_retry_429: bool,
     harness: &'a str,
     methods: Vec<&'static MethodSpec>,
 }
@@ -66,6 +67,7 @@ impl<'a> Profile<'a> {
             methods,
             stop_hook: None,
             launcher_caps: &[],
+            quota_retry_429: false,
         })
     }
 
@@ -84,6 +86,11 @@ impl<'a> Profile<'a> {
         self
     }
 
+    pub(crate) fn with_quota_retry_429(mut self) -> Self {
+        self.quota_retry_429 = true;
+        self
+    }
+
     pub(crate) fn initialize_result(&self) -> Value {
         let mut caps = if self.local_manifest { manifest::declarations(self.harness) } else { json!({}) };
         caps["methods"] = json!(self.methods.iter().map(|m| m.name).collect::<Vec<_>>());
@@ -92,6 +99,10 @@ impl<'a> Profile<'a> {
         }
         if let Some(id) = self.stop_hook {
             caps["stopHook"] = json!({"ingressId":id});
+        }
+        if self.quota_retry_429 {
+            caps["quotaWait"] = json!(true);
+            caps["quotaRetry429"] = json!(true);
         }
         json!({"harness":self.harness,"name":self.harness,"capabilities":caps})
     }
