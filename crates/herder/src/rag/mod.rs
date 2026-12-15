@@ -81,7 +81,9 @@ pub struct Hit {
 
 pub struct VectorIndex {
     client: Client,
+    qdrant_client: Client,
     collection: String,
+    qdrant_token: Option<String>,
     embeddings: String,
     token: String,
 }
@@ -89,17 +91,49 @@ impl VectorIndex {
     pub fn configured() -> Option<Self> {
         let base =
             env::var("AGENT_HERDER_QDRANT_URL").unwrap_or_else(|_| "http://127.0.0.1:6333".into());
+        let qdrant_token = match env::var_os("AGENT_HERDER_QDRANT_TOKEN_FILE") {
+            Some(path) => {
+                let token = fs::read_to_string(path).ok()?.trim().to_owned();
+                if token.is_empty() {
+                    return None;
+                }
+                let url = reqwest::Url::parse(&base).ok()?;
+                if url.scheme() != "https"
+                    && !(url.scheme() == "http" && url.host_str() == Some("127.0.0.1"))
+                {
+                    return None;
+                }
+                Some(token)
+            }
+            None => None,
+        };
+        let mut builder = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(180))
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(path) = env::var_os("AGENT_HERDER_QDRANT_CA_FILE") {
+            let pem = fs::read(path).ok()?;
+            builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&pem).ok()?);
+        }
         Some(Self {
             client: Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(180))
                 .build()
                 .ok()?,
+            qdrant_client: builder.build().ok()?,
             collection: format!("{}/collections/{COLLECTION}", base.trim_end_matches('/')),
+            qdrant_token,
             embeddings: env::var("AGENT_HERDER_EMBEDDING_URL")
                 .unwrap_or_else(|_| "https://embeddings.bezrabotnyi.com/v1/embeddings".into()),
             token: token()?,
         })
+    }
+    fn qdrant(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.qdrant_token {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        }
     }
     async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>, String> {
         #[derive(Deserialize)]
@@ -139,8 +173,7 @@ impl VectorIndex {
         struct Reply {
             result: Vec<Hit>,
         }
-        self.client
-            .get(&self.collection)
+        self.qdrant(self.qdrant_client.get(&self.collection))
             .send()
             .await
             .and_then(|r| r.error_for_status())
@@ -150,7 +183,7 @@ impl VectorIndex {
             .await?
             .pop()
             .ok_or("empty embedding")?;
-        let reply: Reply = self.client.post(format!("{}/points/search",self.collection))
+        let reply: Reply = self.qdrant(self.qdrant_client.post(format!("{}/points/search",self.collection)))
             .json(&json!({"vector":vector,"filter":{"must":must},"with_payload":true,"limit":(limit*10).min(100)}))
             .send().await.and_then(|r|r.error_for_status()).map_err(|e|failure("Qdrant search",e))?.json().await.map_err(|e|failure("Qdrant response",e))?;
         Ok(reply.result)

@@ -55,14 +55,12 @@ impl VectorIndex {
             return Err("indexing paused");
         }
         let collection = self
-            .client
-            .get(&self.collection)
+            .qdrant(self.qdrant_client.get(&self.collection))
             .send()
             .await
             .map_err(|_| "Qdrant unavailable")?;
         if collection.status() == reqwest::StatusCode::NOT_FOUND {
-            self.client
-                .put(&self.collection)
+            self.qdrant(self.qdrant_client.put(&self.collection))
                 .json(&json!({"vectors":{"size":DIMENSIONS,"distance":"Cosine"}}))
                 .send()
                 .await
@@ -128,13 +126,15 @@ impl VectorIndex {
         for (point, vector) in batch.iter_mut().zip(vectors) {
             point["vector"] = json!(vector);
         }
-        self.client
-            .put(format!("{}/points?wait=true", self.collection))
-            .json(&json!({"points":batch}))
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(|_| "upsert unavailable")?;
+        self.qdrant(
+            self.qdrant_client
+                .put(format!("{}/points?wait=true", self.collection)),
+        )
+        .json(&json!({"points":batch}))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|_| "upsert unavailable")?;
         let count = batch.len();
         batch.clear();
         Ok(count)
