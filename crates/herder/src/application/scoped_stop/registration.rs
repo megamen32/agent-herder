@@ -164,25 +164,12 @@ pub fn membership_source(
 }
 
 pub fn extra_harness_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "qoder"
-            | "acp"
-            | "hermes"
-            | "fast-agent"
-            | "minimax"
-            | "minimax-code"
-            | "external"
-            | "external-ahap"
-    )
+    crate::adapters::profiles::profile(kind).extra_registration
 }
 
 fn registration_harness(kind: &str) -> bool {
-    extra_harness_kind(kind)
-        || matches!(
-            kind,
-            "codex" | "opencode" | "zcode" | "claude" | "chatgpt" | "deepseek" | "zai"
-        )
+    let profile = crate::adapters::profiles::profile(kind);
+    profile.extra_registration || profile.registration
 }
 
 pub fn membership_source_for_harness(

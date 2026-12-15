@@ -2634,7 +2634,7 @@ impl WorkflowApplication {
                 self.arm_resource(&job.id, source, call);
             }
             for call in pending.iter().filter(|call| call.kind == "agent.ask") {
-                if call.args["harness"] == "deepseek"
+                if call.args["harness"].as_str().is_some_and(|id| crate::adapters::profiles::profile(id).tool_loop)
                     && (call.args["options"]["tools"].is_array()
                         || !call.args["options"]["finalSchema"].is_null())
                 {

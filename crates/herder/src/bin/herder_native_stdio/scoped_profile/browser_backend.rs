@@ -6,7 +6,7 @@ use herder::adapters::external_registry::Backend;
 pub(super) fn matches_binding(owner: &OwnerProfile) -> bool {
     match owner.adapter_backend {
         None => true,
-        Some(_) if !matches!(owner.kind.as_str(), "chatgpt" | "zai") => false,
+        Some(_) if !super::adapter(&owner.kind).browser_backend => false,
         Some(Backend::Ts) => owner.ahap_script.is_some(),
         Some(Backend::Rust) => {
             owner.ahap_script.is_none()

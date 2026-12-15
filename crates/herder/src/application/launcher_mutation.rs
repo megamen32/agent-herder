@@ -292,7 +292,7 @@ pub fn bound_answer<'a>(c: Call<'a>, key: &str, duplicate: bool, can_query: bool
 
 /// Duplicate bound answer: query native admission, never an external ledger or send.
 pub fn receipt<'a>(c: Call<'a>, key_or_result_ref: &str, can_query: bool) -> Step<'a> {
-    if !can_query || c.provider == "hermes" || c.id.is_empty() {
+    if !can_query || c.caps.external_receipts || c.id.is_empty() {
         return Ambiguous;
     }
     Query(c.id, resume_id(key_or_result_ref), c.expected_cwd)
