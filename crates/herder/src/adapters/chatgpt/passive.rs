@@ -241,6 +241,8 @@ pub(super) fn cache_policy(op: &str, display: bool, denied: bool) -> serde_json:
             "mounted": denied && display && op == "read",
             "sidebar": denied && op == "list",
         }),
+        // A DOM-only read: the page's account pin replaces the session request.
+        "handoff" => json!({"maxAge": 30_000, "reuse": 15_000}),
         _ => serde_json::Value::Null,
     }
 }

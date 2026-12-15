@@ -118,7 +118,7 @@ impl Store {
         Ok(Record {
             request_id: id.into(),
             question: serde_json::from_str(&body).map_err(|_| "store_unavailable")?,
-            status: if expired {
+            status: if expired || receipt.as_deref().is_some_and(|raw| raw.contains(r#""withdrawn":true"#)) {
                 "cancelled"
             } else if receipt.is_some() {
                 "resumed"
@@ -201,6 +201,39 @@ impl Store {
         Ok(won)
     }
 
+    /// Creation keys of the chat's questions that still wait for a human and were
+    /// created under `prefix` (an automation's namespace).
+    pub fn open_keys(&self, scope: &Scope, prefix: &str) -> Result<Vec<String>> {
+        let namespace = serde_json::to_string(scope).map_err(|_| "invalid_scope")?;
+        let mut stmt = self
+            .0
+            .prepare(
+                "SELECT creation_key FROM requests WHERE scope=?1 AND receipt IS NULL AND resolution IS NULL
+                 AND substr(creation_key,1,length(?2))=?2 ORDER BY rowid",
+            )
+            .map_err(|_| "store_unavailable")?;
+        let keys = stmt
+            .query_map(params![namespace, prefix], |row| row.get::<_, String>(0))
+            .map_err(|_| "store_unavailable")?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| "store_unavailable")?;
+        Ok(keys)
+    }
+
+    /// The automation that asked no longer needs an answer (the chat moved on
+    /// without it). Only a question nobody has answered yet is withdrawn.
+    pub fn withdraw(&self, scope: &Scope, key: &str) -> Result<bool> {
+        let namespace = serde_json::to_string(scope).map_err(|_| "invalid_scope")?;
+        let changed = self
+            .0
+            .execute(
+                "UPDATE requests SET receipt=?3 WHERE scope=?1 AND creation_key=?2 AND receipt IS NULL AND resolution IS NULL",
+                params![namespace, key, r#"{"withdrawn":true}"#],
+            )
+            .map_err(|_| "store_unavailable")?;
+        Ok(changed == 1)
+    }
+
     pub fn confirm(&self, scope: &Scope, id: &str, receipt: &Value) -> Result<Record> {
         let namespace = serde_json::to_string(scope).map_err(|_| "invalid_scope")?;
         self.0.execute("UPDATE requests SET receipt=?3 WHERE scope=?1 AND id=?2 AND resolution IS NOT NULL AND receipt IS NULL",
@@ -214,6 +247,55 @@ mod tests {
     use super::*;
     use crate::application::human_request::Kind;
     use serde_json::json;
+    #[test]
+    fn withdraw_closes_only_an_unanswered_question_of_that_chat() {
+        let temp = |label: &str| {
+            std::env::temp_dir().join(format!(
+                "herder-human-request-withdraw-{label}-{}-{}.sqlite",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ))
+        };
+        let scope = Scope {
+            principal: "alice".into(),
+            generation: "g".into(),
+            instance: "i".into(),
+            session_ref: "session:a".into(),
+            native_session_id: "native-a".into(),
+        };
+        let question = Question {
+            kind: Kind::User,
+            question: "Нажать кнопку?".into(),
+            incident_ref: None,
+        };
+
+        let path = temp("open");
+        let store = Store::open(&path).unwrap();
+        let record = store.create(&scope, "handoff:1", &question).unwrap();
+        assert!(!store.withdraw(&scope, "handoff:other").unwrap());
+        assert!(store.has_outstanding(&scope).unwrap(), "another key leaves the question open");
+        assert_eq!(store.open_keys(&scope, "handoff:").unwrap(), vec!["handoff:1".to_owned()], "only this automation's open questions");
+        assert!(store.open_keys(&scope, "stall:").unwrap().is_empty());
+        assert!(store.withdraw(&scope, "handoff:1").unwrap());
+        assert!(!store.has_outstanding(&scope).unwrap());
+        assert_eq!(store.get(&scope, &record.request_id).unwrap().status, "cancelled", "a withdrawn question never reads as resumed");
+        assert!(!store.withdraw(&scope, "handoff:1").unwrap(), "nothing left to withdraw");
+        assert!(store.open_keys(&scope, "handoff:").unwrap().is_empty());
+        drop(store);
+
+        let path_answered = temp("answered");
+        let store = Store::open(&path_answered).unwrap();
+        let record = store.create(&scope, "handoff:2", &question).unwrap();
+        store.admit(&scope, &record.request_id, "answer-in-flight").unwrap();
+        assert!(!store.withdraw(&scope, "handoff:2").unwrap(), "an admitted answer is still delivered");
+        assert!(store.open_keys(&scope, "handoff:").unwrap().is_empty(), "an admitted answer is no longer an open question");
+        assert!(store.has_outstanding(&scope).unwrap());
+        drop(store);
+        let _ = (std::fs::remove_file(&path), std::fs::remove_file(&path_answered));
+    }
     #[test]
     fn first_answer_and_exact_receipt_survive_restart_and_foreign_reads() {
         let path = std::env::temp_dir().join(format!(

@@ -335,6 +335,17 @@ impl Page {
         }
     }
 
+    /// Read-only: the GenUI handoff button of the last assistant turn, if any.
+    pub(super) async fn handoff(
+        &mut self,
+        id: &str,
+    ) -> Result<Option<crate::adapters::chatgpt::Handoff>, RpcError> {
+        match self {
+            Self::ChatGpt(page) => Ok(page.pending_handoff(id).await?),
+            _ => Ok(None),
+        }
+    }
+
     pub(super) async fn activity(&mut self, id: &str) -> Result<BrowserActivity, RpcError> {
         match self {
             Self::ChatGpt(page) => Ok(page.session_activity(id).await?),

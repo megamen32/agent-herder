@@ -19,6 +19,8 @@ pub struct HarnessCaps {
     pub harness: String,
     pub stop_hook_ingress: Option<String>,
     pub single_turn: bool,
+    /// The adapter reports GenUI handoff buttons of a finished turn and can click them.
+    pub gen_ui_handoff: bool,
     pub quick_snapshot: bool,
     pub quick_snapshot_or_native: bool,
     pub quick_no_list: bool,
@@ -114,6 +116,7 @@ impl HarnessCaps {
                 == Some(&Value::Bool(true)),
             cold_busy_queue: caps.get("coldBusyQueue") == Some(&Value::Bool(true)),
             single_turn: flag("singleTurn"),
+            gen_ui_handoff: flag("genUiHandoff"),
             turn_receipt: flag("turnReceipt"),
             external_receipts: flag("externalReceipts"),
             foreign_draft_warnings: flag("foreignDraftWarnings"),
@@ -284,6 +287,19 @@ mod tests {
                 judge_applicable(&caps, true, Some((harness, ingress))),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn gen_ui_handoff_is_declared_by_the_adapter_not_inferred_from_its_name() {
+        let empty = HarnessCaps::from_init(&json!({"harness":"any","capabilities":{}})).unwrap();
+        assert!(!empty.gen_ui_handoff);
+        let declared = HarnessCaps::from_init(&json!({"harness":"any","capabilities":{"genUiHandoff":true}})).unwrap();
+        assert!(declared.gen_ui_handoff);
+        for (name, expected) in [("chatgpt", true), ("codex", false), ("zai", false), ("unknown", false)] {
+            let caps = HarnessCaps::from_init(&json!({"harness":name,"capabilities":
+                crate::adapters::ahap_dispatch::manifest::declarations(name)})).unwrap();
+            assert_eq!(caps.gen_ui_handoff, expected, "{name}");
         }
     }
 

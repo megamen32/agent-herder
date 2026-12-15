@@ -60,7 +60,7 @@ fn capabilities(config: &Config) -> Value {
 use methods::{limit, message_response};
 pub(super) use methods::stored_error;
 
-fn session_id(params: &Value) -> Result<&str, RpcError> {
+pub(super) fn session_id(params: &Value) -> Result<&str, RpcError> {
     params["id"]
         .as_str()
         .filter(|id| !id.is_empty() && id.len() <= 512)
@@ -307,7 +307,7 @@ impl Runner {
                 result["admission"] = json!(admission); if let Some(warning) = sessions.take_foreign_warning() { result["warning"] = warning; }
                 Ok(result)
             }
-            _ => Err(RpcError::Unsupported),
+            _ => super::sessions::handoff::dispatch(sessions, config, method, params).await,
         }
     }
 }

@@ -54,13 +54,15 @@ pub(super) fn available(provider: Provider, bezbrowser: bool) -> &'static [&'sta
         "archiveSession",
         "watchdogObserve",
         "chatgptBinding",
+        "sessionHandoff",
+        "clickHandoff",
     ];
     if bezbrowser && provider == Provider::ChatGpt {
         METHODS
     } else if bezbrowser && provider == Provider::Zai {
-        &METHODS[..METHODS.len() - 2]
+        &METHODS[..METHODS.len() - 4]
     } else {
-        &METHODS[..METHODS.len() - 3]
+        &METHODS[..METHODS.len() - 5]
     }
 }
 
@@ -83,6 +85,22 @@ fn watchdog_observation_is_only_advertised_on_chatgpt_bezbrowser() {
     for provider in [Provider::ChatGpt, Provider::Zai, Provider::DeepSeek] {
         for bez in [false, true] {
             assert_eq!(available(provider, bez).contains(&"watchdogObserve"), bez && provider == Provider::ChatGpt);
+        }
+    }
+}
+
+#[test]
+fn handoff_methods_are_only_advertised_on_chatgpt_bezbrowser() {
+    for provider in [Provider::ChatGpt, Provider::Zai, Provider::DeepSeek] {
+        for bez in [false, true] {
+            let methods = available(provider, bez);
+            for method in ["sessionHandoff", "clickHandoff"] {
+                assert_eq!(
+                    methods.contains(&method),
+                    bez && provider == Provider::ChatGpt,
+                    "{method} {provider:?} bezbrowser={bez}"
+                );
+            }
         }
     }
 }

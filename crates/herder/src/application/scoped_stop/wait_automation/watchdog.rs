@@ -10,12 +10,13 @@ use crate::application::{
 };
 use crate::domain::stall_watchdog::{Action, Config, History, Snapshot, Status, Strategy, decide};
 
-mod targets;
+mod handoff; mod targets;
 use targets::{Sample, Selection, Target, Targets, batch, parse_targets, select};
 pub(super) struct Watchdog {
     control: Arc<dyn BrowserInputInterrupt>,
     targets: Targets,
     cursors: std::sync::Mutex<[String; 2]>,
+    handoff: std::sync::Mutex<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -145,6 +146,11 @@ impl WaitAutomationApplication {
         control: Arc<dyn BrowserInputInterrupt>,
         raw: Option<&str>,
     ) -> Self {
+        // A GenUI handoff is watched even when the stall watchdog itself is off.
+        if crate::adapters::ahap_dispatch::manifest::caps(self.source.harness()).gen_ui_handoff {
+            self.watchdog = Some(Watchdog { control: control.clone(), targets: Targets::Explicit(Vec::new()),
+                cursors: Default::default(), handoff: Default::default() });
+        }
         if crate::adapters::ahap_dispatch::manifest::caps(self.source.harness()).single_turn
             && let Some(raw) = raw
         {
@@ -161,7 +167,7 @@ impl WaitAutomationApplication {
             self.watchdog = Some(Watchdog {
                 control,
                 targets,
-                cursors: Default::default(),
+                cursors: Default::default(), handoff: Default::default(),
             });
         }
         self
@@ -226,6 +232,7 @@ impl WaitAutomationApplication {
     }
     pub(super) async fn tick_with_watchdog(&self, identity: &ConnectionIdentity) {
         self.reconcile_registered(identity).await;
+        self.tick_handoffs(identity).await;
         if let Some(w) = &self.watchdog {
             let candidates;
             let targets = match &w.targets {

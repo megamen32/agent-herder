@@ -14,7 +14,7 @@ pub(crate) fn declarations(name: &str) -> Value {
             json!({"modelAtCreate":true,"noticeHold":true,"callbackAlias":"openchamber"})
         }
         "claude" => json!({"cloudParentHost":"claude-web"}),
-        "chatgpt" => json!({"singleTurn":true,"sendDiagnostics":true,"foreignDraftWarnings":true}),
+        "chatgpt" => json!({"singleTurn":true,"sendDiagnostics":true,"foreignDraftWarnings":true,"genUiHandoff":true}),
         "zai" => json!({"preclickDiagnostics":true}),
         _ => json!({}),
     }

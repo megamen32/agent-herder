@@ -4,7 +4,7 @@ mod first_send;
 mod foreign_draft;
 pub(super) mod completed;
 mod normalize;
-mod reservation;
+mod reservation; pub(in crate::adapters::browser) mod handoff;
 #[cfg(test)]
 mod tab_regression;
 use super::{

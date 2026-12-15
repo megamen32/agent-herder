@@ -2,7 +2,7 @@
 
 pub mod answer_ready;
 pub mod answer_ready_edge; pub mod autopilot_commands; pub mod autopilot_loop; pub mod autopilot_review; pub mod autopilot_turn;
-mod native; pub mod passive;
+mod handoff; mod native; pub mod passive; pub use handoff::{Handoff, HandoffClick, MAX_KEY, classify, printable};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
