@@ -145,7 +145,7 @@ impl WaitAutomationApplication {
         control: Arc<dyn BrowserInputInterrupt>,
         raw: Option<&str>,
     ) -> Self {
-        if self.source.harness() == "chatgpt"
+        if crate::adapters::ahap_dispatch::manifest::caps(self.source.harness()).single_turn
             && let Some(raw) = raw
         {
             if !control.watchdog_supported() {
