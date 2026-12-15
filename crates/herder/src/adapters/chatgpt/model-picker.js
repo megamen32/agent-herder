@@ -18,7 +18,7 @@ const modelEffort = (wanted, radioText) => {
 return Object.assign(async function useChatGptModelPicker(wanted, {visible, pause}) {
   const modelPicker = () => [...document.querySelectorAll('button[data-selected-reasoning-effort]')].find(visible) ?? null;
   const modelMenu = () => [...document.querySelectorAll('[role="menu"]')].find(menu => menu.querySelector('[data-model-picker-view],[data-reasoning-slider]')) ?? null;
-  const menuHeading = menu => (menu.querySelector('[data-model-picker-view]')?.innerText || '').split('\n').slice(0, 2).join(' ');
+  const menuHeading = menu => (menu?.querySelector('[data-model-picker-view]')?.innerText || '').split('\n').slice(0, 2).join(' ');
   const sliderLevel = slider => (slider.getAttribute('aria-describedby') || '').split(' ')
     .map(id => document.getElementById(id)?.innerText || '').join(' ').split(',')[0].trim();
   const press = (element, key) => { element.focus?.(); element.dispatchEvent(new KeyboardEvent('keydown', {key, bubbles: true, cancelable: true})); };
@@ -35,12 +35,25 @@ return Object.assign(async function useChatGptModelPicker(wanted, {visible, paus
       if (menu && !modelLabelMatches(menuHeading(menu), wanted)) {
         const radios = [...menu.querySelectorAll('[role="menuitemradio"]')].map(element => ({element, visible: visible(element), text: (element.innerText || '').trim()}));
         const radio = modelRadioFor(radios, wanted);
-        if (radio && radio.element.getAttribute('aria-checked') !== 'true') { radio.element.click(); await pause(300); }
-        const level = modelEffort(wanted, radio?.text ?? '');
-        const slider = modelMenu()?.querySelector('[data-reasoning-slider]');
-        if (level && slider && !modelLabelMatches(sliderLevel(slider), level)) {
-          for (let i = 0; i < 8; i++) { press(slider, 'ArrowLeft'); await pause(120); }
-          for (let i = 0; i < 8 && !modelLabelMatches(sliderLevel(slider), level); i++) { press(slider, 'ArrowRight'); await pause(120); }
+        // Several words with no matching model means an unknown model: leave the page as it is.
+        if (radio || modelTokens(wanted).length < 2) {
+          const before = radios.find(r => r.element.getAttribute('aria-checked') === 'true');
+          const knob = () => modelMenu()?.querySelector('[data-reasoning-slider] [role="slider"]');
+          const startValue = Number(knob()?.getAttribute('aria-valuenow'));
+          const slide = async (slider, done) => {
+            for (let i = 0; i < 8; i++) { press(slider, 'ArrowLeft'); await pause(120); }
+            for (let i = 0; i < 8 && !done(); i++) { press(slider, 'ArrowRight'); await pause(120); }
+          };
+          if (radio && radio.element.getAttribute('aria-checked') !== 'true') { radio.element.click(); await pause(300); }
+          const level = modelEffort(wanted, radio?.text ?? '');
+          const slider = modelMenu()?.querySelector('[data-reasoning-slider]');
+          if (level && slider && !modelLabelMatches(sliderLevel(slider), level)) await slide(slider, () => modelLabelMatches(sliderLevel(slider), level));
+          // An unknown level: put the original model and level back rather than send on a half-changed choice.
+          if (level && !modelLabelMatches(menuHeading(modelMenu()), wanted)) {
+            if (before && radio && before.element !== radio.element) { before.element.click(); await pause(300); }
+            const again = modelMenu()?.querySelector('[data-reasoning-slider]');
+            if (again && Number.isFinite(startValue)) await slide(again, () => Number(knob()?.getAttribute('aria-valuenow')) >= startValue);
+          }
         }
       }
       ok = Boolean(modelMenu() && modelLabelMatches(menuHeading(modelMenu()), wanted));

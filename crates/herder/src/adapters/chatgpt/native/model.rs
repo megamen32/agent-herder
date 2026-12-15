@@ -5,7 +5,7 @@ const DEFAULT_MODEL: &str = "6.2 Sol Instant";
 /// otherwise the owner setting `AGENT_HERDER_CHATGPT_MODEL`; otherwise the free
 /// Instant model. Empty or `current` keeps the page choice.
 pub(super) fn target_model(request: Option<&str>, owner: Option<&str>) -> Option<String> {
-    let pick = request.map(str::trim).filter(|m| !m.is_empty())
+    let pick = request.map(str::trim)
         .or_else(|| owner.map(str::trim))
         .unwrap_or(DEFAULT_MODEL);
     (!pick.is_empty() && !pick.eq_ignore_ascii_case("current")).then(|| pick.to_owned())
@@ -16,7 +16,8 @@ fn target_model_prefers_request_then_owner_then_instant() {
     for (request, owner, expected) in [
         (None, None, Some(DEFAULT_MODEL)),
         (Some("6.3 Astra"), None, Some("6.3 Astra")),
-        (Some("  "), Some("Thinking"), Some("Thinking")),
+        (Some("  "), Some("Thinking"), None),
+        (Some(""), None, None),
         (Some("Pro"), Some("Thinking"), Some("Pro")),
         (None, Some(""), None),
         (None, Some("current"), None),

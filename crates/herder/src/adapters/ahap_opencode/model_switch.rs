@@ -9,7 +9,7 @@ pub(super) fn declared(capabilities: &Value) -> bool {
 
 /// An adapter that selects a model on every send (`browserFeatures.modelSwitch`)
 /// receives the requested session or workflow model as is; it selects it or
-/// falls back to its own default and says so. Other adapters keep their rules.
+/// falls back to its own default and says so; an empty model keeps the page choice. Other adapters keep their rules.
 pub(super) fn requested_model<'a>(
     capabilities: &Value,
     settings: Option<&'a crate::domain::turn_settings::TurnSettings>,
@@ -17,7 +17,6 @@ pub(super) fn requested_model<'a>(
     declared(capabilities)
         .then(|| settings?.model.as_deref())
         .flatten()
-        .filter(|model| !model.trim().is_empty())
 }
 
 #[test]
@@ -34,5 +33,5 @@ fn requested_model_reaches_only_adapters_that_switch_models() {
     assert_eq!(requested_model(&json!({}), Some(&wanted)), None);
     assert_eq!(requested_model(&switch, None), None);
     assert_eq!(requested_model(&switch, Some(&settings(None))), None);
-    assert_eq!(requested_model(&switch, Some(&settings(Some(" ")))), None);
+    assert_eq!(requested_model(&switch, Some(&settings(Some(" ")))), Some(" "));
 }
