@@ -2,6 +2,7 @@ use super::*;
 
 #[cfg(test)]
 pub(super) fn check_restart(store: &DraftStore, id: &str, route: &str) {
+    store.require_approval(id, "ticket-2", "other").unwrap();
     store.require_approval(id, "ticket-2", "expected").unwrap();
     assert!(store.bind(id, route, "message", "tab-2").is_err());
     assert!(
@@ -36,12 +37,12 @@ impl DraftStore {
         {
             return Err(conflict());
         }
-        if let Some(previous) = record.extra.get("bindingApproval") {
-            return if previous == digest {
-                Ok(())
-            } else {
-                Err(conflict())
-            };
+        if record
+            .extra
+            .get("bindingApproval")
+            .is_some_and(|previous| previous == digest)
+        {
+            return Ok(());
         }
         record.extra.insert("bindingApproval".into(), digest.into());
         save(&dir, &guard, &record)

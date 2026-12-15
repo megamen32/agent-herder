@@ -199,21 +199,39 @@ async fn handle(
         .ok_or("answer_pending")?;
         let yes = herder::application::human_request::binding_answer(&answer)?;
         let store = Store::open(&path)?;
-        let record = store.admit(&scope, &id, &reference)?;
-        if record.resolution_ref != pending.resolution_ref {
-            return Err("resolution_changed");
-        }
         if authority
             .human_stop_held(identity, &grants, &session, &policy.instance)
             .map_err(|_| "scope_unavailable")?
         {
             return Err("human_stop_held");
         }
+        let record = store.admit(&scope, &id, &reference)?;
+        if record.resolution_ref != pending.resolution_ref {
+            return Err("resolution_changed");
+        }
         let receipt = if yes {
-            adapter
-                .chatgpt_binding(&address, input, Some(digest))
-                .filter(|v| v["bound"] == true)
-                .ok_or("binding_candidate_changed")?
+            let Some(candidate) = adapter.chatgpt_binding(&address, input, Some(digest)) else {
+                return Ok(
+                    json!({"status":"input_required","request":view(record,false)["request"],"message":"Не вижу разговор. Откройте его в исходной вкладке и повторите проверку."}),
+                );
+            };
+            if candidate["bound"] != true {
+                let question =
+                    herder::application::human_request::binding_question(&candidate, input)
+                        .ok_or("invalid_candidate")?;
+                let next = store.create(
+                    &scope,
+                    &format!("binding:{id}:{}", candidate["digest"]),
+                    &question,
+                )?;
+                store.confirm(
+                    &scope,
+                    &id,
+                    &json!({"bound":false,"superseded_by":next.request_id}),
+                )?;
+                return Ok(view(next, false));
+            }
+            candidate
         } else {
             json!({"bound":false})
         };

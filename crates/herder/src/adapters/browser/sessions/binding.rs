@@ -24,26 +24,38 @@ impl Sessions {
                 draft.first_message.ok_or(RpcError::Identity)?,
             ),
             DraftState::Uncertain => {
-                let mut attached = None;
-                let page = if self.anchor.target() == a.target {
-                    &mut self.anchor
-                } else if let Some((_, page)) = self
-                    .writer
-                    .as_mut()
-                    .filter(|(_, page)| page.target() == a.target)
-                {
-                    page
-                } else {
-                    attached.insert(Page::attach(config, &a.target).await?)
-                };
-                let Page::ChatGpt(reader) = page else {
-                    return Err(RpcError::Identity);
-                };
-                let result = reader.binding_candidate(ticket, &a.text).await;
-                if let Some(page) = attached {
-                    page.release().await;
+                let observed = async {
+                    let mut attached = None;
+                    let page = if self.anchor.target() == a.target {
+                        &mut self.anchor
+                    } else if let Some((_, page)) = self
+                        .writer
+                        .as_mut()
+                        .filter(|(_, page)| page.target() == a.target)
+                    {
+                        page
+                    } else {
+                        attached.insert(Page::attach(config, &a.target).await?)
+                    };
+                    let Page::ChatGpt(reader) = page else {
+                        return Err(RpcError::Identity);
+                    };
+                    let result = reader.binding_candidate(ticket, &a.text).await;
+                    if let Some(page) = attached {
+                        page.release().await;
+                    }
+                    result.map_err(|_| RpcError::Identity)
                 }
-                result.map_err(|_| RpcError::Identity)?
+                .await;
+                match observed {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        self.drafts
+                            .require_approval(&key, ticket, "unseen")
+                            .map_err(stored_error)?;
+                        return Ok(json!({"digest":"unseen","text":a.text}));
+                    }
+                }
             }
             _ => return Err(RpcError::Invalid),
         };
@@ -56,14 +68,14 @@ impl Sessions {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-        if p["confirm"].is_null() {
+        if p["confirm"] != digest {
+            if draft.state == DraftState::Admitted {
+                return Err(RpcError::Identity);
+            }
             self.drafts
                 .require_approval(&key, ticket, &digest)
                 .map_err(stored_error)?;
             return Ok(json!({"route":route,"text":a.text,"digest":digest}));
-        }
-        if p["confirm"] != digest {
-            return Err(RpcError::Identity);
         }
         self.drafts
             .bind_checked(&key, &route, &message, &a.target, Some(&digest))

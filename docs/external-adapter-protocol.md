@@ -173,6 +173,7 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `detach` | id | ControlResult | O | once |
 | `terminate` | id | ControlResult | O | once |
 | `archiveSession` | id | ControlResult | O | once |
+| `chatgptBinding` | id, input, confirm? | visible route, text and digest or bound receipt | O | same original input only |
 | `unarchiveSession` | id | ControlResult | O | once |
 | `compactSession` | id, options:CompactSessionOptions | ControlResult | O | once |
 | `recover` | id, message? | ControlResult | O | once |

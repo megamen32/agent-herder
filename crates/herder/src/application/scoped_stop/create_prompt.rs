@@ -487,7 +487,11 @@ where
             let store = Store::open(&authority.db.with_extension("human-requests.sqlite")).ok()?;
             let question = binding_question(&candidate, &delivery_key)?;
             let record = store
-                .create(&scope, &format!("binding:{delivery_key}"), &question)
+                .create(
+                    &scope,
+                    &format!("binding:{}", question.incident_ref.as_deref()?),
+                    &question,
+                )
                 .ok()?;
             Some(CreatePromptOutcome::BindingQuestion {
                 session: session.clone(),

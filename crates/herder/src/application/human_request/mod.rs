@@ -11,7 +11,7 @@ pub use store::Store;
 pub type Result<T> = std::result::Result<T, &'static str>;
 
 pub fn binding_question(candidate: &Value, input: &str) -> Option<Question> {
-    let route = candidate["route"].as_str()?;
+    let route = candidate["route"].as_str();
     let text = candidate["text"].as_str()?;
     let digest = candidate["digest"].as_str()?;
     let preview: String = text.chars().take(850).collect();
@@ -19,9 +19,14 @@ pub fn binding_question(candidate: &Value, input: &str) -> Option<Question> {
     Some(Question {
         kind: Kind::User,
         incident_ref: Some(format!("chatgpt-binding:{digest}:{input}")),
-        question: format!(
-            "Привязать отправленное сообщение к https://chatgpt.com/c/{route}? Ответьте «Да» или «Нет». Текст сообщения: {preview}{suffix}"
-        ),
+        question: match route {
+            Some(route) => format!(
+                "Привязать сообщение к https://chatgpt.com/c/{route}? Ответьте «Да» или «Нет». Текст сообщения: {preview}{suffix}"
+            ),
+            None => format!(
+                "Не вижу адрес чата. Откройте нужный разговор в исходной вкладке. Проверить его ещё раз? Ответьте «Да» или «Нет». Текст сообщения: {preview}{suffix}"
+            ),
+        },
     })
 }
 
@@ -35,6 +40,9 @@ pub fn binding_answer(answer: &str) -> Result<bool> {
 
 #[test]
 fn binding_requires_an_explicit_answer() {
+    let missing = serde_json::json!({"text":"первое сообщение","digest":"unseen"});
+    let q = binding_question(&missing, "input").unwrap();
+    assert!(q.question.contains("первое сообщение") && !q.question.contains("https://"));
     assert_eq!(binding_answer(" Да "), Ok(true));
     assert_eq!(binding_answer("Нет"), Ok(false));
     assert!(binding_answer("да, но другой чат").is_err());
