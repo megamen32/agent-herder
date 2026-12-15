@@ -58,16 +58,19 @@ fn only_a_clean_candidate_binds_without_a_question() {
     }
 }
 
-/// An unreadable page leaves the attempt to receipt recovery where that
-/// transport can recover an unbound draft; otherwise the owner is asked.
-fn unseen_needs_question(extension: bool) -> bool {
-    extension
+/// A page that failed to read leaves the attempt to receipt recovery where that
+/// transport can recover an unbound draft. A page that reads but shows no
+/// candidate (foreign navigation, lost witness) cannot be recovered: ask.
+fn unseen_needs_question(extension: bool, read_failed: bool) -> bool {
+    extension || !read_failed
 }
 
 #[test]
-fn only_the_extension_transport_asks_about_an_unreadable_page() {
-    assert!(unseen_needs_question(true));
-    assert!(!unseen_needs_question(false));
+fn only_a_recoverable_read_failure_skips_the_question() {
+    assert!(!unseen_needs_question(false, true));
+    assert!(unseen_needs_question(false, false));
+    assert!(unseen_needs_question(true, true));
+    assert!(unseen_needs_question(true, false));
 }
 
 impl Sessions {
@@ -115,17 +118,18 @@ impl Sessions {
                     if let Some(page) = attached {
                         page.release().await;
                     }
-                    result.map_err(|_| RpcError::Identity)
+                    result.map_err(|_| RpcError::Unavailable)
                 }
                 .await;
+                let read_failed = observed.is_err();
                 match observed {
-                    Ok(candidate) => candidate,
-                    // An unreadable page is not a reason to stop: where receipt
-                    // recovery can bind an unbound draft, leave it unfenced.
-                    Err(_) if !unseen_needs_question(config.extension.is_some()) => {
+                    Ok(Some(candidate)) => candidate,
+                    // A transiently unreadable page is not a reason to stop: where
+                    // receipt recovery can bind an unbound draft, leave it unfenced.
+                    _ if !unseen_needs_question(config.extension.is_some(), read_failed) => {
                         return Ok(json!({"digest":"unseen","text":a.text,"recovery":true}));
                     }
-                    Err(_) => {
+                    _ => {
                         self.drafts
                             .require_approval(&key, ticket, "unseen")
                             .map_err(stored_error)?;
@@ -144,6 +148,8 @@ impl Sessions {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
+        // Once the owner has been asked, only their answer for this digest binds.
+        let pending = self.drafts.approval_pending(&key).map_err(stored_error)?;
         // A failed question replacement can leave a different digest on disk.
         // Reconcile it with this observation before applying the scoped answer.
         if draft.state == DraftState::Uncertain {
@@ -152,7 +158,7 @@ impl Sessions {
                 .map_err(stored_error)?;
         }
         let ask = json!({"route":route,"text":a.text,"digest":digest});
-        match plan(draft.state, confirm, Some(&digest), clean) {
+        match plan(draft.state, confirm, Some(&digest), clean && !pending) {
             Plan::Bind => (),
             Plan::Ask => return Ok(ask),
             _ => return Err(RpcError::Identity),

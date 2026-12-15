@@ -87,6 +87,13 @@ impl DraftStore {
             self.legacy_target_binding.as_deref(),
         ))
     }
+    /// A question already shown to the owner keeps the decision with the owner.
+    pub(in crate::adapters::browser) fn approval_pending(&self, id: &str) -> io::Result<bool> {
+        let (provider, dir, guard) = self.directory(false)?;
+        guard.lock_shared()?;
+        let record = read_record(&dir, provider, id)?;
+        Ok(record.extra.contains_key("bindingApproval"))
+    }
     // Once a candidate is shown, late receipt recovery cannot silently override the answer.
     pub(in crate::adapters::browser) fn require_approval(
         &self,

@@ -152,7 +152,7 @@ const DOM: &str = r#"(request,{surface}) => {
     .map(({dataset:d})=>({id:d.fileId??d.attachmentId,name:d.fileName??d.filename,mime_type:d.mimeType,size:Number(d.fileSize)}));
   const snapshot = JSON.stringify({scope:w.scope,ticket:w.ticket,target:w.target,clicked:w.clicked,wanted:w.expected,shown,
     route:w.route,locals:w.locals,known:w.known?.has(w.route),expected:w.expected?.length,
-    interrupted:w.interrupted,outsideSend:w.outsideSend,renderedId:w.renderedId,href:location.href,
+    interrupted:w.interrupted,outsideSend:w.outsideSend,degraded:w.degraded,renderedId:w.renderedId,href:location.href,
     user:p?.dataset.acceptedPromptId,search:p?.dataset.chatgptSearchMessageIds,text:passage?.innerText,
     response:r?.dataset.responseBody,answer:a?.dataset.dilMessageId,body:a?.innerText,
     local:a?.closest('[data-response-annotation-conversation]')?.dataset.responseAnnotationConversation,
@@ -200,6 +200,7 @@ fn candidate(s: &Value, scope: &str, ticket: &str, text: &str) -> Option<(String
     .then(|| {
         let clean = s["interrupted"] != true
             && s["outsideSend"] != true
+            && s["degraded"] != true
             && s["known"] == false
             && s["route"] == route;
         (route.into(), user.into(), clean)
@@ -218,6 +219,7 @@ fn visible_candidate_is_not_the_navigation_witness() {
     own["known"] = json!(false);
     assert_eq!(candidate(&own, "a", "t", "prompt").unwrap().2, true);
     for (key, value) in [
+        ("degraded", json!(true)),
         ("interrupted", json!(true)),
         ("outsideSend", json!(true)),
         ("known", json!(true)),
@@ -249,7 +251,7 @@ impl ChatGptReader {
         &mut self,
         ticket: &str,
         text: &str,
-    ) -> Result<(String, String, bool), ChatGptReadError> {
+    ) -> Result<Option<(String, String, bool)>, ChatGptReadError> {
         let observation = dom(
             self,
             json!({"scope":self.account_scope,"gateDenied":true,
@@ -259,7 +261,7 @@ impl ChatGptReader {
         let snapshot =
             serde_json::from_str(observation["snapshot"].as_str().ok_or(InvalidResponse)?)
                 .map_err(|_| InvalidResponse)?;
-        candidate(&snapshot, &self.account_scope, ticket, text).ok_or(InvalidResponse)
+        Ok(candidate(&snapshot, &self.account_scope, ticket, text))
     }
 }
 
