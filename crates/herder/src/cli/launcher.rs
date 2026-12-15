@@ -163,7 +163,7 @@ fn run(
     let registry = registry_name(dir)?;
     let mut file: Value = serde_json::from_slice(&fs::read(dir.join(registry))?)?;
     let imported = Registry::import(file.clone())?.into_file();
-    if action == "rollback" && !crate::adapters::legacy_launcher::accepts_inventory(&file) {
+    if action != "shadow" && !crate::adapters::legacy_launcher::accepts_inventory(&file) {
         return Err("TS launcher cannot read this inventory; preserve the current owner and reconcile first".into());
     }
     if imported["sessions"] != file["sessions"] {
@@ -407,12 +407,14 @@ mod dedup_tests {
     fn rollback_preserves_registry_when_ts_cannot_read_inventory() {
         let dir = tempfile::tempdir().unwrap();
         let file = json!({"version":1,"sessions":[],"inventory":[{
-            "harness":"other","sessionId":"s","cwd":"/a","title":"Task","status":"idle",
+            "harness":"claude","sessionId":"s","cwd":"/a","title":"Task","status":"idle",
             "lastActivity":"2026-01-02T00:00:00Z","observedAt":"2026-01-02T00:00:00Z","transcriptTail":""
         }]});
         let path = dir.path().join("unfinished.json");
         fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
-        assert!(run(dir.path(), "rollback", None, Some("ts")).is_err());
+        for action in ["run", "rollback"] {
+            assert!(run(dir.path(), action, None, Some("ts")).unwrap_err().to_string().contains("TS launcher cannot read this inventory"));
+        }
         assert_eq!(serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(), file);
     }
 
