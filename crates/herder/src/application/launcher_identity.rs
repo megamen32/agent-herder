@@ -55,18 +55,7 @@ pub fn session_keys(
     cwd: &str,
     configured: Option<&str>,
 ) -> Option<SessionKeys> {
-    if !matches!(
-        harness,
-        "codex"
-            | "opencode"
-            | "claude"
-            | "qoder"
-            | "hermes"
-            | "zcode"
-            | "fast-agent"
-            | "chatgpt"
-            | "zai"
-    ) {
+    if !crate::adapters::profiles::profile(harness).session_keys {
         return None;
     }
     let base = format!("{harness}:{}", bounded(id)?);

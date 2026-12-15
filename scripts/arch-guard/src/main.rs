@@ -1,3 +1,4 @@
+mod harness;
 use arch_guard::{violations, Change, Status};
 use std::{
     error::Error,
@@ -55,6 +56,22 @@ fn run() -> Result<(), Box<dyn Error>> {
         .collect();
     let mut fields = diff.split(|&b| b == 0);
     let mut failures = Vec::new();
+    for path in std::str::from_utf8(&git(&[
+        "ls-tree",
+        "-r",
+        "--name-only",
+        "HEAD",
+        "crates/herder/src/",
+    ])?)?
+    .lines()
+    {
+        if path.ends_with(".rs") && !path.starts_with("crates/herder/src/adapters/") {
+            let source = std::fs::read_to_string(path)?;
+            failures.extend(
+                harness::check(path, &source, &config).map_err(|e| format!("{path}: {e}"))?,
+            );
+        }
+    }
     while let Some(entry) = fields.next().filter(|v| !v.is_empty()) {
         let mut parts = entry.splitn(3, |&b| b == b'\t');
         parts.next().ok_or("invalid numstat")?;

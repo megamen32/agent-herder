@@ -14,7 +14,7 @@ pub(crate) fn declarations(name: &str) -> Value {
             json!({"modelAtCreate":true,"noticeHold":true,"callbackAlias":"openchamber"})
         }
         "claude" => json!({"cloudParentHost":"claude-web"}),
-        "chatgpt" => json!({"singleTurn":true,"sendDiagnostics":true}),
+        "chatgpt" => json!({"singleTurn":true,"sendDiagnostics":true,"foreignDraftWarnings":true}),
         "zai" => json!({"preclickDiagnostics":true}),
         _ => json!({}),
     }
@@ -30,15 +30,24 @@ pub(crate) fn browser_init(mut init: Value) -> Value {
 }
 
 /// For legacy ports carrying only a binding id, project the same initialize block.
-pub(crate) fn caps(name: &str) -> &'static HarnessCaps {
+fn local() -> &'static [HarnessCaps] {
     static LOCAL: LazyLock<[HarnessCaps; 5]> = LazyLock::new(|| {
         [DEFAULT, CREATE_MODEL_OWNER, "claude", "chatgpt", "zai"].map(|id| {
             HarnessCaps::from_init(&json!({"harness":id,"capabilities":declarations(id)}))
                 .expect("valid local adapter manifest")
         })
     });
+    &*LOCAL
+}
+
+pub(crate) fn caps(name: &str) -> &'static HarnessCaps {
     static EMPTY: LazyLock<HarnessCaps> = LazyLock::new(HarnessCaps::default);
-    LOCAL.iter().find(|c| c.harness == name).unwrap_or(&EMPTY)
+    local().iter().find(|c| c.harness == name).unwrap_or(&EMPTY)
+}
+
+pub(crate) fn callback_owner(name: &str) -> &str {
+    local().iter().find(|c| c.callback_alias.as_deref() == Some(name))
+        .map_or(name, |c| c.harness.as_str())
 }
 
 pub(crate) fn quota_provider(provider: &str) -> bool {
@@ -52,6 +61,8 @@ pub(crate) fn quota_model(model: &str) -> Option<&str> {
 
 #[test]
 fn local_port_contracts() {
+    assert_eq!(callback_owner("openchamber"), "opencode");
+    assert_eq!(callback_owner("other"), "other");
     for id in ["chatgpt", "opencode", "codex", "claude"] {
         let profile = super::Profile::new(id, &["init"]).unwrap();
         assert_eq!(
@@ -89,6 +100,7 @@ fn local_port_contracts() {
             (name == "opencode").then_some("openchamber")
         );
         assert_eq!(c.single_turn, name == "chatgpt");
+        assert_eq!(c.foreign_draft_warnings, name == "chatgpt");
         assert_eq!(c.send_diagnostics, name == "chatgpt");
         assert_eq!(c.preclick_diagnostics, name == "zai");
         assert_eq!(
