@@ -171,17 +171,18 @@ class ApplyPromotion(unittest.TestCase):
             old, new = "a" * 40, "b" * 40
             releases = {old: root / old, new: root / new}
             binaries = {sha: release / "herder-http" for sha, release in releases.items()}
+            ports = {old: 18787, new: 19999}
             profile = root / "c.json"
             profile.write_text(json.dumps({"database": str(root / "owner.db")}))
             commands = {
-                sha: rollout.render_service_command(binaries[sha], 18787, [profile], root,
+                sha: rollout.render_service_command(binaries[sha], ports[sha], [profile], root,
                                                     rollout.DEFAULT_PUBLIC_ORIGIN)
                 for sha in releases
             }
             configs = {
                 sha: json.dumps({"sourceSha": sha, "runtime": "rust-http",
                                  "binary": str(binaries[sha]), "unit": "herder.service",
-                                 "port": 18787}).encode()
+                                 "port": ports[sha]}).encode()
                 for sha in releases
             }
             state = {key: root / key for key in ("config", "current", "dropin")}
@@ -201,13 +202,14 @@ class ApplyPromotion(unittest.TestCase):
                   patch.object(rollout, "candidate", return_value=(releases[old], {"binary_sha256": "fixture"})),
                   patch.object(rollout, "restoration_snapshot",
                                return_value=(configs[old], commands[old], 18787, rollout.DEFAULT_PUBLIC_ORIGIN)),
-                  patch.object(rollout, "quiesce_unit"),
+                  patch.object(rollout, "quiesce_unit") as stop,
                   patch.object(rollout.subprocess, "run", side_effect=command),
                   patch.object(rollout, "active_generation", return_value=(42, "fixture-generation")),
                   patch.object(rollout, "mcp_ready", return_value=True),
                    patch.object(rollout.time, "monotonic", side_effect=lambda: next(clock))):
                 result = rollout.apply(args, Mock())
             self.assertEqual((result["state"], result["sha"]), ("completed", old))
+            self.assertEqual(stop.call_args.kwargs["ports"], (18787,))
             self.assertEqual(started, [old])
             self.assertEqual(state["config"].read_bytes(), configs[old])
             self.assertEqual(state["dropin"].read_bytes(), commands[old])
@@ -294,6 +296,27 @@ class ApplyPromotion(unittest.TestCase):
                 self.assertEqual(state["dropin"].read_bytes(), b"concurrent change")
             self.assertEqual(state["config"].read_bytes(), original)
 class QuiesceAndLock(unittest.TestCase):
+    def test_quiescence_evidence(self):
+        for lines, exists, empty in [
+            (None, False, True), (None, True, False), ([], True, False),
+            (["populated 0", "frozen 0"], True, True), (["populated 1"], True, False),
+            (["populated 0", "populated 1"], True, False),
+        ]:
+            self.assertEqual(rollout.pair.group_empty(lines, exists), empty)
+        for port, available, expected in [(0, True, False), (True, True, False),
+                                         (65536, True, False), (1234, False, False), (1234, True, True)]:
+            self.assertEqual(rollout.pair.port_ready(port, available), expected)
+
+    def test_only_snapshots_in_write_order_are_recoverable(self):
+        old, new = (b"a", None, "a"), (b"b", b"launch", "b")
+        for snapshot, phase, allowed in [
+            (old, "confirm_previous_stop", True), (new, "confirm_previous_stop", False),
+            (old, "stop_candidate", False), (new, "stop_candidate", True),
+            ((b"a", b"launch", "a"), "restore", True), ((b"b", b"launch", "a"), "restore", True),
+            ((b"b", None, "b"), "restore", False), ((b"a", b"other", "a"), "restore", False),
+        ]:
+            self.assertEqual(rollout.pair.recoverable(phase, snapshot, old, new), allowed)
+
     def test_unit_stop_decision_uses_observed_state(self):
         cases = [
             ("inactive", "0", "", "loaded", "", True, True),

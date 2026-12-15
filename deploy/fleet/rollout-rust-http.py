@@ -596,9 +596,8 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         if not isinstance(current.get("binary"), str):
             raise ValueError("rust_launch_snapshot_invalid")
         old_port, _ = launch_endpoint(old_dropin, Path(current["binary"]), old_runtime)
-    if type(old_port) is not int or not 1 <= old_port <= 65535:
+    if not pair.port_ready(old_port, True) or not pair.port_ready(port, True):
         raise ValueError("unit_port_invalid")
-    ports = (old_port, port)
     require_unchanged(state, previous)
     candidate_started = False
     stop_attempted = False
@@ -608,7 +607,7 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         nonlocal stop_attempted, previous_group
         stop_attempted, previous_group = True, group
     try:
-        quiesce_unit(args.unit, on_stop=record_stop, ports=ports)
+        quiesce_unit(args.unit, on_stop=record_stop, ports=(port,))
         require_unchanged(state, previous)
         quiesced = True
         write_atomic(state["dropin"], command, 0o600)
@@ -647,17 +646,11 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         if recovery == "unchanged":
             raise
         observed = release_state(state)
-        observed_config, observed_dropin, observed_link = observed
-        if (observed_config not in (old_config, config)
-                or observed_dropin not in (old_dropin, command)
-                or observed_link not in (old_link, str(release))):
+        if not pair.recoverable(recovery, observed, previous, (config, command, str(release))):
             raise RuntimeError("rust_rollback_state_changed")
         if recovery == "stop_candidate":
-            require_unchanged(state, (config, command, str(release)))
             quiesce_unit(args.unit, ports=(old_port,))
         else:
-            if recovery == "confirm_previous_stop":
-                require_unchanged(state, previous)
             confirm_unit_stopped(args.unit, previous_group, ports=(old_port,))
         require_unchanged(state, observed)
         if old_dropin is None:

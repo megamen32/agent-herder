@@ -207,14 +207,11 @@ def confirm_quiescence(groups: set[str], cgroup_root: Path, ports: tuple[int, ..
         try:
             events = path.read_text().splitlines()
         except FileNotFoundError:
-            # A removed cgroup cannot contain descendants.
-            if path.parent.exists():
-                raise ValueError("unit_not_stoppable")
-        else:
-            if "populated 0" not in events:
-                raise ValueError("unit_not_stoppable")
+            events = None
+        if not pair.group_empty(events, path.parent.exists()):
+            raise ValueError("unit_not_stoppable")
     for port in set(ports):
-        if type(port) is not int or not 1 <= port <= 65535:
+        if not pair.port_ready(port, True):
             raise ValueError("unit_port_invalid")
         # Match the loopback listener. TIME_WAIT alone must not block a restart.
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
@@ -222,8 +219,11 @@ def confirm_quiescence(groups: set[str], cgroup_root: Path, ports: tuple[int, ..
             try:
                 probe.bind(("127.0.0.1", port))
                 probe.listen(1)
-            except OSError as error:
-                raise ValueError("unit_port_unavailable") from error
+                available = True
+            except OSError:
+                available = False
+        if not pair.port_ready(port, available):
+            raise ValueError("unit_port_unavailable")
 
 
 def release_state(paths: dict[str, Path]) -> tuple[bytes, bytes | None, str | None]:
