@@ -267,7 +267,7 @@ pub fn select(s: &Selection<'_>, mode: Mode, model: &str) -> Decision {
     }
     let wait =
         !operator && !unavailable && s.caps.quota_wait && s.wait_enabled && model == s.original;
-    if s.caps.quota_retry_429 && !s.caps.quota_fallback {
+    if !operator && !unavailable && s.caps.quota_retry_429 && !s.caps.quota_fallback {
         return if wait { Probe } else { Hold };
     }
     if !(s.caps.quota_wait || s.caps.quota_fallback || operator && s.caps.quota_operator)
@@ -314,6 +314,32 @@ mod tests {
     const A: &str = "omniroute/test/A";
     const B: &str = "omniroute/test/B";
     const OLD: &str = "account:zai-individual-coding-plan/GLM-5.3-Flash$high";
+
+    #[test]
+    fn operator_can_coexist_with_retry_without_fallback() {
+        let caps = HarnessCaps {
+            quota_operator: true,
+            quota_retry_429: true,
+            quota_continuation_prefix: Some("omniroute/".into()),
+            ..Default::default()
+        };
+        let s = Selection {
+            caps: &caps,
+            original: A,
+            session_model: A,
+            catalog: &[A, B],
+            fallbacks: &[A, B],
+            fallback_enabled: false,
+            wait_enabled: false,
+            project: Project::Valid {
+                model_allowed: true,
+                recovery_models: &[A, B],
+                operator: OperatorGate::OrdinaryAllowed,
+            },
+        };
+        assert_eq!(select(&s, Mode::Cohort, B), Decision::Probe);
+        assert_eq!(select(&s, Mode::Continuation, A), Decision::Probe);
+    }
 
     #[test]
     fn policy_applies_even_to_wait_and_operator() {
