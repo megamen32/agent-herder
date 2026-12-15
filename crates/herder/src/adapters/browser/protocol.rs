@@ -48,7 +48,7 @@ fn capabilities(config: &Config) -> Value {
     };
     let methods = methods::available(provider, transport == "bezbrowser");
     json!({"harness":provider.name(),"name":match provider { Provider::ChatGpt => "ChatGPT", Provider::DeepSeek => "DeepSeek", Provider::Zai => "Z.ai" },
-        "capabilities":{"singleTurn":matches!(provider, Provider::ChatGpt),"nativeProtocol":transport,"methods":methods,"deliveryModes":["queue"],
+        "capabilities":{"singleTurn":matches!(provider, Provider::ChatGpt),"liveEmptyValid":matches!(provider, Provider::ChatGpt | Provider::Zai),"liveCache":matches!(provider, Provider::ChatGpt | Provider::Zai),"noSessionConvert":matches!(provider, Provider::ChatGpt | Provider::Zai),"nativeProtocol":transport,"methods":methods,"deliveryModes":["queue"],
         "controlCapabilities":{"cancelTurn":true,"permissionReply":false,"steer":false},
         "browserFeatures":{"projects":false,"modelSwitch":false,"attachments":true,
             "accountArchiveViaCdp":methods.contains(&"archiveSession"),

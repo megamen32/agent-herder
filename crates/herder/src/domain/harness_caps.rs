@@ -5,6 +5,24 @@ pub struct HarnessCaps {
     pub harness: String,
     pub stop_hook_ingress: Option<String>,
     pub single_turn: bool,
+    pub quick_snapshot: bool,
+    pub quick_snapshot_or_native: bool,
+    pub quick_no_list: bool,
+    pub quick_direct_first: bool,
+    pub quick_direct_only: bool,
+    pub full_list: bool,
+    pub quick_skip_models: bool,
+    pub native_parent: bool,
+    pub live_empty_valid: bool,
+    pub live_empty_complete: bool,
+    pub live_cache: bool,
+    pub observed_cli_output: bool,
+    pub no_session_convert: bool,
+    pub cold_transport_recovery: bool,
+    pub cold_error_recovery: bool,
+    pub cold_capacity_recovery: bool,
+    pub cold_interrupted_recovery: bool,
+    pub cold_busy_queue: bool,
 }
 
 impl HarnessCaps {
@@ -24,6 +42,25 @@ impl HarnessCaps {
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned),
             single_turn: caps.get("singleTurn") == Some(&Value::Bool(true)),
+            quick_snapshot: caps.get("quickSnapshot") == Some(&Value::Bool(true)),
+            quick_snapshot_or_native: caps.get("quickSnapshotOrNative") == Some(&Value::Bool(true)),
+            quick_no_list: caps.get("quickNoList") == Some(&Value::Bool(true)),
+            quick_direct_first: caps.get("quickDirectFirst") == Some(&Value::Bool(true)),
+            quick_direct_only: caps.get("quickDirectOnly") == Some(&Value::Bool(true)),
+            full_list: caps.get("fullList") == Some(&Value::Bool(true)),
+            quick_skip_models: caps.get("quickSkipModels") == Some(&Value::Bool(true)),
+            native_parent: caps.get("nativeParent") == Some(&Value::Bool(true)),
+            live_empty_valid: caps.get("liveEmptyValid") == Some(&Value::Bool(true)),
+            live_empty_complete: caps.get("liveEmptyComplete") == Some(&Value::Bool(true)),
+            live_cache: caps.get("liveCache") == Some(&Value::Bool(true)),
+            observed_cli_output: caps.get("observedCliOutput") == Some(&Value::Bool(true)),
+            no_session_convert: caps.get("noSessionConvert") == Some(&Value::Bool(true)),
+            cold_transport_recovery: caps.get("coldTransportRecovery") == Some(&Value::Bool(true)),
+            cold_error_recovery: caps.get("coldErrorRecovery") == Some(&Value::Bool(true)),
+            cold_capacity_recovery: caps.get("coldCapacityRecovery") == Some(&Value::Bool(true)),
+            cold_interrupted_recovery: caps.get("coldInterruptedRecovery")
+                == Some(&Value::Bool(true)),
+            cold_busy_queue: caps.get("coldBusyQueue") == Some(&Value::Bool(true)),
         })
     }
 }
@@ -40,6 +77,19 @@ pub fn judge_applicable(caps: &HarnessCaps, enabled: bool, selector: Option<(&st
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn launcher_features_are_explicit_and_default_to_false() {
+        let caps = HarnessCaps::from_init(&json!({"harness":"custom","capabilities":{}})).unwrap();
+        assert!(!caps.quick_snapshot);
+        assert!(!caps.cold_capacity_recovery);
+        let caps = HarnessCaps::from_init(&json!({"harness":"custom","capabilities":{
+            "quickSnapshot":true,"coldCapacityRecovery":true
+        }}))
+        .unwrap();
+        assert!(caps.quick_snapshot);
+        assert!(caps.cold_capacity_recovery);
+    }
 
     #[test]
     fn handshake_requires_block_but_not_optional_features() {

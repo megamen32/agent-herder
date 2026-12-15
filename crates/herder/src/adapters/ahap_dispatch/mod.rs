@@ -40,6 +40,7 @@ pub enum Phase {
 
 pub struct Profile<'a> {
     stop_hook: Option<&'a str>,
+    launcher_caps: &'a [&'a str],
     harness: &'a str,
     methods: Vec<&'static MethodSpec>,
 }
@@ -61,6 +62,7 @@ impl<'a> Profile<'a> {
             harness,
             methods,
             stop_hook: None,
+            launcher_caps: &[],
         })
     }
 
@@ -69,8 +71,16 @@ impl<'a> Profile<'a> {
         self
     }
 
+    pub fn with_launcher_caps(mut self, caps: &'a [&'a str]) -> Self {
+        self.launcher_caps = caps;
+        self
+    }
+
     pub(crate) fn initialize_result(&self) -> Value {
         let mut caps = json!({"methods":self.methods.iter().map(|m| m.name).collect::<Vec<_>>()});
+        for name in self.launcher_caps {
+            caps[*name] = json!(true);
+        }
         if let Some(id) = self.stop_hook {
             caps["stopHook"] = json!({"ingressId":id});
         }
