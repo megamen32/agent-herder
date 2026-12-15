@@ -184,7 +184,26 @@ fn decode_escape(chars: &mut Chars<'_>) -> Option<char> {
             chars.next();
             hex(chars.by_ref().take_while(|digit| *digit != '}').collect())
         }
-        'u' => hex(chars.by_ref().take(4).collect()),
+        'u' => {
+            let high: String = chars.by_ref().take(4).collect();
+            let high = u32::from_str_radix(&high, 16).unwrap_or(u32::MAX);
+            let mut ahead = chars.clone();
+            let low = (0xD800..0xDC00).contains(&high)
+                && ahead.next() == Some('\\')
+                && ahead.next() == Some('u');
+            let low = low
+                .then(|| u32::from_str_radix(&ahead.by_ref().take(4).collect::<String>(), 16).ok())
+                .flatten()
+                .filter(|low| (0xDC00..0xE000).contains(low));
+            match low {
+                Some(low) => {
+                    *chars = ahead;
+                    char::from_u32(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))
+                        .unwrap_or(char::REPLACEMENT_CHARACTER)
+                }
+                None => char::from_u32(high).unwrap_or(char::REPLACEMENT_CHARACTER),
+            }
+        }
         other => other,
     })
 }

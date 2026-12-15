@@ -34,6 +34,8 @@ fn literal_argument_labels_only_plain_string_literals() {
         (r#"phase("Review\nPR")"#, Some("Review PR")),
         (r#"phase("caf\u00e9 \u{1F600} \x41")"#, Some("café 😀 A")),
         (r#"phase("bad \uZZZZ")"#, Some("bad \u{FFFD}")),
+        (r#"phase("\uD83D\uDE00 ok")"#, Some("😀 ok")),
+        (r#"phase("\uD83D alone")"#, Some("\u{FFFD} alone")),
         (r#"agent(`hi ${"}"} tail`)"#, Some("hi … tail")),
         (r#"agent(`hi ${"{"} tail`)"#, Some("hi … tail")),
         (r#"agent(`a ${`x ${y}`} b`)"#, Some("a … b")),
