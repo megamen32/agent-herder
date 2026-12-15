@@ -16,6 +16,7 @@ const NATIVE: &str = include_str!("native.js");
 const READ: &str = include_str!("read.js");
 const COMPOSER: &str = concat!(
     "(() => {\n",
+    include_str!("model-picker.js"),
     include_str!("composer.js"),
     "\nreturn useChatGptComposer;\n})()"
 );
