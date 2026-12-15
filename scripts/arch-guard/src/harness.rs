@@ -1,7 +1,7 @@
 use proc_macro2::{TokenStream, TokenTree};
 use syn::{
-    Attribute, LitStr,
     visit::{self, Visit},
+    Attribute, LitStr,
 };
 
 fn test(attrs: &[Attribute]) -> bool {
@@ -28,17 +28,40 @@ impl Names {
         }
     }
 }
+macro_rules! production_items {
+    ($visit:ident, $kind:ident, $($variant:ident),+) => {
+        fn $visit(&mut self, item: &'ast syn::$kind) {
+            let attrs = match item {
+                $(syn::$kind::$variant(node) => &node.attrs[..],)+
+                _ => &[],
+            };
+            if !test(attrs) { visit::$visit(self, item); }
+        }
+    };
+}
+
 impl<'ast> Visit<'ast> for Names {
-    fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
-        if !test(&m.attrs) {
-            visit::visit_item_mod(self, m)
-        }
-    }
-    fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
-        if !test(&f.attrs) {
-            visit::visit_item_fn(self, f)
-        }
-    }
+    production_items!(
+        visit_item,
+        Item,
+        Const,
+        Enum,
+        ExternCrate,
+        Fn,
+        ForeignMod,
+        Impl,
+        Macro,
+        Mod,
+        Static,
+        Struct,
+        Trait,
+        TraitAlias,
+        Type,
+        Union,
+        Use
+    );
+    production_items!(visit_impl_item, ImplItem, Const, Fn, Macro, Type);
+    production_items!(visit_trait_item, TraitItem, Const, Fn, Macro, Type);
     fn visit_macro(&mut self, m: &'ast syn::Macro) {
         self.tokens(m.tokens.clone())
     }
@@ -56,6 +79,10 @@ impl<'ast> Visit<'ast> for Names {
                 | "zai"
                 | "deepseek"
                 | "acp"
+                | "fast-agent"
+                | "minimax-code"
+                | "external-ahap"
+                | "browser-chat"
         ) {
             self.0.insert(s.span().start().line);
         }
@@ -100,6 +127,23 @@ fn data_exception_does_not_exempt_decisions_in_same_file() {
 }
 
 #[test]
+fn registered_aliases_are_guarded() {
+    for name in [
+        "fast-agent",
+        "minimax-code",
+        "external-ahap",
+        "browser-chat",
+    ] {
+        let src = format!("fn f(id: &str) -> bool {{ id == {name:?} }}");
+        assert_eq!(
+            check("crates/herder/src/lib.rs", &src, "").unwrap().len(),
+            1,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn names_in_core_only() {
     let src = r#"fn f(x:&str) {
         if x == "hermes" {}
@@ -107,6 +151,10 @@ fn names_in_core_only() {
         matches!(x, "zai" | "acp");
     }
     #[cfg(test)] mod checks {const NAME:&str="claude";}
+    #[cfg(test)] const ID:&str="codex";
+    #[cfg(test)] static KEY:&str="opencode";
+    #[cfg(test)] impl A { fn name() { let _ = "hermes"; } }
+    impl A { #[cfg(test)] fn example() { let _ = "zai"; } }
     #[tokio::test] async fn t(){assert_eq!(x,"chatgpt");}"#;
     for (file, count) in [
         ("application/a.rs", 3),
