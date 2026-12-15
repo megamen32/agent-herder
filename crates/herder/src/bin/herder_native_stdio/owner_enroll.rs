@@ -15,7 +15,7 @@ pub mod profiles {
     pub const THREAD_OWNER: &str = "codex";
     pub(crate) const BUILTIN_PROVIDERS: &[&str] = &["openai", THREAD_OWNER];
     pub const HTTP_OWNER: &str = "opencode";
-    pub const ENROLL_OWNER: &str = "chatgpt";
+    const ENROLL_OWNER: &str = "chatgpt";
     pub const THREAD_LINK: &str = "codex://";
     pub const WEB_HOST: &str = "claude-web";
 
@@ -207,7 +207,11 @@ pub mod profiles {
     }
 }
 
-fn verify_native(native: &str, call: impl Fn(&str, Value) -> Result<Value, ()>) -> Result<(), ()> {
+fn verify_native(
+    owner: &str,
+    native: &str,
+    call: impl Fn(&str, Value) -> Result<Value, ()>,
+) -> Result<(), ()> {
     if native.starts_with("draft:") {
         return Err(());
     }
@@ -219,13 +223,13 @@ fn verify_native(native: &str, call: impl Fn(&str, Value) -> Result<Value, ()>) 
         .filter(|row| row.get("id").and_then(Value::as_str) == Some(native))
         .collect::<Vec<_>>();
     if matches.len() != 1
-        || matches[0].get("harness").and_then(Value::as_str) != Some(profiles::ENROLL_OWNER)
+        || matches[0].get("harness").and_then(Value::as_str) != Some(owner)
     {
         return Err(());
     }
     let exact = call("getSession", json!({"id":native}))?;
     if exact.get("id").and_then(Value::as_str) != Some(native)
-        || exact.get("harness").and_then(Value::as_str) != Some(profiles::ENROLL_OWNER)
+        || exact.get("harness").and_then(Value::as_str) != Some(owner)
         || exact.get("needsPermission") == Some(&Value::Bool(true))
     {
         return Err(());
@@ -323,7 +327,7 @@ fn run_selected(
     for approval in approvals {
         let receipt = opened.authority.enroll_existing_session(
             &identity, &grants, &instance, approval, &Ids, &Ids,
-            || verify_native(&approval.native_session_id,
+            || verify_native(&opened.owner.kind, &approval.native_session_id,
                 |method, params| adapter.raw_call(method, params).map_err(|_| ())),
         ).map_err(|error| format!(
             "existing-session enrollment refused ({error:?}); no native create or send was attempted"
@@ -342,12 +346,12 @@ mod tests {
     #[test]
     fn reads_exact_canonical_session_without_writes() {
         let calls = RefCell::new(Vec::new());
-        verify_native("dot~conversation", |method, params| {
+        verify_native("second-owner", "dot~conversation", |method, params| {
             calls.borrow_mut().push(method.to_string());
             Ok(match method {
-                "listSessions" => json!([{"id":"dot~conversation","harness":"chatgpt"}]),
+                "listSessions" => json!([{"id":"dot~conversation","harness":"second-owner"}]),
                 "getSession" if params["id"] == "dot~conversation" => {
-                    json!({"id":"dot~conversation","harness":"chatgpt","needsPermission":false})
+                    json!({"id":"dot~conversation","harness":"second-owner","needsPermission":false})
                 }
                 _ => panic!("enrollment must not create, send, or use aliases"),
             })
@@ -364,7 +368,7 @@ mod tests {
         ] {
             let calls = RefCell::new(0);
             assert!(
-                verify_native("native", |method, _| {
+                verify_native("chatgpt", "native", |method, _| {
                     assert_eq!(method, "listSessions");
                     *calls.borrow_mut() += 1;
                     Ok(listed.clone())
@@ -374,7 +378,7 @@ mod tests {
             assert_eq!(*calls.borrow(), 1);
         }
         assert!(
-            verify_native("draft:alias", |_, _| panic!(
+            verify_native("chatgpt", "draft:alias", |_, _| panic!(
                 "draft aliases are not native identities"
             ))
             .is_err()
@@ -389,7 +393,7 @@ mod tests {
             json!({"id":"native","harness":"chatgpt","needsPermission":true}),
         ] {
             assert!(
-                verify_native("native", |method, _| Ok(if method == "listSessions" {
+                verify_native("chatgpt", "native", |method, _| Ok(if method == "listSessions" {
                     json!([{"id":"native","harness":"chatgpt"}])
                 } else {
                     exact.clone()
