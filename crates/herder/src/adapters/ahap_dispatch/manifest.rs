@@ -52,6 +52,17 @@ pub(crate) fn quota_model(model: &str) -> Option<&str> {
 
 #[test]
 fn local_port_contracts() {
+    for id in ["chatgpt", "opencode", "codex", "claude"] {
+        let profile = super::Profile::new(id, &["init"]).unwrap();
+        assert_eq!(
+            profile.initialize_result()["capabilities"],
+            json!({"methods":["init"]})
+        );
+        let init = profile.with_local_manifest().initialize_result();
+        for (key, value) in declarations(id).as_object().unwrap() {
+            assert_eq!(init["capabilities"][key], *value);
+        }
+    }
     assert_eq!(quota_model("codex/gpt"), Some("gpt"));
     assert_eq!(quota_model("other/gpt"), None);
     assert_eq!(quota_model("gpt"), None);

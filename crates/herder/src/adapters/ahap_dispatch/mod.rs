@@ -40,6 +40,7 @@ pub enum Phase {
 }
 
 pub struct Profile<'a> {
+    local_manifest: bool,
     stop_hook: Option<&'a str>,
     launcher_caps: &'a [&'a str],
     harness: &'a str,
@@ -60,6 +61,7 @@ impl<'a> Profile<'a> {
             methods.push(spec);
         }
         Ok(Self {
+            local_manifest: false,
             harness,
             methods,
             stop_hook: None,
@@ -72,13 +74,18 @@ impl<'a> Profile<'a> {
         self
     }
 
+    pub fn with_local_manifest(mut self) -> Self {
+        self.local_manifest = true;
+        self
+    }
+
     pub fn with_launcher_caps(mut self, caps: &'a [&'a str]) -> Self {
         self.launcher_caps = caps;
         self
     }
 
     pub(crate) fn initialize_result(&self) -> Value {
-        let mut caps = manifest::declarations(self.harness);
+        let mut caps = if self.local_manifest { manifest::declarations(self.harness) } else { json!({}) };
         caps["methods"] = json!(self.methods.iter().map(|m| m.name).collect::<Vec<_>>());
         for name in self.launcher_caps {
             caps[*name] = json!(true);
