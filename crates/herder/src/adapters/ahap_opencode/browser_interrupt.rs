@@ -24,8 +24,9 @@ fn valid_input(id: &str) -> bool {
 }
 
 impl AhapOpenCode {
+    /// The adapter advertises the handoff RPCs only where it can report them.
     fn handoff_transport(&self) -> bool {
-        self.policy.harness == "chatgpt" && self.client.supports("sessionHandoff")
+        self.client.supports("sessionHandoff")
     }
     /// The reply must name this exact chat; anything else is no observation.
     fn handoff_call(&self, method: &str, address: &SessionAddress, mut args: Value) -> Option<Value> {

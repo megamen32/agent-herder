@@ -147,7 +147,7 @@ impl WaitAutomationApplication {
         raw: Option<&str>,
     ) -> Self {
         // A GenUI handoff is watched even when the stall watchdog itself is off.
-        if self.source.harness() == "chatgpt" {
+        if crate::adapters::ahap_dispatch::manifest::caps(self.source.harness()).gen_ui_handoff {
             self.watchdog = Some(Watchdog { control: control.clone(), targets: Targets::Explicit(Vec::new()),
                 cursors: Default::default(), handoff: Default::default() });
         }

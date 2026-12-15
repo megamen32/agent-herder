@@ -1,6 +1,7 @@
 //! Effects of the handoff watcher: look at the chat, then do exactly what
 //! `core::decide` says and record it. Every decision lives in `core`.
 use super::*;
+use crate::adapters::ahap_dispatch::manifest::caps;
 use crate::application::human_request::{Question, Scope, Store};
 mod core;
 use core::{Action, State};
@@ -69,8 +70,8 @@ impl WaitAutomationApplication {
     }
 
     pub(super) async fn tick_handoffs(&self, identity: &ConnectionIdentity) {
-        // Only a ChatGPT adapter reports handoffs; other harnesses with a stall watchdog skip this.
-        if self.source.harness() != "chatgpt" || self.watchdog.is_none() {
+        // Only an adapter that declares GenUI handoffs is looked at; a stall watchdog alone is not enough.
+        if !caps(self.source.harness()).gen_ui_handoff || self.watchdog.is_none() {
             return;
         }
         let now = Utc::now().timestamp() as u64;
