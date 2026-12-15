@@ -34,4 +34,5 @@ fn requested_model_reaches_only_adapters_that_switch_models() {
     assert_eq!(requested_model(&switch, None), None);
     assert_eq!(requested_model(&switch, Some(&settings(None))), None);
     assert_eq!(requested_model(&switch, Some(&settings(Some(" ")))), Some(" "));
+    assert_eq!(requested_model(&switch, Some(&settings(Some("")))), Some(""));
 }

@@ -10,6 +10,7 @@
 - [ ] Auto-continue follow-up: the parent callback scan still reports every finished turn to the parent within five minutes, so a parent that answers with its own «продолжай» doubles the step. Skip the callback for a turn that auto-continue took over.
 
 - [x] ChatGPT model choice: the adapter selects any picker model before each send. Source: a session or workflow `settings.model` (forwarded only to adapters that declare `browserFeatures.modelSwitch`; other settings stay Codex-only), then the owner setting `AGENT_HERDER_CHATGPT_MODEL`, then `6.2 Sol Instant`. Empty or `current` keeps the page choice.
+- [ ] ChatGPT model picker follow-ups (PR #471 review): move the radio/slider/restore decisions out of `model-picker.js` into pure Rust functions over DOM observations, with table tests of the transitions; skip the restore when the owner changed the model meanwhile; reject or report `sendMessage` `options.model` on Browser AHAP providers that cannot switch models (DeepSeek, Z.ai); pass the model on the extension `recover` path and confirm the extension build before declaring `modelSwitch`.
 
 - [ ] ChatGPT Maha: guard against new adapter JavaScript files in CI; keep rendered receipt policy in Rust and browser expressions limited to DOM I/O (#416).
 
