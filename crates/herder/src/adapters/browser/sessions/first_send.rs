@@ -120,9 +120,6 @@ impl Sessions {
         // A failed restore must not run #443 cleanup against the restored
         // owner's text or discard a home tab containing the owner's new edit.
         if foreign_refusal != ForeignRefusal::None {
-            if foreign_refusal == ForeignRefusal::Retained {
-                self.warn_retained_foreign(key);
-            }
             let replace = config.bezbrowser.is_some()
                 && foreign_refusal == ForeignRefusal::Retained
                 && !timeout_at(
@@ -131,6 +128,9 @@ impl Sessions {
                 )
                 .await
                 .is_ok_and(|r| r.is_ok_and(|href| href == "https://chatgpt.com/"));
+            if foreign_refusal == ForeignRefusal::Retained {
+                self.warn_retained_foreign(key);
+            }
             // Preserve the existing reservation on a confirmed pre-click refusal.
             // A non-home writer only gets replaced after an exact no-submit reset.
             match owned {
