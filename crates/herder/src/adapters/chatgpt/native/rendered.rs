@@ -4,6 +4,7 @@ use super::super::throttle;
 use super::*;
 use ChatGptReadError::InvalidResponse;
 use std::fs::File;
+mod attachments;
 
 pub(super) enum Admission {
     Native(Option<File>),
@@ -146,7 +147,10 @@ const DOM: &str = r#"(request,{surface}) => {
   const r = one(document,'main [data-response-body]');
   const a = one(r,'[data-dil-response][data-dil-message-id]');
   const passage = one(p,'[data-user-message-bubble] [data-thread-reading-passage]');
-  const snapshot = JSON.stringify({scope:w.scope,ticket:w.ticket,target:w.target,clicked:w.clicked,
+  const shown = [...(p?.querySelectorAll('[data-file-id],[data-attachment-id],[data-file-name],[data-filename]') ?? [])]
+    .filter(el=>!el.parentElement?.closest('[data-file-id],[data-attachment-id],[data-file-name],[data-filename]'))
+    .map(({dataset:d})=>({id:d.fileId??d.attachmentId,name:d.fileName??d.filename,mime_type:d.mimeType,size:Number(d.fileSize)}));
+  const snapshot = JSON.stringify({scope:w.scope,ticket:w.ticket,target:w.target,clicked:w.clicked,wanted:w.expected,shown,
     route:w.route,locals:w.locals,known:w.known?.has(w.route),expected:w.expected?.length,
     interrupted:w.interrupted,outsideSend:w.outsideSend,renderedId:w.renderedId,href:location.href,
     user:p?.dataset.acceptedPromptId,search:p?.dataset.chatgptSearchMessageIds,text:passage?.innerText,
@@ -173,6 +177,64 @@ pub(super) async fn display_turn(
     let snapshot = serde_json::from_str(observation["snapshot"].as_str().ok_or(InvalidResponse)?)
         .map_err(|_| InvalidResponse)?;
     turn(r, &snapshot).ok_or(InvalidResponse)
+}
+
+fn candidate(s: &Value, scope: &str, ticket: &str, text: &str) -> Option<(String, String)> {
+    let route = s["href"].as_str()?.strip_prefix("https://chatgpt.com/c/")?;
+    let user = s["user"].as_str()?;
+    (native_id(route)
+        && native_id(user)
+        && s["scope"] == scope
+        && s["ticket"] == ticket
+        && s["clicked"].as_u64()? > 0
+        && s.get("target")?.is_null()
+        && attachments::matches(s)
+        && if text.is_empty() {
+            s["expected"].as_u64()? > 0 && (s["text"].is_null() || s["text"] == "")
+        } else {
+            s["text"] == text
+        })
+    .then(|| (route.into(), user.into()))
+}
+
+#[test]
+fn visible_candidate_is_not_the_navigation_witness() {
+    let s = json!({"href":"https://chatgpt.com/c/new","route":"old","user":"input","scope":"a","ticket":"t","clicked":1,"target":null,"text":"prompt"});
+    assert_eq!(
+        candidate(&s, "a", "t", "prompt"),
+        Some(("new".into(), "input".into()))
+    );
+    assert_eq!(candidate(&s, "a", "other", "prompt"), None);
+    assert_eq!(candidate(&s, "a", "t", "other"), None);
+    let mut attachment = s;
+    attachment["text"] = Value::Null;
+    assert!(candidate(&attachment, "a", "t", "").is_none());
+    attachment["expected"] = json!(1);
+    attachment["wanted"] = json!([{"id":"file-a"}]);
+    attachment["shown"] = json!([{"id":"file-b"}]);
+    assert!(candidate(&attachment, "a", "t", "").is_none());
+    attachment["shown"] = attachment["wanted"].clone();
+    assert!(candidate(&attachment, "a", "t", "").is_some());
+    assert!(candidate(&attachment, "a", "other", "").is_none());
+}
+
+impl ChatGptReader {
+    pub(crate) async fn binding_candidate(
+        &mut self,
+        ticket: &str,
+        text: &str,
+    ) -> Result<(String, String), ChatGptReadError> {
+        let observation = dom(
+            self,
+            json!({"scope":self.account_scope,"gateDenied":true,
+            "cachePolicy":super::super::passive::watchdog_cache_policy()}),
+        )
+        .await?;
+        let snapshot =
+            serde_json::from_str(observation["snapshot"].as_str().ok_or(InvalidResponse)?)
+                .map_err(|_| InvalidResponse)?;
+        candidate(&snapshot, &self.account_scope, ticket, text).ok_or(InvalidResponse)
+    }
 }
 
 async fn dom(reader: &mut ChatGptReader, args: Value) -> Result<Value, ChatGptReadError> {
@@ -238,7 +300,10 @@ fn decide(r: &Value, s: &Value, cooldown: bool, now: u64) -> Outcome {
         if !first(r) {
             return Outcome::Return(value);
         }
-        match s["clicked"].as_u64().and_then(|click| now.checked_sub(click)) {
+        match s["clicked"]
+            .as_u64()
+            .and_then(|click| now.checked_sub(click))
+        {
             None => return Outcome::Reject,
             Some(0..=180_000) => return Outcome::Confirm(value),
             // Older DOM evidence needs the provider timestamps from the native receipt.
@@ -336,8 +401,14 @@ mod tests {
     #[test]
     fn first_send_keeps_local_checks_and_receipt_when_reads_are_paused() {
         for (available, cooldown) in [(true, true), (false, false)] {
-            for (op, expected) in [("baseline", Action::LocalOnly), ("receipt", Action::Observe)] {
-                assert_eq!(action(&json!({"op":op,"id":null}), available, cooldown), expected);
+            for (op, expected) in [
+                ("baseline", Action::LocalOnly),
+                ("receipt", Action::Observe),
+            ] {
+                assert_eq!(
+                    action(&json!({"op":op,"id":null}), available, cooldown),
+                    expected
+                );
             }
             for args in [
                 json!({"op":"baseline","id":"old"}),

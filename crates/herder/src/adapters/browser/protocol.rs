@@ -208,7 +208,7 @@ impl Runner {
         }
         let sessions = self.sessions.as_mut().ok_or(RpcError::Protocol)?;
         match method {
-            "archiveSession" => sessions.archive(config, session_id(params)?).await,
+            "chatgptBinding" => sessions.binding(config, session_id(params)?, params).await, "archiveSession" => sessions.archive(config, session_id(params)?).await,
             "getSession" => match sessions.get(config, session_id(params)?).await {
                 Err(RpcError::Missing) => Ok(Value::Null),
                 result => result,

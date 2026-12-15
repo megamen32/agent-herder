@@ -1,5 +1,5 @@
 mod archive;
-mod anchor;
+mod anchor; mod binding;
 mod first_send;
 mod foreign_draft;
 pub(super) mod completed;

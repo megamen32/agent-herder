@@ -34,9 +34,9 @@ const uploadReservationDecision = ({sameAttempt, outsideSend, definiteFailure, s
 const firstSendWitnessRoute = ({ticketMatches, scopeMatches, targetMatches, target, clicked,
   interrupted, route, knownRoute, locationMatches}) =>
   ticketMatches && scopeMatches && targetMatches && target === null && clicked &&
-  !interrupted && route && !knownRoute && locationMatches ? route : null;
+  !interrupted && route && knownRoute === false && locationMatches ? route : null;
 const firstSendBound = ({target, route, known, interrupted, outsideSend}) =>
-  !interrupted && !outsideSend && route === target && !known;
+  !interrupted && !outsideSend && route === target && known === false;
 const firstSendReceiptFresh = ({conversationCreated, messageCreated, clickedMs, allowanceMs}) => {
   const conversationMs = typeof conversationCreated === 'string' ? Date.parse(conversationCreated) :
     Number.isFinite(conversationCreated) ? conversationCreated * 1000 : NaN;
@@ -558,7 +558,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
     const bound = () => validId(target) && exact(target) &&
       (!request.observedId || request.observedId === target) &&
       globalThis[witnessKey] === witness &&
-      (id !== null || firstSendBound({target, route: witness.route, known: witness.known.has(target),
+      (id !== null || firstSendBound({target, route: witness.route, known: witness.known?.has(target),
         interrupted: witness.interrupted, outsideSend: witness.outsideSend}));
     if (!bound()) fail('preflight');
     let users;
@@ -588,6 +588,8 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
     }
     if (after.length) {
       if (!await sameAccount() || !bound()) fail('preflight');
+      if (id === null && Array.from(globalThis.document?.querySelectorAll('main [data-accepted-prompt-id]') ?? [])
+        .some(node => node.getAttribute('data-accepted-prompt-id') !== after[0].id)) fail('preflight');
       witness.confirmed = true;
     }
     return {id: target, messageId: after[0]?.id ?? null};

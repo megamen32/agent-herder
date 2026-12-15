@@ -290,17 +290,15 @@ impl ScopedAuthority {
                 )?),
             ),
             CreatePromptOutcome::Conflict => return Err(GateError::IdempotencyConflict),
-            CreatePromptOutcome::DeliveryUnknownOrBlocked { session } => {
-                let s = session.0;
-                (
-                    "completed",
-                    Some(s.clone()),
-                    Some(delivery_task.to_owned()),
-                    Some(result(
-                        json!({"create":{"effect":"confirmed","session_ref":s},"prompt":Diagnostic::outcome_unknown(None)}),
-                        true,
-                    )?),
-                )
+            unknown @ (CreatePromptOutcome::DeliveryUnknownOrBlocked { .. } | CreatePromptOutcome::BindingQuestion { .. }) => {
+                let (s,question) = match unknown {
+                    CreatePromptOutcome::BindingQuestion { session,question } => (session.0,Some(question)),
+                    CreatePromptOutcome::DeliveryUnknownOrBlocked { session } => (session.0,None),
+                    _=>unreachable!(),
+                };
+                let mut body=json!({"create":{"effect":"confirmed","session_ref":s},"prompt":Diagnostic::outcome_unknown(None)});
+                if let Some(q)=question {body["human_request"]=q;}
+                ("completed",Some(s),Some(delivery_task.to_owned()),Some(result(body,true)?))
             }
             CreatePromptOutcome::DeliveryBrowserOutcomeUnknown {
                 session,

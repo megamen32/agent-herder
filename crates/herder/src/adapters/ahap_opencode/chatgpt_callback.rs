@@ -86,9 +86,15 @@ mod tests {
     #[test]
     fn chatgpt_cloud_completion_uses_one_native_input_for_auto_and_manual_enrollment() {
         for (raw, expected) in [
-            (r#"ahap-receipt:v1:{"kind":"message","native_id":"input"}"#, Some("input")),
+            (
+                r#"ahap-receipt:v1:{"kind":"message","native_id":"input"}"#,
+                Some("input"),
+            ),
             ("input", Some("input")),
-            (r#"ahap-receipt:v1:{"kind":"turn","native_id":"input"}"#, None),
+            (
+                r#"ahap-receipt:v1:{"kind":"turn","native_id":"input"}"#,
+                None,
+            ),
             ("ahap-receipt:v1:bad", None),
             ("", None),
         ] {
@@ -137,4 +143,20 @@ mod tests {
             assert!(completed(&bad, "s", "u").is_none(), "{path}");
         }
     }
+}
+pub(super) fn binding(
+    adapter: &super::AhapOpenCode,
+    target: &crate::domain::address::SessionAddress,
+    input: &str,
+    confirm: Option<&str>,
+) -> Option<serde_json::Value> {
+    if adapter.policy.harness != "chatgpt" || !adapter.matches(target) {
+        return None;
+    }
+    adapter
+        .raw_call(
+            "chatgptBinding",
+            serde_json::json!({"id":target.native_session_id,"input":input,"confirm":confirm}),
+        )
+        .ok()
 }
