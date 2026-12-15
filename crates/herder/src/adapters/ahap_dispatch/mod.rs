@@ -39,6 +39,7 @@ pub enum Phase {
 }
 
 pub struct Profile<'a> {
+    stop_hook: Option<&'a str>,
     harness: &'a str,
     methods: Vec<&'static MethodSpec>,
 }
@@ -56,7 +57,24 @@ impl<'a> Profile<'a> {
             }
             methods.push(spec);
         }
-        Ok(Self { harness, methods })
+        Ok(Self {
+            harness,
+            methods,
+            stop_hook: None,
+        })
+    }
+
+    pub(crate) fn with_stop_hook(mut self, ingress: &'a str) -> Self {
+        self.stop_hook = Some(ingress);
+        self
+    }
+
+    pub(crate) fn initialize_result(&self) -> Value {
+        let mut caps = json!({"methods":self.methods.iter().map(|m| m.name).collect::<Vec<_>>()});
+        if let Some(id) = self.stop_hook {
+            caps["stopHook"] = json!({"ingressId":id});
+        }
+        json!({"harness":self.harness,"name":self.harness,"capabilities":caps})
     }
 
     fn call(&self, name: &str, params: Value) -> Result<Call, Fault> {
@@ -81,10 +99,7 @@ impl<'a> Profile<'a> {
             {
                 Err(PARAMS)
             }
-            "initialize" => Ok(Action::Initialized(
-                json!({"harness":self.harness,"name":self.harness,
-                "capabilities":{"methods":self.methods.iter().map(|m| m.name).collect::<Vec<_>>()}}),
-            )),
+            "initialize" => Ok(Action::Initialized(self.initialize_result())),
             _ if phase == Phase::New => Err(INVALID),
             "shutdown" if params == json!({}) => Ok(Action::Shutdown),
             "shutdown" => Err(PARAMS),

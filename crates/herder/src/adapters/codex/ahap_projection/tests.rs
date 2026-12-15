@@ -19,7 +19,10 @@ fn lifecycle_profile_is_partial() {
         assert!(METHODS.contains(&method), "{method}");
     }
     assert!(!METHODS.contains(&"cancelTurn"));
-    Profile::new("codex", METHODS).unwrap();
+    let init = profile(METHODS).initialize_result();
+    let caps = crate::domain::harness_caps::HarnessCaps::from_init(&init).unwrap();
+    assert_eq!(caps.stop_hook_ingress.as_deref(), Some("codex-stop-hook-v1"));
+    assert!(!caps.single_turn);
 }
 
 #[test]

@@ -48,7 +48,7 @@ fn capabilities(config: &Config) -> Value {
     };
     let methods = methods::available(provider, transport == "bezbrowser");
     json!({"harness":provider.name(),"name":match provider { Provider::ChatGpt => "ChatGPT", Provider::DeepSeek => "DeepSeek", Provider::Zai => "Z.ai" },
-        "capabilities":{"nativeProtocol":transport,"methods":methods,"deliveryModes":["queue"],
+        "capabilities":{"singleTurn":matches!(provider, Provider::ChatGpt),"nativeProtocol":transport,"methods":methods,"deliveryModes":["queue"],
         "controlCapabilities":{"cancelTurn":true,"permissionReply":false,"steer":false},
         "browserFeatures":{"projects":false,"modelSwitch":false,"attachments":true,
             "accountArchiveViaCdp":methods.contains(&"archiveSession"),
@@ -643,13 +643,13 @@ mod tests {
                 .await
                 .unwrap();
             let frames: Vec<Value> = serde_json::Deserializer::from_slice(&output)
-                .into_iter()
-                .collect::<Result<_, _>>()
-                .unwrap();
+                .into_iter().collect::<Result<_, _>>().unwrap();
             assert_eq!(frames.len(), 6);
             assert_eq!(frames[0]["error"]["code"], -32001);
             assert_eq!(frames[1]["error"]["code"], -32600);
             assert_eq!(frames[2]["result"]["harness"], provider.name());
+            let caps = crate::domain::harness_caps::HarnessCaps::from_init(&frames[2]["result"]).unwrap();
+            assert_eq!(caps.single_turn, matches!(provider, Provider::ChatGpt));
             assert_eq!(frames[3]["error"]["code"], -32600);
             assert_eq!(frames[4]["error"]["code"], -32601);
             assert_eq!(frames[5]["result"], Value::Null);

@@ -110,8 +110,9 @@ impl SessionAutopilot {
         reconciler: Arc<dyn TaskReconciler>,
         grants_policy: Arc<dyn FreshSessionGrantPolicy + Send + Sync>,
         principal: &str,
-        profile: AutopilotProfile,
+        mut profile: AutopilotProfile,
     ) -> Result<Self> {
+        profile.caps = control.harness_caps();
         let scope = format!(
             "automation:codex-autopilot:{}",
             fingerprint(&(principal, &source.instance))?

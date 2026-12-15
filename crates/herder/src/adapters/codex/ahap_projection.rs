@@ -34,6 +34,19 @@ const INVALID: Fault = Fault {
 };
 type Reply = Result<Value, Fault>;
 const TIMEOUT: Duration = Duration::from_secs(10);
+fn profile(methods: &[&str]) -> Profile<'static> {
+    Profile::new("codex", methods)
+        .expect("known AHAP methods")
+        .with_stop_hook("codex-stop-hook-v1")
+}
+
+impl super::control::CodexControl {
+    pub(crate) fn harness_caps(&self) -> crate::domain::harness_caps::HarnessCaps {
+        crate::domain::harness_caps::HarnessCaps::from_init(&profile(METHODS).initialize_result())
+            .expect("valid built-in AHAP declaration")
+    }
+}
+
 const METHODS: &[&str] = &[
     "init",
     "sendMessage",
@@ -57,7 +70,7 @@ const METHODS: &[&str] = &[
 ];
 
 pub fn serve(instance: CodexInstance, host: &str) -> io::Result<()> {
-    let profile = Profile::new("codex", METHODS).expect("known AHAP methods");
+    let profile = profile(METHODS);
     let mut reader = None;
     let mut owner = lifecycle::Owner::default();
     stdio::serve(&profile, io::stdin().lock(), io::stdout().lock(), |call| {
