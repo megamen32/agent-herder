@@ -60,13 +60,19 @@ impl VectorIndex {
             .await
             .map_err(|_| "Qdrant unavailable")?;
         if collection.status() == reqwest::StatusCode::NOT_FOUND {
-            self.qdrant(self.qdrant_client.put(&self.collection))
+            let response = self
+                .qdrant(self.qdrant_client.put(&self.collection))
                 .json(&json!({"vectors":{"size":DIMENSIONS,"distance":"Cosine"}}))
                 .send()
                 .await
-                .and_then(|r| r.error_for_status())
                 .map_err(|_| "collection unavailable")?;
+            if !response.status().is_success() {
+                return Err("collection unavailable");
+            }
         } else {
+            if !collection.status().is_success() {
+                return Err("collection unavailable");
+            }
             let info = collection
                 .error_for_status()
                 .map_err(|_| "collection unavailable")?
@@ -126,15 +132,18 @@ impl VectorIndex {
         for (point, vector) in batch.iter_mut().zip(vectors) {
             point["vector"] = json!(vector);
         }
-        self.qdrant(
-            self.qdrant_client
-                .put(format!("{}/points?wait=true", self.collection)),
-        )
-        .json(&json!({"points":batch}))
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|_| "upsert unavailable")?;
+        let response = self
+            .qdrant(
+                self.qdrant_client
+                    .put(format!("{}/points?wait=true", self.collection)),
+            )
+            .json(&json!({"points":batch}))
+            .send()
+            .await
+            .map_err(|_| "upsert unavailable")?;
+        if !response.status().is_success() {
+            return Err("upsert unavailable");
+        }
         let count = batch.len();
         batch.clear();
         Ok(count)
