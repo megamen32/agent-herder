@@ -271,7 +271,7 @@ pub fn select(s: &Selection<'_>, mode: Mode, model: &str) -> Decision {
     if s.caps.quota_retry_429 && !s.caps.quota_fallback {
         return if wait { Probe } else { Hold };
     }
-    if !(s.caps.quota_wait || s.caps.quota_fallback)
+    if !(s.caps.quota_wait || s.caps.quota_fallback || operator && s.caps.quota_operator)
         || !(wait
             || (operator || s.caps.quota_fallback && s.fallback_enabled)
                 && s.fallbacks.contains(&model))

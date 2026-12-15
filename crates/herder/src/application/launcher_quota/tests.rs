@@ -46,6 +46,24 @@ fn unadvertised_capabilities_do_not_enable_recovery() {
 }
 
 #[test]
+fn fallback_without_wait_never_retries_original() {
+    let caps = HarnessCaps { quota_fallback: true, ..Default::default() };
+    let mut r = read(Kind::Quota);
+    r.caps = &caps;
+    let q = enroll(None, r.proof, r, &[ALT], None, 0).unwrap();
+    assert_eq!(q.models, [ALT]);
+    assert!(!q.repeat_original);
+}
+
+#[test]
+fn operator_capability_works_without_ordinary_fallback() {
+    let caps = HarnessCaps { quota_operator: true, ..Default::default() };
+    let mut r = read(Kind::Cohort { authorization: "approved-key", completed: 0 });
+    r.caps = &caps;
+    assert!(enroll(None, r.proof, r, &[ALT], None, 0).is_some());
+}
+
+#[test]
 fn restart_competing_claims_expiry_and_late_receipt() {
     let mut r = read(Kind::Quota);
     let mut q = enroll(None, r.proof, r, &[ALT], None, 0).unwrap();

@@ -234,7 +234,7 @@ pub fn enroll<'a>(
             }
             if p.kind == Kind::Provider {
                 Mode::ProviderFailure
-            } else if r.wait {
+            } else if r.wait && r.caps.quota_wait {
                 Mode::Wait
             } else {
                 Mode::Fallback
@@ -248,7 +248,7 @@ pub fn enroll<'a>(
         &routes[..1]
     };
     let fallback =
-        if !r.caps.quota_fallback || !r.fallback && matches!(mode, Mode::Wait | Mode::Fallback) {
+        if matches!(mode, Mode::Wait | Mode::Fallback) && (!r.caps.quota_fallback || !r.fallback) {
             &[][..]
         } else {
             configured
