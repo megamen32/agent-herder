@@ -1,7 +1,6 @@
 //! Continuation effects of the stall watchdog. A stalled turn is interrupted
 //! first; a finished turn that did not report completion continues at once.
 use super::*;
-use crate::application::claude_web_parent::is_claude_web;
 use crate::application::scoped_stop::attribution::AttributionRecord;
 use crate::domain::auto_continue::{
     self as policy, Mode, NOT_CONFIRMED, NOT_DELIVERED, Observation, Plan,
@@ -57,22 +56,16 @@ pub(super) fn save(
     Ok(())
 }
 
-/// A claude.ai parent drives the chat itself: it reads each answer through an
-/// explicit enrollment that a later line would hide, so its sessions are left alone.
-fn cloud_parent(record: &AttributionRecord) -> bool {
-    [&record.created_by_session, &record.parent_session]
-        .into_iter()
-        .flatten()
-        .any(is_claude_web)
-}
-
 /// Only a session with a session parent to notify continues on its own by default.
+/// A claude.ai parent qualifies too: it reads the callback in its thread, and the
+/// watchdog continues the run between callbacks.
 fn notify_parent(record: &AttributionRecord) -> bool {
     !record.callback_disabled
         && [&record.created_by_session, &record.parent_session]
             .into_iter()
             .flatten()
-            .any(|peer| !is_claude_web(peer))
+            .next()
+            .is_some()
 }
 
 impl Watchdog {
@@ -92,9 +85,6 @@ impl Watchdog {
             .optional()
             .map_err(|_| "store_unavailable")?;
         let record = raw.as_deref().and_then(|raw| serde_json::from_str::<AttributionRecord>(raw).ok());
-        if record.as_ref().is_some_and(cloud_parent) {
-            return Ok(false);
-        }
         Ok(policy::enabled(self.auto.mode, record.as_ref().map(notify_parent)))
     }
 }
@@ -362,6 +352,9 @@ pub(super) fn admit(
         &s.auto,
         turn.max,
     );
+    if matches!(plan, Plan::Stop | Plan::Ask(_)) {
+        notify_run_readiness(writer, &turn.session, intent, turn.now, plan, answer);
+    }
     let asked = std::mem::replace(&mut s.auto, history).asked;
     s.due = turn
         .now
@@ -389,6 +382,54 @@ pub(super) fn admit(
     Ok((plan == Plan::Continue).then_some(key))
 }
 
+/// The run reached readiness: the parent hears one callback, not one per turn.
+/// The record is a request for the callback scan, which renders and sends it.
+/// Best effort: without a readable parent attribution nothing is recorded.
+fn notify_run_readiness(
+    writer: &Writer,
+    session: &str,
+    intent: &str,
+    now: u64,
+    plan: Plan,
+    answer: &str,
+) {
+    let (plan, detail) = match plan {
+        Plan::Continue | Plan::Wait => return,
+        Plan::Stop => ("stop", answer.trim().to_owned()),
+        Plan::Ask(reason) => ("ask", policy::question(reason, answer)),
+    };
+    let connection = writer.connection();
+    let Ok(raw) = connection.query_row(
+        "SELECT value_json FROM settings WHERE scope=?1 AND setting_key='created_by'",
+        rusqlite::params![json!(["attribution", session]).to_string()],
+        |row| row.get::<_, String>(0),
+    ) else {
+        return;
+    };
+    let Ok(record) = serde_json::from_str::<AttributionRecord>(&raw) else {
+        return;
+    };
+    if record.callback_disabled {
+        return;
+    }
+    if record.created_by_session.is_none() && record.parent_session.is_none() {
+        return;
+    }
+    let scope = json!(["stall-readiness", session]).to_string();
+    let value = json!({"plan": plan, "detail": detail, "name": record.created_by_label});
+    // Only the newest run keeps a record; an older one is settled history.
+    let _ = connection.execute(
+        "DELETE FROM settings WHERE scope=?1 AND setting_key<>?2",
+        rusqlite::params![scope, intent],
+    );
+    let _ = connection.execute(
+        "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
+         VALUES(?1,?2,?3,1,?4) ON CONFLICT(scope,setting_key) DO UPDATE SET
+         value_json=excluded.value_json,revision=revision+1,updated_at=excluded.updated_at",
+        rusqlite::params![scope, intent, value.to_string(), now.to_string()],
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn a_claude_ai_parent_drives_its_own_chat_and_an_agent_parent_is_notified() {
+    fn a_parent_attribution_continues_and_a_muted_or_root_session_does_not() {
         let agent = record(Some(("codex", "node")), false);
         let (root, silent, chat, muted_chat, misplaced) = (
             record(None, false),
@@ -419,15 +460,14 @@ mod tests {
             record(Some(("claude", "claude-web")), true),
             record(Some(("claude", "node")), false),
         );
-        for (record, cloud, notify) in [
-            (&agent, false, true),
-            (&root, false, false),
-            (&silent, false, false),
-            (&chat, true, false),
-            (&muted_chat, true, false),
-            (&misplaced, false, true),
+        for (record, notify) in [
+            (&agent, true),
+            (&root, false),
+            (&silent, false),
+            (&chat, true),
+            (&muted_chat, false),
+            (&misplaced, true),
         ] {
-            assert_eq!(cloud_parent(record), cloud, "{record:?}");
             assert_eq!(notify_parent(record), notify, "{record:?}");
         }
     }
