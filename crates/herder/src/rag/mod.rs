@@ -87,6 +87,54 @@ pub struct VectorIndex {
     embeddings: String,
     token: String,
 }
+struct QdrantConnection {
+    client: Client,
+    collection: String,
+    token: Option<String>,
+}
+impl QdrantConnection {
+    fn configured() -> Option<Self> {
+        let base =
+            env::var("AGENT_HERDER_QDRANT_URL").unwrap_or_else(|_| "http://127.0.0.1:6333".into());
+        let raw = match env::var_os("AGENT_HERDER_QDRANT_TOKEN_FILE") {
+            Some(path) => Some(fs::read_to_string(path).ok()?),
+            None => None,
+        };
+        let token = validated_qdrant_token(&base, raw)?;
+        let mut builder = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(180))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(path) = env::var_os("AGENT_HERDER_QDRANT_CA_FILE") {
+            builder = builder
+                .add_root_certificate(reqwest::Certificate::from_pem(&fs::read(path).ok()?).ok()?);
+        }
+        Some(Self {
+            client: builder.build().ok()?,
+            collection: format!("{}/collections/{COLLECTION}", base.trim_end_matches('/')),
+            token,
+        })
+    }
+}
+/// A bounded, model-free collection metadata read using the same Qdrant configuration as search.
+pub async fn qdrant_ready() -> bool {
+    let Some(connection) = QdrantConnection::configured() else {
+        return false;
+    };
+    let request = connection
+        .client
+        .get(&connection.collection)
+        .timeout(Duration::from_secs(10));
+    let request = match connection.token {
+        Some(token) => request.bearer_auth(token),
+        None => request,
+    };
+    request
+        .send()
+        .await
+        .is_ok_and(|response| response.status().is_success())
+}
 fn validated_qdrant_token(base: &str, token: Option<String>) -> Option<Option<String>> {
     let Some(token) = token else {
         return Some(None);
@@ -122,31 +170,16 @@ mod qdrant_configuration_tests {
 }
 impl VectorIndex {
     pub fn configured() -> Option<Self> {
-        let base =
-            env::var("AGENT_HERDER_QDRANT_URL").unwrap_or_else(|_| "http://127.0.0.1:6333".into());
-        let raw_token = match env::var_os("AGENT_HERDER_QDRANT_TOKEN_FILE") {
-            Some(path) => Some(fs::read_to_string(path).ok()?),
-            None => None,
-        };
-        let qdrant_token = validated_qdrant_token(&base, raw_token)?;
-        let mut builder = Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(180))
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none());
-        if let Some(path) = env::var_os("AGENT_HERDER_QDRANT_CA_FILE") {
-            let pem = fs::read(path).ok()?;
-            builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&pem).ok()?);
-        }
+        let connection = QdrantConnection::configured()?;
         Some(Self {
             client: Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(180))
                 .build()
                 .ok()?,
-            qdrant_client: builder.build().ok()?,
-            collection: format!("{}/collections/{COLLECTION}", base.trim_end_matches('/')),
-            qdrant_token,
+            qdrant_client: connection.client,
+            collection: connection.collection,
+            qdrant_token: connection.token,
             embeddings: env::var("AGENT_HERDER_EMBEDDING_URL")
                 .unwrap_or_else(|_| "https://embeddings.bezrabotnyi.com/v1/embeddings".into()),
             token: token()?,
