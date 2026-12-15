@@ -108,23 +108,24 @@ test('a missing mode switch sends as is; a present one must say Chat', () => {
     ['unreadable switch', true, null, true, 'refuse'],
   ]) assert.equal(composer.chatModeDecision({present, mode, pin}), expected, name);
 });
-test('only the free Instant model sends without switching; no picker sends as is', () => {
-  for (const [name, picker, expected] of [
-    ['picker absent', null, 'proceed'],
-    ['effort none', {effort: 'none', text: '6.2 Sol'}, 'proceed'],
-    ['Instant label without effort', {effort: null, text: '6.2 Sol Instant'}, 'proceed'],
-    ['paid Astra light', {effort: 'low', text: '6.3 Astra Лёгкий'}, 'switch'],
-    ['Thinking label', {effort: null, text: 'Thinking'}, 'switch'],
-    ['unknown label', {effort: null, text: 'ChatGPT'}, 'switch'],
-  ]) assert.equal(composer.instantModelDecision(picker), expected, name);
+test('model labels match by words, ignoring case and the GPT- prefix', () => {
+  for (const [current, wanted, expected] of [
+    ['6.2 Sol Instant', '6.2 Sol Instant', true], ['6.2 Sol Instant', 'Instant', true],
+    ['Instant', '6.2 Sol Instant', false], ['6.3 Astra Лёгкий', '6.2 Sol Instant', false],
+    ['GPT-6.3 Astra', '6.3 astra', true], ['Выбрать модель', 'Instant', false], ['', 'Instant', false],
+    ['6.2 Sol Instant', '', false],
+  ]) assert.equal(composer.modelLabelMatches(current, wanted), expected, `${current} / ${wanted}`);
 });
-test('the Instant option is visible and not a reasoning tier; Sol opens its submenu', () => {
-  const item = (text, visible = true) => ({text, visible});
-  const items = [item('6.3 Astra Лёгкий'), item('Instant', false), item('6.2 Sol Instant'), item('Thinking')];
-  assert.equal(composer.instantOption(items), items[2]);
-  assert.equal(composer.instantOption([item('Thinking'), item('Pro')]), null);
-  assert.equal(composer.instantFamily([item('6.3 Astra'), item('6.2 Sol')])?.text, '6.2 Sol');
-  assert.equal(composer.instantFamily([item('6.2 Sol Instant')]), null);
+test('the radio is the most specific visible model inside the label; the rest is the power level', () => {
+  const r = (text, visible = true) => ({text, visible});
+  const radios = [r('По умолчанию'), r('GPT-6.3 Astra'), r('GPT-6.2 Sol'), r('GPT-6 Luna'), r('GPT-6.1 Terra', false)];
+  assert.equal(composer.modelRadioFor(radios, '6.2 Sol Instant')?.text, 'GPT-6.2 Sol');
+  assert.equal(composer.modelRadioFor(radios, '6.3 Astra Лёгкий')?.text, 'GPT-6.3 Astra');
+  assert.equal(composer.modelRadioFor(radios, '6.1 Terra'), null);
+  assert.equal(composer.modelRadioFor(radios, 'Instant'), null);
+  assert.equal(composer.modelEffort('6.2 Sol Instant', 'GPT-6.2 Sol'), 'instant');
+  assert.equal(composer.modelEffort('Instant', ''), 'instant');
+  assert.equal(composer.modelEffort('6.3 Astra', 'GPT-6.3 Astra'), null);
 });
 test('a composer without the mode switch proceeds without waiting', async () => {
   const form = {querySelector: () => null};

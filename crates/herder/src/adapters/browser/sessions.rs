@@ -329,6 +329,7 @@ pub(super) struct Sessions {
     drafts: DraftStore,
     foreign_warning: Option<Value>,
     foreign_copy: Option<super::drafts::foreign::ForeignDraft>,
+    model: Option<String>,
     answer_ready: Option<AnswerReadyState>,
     retired_releases: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -347,6 +348,7 @@ impl Sessions {
             drafts,
             foreign_warning: None,
             foreign_copy: None,
+            model: None,
             writer: None,
             reserved: Default::default(),
             answer_ready: None,
@@ -1072,8 +1074,10 @@ impl Sessions {
         text: &str,
         files: &[BrowserAttachment],
         recovery: Option<&RecoveryInput>,
+        model: Option<&str>,
     ) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Unknown};
+        self.model = model.map(str::to_owned);
         self.foreign_warning = None;
         self.foreign_copy = None;
         let normalized = (config.provider == Provider::ChatGpt).then(|| normalize::normalize(text));
@@ -1111,6 +1115,7 @@ impl Sessions {
             .await
             .map_err(|_| BeforeSend)?;
         completed::invalidate(config, remote).map_err(|_| BeforeSend)?;
+        writer.set_model(model);
         let (confirmed, message) = writer
             .submit(Some(remote), text, files, recovery, input)
             .await?;

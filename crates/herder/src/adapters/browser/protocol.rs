@@ -50,7 +50,7 @@ fn capabilities(config: &Config) -> Value {
     crate::adapters::ahap_dispatch::manifest::browser_init(json!({"harness":provider.name(),"name":match provider { Provider::ChatGpt => "ChatGPT", Provider::DeepSeek => "DeepSeek", Provider::Zai => "Z.ai" },
         "capabilities":{"singleTurn":false,"liveEmptyValid":matches!(provider, Provider::ChatGpt | Provider::Zai),"liveCache":matches!(provider, Provider::ChatGpt | Provider::Zai),"noSessionConvert":matches!(provider, Provider::ChatGpt | Provider::Zai),"quotaFallback":true,"nativeProtocol":transport,"methods":methods,"deliveryModes":["queue"],
         "controlCapabilities":{"cancelTurn":true,"permissionReply":false,"steer":false},
-        "browserFeatures":{"projects":false,"modelSwitch":false,"attachments":true,
+        "browserFeatures":{"projects":false,"modelSwitch":matches!(provider, Provider::ChatGpt),"attachments":true,
             "accountArchiveViaCdp":methods.contains(&"archiveSession"),
             "guardedRecovery":provider.supports_guarded_recovery(),
             "attachmentCaptionRequired":provider.requires_attachment_caption(),
@@ -74,6 +74,24 @@ fn native_id<'a>(params: &'a Value, key: &str) -> Result<&'a str, RpcError> {
         .ok_or(RpcError::Invalid)
 }
 
+/// Optional model label for this send; only ChatGPT selects it in the page.
+fn send_model(options: &Value) -> Result<Option<&str>, RpcError> {
+    match options.get("model") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(m)) if m.len() <= 200 => Ok(Some(m.as_str())),
+        Some(_) => Err(RpcError::Invalid),
+    }
+}
+
+#[test]
+fn send_model_accepts_only_a_short_label() {
+    assert_eq!(send_model(&json!({})).ok(), Some(None));
+    assert_eq!(send_model(&json!({"model":null})).ok(), Some(None));
+    assert_eq!(send_model(&json!({"model":"6.2 Sol Instant"})).ok(), Some(Some("6.2 Sol Instant")));
+    assert!(send_model(&json!({"model":1})).is_err());
+    assert!(send_model(&json!({"model":"x".repeat(201)})).is_err());
+}
+
 fn send_options(
     provider: Provider,
     options: &Value,
@@ -82,7 +100,7 @@ fn send_options(
     if options.keys().any(|key| {
         !matches!(
             key.as_str(),
-            "message" | "attachments" | "inputId" | "queue" | "activeTurnOnly" | "steer" | "start"
+            "message" | "attachments" | "inputId" | "queue" | "activeTurnOnly" | "steer" | "start" | "model"
         )
     }) || ["activeTurnOnly", "start", "steer"].iter().any(|key| {
         options
@@ -282,7 +300,7 @@ impl Runner {
                 let mut result =
                     json!({"inputId":key,"sessionId":id,"harness":config.provider.name()});
                 let admission = match sessions
-                    .send(config, id, key, text, &files, recovery.as_ref())
+                    .send(config, id, key, text, &files, recovery.as_ref(), send_model(&params["options"])?)
                     .await
                 {
                     Ok(native) => {

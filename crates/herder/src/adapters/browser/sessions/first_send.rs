@@ -67,6 +67,7 @@ impl Sessions {
             }
         };
         let fresh = owned.as_mut().unwrap_or(&mut self.anchor);
+        fresh.set_model(self.model.as_deref());
         let target = fresh.target().to_owned();
         // Set only after the attempt is durably armed; a later read error must
         // never be mistaken for "nothing could have been sent".

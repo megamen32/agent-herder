@@ -6,12 +6,21 @@ const pressedMode = selected => selected.length === 0 ? 'chat' : selected.length
 const chatToggle = candidates => candidates.find(item => item.visible && /^(Chat|Чат)$/i.test(item.text.trim())) ?? null;
 // Accounts without the Chat/Work switch send as is; a present one must say Chat.
 const chatModeDecision = ({present, mode, pin}) => !present || mode === 'chat' ? 'proceed' : mode === 'work' && pin ? 'switch' : 'refuse';
-// Only the free Instant model is unlimited. Fail open: an unknown picker sends as is.
-const INSTANT = /\bInstant\b/i, THINKING = /Thinking|Думающ|Лёгк|Light|Heavy|Pro\b/i;
-const isInstant = ({effort, text}) => effort === 'none' || (effort == null && INSTANT.test(text || '') && !THINKING.test(text || ''));
-const instantModelDecision = picker => !picker ? 'proceed' : isInstant(picker) ? 'proceed' : 'switch';
-const instantOption = items => items.find(item => item.visible && INSTANT.test(item.text) && !THINKING.test(item.text)) ?? null;
-const instantFamily = items => items.find(item => item.visible && /\bSol\b/i.test(item.text) && !INSTANT.test(item.text)) ?? null;
+// Model labels as the picker shows them, e.g. "6.2 Sol Instant": a model (radio) and a power level (slider).
+const modelTokens = label => String(label || '').toLowerCase().replace(/\bgpt-/g, ' ').split(/[\s,]+/).filter(Boolean);
+const modelLabelMatches = (current, wanted) => {
+  const have = new Set(modelTokens(current)), want = modelTokens(wanted);
+  return want.length > 0 && want.every(token => have.has(token));
+};
+const modelRadioFor = (radios, wanted) => {
+  const want = new Set(modelTokens(wanted));
+  const fits = radios.filter(r => r.visible && modelTokens(r.text).length && modelTokens(r.text).every(t => want.has(t)));
+  return fits.sort((a, b) => modelTokens(b.text).length - modelTokens(a.text).length)[0] ?? null;
+};
+const modelEffort = (wanted, radioText) => {
+  const used = new Set(modelTokens(radioText));
+  return modelTokens(wanted).filter(t => !used.has(t)).join(' ') || null;
+};
 const baselineBlocker = (available, empty, clean, unsettled) =>
   !available ? 'editor_unavailable' : !empty ? 'draft_present' :
   !clean ? 'attachments_pending' : unsettled ? 'attempt_pending' : null;
@@ -188,25 +197,39 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
     if (/\bChat\b|Чат/i.test(value)) return 'chat';
     return null;
   };
-  const modelPicker = () => [...document.querySelectorAll('[data-selected-reasoning-effort],button[data-testid*="model-switcher"]')].find(visible) ?? null;
-  const pickerState = button => button && {effort: button.getAttribute('data-selected-reasoning-effort'), text: button.innerText || button.getAttribute('aria-label') || ''};
-  const menuItems = () => [...document.querySelectorAll('[role="menuitem"],[role="menuitemradio"],[role="option"],[data-testid^="model-switcher-"]')]
-    .map(element => ({element, visible: visible(element), text: (element.innerText || element.getAttribute('aria-label') || '').trim()}));
-  // Best effort: a missing or unfamiliar picker never blocks the send.
-  const ensureInstantModel = async () => {
+  const modelPicker = () => [...document.querySelectorAll('button[data-selected-reasoning-effort]')].find(visible) ?? null;
+  const modelMenu = () => [...document.querySelectorAll('[role="menu"]')].find(menu => menu.querySelector('[data-model-picker-view],[data-reasoning-slider]')) ?? null;
+  const menuHeading = menu => (menu.querySelector('[data-model-picker-view]')?.innerText || '').split('\n').slice(0, 2).join(' ');
+  const sliderLevel = slider => (slider.getAttribute('aria-describedby') || '').split(' ')
+    .map(id => document.getElementById(id)?.innerText || '').join(' ').split(',')[0].trim();
+  const press = (element, key) => { element.focus?.(); element.dispatchEvent(new KeyboardEvent('keydown', {key, bubbles: true, cancelable: true})); };
+  // Best effort, fail open: an unknown picker, model or level never blocks the send.
+  const ensureModel = async wanted => {
+    if (!wanted) return true;
     const picker = modelPicker();
-    if (instantModelDecision(pickerState(picker)) === 'proceed') return true;
+    if (!picker) { globalThis.console?.warn?.('agent-herder: ChatGPT model picker not found; sending with the current model'); return false; }
+    if (modelLabelMatches(picker.innerText, wanted)) return true;
+    let ok = false;
     try {
-      picker.click(); await pause(150);
-      let option = instantOption(menuItems());
-      const family = option ? null : instantFamily(menuItems());
-      if (family) { family.element.click(); await pause(150); option = instantOption(menuItems()); }
-      if (option) { option.element.click(); await pause(150); }
-      if (document.querySelector('[role="menu"]')) document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
-      await pause(50);
+      if (!modelMenu()) { picker.click(); await pause(300); }
+      const menu = modelMenu();
+      if (menu && !modelLabelMatches(menuHeading(menu), wanted)) {
+        const radios = [...menu.querySelectorAll('[role="menuitemradio"]')].map(element => ({element, visible: visible(element), text: (element.innerText || '').trim()}));
+        const radio = modelRadioFor(radios, wanted);
+        if (radio && radio.element.getAttribute('aria-checked') !== 'true') { radio.element.click(); await pause(300); }
+        const level = modelEffort(wanted, radio?.text ?? '');
+        const slider = modelMenu()?.querySelector('[data-reasoning-slider]');
+        if (level && slider && !modelLabelMatches(sliderLevel(slider), level)) {
+          for (let i = 0; i < 8; i++) { press(slider, 'ArrowLeft'); await pause(120); }
+          for (let i = 0; i < 8 && !modelLabelMatches(sliderLevel(slider), level); i++) { press(slider, 'ArrowRight'); await pause(120); }
+        }
+      }
+      ok = Boolean(modelMenu() && modelLabelMatches(menuHeading(modelMenu()), wanted));
     } catch {}
-    const ok = isInstant(pickerState(modelPicker()) || {});
-    if (!ok) globalThis.console?.warn?.('agent-herder: ChatGPT Instant model not selected; sending with the current model');
+    const open = modelMenu();
+    if (open) { press(open, 'Escape'); await pause(200); }
+    ok = ok || modelLabelMatches(modelPicker()?.innerText, wanted);
+    if (!ok) globalThis.console?.warn?.(`agent-herder: ChatGPT model "${wanted}" not selected; sending with the current model`);
     return ok;
   };
   // The optimistic /c/local-chatgpt:<uuid> route is not a real chat yet.
@@ -321,7 +344,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
       editor && clean(form), editor && unsettled(target, editor));
     if (blocker) fail('preflight', blocker);
     if (!await ensureChatMode(target === null)) fail('preflight', 'mode_unavailable');
-    await ensureInstantModel();
+    await ensureModel(request.model);
     if (recovery && !await recoveryMatches()) fail('preflight', 'recovery_changed');
     const users = id === null ? [] : await userTail(id);
     const before = id === null ? await firstInventory(inventory) : null;
@@ -621,5 +644,5 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
   } finally {
     if (witness.confirmed || witness.interrupted) witness.navigation?.abort();
   }
-}, {draft, allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendBound, firstSendReceiptFresh, insertCommand, pressedMode, chatToggle, chatModeDecision, isInstant, instantModelDecision, instantOption, instantFamily});
+}, {draft, allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendBound, firstSendReceiptFresh, insertCommand, pressedMode, chatToggle, chatModeDecision, modelLabelMatches, modelRadioFor, modelEffort});
 })();

@@ -51,7 +51,7 @@ async fn cold_send_uses_bound_conversation_without_home_or_new_tab() {
     let browser = Arc::new(Conversation(AtomicUsize::new(0), format!("chatgpt:{route}")));
     config.bezbrowser = Some(browser.clone());
     let mut labelled = Sessions::for_request(&config, REMOTE, true).await.unwrap();
-    assert_eq!(labelled.send(&config, REMOTE, "by-route", "hello", &[], None).await.unwrap(), "receipt");
+    assert_eq!(labelled.send(&config, REMOTE, "by-route", "hello", &[], None, None).await.unwrap(), "receipt");
     labelled.close().await;
     let store = Sessions::store(&config);
     let draft = store.create("fixture").unwrap();
@@ -59,7 +59,7 @@ async fn cold_send_uses_bound_conversation_without_home_or_new_tab() {
     store.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-404").unwrap();
     let id = config.provider.public_draft(&draft);
     let mut sessions = Sessions::for_request(&config, &id, true).await.unwrap();
-    assert_eq!(sessions.send(&config, &id, "followup", "hello", &[], None).await.unwrap(), "receipt");
+    assert_eq!(sessions.send(&config, &id, "followup", "hello", &[], None, None).await.unwrap(), "receipt");
     sessions.close().await;
     assert!(Sessions::for_request(&config, "another", true).await.is_err());
     assert_eq!(browser.0.load(Ordering::SeqCst), 2);
@@ -255,7 +255,7 @@ async fn cold_create_and_first_send_use_one_tab_and_list_preserves_local_drafts(
     assert!(sessions.anchor_slot.matches(&draft.id));
     assert_eq!(browser.0.load(Ordering::SeqCst), 1);
     assert_eq!(sessions.list(&config, 10).await.unwrap().as_array().unwrap().len(), 1);
-    let _ = sessions.send(&config, &config.provider.public_draft(&draft), "input", "hello", &[], None).await;
+    let _ = sessions.send(&config, &config.provider.public_draft(&draft), "input", "hello", &[], None, None).await;
     assert_eq!(browser.0.load(Ordering::SeqCst), 1);
     sessions.create(&config, "second").await.unwrap();
     assert_eq!(browser.0.load(Ordering::SeqCst), 2);
@@ -294,7 +294,7 @@ async fn restart_recovers_only_the_reserved_blank_without_creating() {
     let mut resumed = Sessions::for_request(&config, &draft.id, true).await.unwrap();
     assert!(resumed.anchor_slot.matches(&draft.id));
     assert_eq!(resumed.anchor.target(), "bezbrowser-tab-1");
-    let _ = resumed.send(&config, &draft.id, "input", "fixture", &[], None).await;
+    let _ = resumed.send(&config, &draft.id, "input", "fixture", &[], None, None).await;
     assert_eq!(browser.2.load(Ordering::SeqCst), 1);
     resumed.close().await;
     assert!(Sessions::for_request(&config, &draft.id, true).await.is_err(), "dirty form must not be reclaimed even if its marker survived");
@@ -309,6 +309,6 @@ async fn send_without_a_reserved_tab_never_creates() {
     let mut sessions = Sessions::open(&config).await.unwrap();
     let draft = sessions.drafts.create("fixture").unwrap();
     let id = config.provider.public_draft(&draft);
-    let _ = sessions.send(&config, &id, "input", "hello", &[], None).await;
+    let _ = sessions.send(&config, &id, "input", "hello", &[], None, None).await;
     assert_eq!(browser.0.load(Ordering::SeqCst), 1, "only the explicit anchor setup creates");
 }
