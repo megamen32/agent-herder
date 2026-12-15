@@ -61,40 +61,69 @@ fn scope(session: &str) -> String {
     json!(["cloud-completion", session]).to_string()
 }
 
-/// A claude.ai parent enrolled this session for its callback.
-pub(super) fn cloud_enrolled(c: &Connection, session: &str) -> Result<bool, &'static str> {
-    c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM settings WHERE scope=?1)",
-        [scope(session)],
-        |r| r.get(0),
-    )
-    .map_err(|_| "store_unavailable")
+/// The ids a delivered input is known by: its native receipt id, as delivery
+/// enrolls it, and the native message id it names, as a manual registration
+/// does. `alias` maps the first to the second.
+pub(super) fn input_ids(
+    c: &Connection,
+    intent: &str,
+    alias: &dyn Fn(&str) -> Option<String>,
+) -> Result<Vec<String>, &'static str> {
+    let native: Option<String> = c
+        .query_row(
+            "SELECT json_extract(native_receipt,'$.native_id') FROM intents
+             WHERE intent_id=?1 AND json_valid(native_receipt)",
+            [intent],
+            |r| r.get(0),
+        )
+        .optional()
+        .map(Option::flatten)
+        .map_err(|_| "store_unavailable")?;
+    Ok(ids(native, alias))
 }
 
-/// The native receipt id of a delivered input: the key its enrollment is stored under.
-fn native_id(c: &Connection, intent: &str) -> Result<Option<String>, &'static str> {
-    c.query_row(
-        "SELECT json_extract(native_receipt,'$.native_id') FROM intents
-         WHERE intent_id=?1 AND json_valid(native_receipt)",
-        [intent],
-        |r| r.get(0),
-    )
-    .optional()
-    .map(Option::flatten)
-    .map_err(|_| "store_unavailable")
+/// Pure part of `input_ids`: the receipt id, then its distinct message id.
+pub(super) fn ids(native: Option<String>, alias: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut ids: Vec<String> = native.into_iter().collect();
+    if let Some(message) = ids.first().and_then(|id| alias(id))
+        && !ids.contains(&message)
+    {
+        ids.push(message);
+    }
+    ids
+}
+
+/// The enrollment key of the first id a claude.ai parent enrolled for.
+fn enrolled_key(c: &Connection, session: &str, ids: &[String]) -> Result<Option<String>, &'static str> {
+    for id in ids {
+        let found: bool = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM settings WHERE scope=?1 AND setting_key=?2)",
+                rusqlite::params![scope(session), id],
+                |r| r.get(0),
+            )
+            .map_err(|_| "store_unavailable")?;
+        if found {
+            return Ok(Some(id.clone()));
+        }
+    }
+    Ok(None)
 }
 
 /// A claude.ai parent waits for the answer to this very input.
-pub(super) fn enrolled_for(c: &Connection, session: &str, intent: &str) -> Result<bool, &'static str> {
-    let Some(id) = native_id(c, intent)? else {
-        return Ok(false);
-    };
-    c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM settings WHERE scope=?1 AND setting_key=?2)",
-        rusqlite::params![scope(session), id],
-        |r| r.get(0),
-    )
-    .map_err(|_| "store_unavailable")
+pub(super) fn enrolled_for(c: &Connection, session: &str, ids: &[String]) -> Result<bool, &'static str> {
+    enrolled_key(c, session, ids).map(|key| key.is_some())
+}
+
+/// The stored state of the parent callback for this input's turn, if any.
+pub(super) fn parent_state(c: &Connection, session: &str, ids: &[String]) -> Option<String> {
+    ids.iter().find_map(|id| {
+        crate::application::completion::outbox_status(
+            c,
+            &crate::application::completion::outbox_key(session, id),
+        )
+        .and_then(|status| status["state"].as_str().map(str::to_owned))
+    })
 }
 
 /// The enrollment that now waits for the continuation's own turn. Only a
@@ -109,17 +138,17 @@ pub(super) fn carried(enrolled: CloudCompletion, turn_id: &str) -> Option<CloudC
 }
 
 /// The answer a claude.ai parent waits for now follows the continuation. The
-/// input it enrolled for, `from`, is followed by «продолжай» and can no longer
+/// input it enrolled for, known by the ids `from`, is followed by «продолжай» and can no longer
 /// finish, so that one enrollment moves to the continuation. Enrollments for
 /// other inputs, of the same chat or another, stay where they are.
 pub(super) fn carry_enrollments(
     c: &Connection,
     session: &str,
-    from: &str,
+    from: &[String],
     turn_id: &str,
     now: u64,
 ) -> Result<(), &'static str> {
-    let Some(from) = native_id(c, from)? else {
+    let Some(from) = enrolled_key(c, session, from)? else {
         return Ok(());
     };
     let scope = scope(session);
@@ -186,6 +215,16 @@ mod tests {
             turn_id: turn.into(),
             name: Some(turn.into()),
         }
+    }
+
+    #[test]
+    fn ids_add_a_distinct_message_id() {
+        let alias = |id: &str| (id == "receipt").then(|| "message".to_string());
+        assert_eq!(ids(Some("receipt".into()), &alias), ["receipt", "message"]);
+        assert_eq!(ids(Some("other".into()), &alias), ["other"]);
+        let same = |id: &str| Some(id.to_string());
+        assert_eq!(ids(Some("x".into()), &same), ["x"]);
+        assert!(ids(None, &alias).is_empty());
     }
 
     #[test]

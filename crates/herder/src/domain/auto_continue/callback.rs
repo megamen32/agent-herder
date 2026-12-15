@@ -32,6 +32,31 @@ pub fn note(reason: Ask) -> &'static str {
     }
 }
 
+/// How long a parent may take to take a question over before a person is asked.
+pub const PARENT_WAIT_SECS: u64 = 15 * 60;
+
+/// A parent was left to answer, but its callback failed or never appeared:
+/// fail open and ask a person. `state` is the stored callback state, if any.
+pub fn parent_missed(state: Option<&str>, waited_secs: u64) -> bool {
+    match state {
+        Some("failed") => true,
+        Some(_) => false,
+        None => waited_secs >= PARENT_WAIT_SECS,
+    }
+}
+
+/// The question for a person when the parent did not get it; whole characters only.
+pub fn escalation(note: &str, answer: &str) -> String {
+    let mut end = answer.len().min(3000);
+    while !answer.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{note} Родителю сообщить не удалось. Последнее сообщение:\n{}",
+        &answer[..end]
+    )
+}
+
 /// What the parent notifier knows about a child at scan time.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Gate {
@@ -102,6 +127,27 @@ mod tests {
         ] {
             assert_eq!(holds(&g, completed, held), expected, "{g:?} {completed} {held}");
         }
+    }
+
+    #[test]
+    fn parent_missed_table() {
+        for (state, waited, expected) in [
+            (Some("failed"), 0, true),
+            (Some("acked"), PARENT_WAIT_SECS * 2, false),
+            (Some("queued"), PARENT_WAIT_SECS * 2, false),
+            (Some("retrying"), PARENT_WAIT_SECS * 2, false),
+            (None, PARENT_WAIT_SECS - 1, false),
+            (None, PARENT_WAIT_SECS, true),
+        ] {
+            assert_eq!(parent_missed(state, waited), expected, "{state:?} {waited}");
+        }
+    }
+
+    #[test]
+    fn escalation_keeps_whole_characters() {
+        let text = escalation("N.", &"я".repeat(2000));
+        assert!(text.starts_with("N. Родителю сообщить не удалось."));
+        assert_eq!(text.split('\n').nth(1).unwrap().chars().count(), 1500);
     }
 
     #[test]

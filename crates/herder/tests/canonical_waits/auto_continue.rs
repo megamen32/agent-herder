@@ -319,6 +319,17 @@ async fn run(case: Case) {
     if matches!(case, Case::Question | Case::CloudQuestion) {
         assert_eq!(auto()["settled"], latest());
         assert!(auto()["note"].as_str().unwrap().contains("вопрос"), "{}", auto());
+        // The parent's callback never appears: after the wait a person is asked once.
+        due();
+        tick().tick(&identity()).await;
+        assert!(requests().is_empty(), "the parent still has time");
+        o.store.change("UPDATE settings SET value_json=json_set(value_json,'$.auto.settled_at',0,'$.due',0) WHERE setting_key='session-auto' AND scope LIKE '%\"stall\"%'");
+        tick().tick(&identity()).await;
+        assert_eq!(requests().len(), 1, "{case:?}");
+        assert!(requests()[0].contains("Родителю сообщить не удалось"), "{}", requests()[0]);
+        due();
+        tick().tick(&identity()).await;
+        assert_eq!(requests().len(), 1);
     }
     if continuations == 1 {
         assert_ne!(auto()["settled"], latest(), "a continued answer is not final");
@@ -404,7 +415,7 @@ async fn run(case: Case) {
             // The stored digest is the digest of the known answer, computed once for "шаг один".
             assert_eq!(
                 auto,
-                serde_json::json!({"continued": 2, "stalled": 1, "answer": "265c8a947c3ed925b187d0e20663d495a57f7c5121d95f32e2a4f38459d81e71", "asked": false, "fresh": true, "attempts": 1, "waits": 0, "order": auto["order"], "settled": null, "note": null})
+                serde_json::json!({"continued": 2, "stalled": 1, "answer": "265c8a947c3ed925b187d0e20663d495a57f7c5121d95f32e2a4f38459d81e71", "asked": false, "fresh": true, "attempts": 1, "waits": 0, "order": auto["order"], "settled": null, "note": null, "settled_at": 0})
             );
         }
         // A new answer each time is progress: the fourth still continues and nobody is asked.

@@ -74,7 +74,15 @@ fn creator_hears(record: &AttributionRecord) -> bool {
 impl Watchdog {
     /// A single-turn adapter only, and by default only a session with a parent
     /// to notify. Returns whether it continues and whether that parent hears it.
-    pub(super) fn enabled(&self, harness: &str, c: &rusqlite::Connection, session: &str) -> Result<Audience> {
+    /// `input` is the latest input and its ids; a claude.ai chat enables only
+    /// the input it enrolled for and the continuations that follow it.
+    pub(super) fn enabled(
+        &self,
+        harness: &str,
+        c: &rusqlite::Connection,
+        session: &str,
+        input: Option<(&Input, &[String])>,
+    ) -> Result<Audience> {
         use crate::adapters::ahap_dispatch::manifest;
         if !manifest::caps(harness).single_turn {
             return Ok(Audience::default());
@@ -88,15 +96,24 @@ impl Watchdog {
             .optional()
             .map_err(|_| "store_unavailable")?;
         let record = raw.as_deref().and_then(|raw| serde_json::from_str::<AttributionRecord>(raw).ok());
-        let parent = record.as_ref().is_some_and(notify_parent)
-            || super::callback::cloud_enrolled(c, session)?;
+        let creator = record.as_ref().is_some_and(creator_hears);
+        let enrolled = match input {
+            Some((_, ids)) => super::callback::enrolled_for(c, session, ids)?,
+            None => false,
+        };
+        // Our own continuation carries on a chain that was enabled before it.
+        let ours = input.is_some_and(|(input, _)| input.1.starts_with(KEY));
+        let parent = record.as_ref().is_some_and(notify_parent) || enrolled || ours;
         let enabled = policy::enabled(self.auto.mode, Some(parent));
-        Ok(Audience { enabled, creator: enabled && record.as_ref().is_some_and(creator_hears) })
+        Ok(Audience {
+            enabled,
+            creator: enabled && creator,
+        })
     }
 }
 
-/// Whether a session continues on its own, and whether its creator hears
-/// every final answer. A claude.ai chat hears only the inputs it enrolled for.
+/// Whether a session continues on its own, and whether its creator hears every
+/// final answer. A claude.ai chat hears only the inputs it enrolled for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Audience {
     pub enabled: bool,
@@ -122,6 +139,7 @@ pub(super) fn reconcile(
     address: &SessionAddress,
     input: &Input,
     s: &mut State,
+    alias: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Reconciled> {
     use policy::Pending::*;
     use Reconciled::*;
@@ -163,7 +181,7 @@ pub(super) fn reconcile(
             super::callback::carry_enrollments(
                 writer.connection(),
                 &turn.session,
-                &s.input,
+                &super::callback::input_ids(writer.connection(), &s.input, alias)?,
                 receipt.as_deref().unwrap_or_default(),
                 turn.now,
             )?;
@@ -363,9 +381,26 @@ pub(super) fn admit(
     answer: &str,
     held: bool,
     parent: bool,
+    ids: &[String],
 ) -> Result<Option<String>> {
-    // A settled answer stays final until a newer input arrives.
+    // A settled answer stays final until a newer input arrives. A parent left
+    // to answer that never got it is replaced by a person: fail open.
     if s.auto.settled.as_deref() == Some(intent) && !held {
+        // Reached only with nothing pending, so a person is asked once.
+        if let Some(note) = s.auto.note.clone()
+            && policy::callback::parent_missed(
+                super::callback::parent_state(writer.connection(), &turn.session, ids).as_deref(),
+                turn.now.saturating_sub(s.auto.settled_at),
+            )
+        {
+            let key = format!(
+                "{KEY}{}",
+                hex(&Sha256::digest(json!([turn.scope, turn.session, intent, "parent"]).to_string()))
+            );
+            ask(questions, &turn.human, &key, &policy::callback::escalation(&note, answer))?;
+            s.auto.asked = true;
+            s.pending = Some(key);
+        }
         s.due = turn.now.saturating_add(policy::delay(true, false, turn.interval));
         save(writer, &turn.scope, &turn.session, s, turn.now)?;
         return Ok(None);
@@ -395,6 +430,7 @@ pub(super) fn admit(
     // The parent hears a final answer once; an answer it is asked about tells it why.
     if policy::callback::settles(plan, fresh) {
         s.auto.settled = Some(intent.to_owned());
+        s.auto.settled_at = turn.now;
         s.auto.note = match plan {
             Plan::Ask(reason) if parent => Some(policy::callback::note(reason).to_owned()),
             _ => None,

@@ -102,6 +102,8 @@ pub struct History {
     pub settled: Option<String>,
     /// Why a final answer still needs its parent, carried into the parent's callback.
     pub note: Option<String>,
+    /// When the input was settled, in seconds.
+    pub settled_at: u64,
 }
 
 static DONE: LazyLock<Regex> = LazyLock::new(|| {

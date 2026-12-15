@@ -274,7 +274,19 @@ impl WaitAutomationApplication {
         let input = {
             let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
             self.source.validate_locked(&proof, &writer)?;
-            let audience = w.enabled(self.source.harness(), writer.connection(), &session.0)?;
+            let latest =
+                latest_input(writer.connection(), &session.0).map_err(|_| "store_unavailable")?;
+            let alias = |id: &str| w.control.input_message_id(id);
+            let latest_ids = match &latest {
+                Some(input) => callback::input_ids(writer.connection(), &input.0, &alias)?,
+                None => Vec::new(),
+            };
+            let audience = w.enabled(
+                self.source.harness(),
+                writer.connection(),
+                &session.0,
+                latest.as_ref().map(|input| (input, latest_ids.as_slice())),
+            )?;
             (enabled, creator) = (audience.enabled, audience.creator);
             if questions.has_outstanding(&human)?
                 || !Self::blocking_rules_locked(
@@ -289,9 +301,7 @@ impl WaitAutomationApplication {
                 s.due = now.saturating_add(delay(enabled, false, interval));
                 return save(&writer, &s);
             }
-            let Some(input) =
-                latest_input(writer.connection(), &session.0).map_err(|_| "store_unavailable")?
-            else {
+            let Some(input) = latest else {
                 return Ok(());
             };
             if input.2 != principal {
@@ -313,7 +323,7 @@ impl WaitAutomationApplication {
                 && key.starts_with(auto_continue::KEY)
             {
                 let pending = key.to_string();
-                match auto_continue::reconcile(&turn, &questions, &writer, principal, &address, &input, &mut s)? {
+                match auto_continue::reconcile(&turn, &questions, &writer, principal, &address, &input, &mut s, &alias)? {
                     auto_continue::Reconciled::Proceed => {}
                     // A retry is a new send, so a mode switched off holds it.
                     // A retry is a new send: a mode switched off holds it without counting a failure.
@@ -453,6 +463,7 @@ impl WaitAutomationApplication {
                 None
             };
             // A finished turn that did not report completion continues at once.
+            let ids = callback::input_ids(writer.connection(), &input.0, &|id: &str| w.control.input_message_id(id))?;
             let continuation = if retry.is_none() && value["status"] == "idle" && enabled && s.pending.is_none() {
                 match auto_continue::admit(
                     &turn,
@@ -463,7 +474,8 @@ impl WaitAutomationApplication {
                     value["assistant"].as_str().unwrap_or_default(),
                     held,
                     // A parent hears this answer: the creator, or a chat enrolled for this input.
-                    creator || callback::enrolled_for(writer.connection(), &session.0, &input.0)?,
+                    creator || callback::enrolled_for(writer.connection(), &session.0, &ids)?,
+                    &ids,
                 )? {
                     Some(key) => Some(key),
                     None => return Ok(()),
