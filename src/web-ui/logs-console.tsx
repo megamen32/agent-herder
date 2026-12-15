@@ -163,16 +163,17 @@ export function messageTemplate(parsed: ParsedMessage): string {
 
 export function toEvent(row: LogRow, index: number): LogEvent {
   const parsed = parseMessage(row.message);
+  const component = parsed.component || normalizeComponent(row.target === row.unit ? "" : row.target) || "herder";
   return {
     id: row.cursor ?? `${row.time}#${index}#${row.message.length}`,
     time: row.time,
     lastTime: row.last_time || row.time,
     level: inferLevel(row, parsed, row.message),
-    component: parsed.component || normalizeComponent(row.target === row.unit ? "" : row.target) || "herder",
+    component,
     text: parsed.text,
     fields: parsed.fields,
     sessions: sessionRefs(parsed, row.message),
-    template: messageTemplate(parsed),
+    template: messageTemplate({ ...parsed, component }),
     count: Math.max(1, row.count || 1),
     raw: row.message,
     pid: row.pid,
@@ -196,7 +197,7 @@ export function mergeEvents(previous: LogEvent[], incoming: LogEvent[], cap: num
   if (incoming.length === 0) return previous;
   const last = previous[previous.length - 1];
   const [first, ...rest] = incoming;
-  const merged = last && last.raw === first.raw && last.level === first.level
+  const merged = last && last.raw === first.raw && last.level === first.level && last.component === first.component
     ? [...previous.slice(0, -1), { ...last, count: last.count + first.count, lastTime: first.lastTime, id: first.id }, ...rest]
     : [...previous, ...incoming];
   return merged.length > cap ? merged.slice(merged.length - cap) : merged;
@@ -367,9 +368,13 @@ export function LogsConsole(): React.ReactElement {
   const bodyRef = React.useRef<HTMLDivElement | null>(null);
   const stickRef = React.useRef(true);
   const busyRef = React.useRef(false);
+  // Bumped on every reset: answers to older requests are dropped.
+  const generationRef = React.useRef(0);
 
   const fetchLogs = React.useCallback(async (reset: boolean) => {
-    if (busyRef.current) return;
+    if (busyRef.current && !reset) return;
+    const generation = reset ? ++generationRef.current : generationRef.current;
+    const current = () => generation === generationRef.current;
     busyRef.current = true;
     setLoading(true);
     try {
@@ -380,6 +385,7 @@ export function LogsConsole(): React.ReactElement {
       const data = (await res.json().catch(() => undefined)) as LogsResponse | undefined;
       if (!res.ok || !data) throw new Error(`HTTP ${res.status}`);
       if (data.error) throw new Error(data.error);
+      if (!current()) return;
       const incoming = responseRows(data).map(toEvent);
       // Servers without cursors resend the whole window: replace instead of append.
       const incremental = Boolean(after) && typeof data.cursor === "string";
@@ -388,10 +394,12 @@ export function LogsConsole(): React.ReactElement {
       setAt(data.at);
       setError("");
     } catch (cause) {
-      setError(cause instanceof Error ? `Логи недоступны: ${cause.message}` : "Логи недоступны.");
+      if (current()) setError(cause instanceof Error ? `Логи недоступны: ${cause.message}` : "Логи недоступны.");
     } finally {
-      busyRef.current = false;
-      setLoading(false);
+      if (current()) {
+        busyRef.current = false;
+        setLoading(false);
+      }
     }
   }, [lineCount, since]);
 
@@ -412,7 +420,7 @@ export function LogsConsole(): React.ReactElement {
 
   const filtered = React.useMemo(() => filterEvents(events, filter), [events, filter]);
   const facets = React.useMemo(() => logFacets(events, filter), [events, filter]);
-  const patterns = React.useMemo(() => (view === "summary" ? summarizePatterns(events.filter((e) => filter.levels.has(e.level)), filter.muted) : []), [events, filter.levels, filter.muted, view]);
+  const patterns = React.useMemo(() => (view === "summary" ? summarizePatterns(events.filter((e) => matchesFilter(e, { ...filter, template: "", muted: new Set() })), filter.muted) : []), [events, filter, view]);
   const { visible, hidden } = tailWindow(filtered, limit);
   const mutedCount = React.useMemo(() => events.filter((e) => filter.muted.has(e.template)).length, [events, filter.muted]);
 

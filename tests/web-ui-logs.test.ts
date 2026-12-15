@@ -89,6 +89,13 @@ describe("events", () => {
     expect(event).toMatchObject({ id: "s=1", component: "herder", count: 1, level: "info", raw: "just text" });
     expect(toEvent(row("x"), 2).id).toBe(`${base.time}#2#1`);
   });
+  it("keeps the source component in the template and in poll merging", () => {
+    const a = toEvent(row("worker started", { target: "alpha" }), 0);
+    const b = toEvent(row("worker started", { target: "beta" }), 1);
+    expect([a.component, b.component]).toEqual(["alpha", "beta"]);
+    expect(a.template).not.toBe(b.template);
+    expect(mergeEvents([a], [b], 10)).toHaveLength(2);
+  });
   it("accepts structured rows, legacy lines and nothing", () => {
     expect(responseRows({ rows: [], lines: ["x"] })).toEqual([]);
     expect(responseRows({})).toEqual([]);
