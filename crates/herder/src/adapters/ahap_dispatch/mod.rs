@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub mod connection;
+pub(crate) mod manifest;
 mod decode;
 pub mod stdio;
 
@@ -77,7 +78,8 @@ impl<'a> Profile<'a> {
     }
 
     pub(crate) fn initialize_result(&self) -> Value {
-        let mut caps = json!({"methods":self.methods.iter().map(|m| m.name).collect::<Vec<_>>()});
+        let mut caps = manifest::declarations(self.harness);
+        caps["methods"] = json!(self.methods.iter().map(|m| m.name).collect::<Vec<_>>());
         for name in self.launcher_caps {
             caps[*name] = json!(true);
         }

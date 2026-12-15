@@ -1,5 +1,19 @@
 use serde_json::Value;
 
+#[test]
+fn capabilities_are_opt_in_even_for_familiar_names() {
+    for (name, block, expected) in [
+        ("codex", serde_json::json!({}), false),
+        ("other", serde_json::json!({"turnReceipt":"true"}), false),
+        ("other", serde_json::json!({"turnReceipt":true}), true),
+    ] {
+        let caps =
+            HarnessCaps::from_init(&serde_json::json!({"harness":name,"capabilities":block}))
+                .unwrap();
+        assert_eq!(caps.turn_receipt, expected);
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct HarnessCaps {
     pub harness: String,
@@ -23,6 +37,17 @@ pub struct HarnessCaps {
     pub cold_capacity_recovery: bool,
     pub cold_interrupted_recovery: bool,
     pub cold_busy_queue: bool,
+    pub turn_receipt: bool,
+    pub scan_workspaces: bool,
+    pub exclusive_writer: bool,
+    pub native_workflow_turns: bool,
+    pub model_at_create: bool,
+    pub notice_hold: bool,
+    pub send_diagnostics: bool,
+    pub preclick_diagnostics: bool,
+    pub callback_alias: Option<String>,
+    pub cloud_parent_host: Option<String>,
+    pub quota_provider: Option<String>,
 }
 
 impl HarnessCaps {
@@ -34,6 +59,13 @@ impl HarnessCaps {
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .ok_or("AHAP harness required")?;
+        let flag = |key: &str| caps.get(key) == Some(&Value::Bool(true));
+        let text = |key: &str| {
+            caps.get(key)?
+                .as_str()
+                .filter(|v| !v.trim().is_empty())
+                .map(str::to_owned)
+        };
         Ok(Self {
             harness: harness.into(),
             stop_hook_ingress: caps
@@ -41,7 +73,6 @@ impl HarnessCaps {
                 .and_then(|v| v["ingressId"].as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned),
-            single_turn: caps.get("singleTurn") == Some(&Value::Bool(true)),
             quick_snapshot: caps.get("quickSnapshot") == Some(&Value::Bool(true)),
             quick_snapshot_or_native: caps.get("quickSnapshotOrNative") == Some(&Value::Bool(true)),
             quick_no_list: caps.get("quickNoList") == Some(&Value::Bool(true)),
@@ -61,8 +92,69 @@ impl HarnessCaps {
             cold_interrupted_recovery: caps.get("coldInterruptedRecovery")
                 == Some(&Value::Bool(true)),
             cold_busy_queue: caps.get("coldBusyQueue") == Some(&Value::Bool(true)),
+            single_turn: flag("singleTurn"),
+            turn_receipt: flag("turnReceipt"),
+            scan_workspaces: flag("scanWorkspaces"),
+            exclusive_writer: flag("exclusiveWriter"),
+            native_workflow_turns: flag("nativeWorkflowTurns"),
+            model_at_create: flag("modelAtCreate"),
+            notice_hold: flag("noticeHold"),
+            send_diagnostics: flag("sendDiagnostics"),
+            preclick_diagnostics: flag("preclickDiagnostics"),
+            callback_alias: text("callbackAlias"),
+            cloud_parent_host: text("cloudParentHost"),
+            quota_provider: text("quotaProvider"),
         })
     }
+}
+
+/// A local create-model binding owns dispatch even when the caller supplied an override.
+pub(crate) fn workflow_target<'a>(
+    local: Option<(&'a str, &HarnessCaps)>,
+    requested: Option<&'a str>,
+) -> (Option<&'a str>, bool) {
+    match local {
+        Some((id, caps)) if caps.model_at_create => (Some(id), true),
+        _ => (requested, false),
+    }
+}
+
+pub(crate) fn leader_model(caps: &HarnessCaps, requested: Option<&str>) -> Option<String> {
+    requested
+        .filter(|_| !caps.model_at_create)
+        .map(str::to_owned)
+}
+
+#[test]
+fn workflow_binding_and_leader_model() {
+    let standard = HarnessCaps::default();
+    let bound = HarnessCaps {
+        model_at_create: true,
+        ..Default::default()
+    };
+    for (local, requested, expected) in [
+        (
+            Some(("bound", &bound)),
+            Some("override"),
+            (Some("bound"), true),
+        ),
+        (Some(("default", &standard)), None, (None, false)),
+        (
+            Some(("custom", &standard)),
+            Some("override"),
+            (Some("override"), false),
+        ),
+        (None, Some("remote"), (Some("remote"), false)),
+        (None, None, (None, false)),
+    ] {
+        assert_eq!(workflow_target(local, requested), expected);
+    }
+    assert_eq!(
+        leader_model(&standard, Some("model")).as_deref(),
+        Some("model")
+    );
+    assert_eq!(leader_model(&bound, Some("model")), None);
+    assert_eq!(leader_model(&standard, None), None);
 }
 
 /// A personal override has no explicit selector, but still needs a stop hook.

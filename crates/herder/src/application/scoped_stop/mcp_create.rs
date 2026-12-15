@@ -69,9 +69,9 @@ fn valid_owner_model(model: &str) -> bool {
 }
 fn first_message_settings(
     settings: Option<crate::domain::turn_settings::TurnSettings>,
-    opencode_owner: bool,
+    model_at_create: bool,
 ) -> Option<crate::domain::turn_settings::TurnSettings> {
-    if !opencode_owner {
+    if !model_at_create {
         return settings;
     }
     settings.and_then(|mut settings| {
@@ -85,11 +85,11 @@ impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
         self
     }
     pub fn with_codex_owner(mut self, principal: String, restrict_cwd: bool) -> Self {
-        self.owner = Some((principal, restrict_cwd, "codex"));
+        self.owner = Some((principal, restrict_cwd, crate::adapters::ahap_dispatch::manifest::DEFAULT));
         self
     }
     pub fn with_opencode_owner(mut self, principal: String, restrict_cwd: bool) -> Self {
-        self.owner = Some((principal, restrict_cwd, "opencode"));
+        self.owner = Some((principal, restrict_cwd, crate::adapters::ahap_dispatch::manifest::CREATE_MODEL_OWNER));
         self
     }
     pub fn new(
@@ -376,8 +376,8 @@ where
                 output_schema: _,
             } = settings.clone();
             let settings = (settings != Default::default()).then_some(settings);
-            let opencode_owner = matches!(owner, Some((_, _, "opencode")));
-            let delivery_settings = first_message_settings(settings.clone(), opencode_owner);
+            let at_create = owner.is_some_and(|(_, _, id)| crate::adapters::ahap_dispatch::manifest::caps(id).model_at_create);
+            let delivery_settings = first_message_settings(settings.clone(), at_create);
             if model
                 .as_deref()
                 .is_some_and(|s| owner.is_none() || !valid_owner_model(s))
