@@ -146,10 +146,7 @@ impl QuotaSource for PlanSource {
         b.error_class = v["error_class"].as_str().map(str::to_owned);
         b.used_percent = v["used_percent"].as_f64();
         b.reset_at = v["reset_at"].as_i64();
-        if b.state == "reported"
-            && v["limit_reached"] == true
-            && (self.kind != "codex" || v["allowed"] == false)
-        {
+        if crate::adapters::quota_providers::exhausted(self.kind, &v) {
             b.remaining = Some(0);
         }
         if b.state == "reported" && b.remaining.is_none() {
@@ -159,30 +156,7 @@ impl QuotaSource for PlanSource {
     }
 }
 
-pub fn adapter(provider: &str, base_url: Option<&str>) -> &'static str {
-    let host = base_url
-        .and_then(|s| reqwest::Url::parse(s).ok())
-        .and_then(|u| u.host_str().map(str::to_owned))
-        .unwrap_or_default();
-    if host.split('.').any(|p| p == "ocx" || p == "opencodex") {
-        return "ocx";
-    }
-    if host.split('.').any(|p| p == "omniroute") {
-        return "omniroute";
-    }
-    match provider.to_ascii_lowercase().as_str() {
-        "ocx" | "opencodex" => "ocx",
-        "omniroute" => "omniroute",
-        "openai" | "codex"
-            if base_url.is_none() || matches!(host.as_str(), "api.openai.com" | "chatgpt.com") =>
-        {
-            "codex"
-        }
-        "zai" | "glm" | "z-ai" => "glm",
-        "minimax" | "minimax-coding-plan" => "minimax",
-        _ => "unknown",
-    }
-}
+pub use crate::adapters::quota_providers::adapter;
 pub async fn snapshot(
     provider: &str,
     model: &str,

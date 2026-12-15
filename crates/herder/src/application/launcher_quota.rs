@@ -4,6 +4,7 @@
 mod tests;
 use super::launcher_identity::{admission, Admission, SendFacts};
 use super::launcher_models::{candidates, first_attempt, Mode};
+use crate::domain::harness_caps::HarnessCaps;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind<'a> {
@@ -38,6 +39,7 @@ pub struct Read<'a> {
     pub session: &'a str,
     pub cwd: &'a str,
     pub harness: &'a str,
+    pub caps: &'a HarnessCaps,
     pub model: &'a str,
     pub proof: Proof<'a>,
     pub completed: i64,
@@ -79,7 +81,7 @@ fn reread(r: Read, s: &OpenCode) -> bool {
     else {
         return false;
     };
-    r.harness == "opencode"
+    r.caps.quota_operator
         && (s.session, s.cwd, s.model) == (r.session, r.cwd, r.proof.route)
         && r.model == s.model
         && s.outcome == "failed"
@@ -129,7 +131,7 @@ pub struct Record<'a> {
 fn valid(p: Proof, r: Read, now: i64) -> bool {
     if !r.safe
         || p != r.proof
-        || !matches!(r.harness, "opencode" | "codex" | "zcode")
+        || !(r.caps.quota_wait || r.caps.quota_fallback || r.caps.quota_operator)
         || [r.session, r.cwd, r.model, p.turn, p.input, p.route]
             .iter()
             .any(|v| v.trim().is_empty())
@@ -137,15 +139,15 @@ fn valid(p: Proof, r: Read, now: i64) -> bool {
         return false;
     }
     match p.kind {
-        Kind::Quota => r.wait || r.fallback,
-        Kind::Codex429 => r.harness == "codex" && r.wait,
+        Kind::Quota => r.wait && r.caps.quota_wait || r.fallback && r.caps.quota_fallback,
+        Kind::Codex429 => r.caps.quota_retry_429 && r.wait,
         Kind::Provider => {
-            r.harness == "opencode"
+            r.caps.quota_operator
                 && r.fallback
                 && (0..=86_400_000).contains(&now.saturating_sub(r.completed))
         }
         Kind::Cohort { authorization, .. } | Kind::Continuation { authorization, .. } => {
-            r.harness == "opencode"
+            r.caps.quota_operator
                 && (8..=256).contains(&authorization.len())
                 && authorization.as_bytes()[0].is_ascii_alphanumeric()
                 && authorization
@@ -246,7 +248,7 @@ pub fn enroll<'a>(
         &routes[..1]
     };
     let fallback =
-        if r.harness == "codex" || !r.fallback && matches!(mode, Mode::Wait | Mode::Fallback) {
+        if !r.caps.quota_fallback || !r.fallback && matches!(mode, Mode::Wait | Mode::Fallback) {
             &[][..]
         } else {
             configured

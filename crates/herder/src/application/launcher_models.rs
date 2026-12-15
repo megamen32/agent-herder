@@ -1,6 +1,7 @@
 //! Pure launcher decisions on an already resolved project and native catalog snapshot.
 use regex::Regex;
 use std::sync::LazyLock;
+use crate::domain::harness_caps::HarnessCaps;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -71,26 +72,8 @@ pub struct Snapshot<'a> {
     pub resets: &'a [i64],
 }
 
-fn provider(model: &str) -> Option<Provider> {
-    let model = model.to_ascii_lowercase();
-    if model.starts_with("codex/") || model.starts_with("gpt-") {
-        return Some(Provider::Codex);
-    }
-    let route = model
-        .strip_prefix("account:")
-        .or_else(|| model.strip_prefix("omniroute/"))
-        .unwrap_or(&model);
-    match route.split_once('/')?.0 {
-        "glm" | "zai" | "z-ai" | "zai-individual-coding-plan" | "zai-coding-plan" => {
-            Some(Provider::Glm)
-        }
-        "minimax-coding-plan" => Some(Provider::MiniMax),
-        _ => None,
-    }
-}
-
 pub fn probe(model: &str, q: &Snapshot<'_>, now_ms: i64) -> (State, Option<i64>) {
-    if provider(model) != Some(q.provider)
+    if crate::adapters::quota_providers::model_provider(model) != Some(q.provider)
         || q.state == State::Unknown
         || !(-5000..=300_000).contains(&now_ms.saturating_sub(q.checked_ms))
         || q.valid_until.is_some_and(|end| end <= now_ms)
@@ -201,7 +184,7 @@ pub fn route_allows(model: &str, allowed: &[&str], denied: &[&str]) -> bool {
 }
 
 pub struct Resolution<'a> {
-    pub harness: &'a str,
+    pub caps: &'a HarnessCaps,
     pub model: &'a str,
     pub leaves: &'a [(&'a str, &'a str)],
 }
@@ -210,7 +193,7 @@ fn restricted_allowed(model: &str, resolution: &Resolution<'_>) -> bool {
     static CLOSED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(^|[^a-z0-9])(gpt|codex|claude|anthropic)([^a-z]|$)").unwrap()
     });
-    resolution.harness == "opencode"
+    resolution.caps.quota_operator
         && resolution.model == model
         && !resolution.leaves.is_empty()
         && resolution.leaves.iter().all(|(p, m)| {
@@ -238,7 +221,7 @@ pub enum Project<'a> {
 }
 
 pub struct Selection<'a> {
-    pub harness: &'a str,
+    pub caps: &'a HarnessCaps,
     pub original: &'a str,
     pub session_model: &'a str,
     pub catalog: &'a [&'a str],
@@ -262,7 +245,7 @@ pub fn select(s: &Selection<'_>, mode: Mode, model: &str) -> Decision {
     }
     let operator = matches!(mode, Mode::Cohort | Mode::Continuation);
     let unavailable = mode == Mode::ProviderFailure;
-    if (operator || unavailable) && s.harness != "opencode" {
+    if (operator || unavailable) && !s.caps.quota_operator {
         return Hold;
     }
     let prior = model == s.original || model == s.session_model;
@@ -272,10 +255,10 @@ pub fn select(s: &Selection<'_>, mode: Mode, model: &str) -> Decision {
         return Hold;
     }
     let wait = !operator && !unavailable && s.wait_enabled && model == s.original;
-    if s.harness == "codex" {
+    if s.caps.quota_retry_429 && !s.caps.quota_fallback {
         return if wait { Probe } else { Hold };
     }
-    if !matches!(s.harness, "opencode" | "zcode")
+    if !(s.caps.quota_wait || s.caps.quota_fallback)
         || !(wait || (operator || s.fallback_enabled) && s.fallbacks.contains(&model))
     {
         return Hold;
@@ -327,8 +310,10 @@ mod tests {
         assert!(project_models(&[A], Some(&[]), true, &[], &[]).is_empty());
         assert!(!route_allows(A, &["test/*"], &[]));
         use Decision::*;
+        let full = HarnessCaps { quota_wait: true, quota_fallback: true, quota_operator: true, ..Default::default() };
+        let retry = HarnessCaps { quota_wait: true, quota_retry_429: true, ..Default::default() };
         let mut s = Selection {
-            harness: "opencode",
+            caps: &full,
             original: A,
             session_model: A,
             catalog: &[A, B],
@@ -356,7 +341,7 @@ mod tests {
             (&[("glm", "flash")][..], Probe),
         ] {
             let r = Resolution {
-                harness: "opencode",
+                caps: &full,
                 model: A,
                 leaves,
             };
@@ -372,7 +357,7 @@ mod tests {
             assert_eq!(select(&selection, Mode::Continuation, A), expected);
             assert_eq!(select(&selection, Mode::Cohort, B), Hold);
         }
-        s.harness = "codex";
+        s.caps = &retry;
         s.original = "gpt-6.1-sol";
         s.catalog = &["gpt-6.1-sol", B];
         assert_eq!(select(&s, Mode::Wait, s.original), Probe);

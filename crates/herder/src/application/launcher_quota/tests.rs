@@ -2,6 +2,12 @@ use super::*;
 
 const MODEL: &str = "omniroute/a";
 const ALT: &str = "omniroute/b";
+static FULL: std::sync::LazyLock<HarnessCaps> = std::sync::LazyLock::new(|| HarnessCaps {
+    quota_wait: true, quota_fallback: true, quota_operator: true, ..Default::default()
+});
+static RETRY: std::sync::LazyLock<HarnessCaps> = std::sync::LazyLock::new(|| HarnessCaps {
+    quota_wait: true, quota_retry_429: true, ..Default::default()
+});
 
 fn read(kind: Kind<'static>) -> Read<'static> {
     Read {
@@ -9,6 +15,7 @@ fn read(kind: Kind<'static>) -> Read<'static> {
         session: "s",
         cwd: "/p",
         harness: "opencode",
+        caps: &FULL,
         model: MODEL,
         proof: Proof {
             kind,
@@ -22,6 +29,14 @@ fn read(kind: Kind<'static>) -> Read<'static> {
         fallback: true,
         allowed: &[ALT, MODEL],
     }
+}
+
+#[test]
+fn unadvertised_capabilities_do_not_enable_recovery() {
+    let caps = HarnessCaps::default();
+    let mut r = read(Kind::Quota);
+    r.caps = &caps;
+    assert!(!valid(r.proof, r, 0));
 }
 
 #[test]
@@ -65,6 +80,7 @@ fn provider_window_and_exact_lineage() {
 fn codex_cap_survives_successive_native_turns() {
     let mut r = read(Kind::Codex429);
     r.harness = "codex";
+    r.caps = &RETRY;
     r.model = "gpt-6.1-terra";
     r.proof.route = r.model;
     r.allowed = &["gpt-6.1-terra"];
