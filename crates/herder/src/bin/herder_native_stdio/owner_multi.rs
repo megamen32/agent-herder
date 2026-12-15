@@ -1182,10 +1182,7 @@ async fn build_bindings(
     registry.configure(bindings.iter().map(|b| b.source.clone()).collect())?;
     crate::local_owner::configure_callback_delivery(&bindings, message_prefix);
     herder::application::scoped_stop::automation_driver::start(
-        bindings
-            .iter()
-            .flat_map(|binding| [binding.driver_owner(), binding.handoff_owner()])
-            .collect(),
+        bindings.iter().map(BoundOwner::driver_owner).collect(),
     )?;
     Ok(bindings)
 }

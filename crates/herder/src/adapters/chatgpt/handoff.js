@@ -1,9 +1,6 @@
-// A GenUI handoff is a model-authored button that ends an assistant turn. The
-// chat only continues after someone clicks it. Detection is pure over any
-// Document-like root; only the operation at the bottom touches the live page.
-// \b is ASCII-only, so a Cyrillic label needs an explicit Unicode boundary.
-const CONTINUE = /^\s*(?:продолж(?:ить|ай|и)?|continue|resume|keep\s+going)(?![\p{L}\p{N}])/iu;
-const DISMISS = /^(?:cancel|отмена|close|закрыть|back|назад|skip|пропустить|dismiss)$/iu;
+// DOM primitives for a GenUI handoff: the model-authored button that ends a
+// ChatGPT assistant turn. What a button means is decided in Rust; this file
+// only finds buttons and clicks the one Rust named.
 const TURNS = '[data-user-message-bubble],[data-chatgpt-assistant-response],[data-message-author-role]';
 const BUTTONS = 'button[data-d-component="button"]';
 const DIALOGS = '[role="dialog"],[role="alertdialog"],[aria-modal="true"]';
@@ -38,32 +35,31 @@ const messageId = node => {
   return scoped?.getAttribute('data-dil-message-id') || scoped?.getAttribute('data-response-body') ||
     scoped?.getAttribute('data-message-id') || null;
 };
-// The pending handoff button of the last assistant turn, or null. A GenUI
-// button with an unknown label is reported as kind "other" so the owner asks
-// instead of guessing.
-const findHandoff = (root, visible = () => true) => {
+// Every enabled GenUI button of the last finished assistant turn, or null when
+// the last turn is anything else.
+const handoffButtons = (root, visible = () => true) => {
   const turn = lastTurn(root);
   if (!turn || turn.role !== 'assistant' || !turn.final) return null;
-  const buttons = [...turn.node.querySelectorAll(BUTTONS)].filter(node => clickable(node, visible) && label(node));
-  const button = buttons.findLast(node => CONTINUE.test(label(node))) ?? buttons.at(-1);
-  if (!button) return null;
-  const text = label(button), id = messageId(button);
-  return {button, handoff: {key: handoffKey(id, text), text, kind: CONTINUE.test(text) ? 'continue' : 'other', messageId: id}};
+  return [...turn.node.querySelectorAll(BUTTONS)]
+    .filter(node => clickable(node, visible) && label(node))
+    .map(node => ({key: handoffKey(messageId(node), label(node)), text: label(node), messageId: messageId(node)}));
 };
-const pendingHandoff = (root, visible) => findHandoff(root, visible)?.handoff ?? null;
-// Some handoffs open a confirmation dialog first. Confirm only its exact label
-// or a primary GenUI button; an unrecognized dialog is left to the human.
-const confirmation = async (root, visible, expected, pause = ms => new Promise(resolve => setTimeout(resolve, ms))) => {
+const buttonByKey = (root, visible, key) => {
+  const turn = lastTurn(root);
+  return turn && [...turn.node.querySelectorAll(BUTTONS)]
+    .find(node => clickable(node, visible) && label(node) && handoffKey(messageId(node), label(node)) === key) || null;
+};
+// Some handoffs open a confirmation dialog. Only a dialog that appeared after
+// the click is answered, and only by its single non-dismissal GenUI button;
+// anything else stays on screen for the human.
+const confirmation = async (dialogs, before, isDismiss, pause = ms => new Promise(resolve => setTimeout(resolve, ms))) => {
   for (let waited = 0; ; waited += 100) {
-    const dialog = [...root.querySelectorAll(DIALOGS)].find(visible);
-    if (dialog) {
-      const wanted = expected?.toLowerCase();
-      const buttons = [...dialog.querySelectorAll('button')].filter(node => clickable(node, visible));
-      const confirm = buttons.find(node => wanted && label(node).toLowerCase() === wanted) ??
-        buttons.find(node => !DISMISS.test(label(node)) && node.matches(BUTTONS) &&
-          !/secondary|ghost|danger/.test(node.getAttribute('data-color') || node.getAttribute('data-variant') || ''));
-      if (!confirm) return false;
-      confirm.click();
+    const opened = dialogs().filter(node => !before.has(node));
+    if (opened.length) {
+      const buttons = opened.flatMap(node => [...node.querySelectorAll(BUTTONS)])
+        .filter(node => clickable(node, () => true) && label(node) && !isDismiss(label(node)));
+      if (buttons.length !== 1) return false;
+      buttons[0].click();
       return true;
     }
     if (waited >= DIALOG_WAIT_MS) return null;
@@ -75,19 +71,19 @@ async function chatGptHandoff(request, {exact, fail, visible, pause}) {
   const {id} = request;
   if (!exact(id)) fail('identity');
   const registry = globalThis[REGISTRY] ??= new Map();
-  const found = findHandoff(document, visible);
-  if (request.op === 'handoff') {
-    if (!found) return null;
-    const last = registry.get(found.handoff.key);
-    return {...found.handoff, clicked: last !== undefined && Date.now() - last < RECLICK_MS};
-  }
+  if (request.op === 'handoff') return handoffButtons(document, visible);
   // The observation and the click share one task: the key names this exact button of this turn.
-  if (!found || found.handoff.key !== request.key) return {clicked: false, reason: 'missing'};
-  const last = registry.get(found.handoff.key);
+  const button = buttonByKey(document, visible, request.key);
+  if (!button) return {clicked: false, reason: 'missing'};
+  const last = registry.get(request.key);
   if (last !== undefined && Date.now() - last < RECLICK_MS) return {clicked: false, reason: 'already_clicked'};
-  registry.set(found.handoff.key, Date.now());
-  found.button.click();
-  return {clicked: true, key: found.handoff.key, text: found.handoff.text,
-    confirmed: await confirmation(document, visible, request.confirmLabel, pause)};
+  const dismiss = new Set((request.dismissLabels || []).map(value => String(value).toLowerCase()));
+  const isDismiss = text => dismiss.has(text.toLowerCase());
+  const dialogs = () => [...document.querySelectorAll(DIALOGS)].filter(visible);
+  const before = new Set(dialogs());
+  registry.set(request.key, Date.now());
+  button.click();
+  return {clicked: true, key: request.key, text: label(button),
+    confirmed: await confirmation(dialogs, before, isDismiss, pause)};
 }
-Object.assign(chatGptHandoff, {pendingHandoff, confirmation, handoffKey, lastTurn});
+Object.assign(chatGptHandoff, {handoffButtons, confirmation, handoffKey, lastTurn});

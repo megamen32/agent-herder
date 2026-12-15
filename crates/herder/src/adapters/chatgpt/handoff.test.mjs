@@ -5,6 +5,8 @@ import {createHash, webcrypto} from 'node:crypto';
 import vm from 'node:vm';
 
 const [source, native] = await Promise.all(['handoff.js', 'native.js'].map(file => readFile(new URL(file, import.meta.url), 'utf8')));
+// Rust sends the same vocabulary with every click.
+const DISMISS = ['Cancel', 'Отмена', 'Close', 'Закрыть', 'Back', 'Назад', 'Skip', 'Пропустить', 'Dismiss'];
 
 // A tiny DOM so the selector is checked on the markup ChatGPT rendered on
 // 2026-12-15 (classes, inline styles and SVG bodies removed) without a browser.
@@ -57,7 +59,6 @@ const parse = html => {
   }
   return document;
 };
-
 // Values created inside the vm context have another Object.prototype.
 const plain = value => value === null ? null : JSON.parse(JSON.stringify(value));
 const append = (parent, html) => {
@@ -65,6 +66,7 @@ const append = (parent, html) => {
   for (const child of [node, ...more]) { child.parentElement = parent; parent.children.push(child); }
   return node;
 };
+
 const M1 = '90e59d60-91ff-4635-a6a0-4c705558108f', M2 = 'f914d320-c6f1-4852-a00d-3da2a114d472';
 const user = text => `<div data-user-message-bubble="true"><div class="markdown">${text}</div></div>`;
 const button = (label, extra = '') => `<button type="button" data-color="primary" data-variant="outline" data-pill="" data-size="lg" data-d-component="button"${extra}><span><svg xmlns="http://www.w3.org/2000/svg" width="1em" viewBox="0 0 24 24"><path d="M0 0h24v24H0z"></path></svg></span><span> ${label}</span></button>`;
@@ -93,80 +95,83 @@ const running = `<div data-chatgpt-assistant-response=""><div data-turn-section=
  <div data-turn-response="label"><button type="button">Skip</button></div>
 </div></div></div></div></div>`;
 const handoffTurn = (label, extra = '') => turn(M1, button(label, extra));
+const genUi = (label) => JSON.stringify([M1, label]);
 const sandbox = (document, extra = {}) => vm.createContext({document, Date, ...extra});
 
-test('the selector reports only a handoff of the last finished assistant turn', async () => {
-  const {pendingHandoff, handoffKey} = await vm.runInContext(source + '\n;({pendingHandoff, handoffKey})', sandbox(parse('')));
+test('the selector lists GenUI buttons only of the last finished assistant turn', async () => {
+  const {handoffButtons, handoffKey} = await vm.runInContext(source + '\n;({handoffButtons, handoffKey})', sandbox(parse('')));
   const page = body => parse(`<main>${body}</main>`);
-  const ok = (label, messageId = M1, kind = 'continue') => ({key: handoffKey(messageId, label), text: label, kind, messageId});
+  const ok = label => [{key: handoffKey(M1, label), text: label, messageId: M1}];
   for (const [name, body, expected] of [
-    ['pending Russian handoff', handoffTurn('Продолжить разработку PR 1'), ok('Продолжить разработку PR 1')],
-    ['pending English handoff', handoffTurn('Continue with GPTAdmin'), ok('Continue with GPTAdmin')],
-    ['imperative Russian handoff', handoffTurn('Продолжи задачу до конца'), ok('Продолжи задачу до конца')],
-    ['stale handoff superseded by a user message', handoffTurn('Продолжить разработку PR 1') + user('Поправка к пункту 2 брифа') + turn(M2), null],
+    ['Russian handoff button', handoffTurn('Продолжить разработку PR 1'), ok('Продолжить разработку PR 1')],
+    ['English handoff button', handoffTurn('Continue with GPTAdmin'), ok('Continue with GPTAdmin')],
+    ['two buttons in order', turn(M1, button('Продолжить') + button('Открыть PR')), [...ok('Продолжить'), ...ok('Открыть PR')]],
+    ['ordinary buttons are not GenUI', turn(M1, button('Продолжить') + '<button type="button" aria-label="Copy"></button>'), ok('Продолжить')],
+    ['stale handoff superseded by a user message', handoffTurn('Продолжить разработку PR 1') + user('Поправка к пункту 2 брифа') + turn(M2), []],
     ['stale handoff before a running turn', handoffTurn('Продолжить разработку PR 1') + user('делай') + running, null],
     ['running turn alone', user('Задача') + running, null],
-    ['handoff without the finish marker is still streaming', handoffTurn('Продолжить').replace(' data-final-response=""', ''), null],
+    ['turn without the finish marker is still streaming', handoffTurn('Продолжить').replace(' data-final-response=""', ''), null],
     ['last turn is a user message', handoffTurn('Продолжить') + user('стоп'), null],
-    ['answer without GenUI', user('Задача') + turn(M2), null],
+    ['answer without GenUI', user('Задача') + turn(M2), []],
     ['empty transcript', '', null],
-    ['disabled handoff', handoffTurn('Продолжить', ' disabled'), null],
-    ['aria-disabled handoff', handoffTurn('Продолжить', ' aria-disabled="true"'), null],
-    ['hidden handoff', handoffTurn('Продолжить'), null, () => false],
-    ['unknown GenUI button is reported for a human', handoffTurn('Открыть PR'), ok('Открыть PR', M1, 'other')],
-    ['nested turn containers count once', `<div data-chatgpt-assistant-response="">${handoffTurn('Продолжить')}</div>`, ok('Продолжить')],
+    ['disabled handoff', handoffTurn('Продолжить', ' disabled'), []],
+    ['aria-disabled handoff', handoffTurn('Продолжить', ' aria-disabled="true"'), []],
+    ['button without any label', handoffTurn('Продолжить').replace('<span> Продолжить</span>', ''), []],
   ]) {
-    const root = page(body);
-    const visible = name === 'hidden handoff' ? () => false : () => true;
-    assert.deepEqual(plain(pendingHandoff(root, visible)), expected, name);
+    assert.deepEqual(plain(handoffButtons(page(body))), expected, name);
   }
+  assert.deepEqual(plain(handoffButtons(page(handoffTurn('Продолжить')), () => false)), [], 'hidden buttons are left out');
   const legacy = parse('<main><div data-message-author-role="user" data-message-id="u9">Задача</div>' +
     '<div data-message-author-role="assistant" data-message-id="a-legacy"><div data-dil-response=""><p>Готово</p>' +
     button('Resume work') + '</div></div></main>');
-  assert.deepEqual(plain(pendingHandoff(legacy)), ok('Resume work', 'a-legacy'), 'legacy message attributes');
+  assert.deepEqual(plain(handoffButtons(legacy)), [{key: handoffKey('a-legacy', 'Resume work'), text: 'Resume work', messageId: 'a-legacy'}], 'legacy message attributes');
 });
 
-test('the operation clicks one exact button once and answers only a recognized confirmation', async () => {
-  const M = '90e59d60-91ff-4635-a6a0-4c705558108f';
+test('the operation clicks one exact button once and answers only a dialog the click opened', async () => {
   const document = parse(`<main>${user('Задача')}${handoffTurn('Продолжить разработку PR 1')}</main>`);
   const context = sandbox(document);
   const op = await vm.runInContext(source + '\n;chatGptHandoff', context);
   const helpers = {exact: id => id === 'conv-1', fail: reason => { throw new Error(reason); }, visible: () => true, pause: async () => {}};
-  const key = JSON.stringify([M, 'Продолжить разработку PR 1']);
-  const observed = await op({op: 'handoff', id: 'conv-1'}, helpers);
-  assert.deepEqual(plain(observed), {key, text: 'Продолжить разработку PR 1', kind: 'continue', messageId: M, clicked: false});
+  const key = genUi('Продолжить разработку PR 1');
+  assert.deepEqual(plain(await op({op: 'handoff', id: 'conv-1'}, helpers)), [{key, text: 'Продолжить разработку PR 1', messageId: M1}]);
   await assert.rejects(op({op: 'handoff', id: 'other'}, helpers), /identity/, 'wrong conversation route');
-  const target = document.querySelectorAll('button[data-d-component="button"]')[0];
-  assert.deepEqual(plain(await op({op: 'clickHandoff', id: 'conv-1', key: JSON.stringify([M, 'Другая кнопка'])}, helpers)),
-    {clicked: false, reason: 'missing'}, 'a key from another button never clicks');
+  const target = document.querySelector('button[data-d-component="button"]');
+  const main = () => document.querySelector('main');
+  const click = (request = {}) => op({op: 'clickHandoff', id: 'conv-1', key, dismissLabels: DISMISS, ...request}, helpers);
+  assert.deepEqual(plain(await click({key: genUi('Другая кнопка')})), {clicked: false, reason: 'missing'}, 'a key from another button never clicks');
   assert.equal(target.clicks, 0);
 
-  // The click opens a confirmation dialog: only its exact confirm label is pressed.
-  target.onclick = () => append(document.querySelector('main'),
-    '<div role="dialog" aria-modal="true"><h2>Continue with higher intelligence?</h2>' +
+  // The click opens a confirmation dialog: its single non-dismissal GenUI button is pressed.
+  target.onclick = () => append(main(), '<div role="dialog" aria-modal="true"><h2>Continue with higher intelligence?</h2>' +
     '<button type="button" data-d-component="button" data-color="secondary">Cancel</button>' +
     '<button type="button" data-d-component="button" data-color="primary">Continue</button></div>');
-  assert.deepEqual(plain(await op({op: 'clickHandoff', id: 'conv-1', key, confirmLabel: 'Continue'}, helpers)),
-    {clicked: true, key, text: 'Продолжить разработку PR 1', confirmed: true});
+  assert.deepEqual(plain(await click()), {clicked: true, key, text: 'Продолжить разработку PR 1', confirmed: true});
   const dialog = document.querySelector('[role="dialog"]');
   assert.deepEqual([...dialog.querySelectorAll('button').map(node => node.clicks)], [0, 1]);
   assert.equal(target.clicks, 1);
-  assert.deepEqual(plain(await op({op: 'clickHandoff', id: 'conv-1', key}, helpers)), {clicked: false, reason: 'already_clicked'},
-    'a second caller inside the window never clicks twice');
-  assert.equal((await op({op: 'handoff', id: 'conv-1'}, helpers)).clicked, true);
-  dialog.parentElement.children.pop();
+  dialog.remove();
+  assert.deepEqual(plain(await click()), {clicked: false, reason: 'already_clicked'}, 'a second caller inside the window never clicks twice');
   await vm.runInContext(`globalThis[Symbol.for('agent-herder.chatgpt.handoff')].clear()`, context);
 
-  // An unrecognized dialog is reported and left alone; no dialog needs no confirmation.
-  target.onclick = () => append(document.querySelector('main'), '<div role="alertdialog"><button>Maybe later</button></div>');
-  assert.deepEqual(plain(await op({op: 'clickHandoff', id: 'conv-1', key, confirmLabel: 'Continue'}, helpers)),
-    {clicked: true, key, text: 'Продолжить разработку PR 1', confirmed: false});
-  assert.equal(document.querySelector('[role="alertdialog"] button').clicks, 0);
-  document.querySelector('[role="alertdialog"]').remove();
-  await vm.runInContext(`globalThis[Symbol.for('agent-herder.chatgpt.handoff')].clear()`, context);
+  // A dialog that was open before the click belongs to someone else and is left alone.
+  const foreign = append(main(), '<div role="dialog"><button type="button" data-d-component="button" data-color="primary">Delete chat</button></div>');
   target.onclick = null;
-  assert.deepEqual(plain(await op({op: 'clickHandoff', id: 'conv-1', key}, helpers)),
-    {clicked: true, key, text: 'Продолжить разработку PR 1', confirmed: null});
+  assert.deepEqual(plain(await click()), {clicked: true, key, text: 'Продолжить разработку PR 1', confirmed: null});
+  assert.equal(foreign.querySelector('button').clicks, 0);
+  foreign.remove();
+  await vm.runInContext(`globalThis[Symbol.for('agent-herder.chatgpt.handoff')].clear()`, context);
+
+  // A new dialog with two candidate buttons, or only a dismissal, is not guessed at.
+  for (const [name, html] of [
+    ['two candidates', '<div role="alertdialog"><button data-d-component="button">Continue</button><button data-d-component="button">Try faster</button></div>'],
+    ['only a dismissal', '<div role="alertdialog"><button data-d-component="button">Отмена</button><button>Maybe later</button></div>'],
+  ]) {
+    target.onclick = () => append(main(), html);
+    assert.deepEqual(plain(await click()), {clicked: true, key, text: 'Продолжить разработку PR 1', confirmed: false}, name);
+    assert.ok(document.querySelector('[role="alertdialog"]').querySelectorAll('button').every(node => node.clicks === 0), name);
+    document.querySelector('[role="alertdialog"]').remove();
+    await vm.runInContext(`globalThis[Symbol.for('agent-herder.chatgpt.handoff')].clear()`, context);
+  }
 });
 
 test('the expression the adapter sends runs inside native.js and returns the envelope Rust validates', async () => {
@@ -190,18 +195,17 @@ test('the expression the adapter sends runs inside native.js and returns the env
   document.documentElement = {dataset: {themeAccountId: 'acct', themeUserId: 'user'}};
   document.readyState = 'complete';
   const page = open(document, '/c/' + M);
-  assert.deepEqual(plain(await page.run('handoff', {id: M, cachePolicy: PIN})),
-    {origin: 'https://chatgpt.com', scope, value: null}, 'no handoff in an empty chat');
+  assert.deepEqual(plain(await page.run('handoff', {id: M, cachePolicy: PIN})), {origin: 'https://chatgpt.com', scope, value: null}, 'an empty chat');
   append(document.querySelector('main'), user('Задача') + handoffTurn('Продолжить разработку PR 1'));
   const key = JSON.stringify([M, 'Продолжить разработку PR 1']);
   assert.deepEqual(plain(await page.run('handoff', {id: M, cachePolicy: PIN})),
-    {origin: 'https://chatgpt.com', scope, value: {key, text: 'Продолжить разработку PR 1', kind: 'continue', messageId: M, clicked: false}});
+    {origin: 'https://chatgpt.com', scope, value: [{key, text: 'Продолжить разработку PR 1', messageId: M}]});
   assert.equal((await page.run('handoff', {id: 'another-chat', cachePolicy: PIN})).error, 'identity', 'another route is never read');
   const button = document.querySelector('button[data-d-component="button"]');
   button.onclick = () => append(document.querySelector('main'),
     '<div role="dialog" aria-modal="true"><button data-d-component="button" data-color="secondary">Cancel</button>' +
     '<button data-d-component="button" data-color="primary">Continue</button></div>');
-  assert.deepEqual(plain(await page.run('clickHandoff', {id: M, key})),
+  assert.deepEqual(plain(await page.run('clickHandoff', {id: M, key, dismissLabels: DISMISS})),
     {origin: 'https://chatgpt.com', scope, value: {clicked: true, key, text: 'Продолжить разработку PR 1', confirmed: true}});
   assert.equal(button.clicks, 1);
   // Looking needs no network: the page account pin and the DOM are enough. A click verifies the account first.

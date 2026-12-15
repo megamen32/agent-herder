@@ -20,8 +20,7 @@ const COMPOSER: &str = concat!(
     "\nreturn useChatGptComposer;\n})()"
 );
 const CANCEL: &str = include_str!("cancel.js");
-const DOWNLOAD: &str = include_str!("download.js");
-const HANDOFF: &str = concat!("(() => {\n", include_str!("handoff.js"), "\nreturn chatGptHandoff;\n})()");
+const DOWNLOAD: &str = include_str!("download.js"); const HANDOFF: &str = concat!("(() => {\n", include_str!("handoff.js"), "\nreturn chatGptHandoff;\n})()");
 const ORIGIN: &str = "https://chatgpt.com";
 
 pub(super) use super::read_error::{check_id, native_id, regular_chat_url};
@@ -55,8 +54,7 @@ impl ChatGptReader {
             "list" | "read" | "activity" | "recovery" => READ,
             "cancel" => CANCEL,
             "foreignDraft" => foreign_draft::OPERATION,
-            "download" => DOWNLOAD,
-            "handoff" | "clickHandoff" => HANDOFF,
+            "download" => DOWNLOAD, "handoff" | "clickHandoff" => HANDOFF,
             _ => COMPOSER,
         };
         rendered::prepare(&mut args, op, &self.account_scope, self.cdp.is_bezbrowser());

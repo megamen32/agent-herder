@@ -4,11 +4,14 @@ use herder::application::scoped_stop::{InterruptAttempt, mcp_stop::BrowserInputI
 const KEY: &str = r#"["m1","Продолжить разработку PR 1"]"#;
 const LABEL: &str = "Продолжить разработку PR 1";
 
-/// What the chat tab shows: a finished turn ending in the handoff button, or a running chat.
+/// What the owner's adapter reports about the chat tab.
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
+    /// A finished turn ending in the handoff button.
     Pending,
     Running,
+    /// No tab shows the chat.
+    Unobserved,
 }
 
 struct Browser {
@@ -24,6 +27,7 @@ impl BrowserInputInterrupt for Browser {
         let (status, handoff) = match *self.page.lock().unwrap() {
             Page::Pending => ("idle", serde_json::json!({"key":KEY,"text":LABEL,"kind":"continue"})),
             Page::Running => ("running", Value::Null),
+            Page::Unobserved => return None,
         };
         Some(serde_json::json!({"id": address.native_session_id, "status": status, "handoff": handoff}))
     }
@@ -45,7 +49,6 @@ impl BrowserInputInterrupt for Browser {
 struct Fixture {
     owner: Arc<Owner>,
     browser: Arc<Browser>,
-    deliver: Arc<dyn ApplicationPort>,
 }
 
 /// A ChatGPT owner whose chat received one delivery, so it is a handoff candidate.
@@ -97,30 +100,30 @@ async fn fixture(can_click: bool) -> Fixture {
         observes: AtomicUsize::new(0),
         clicks: Mutex::new(vec![]),
     });
-    Fixture {
-        owner,
-        browser,
-        deliver,
-    }
+    Fixture { owner, browser }
 }
 
 impl Fixture {
-    /// No stall targets: only the handoff watcher of this owner acts.
+    /// One owner tick. No stall targets are configured, so only the handoff watcher acts.
     async fn tick(&self) {
-        let app = Arc::new(WaitAutomationApplication::new(
-            self.owner.source.clone(),
-            registry(&[&self.owner]),
-            self.deliver.clone(),
-            catalog::DeliveryMode::Start,
-            Arc::new(ScopedReceiptReconciler::new(
-                self.owner.store.authority(),
-                self.owner.native.clone(),
-            )),
-            self.owner.policy.clone(),
-        )
-        .with_stall_watchdog(self.browser.clone(), Some("[]")));
-        let watcher = app.handoff_tick();
-        AutomationTick::tick(watcher.as_ref(), &identity()).await
+        let app: Arc<WaitAutomationApplication> = Arc::new(
+            WaitAutomationApplication::new(
+                self.owner.source.clone(),
+                registry(&[&self.owner]),
+                Arc::new(RefuseDeliver) as Arc<dyn ApplicationPort>,
+                catalog::DeliveryMode::Start,
+                Arc::new(ScopedReceiptReconciler::new(
+                    self.owner.store.authority(),
+                    self.owner.native.clone(),
+                )),
+                self.owner.policy.clone(),
+            )
+            .with_stall_watchdog(self.browser.clone(), Some("[]")),
+        );
+        AutomationTick::tick(app.as_ref(), &identity()).await;
+    }
+    fn show(&self, page: Page) {
+        *self.browser.page.lock().unwrap() = page;
     }
     fn due(&self) {
         self.owner.store.change(
@@ -138,17 +141,31 @@ impl Fixture {
             .unwrap();
         serde_json::from_str(&raw).unwrap()
     }
-    fn questions(&self) -> usize {
+    /// Questions created for the chat, and how many of them still wait for a human.
+    fn questions(&self) -> (usize, usize) {
         Connection::open(self.owner.store.db.with_extension("human-requests.sqlite"))
             .unwrap()
-            .query_row("SELECT count(*) FROM requests", [], |r| r.get(0))
+            .query_row(
+                "SELECT count(*), coalesce(sum(receipt IS NULL), 0) FROM requests",
+                [],
+                |r| Ok((r.get::<_, usize>(0)?, r.get::<_, usize>(1)?)),
+            )
             .unwrap()
     }
-    fn counts(&self) -> (usize, Vec<String>) {
-        (
-            self.browser.observes.load(Ordering::SeqCst),
-            self.browser.clicks.lock().unwrap().clone(),
-        )
+    fn clicks(&self) -> usize {
+        self.browser.clicks.lock().unwrap().len()
+    }
+}
+
+/// The watcher never delivers text, so a delivery port that fails loudly is enough.
+struct RefuseDeliver;
+impl ApplicationPort for RefuseDeliver {
+    fn call<'a>(
+        &'a self,
+        _: &'a ConnectionIdentity,
+        _: catalog::Request,
+    ) -> herder::mcp::transport::ApplicationFuture<'a> {
+        Box::pin(async { panic!("the handoff watcher must not deliver messages") })
     }
 }
 
@@ -157,46 +174,62 @@ async fn handoff_watcher_clicks_once_backs_off_when_the_chat_runs_and_asks_when_
     let f = fixture(true).await;
     // One exact key is clicked once; the next look waits for the click to take effect.
     f.tick().await;
-    assert_eq!(f.counts(), (1, vec![KEY.to_owned()]));
+    assert_eq!((f.clicks(), f.questions()), (1, (0, 0)));
+    assert_eq!(f.browser.clicks.lock().unwrap().as_slice(), [KEY]);
     let state = f.state();
     assert_eq!((state["key"].as_str(), state["attempts"].as_u64()), (Some(KEY), Some(1)));
     f.tick().await;
-    assert_eq!(f.counts(), (1, vec![KEY.to_owned()]));
+    assert_eq!(f.clicks(), 1, "before the next look is due nothing is clicked again");
 
     // The click started the next turn: nothing more to click, and the attempts are forgotten.
-    *f.browser.page.lock().unwrap() = Page::Running;
+    f.show(Page::Running);
     f.due();
     f.tick().await;
-    assert_eq!(f.counts(), (2, vec![KEY.to_owned()]));
+    assert_eq!(f.clicks(), 1);
     let state = f.state();
     assert_eq!((state["key"].as_str(), state["attempts"].as_u64()), (None, Some(0)));
 
     // Without a transport that can click, the human is asked once, not spammed.
-    *f.browser.page.lock().unwrap() = Page::Pending;
+    f.show(Page::Pending);
     f.browser.can_click.store(false, Ordering::SeqCst);
     f.due();
     f.tick().await;
-    assert_eq!((f.counts(), f.questions()), ((3, vec![KEY.to_owned()]), 1));
+    assert_eq!((f.clicks(), f.questions()), (1, (1, 1)));
     f.due();
     f.tick().await;
-    assert_eq!((f.counts(), f.questions()), ((4, vec![KEY.to_owned()]), 1));
+    assert_eq!((f.clicks(), f.questions()), (1, (1, 1)), "the open question already covers the handoff");
+
+    // Once the chat moved on by hand, the question is closed and never blocks the chat again.
+    f.show(Page::Running);
+    f.due();
+    f.tick().await;
+    assert_eq!(f.questions(), (1, 0), "the unanswered question is withdrawn");
 }
 
 #[tokio::test]
-async fn handoff_watcher_gives_up_after_three_unanswered_clicks_and_asks_once() {
+async fn handoff_watcher_keeps_its_budget_through_a_lost_look_and_asks_once_after_three_clicks() {
     let f = fixture(true).await;
-    for attempt in 1..=3 {
-        f.tick().await;
-        f.due();
-        assert_eq!(f.browser.clicks.lock().unwrap().len(), attempt, "click {attempt}");
-        assert_eq!(f.questions(), 0, "no question before the last attempt");
-    }
     f.tick().await;
-    assert_eq!(f.browser.clicks.lock().unwrap().len(), 3, "never a fourth click");
-    assert_eq!(f.questions(), 1);
+    assert_eq!(f.clicks(), 1);
+    // A chat that could not be observed keeps the attempts made for the same button.
+    f.show(Page::Unobserved);
     f.due();
     f.tick().await;
-    assert_eq!((f.browser.clicks.lock().unwrap().len(), f.questions()), (3, 1));
+    let state = f.state();
+    assert_eq!((state["key"].as_str(), state["attempts"].as_u64()), (Some(KEY), Some(1)));
+    f.show(Page::Pending);
+    for attempt in 2..=3 {
+        f.due();
+        f.tick().await;
+        assert_eq!(f.clicks(), attempt, "click {attempt}");
+        assert_eq!(f.questions().0, 0, "no question before the last attempt");
+    }
+    f.due();
+    f.tick().await;
+    assert_eq!((f.clicks(), f.questions()), (3, (1, 1)), "never a fourth click");
+    f.due();
+    f.tick().await;
+    assert_eq!((f.clicks(), f.questions()), (3, (1, 1)));
     let question: String = Connection::open(f.owner.store.db.with_extension("human-requests.sqlite"))
         .unwrap()
         .query_row("SELECT question FROM requests", [], |r| r.get(0))

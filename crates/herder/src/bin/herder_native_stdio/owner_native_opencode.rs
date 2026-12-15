@@ -1600,7 +1600,6 @@ pub async fn build(
         autopilot: None,
         harness: "opencode".into(),
         session_recovery,
-        handoff: None,
         process: None,
         waits,
         source,

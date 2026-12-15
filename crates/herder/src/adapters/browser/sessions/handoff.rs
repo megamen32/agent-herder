@@ -1,12 +1,24 @@
 //! GenUI handoff of the last assistant turn. Looking never navigates or opens a
 //! tab; a click may bring the conversation back first, exactly like a send.
 use super::{BrowserActivity, Config, Page, Provider, RpcError, Sessions};
-use crate::adapters::chatgpt::HandoffClick;
+use crate::adapters::browser::protocol::session_id;
+use crate::adapters::chatgpt::{HandoffClick, MAX_KEY};
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin};
 
-pub(in crate::adapters::browser) fn valid_handoff_key(key: &str) -> bool {
-    !key.is_empty() && key.len() <= 512 && !key.chars().any(char::is_control)
+/// The two RPCs of this module; any other method stays unsupported.
+pub(in crate::adapters::browser) async fn dispatch(
+    sessions: &mut Sessions,
+    config: &Config,
+    method: &str,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    let id = session_id(params)?;
+    match method {
+        "sessionHandoff" => sessions.handoff(config, id).await,
+        "clickHandoff" => sessions.click_handoff(config, id, params["key"].as_str().unwrap_or("")).await,
+        _ => Err(RpcError::Unsupported),
+    }
 }
 
 // The same lookup cancelTurn uses: the bound writer, the anchor, the saved
@@ -96,8 +108,7 @@ impl Sessions {
             BrowserActivity::Busy => "running",
             BrowserActivity::Unknown => "unknown",
         };
-        let handoff =
-            handoff.map(|handoff| json!({"key": handoff.key, "text": handoff.text, "kind": handoff.kind}));
+        let handoff = handoff.map(|handoff| json!({"key": handoff.key, "text": handoff.text, "kind": handoff.kind}));
         Ok(json!({"id": id, "status": status, "handoff": handoff}))
     }
 
@@ -108,7 +119,11 @@ impl Sessions {
         id: &str,
         key: &str,
     ) -> Result<Value, RpcError> {
-        if config.provider != Provider::ChatGpt || !valid_handoff_key(key) {
+        if config.provider != Provider::ChatGpt
+            || key.is_empty()
+            || key.len() > MAX_KEY
+            || key.chars().any(char::is_control)
+        {
             return Err(RpcError::Invalid);
         }
         let (remote, _) = self
@@ -137,14 +152,6 @@ mod tests {
 
     const REMOTE: &str = "6b212387-dc94-83eb-817f-8f1d085a1fdf";
     const KEY: &str = r#"["90e59d60-91ff-4635-a6a0-4c705558108f","Продолжить разработку PR 1"]"#;
-
-    #[test]
-    fn handoff_key_is_short_printable_text() {
-        assert!(valid_handoff_key(KEY));
-        for bad in ["", "\n", &"k".repeat(513)] {
-            assert!(!valid_handoff_key(bad), "{bad:?}");
-        }
-    }
 
     /// A tab that already shows the chat, with the page ops answered in full.
     struct Tab {
@@ -230,49 +237,52 @@ mod tests {
         serde_json::from_str(expression.rsplit_once('\n').unwrap().1.strip_suffix(')').unwrap()).unwrap()
     }
 
+    fn params(id: &str, key: &str) -> Value {
+        json!({"id": id, "key": key})
+    }
+
     #[tokio::test]
     async fn observation_reads_only_a_tab_on_the_route_and_a_click_names_the_exact_button() {
-        let button = json!({"key":KEY,"text":"Продолжить разработку PR 1","kind":"continue",
-            "messageId":"90e59d60-91ff-4635-a6a0-4c705558108f","clicked":false});
+        let button = json!([{"key":KEY,"text":"Продолжить разработку PR 1","messageId":"90e59d60-91ff-4635-a6a0-4c705558108f"}]);
         let tab = Arc::new(Tab { calls: Mutex::new(vec![]), activity: "idle", handoff: Some(button) });
         let (_home, mut sessions, config) = fixture(tab.clone()).await;
         let id = format!("chatgpt::{REMOTE}");
-        let observed = sessions.handoff(&config, &id).await.unwrap();
         assert_eq!(
-            observed,
+            dispatch(&mut sessions, &config, "sessionHandoff", &json!({"id": id})).await.unwrap(),
             json!({"id": id, "status": "idle", "handoff": {"key":KEY,"text":"Продолжить разработку PR 1","kind":"continue"}})
         );
         // A draft that never became a chat is not a handoff source.
-        assert!(sessions.handoff(&config, "chatgpt::draft%3Amissing").await.is_err());
-        assert!(sessions.click_handoff(&config, &id, "bad\nkey").await.is_err());
+        assert!(dispatch(&mut sessions, &config, "sessionHandoff", &json!({"id": "chatgpt::draft%3Amissing"})).await.is_err());
         assert_eq!(
-            sessions.click_handoff(&config, &id, KEY).await.unwrap(),
+            dispatch(&mut sessions, &config, "clickHandoff", &params(&id, "bad\nkey")).await.unwrap_err(),
+            RpcError::Invalid
+        );
+        assert_eq!(dispatch(&mut sessions, &config, "anythingElse", &params(&id, KEY)).await.unwrap_err(), RpcError::Unsupported);
+        assert_eq!(
+            dispatch(&mut sessions, &config, "clickHandoff", &params(&id, KEY)).await.unwrap(),
             json!({"id": id, "key": KEY, "clicked": true, "confirmed": null})
         );
         sessions.prepare_close().await.unwrap();
         sessions.close().await;
         let calls = tab.calls.lock().unwrap().clone();
         let observe = page_args(&calls, "herder.chatgpt.handoff");
-        assert_eq!(observe["op"], "handoff");
-        assert_eq!(observe["id"], REMOTE);
+        assert_eq!((observe["op"].as_str(), observe["id"].as_str()), (Some("handoff"), Some(REMOTE)));
         // The page's account pin replaces a session request; nothing is written to the chat.
         assert!(observe["cachePolicy"].is_object() && observe.get("gateDenied") == Some(&json!(false)));
         let click = page_args(&calls, "herder.chatgpt.clickHandoff");
-        assert_eq!(
-            (click["op"].as_str(), click["id"].as_str(), click["key"].as_str()),
-            (Some("clickHandoff"), Some(REMOTE), Some(KEY))
-        );
+        assert_eq!((click["op"].as_str(), click["id"].as_str(), click["key"].as_str()), (Some("clickHandoff"), Some(REMOTE), Some(KEY)));
         assert!(click.get("cachePolicy").is_none());
+        assert_eq!(click["dismissLabels"], json!(["Cancel", "Отмена", "Close", "Закрыть", "Back", "Назад", "Skip", "Пропустить", "Dismiss"]));
     }
 
     #[tokio::test]
     async fn observation_reports_status_without_a_handoff_and_claims_nothing_new() {
-        let tab = Arc::new(Tab { calls: Mutex::new(vec![]), activity: "busy", handoff: None });
+        let tab = Arc::new(Tab { calls: Mutex::new(vec![]), activity: "busy", handoff: Some(json!([])) });
         let (_home, mut sessions, config) = fixture(tab.clone()).await;
         let id = format!("chatgpt::{REMOTE}");
         let opened = tab.calls.lock().unwrap().len();
         assert_eq!(
-            sessions.handoff(&config, &id).await.unwrap(),
+            dispatch(&mut sessions, &config, "sessionHandoff", &json!({"id": id})).await.unwrap(),
             json!({"id": id, "status": "running", "handoff": null})
         );
         let calls = tab.calls.lock().unwrap().clone();

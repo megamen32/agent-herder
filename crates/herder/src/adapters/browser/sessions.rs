@@ -2,11 +2,9 @@ mod archive;
 mod anchor;
 mod first_send;
 mod foreign_draft;
-mod handoff;
 pub(super) mod completed;
-pub(super) use handoff::valid_handoff_key;
 mod normalize;
-mod reservation;
+mod reservation; pub(in crate::adapters::browser) mod handoff;
 #[cfg(test)]
 mod tab_regression;
 use super::{

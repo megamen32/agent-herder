@@ -2,8 +2,9 @@
 //! the work. Click that button once per attempt; when clicking is impossible or
 //! has no effect, ask the human instead of leaving the chat stalled.
 use super::*;
+use crate::adapters::chatgpt::{Handoff, classify};
 use crate::application::human_request::{Question, Scope, Store};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Click attempts for one button before the human is asked.
 const MAX_ATTEMPTS: u32 = 3;
@@ -15,19 +16,10 @@ const ASKED_SECS: u64 = 1800;
 /// Only chats Herder touched recently can end in a handoff nobody handled yet.
 const RECENT_HOURS: i64 = 48;
 
-/// The pending handoff button, as the adapter's page reported it.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct Handoff {
-    pub key: String,
-    pub text: String,
-    /// `continue` for a continue-style label; any other GenUI button is left to a human.
-    pub kind: String,
-}
-
 /// Everything one handoff decision depends on. Pure input: no I/O and no clock.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HandoffView<'a> {
-    /// Activity of the chat: "idle", "running", or anything else when unknown.
+    /// Activity of the chat: "idle", "running", or nothing when it could not be observed.
     pub status: Option<&'a str>,
     pub handoff: Option<&'a Handoff>,
     /// Click attempts already made for this handoff.
@@ -38,6 +30,8 @@ pub struct HandoffView<'a> {
     pub held: bool,
     /// A human question about this chat is still open.
     pub question: bool,
+    /// A wait rule of this chat blocks until the current turn settles.
+    pub waiting: bool,
     /// The owner lets this session continue without a human.
     pub automatic: bool,
 }
@@ -54,8 +48,12 @@ pub enum HandoffPlan {
 }
 
 pub fn handoff_plan(view: HandoffView) -> HandoffPlan {
-    // A human in control, a busy chat or an unobserved chat is never touched.
-    let Some(handoff) = view.handoff.filter(|_| !view.held && !view.question) else {
+    // A human in control, a busy chat, a chat under a wait rule or an unobserved
+    // chat is never touched.
+    let Some(handoff) = view
+        .handoff
+        .filter(|_| !view.held && !view.question && !view.waiting)
+    else {
         return HandoffPlan::Ignore;
     };
     if view.status != Some("idle") {
@@ -91,41 +89,21 @@ pub fn handoff_plan(view: HandoffView) -> HandoffPlan {
     }
 }
 
-/// The chat's status and pending handoff. Another chat or garbage yields nothing;
-/// a malformed handoff yields its status without the handoff.
+/// The chat's status and handoff, classified again here rather than trusted
+/// from the wire. Another chat or a shape this is not yields nothing.
 fn observation(value: &Value, native_session_id: &str) -> Option<(Option<String>, Option<Handoff>)> {
     if value["id"].as_str() != Some(native_session_id) {
         return None;
     }
-    let status = || value["status"].as_str().map(str::to_owned);
     let handoff = match &value["handoff"] {
         Value::Null => None,
-        Value::Object(fields) => {
-            let field = |name: &str| fields.get(name).and_then(Value::as_str);
-            // The key and label cross back into the page and into a human question.
-            let printable =
-                |value: &str, max: usize| !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control);
-            match (field("key"), field("text"), field("kind")) {
-                (Some(key), Some(text), Some(kind))
-                    if printable(key, 512) && printable(text, 200) =>
-                {
-                    Some(Handoff {
-                        key: key.to_owned(),
-                        text: text.to_owned(),
-                        kind: if kind == "continue" {
-                            "continue"
-                        } else {
-                            "other"
-                        }
-                        .to_owned(),
-                    })
-                }
-                _ => None,
-            }
-        }
-        _ => None,
+        Value::Object(_) => Some(classify(
+            value["handoff"]["key"].as_str()?,
+            value["handoff"]["text"].as_str()?,
+        )),
+        _ => return None,
     };
-    Some((status(), handoff))
+    Some((value["status"].as_str().map(str::to_owned), handoff))
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -163,6 +141,9 @@ impl WaitAutomationApplication {
     async fn handoff_targets(&self, identity: &ConnectionIdentity, now: u64) -> Result<Vec<String>> {
         let principal = self.source.principal(identity)?;
         let instance = &self.source.instance;
+        let Some(watcher) = &self.watchdog else {
+            return Ok(Vec::new());
+        };
         let Some((_gate, writer)) = uncontended(self.authority.lock())? else {
             return Ok(Vec::new());
         };
@@ -198,11 +179,8 @@ impl WaitAutomationApplication {
             .map_err(|_| "store_unavailable")?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|_| "store_unavailable")?;
-        let Some(watcher) = &self.handoff else {
-            return Ok(rows);
-        };
         // Each look takes a few due chats, so one busy chat cannot starve the rest.
-        let mut cursor = watcher.cursor.lock().map_err(|_| "scope_unavailable")?;
+        let mut cursor = watcher.handoff.lock().map_err(|_| "scope_unavailable")?;
         let selected = batch(rows, &cursor);
         if let Some(last) = selected.last() {
             *cursor = last.clone();
@@ -211,7 +189,7 @@ impl WaitAutomationApplication {
     }
 
     pub(super) async fn tick_handoffs(&self, identity: &ConnectionIdentity) {
-        if self.handoff.is_none() {
+        if self.watchdog.is_none() {
             return;
         }
         let now = Utc::now().timestamp() as u64;
@@ -227,6 +205,55 @@ impl WaitAutomationApplication {
         }
     }
 
+    /// The chat may have changed while its tab was read: a stop, a question or a
+    /// wait rule that appeared since keeps the handoff to the human.
+    fn handoff_still_allowed(
+        &self,
+        identity: &ConnectionIdentity,
+        proof: &SessionProof,
+        human: &Scope,
+        questions: &Store,
+    ) -> Result<bool> {
+        let principal = self.source.principal(identity)?;
+        let session = SessionRef(proof.session_ref.clone());
+        let Some((_gate, writer)) = uncontended(self.authority.lock())? else {
+            return Ok(false);
+        };
+        if self.source.validate_locked(proof, &writer).is_err() {
+            return Ok(false);
+        }
+        Ok(!questions.has_outstanding(human)?
+            && Self::blocking_rules_locked(&writer, principal, &session.0, &self.source.instance)?
+                .is_empty())
+    }
+
+    /// A click that is not recorded would be repeated, so the gate is waited for briefly.
+    async fn save_handoff_state(&self, scope: &str, session: &str, state: &State, now: u64) -> Result<()> {
+        let (_gate, writer) = {
+            let mut waits = 0..50;
+            loop {
+                if let Some(locked) = uncontended(self.authority.lock())? {
+                    break locked;
+                }
+                if waits.next().is_none() {
+                    return Err("state_not_saved");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let raw = serde_json::to_string(state).map_err(|_| "invalid_handoff_state")?;
+        writer
+            .connection()
+            .execute(
+                "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
+                 VALUES(?1,?2,?3,1,?4) ON CONFLICT(scope,setting_key) DO UPDATE SET
+                 value_json=excluded.value_json,revision=revision+1,updated_at=excluded.updated_at",
+                rusqlite::params![scope, session, raw, now.to_string()],
+            )
+            .map_err(|_| "store_unavailable")?;
+        Ok(())
+    }
+
     async fn check_handoff(&self, identity: &ConnectionIdentity, session_ref: &str) -> Result<()> {
         let principal = self.source.principal(identity)?;
         let session = SessionRef(session_ref.to_owned());
@@ -239,22 +266,7 @@ impl WaitAutomationApplication {
         let Some(_lock) = wake_lock(&self.authority, &lock)? else {
             return Ok(());
         };
-        let mut state: State = {
-            let Some((_gate, writer)) = uncontended(self.authority.lock())? else {
-                return Ok(());
-            };
-            writer
-                .get_setting_versioned(&scope, &session.0)
-                .map_err(|_| "store_unavailable")?
-                .map(|(_, raw)| serde_json::from_str(&raw))
-                .transpose()
-                .map_err(|_| "invalid_handoff_state")?
-                .unwrap_or_default()
-        };
-        if now < state.due {
-            return Ok(());
-        }
-        let Some(watcher) = &self.handoff else {
+        let Some(watcher) = &self.watchdog else {
             return Ok(());
         };
         // A human stop on the chat is the human's decision: never click past it.
@@ -271,20 +283,47 @@ impl WaitAutomationApplication {
             native_session_id: address.native_session_id.clone(),
         };
         let questions = Store::open(&self.authority.db.with_extension("human-requests.sqlite"))?;
-        let question = questions.has_outstanding(&human)?;
+        let mut state: State = {
+            let Some((_gate, writer)) = uncontended(self.authority.lock())? else {
+                return Ok(());
+            };
+            writer
+                .get_setting_versioned(&scope, &session.0)
+                .map_err(|_| "store_unavailable")?
+                .map(|(_, raw)| serde_json::from_str(&raw))
+                .transpose()
+                .map_err(|_| "invalid_handoff_state")?
+                .unwrap_or_default()
+        };
+        if now < state.due {
+            return Ok(());
+        }
+        let native = address.native_session_id.clone();
         let (status, handoff) = tokio::task::spawn_blocking({
             let (control, address) = (watcher.control.clone(), address.clone());
             move || control.handoff_observe(&address)
         })
         .await
         .map_err(|_| "observation_failed")?
-        .and_then(|value| observation(&value, &address.native_session_id))
+        .and_then(|value| observation(&value, &native))
         .unwrap_or_default();
-        if state.key.as_deref() != handoff.as_ref().map(|handoff| handoff.key.as_str()) {
+        // Only a real look resets the attempts: a chat that could not be observed keeps them.
+        if status.is_some() && state.key.as_deref() != handoff.as_ref().map(|handoff| handoff.key.as_str()) {
             state.key = handoff.as_ref().map(|handoff| handoff.key.clone());
             state.attempts = 0;
-            state.asked = None;
         }
+        // The question about a handoff that is gone was answered by hand or by the chat.
+        let withdrawn = if status.is_some() && handoff.is_none() { state.asked.take() } else { None };
+        if let Some(asked) = &withdrawn {
+            questions.withdraw(&human, asked)?;
+        }
+        let waiting = {
+            let Some((_gate, writer)) = uncontended(self.authority.lock())? else {
+                return Ok(());
+            };
+            !Self::blocking_rules_locked(&writer, principal, &session.0, &self.source.instance)?
+                .is_empty()
+        };
         // The owner's own switch for work that continues without a human.
         let automatic = handoff.is_none()
             || self.require_automatic_continuation(&session.0).await.is_ok();
@@ -294,20 +333,27 @@ impl WaitAutomationApplication {
             attempts: state.attempts,
             click_supported: watcher.control.handoff_click_supported(),
             held: false,
-            question,
+            question: questions.has_outstanding(&human)?,
+            waiting,
             automatic,
         });
-        let mut ask = None;
-        let mut due = match (&plan, status.as_deref()) {
-            (HandoffPlan::Ignore, Some("running")) => RUNNING_SECS,
-            (HandoffPlan::Ignore, _) => IDLE_SECS,
-            (HandoffPlan::Ask { question }, _) => {
-                if let Some(handoff) = &handoff {
-                    ask = Some((handoff.key.clone(), question.clone()));
-                }
-                ASKED_SECS
-            }
+        // Every plan ends in the next look's delay and, at most, one question.
+        let (mut due, ask): (u64, Option<(String, String)>) = match (&plan, status.as_deref()) {
+            (HandoffPlan::Ignore, Some("running")) => (RUNNING_SECS, None),
+            (HandoffPlan::Ignore, _) => (IDLE_SECS, None),
+            (HandoffPlan::Ask { question }, _) => (
+                ASKED_SECS,
+                handoff.as_ref().map(|handoff| (handoff.key.clone(), question.clone())),
+            ),
             (HandoffPlan::Click { key }, _) => {
+                if !self.handoff_still_allowed(identity, &proof, &human, &questions)? {
+                    state.due = now.saturating_add(IDLE_SECS);
+                    return self.save_handoff_state(&scope, &session.0, &state, now).await;
+                }
+                // The attempt is counted before it is made: a crash never buys a fourth click.
+                state.attempts += 1;
+                state.due = now.saturating_add(RECHECK_SECS);
+                self.save_handoff_state(&scope, &session.0, &state, now).await?;
                 let key = key.clone();
                 let clicked = tokio::task::spawn_blocking({
                     let (control, address) = (watcher.control.clone(), address.clone());
@@ -315,21 +361,22 @@ impl WaitAutomationApplication {
                 })
                 .await
                 .map_err(|_| "click_failed")?;
-                state.attempts += 1;
                 // A confirmation the page does not recognize stays on screen: ask now.
                 let unrecognized = clicked
                     .as_ref()
                     .is_some_and(|value| value["clicked"] == true && value["confirmed"] == false);
-                if let (true, Some(handoff)) = (unrecognized, &handoff) {
-                    ask = Some((
-                        handoff.key.clone(),
-                        format!(
-                            "ChatGPT просит подтвердить передачу после кнопки «{}», но Herder не нашёл кнопку подтверждения. Подтвердите в чате или ответьте, как продолжить.",
-                            handoff.text
-                        ),
-                    ));
-                }
-                RECHECK_SECS
+                (
+                    RECHECK_SECS,
+                    handoff.as_ref().filter(|_| unrecognized).map(|handoff| {
+                        (
+                            handoff.key.clone(),
+                            format!(
+                                "ChatGPT просит подтвердить передачу после кнопки «{}», но Herder не нашёл кнопку подтверждения. Подтвердите в чате или ответьте, как продолжить.",
+                                handoff.text
+                            ),
+                        )
+                    }),
+                )
             }
         };
         if let Some((key, question)) = &ask {
@@ -341,30 +388,7 @@ impl WaitAutomationApplication {
             due = ASKED_SECS;
         }
         state.due = now.saturating_add(due);
-        // A click that is not recorded would be repeated, so wait briefly for the gate.
-        let (_gate, writer) = {
-            let mut waits = 0..50;
-            loop {
-                if let Some(locked) = uncontended(self.authority.lock())? {
-                    break locked;
-                }
-                if waits.next().is_none() {
-                    return Err("state_not_saved");
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        };
-        let raw = serde_json::to_string(&state).map_err(|_| "invalid_handoff_state")?;
-        writer
-            .connection()
-            .execute(
-                "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
-                 VALUES(?1,?2,?3,1,?4) ON CONFLICT(scope,setting_key) DO UPDATE SET
-                 value_json=excluded.value_json,revision=revision+1,updated_at=excluded.updated_at",
-                rusqlite::params![scope, session.0, raw, now.to_string()],
-            )
-            .map_err(|_| "store_unavailable")?;
-        Ok(())
+        self.save_handoff_state(&scope, &session.0, &state, now).await
     }
 
     fn ask_handoff(
@@ -392,21 +416,10 @@ impl WaitAutomationApplication {
     }
 }
 
-/// Ticks in its own owner slot (see `WaitAutomationApplication::handoff_tick`).
-pub struct HandoffTick(pub(crate) Arc<WaitAutomationApplication>);
-
-impl AutomationTick for HandoffTick {
-    fn tick<'a>(
-        &'a self,
-        identity: &'a ConnectionIdentity,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        Box::pin(self.0.tick_handoffs(identity))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::chatgpt::printable;
 
     const KEY: &str = r#"["m1","Продолжить разработку PR 1"]"#;
     const LABEL: &str = "Продолжить разработку PR 1";
@@ -430,6 +443,7 @@ mod tests {
             click_supported: true,
             held: false,
             question: false,
+            waiting: false,
             automatic: true,
         };
         let click = || HandoffPlan::Click { key: KEY.into() };
@@ -444,6 +458,7 @@ mod tests {
             ("unobserved chat", HandoffView { status: None, ..base.clone() }, HandoffPlan::Ignore),
             ("human stop", HandoffView { held: true, ..base.clone() }, HandoffPlan::Ignore),
             ("open human question", HandoffView { question: true, ..base.clone() }, HandoffPlan::Ignore),
+            ("blocking wait rule", HandoffView { waiting: true, ..base.clone() }, HandoffPlan::Ignore),
             (
                 "out of attempts",
                 HandoffView { attempts: MAX_ATTEMPTS, ..base.clone() },
@@ -472,26 +487,28 @@ mod tests {
     }
 
     #[test]
-    fn observation_accepts_only_this_chat_with_printable_fields() {
+    fn observation_accepts_only_this_chat_and_classifies_the_button_itself() {
         let native = "chatgpt::draft%3Ad4d3aca8-4e09-4d0b-9187-5823fc7737aa";
         let pending = json!({"key": KEY, "text": LABEL, "kind": "continue"});
-        let chat = |status: &str, handoff: Option<Handoff>| {
-            Some((Some(status.to_owned()), handoff))
+        let chat = |status: Option<&str>, handoff: Option<Handoff>| {
+            (status.map(str::to_owned), handoff)
         };
         for (name, value, expected) in [
-            ("pending", json!({"id": native, "status": "idle", "handoff": pending}), chat("idle", Some(handoff("continue")))),
-            ("none", json!({"id": native, "status": "running", "handoff": null}), chat("running", None)),
-            ("unknown kind", json!({"id": native, "status": "idle", "handoff": {"key": KEY, "text": LABEL, "kind": "button"}}), chat("idle", Some(handoff("other")))),
-            ("control character in label", json!({"id": native, "status": "idle", "handoff": {"key": KEY, "text": "Продолжить\n", "kind": "continue"}}), chat("idle", None)),
-            ("oversized key", json!({"id": native, "status": "idle", "handoff": {"key": "k".repeat(513), "text": LABEL, "kind": "continue"}}), chat("idle", None)),
-            ("missing key", json!({"id": native, "status": "idle", "handoff": {"text": LABEL, "kind": "continue"}}), chat("idle", None)),
-            ("string handoff", json!({"id": native, "status": "idle", "handoff": "yes"}), chat("idle", None)),
-            ("no status", json!({"id": native, "handoff": pending}), Some((None, Some(handoff("continue"))))),
+            ("pending", json!({"id": native, "status": "idle", "handoff": pending}), Some(chat(Some("idle"), Some(handoff("continue"))))),
+            ("none", json!({"id": native, "status": "running", "handoff": null}), Some(chat(Some("running"), None))),
+            ("kind is not trusted from the wire", json!({"id": native, "status": "idle", "handoff": {"key": KEY, "text": LABEL, "kind": "button"}}), Some(chat(Some("idle"), Some(handoff("continue"))))),
+            ("unknown label is a question, not nothing", json!({"id": native, "status": "idle", "handoff": {"key": KEY, "text": "Открыть PR", "kind": "continue"}}),
+                Some(chat(Some("idle"), Some(Handoff { key: KEY.into(), text: "Открыть PR".into(), kind: "other".into() })))),
+            ("odd label is cleaned, not hidden", json!({"id": native, "status": "idle", "handoff": {"key": KEY, "text": "Продолжить\n", "kind": "continue"}}),
+                Some(chat(Some("idle"), Some(Handoff { key: KEY.into(), text: "Продолжить".into(), kind: "continue".into() })))),
+            ("missing key", json!({"id": native, "status": "idle", "handoff": {"text": LABEL, "kind": "continue"}}), None),
+            ("string handoff", json!({"id": native, "status": "idle", "handoff": "yes"}), None),
             ("another chat", json!({"id": "chatgpt::other", "status": "idle", "handoff": pending}), None),
             ("no id", json!({"status": "idle", "handoff": pending}), None),
         ] {
             assert_eq!(observation(&value, native), expected, "{name}");
         }
+        assert_eq!(printable(" a\u{0}b \n c  d ", 10), "a b c d");
     }
 
     #[test]
