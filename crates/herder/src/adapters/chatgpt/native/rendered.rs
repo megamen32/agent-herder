@@ -206,7 +206,12 @@ impl ChatGptReader {
         ticket: &str,
         text: &str,
     ) -> Result<(String, String), ChatGptReadError> {
-        let observation = dom(self, json!({"scope":self.account_scope,"gateDenied":true})).await?;
+        let observation = dom(
+            self,
+            json!({"scope":self.account_scope,"gateDenied":true,
+            "cachePolicy":super::super::passive::watchdog_cache_policy()}),
+        )
+        .await?;
         let snapshot =
             serde_json::from_str(observation["snapshot"].as_str().ok_or(InvalidResponse)?)
                 .map_err(|_| InvalidResponse)?;

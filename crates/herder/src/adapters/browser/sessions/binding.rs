@@ -1,6 +1,48 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
+#[derive(Debug, PartialEq)]
+enum Plan {
+    Observe,
+    Replay,
+    Ask,
+    Bind,
+    Conflict,
+}
+
+fn plan(state: DraftState, confirm: Option<&str>, digest: Option<&str>) -> Plan {
+    use Plan::*;
+    match (state, confirm, digest) {
+        (DraftState::Uncertain, _, None) => Observe,
+        (DraftState::Admitted, Some(_), None) => Replay,
+        (DraftState::Admitted | DraftState::Uncertain, Some(answer), Some(actual))
+            if answer == actual && actual != "unseen" =>
+        {
+            Bind
+        }
+        (DraftState::Uncertain, _, Some(_)) => Ask,
+        _ => Conflict,
+    }
+}
+
+#[test]
+fn approval_is_specific_to_the_visible_candidate() {
+    use DraftState::*;
+    use Plan::*;
+    for (state, answer, digest, expected) in [
+        (Uncertain, None, None, Observe),
+        (Admitted, Some("a"), None, Replay),
+        (Uncertain, Some("a"), Some("b"), Ask),
+        (Uncertain, Some("a"), Some("a"), Bind),
+        (Uncertain, Some("unseen"), Some("unseen"), Ask),
+        (Admitted, Some("a"), Some("b"), Conflict),
+        (Pending, None, None, Conflict),
+        (Admitted, Some("a"), Some("a"), Bind),
+    ] {
+        assert_eq!(plan(state, answer, digest), expected);
+    }
+}
+
 impl Sessions {
     pub(in crate::adapters::browser) async fn binding(
         &mut self,
@@ -18,12 +60,13 @@ impl Sessions {
             .filter(|a| p["input"] == a.input)
             .ok_or(RpcError::Identity)?;
         let ticket = a.ticket.as_deref().ok_or(RpcError::Identity)?;
-        let (route, message) = match draft.state {
-            DraftState::Admitted if !p["confirm"].is_null() => (
+        let confirm = p["confirm"].as_str();
+        let (route, message) = match plan(draft.state, confirm, None) {
+            Plan::Replay => (
                 draft.remote_id.ok_or(RpcError::Identity)?,
                 draft.first_message.ok_or(RpcError::Identity)?,
             ),
-            DraftState::Uncertain => {
+            Plan::Observe => {
                 let observed = async {
                     let mut attached = None;
                     let page = if self.anchor.target() == a.target {
@@ -68,14 +111,15 @@ impl Sessions {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-        if p["confirm"] != digest {
-            if draft.state == DraftState::Admitted {
-                return Err(RpcError::Identity);
+        match plan(draft.state, confirm, Some(&digest)) {
+            Plan::Bind => (),
+            Plan::Ask => {
+                self.drafts
+                    .require_approval(&key, ticket, &digest)
+                    .map_err(stored_error)?;
+                return Ok(json!({"route":route,"text":a.text,"digest":digest}));
             }
-            self.drafts
-                .require_approval(&key, ticket, &digest)
-                .map_err(stored_error)?;
-            return Ok(json!({"route":route,"text":a.text,"digest":digest}));
+            _ => return Err(RpcError::Identity),
         }
         self.drafts
             .bind_checked(&key, &route, &message, &a.target, Some(&digest))

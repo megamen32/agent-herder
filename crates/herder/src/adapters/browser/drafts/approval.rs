@@ -17,6 +17,32 @@ pub(super) fn check_restart(store: &DraftStore, id: &str, route: &str) {
     }
 }
 
+fn needs_update(
+    state: DraftState,
+    saved: Option<&str>,
+    ticket: &str,
+    previous: Option<&str>,
+    digest: &str,
+) -> io::Result<bool> {
+    if state != DraftState::Uncertain || saved != Some(ticket) {
+        return Err(conflict());
+    }
+    Ok(previous != Some(digest))
+}
+
+#[test]
+fn only_the_same_uncertain_attempt_can_update_the_question() {
+    use DraftState::*;
+    assert!(needs_update(Admitted, Some("t"), "t", None, "a").is_err());
+    assert!(needs_update(Uncertain, Some("x"), "t", None, "a").is_err());
+    for (old, changed) in [(None, true), (Some("a"), false), (Some("b"), true)] {
+        assert_eq!(
+            needs_update(Uncertain, Some("t"), "t", old, "a").unwrap(),
+            changed
+        );
+    }
+}
+
 impl DraftStore {
     // Once a candidate is shown, late receipt recovery cannot silently override the answer.
     pub(in crate::adapters::browser) fn require_approval(
@@ -28,20 +54,16 @@ impl DraftStore {
         let (provider, dir, guard) = self.directory(false)?;
         guard.lock()?;
         let mut record = read_record(&dir, provider, id)?;
-        if record.state != DraftState::Uncertain
-            || record
+        if !needs_update(
+            record.state,
+            record
                 .chatgpt_attempt
                 .as_ref()
-                .and_then(|a| a.ticket.as_deref())
-                != Some(ticket)
-        {
-            return Err(conflict());
-        }
-        if record
-            .extra
-            .get("bindingApproval")
-            .is_some_and(|previous| previous == digest)
-        {
+                .and_then(|a| a.ticket.as_deref()),
+            ticket,
+            record.extra.get("bindingApproval").and_then(|v| v.as_str()),
+            digest,
+        )? {
             return Ok(());
         }
         record.extra.insert("bindingApproval".into(), digest.into());
