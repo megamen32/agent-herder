@@ -146,7 +146,7 @@ impl QuotaSource for PlanSource {
         b.error_class = v["error_class"].as_str().map(str::to_owned);
         b.used_percent = v["used_percent"].as_f64();
         b.reset_at = v["reset_at"].as_i64();
-        if crate::adapters::quota_providers::exhausted(self.kind, &v) {
+        if v["call_count_exhausted"] == true {
             b.remaining = Some(0);
         }
         if b.state == "reported" && b.remaining.is_none() {
@@ -203,15 +203,14 @@ async fn read_snapshot(
     let result = bounded(move || async move {
         Ok(match source {
             crate::adapters::quota_providers::Source::Router(router) => {
-                RouterSource {
-                    router,
-                    model,
-                }
-                .read()
-                .await
+                RouterSource { router, model }.read().await
             }
-            crate::adapters::quota_providers::Source::Unknown => Pool::unknown("unrecognized_provider"),
-            crate::adapters::quota_providers::Source::Plan(kind) => PlanSource { kind, home }.read().await,
+            crate::adapters::quota_providers::Source::Unknown => {
+                Pool::unknown("unrecognized_provider")
+            }
+            crate::adapters::quota_providers::Source::Plan(kind) => {
+                PlanSource { kind, home }.read().await
+            }
         })
     })
     .await;

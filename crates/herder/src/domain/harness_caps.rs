@@ -114,8 +114,16 @@ impl HarnessCaps {
             quota_fallback: caps.get("quotaFallback") == Some(&Value::Bool(true)),
             quota_operator: caps.get("quotaOperator") == Some(&Value::Bool(true)),
             quota_retry_429: caps.get("quotaRetry429") == Some(&Value::Bool(true)),
-            quota_continuation_prefix: caps.get("quotaContinuationPrefix").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
-            quota_restricted_pattern: caps.get("quotaRestrictedPattern").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
+            quota_continuation_prefix: caps
+                .get("quotaContinuationPrefix")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            quota_restricted_pattern: caps
+                .get("quotaRestrictedPattern")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         })
     }
 }
@@ -246,7 +254,10 @@ mod tests {
         assert!(!empty.quota_retry_429);
         let caps = HarnessCaps::from_init(&json!({"harness":"any","capabilities":{
             "quotaWait":true,"quotaFallback":true,"quotaOperator":true,"quotaRetry429":true
-        }})).unwrap();
-        assert!(caps.quota_wait && caps.quota_fallback && caps.quota_operator && caps.quota_retry_429);
+        }}))
+        .unwrap();
+        assert!(
+            caps.quota_wait && caps.quota_fallback && caps.quota_operator && caps.quota_retry_429
+        );
     }
 }

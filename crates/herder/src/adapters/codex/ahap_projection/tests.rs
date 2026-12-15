@@ -21,6 +21,8 @@ fn lifecycle_profile_is_partial() {
     assert!(!METHODS.contains(&"cancelTurn"));
     let init = profile(METHODS).initialize_result();
     let caps = crate::domain::harness_caps::HarnessCaps::from_init(&init).unwrap();
+    assert!(caps.quota_wait && caps.quota_retry_429);
+    assert!(!caps.quota_fallback && !caps.quota_operator);
     assert_eq!(caps.stop_hook_ingress.as_deref(), Some("codex-stop-hook-v1"));
     assert!(!caps.single_turn);
     assert!(caps.quick_snapshot_or_native && caps.full_list && caps.quick_skip_models);

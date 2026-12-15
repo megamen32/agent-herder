@@ -2,15 +2,15 @@
 //! persist the claim before rereading native state. Only the winner owns a Ticket.
 #[cfg(test)]
 mod tests;
-use super::launcher_identity::{admission, Admission, SendFacts};
-use super::launcher_models::{candidates, first_attempt, Mode};
+use super::launcher_identity::{Admission, SendFacts, admission};
+use super::launcher_models::{Mode, candidates, first_attempt};
 use crate::domain::harness_caps::HarnessCaps;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind<'a> {
     Quota,
     Provider,
-    Codex429,
+    RateLimit429,
     Cohort {
         authorization: &'a str,
         completed: i64,
@@ -35,7 +35,7 @@ pub struct Proof<'a> {
 
 #[derive(Clone, Copy)]
 pub struct Read<'a> {
-    pub snapshot: Option<&'a OpenCode<'a>>,
+    pub snapshot: Option<&'a NativeSnapshot<'a>>,
     pub session: &'a str,
     pub cwd: &'a str,
     pub harness: &'a str,
@@ -52,9 +52,9 @@ pub struct Read<'a> {
     pub allowed: &'a [&'a str],
 }
 
-/// Facts from the five OpenCode reads. Missing or malformed responses yield
+/// Facts from native reads. Missing or malformed responses yield
 /// no snapshot. Token covers the ordered metadata projection, never user text.
-pub struct OpenCode<'a> {
+pub struct NativeSnapshot<'a> {
     pub session: &'a str,
     pub cwd: &'a str,
     pub model: &'a str,
@@ -71,7 +71,7 @@ pub struct OpenCode<'a> {
     pub token: &'a str,
 }
 
-fn reread(r: Read, s: &OpenCode) -> bool {
+fn reread(r: Read, s: &NativeSnapshot) -> bool {
     let Kind::Continuation {
         native,
         token,
@@ -140,7 +140,7 @@ fn valid(p: Proof, r: Read, now: i64) -> bool {
     }
     match p.kind {
         Kind::Quota => r.wait && r.caps.quota_wait || r.fallback && r.caps.quota_fallback,
-        Kind::Codex429 => r.caps.quota_retry_429 && r.wait,
+        Kind::RateLimit429 => r.caps.quota_retry_429 && r.caps.quota_wait && r.wait,
         Kind::Provider => {
             r.caps.quota_operator
                 && r.fallback
@@ -228,7 +228,7 @@ pub fn enroll<'a>(
                 {
                     return None;
                 }
-                if p.kind == Kind::Codex429 && o.proof.kind == Kind::Codex429 {
+                if p.kind == Kind::RateLimit429 && o.proof.kind == Kind::RateLimit429 {
                     attempts = o.attempts;
                 }
             }
@@ -253,7 +253,12 @@ pub fn enroll<'a>(
         } else {
             configured
         };
-    let models = candidates(fallback, current, mode, r.caps.quota_continuation_prefix.as_deref());
+    let models = candidates(
+        fallback,
+        current,
+        mode,
+        r.caps.quota_continuation_prefix.as_deref(),
+    );
     if models.is_empty()
         || matches!(mode, Mode::Cohort | Mode::Continuation)
             && !models.iter().any(|m| r.allowed.contains(m))

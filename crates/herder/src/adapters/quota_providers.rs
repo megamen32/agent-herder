@@ -14,14 +14,25 @@ use std::{
 const READ_BUDGET: Duration = Duration::from_millis(4000);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Provider { Glm, MiniMax, Codex }
+pub enum Provider {
+    Glm,
+    MiniMax,
+    Codex,
+}
 
 pub fn model_provider(model: &str) -> Option<Provider> {
     let model = model.to_ascii_lowercase();
-    if model.starts_with("codex/") || model.starts_with("gpt-") { return Some(Provider::Codex); }
-    let route = model.strip_prefix("account:").or_else(|| model.strip_prefix("omniroute/")).unwrap_or(&model);
+    if model.starts_with("codex/") || model.starts_with("gpt-") {
+        return Some(Provider::Codex);
+    }
+    let route = model
+        .strip_prefix("account:")
+        .or_else(|| model.strip_prefix("omniroute/"))
+        .unwrap_or(&model);
     match route.split_once('/')?.0 {
-        "glm" | "zai" | "z-ai" | "zai-individual-coding-plan" | "zai-coding-plan" => Some(Provider::Glm),
+        "glm" | "zai" | "z-ai" | "zai-individual-coding-plan" | "zai-coding-plan" => {
+            Some(Provider::Glm)
+        }
         "minimax-coding-plan" => Some(Provider::MiniMax),
         _ => None,
     }
@@ -32,12 +43,20 @@ pub fn adapter(provider: &str, base_url: Option<&str>) -> &'static str {
         .and_then(|s| reqwest::Url::parse(s).ok())
         .and_then(|u| u.host_str().map(str::to_owned))
         .unwrap_or_default();
-    if host.split('.').any(|p| p == "ocx" || p == "opencodex") { return "ocx"; }
-    if host.split('.').any(|p| p == "omniroute") { return "omniroute"; }
+    if host.split('.').any(|p| p == "ocx" || p == "opencodex") {
+        return "ocx";
+    }
+    if host.split('.').any(|p| p == "omniroute") {
+        return "omniroute";
+    }
     match provider.to_ascii_lowercase().as_str() {
         "ocx" | "opencodex" => "ocx",
         "omniroute" => "omniroute",
-        "openai" | "codex" if base_url.is_none() || matches!(host.as_str(), "api.openai.com" | "chatgpt.com") => "codex",
+        "openai" | "codex"
+            if base_url.is_none() || matches!(host.as_str(), "api.openai.com" | "chatgpt.com") =>
+        {
+            "codex"
+        }
         "zai" | "glm" | "z-ai" => "glm",
         "minimax" | "minimax-coding-plan" => "minimax",
         _ => "unknown",
@@ -61,7 +80,8 @@ pub fn source(provider: &str, base_url: Option<&str>) -> (&'static str, Source) 
 }
 
 pub fn exhausted(kind: &str, result: &Value) -> bool {
-    result["state"] == "reported" && result["limit_reached"] == true
+    result["state"] == "reported"
+        && result["limit_reached"] == true
         && (kind != "codex" || result["allowed"] == false)
 }
 
@@ -371,7 +391,9 @@ pub async fn read_provider(provider: &str, home: Option<&std::path::Path>) -> Va
         ),
         _ => return unavailable(provider, "unsupported_provider"),
     };
-    fetch(&client, provider, endpoint, credentials, now).await
+    let mut result = fetch(&client, provider, endpoint, credentials, now).await;
+    result["call_count_exhausted"] = json!(exhausted(provider, &result));
+    result
 }
 /// One lens reading is reused for ten seconds, like an interface snapshot, so
 /// a slow provider is not paid for by every `discover` and `watch status`.

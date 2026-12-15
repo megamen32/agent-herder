@@ -3,10 +3,16 @@ use super::*;
 const MODEL: &str = "omniroute/a";
 const ALT: &str = "omniroute/b";
 static FULL: std::sync::LazyLock<HarnessCaps> = std::sync::LazyLock::new(|| HarnessCaps {
-    quota_wait: true, quota_fallback: true, quota_operator: true, quota_continuation_prefix: Some("omniroute/".into()), ..Default::default()
+    quota_wait: true,
+    quota_fallback: true,
+    quota_operator: true,
+    quota_continuation_prefix: Some("omniroute/".into()),
+    ..Default::default()
 });
 static RETRY: std::sync::LazyLock<HarnessCaps> = std::sync::LazyLock::new(|| HarnessCaps {
-    quota_wait: true, quota_retry_429: true, ..Default::default()
+    quota_wait: true,
+    quota_retry_429: true,
+    ..Default::default()
 });
 
 fn read(kind: Kind<'static>) -> Read<'static> {
@@ -78,7 +84,7 @@ fn provider_window_and_exact_lineage() {
 
 #[test]
 fn codex_cap_survives_successive_native_turns() {
-    let mut r = read(Kind::Codex429);
+    let mut r = read(Kind::RateLimit429);
     r.harness = "codex";
     r.caps = &RETRY;
     r.model = "gpt-6.1-terra";
@@ -158,7 +164,7 @@ fn one_shot_continuation_archives_receipt_and_rereads_after_claim() {
         ..Default::default()
     };
     assert!(settle(&mut old, &key, &f, false, 0));
-    let s = OpenCode {
+    let s = NativeSnapshot {
         session: "s",
         cwd: "/p",
         model: ALT,
@@ -198,20 +204,22 @@ fn one_shot_continuation_archives_receipt_and_rereads_after_claim() {
     assert!(claim(&mut q, 4, fresh, "old", 2).is_none());
     let mut changed = q.clone();
     let t = claim(&mut changed, 4, fresh, "new", 2).unwrap();
-    let drift = OpenCode {
+    let drift = NativeSnapshot {
         token: "changed",
         ..s
     };
-    assert!(dispatch(
-        &mut changed,
-        t,
-        Read {
-            snapshot: Some(&drift),
-            ..fresh
-        },
-        2
-    )
-    .is_none());
+    assert!(
+        dispatch(
+            &mut changed,
+            t,
+            Read {
+                snapshot: Some(&drift),
+                ..fresh
+            },
+            2
+        )
+        .is_none()
+    );
     assert_eq!(changed.phase, Phase::Changed);
     let t = claim(&mut q, 4, fresh, "new", 2).unwrap();
     let next = dispatch(&mut q, t, fresh, 2).unwrap();

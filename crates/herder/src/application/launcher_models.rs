@@ -1,7 +1,7 @@
 //! Pure launcher decisions on an already resolved project and native catalog snapshot.
+use crate::domain::harness_caps::HarnessCaps;
 use regex::Regex;
 use std::sync::LazyLock;
-use crate::domain::harness_caps::HarnessCaps;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -28,12 +28,20 @@ fn reference(model: &str, bare: bool) -> bool {
         && (ROUTE.is_match(model) || bare && CODEX.is_match(model))
 }
 
-pub fn candidates<'a>(fallbacks: &[&'a str], current: &[&'a str], mode: Mode, continuation_prefix: Option<&str>) -> Vec<&'a str> {
+pub fn candidates<'a>(
+    fallbacks: &[&'a str],
+    current: &[&'a str],
+    mode: Mode,
+    continuation_prefix: Option<&str>,
+) -> Vec<&'a str> {
     if mode == Mode::Continuation {
         return current
             .first()
             .copied()
-            .filter(|m| continuation_prefix.is_some_and(|prefix| m.starts_with(prefix)) && fallbacks.iter().any(|f| trim(f) == *m))
+            .filter(|m| {
+                continuation_prefix.is_some_and(|prefix| m.starts_with(prefix))
+                    && fallbacks.iter().any(|f| trim(f) == *m)
+            })
             .into_iter()
             .collect();
     }
@@ -183,7 +191,14 @@ pub struct Resolution<'a> {
 }
 
 fn restricted_allowed(model: &str, resolution: &Resolution<'_>) -> bool {
-    let Some(closed) = resolution.caps.quota_restricted_pattern.as_deref().and_then(|p| Regex::new(p).ok()) else { return false; };
+    let Some(closed) = resolution
+        .caps
+        .quota_restricted_pattern
+        .as_deref()
+        .and_then(|p| Regex::new(p).ok())
+    else {
+        return false;
+    };
     resolution.caps.quota_operator
         && resolution.model == model
         && !resolution.leaves.is_empty()
@@ -241,16 +256,25 @@ pub fn select(s: &Selection<'_>, mode: Mode, model: &str) -> Decision {
     }
     let prior = model == s.original || model == s.session_model;
     if unavailable && prior
-        || mode == Mode::Continuation && (model != s.original || !s.caps.quota_continuation_prefix.as_deref().is_some_and(|p| model.starts_with(p)))
+        || mode == Mode::Continuation
+            && (model != s.original
+                || !s
+                    .caps
+                    .quota_continuation_prefix
+                    .as_deref()
+                    .is_some_and(|p| model.starts_with(p)))
     {
         return Hold;
     }
-    let wait = !operator && !unavailable && s.wait_enabled && model == s.original;
+    let wait =
+        !operator && !unavailable && s.caps.quota_wait && s.wait_enabled && model == s.original;
     if s.caps.quota_retry_429 && !s.caps.quota_fallback {
         return if wait { Probe } else { Hold };
     }
     if !(s.caps.quota_wait || s.caps.quota_fallback)
-        || !(wait || (operator || s.fallback_enabled) && s.fallbacks.contains(&model))
+        || !(wait
+            || (operator || s.caps.quota_fallback && s.fallback_enabled)
+                && s.fallbacks.contains(&model))
     {
         return Hold;
     }
@@ -301,8 +325,21 @@ mod tests {
         assert!(project_models(&[A], Some(&[]), true, &[], &[]).is_empty());
         assert!(!route_allows(A, &["test/*"], &[]));
         use Decision::*;
-        let full = HarnessCaps { quota_wait: true, quota_fallback: true, quota_operator: true, quota_continuation_prefix: Some("omniroute/".into()), quota_restricted_pattern: Some("(^|[^a-z0-9])(gpt|codex|claude|anthropic)([^a-z]|$)".into()), ..Default::default() };
-        let retry = HarnessCaps { quota_wait: true, quota_retry_429: true, ..Default::default() };
+        let full = HarnessCaps {
+            quota_wait: true,
+            quota_fallback: true,
+            quota_operator: true,
+            quota_continuation_prefix: Some("omniroute/".into()),
+            quota_restricted_pattern: Some(
+                "(^|[^a-z0-9])(gpt|codex|claude|anthropic)([^a-z]|$)".into(),
+            ),
+            ..Default::default()
+        };
+        let retry = HarnessCaps {
+            quota_wait: true,
+            quota_retry_429: true,
+            ..Default::default()
+        };
         let mut s = Selection {
             caps: &full,
             original: A,
@@ -381,7 +418,8 @@ mod tests {
             candidates(
                 &["a", "b", "c", "d", "e", "f", "g", "h", "i"],
                 &[OLD],
-                Mode::Wait, None
+                Mode::Wait,
+                None
             )
             .len(),
             9
@@ -446,7 +484,9 @@ mod tests {
         q.matches_model = false;
         assert_eq!(probe(&q, 0).0, State::Unknown);
         q.matches_model = true;
-        for now in [301000, -5001] { assert_eq!(probe(&q, now).0, State::Unknown); }
+        for now in [301000, -5001] {
+            assert_eq!(probe(&q, now).0, State::Unknown);
+        }
         q.valid_until = Some(100);
         assert_eq!(probe(&q, 0), (State::Available, Some(1)));
         assert_eq!(probe(&q, 100).0, State::Unknown);
