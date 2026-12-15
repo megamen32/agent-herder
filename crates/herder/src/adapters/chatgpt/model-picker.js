@@ -39,7 +39,7 @@ return Object.assign(async function useChatGptModelPicker(wanted, {visible, paus
         if (radio || modelTokens(wanted).length < 2) {
           const before = radios.find(r => r.element.getAttribute('aria-checked') === 'true');
           const knob = () => modelMenu()?.querySelector('[data-reasoning-slider] [role="slider"]');
-          const startValue = Number(knob()?.getAttribute('aria-valuenow'));
+          const startAttr = knob()?.getAttribute('aria-valuenow'), startValue = startAttr == null ? NaN : Number(startAttr);
           const slide = async (slider, done) => {
             for (let i = 0; i < 8; i++) { press(slider, 'ArrowLeft'); await pause(120); }
             for (let i = 0; i < 8 && !done(); i++) { press(slider, 'ArrowRight'); await pause(120); }
