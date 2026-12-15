@@ -201,6 +201,25 @@ impl Store {
         Ok(won)
     }
 
+    /// Creation keys of the chat's questions that still wait for a human and were
+    /// created under `prefix` (an automation's namespace).
+    pub fn open_keys(&self, scope: &Scope, prefix: &str) -> Result<Vec<String>> {
+        let namespace = serde_json::to_string(scope).map_err(|_| "invalid_scope")?;
+        let mut stmt = self
+            .0
+            .prepare(
+                "SELECT creation_key FROM requests WHERE scope=?1 AND receipt IS NULL AND resolution IS NULL
+                 AND substr(creation_key,1,length(?2))=?2 ORDER BY rowid",
+            )
+            .map_err(|_| "store_unavailable")?;
+        let keys = stmt
+            .query_map(params![namespace, prefix], |row| row.get::<_, String>(0))
+            .map_err(|_| "store_unavailable")?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| "store_unavailable")?;
+        Ok(keys)
+    }
+
     /// The automation that asked no longer needs an answer (the chat moved on
     /// without it). Only a question nobody has answered yet is withdrawn.
     pub fn withdraw(&self, scope: &Scope, key: &str) -> Result<bool> {
@@ -258,10 +277,13 @@ mod tests {
         let record = store.create(&scope, "handoff:1", &question).unwrap();
         assert!(!store.withdraw(&scope, "handoff:other").unwrap());
         assert!(store.has_outstanding(&scope).unwrap(), "another key leaves the question open");
+        assert_eq!(store.open_keys(&scope, "handoff:").unwrap(), vec!["handoff:1".to_owned()], "only this automation's open questions");
+        assert!(store.open_keys(&scope, "stall:").unwrap().is_empty());
         assert!(store.withdraw(&scope, "handoff:1").unwrap());
         assert!(!store.has_outstanding(&scope).unwrap());
         assert_eq!(store.get(&scope, &record.request_id).unwrap().status, "cancelled", "a withdrawn question never reads as resumed");
         assert!(!store.withdraw(&scope, "handoff:1").unwrap(), "nothing left to withdraw");
+        assert!(store.open_keys(&scope, "handoff:").unwrap().is_empty());
         drop(store);
 
         let path_answered = temp("answered");
@@ -269,6 +291,7 @@ mod tests {
         let record = store.create(&scope, "handoff:2", &question).unwrap();
         store.admit(&scope, &record.request_id, "answer-in-flight").unwrap();
         assert!(!store.withdraw(&scope, "handoff:2").unwrap(), "an admitted answer is still delivered");
+        assert!(store.open_keys(&scope, "handoff:").unwrap().is_empty(), "an admitted answer is no longer an open question");
         assert!(store.has_outstanding(&scope).unwrap());
         drop(store);
         let _ = (std::fs::remove_file(&path), std::fs::remove_file(&path_answered));

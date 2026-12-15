@@ -50,16 +50,18 @@ const buttonByKey = (root, visible, key) => {
     .find(node => clickable(node, visible) && label(node) && handoffKey(messageId(node), label(node)) === key) || null;
 };
 // Some handoffs open a confirmation dialog. Only a dialog that appeared after
-// the click is answered, and only by its single non-dismissal GenUI button;
-// anything else stays on screen for the human.
-const confirmation = async (dialogs, before, isDismiss, visible, pause = ms => new Promise(resolve => setTimeout(resolve, ms))) => {
+// the click is answered, and only by its single non-dismissal GenUI button,
+// and only while the tab still shows the chat that was clicked; anything
+// else stays on screen for the human.
+const confirmation = async (dialogs, before, isDismiss, visible, stillHere, pause = ms => new Promise(resolve => setTimeout(resolve, ms))) => {
   for (let waited = 0; ; waited += 100) {
     const opened = dialogs().filter(node => !before.has(node));
     if (opened.length) {
       // Nested dialog wrappers name the same button twice.
       const buttons = [...new Set(opened.flatMap(node => [...node.querySelectorAll(BUTTONS)]))]
         .filter(node => clickable(node, visible) && label(node) && !isDismiss(label(node)));
-      if (buttons.length !== 1) return false;
+      // The person may have moved to another chat while the dialog was opening.
+      if (buttons.length !== 1 || !stillHere()) return false;
       buttons[0].click();
       return true;
     }
@@ -85,6 +87,6 @@ async function chatGptHandoff(request, {exact, fail, visible, pause}) {
   registry.set(request.key, Date.now());
   button.click();
   return {clicked: true, key: request.key, text: label(button),
-    confirmed: await confirmation(dialogs, before, isDismiss, visible, pause)};
+    confirmed: await confirmation(dialogs, before, isDismiss, visible, () => exact(id), pause)};
 }
 Object.assign(chatGptHandoff, {handoffButtons, confirmation, handoffKey, lastTurn});

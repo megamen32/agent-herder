@@ -131,7 +131,8 @@ test('the operation clicks one exact button once and answers only a dialog the c
   const document = parse(`<main>${user('Задача')}${handoffTurn('Продолжить разработку PR 1')}</main>`);
   const context = sandbox(document);
   const op = await vm.runInContext(source + '\n;chatGptHandoff', context);
-  const helpers = {exact: id => id === 'conv-1', fail: reason => { throw new Error(reason); }, visible: () => true, pause: async () => {}};
+  let route = 'conv-1';
+  const helpers = {exact: id => id === route, fail: reason => { throw new Error(reason); }, visible: () => true, pause: async () => {}};
   const key = genUi('Продолжить разработку PR 1');
   assert.deepEqual(plain(await op({op: 'handoff', id: 'conv-1'}, helpers)), [{key, text: 'Продолжить разработку PR 1', messageId: M1}]);
   await assert.rejects(op({op: 'handoff', id: 'other'}, helpers), /identity/, 'wrong conversation route');
@@ -167,6 +168,14 @@ test('the operation clicks one exact button once and answers only a dialog the c
   assert.deepEqual(plain(await click()), {clicked: true, key, text: 'Продолжить разработку PR 1', confirmed: true}, 'nested dialog wrappers');
   assert.equal(document.querySelector('[role="dialog"]').querySelectorAll('button')[1].clicks, 1);
   document.querySelector('[aria-modal]').remove();
+  await vm.runInContext(`globalThis[Symbol.for('agent-herder.chatgpt.handoff')].clear()`, context);
+
+  // A dialog of another chat that opened while the person navigated away is never confirmed.
+  target.onclick = () => { append(main(), '<div role="dialog"><button data-d-component="button">Delete chat</button></div>'); route = 'conv-2'; };
+  assert.deepEqual(plain(await click()), {clicked: true, key, text: 'Продолжить разработку PR 1', confirmed: false}, 'another chat is on screen');
+  assert.equal(document.querySelector('[role="dialog"] button').clicks, 0);
+  route = 'conv-1';
+  document.querySelector('[role="dialog"]').remove();
   await vm.runInContext(`globalThis[Symbol.for('agent-herder.chatgpt.handoff')].clear()`, context);
 
   // A new dialog with two candidate buttons, or only a dismissal, is not guessed at.

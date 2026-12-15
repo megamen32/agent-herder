@@ -46,6 +46,19 @@ pub enum HandoffPlan {
     Ignore,
 }
 
+/// The questions the watcher may ask about one button. They also name the
+/// question: the same wording for the same button and episode is the same question.
+pub fn wordings(text: &str) -> [String; WORDINGS] {
+    [
+        format!("ChatGPT закончил ответ кнопкой «{text}», которую Herder не узнаёт. Нажать её в чате или ответить, как продолжить?"),
+        format!("ChatGPT ждёт нажатия кнопки «{text}», но автоматическое продолжение сессии выключено. Нажать её в чате или ответить, как продолжить?"),
+        format!("ChatGPT ждёт нажатия кнопки «{text}», но этот транспорт не умеет её нажать. Нажмите её в чате или ответьте, как продолжить."),
+        format!("Herder пытался нажать кнопку «{text}» {MAX_ATTEMPTS} раза, ChatGPT не отреагировал. Как продолжить работу?"),
+        format!("ChatGPT просит подтвердить передачу после кнопки «{text}», но Herder не нашёл кнопку подтверждения. Подтвердите в чате или ответьте, как продолжить."),
+    ]
+}
+pub const WORDINGS: usize = 5;
+
 /// A handoff is acted on only in an idle chat that no human or wait rule holds.
 pub fn handoff_plan(view: HandoffView) -> HandoffPlan {
     let Some(handoff) = view
@@ -57,30 +70,19 @@ pub fn handoff_plan(view: HandoffView) -> HandoffPlan {
     if view.status != Some("idle") {
         return HandoffPlan::Ignore;
     }
+    let [unknown, continuation_off, cannot_click, exhausted, _] = wordings(&handoff.text);
     let ask = |question: String| HandoffPlan::Ask { question };
     if handoff.kind != "continue" {
-        return ask(format!(
-            "ChatGPT закончил ответ кнопкой «{}», которую Herder не узнаёт. Нажать её в чате или ответить, как продолжить?",
-            handoff.text
-        ));
+        return ask(unknown);
     }
     if !view.automatic {
-        return ask(format!(
-            "ChatGPT ждёт нажатия кнопки «{}», но автоматическое продолжение сессии выключено. Нажать её в чате или ответить, как продолжить?",
-            handoff.text
-        ));
+        return ask(continuation_off);
     }
     if !view.click_supported {
-        return ask(format!(
-            "ChatGPT ждёт нажатия кнопки «{}», но этот транспорт не умеет её нажать. Нажмите её в чате или ответьте, как продолжить.",
-            handoff.text
-        ));
+        return ask(cannot_click);
     }
     if view.attempts >= MAX_ATTEMPTS {
-        return ask(format!(
-            "Herder пытался нажать кнопку «{}» {} раза, ChatGPT не отреагировал. Как продолжить работу?",
-            handoff.text, view.attempts
-        ));
+        return ask(exhausted);
     }
     HandoffPlan::Click {
         key: handoff.key.clone(),
@@ -112,7 +114,8 @@ pub fn observation(value: &Value, native_session_id: &str) -> Option<(Option<Str
     Some((value["status"].as_str().map(str::to_owned), handoff))
 }
 
-/// What the owner remembers about one chat between looks.
+/// What the owner remembers about one chat between looks. Which questions are
+/// open is read from the question store, never remembered here.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
@@ -121,24 +124,25 @@ pub struct State {
     /// The handoff the attempts below belong to.
     pub key: Option<String>,
     pub attempts: u32,
-    /// The question already asked in this episode: the human is not asked twice.
-    pub asked: Option<String>,
     /// Counts the times the chat showed another handoff (or none), so a button
     /// that comes back after its question was withdrawn gets a fresh question.
     pub episode: u64,
 }
 
+/// Namespace of this watcher's questions in the chat's question store.
+pub const NAMESPACE: &str = "handoff:";
+
 /// One human question per chat, handoff episode and wording.
 pub fn question_key(session: &str, key: &str, episode: u64, question: &str) -> String {
     let digest = Sha256::digest(json!([session, key, episode, question]).to_string());
-    format!("handoff:{}", digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>())
+    format!("{NAMESPACE}{}", digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>())
 }
 
 /// What the owner does after one look.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Effects {
-    /// The question about the previous handoff no longer applies.
-    pub withdraw: Option<String>,
+    /// Open questions of this chat that are no longer about its current handoff.
+    pub withdraw: Vec<String>,
     pub act: Option<Action>,
 }
 
@@ -153,38 +157,50 @@ pub enum Action {
     },
 }
 
+/// The questions that would be asked about this handoff in this episode.
+pub fn current_keys(session: &str, key: &str, episode: u64, text: &str) -> Vec<String> {
+    wordings(text)
+        .into_iter()
+        .map(|question| question_key(session, key, episode, &question))
+        .collect()
+}
+
+/// This watcher's open questions that are not among the current ones: they were
+/// asked about a handoff the chat no longer shows, and their answer is no longer
+/// needed. A question of any other automation is never named.
+pub fn stale(open: &[String], current: &[String]) -> Vec<String> {
+    open.iter().filter(|key| key.starts_with(NAMESPACE) && !current.contains(key)).cloned().collect()
+}
+
 /// One look at the chat, folded into the state. A look that says nothing about
-/// the chat (no tab, an error) keeps the budget and the question of the handoff
-/// seen before; a look that shows another handoff, or none, starts a new
-/// episode. A click is reserved here, before it is made, so a crash never buys
-/// a fourth click.
-pub fn decide(mut state: State, view: HandoffView, session: &str, now: u64) -> (State, Effects) {
+/// the chat (no tab, an error) keeps the budget and changes nothing else; a look
+/// that shows another handoff, or none, starts a new episode. A click is
+/// reserved here, before it is made, so a crash never buys a fourth click.
+pub fn decide(mut state: State, view: HandoffView, open: &[String], session: &str, now: u64) -> (State, Effects) {
     let mut effects = Effects::default();
     if !matches!(view.status, Some("idle" | "running")) {
         state.due = now.saturating_add(IDLE_SECS);
         return (state, effects);
     }
-    let key = view.handoff.map(|handoff| handoff.key.as_str());
-    if state.key.as_deref() != key {
+    let key = view.handoff.map(|handoff| handoff.key.as_str()).unwrap_or_default();
+    let text = view.handoff.map(|handoff| handoff.text.as_str()).unwrap_or_default();
+    if state.key.as_deref() != view.handoff.map(|handoff| handoff.key.as_str()) {
         state.episode = state.episode.wrapping_add(1);
-        state.key = key.map(str::to_owned);
+        state.key = (!key.is_empty()).then(|| key.to_owned());
         state.attempts = 0;
-        effects.withdraw = state.asked.take();
     }
+    effects.withdraw = stale(open, &current_keys(session, key, state.episode, text));
     // The budget is the state's, not the caller's: the look never brings its own count.
     let view = HandoffView { attempts: state.attempts, ..view };
-    let ask = |state: &mut State, question: String| {
-        let key = question_key(session, key.unwrap_or_default(), state.episode, &question);
-        let fresh = state.asked.as_deref() != Some(key.as_str());
-        state.asked = Some(key.clone());
-        fresh.then_some(Action::Ask { key, question })
-    };
     let running = view.status == Some("running");
     let due = match handoff_plan(view) {
         HandoffPlan::Ignore if running => RUNNING_SECS,
         HandoffPlan::Ignore => IDLE_SECS,
         HandoffPlan::Ask { question } => {
-            effects.act = ask(&mut state, question);
+            effects.act = Some(Action::Ask {
+                key: question_key(session, key, state.episode, &question),
+                question,
+            });
             ASKED_SECS
         }
         HandoffPlan::Click { key } => {
@@ -207,24 +223,15 @@ pub fn release(mut state: State, now: u64) -> State {
 
 /// Fold the page's answer to a click into the state. A confirmation the page
 /// does not recognize stays on screen, so the human is asked right away.
-pub fn settle(
-    mut state: State,
-    handoff: Option<&Handoff>,
-    clicked: Option<&Value>,
-    session: &str,
-    now: u64,
-) -> (State, Option<Action>) {
+pub fn settle(state: State, handoff: Option<&Handoff>, clicked: Option<&Value>, session: &str, now: u64) -> (State, Option<Action>) {
     let unrecognized =
         clicked.is_some_and(|value| value["clicked"] == true && value["confirmed"] == false);
     let Some(handoff) = handoff.filter(|_| unrecognized) else {
         return (state, None);
     };
-    let question = format!(
-        "ChatGPT просит подтвердить передачу после кнопки «{}», но Herder не нашёл кнопку подтверждения. Подтвердите в чате или ответьте, как продолжить.",
-        handoff.text
-    );
+    let question = wordings(&handoff.text)[4].clone();
     let key = question_key(session, &handoff.key, state.episode, &question);
-    state.asked = Some(key.clone());
+    let mut state = state;
     state.due = now.saturating_add(ASKED_SECS);
     (state, Some(Action::Ask { key, question }))
 }
@@ -329,59 +336,65 @@ mod tests {
         }
     }
 
+    fn open_of(action: &Option<Action>) -> Vec<String> {
+        match action { Some(Action::Ask { key, .. }) => vec![key.clone()], _ => Vec::new() }
+    }
+
     #[test]
     fn decide_reserves_the_click_and_a_lost_look_keeps_the_budget() {
         let button = handoff("continue");
         // The click is reserved before it exists.
-        let (state, effects) = decide(State::default(), view(Some("idle"), Some(&button)), "s", 1_000);
-        assert_eq!(effects, Effects { withdraw: None, act: Some(Action::Click { key: KEY.into() }) });
-        let summary = |state: &State| (state.key.clone(), state.attempts, state.episode, state.asked.is_some(), state.due);
-        assert_eq!(summary(&state), (Some(KEY.into()), 1, 1, false, 1_000 + RECHECK_SECS));
+        let (state, effects) = decide(State::default(), view(Some("idle"), Some(&button)), &[], "s", 1_000);
+        assert_eq!(effects, Effects { withdraw: Vec::new(), act: Some(Action::Click { key: KEY.into() }) });
+        assert_eq!(state, State { key: Some(KEY.into()), attempts: 1, episode: 1, due: 1_000 + RECHECK_SECS });
         // No tab or an error says nothing about the chat: same button, same budget, no effect.
         for status in [None, Some("unknown")] {
-            let (kept, effects) = decide(state.clone(), view(status, Some(&button)), "s", 2_000);
+            let (kept, effects) = decide(state.clone(), view(status, Some(&button)), &[], "s", 2_000);
             assert_eq!(effects, Effects::default(), "{status:?}");
-            assert_eq!(summary(&kept), (Some(KEY.into()), 1, 1, false, 2_000 + IDLE_SECS), "{status:?}");
+            assert_eq!(kept, State { due: 2_000 + IDLE_SECS, ..state.clone() }, "{status:?}");
         }
-        let (state, _) = decide(state, view(Some("idle"), Some(&button)), "s", 3_000);
-        let (state, _) = decide(state, view(Some("idle"), Some(&button)), "s", 4_000);
+        let (state, _) = decide(state, view(Some("idle"), Some(&button)), &[], "s", 3_000);
+        let (state, _) = decide(state, view(Some("idle"), Some(&button)), &[], "s", 4_000);
         assert_eq!(state.attempts, MAX_ATTEMPTS, "three clicks, each reserved before it is made");
-        // The budget is spent: one question, then quiet while it is open and after it is answered.
-        let (state, effects) = decide(state, view(Some("idle"), Some(&button)), "s", 5_000);
-        assert_eq!(effects.act, asked(KEY, 1, EXHAUSTED));
-        assert_eq!(summary(&state), (Some(KEY.into()), MAX_ATTEMPTS, 1, true, 5_000 + ASKED_SECS));
-        let (open, effects) = decide(state.clone(), HandoffView { question: true, ..view(Some("idle"), Some(&button)) }, "s", 6_000);
+        // The budget is spent: a question is asked; while it is open nothing else happens and it is not stale.
+        let (state, effects) = decide(state, view(Some("idle"), Some(&button)), &[], "s", 5_000);
+        let asked = Some(Action::Ask { key: question_key("s", KEY, 1, EXHAUSTED), question: EXHAUSTED.into() });
+        assert_eq!(effects.act, asked);
+        assert_eq!(state.due, 5_000 + ASKED_SECS);
+        let (open, effects) = decide(state.clone(), HandoffView { question: true, ..view(Some("idle"), Some(&button)) }, &open_of(&asked), "s", 6_000);
         assert_eq!(effects, Effects::default(), "an open question already covers the handoff");
-        let (answered, effects) = decide(state, view(Some("idle"), Some(&button)), "s", 6_000);
-        assert_eq!(effects.act, None, "the human already answered this question");
-        assert_eq!((open.asked, answered.asked), (Some(question_key("s", KEY, 1, EXHAUSTED)), Some(question_key("s", KEY, 1, EXHAUSTED))));
+        assert_eq!(open.due, 6_000 + IDLE_SECS);
+        // The same question is asked again after an answer only by its idempotent key: no second wording.
+        let (_, again) = decide(state, view(Some("idle"), Some(&button)), &[], "s", 6_000);
+        assert_eq!(again.act, asked);
     }
 
     #[test]
-    fn decide_withdraws_a_question_whose_handoff_is_gone_and_asks_afresh_when_it_returns() {
+    fn decide_names_the_questions_that_are_no_longer_about_the_chat() {
         let other = handoff("other");
-        let (state, effects) = decide(State::default(), view(Some("idle"), Some(&other)), "s", 1_000);
-        assert_eq!(effects.act, asked(KEY, 1, UNKNOWN));
+        let (asked, effects) = decide(State::default(), view(Some("idle"), Some(&other)), &[], "s", 1_000);
         let first = question_key("s", KEY, 1, UNKNOWN);
-        assert_eq!(state.asked, Some(first.clone()));
-        // The chat moved on by hand: the open question no longer applies and the budget is forgotten.
-        let mut gone = None;
-        for look in [view(Some("running"), None), view(Some("idle"), None)] {
-            let (next, effects) = decide(state.clone(), look, "s", 2_000);
-            assert_eq!(effects, Effects { withdraw: Some(first.clone()), act: None });
-            assert_eq!((next.asked.clone(), next.key.clone(), next.attempts, next.episode), (None, None, 0, 2));
-            gone = Some(next);
+        assert_eq!(effects.act, Some(Action::Ask { key: first.clone(), question: UNKNOWN.into() }));
+        let open = vec![first.clone(), "stall-continue:other-automation".into()];
+        // The question about the current handoff is current; a foreign question is never touched.
+        let (same, effects) = decide(asked.clone(), HandoffView { question: true, ..view(Some("idle"), Some(&other)) }, &open, "s", 2_000);
+        assert_eq!(effects.withdraw, Vec::<String>::new(), "the open question is about the handoff still on screen");
+        assert_eq!(same.key, asked.key);
+        // The chat moved on by hand, or shows another button: the old question is stale whatever the state remembers.
+        let next_button = Handoff { key: r#"["m2","Continue"]"#.into(), text: "Continue".into(), kind: "continue".into() };
+        for look in [view(Some("running"), None), view(Some("idle"), None), view(Some("idle"), Some(&next_button))] {
+            let (next, effects) = decide(asked.clone(), look, &open, "s", 3_000);
+            assert_eq!(effects.withdraw, vec![first.clone()], "only the stale question, never the foreign one");
+            assert_eq!((next.episode, next.attempts), (2, usize::from(next.key.is_some()) as u32));
         }
-        // The same button returning after that is a new episode with a new open question.
-        let (state, effects) = decide(gone.unwrap(), view(Some("idle"), Some(&other)), "s", 3_000);
-        assert_eq!(effects.act, asked(KEY, 3, UNKNOWN));
+        // A crash that lost the state does not leave the question open for good.
+        let (_, effects) = decide(State::default(), view(Some("running"), None), &open, "s", 4_000);
+        assert_eq!(effects.withdraw, vec![first.clone()]);
+        // The same button returning after its question was withdrawn is a new episode with a new question.
+        let (gone, _) = decide(asked, view(Some("running"), None), &[], "s", 5_000);
+        let (_, effects) = decide(gone, view(Some("idle"), Some(&other)), &[], "s", 6_000);
+        assert_eq!(effects.act, Some(Action::Ask { key: question_key("s", KEY, 3, UNKNOWN), question: UNKNOWN.into() }));
         assert_ne!(question_key("s", KEY, 3, UNKNOWN), first, "a withdrawn question is never reopened");
-        // Another button replaces the asked one: the old question is withdrawn and the new button clicked in the same look.
-        let next = Handoff { key: r#"["m2","Continue"]"#.into(), text: "Continue".into(), kind: "continue".into() };
-        let (state, effects) = decide(state, view(Some("idle"), Some(&next)), "s", 4_000);
-        assert_eq!(effects.withdraw, Some(question_key("s", KEY, 3, UNKNOWN)));
-        assert_eq!(effects.act, Some(Action::Click { key: next.key.clone() }));
-        assert_eq!((state.episode, state.attempts, state.asked), (4, 1, None));
     }
 
     #[test]
@@ -398,7 +411,6 @@ mod tests {
             let (next, action) = settle(state.clone(), Some(&button), Some(&clicked), "s", 9_000);
             assert_eq!(action, expected, "{name}");
             assert_eq!(next.due, if expected.is_some() { 9_000 + ASKED_SECS } else { 7_000 }, "{name}");
-            assert_eq!(next.asked, expected.map(|_| question_key("s", KEY, 1, DIALOG)), "{name}");
         }
         let (_, action) = settle(state.clone(), None, Some(&json!({"clicked": true, "confirmed": false})), "s", 9_000);
         assert_eq!(action, None, "nothing is known about the button any more");
@@ -408,5 +420,9 @@ mod tests {
             assert_eq!(question_key(session, key, episode, question), question_key(session, key, episode, question));
         }
         assert_eq!(question_key("a", KEY, 1, "q").len(), "handoff:".len() + 64);
+        assert_eq!(current_keys("s", KEY, 1, LABEL).len(), WORDINGS);
+        let (ours, foreign) = (format!("{NAMESPACE}a"), "stall:other".to_owned());
+        assert_eq!(stale(&[ours.clone(), "handoff:b".into(), foreign], &["handoff:b".into()]), vec![ours]);
+        assert_eq!(wordings("X")[3], "Herder пытался нажать кнопку «X» 3 раза, ChatGPT не отреагировал. Как продолжить работу?");
     }
 }

@@ -210,17 +210,19 @@ impl WaitAutomationApplication {
                 automatic,
                 ..Default::default()
             },
+            &questions.open_keys(&human, core::NAMESPACE)?,
             &session.0,
             now,
         );
-        // The question first: if the record below fails, the open question still stops a repeat.
-        if let Some(asked) = &effects.withdraw {
+        // The record comes first: after a crash the next look redoes every effect
+        // it still sees a reason for, and never repeats the click it already reserved.
+        self.save_handoff_state(&scope, &session.0, &state, now).await?;
+        for asked in &effects.withdraw {
             questions.withdraw(&human, asked)?;
         }
         if let Some(Action::Ask { key, question }) = &effects.act {
             self.ask_handoff(&questions, &human, &session.0, key, question)?;
         }
-        self.save_handoff_state(&scope, &session.0, &state, now).await?;
         let Some(Action::Click { key }) = &effects.act else {
             return Ok(());
         };
