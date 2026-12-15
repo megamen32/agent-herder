@@ -1,5 +1,4 @@
-mod archive;
-mod anchor;
+mod archive; mod anchor; mod binding;
 pub(super) mod completed;
 mod normalize;
 mod reservation;

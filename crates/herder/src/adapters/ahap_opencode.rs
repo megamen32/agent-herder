@@ -1195,9 +1195,9 @@ impl AhapOpenCode {
     }
 }
 impl NativeSessionReader for AhapOpenCode {
-    async fn snapshot(&self, target: &SessionAddress) -> Result<SessionSnapshot, ReadError> {
-        self.read_snapshot(target)
-    }
+    async fn snapshot(&self, target: &SessionAddress) -> Result<SessionSnapshot, ReadError> { self.read_snapshot(target) }
+    fn chatgpt_binding(&self, target:&SessionAddress, input:&str, confirm:Option<&str>) -> Option<Value> {
+        chatgpt_callback::binding(self,target,input,confirm) }
     async fn recover_admission(
         &self,
         target: &SessionAddress,

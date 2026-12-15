@@ -366,8 +366,7 @@ pub struct ReadError(pub String);
 pub trait NativeSessionReader {
     async fn snapshot(&self, target: &SessionAddress) -> Result<SessionSnapshot, ReadError>;
     async fn reconcile(&self, receipt: &NativeReceipt) -> Result<Observation, ReadError>;
-    /// An already persisted recovery admission may have additional native evidence.
-    /// Lost ACKs and UNKNOWN intents use the ordinary reconciliation path.
+    fn chatgpt_binding(&self, _target:&SessionAddress, _input:&str, _confirm:Option<&str>) -> Option<serde_json::Value> { None }
     async fn reconcile_admitted_recovery(
         &self,
         receipt: &NativeReceipt,

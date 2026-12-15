@@ -175,6 +175,45 @@ pub(super) async fn display_turn(
     turn(r, &snapshot).ok_or(InvalidResponse)
 }
 
+fn candidate(s: &Value, scope: &str, ticket: &str, text: &str) -> Option<(String, String)> {
+    let route = s["href"].as_str()?.strip_prefix("https://chatgpt.com/c/")?;
+    let user = s["user"].as_str()?;
+    (native_id(route)
+        && native_id(user)
+        && s["scope"] == scope
+        && s["ticket"] == ticket
+        && s["clicked"].as_u64()? > 0
+        && s.get("target")?.is_null()
+        && s["text"] == text
+        && !text.is_empty())
+    .then(|| (route.into(), user.into()))
+}
+
+#[test]
+fn visible_candidate_is_not_the_navigation_witness() {
+    let s = json!({"href":"https://chatgpt.com/c/new","route":"old","user":"input","scope":"a","ticket":"t","clicked":1,"target":null,"text":"prompt"});
+    assert_eq!(
+        candidate(&s, "a", "t", "prompt"),
+        Some(("new".into(), "input".into()))
+    );
+    assert_eq!(candidate(&s, "a", "other", "prompt"), None);
+    assert_eq!(candidate(&s, "a", "t", "other"), None);
+}
+
+impl ChatGptReader {
+    pub(crate) async fn binding_candidate(
+        &mut self,
+        ticket: &str,
+        text: &str,
+    ) -> Result<(String, String), ChatGptReadError> {
+        let observation = dom(self, json!({"scope":self.account_scope,"gateDenied":true})).await?;
+        let snapshot =
+            serde_json::from_str(observation["snapshot"].as_str().ok_or(InvalidResponse)?)
+                .map_err(|_| InvalidResponse)?;
+        candidate(&snapshot, &self.account_scope, ticket, text).ok_or(InvalidResponse)
+    }
+}
+
 async fn dom(reader: &mut ChatGptReader, args: Value) -> Result<Value, ChatGptReadError> {
     let expression = format!("/* herder.chatgpt.rendered */\n({NATIVE})({DOM},{args})");
     let mut result = reader
@@ -238,7 +277,10 @@ fn decide(r: &Value, s: &Value, cooldown: bool, now: u64) -> Outcome {
         if !first(r) {
             return Outcome::Return(value);
         }
-        match s["clicked"].as_u64().and_then(|click| now.checked_sub(click)) {
+        match s["clicked"]
+            .as_u64()
+            .and_then(|click| now.checked_sub(click))
+        {
             None => return Outcome::Reject,
             Some(0..=180_000) => return Outcome::Confirm(value),
             // Older DOM evidence needs the provider timestamps from the native receipt.
@@ -336,8 +378,14 @@ mod tests {
     #[test]
     fn first_send_keeps_local_checks_and_receipt_when_reads_are_paused() {
         for (available, cooldown) in [(true, true), (false, false)] {
-            for (op, expected) in [("baseline", Action::LocalOnly), ("receipt", Action::Observe)] {
-                assert_eq!(action(&json!({"op":op,"id":null}), available, cooldown), expected);
+            for (op, expected) in [
+                ("baseline", Action::LocalOnly),
+                ("receipt", Action::Observe),
+            ] {
+                assert_eq!(
+                    action(&json!({"op":op,"id":null}), available, cooldown),
+                    expected
+                );
             }
             for args in [
                 json!({"op":"baseline","id":"old"}),

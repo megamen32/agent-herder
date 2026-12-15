@@ -10,6 +10,42 @@ pub use store::Store;
 
 pub type Result<T> = std::result::Result<T, &'static str>;
 
+pub fn binding_question(candidate: &Value, input: &str) -> Option<Question> {
+    let route = candidate["route"].as_str()?;
+    let text = candidate["text"].as_str()?;
+    let digest = candidate["digest"].as_str()?;
+    let preview: String = text.chars().take(850).collect();
+    let suffix = if preview == text { "" } else { "…" };
+    Some(Question {
+        kind: Kind::User,
+        incident_ref: Some(format!("chatgpt-binding:{digest}:{input}")),
+        question: format!(
+            "Привязать отправленное сообщение к https://chatgpt.com/c/{route}? Ответьте «Да» или «Нет». Текст сообщения: {preview}{suffix}"
+        ),
+    })
+}
+
+pub fn binding_answer(answer: &str) -> Result<bool> {
+    match answer.trim().to_lowercase().as_str() {
+        "да" | "yes" => Ok(true),
+        "нет" | "no" => Ok(false),
+        _ => Err("explicit_confirmation_required"),
+    }
+}
+
+#[test]
+fn binding_requires_an_explicit_answer() {
+    assert_eq!(binding_answer(" Да "), Ok(true));
+    assert_eq!(binding_answer("Нет"), Ok(false));
+    assert!(binding_answer("да, но другой чат").is_err());
+    let q = binding_question(
+        &serde_json::json!({"route":"abc","text":"💡".repeat(2000),"digest":"hash"}),
+        "key",
+    )
+    .unwrap();
+    assert!(q.question.contains("/c/abc") && q.question.len() < 4096);
+}
+
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
 )]
