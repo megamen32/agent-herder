@@ -75,6 +75,9 @@ effects or closed enum values requires a new negotiated version.
 strings. It alone enables dispatch. `name` is optional for legacy peers.
 Other capability fields are optional:
 
+- `stopHook: {"ingressId":"example-v1"}` identifies the adapter's stop ingress for judge selectors. Omission disables stop-hook judging.
+- `singleTurn: true` declares single-turn operation. Omission means false. This flag alone does not enable automatic continuation.
+
 - `deliveryModes`: subset of `queue`, `sync`, `steer`, `start`.
 - `controlCapabilities`: partial boolean map of `stableInputIdRequired`,
   `imageInput`, `fileInput`, `steer`, `cancelTurn`, `detach`, `resume`,
