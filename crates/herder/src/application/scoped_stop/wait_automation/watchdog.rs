@@ -268,14 +268,14 @@ impl WaitAutomationApplication {
             interval,
             max: w.auto.max,
         };
-        let (enabled, parent);
+        let (enabled, creator);
         let mut again = None;
         let input_order;
         let input = {
             let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
             self.source.validate_locked(&proof, &writer)?;
             let audience = w.enabled(self.source.harness(), writer.connection(), &session.0)?;
-            (enabled, parent) = (audience.enabled, audience.parent);
+            (enabled, creator) = (audience.enabled, audience.creator);
             if questions.has_outstanding(&human)?
                 || !Self::blocking_rules_locked(
                     &writer,
@@ -462,7 +462,8 @@ impl WaitAutomationApplication {
                     &input.0,
                     value["assistant"].as_str().unwrap_or_default(),
                     held,
-                    parent,
+                    // A parent hears this answer: the creator, or a chat enrolled for this input.
+                    creator || callback::enrolled_for(writer.connection(), &session.0, &input.0)?,
                 )? {
                     Some(key) => Some(key),
                     None => return Ok(()),

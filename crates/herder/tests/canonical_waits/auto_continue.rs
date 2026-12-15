@@ -93,6 +93,10 @@ enum Case {
     CloudParent,
     /// Without a parent a person is asked about a question.
     QuestionWithoutParent,
+    /// A claude.ai chat enrolled for the input hears the question instead of a person.
+    CloudQuestion,
+    /// A chat enrolled for another input does not: a person is asked.
+    StaleCloudQuestion,
     /// Four different answers in a row keep going: a new answer is progress.
     Progress,
     /// Every delivery fails before any intent exists.
@@ -144,7 +148,10 @@ async fn run(case: Case) {
         Case::CloudParent => r#"{"hostId":"claude-web","harness":"claude","nativeSessionId":"session_parent"}"#,
         _ => r#"{"hostId":"node","harness":"codex","nativeSessionId":"parent"}"#,
     };
-    if !matches!(case, Case::Unattributed | Case::QuestionWithoutParent) {
+    if !matches!(
+        case,
+        Case::Unattributed | Case::QuestionWithoutParent | Case::CloudQuestion | Case::StaleCloudQuestion
+    ) {
         // The session was created with on_complete=notify_parent for a parent.
         o.store.change(&format!(
             "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at) VALUES('{}','created_by','{{\"callback_disabled\":false,\"created_by_session\":{parent},\"parent_session\":null,\"first_delivered_by_session\":null,\"created_by_label\":null}}',1,'now') ON CONFLICT(scope,setting_key) DO UPDATE SET value_json=excluded.value_json",
@@ -157,7 +164,10 @@ async fn run(case: Case) {
         status: Mutex::new(if case == Case::Resting { "idle" } else { "running" }),
         answer: Mutex::new(
             match case {
-                Case::Question | Case::QuestionWithoutParent => "Какой вариант: A или B?",
+                Case::Question
+                | Case::QuestionWithoutParent
+                | Case::CloudQuestion
+                | Case::StaleCloudQuestion => "Какой вариант: A или B?",
                 _ => "шаг один",
             }
             .into(),
@@ -184,7 +194,9 @@ async fn run(case: Case) {
     // The operator may switch the mode between two checks.
     let mode = Mutex::new(match case {
         Case::Off => Some("off"),
-        Case::Limit | Case::Question | Case::QuestionWithoutParent => Some("all"),
+        Case::Limit | Case::Question | Case::QuestionWithoutParent | Case::StaleCloudQuestion => {
+            Some("all")
+        }
         _ => None,
     });
     let tick = || {
@@ -250,10 +262,21 @@ async fn run(case: Case) {
             .collect::<Result<_, _>>()
             .unwrap()
     };
-    if case == Case::CloudParent {
+    // The chat enrolls for the native receipt of the input it sent, as delivery does.
+    let first: String = Connection::open(&o.store.db)
+        .unwrap()
+        .query_row(
+            "SELECT json_extract(native_receipt,'$.native_id') FROM intents WHERE request_key='first'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    if matches!(case, Case::CloudParent | Case::CloudQuestion | Case::StaleCloudQuestion) {
+        let key = if case == Case::StaleCloudQuestion { "older" } else { first.as_str() };
         o.store.change(&format!(
-            "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at) VALUES('{}','first','{{\"sender\":{parent},\"turn_id\":\"first\",\"name\":null}}',1,'now')",
+            "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at) VALUES('{}','{key}','{{\"sender\":{web},\"turn_id\":\"{key}\",\"name\":null}}',1,'now')",
             serde_json::json!(["cloud-completion", o.session.clone()]),
+            web = r#"{"hostId":"claude-web","harness":"claude","nativeSessionId":"session_parent"}"#,
         ));
     }
     if case == Case::Held {
@@ -283,7 +306,7 @@ async fn run(case: Case) {
         assert!(sent()[0].0.starts_with("auto-continue:"), "{}", sent()[0].0);
     }
     let questions = match case {
-        Case::QuestionWithoutParent => 1,
+        Case::QuestionWithoutParent | Case::StaleCloudQuestion => 1,
         _ => 0,
     };
     assert_eq!(requests().len(), questions, "{case:?}");
@@ -293,7 +316,7 @@ async fn run(case: Case) {
         assert!(auto()["note"].is_null());
     }
     // A parent is told why its child stopped instead of a person being asked.
-    if case == Case::Question {
+    if matches!(case, Case::Question | Case::CloudQuestion) {
         assert_eq!(auto()["settled"], latest());
         assert!(auto()["note"].as_str().unwrap().contains("вопрос"), "{}", auto());
     }
@@ -316,13 +339,13 @@ async fn run(case: Case) {
         }
         // The enrollment follows the continuation, and its final answer settles.
         Case::CloudParent => {
-            assert_eq!(enrolled(), ["first"]);
+            assert_eq!(enrolled(), [first.clone()]);
             *page.status.lock().unwrap() = "running";
             due();
             tick().tick(&identity()).await;
             let moved = enrolled();
             assert_eq!(moved.len(), 1);
-            assert_ne!(moved[0], "first", "the enrollment moved to the continuation");
+            assert_ne!(moved[0], first, "the enrollment moved to the continuation");
             *page.status.lock().unwrap() = "idle";
             answer("ГОТОВО: ✅ всё сделано");
             due();
@@ -482,6 +505,8 @@ async fn auto_continue_asks_a_person_at_the_limit_or_on_a_question() {
     run(Case::Limit).await;
     run(Case::Question).await;
     run(Case::QuestionWithoutParent).await;
+    run(Case::CloudQuestion).await;
+    run(Case::StaleCloudQuestion).await;
 }
 
 #[tokio::test]

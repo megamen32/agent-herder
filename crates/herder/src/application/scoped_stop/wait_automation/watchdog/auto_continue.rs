@@ -66,6 +66,11 @@ fn notify_parent(record: &AttributionRecord) -> bool {
             .any(Option::is_some)
 }
 
+/// The parent the notifier reports every turn of this session to: its creator.
+fn creator_hears(record: &AttributionRecord) -> bool {
+    !record.callback_disabled && record.created_by_session.is_some()
+}
+
 impl Watchdog {
     /// A single-turn adapter only, and by default only a session with a parent
     /// to notify. Returns whether it continues and whether that parent hears it.
@@ -86,15 +91,16 @@ impl Watchdog {
         let parent = record.as_ref().is_some_and(notify_parent)
             || super::callback::cloud_enrolled(c, session)?;
         let enabled = policy::enabled(self.auto.mode, Some(parent));
-        Ok(Audience { enabled, parent: enabled && parent })
+        Ok(Audience { enabled, creator: enabled && record.as_ref().is_some_and(creator_hears) })
     }
 }
 
-/// Whether a session continues on its own, and whether a parent hears its final answer.
+/// Whether a session continues on its own, and whether its creator hears
+/// every final answer. A claude.ai chat hears only the inputs it enrolled for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Audience {
     pub enabled: bool,
-    pub parent: bool,
+    pub creator: bool,
 }
 
 /// What the tick does after looking at a continuation sent on an earlier tick.
@@ -157,6 +163,7 @@ pub(super) fn reconcile(
             super::callback::carry_enrollments(
                 writer.connection(),
                 &turn.session,
+                &s.input,
                 receipt.as_deref().unwrap_or_default(),
                 turn.now,
             )?;
@@ -443,6 +450,11 @@ mod tests {
             (record(Some(("claude", "node")), false), true),
         ] {
             assert_eq!(notify_parent(&record), notify, "{record:?}");
+            assert_eq!(creator_hears(&record), notify, "{record:?}");
         }
+        let mut only_parent = record(Some(("codex", "node")), false);
+        only_parent.created_by_session = None;
+        assert!(notify_parent(&only_parent));
+        assert!(!creator_hears(&only_parent), "the notifier reports to the creator only");
     }
 }

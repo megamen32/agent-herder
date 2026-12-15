@@ -57,7 +57,7 @@ pub(super) fn note(gate: &Gate) -> String {
 static HELD: OnceLock<Mutex<HashMap<(String, String), u64>>> = OnceLock::new();
 
 /// Whether to hold a turn now. The grace counts from the first time this
-/// child's newest input was held, so a slow turn still gets the whole of it.
+/// child's newest input was looked at. One clock per child is kept.
 pub(super) fn held(child: &str, gate: &Gate, status: &str, now_ms: u64) -> bool {
     let Some(latest) = gate.latest.clone() else {
         return false;
@@ -69,12 +69,10 @@ pub(super) fn held(child: &str, gate: &Gate, status: &str, now_ms: u64) -> bool 
     let key = (child.to_owned(), latest);
     // Only the newest input of a child can be held; older ones never come back.
     map.retain(|(c, input), _| c != child || *input == key.1);
-    let since = *map.entry(key.clone()).or_insert(now_ms);
-    let hold = holds(gate, status == "completed", now_ms.saturating_sub(since));
-    if !hold {
-        map.remove(&key);
-    }
-    hold
+    // The clock is kept until the input changes, so a callback that could not
+    // be stored after the grace is not held again for a fresh grace.
+    let since = *map.entry(key).or_insert(now_ms);
+    holds(gate, status == "completed", now_ms.saturating_sub(since))
 }
 
 #[cfg(test)]

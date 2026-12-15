@@ -71,55 +71,86 @@ pub(super) fn cloud_enrolled(c: &Connection, session: &str) -> Result<bool, &'st
     .map_err(|_| "store_unavailable")
 }
 
-/// The enrollments to keep for a continuation, oldest first: the newest one of
-/// each claude.ai sender, now waiting for the continuation's own turn.
-pub(super) fn carried(enrolled: Vec<CloudCompletion>, turn_id: &str) -> Vec<CloudCompletion> {
-    let mut kept: Vec<CloudCompletion> = Vec::new();
-    for item in enrolled.into_iter().filter(|item| is_claude_web(&item.sender)) {
-        kept.retain(|k| k.sender != item.sender);
-        kept.push(CloudCompletion {
-            turn_id: turn_id.into(),
-            ..item
-        });
-    }
-    kept
+/// The native receipt id of a delivered input: the key its enrollment is stored under.
+fn native_id(c: &Connection, intent: &str) -> Result<Option<String>, &'static str> {
+    c.query_row(
+        "SELECT json_extract(native_receipt,'$.native_id') FROM intents
+         WHERE intent_id=?1 AND json_valid(native_receipt)",
+        [intent],
+        |r| r.get(0),
+    )
+    .optional()
+    .map(Option::flatten)
+    .map_err(|_| "store_unavailable")
 }
 
-/// The answer a claude.ai parent waits for now follows the continuation. Its
-/// earlier input is followed by «продолжай» and can no longer finish, so the
-/// enrollment moves to the continuation instead of piling up.
+/// A claude.ai parent waits for the answer to this very input.
+pub(super) fn enrolled_for(c: &Connection, session: &str, intent: &str) -> Result<bool, &'static str> {
+    let Some(id) = native_id(c, intent)? else {
+        return Ok(false);
+    };
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE scope=?1 AND setting_key=?2)",
+        rusqlite::params![scope(session), id],
+        |r| r.get(0),
+    )
+    .map_err(|_| "store_unavailable")
+}
+
+/// The enrollment that now waits for the continuation's own turn. Only a
+/// claude.ai sender is carried; anything else is left where it was.
+pub(super) fn carried(enrolled: CloudCompletion, turn_id: &str) -> Option<CloudCompletion> {
+    (is_claude_web(&enrolled.sender) && !turn_id.is_empty() && turn_id.len() <= 512).then(|| {
+        CloudCompletion {
+            turn_id: turn_id.into(),
+            ..enrolled
+        }
+    })
+}
+
+/// The answer a claude.ai parent waits for now follows the continuation. The
+/// input it enrolled for, `from`, is followed by «продолжай» and can no longer
+/// finish, so that one enrollment moves to the continuation. Enrollments for
+/// other inputs, of the same chat or another, stay where they are.
 pub(super) fn carry_enrollments(
     c: &Connection,
     session: &str,
+    from: &str,
     turn_id: &str,
     now: u64,
 ) -> Result<(), &'static str> {
-    let scope = scope(session);
-    let rows: Vec<CloudCompletion> = {
-        let mut stmt = c
-            .prepare("SELECT value_json FROM settings WHERE scope=?1 ORDER BY rowid")
-            .map_err(|_| "store_unavailable")?;
-        stmt.query_map([&scope], |r| r.get::<_, String>(0))
-            .map_err(|_| "store_unavailable")?
-            .filter_map(|raw| raw.ok().and_then(|raw| serde_json::from_str(&raw).ok()))
-            .collect()
-    };
-    let kept = carried(rows, turn_id);
-    if kept.is_empty() || turn_id.is_empty() || turn_id.len() > 512 {
+    let Some(from) = native_id(c, from)? else {
         return Ok(());
-    }
-    let tx = c.unchecked_transaction().map_err(|_| "store_unavailable")?;
-    tx.execute("DELETE FROM settings WHERE scope=?1", [&scope])
-        .map_err(|_| "store_unavailable")?;
-    for item in kept {
-        let value = serde_json::to_string(&item).map_err(|_| "store_unavailable")?;
-        tx.execute(
-            "INSERT OR REPLACE INTO settings(scope,setting_key,value_json,revision,updated_at)
-             VALUES(?1,?2,?3,1,?4)",
-            rusqlite::params![scope, turn_id, value, now.to_string()],
+    };
+    let scope = scope(session);
+    let raw: Option<String> = c
+        .query_row(
+            "SELECT value_json FROM settings WHERE scope=?1 AND setting_key=?2",
+            rusqlite::params![scope, from],
+            |r| r.get(0),
         )
+        .optional()
         .map_err(|_| "store_unavailable")?;
-    }
+    let Some(item) = raw
+        .and_then(|raw| serde_json::from_str::<CloudCompletion>(&raw).ok())
+        .and_then(|item| carried(item, turn_id))
+    else {
+        return Ok(());
+    };
+    let value = serde_json::to_string(&item).map_err(|_| "store_unavailable")?;
+    let tx = c.unchecked_transaction().map_err(|_| "store_unavailable")?;
+    tx.execute(
+        "DELETE FROM settings WHERE scope=?1 AND setting_key=?2",
+        rusqlite::params![scope, from],
+    )
+    .map_err(|_| "store_unavailable")?;
+    // An enrollment already stored for the continuation is kept as it is.
+    tx.execute(
+        "INSERT OR IGNORE INTO settings(scope,setting_key,value_json,revision,updated_at)
+         VALUES(?1,?2,?3,1,?4)",
+        rusqlite::params![scope, turn_id, value, now.to_string()],
+    )
+    .map_err(|_| "store_unavailable")?;
     tx.commit().map_err(|_| "store_unavailable")
 }
 
@@ -158,17 +189,12 @@ mod tests {
     }
 
     #[test]
-    fn carried_keeps_the_newest_enrollment_of_each_web_sender() {
-        let web = |s: &str, t: &str| item("claude-web", s, t);
-        let kept = carried(
-            vec![web("session_a", "t1"), web("session_b", "t2"), web("session_a", "t3"), item("node", "session_c", "t4")],
-            "next",
-        );
-        let summary: Vec<_> = kept
-            .iter()
-            .map(|k| (k.sender.native_session_id.as_str(), k.turn_id.as_str(), k.name.as_deref()))
-            .collect();
-        assert_eq!(summary, [("session_b", "next", Some("t2")), ("session_a", "next", Some("t3"))]);
-        assert!(carried(Vec::new(), "next").is_empty());
+    fn carried_moves_a_web_enrollment_only() {
+        let moved = carried(item("claude-web", "session_a", "t1"), "next").unwrap();
+        assert_eq!((moved.turn_id.as_str(), moved.name.as_deref()), ("next", Some("t1")));
+        assert_eq!(moved.sender.native_session_id, "session_a");
+        assert!(carried(item("node", "session_a", "t1"), "next").is_none());
+        assert!(carried(item("claude-web", "session_a", "t1"), "").is_none());
+        assert!(carried(item("claude-web", "session_a", "t1"), &"x".repeat(513)).is_none());
     }
 }

@@ -631,6 +631,8 @@ fn scan(
                 continue;
             }
             let controlled = child_owner.callback_control.is_some();
+            // Read before the turn, so a newer settled input never releases an older answer.
+            let gate = hold::gate(child_owner, &reference);
             let Some(((child, address), Ok(observation))) = scan_work(
                 selected_child,
                 controlled,
@@ -692,7 +694,6 @@ fn scan(
                     parent.harness, parent.host_id, parent.native_session_id
                 ))
             };
-            let gate = hold::gate(child_owner, &reference);
             let wanted = observation.turns.into_iter().filter(|turn| {
                 !(completion.as_ref().is_some_and(|callback| {
                     callback.turn_id != turn.enrolled_turn || turn.status == "needs_input"
