@@ -2,7 +2,9 @@ mod archive;
 mod anchor;
 mod first_send;
 mod foreign_draft;
+mod handoff;
 pub(super) mod completed;
+pub(super) use handoff::valid_handoff_key;
 mod normalize;
 mod reservation;
 #[cfg(test)]

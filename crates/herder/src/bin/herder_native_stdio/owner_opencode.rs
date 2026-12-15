@@ -681,6 +681,8 @@ pub struct BoundOwner {
         Option<Arc<herder::application::scoped_stop::session_autopilot::SessionAutopilot>>,
     pub harness: String,
     pub session_recovery: Option<Arc<dyn AutomationTick>>,
+    /// The GenUI handoff watcher of a ChatGPT owner, kept alive for its own tick slot.
+    pub handoff: Option<Arc<dyn AutomationTick>>,
     pub process: Option<Arc<ProcessAutomationApplication>>,
     pub waits: Arc<WaitAutomationApplication>,
     pub source: Arc<DependencySource>,
@@ -704,7 +706,7 @@ pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>
         }
     };
     registry.configure(vec![binding.source.clone()])?;
-    automation_driver::start(vec![binding.driver_owner()])?;
+    automation_driver::start(vec![binding.driver_owner(), binding.handoff_owner()])?;
     super::owner_multi::serve_bindings(vec![binding]).await
 }
 
@@ -1079,6 +1081,7 @@ pub fn build_with_registry(
         legacy_workflow_owner: false,
         autopilot: None,
         session_recovery,
+        handoff: (harness == "chatgpt").then(|| waits.handoff_tick()),
         server,
         policy,
         instance,
@@ -1163,6 +1166,14 @@ impl BoundOwner {
             modules.push(autopilot.clone());
         }
         AutomationOwner::new(self.identity.clone(), modules)
+    }
+
+    /// The handoff watcher ticks in its own slot: a stalled sibling module never delays it.
+    pub fn handoff_owner(&self) -> AutomationOwner {
+        AutomationOwner::new(
+            self.identity.clone(),
+            self.handoff.iter().cloned().collect(),
+        )
     }
 }
 pub(super) fn merge_wait_status(

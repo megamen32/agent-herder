@@ -11,7 +11,14 @@ use crate::application::{
 use crate::domain::stall_watchdog::{Action, Config, History, Snapshot, Status, Strategy, decide};
 
 mod targets;
+mod handoff;
+pub use handoff::HandoffTick;
 use targets::{Sample, Selection, Target, Targets, batch, parse_targets, select};
+/// A GenUI handoff is watched even when the stall watchdog itself is off.
+pub(super) struct HandoffWatcher {
+    pub control: Arc<dyn BrowserInputInterrupt>,
+    pub cursor: std::sync::Mutex<String>,
+}
 pub(super) struct Watchdog {
     control: Arc<dyn BrowserInputInterrupt>,
     targets: Targets,
@@ -145,6 +152,12 @@ impl WaitAutomationApplication {
         control: Arc<dyn BrowserInputInterrupt>,
         raw: Option<&str>,
     ) -> Self {
+        if self.source.harness() == "chatgpt" {
+            self.handoff = Some(HandoffWatcher {
+                control: control.clone(),
+                cursor: Default::default(),
+            });
+        }
         if self.source.harness() == "chatgpt"
             && let Some(raw) = raw
         {

@@ -23,6 +23,21 @@ fn valid_input(id: &str) -> bool {
     valid_native_id(id) && id.len() <= 256 && id.trim() == id
 }
 
+impl AhapOpenCode {
+    fn handoff_transport(&self) -> bool {
+        self.policy.harness == "chatgpt" && self.client.supports("sessionHandoff")
+    }
+    /// The reply must name this exact chat; anything else is no observation.
+    fn handoff_call(&self, method: &str, address: &SessionAddress, mut args: Value) -> Option<Value> {
+        if !self.handoff_transport() || !self.matches(address) || !self.client.supports(method) {
+            return None;
+        }
+        args["id"] = json!(address.native_session_id);
+        let value = self.raw_call(method, args).ok()?;
+        (value["id"] == address.native_session_id).then_some(value)
+    }
+}
+
 impl BrowserInputInterrupt for AhapOpenCode {
     fn watchdog_supported(&self) -> bool {
         self.policy.harness == "chatgpt"
@@ -40,6 +55,15 @@ impl BrowserInputInterrupt for AhapOpenCode {
             .raw_call("watchdogObserve", json!({"id":address.native_session_id}))
             .ok()?;
         (value["id"] == address.native_session_id).then_some(value)
+    }
+    fn handoff_observe(&self, address: &SessionAddress) -> Option<Value> {
+        self.handoff_call("sessionHandoff", address, json!({}))
+    }
+    fn handoff_click(&self, address: &SessionAddress, key: &str) -> Option<Value> {
+        self.handoff_call("clickHandoff", address, json!({"key": key}))
+    }
+    fn handoff_click_supported(&self) -> bool {
+        self.handoff_transport() && self.client.supports("clickHandoff")
     }
     fn input_message_id(&self, stored_native_id: &str) -> Option<String> {
         match ReceiptReference::decode(stored_native_id).ok()? {

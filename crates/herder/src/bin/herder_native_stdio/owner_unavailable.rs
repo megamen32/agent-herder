@@ -345,6 +345,7 @@ pub(super) fn build_with_reason(
         autopilot: None,
         harness,
         session_recovery: None,
+        handoff: None,
         process: None,
         waits,
         source,

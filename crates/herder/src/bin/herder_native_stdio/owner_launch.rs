@@ -1861,6 +1861,7 @@ fn build_owner(
         process,
         harness: "codex".into(),
         session_recovery,
+        handoff: None,
         waits,
         source,
         identity: identity.clone(),

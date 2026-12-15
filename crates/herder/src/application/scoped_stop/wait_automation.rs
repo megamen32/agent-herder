@@ -3,6 +3,7 @@ pub use super::wait_sources::{
     ContinuationCheck, DependencyRegistry, DependencySource, NativeOwner, NativeTurn,
     NativeTurnReader, NativeTurnStatus, native_turn,
 };
+pub use watchdog::HandoffTick;
 use super::{
     GateError, ScopedAuthority,
     automation_driver::AutomationTick,
@@ -218,6 +219,7 @@ pub struct WaitAutomationApplication {
     workflow_jobs: Option<Arc<crate::application::automation_jobs::JobRegistry>>,
     external_runtime_available: bool,
     watchdog: Option<watchdog::Watchdog>,
+    handoff: Option<watchdog::HandoffWatcher>,
 }
 impl WaitAutomationApplication {
     pub fn new(
@@ -241,11 +243,17 @@ impl WaitAutomationApplication {
             workflow_jobs: None,
             external_runtime_available: false,
             watchdog: None,
+            handoff: None,
         }
     }
     pub fn with_automatic_continuation(mut self, allowed: bool) -> Self {
         *self.automatic_continuation.get_mut() = allowed;
         self
+    }
+    /// The GenUI handoff watcher ticks in its own owner slot: a stalled sibling
+    /// module never delays it. It does nothing for a non-ChatGPT owner.
+    pub fn handoff_tick(self: &Arc<Self>) -> Arc<dyn AutomationTick> {
+        Arc::new(watchdog::HandoffTick(self.clone()))
     }
 
     async fn refresh_automatic_continuation(&self) -> Result<bool> {

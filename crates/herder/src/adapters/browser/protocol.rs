@@ -249,6 +249,15 @@ impl Runner {
                     .recovery_boundary(config, session_id(params)?)
                     .await
             }
+            "sessionHandoff" => sessions.handoff(config, session_id(params)?).await,
+            "clickHandoff" => {
+                let id = session_id(params)?;
+                let key = params["key"]
+                    .as_str()
+                    .filter(|key| super::sessions::valid_handoff_key(key))
+                    .ok_or(RpcError::Invalid)?;
+                sessions.click_handoff(config, id, key).await
+            }
             "cancelTurn" => {
                 let id = session_id(params)?;
                 let input = native_id(params, "inputMessageId")?;
