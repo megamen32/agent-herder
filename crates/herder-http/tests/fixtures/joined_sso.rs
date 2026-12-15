@@ -12,7 +12,8 @@ use std::{
 const ORIGIN: &str = "https://auth.bezrabotnyi.com";
 
 pub(super) struct Authority {
-    _process: Server,
+    process: Server,
+    command: Command,
     pub base: String,
     pub owner: String,
     client: Client,
@@ -78,49 +79,37 @@ impl Authority {
             .unwrap()
             .port();
         let base = format!("http://127.0.0.1:{port}");
-        let mut process = Server(
-            Command::new("python3")
-                .arg("-B")
-                .arg(src.join("cookie_auth.py"))
-                .current_dir(dir)
-                .env_clear()
-                .env("PATH", std::env::var_os("PATH").unwrap())
-                .env("HOME", dir)
-                .env("GPTADMIN_COOKIE_AUTH_HOST", "127.0.0.1")
-                .env("GPTADMIN_COOKIE_AUTH_PORT", port.to_string())
-                .env("GPTADMIN_COOKIE_AUTH_HTPASSWD", dir.join("users"))
-                .env("GPTADMIN_COOKIE_AUTH_SECRET_FILE", dir.join("secret"))
-                .env("GPTADMIN_COOKIE_AUTH_ACCESS_DB", dir.join("access.sqlite3"))
-                .env("GPTADMIN_COOKIE_AUTH_SITE_CATALOG", dir.join("sites"))
-                .env("SSO_SERVICE_GRANTS_CORE", core)
-                .env("SSO_SERVICE_GRANTS_FILE", dir.join("grants.json"))
-                .env("SSO_SERVICE_GRANTS_OWNER", "owner")
-                .env("SSO_SERVICE_GRANTS_RECEIPT_KEY_FILE", dir.join("receipt.key"))
-                .env("SSO_SERVICE_GRANTS_AUDIT_MAX_BYTES", "1048576")
-                .env("SSO_SERVICE_GRANTS_STATE_MAX_BYTES", "1048576")
-                .env("SSO_SERVICE_GRANTS_TRUSTED_PEERS", "127.0.0.1")
-                .stdout(fs::File::create(dir.join("sso.out")).unwrap())
-                .stderr(fs::File::create(dir.join("sso.err")).unwrap())
-                .spawn()
-                .unwrap(),
-        );
+        let mut command = Command::new("python3");
+        command
+            .arg("-B")
+            .arg(src.join("cookie_auth.py"))
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", dir)
+            .env("GPTADMIN_COOKIE_AUTH_HOST", "127.0.0.1")
+            .env("GPTADMIN_COOKIE_AUTH_PORT", port.to_string())
+            .env("GPTADMIN_COOKIE_AUTH_HTPASSWD", dir.join("users"))
+            .env("GPTADMIN_COOKIE_AUTH_SECRET_FILE", dir.join("secret"))
+            .env("GPTADMIN_COOKIE_AUTH_ACCESS_DB", dir.join("access.sqlite3"))
+            .env("GPTADMIN_COOKIE_AUTH_SITE_CATALOG", dir.join("sites"))
+            .env("SSO_SERVICE_GRANTS_CORE", core)
+            .env("SSO_SERVICE_GRANTS_FILE", dir.join("grants.json"))
+            .env("SSO_SERVICE_GRANTS_OWNER", "owner")
+            .env("SSO_SERVICE_GRANTS_RECEIPT_KEY_FILE", dir.join("receipt.key"))
+            .env("SSO_SERVICE_GRANTS_AUDIT_MAX_BYTES", "1048576")
+            .env("SSO_SERVICE_GRANTS_STATE_MAX_BYTES", "1048576")
+            .env("SSO_SERVICE_GRANTS_TRUSTED_PEERS", "127.0.0.1")
+            .stdout(fs::File::create(dir.join("sso.out")).unwrap())
+            .stderr(fs::File::create(dir.join("sso.err")).unwrap());
+        let mut process = Server(command.spawn().unwrap());
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
-        let login = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                assert!(process.0.try_wait().unwrap().is_none(), "fixture SSO exited");
-                if let Ok(response) = client.get(format!("{base}/login")).send().await {
-                    break response;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let login = Self::wait_for_login(&mut process, &client, &base).await;
         let (c, name, token) = csrf(login).await;
         let response = client
             .post(format!("{base}/login"))
@@ -138,11 +127,35 @@ impl Authority {
             .unwrap();
         assert_eq!(response.status(), 302);
         Self {
-            _process: process,
+            process,
+            command,
             base,
             owner: cookie(response.headers(), "gptadmin_auth"),
             client,
         }
+    }
+
+    async fn wait_for_login(process: &mut Server, client: &Client, base: &str) -> Response {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                assert!(process.0.try_wait().unwrap().is_none(), "fixture SSO exited");
+                if let Ok(response) = client.get(format!("{base}/login")).send().await {
+                    break response;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    pub(super) async fn crash_and_restart(&mut self) {
+        use std::os::unix::process::ExitStatusExt;
+        self.process.0.kill().unwrap();
+        assert_eq!(self.process.0.wait().unwrap().signal(), Some(9));
+        self.process = Server(self.command.spawn().unwrap());
+        let login = Self::wait_for_login(&mut self.process, &self.client, &self.base).await;
+        assert_eq!(login.status(), 200);
     }
 
     pub(super) async fn action(&self, action: &str, body: Value) -> Response {
@@ -166,7 +179,12 @@ impl Authority {
             .unwrap()
     }
     pub async fn issue(&self, subject: &str, operation: &str) -> Value {
-        let response = self.action("issue", json!({"approve":true,"subject":subject,"operation_id":operation})).await;
+        let response = self
+            .action(
+                "issue",
+                json!({"approve":true,"subject":subject,"operation_id":operation}),
+            )
+            .await;
         assert_eq!(response.status(), 201);
         response.json().await.unwrap()
     }

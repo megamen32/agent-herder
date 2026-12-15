@@ -255,7 +255,7 @@ pub(super) async fn approved_pair(dir: &Path, sso: &Authority) -> [Value; 2] {
     pair
 }
 
-pub(super) async fn exercise(dir: &Path, base: &str, sso: &Authority, flow: Flow) -> Vec<String> {
+pub(super) async fn exercise(dir: &Path, base: &str, sso: &mut Authority, flow: Flow) -> Vec<String> {
     let vault = prepare(dir);
     bridge(&vault.home, base);
     let lose_response = matches!(flow, Flow::Pending);
@@ -399,6 +399,9 @@ pub(super) async fn exercise(dir: &Path, base: &str, sso: &Authority, flow: Flow
                 && String::from_utf8_lossy(&inactive.stderr).contains("readiness status 401")
         );
         assert_eq!(sso.action("activate", activate.clone()).await.status(), 200);
+        if lose_response {
+            sso.crash_and_restart().await;
+        }
         assert_eq!(sso.action("activate", activate.clone()).await.status(), 409);
         let mixed = vault
             .client

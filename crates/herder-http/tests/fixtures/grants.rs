@@ -158,9 +158,9 @@ async fn scenario(real: bool, disabled:bool, vault:Option<vault::Flow>) {
         return;
     }
     status(ready().bearer_auth("invalid"), 401).await;
-    if let Some(sso) = sso {
+    if let Some(mut sso) = sso {
         if let Some(flow)=vault {
-            let secrets=vault::exercise(dir,&base,&sso,flow).await;
+            let secrets=vault::exercise(dir,&base,&mut sso,flow).await;
             assert_eq!(reads.load(SeqCst),2);
             server.0.kill().unwrap();
             let log=line + &std::io::read_to_string(stderr).unwrap();
