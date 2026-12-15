@@ -48,6 +48,11 @@ pub struct HarnessCaps {
     pub callback_alias: Option<String>,
     pub cloud_parent_host: Option<String>,
     pub quota_provider: Option<String>,
+    pub quota_wait: bool,
+    pub quota_fallback: bool,
+    pub quota_operator: bool,
+    pub quota_retry_429: bool,
+    pub quota_continuation_prefix: Option<String>,
 }
 
 impl HarnessCaps {
@@ -104,6 +109,15 @@ impl HarnessCaps {
             callback_alias: text("callbackAlias"),
             cloud_parent_host: text("cloudParentHost"),
             quota_provider: text("quotaProvider"),
+            quota_wait: caps.get("quotaWait") == Some(&Value::Bool(true)),
+            quota_fallback: caps.get("quotaFallback") == Some(&Value::Bool(true)),
+            quota_operator: caps.get("quotaOperator") == Some(&Value::Bool(true)),
+            quota_retry_429: caps.get("quotaRetry429") == Some(&Value::Bool(true)),
+            quota_continuation_prefix: caps
+                .get("quotaContinuationPrefix")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         })
     }
 }
@@ -223,5 +237,21 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn quota_capabilities_are_explicit_and_default_false() {
+        let empty = HarnessCaps::from_init(&json!({"harness":"any","capabilities":{}})).unwrap();
+        assert!(!empty.quota_wait);
+        assert!(!empty.quota_fallback);
+        assert!(!empty.quota_operator);
+        assert!(!empty.quota_retry_429);
+        let caps = HarnessCaps::from_init(&json!({"harness":"any","capabilities":{
+            "quotaWait":true,"quotaFallback":true,"quotaOperator":true,"quotaRetry429":true
+        }}))
+        .unwrap();
+        assert!(
+            caps.quota_wait && caps.quota_fallback && caps.quota_operator && caps.quota_retry_429
+        );
     }
 }

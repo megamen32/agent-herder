@@ -1,6 +1,7 @@
 //! Shared building blocks for the Herder daemon.
 pub mod pr_patch;
 pub mod adapters {
+    pub mod quota_providers;
     mod legacy_autopilot;
     pub(crate) use legacy_autopilot::legacy_autopilot_harness;
     pub mod ahap;
