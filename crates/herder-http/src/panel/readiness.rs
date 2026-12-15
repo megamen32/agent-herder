@@ -33,23 +33,20 @@ struct Grant {
     path: String,
 }
 
-fn approved(body: &[u8], owner: &str) -> bool {
-    let Ok(g) = serde_json::from_slice::<Grant>(body) else {
-        return false;
-    };
-    let Some(name) = g.subject.strip_prefix("service:") else {
-        return false;
-    };
-    g.allowed
+fn approved(body: &[u8], owner: &str) -> Option<Grant> {
+    let g = serde_json::from_slice::<Grant>(body).ok()?;
+    let name = g.subject.strip_prefix("service:")?;
+    (g.allowed
         && g.audience == SITE
         && g.method == "GET"
         && g.path == PATH
         && g.subject != owner
-        && !g.grant_id.trim().is_empty()
+        && (1..=128).contains(&g.grant_id.len())
+        && g.grant_id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         && (1..=64).contains(&name.len())
         && name.bytes().enumerate().all(|(i, b)| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && b"._-".contains(&b))
-        })
+        })).then_some(g)
 }
 
 fn credential(request: &Request, issuer: &str) -> Result<Option<HeaderValue>, StatusCode> {
@@ -84,7 +81,7 @@ fn credential(request: &Request, issuer: &str) -> Result<Option<HeaderValue>, St
     Ok(Some(value))
 }
 
-async fn verify(value: HeaderValue, owner: &str) -> Result<(), StatusCode> {
+async fn verify(value: HeaderValue, owner: &str) -> Result<Grant, StatusCode> {
     let check =
         std::env::var("AGENT_HERDER_SSO_CHECK_URL").unwrap_or_else(|_| OWNER_SSO_CHECK.into());
     let url = destination(&check).ok_or(UNAVAILABLE)?;
@@ -115,21 +112,24 @@ async fn verify(value: HeaderValue, owner: &str) -> Result<(), StatusCode> {
         }
         body.extend_from_slice(&chunk);
     }
-    approved(&body, owner).then_some(()).ok_or(UNAVAILABLE)
+    approved(&body, owner).ok_or(UNAVAILABLE)
 }
 
 pub(super) async fn guard(
-    state: State<Arc<OAuthService>>,
+    State((oauth, enabled)): State<(Arc<OAuthService>, bool)>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let mut response = match credential(&request, state.issuer()) {
-        Ok(None) => workflow_owner(state, request, next).await,
+    let mut response = match credential(&request, oauth.issuer()) {
+        Ok(None) => workflow_owner(State(oauth), request, next).await,
         Err(code) => code.into_response(),
-        Ok(Some(value)) => match verify(value, &state.owner_subject().await).await {
-            Ok(()) => {
+        Ok(Some(_)) if !enabled => StatusCode::FORBIDDEN.into_response(),
+        Ok(Some(value)) => match verify(value, &oauth.owner_subject().await).await {
+            Ok(grant) => {
                 request.headers_mut().remove(header::AUTHORIZATION);
-                next.run(request).await
+                let result = next.run(request).await;
+                eprintln!("herder-http readiness subject={} grant_id={} status={}", grant.subject, grant.grant_id, result.status().as_u16());
+                result
             }
             Err(code) => code.into_response(),
         },

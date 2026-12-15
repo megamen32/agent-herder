@@ -26,19 +26,23 @@ impl Drop for Server {
 
 #[tokio::test]
 async fn readiness_grants() {
-    scenario(false).await;
+    scenario(false,false).await;
+}
+#[tokio::test]
+async fn readiness_oauth_disabled() {
+    scenario(false,true).await;
 }
 
 #[tokio::test]
 #[ignore = "requires SSO_SOURCE pointing to the isolated simple-cookie-auth checkout"]
 async fn readiness_joined_sso() {
-    scenario(true).await;
+    scenario(true,false).await;
 }
 
 #[path = "joined_sso.rs"]
 mod joined;
 
-async fn scenario(real: bool) {
+async fn scenario(real: bool, disabled:bool) {
     let root = super::isolated_root();
     let dir = root.path();
     let profile = dir.join("owner.json");
@@ -78,12 +82,9 @@ async fn scenario(real: bool) {
         StatusCode::OK
     }));
     let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let sso = if real {
-        Some(joined::Authority::start(dir).await)
-    } else {
-        None
-    };
+    let sso = if real { Some(joined::Authority::start(dir).await) } else { None };
     let authority = sso.as_ref().map_or(local.as_str(), |s| s.base.as_str());
+    std::fs::write(dir.join("none"),r#"{"mode":"none"}"#).unwrap();
     let mut server = Server(
         Command::new(env!("CARGO_BIN_EXE_herder-http"))
             .env_clear()
@@ -100,6 +101,7 @@ async fn scenario(real: bool) {
                 "--trusted-owner-profile",
             ])
             .arg(profile)
+            .args(disabled.then(||["--auth-config".into(),dir.join("none")]).into_iter().flatten())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
@@ -133,6 +135,12 @@ async fn scenario(real: bool) {
         }
     };
     status(ready(), 401).await;
+    if disabled {
+        status(ready().bearer_auth("a"),403).await;
+        assert_eq!((calls.load(SeqCst),reads.load(SeqCst)),(0,0));
+        status(ready().header("cookie","owner=fixture"),200).await;
+        return;
+    }
     status(ready().bearer_auth("invalid"), 401).await;
     if let Some(sso) = sso {
         let a = sso.issue("service:first").await;
@@ -145,6 +153,17 @@ async fn scenario(real: bool) {
         status(first(), 401).await;
         status(ready().bearer_auth(b["token"].as_str().unwrap()), 200).await;
         status(ready().header("cookie", &sso.owner), 200).await;
+        server.0.kill().unwrap();
+        let log=std::io::read_to_string(stderr).unwrap();
+        let audit=std::fs::read_to_string(dir.join("grants.json.audit")).unwrap();
+        assert_eq!(audit.lines().count(),2);
+        for (grant,line) in [&a,&b].into_iter().zip(audit.lines()) {
+            let event:Value=serde_json::from_str(line).unwrap();
+            assert!(event["decision"]=="allow" && event["subject"]==grant["subject"] && event["grant_id"]==grant["grant_id"]);
+            assert!(!log.contains(grant["token"].as_str().unwrap()));
+            assert!(log.contains(&format!("readiness subject={} grant_id={} status=200",grant["subject"].as_str().unwrap(),grant["grant_id"].as_str().unwrap())));
+        }
+        assert_eq!(log.matches("readiness subject=").count(),2);
         assert_eq!(reads.load(SeqCst), 3);
         return;
     }

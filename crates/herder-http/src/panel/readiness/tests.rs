@@ -27,7 +27,7 @@ fn service_requests_require_one_unambiguous_bearer_and_exact_origin() {
 #[test]
 fn scope_and_identity_are_exact() {
     let reply = json!({"allowed":true,"subject":"service:a.b-1_c","grant_id":"g","audience":SITE,"method":"GET","path":PATH});
-    let valid = |value: &serde_json::Value, owner: &str| approved(value.to_string().as_bytes(), owner);
+    let valid = |value: &serde_json::Value, owner: &str| approved(value.to_string().as_bytes(), owner).is_some();
     assert!(valid(&reply, "owner"));
     assert!(!valid(&reply, "service:a.b-1_c"));
     for (field, value) in [
@@ -46,8 +46,8 @@ fn scope_and_identity_are_exact() {
         changed[field] = value;
         assert!(!valid(&changed, "owner"), "{changed}");
     }
-    assert!(!approved(b"{}", "owner"));
-    assert!(!approved(b"not-json", "owner"));
+    assert!(approved(b"{}", "owner").is_none());
+    assert!(approved(b"not-json", "owner").is_none());
 }
 
 #[test]

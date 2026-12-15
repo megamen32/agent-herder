@@ -384,6 +384,7 @@ pub fn routes(
     panel: Panel,
     workflow_sso: Option<Arc<crate::oauth::OAuthService>>,
     guard_sessions: bool,
+    service_grants: bool,
 ) -> Router {
     let sessions = Router::new()
         .route("/api/events", get(events::list))
@@ -419,7 +420,7 @@ pub fn routes(
         }),
     );
     let readiness = if let Some(oauth) = workflow_sso.clone() {
-        readiness.route_layer(middleware::from_fn_with_state(oauth, readiness::guard))
+        readiness.route_layer(middleware::from_fn_with_state((oauth, service_grants), readiness::guard))
     } else {
         readiness
     };
