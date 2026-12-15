@@ -26,23 +26,29 @@ impl Drop for Server {
 
 #[tokio::test]
 async fn readiness_grants() {
-    scenario(false,false,false).await;
+    scenario(false,false,None).await;
 }
 #[tokio::test]
 async fn readiness_oauth_disabled() {
-    scenario(false,true,false).await;
+    scenario(false,true,None).await;
 }
 
 #[tokio::test]
 #[ignore = "requires SSO_SOURCE pointing to the isolated simple-cookie-auth checkout"]
 async fn readiness_joined_sso() {
-    scenario(true,false,false).await;
+    scenario(true,false,None).await;
 }
 
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 #[ignore = "requires isolated SSO_SOURCE and SSS_SOURCE"]
 async fn readiness_vault_restart() {
-    scenario(true,false,true).await;
+    scenario(true,false,Some(vault::Flow::Direct)).await;
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[ignore = "requires isolated receipt-capable SSO_SOURCE and SSS_SOURCE"]
+async fn readiness_pending_receipt() {
+    scenario(true,false,Some(vault::Flow::Pending)).await;
 }
 
 #[path = "vault.rs"]
@@ -51,7 +57,7 @@ mod vault;
 #[path = "joined_sso.rs"]
 mod joined;
 
-async fn scenario(real: bool, disabled:bool, vault:bool) {
+async fn scenario(real: bool, disabled:bool, vault:Option<vault::Flow>) {
     let root = super::isolated_root();
     let dir = root.path();
     let profile = dir.join("owner.json");
@@ -153,11 +159,11 @@ async fn scenario(real: bool, disabled:bool, vault:bool) {
     }
     status(ready().bearer_auth("invalid"), 401).await;
     if let Some(sso) = sso {
-        if vault {
-            let secrets=vault::exercise(dir,&base,&sso).await;
+        if let Some(flow)=vault {
+            let secrets=vault::exercise(dir,&base,&sso,flow).await;
             assert_eq!(reads.load(SeqCst),2);
             server.0.kill().unwrap();
-            let log=std::io::read_to_string(stderr).unwrap();
+            let log=line + &std::io::read_to_string(stderr).unwrap();
             assert_eq!(log.matches("readiness subject=service:vault ").count(),2);
             drop(sso);
             vault::scan(dir,&log,&secrets);

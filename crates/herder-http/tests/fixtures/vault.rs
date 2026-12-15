@@ -76,6 +76,10 @@ impl Vault {
                 .env("SSS_READINESS_NAMESPACE_ENABLED", "1")
                 .env("SSS_READINESS_GRANT_OWNER", "owner")
                 .env("SSS_READINESS_CORE", self.home.join("core"))
+                .env(
+                    "SSS_READINESS_RECEIPT_KEY_FILE",
+                    self.home.parent().unwrap().join("receipt.key"),
+                )
                 .env("SSS_API_KEY", ADMIN)
                 .stdout(log("sss.out"))
                 .stderr(log("sss.err"))
@@ -160,24 +164,88 @@ fn bridge(home: &Path, base: &str) {
     );
 }
 
-pub(super) async fn exercise(dir: &Path, base: &str, sso: &Authority) -> Vec<String> {
+pub(super) enum Flow {
+    Direct,
+    Pending,
+}
+const OP: &str = "synthetic-herder-receipt-01";
+
+pub(super) async fn exercise(dir: &Path, base: &str, sso: &Authority, flow: Flow) -> Vec<String> {
     let vault = Vault::new(dir);
     bridge(&vault.home, base);
+    let pending = matches!(flow, Flow::Pending);
+    if pending {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join("receipt.key"))
+            .unwrap();
+        write!(
+            file,
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        )
+        .unwrap();
+    }
     let server = vault.start().await;
-    let grant = sso.issue("service:vault").await;
+    let grant = if pending {
+        let response = sso
+            .action(
+                "issue",
+                json!({"subject":"service:vault","approve":true,"operation_id":OP}),
+            )
+            .await;
+        assert_eq!(response.status(), 201);
+        response.json().await.unwrap()
+    } else {
+        sso.issue("service:vault").await
+    };
     let approval = json!({"name":ITEM,"approve":true});
     let write = vault.owner("approve", approval.clone(), 201).await;
     let key = write["token"].as_str().unwrap();
     let token = grant["token"].as_str().unwrap();
-    let saved = vault
-        .client
-        .post(format!("{}/api/readiness-grant", vault.url))
-        .bearer_auth(key)
-        .json(&json!({"name":ITEM,"approve":true,"value":token}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(saved.status(), 201);
+    if pending {
+        let denied = vault
+            .client
+            .get(format!("{base}{}", super::PATH))
+            .header("host", "agent.bezrabotnyi.com")
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 401);
+    }
+    let mut item = json!({"name":ITEM,"approve":true,"value":token});
+    if pending {
+        item["operation_id"] = json!(OP);
+        item["grant_id"] = grant["grant_id"].clone();
+    }
+    let server = if pending {
+        // Wait for the response to start, then lose it without learning the result.
+        use std::io::Write;
+        let mut socket = std::net::TcpStream::connect(vault.url.strip_prefix("http://").unwrap()).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        let body = item.to_string();
+        write!(socket,"POST /api/readiness-grant HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",&vault.url[7..],body.len()).unwrap();
+        assert_eq!(socket.peek(&mut [0; 1]).unwrap(), 1);
+        drop(socket);
+        drop(server);
+        vault.start().await
+    } else {
+        let saved = vault
+            .client
+            .post(format!("{}/api/readiness-grant", vault.url))
+            .bearer_auth(key)
+            .json(&item)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(saved.status(), 201);
+        server
+    };
     let read = vault.owner("approve-read", approval.clone(), 201).await;
     let read = read["token"].as_str().unwrap();
     let identity = vault.home.join(".config/sss-mcp/agent-identity.json");
@@ -185,7 +253,7 @@ pub(super) async fn exercise(dir: &Path, base: &str, sso: &Authority) -> Vec<Str
     let generated=node(&vault.home).current_dir(&vault.src).args(["--input-type=module","-e",r#"import {generateX25519Identity,identityToRecipient} from 'age-encryption';import {writeFileSync} from 'node:fs';let secretKey=await generateX25519Identity();let publicKey=await identityToRecipient(secretKey);writeFileSync(process.argv[1],JSON.stringify({secretKey,publicKey}),{mode:0o600})"#]).arg(&identity).output().unwrap();
     assert!(generated.status.success());
     let age: Value = serde_json::from_slice(&fs::read(identity).unwrap()).unwrap();
-    let secrets = [
+    let mut secrets = [
         token,
         key,
         read,
@@ -193,11 +261,31 @@ pub(super) async fn exercise(dir: &Path, base: &str, sso: &Authority) -> Vec<Str
         age["secretKey"].as_str().unwrap(),
         ADMIN,
         &sso.owner,
+        sso.owner.split_once('=').unwrap().1,
+        "isolated-fixture-secret-only",
         "synthetic-password",
         "synthetic-backend",
     ]
     .map(str::to_owned)
     .to_vec();
+    let activate = if pending {
+        secrets.push(fs::read_to_string(dir.join("receipt.key")).unwrap());
+        for (operation,grant_id) in [("synthetic-herder-receipt-02",grant["grant_id"].as_str().unwrap()),(OP,"0123456789abcdef0123456789abcdef")] {
+            vault.owner("receipt",json!({"name":ITEM,"operation_id":operation,"grant_id":grant_id,"approve":true}),403).await;
+        }
+        let receipt = vault
+            .owner(
+                "receipt",
+                json!({"name":ITEM,"operation_id":OP,"grant_id":grant["grant_id"],"approve":true}),
+                200,
+            )
+            .await;
+        secrets.push(receipt["receipt"].as_str().unwrap().to_owned());
+        let body = json!({"operation_id":OP,"vault_name":ITEM,"approve":true,"receipt":receipt["receipt"]});
+        body
+    } else {
+        Value::Null
+    };
     let check = |out: &Output| {
         clean(&out.stdout, &secrets);
         clean(&out.stderr, &secrets);
@@ -213,6 +301,28 @@ pub(super) async fn exercise(dir: &Path, base: &str, sso: &Authority) -> Vec<Str
             200,
         )
         .await;
+    if pending {
+        let mut wrong = activate.clone();
+        wrong["vault_name"] = json!("herder-readiness.other");
+        assert_eq!(sso.action("activate", wrong).await.status(), 403);
+        let mut wrong_op = activate.clone();
+        wrong_op["operation_id"] = json!("synthetic-herder-receipt-02");
+        assert_eq!(sso.action("activate", wrong_op).await.status(), 403);
+        let mut tampered = activate.clone();
+        let mut text = activate["receipt"].as_str().unwrap().to_owned();
+        let last = text.pop().unwrap();
+        text.push(if last == '0' { '1' } else { '0' });
+        tampered["receipt"] = json!(text);
+        assert_eq!(sso.action("activate", tampered).await.status(), 403);
+        let inactive = vault.run(read);
+        check(&inactive);
+        assert!(
+            !inactive.status.success()
+                && String::from_utf8_lossy(&inactive.stderr).contains("readiness status 401")
+        );
+        assert_eq!(sso.action("activate", activate.clone()).await.status(), 200);
+        assert_eq!(sso.action("activate", activate.clone()).await.status(), 409);
+    }
     let success = || {
         let out = vault.run(read);
         check(&out);
@@ -224,6 +334,9 @@ pub(super) async fn exercise(dir: &Path, base: &str, sso: &Authority) -> Vec<Str
     let restarted = vault.start().await;
     success();
     sso.revoke(&grant).await;
+    if pending {
+        assert_eq!(sso.action("activate", activate).await.status(), 404);
+    }
     let denied = vault.run(read);
     check(&denied);
     assert!(
@@ -236,7 +349,7 @@ pub(super) async fn exercise(dir: &Path, base: &str, sso: &Authority) -> Vec<Str
         .header("accept","application/json, text/event-stream")
         .json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}))
         .send().await.unwrap();
-    assert_eq!(response.status(),401);
+    assert_eq!(response.status(), 401);
     let blocked = vault.run(read);
     check(&blocked);
     assert!(
@@ -255,6 +368,14 @@ fn clean(bytes: &[u8], secrets: &[String]) {
 
 pub(super) fn scan(dir: &Path, stderr: &str, secrets: &[String]) {
     clean(stderr.as_bytes(), secrets);
+    let audit=fs::read_to_string(dir.join("grants.json.audit")).unwrap();
+    assert_eq!(audit.lines().count(),2);
+    for line in audit.lines() {
+        let event:Value=serde_json::from_str(line).unwrap();
+        assert!(event["decision"]=="allow" && event["subject"]=="service:vault");
+        let id=event["grant_id"].as_str().unwrap();
+        assert_eq!(stderr.matches(&format!("readiness subject=service:vault grant_id={id} status=200")).count(),2);
+    }
     for file in [
         "herder.out",
         "sso.out",

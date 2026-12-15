@@ -95,6 +95,7 @@ impl Authority {
                 .env("SSO_SERVICE_GRANTS_CORE", core)
                 .env("SSO_SERVICE_GRANTS_FILE", dir.join("grants.json"))
                 .env("SSO_SERVICE_GRANTS_OWNER", "owner")
+                .env("SSO_SERVICE_GRANTS_RECEIPT_KEY_FILE", dir.join("receipt.key"))
                 .env("SSO_SERVICE_GRANTS_AUDIT_MAX_BYTES", "1048576")
                 .env("SSO_SERVICE_GRANTS_STATE_MAX_BYTES", "1048576")
                 .env("SSO_SERVICE_GRANTS_TRUSTED_PEERS", "127.0.0.1")
@@ -144,7 +145,7 @@ impl Authority {
         }
     }
 
-    async fn action(&self, action: &str, body: Value) -> Response {
+    pub(super) async fn action(&self, action: &str, body: Value) -> Response {
         let admin = self
             .client
             .get(format!("{}/admin", self.base))
