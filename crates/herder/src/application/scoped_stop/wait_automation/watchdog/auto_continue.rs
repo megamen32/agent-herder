@@ -520,6 +520,22 @@ fn record_readiness(
     }
 }
 
+/// A finished turn settled from the protected history after the live page
+/// probe missed three times: the same read the parent notifier trusts.
+pub(super) fn settled_from_history(
+    reader: &dyn NativeTurnReader,
+    address: &SessionAddress,
+    input: &str,
+) -> Option<Value> {
+    let turn = reader.observed_turn(address, input).ok()?;
+    let turn = turn.filter(|turn| turn.turn_id == input && turn.status.terminal())?;
+    Some(json!({
+        "status": "idle",
+        "input": turn.turn_id,
+        "assistant": turn.last_assistant.unwrap_or_default(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
