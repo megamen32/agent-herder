@@ -37,7 +37,8 @@ fn only_sends_past_the_grace_and_inside_the_window_are_reconciled() {
 }
 
 /// Which tasks to start now: not reconciled in the last `RETRY`, at most
-/// `PER_TICK` of them. Records the start time of each one chosen.
+/// `PER_TICK` of them. Skipping the ones just tried rotates through the whole
+/// window over successive ticks. Records the start time of each one chosen.
 fn due(tasks: Vec<String>, last: &mut HashMap<String, Instant>, now: Instant) -> Vec<String> {
     last.retain(|_, at| now.duration_since(*at) < Duration::from_secs(WINDOW_SECS as u64));
     let chosen: Vec<String> = tasks
@@ -125,7 +126,7 @@ impl WaitAutomationApplication {
                  WHERE i.principal=?1 AND b.node_ref=?2 AND b.instance_id=?3
                    AND i.state IN ('admitted','unknown')
                    AND i.created_at>=?4 AND i.created_at<=?5
-                 ORDER BY i.created_at DESC LIMIT 32",
+                 ORDER BY i.created_at DESC LIMIT 256",
             )
             .map_err(|_| "store_unavailable")?;
         stmt.query_map(
