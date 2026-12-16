@@ -179,6 +179,7 @@ pub(super) fn reconcile(
             s.auto.waits = s.auto.waits.saturating_add(1);
             if policy::waited_out(s.auto.waits) {
                 ask(questions, &turn.human, &key, NOT_CONFIRMED)?;
+                record_readiness(writer, &turn.session, &key, turn.now, Readiness::GaveUp(NOT_CONFIRMED));
                 s.auto.asked = true;
                 s.due = turn.now.saturating_add(policy::delay(true, false, turn.interval));
             } else {
@@ -188,6 +189,7 @@ pub(super) fn reconcile(
         Ask => {
             if !s.auto.asked {
                 ask(questions, &turn.human, &key, NOT_CONFIRMED)?;
+                record_readiness(writer, &turn.session, &key, turn.now, Readiness::GaveUp(NOT_CONFIRMED));
             }
             s.auto.asked = true;
             s.due = turn.now.saturating_add(policy::delay(true, false, turn.interval));
@@ -329,6 +331,7 @@ pub(super) fn retry(
     if policy::gave_up(s.auto.attempts, turn.interval) {
         if !s.auto.asked {
             ask(questions, &turn.human, &key, NOT_DELIVERED)?;
+            record_readiness(writer, &turn.session, &key, turn.now, Readiness::GaveUp(NOT_DELIVERED));
         }
         s.auto.asked = true;
         s.due = turn.now.saturating_add(policy::delay(true, false, turn.interval));
@@ -365,9 +368,7 @@ pub(super) fn admit(
         &s.auto,
         turn.max,
     );
-    if matches!(plan, Plan::Stop | Plan::Ask(_)) {
-        notify_run_readiness(writer, &turn.session, intent, turn.now, plan, answer);
-    }
+    record_readiness(writer, &turn.session, intent, turn.now, Readiness::Planned(plan, answer));
     let asked = std::mem::replace(&mut s.auto, history).asked;
     s.due = turn
         .now
@@ -395,21 +396,31 @@ pub(super) fn admit(
     Ok((plan == Plan::Continue).then_some(key))
 }
 
+/// Why the run is ready for its parent: the plan for a finished answer, or the
+/// watchdog giving up on a continuation and bringing it to a person.
+#[derive(Clone, Copy)]
+enum Readiness<'a> {
+    Planned(Plan, &'a str),
+    GaveUp(&'a str),
+}
+
+/// The callback a readiness asks for: its plan and the text the parent reads.
+/// `None` while the run goes on by itself.
+fn readiness_callback(readiness: Readiness<'_>) -> Option<(&'static str, String)> {
+    match readiness {
+        Readiness::Planned(Plan::Continue | Plan::Wait, _) => None,
+        Readiness::Planned(Plan::Stop, answer) => Some(("stop", answer.trim().to_owned())),
+        Readiness::Planned(Plan::Ask(reason), answer) => Some(("ask", policy::question(reason, answer))),
+        Readiness::GaveUp(question) => Some(("ask", question.to_owned())),
+    }
+}
+
 /// The run reached readiness: the parent hears one callback, not one per turn.
 /// The record is a request for the callback scan, which renders and sends it.
 /// Best effort: without a readable parent attribution nothing is recorded.
-fn notify_run_readiness(
-    writer: &Writer,
-    session: &str,
-    intent: &str,
-    now: u64,
-    plan: Plan,
-    answer: &str,
-) {
-    let (plan, detail) = match plan {
-        Plan::Continue | Plan::Wait => return,
-        Plan::Stop => ("stop", answer.trim().to_owned()),
-        Plan::Ask(reason) => ("ask", policy::question(reason, answer)),
+fn record_readiness(writer: &Writer, session: &str, event: &str, now: u64, readiness: Readiness<'_>) {
+    let Some((plan, detail)) = readiness_callback(readiness) else {
+        return;
     };
     let connection = writer.connection();
     let Ok(raw) = connection.query_row(
@@ -430,13 +441,13 @@ fn notify_run_readiness(
     // Only the newest run keeps a record; an older one is settled history.
     let _ = connection.execute(
         "DELETE FROM settings WHERE scope=?1 AND setting_key<>?2",
-        rusqlite::params![scope, intent],
+        rusqlite::params![scope, event],
     );
     let _ = connection.execute(
         "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
          VALUES(?1,?2,?3,1,?4) ON CONFLICT(scope,setting_key) DO UPDATE SET
          value_json=excluded.value_json,revision=revision+1,updated_at=excluded.updated_at",
-        rusqlite::params![scope, intent, value.to_string(), now.to_string()],
+        rusqlite::params![scope, event, value.to_string(), now.to_string()],
     );
 }
 
@@ -489,5 +500,18 @@ mod tests {
         assert!(notify_parent(&record(None, false), true));
         assert!(!notify_parent(&record(None, true), true));
         assert!(!notify_parent(&record(None, false), false));
+    }
+
+    #[test]
+    fn a_finished_answer_or_a_watchdog_that_gave_up_asks_for_one_callback() {
+        for (readiness, expected) in [
+            (Readiness::Planned(Plan::Continue, "x"), None),
+            (Readiness::Planned(Plan::Wait, "x"), None),
+            (Readiness::Planned(Plan::Stop, " done \n"), Some(("stop", "done".to_owned()))),
+            (Readiness::GaveUp(NOT_DELIVERED), Some(("ask", NOT_DELIVERED.to_owned()))),
+            (Readiness::GaveUp(NOT_CONFIRMED), Some(("ask", NOT_CONFIRMED.to_owned()))),
+        ] {
+            assert_eq!(readiness_callback(readiness), expected);
+        }
     }
 }
