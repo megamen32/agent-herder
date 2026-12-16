@@ -39,12 +39,10 @@ use herder::{
     search::index,
     store::Writer,
 };
-use herder::{
-    application::scoped_stop::attribution::{
-        AttributionRecord, OwnedAttribution, Scope, scope_address, selected,
-    },
-    mcp::catalog::DeliveryPeer,
-};
+use herder::{application::scoped_stop::attribution::{AttributionRecord, Scope, scope_address, selected}, mcp::catalog::DeliveryPeer};
+#[path = "owner_children.rs"]
+mod owner_children;
+use owner_children::attribution_rows;
 use rmcp::model::CallToolResult;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -1476,43 +1474,13 @@ fn registered_listing(
         return Err("invalid_instance");
     }
     // Mine only uses stored create attribution. Tree also needs native parent edges.
-    let mine = caller_session.filter(|_| scope.unwrap_or("mine") == "mine");
+    let mine = caller_session.filter(|_| scope == Some("mine") || scope.is_none() && parent.is_none());
     let corpus = registered_corpus_with_limit(identity, policy, instance, limit, mine)?;
     let observed = observation(&corpus)?;
-    // `parent` is the sender's native session ID: the recorded attribution
-    // creator, or the native thread parent of a spawned worker.
-    let corpus = match parent {
-        Some(parent) => Corpus {
-            sessions: attribution_rows(policy, &corpus, &observed)?
-                .into_iter()
-                .filter(|row| {
-                    row.record
-                        .created_by_session
-                        .as_ref()
-                        .is_some_and(|p| p.native_session_id == parent)
-                        || row
-                            .record
-                            .parent_session
-                            .as_ref()
-                            .is_some_and(|p| p.native_session_id == parent)
-                })
-                .filter_map(|row| {
-                    corpus
-                        .sessions
-                        .iter()
-                        .find(|(reference, _)| reference.0 == row.session_ref)
-                        .cloned()
-                })
-                .collect(),
-            truncated: corpus.truncated,
-        },
-        None => corpus,
-    };
-    let selected = scope_select(caller_session, scope, policy, &corpus, &observed)?;
-    let corpus = Corpus {
-        sessions: selected,
-        truncated: corpus.truncated,
-    };
+    // A parent names itself; an explicit scope still narrows it, walked before the parent filter.
+    let selected = scope_select(caller_session.filter(|_| parent.is_none() || scope.is_some()), scope, policy, &corpus, &observed)?;
+    let corpus = Corpus { sessions: selected, truncated: corpus.truncated };
+    let corpus = owner_children::by_parent(policy, corpus, &observed, parent)?;
     project_registered_listing(
         identity,
         caller_session,
@@ -1523,6 +1491,7 @@ fn registered_listing(
         corpus,
         observed,
     )
+    .and_then(|value| owner_children::with_parents(policy, value))
 }
 
 fn scope_select(
@@ -1549,53 +1518,6 @@ fn scope_select(
         .filter(|(session, _)| selected.contains(&session.0))
         .cloned()
         .collect())
-}
-
-fn attribution_rows(
-    policy: &OwnerPolicy,
-    corpus: &Corpus,
-    observed: &BTreeMap<String, Value>,
-) -> ReadResult<Vec<OwnedAttribution>> {
-    let db = read_store(policy)?;
-    let mut stmt = db
-        .prepare("SELECT value_json FROM settings WHERE scope=?1 AND setting_key='created_by'")
-        .map_err(|_| "scope_unavailable")?;
-    let mut rows = Vec::with_capacity(corpus.sessions.len());
-    for (session, _address) in &corpus.sessions {
-        let scope = serde_json::json!(["attribution", session.0]).to_string();
-        let raw: Option<String> = stmt
-            .query_row(params![scope], |row| row.get(0))
-            .optional()
-            .map_err(|_| "scope_unavailable")?;
-        let record = match raw.as_deref() {
-            Some(raw) => Some(
-                serde_json::from_str::<AttributionRecord>(raw)
-                    .map_err(|_| "invalid_attribution_store")?,
-            ),
-            None => None,
-        };
-        let target = DeliveryPeer {
-            host_id: policy.instance.node.0.clone(),
-            harness: policy.harness.clone(),
-            native_session_id: _address.native_session_id.clone(),
-        };
-        let mut record = record.unwrap_or_default();
-        if let Some(parent) = observed
-            .get(&target.native_session_id)
-            .and_then(|m| m["parentThreadId"].as_str())
-        {
-            record.parent_session = Some(DeliveryPeer {
-                native_session_id: parent.into(),
-                ..target.clone()
-            });
-        }
-        rows.push(OwnedAttribution {
-            session_ref: session.0.clone(),
-            target,
-            record,
-        });
-    }
-    Ok(rows)
 }
 
 fn project_registered_listing(
@@ -1644,7 +1566,7 @@ fn project_registered_listing(
             "lastActivity":native.get("lastActivityAt").or_else(||native.get("updated_at_ms")).or_else(||native.get("lastActivity")),
             "cwd":native.get("cwd"),
             "parent":native.get("parentThreadId"),
-            "lastAssistant":snippet, "session_ref":reference.0});
+            "lastAssistant":snippet, "session_ref":reference.0, "needsPermission":native["needsPermission"], "human_stop":{"held":held}});
         if !compact {
             row.as_object_mut().unwrap().extend(json!({"address":address,"native":metadata,
                 "workspace":workspace.workspace,"workspace_revision":workspace.revision,
@@ -1678,7 +1600,7 @@ pub(super) async fn native_opencode_registered_list(
         cursor,
         scope,
         archived: _,
-        parent: _,
+        parent,
         ..
     }) = request
     else {
@@ -1726,8 +1648,10 @@ pub(super) async fn native_opencode_registered_list(
                 }
             }
         }
-        let corpus = Corpus {sessions: scope_select(caller_session, scope.as_deref(), policy, &corpus, &observed)?, truncated: corpus.truncated};
+        let corpus = Corpus {sessions: scope_select(caller_session.filter(|_| parent.is_none() || scope.is_some()), scope.as_deref(), policy, &corpus, &observed)?, truncated: corpus.truncated};
+        let corpus = owner_children::by_parent(policy, corpus, &observed, parent.as_deref())?;
         let value = project_registered_listing(identity, caller_session, policy, instance, project_ref.as_deref(), scope.is_some() || caller_session.is_some(), corpus, observed)?;
+        let value = owner_children::with_parents(policy, value)?;
         paginate_listing(value, identity, caller_session, instance, request, cursor.as_deref())
     }.await;
     Some(match result {
@@ -2171,10 +2095,10 @@ mod tests {
         path::PathBuf,
     };
 
-    struct Fixture {
+    pub(super) struct Fixture {
         _temporary: tempfile::TempDir,
         root: PathBuf,
-        policy: OwnerPolicy,
+        pub(super) policy: OwnerPolicy,
     }
     fn identity(name: &str) -> ConnectionIdentity {
         ConnectionIdentity::new(
@@ -2205,7 +2129,7 @@ mod tests {
         }
     }
     impl Fixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let temporary = tempfile::tempdir().unwrap();
             let root = temporary.path().to_path_buf();
             fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
@@ -2258,7 +2182,7 @@ mod tests {
                 },
             }
         }
-        fn create(
+        pub(super) fn create(
             &self,
             principal: &str,
             reference: &str,
@@ -2306,10 +2230,10 @@ mod tests {
             );
             address
         }
-        fn own(&self) -> SessionAddress {
+        pub(super) fn own(&self) -> SessionAddress {
             self.create("alice", "owned", &self.policy.instance, "native-owned")
         }
-        fn invoke(
+        pub(super) fn invoke(
             &self,
             request: catalog::Request,
             native: impl Fn(&str, Value) -> Result<Value, ReadError>,
@@ -2357,7 +2281,7 @@ mod tests {
             }
         }
     }
-    fn payload(result: CallToolResult) -> Value {
+    pub(super) fn payload(result: CallToolResult) -> Value {
         result.structured_content.unwrap()
     }
     fn export(session: &str, format: catalog::ExportFormat) -> catalog::Request {

@@ -639,11 +639,9 @@ where
                     },
                     &options,
                     on_complete == Some(catalog::OnComplete::None),
-                    // A claude.ai sender keeps its explicit enrollment; any
-                    // other sender is the parent the scan will notify.
-                    sender
-                        .as_ref()
-                        .filter(|peer| !crate::application::claude_web_parent::is_claude_web(peer)),
+                    // Every sender is the parent; a claude.ai one keeps its
+                    // explicit enrollment and is not the creator the scan notifies.
+                    sender.as_ref(),
                 )) {
                     Ok(outcome) => outcome,
                     Err(error) if queued => {
@@ -665,18 +663,13 @@ where
                     recovered,
                 } = &outcome
                 {
-                    let callback_sender = if *recovered {
-                        authority
-                            .read_attribution(&identity, &principal_id, &session.0)
-                            .ok()
-                            .flatten()
-                            .filter(|record| !record.callback_disabled)
-                            .and_then(|record| record.parent_session)
-                    } else if on_complete != Some(catalog::OnComplete::None) {
-                        sender.clone()
-                    } else {
-                        None
-                    };
+                    let opted_out = on_complete == Some(catalog::OnComplete::None);
+                    let stored = (*recovered && !opted_out)
+                        .then(|| authority.read_attribution(&identity, &principal_id, &session.0).ok())
+                        .flatten()
+                        .flatten();
+                    let callback_sender =
+                        super::attribution::callback_target(opted_out, *recovered, sender.clone(), stored);
                     if let Some(sender) =
                         callback_sender.filter(crate::application::claude_web_parent::is_claude_web)
                     {
