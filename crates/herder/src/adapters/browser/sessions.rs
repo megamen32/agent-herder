@@ -1,6 +1,7 @@
 mod archive;
 mod anchor; mod binding;
 mod first_send;
+mod observed;
 mod foreign_draft;
 pub(super) mod completed;
 mod normalize;
@@ -37,7 +38,6 @@ enum SessionId<'a> {
     Remote(&'a str),
     Draft(String),
 }
-
 impl Provider {
     fn parse_id(self, id: &str) -> Result<SessionId<'_>, RpcError> {
         let native = if let Some((harness, native)) = id.split_once("::") {
@@ -68,7 +68,6 @@ impl Provider {
             Err(RpcError::Invalid)
         }
     }
-
     fn public_route(self, remote: &str) -> String {
         match self {
             Self::ChatGpt => format!("chatgpt::{remote}"),
@@ -76,16 +75,13 @@ impl Provider {
             Self::Zai => format!("zai::route%3A{remote}"),
         }
     }
-
     fn public_draft(self, draft: &Draft) -> String {
         format!("{}::{}", self.name(), draft.id.replacen(':', "%3A", 1))
     }
 }
-
 #[cfg(test)]
 mod branch_tests {
     use super::*;
-
     #[test]
     fn chatgpt_recovery_accepts_all_provider_draft_id_forms() {
         let suffix = "11111111-1111-4111-8111-111111111111";
@@ -100,7 +96,6 @@ mod branch_tests {
             ));
         }
     }
-
     #[test]
     fn chatgpt_recovery_without_an_attempt_is_empty() {
         let draft = Draft {
@@ -115,7 +110,6 @@ mod branch_tests {
         };
         assert!(Sessions::recovery_attempt(&draft, "input").is_none());
     }
-
     #[test]
     fn chatgpt_recovery_requires_the_exact_attempt_input() {
         let draft = Draft {
@@ -139,7 +133,6 @@ mod branch_tests {
         assert!(Sessions::recovery_attempt(&draft, "input-1").is_some());
         assert!(Sessions::recovery_attempt(&draft, "input-2").is_none());
     }
-
     #[test]
     fn chatgpt_recovery_keeps_target_and_witness_ticket_without_a_route() {
         let draft = Draft {
@@ -165,7 +158,6 @@ mod branch_tests {
         assert_eq!(attempt.ticket.as_deref(), Some("ticket-1"));
         assert_eq!(attempt.remote, None);
     }
-
     #[test]
     fn chatgpt_recovery_keeps_polling_after_a_stale_successful_read() {
         let boundary = vec!["old".into()];
@@ -463,7 +455,7 @@ impl Sessions {
         let drafts = Self::store(config).list().map_err(stored_error)?;
         let bound: HashSet<_> = drafts.iter().filter_map(|d| d.remote_id.as_deref()).collect();
         let local = drafts.iter().map(|d| {
-            session(
+            observed::session(
                 config,
                 &config.provider.public_draft(d),
                 &d.title,
@@ -475,7 +467,7 @@ impl Sessions {
             .iter()
             .filter(|id| valid_route(id) && !bound.contains(id.as_str()))
             .map(|id| {
-                session(
+                observed::session(
                     config,
                     &config.provider.public_route(id),
                     id,
@@ -495,6 +487,7 @@ impl Sessions {
         // Native state remains authoritative and does not wait behind an
         // optional observer on this sequential AHAP connection.
         let status = self.read_activity(config, id, target).await?;
+        observed::record(config, id, status);
         let binding = self.answer_binding(config, id);
         if let Some(hint) = &mut self.answer_ready
             && let Some(active) = &mut hint.active
@@ -549,15 +542,17 @@ impl Sessions {
                 }
             }
             HintAction::Consume { recheck, disable } => {
+                if recheck { observed::record(config, id, BrowserActivity::Idle); }
                 self.consume_hint(disable).await;
                 if recheck {
-                    // A hint only asks for a fresh authoritative read. It never
-                    // supplies Idle, text, completion or a cancellation result.
+                    // A hint only asks for a fresh authoritative status read.
+                    // Its cached list observation does not change this result.
                     let page = match &mut self.writer {
                         Some((route,page)) if route==id => page,
                         _ => &mut self.anchor,
                     };
                     let rechecked = page.activity(id).await.ok();
+                    if let Some(value) = rechecked { observed::record(config, id, value); }
                     return Ok(native_hint_recheck_status(status, rechecked));
                 }
             }
@@ -1098,7 +1093,9 @@ impl Sessions {
                 match (&draft.state, draft.remote_id.as_deref()) {
                     (DraftState::Pending, None) if recovery.is_none() => {
                         self.restore_if_needed(config, &key).await.map_err(|_| BeforeSend)?;
-                        return self.first(config, deadline, &key, input, text, files).await;
+                        let result = self.first(config, deadline, &key, input, text, files).await;
+                        if result.is_ok() && let Ok(draft) = self.drafts.get(&key) && let Some(remote) = draft.remote_id { observed::record(config, &remote, BrowserActivity::Busy); }
+                        return result;
                     }
                     (DraftState::Admitted, Some(remote)) => (remote, draft.target_id.as_deref()),
                     _ if recovery.is_some() => return Err(BeforeSend),
@@ -1117,7 +1114,7 @@ impl Sessions {
         if confirmed != remote || !super::valid_label(&message) {
             return Err(Unknown);
         }
-        Ok(message)
+        observed::record(config, remote, BrowserActivity::Busy); Ok(message)
     }
 }
 
