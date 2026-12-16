@@ -23,15 +23,15 @@ pub fn parse(credits: Option<&Value>, key: Option<&Value>) -> Value {
     let mut out = json!({"provider":"openrouter","source":"openrouter_api","state":"unknown",
         "error_class":"quota_fields_missing","balance_usd":null,"usage_usd":null,
         "limit_usd":null,"limit_remaining_usd":null,"limit_reached":null});
-    if let Some(d) = credits.map(|b| &b["data"]) {
-        if let (Some(total), Some(used)) = (raw(&d["total_credits"]), raw(&d["total_usage"])) {
-            let left = total - used;
-            out["balance_usd"] = json!(cents(left));
-            out["usage_usd"] = json!(cents(used));
-            out["limit_reached"] = json!(left <= 0.);
-            out["state"] = json!("reported");
-            out["error_class"] = Value::Null;
-        }
+    if let Some(d) = credits.map(|b| &b["data"])
+        && let (Some(total), Some(used)) = (raw(&d["total_credits"]), raw(&d["total_usage"]))
+    {
+        let left = total - used;
+        out["balance_usd"] = json!(cents(left));
+        out["usage_usd"] = json!(cents(used));
+        out["limit_reached"] = json!(left <= 0.);
+        out["state"] = json!("reported");
+        out["error_class"] = Value::Null;
     }
     if let Some(d) = key.map(|b| &b["data"]) {
         if out["usage_usd"].is_null() {

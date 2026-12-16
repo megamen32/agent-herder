@@ -431,16 +431,25 @@ async fn read_uncached() -> Value {
             Ok(super::openrouter_credits::read().await)
         })
         .await
-        .unwrap_or_else(|reason| {
-            json!({"provider":"openrouter","state":"unknown","error_class":reason})
-        })
+        .unwrap_or_else(
+            |reason| json!({"provider":"openrouter","state":"unknown","error_class":reason}),
+        )
     };
     let ((glm, glm_pool), (minimax, minimax_pool), codex, opencodex, (or_direct, or_pool, or_live)) = tokio::join!(
         async { tokio::join!(one("glm"), pool("glm")) },
         async { tokio::join!(one("minimax"), pool("minimax")) },
         one("codex"),
         ocx(),
-        async { tokio::join!(openrouter(), pool("openrouter"), async { bounded_with(READ_BUDGET, || async { Ok(super::omniroute_credits::read().await) }).await.ok().flatten() }) },
+        async {
+            tokio::join!(openrouter(), pool("openrouter"), async {
+                bounded_with(READ_BUDGET, || async {
+                    Ok(super::omniroute_credits::read().await)
+                })
+                .await
+                .ok()
+                .flatten()
+            })
+        },
     );
     let joined = |direct: Value, pool: Option<Value>, provider: &str| {
         let mut row = crate::application::plan_accounts::merge(direct, pool);
@@ -542,9 +551,15 @@ mod tests {
     #[test]
     fn a_failed_envelope_names_its_reason() {
         let g = json!({"code":500,"msg":"当前用户不存在coding plan","success":false});
-        assert_eq!(normalize("glm", 200, &g, 0)["error_class"], "no_active_plan");
+        assert_eq!(
+            normalize("glm", 200, &g, 0)["error_class"],
+            "no_active_plan"
+        );
         let m = json!({"base_resp":{"status_code":1008,"status_msg":"insufficient balance"}});
-        assert_eq!(normalize("minimax", 200, &m, 0)["error_class"], "insufficient_balance");
+        assert_eq!(
+            normalize("minimax", 200, &m, 0)["error_class"],
+            "insufficient_balance"
+        );
         assert_eq!(normalize("minimax", 200, &m, 0)["state"], "unknown");
     }
     #[test]
