@@ -311,10 +311,9 @@ impl WaitAutomationApplication {
             native_session_id: address.native_session_id.clone(),
         };
         let questions = Store::open(&self.authority.db.with_extension("human-requests.sqlite"))?;
-        let mut previous = s.clone();
-        let mut save = |writer: &Writer, s: &State| {
-            previous.due = s.due;
-            if s.pending.is_none() && previous == *s {
+        let previous = s.clone();
+        let save = |writer: &Writer, s: &State| {
+            if idle::passive_stall(&previous, s) {
                 w.idle_stall.defer(&session.0, s.due);
                 return Ok(());
             }

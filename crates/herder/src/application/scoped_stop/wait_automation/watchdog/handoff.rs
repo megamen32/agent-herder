@@ -209,7 +209,7 @@ impl WaitAutomationApplication {
                 .require_automatic_continuation(&session.0)
                 .await
                 .is_ok();
-        let mut previous = state.clone();
+        let previous = state.clone();
         let (state, effects) = core::decide(
             state,
             core::HandoffView {
@@ -226,8 +226,7 @@ impl WaitAutomationApplication {
             &session.0,
             now,
         );
-        previous.due = state.due;
-        if previous == state && effects.act.is_none() && effects.withdraw.is_empty() && state.key.is_none() {
+        if core::passive(previous, &state, &effects) {
             watcher.idle_handoff.defer(&session.0, state.due);
             return Ok(());
         }

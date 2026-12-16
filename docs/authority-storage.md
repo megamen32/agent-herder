@@ -16,6 +16,12 @@ startup warning means check the actual journal mode. Back up with SQLite online
 backup, never copy a live `state.db` alone. Compare per-owner list latency and
 `scope_unavailable` counts under concurrent callback scans before and after rollout.
 
+WAL is persistent across binary rollback. Check `PRAGMA journal_mode` before
+and after a rollback. To restore DELETE, stop all owner processes and other
+clients, take an online backup, run `PRAGMA wal_checkpoint(TRUNCATE)` and verify
+the busy result is zero. Then run `PRAGMA journal_mode=DELETE` and verify `delete`
+on a fresh connection before starting the older binary. Never delete sidecars by hand.
+
 ## PostgreSQL cutover
 
 Move when multiple hosts must write, or queue timeouts persist after long writer

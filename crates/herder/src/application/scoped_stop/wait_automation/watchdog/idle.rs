@@ -1,3 +1,21 @@
+pub(super) fn passive_stall(previous: &super::State, next: &super::State) -> bool {
+    let mut baseline = previous.clone();
+    baseline.due = next.due;
+    next.pending.is_none() && baseline == *next
+}
+
+#[test]
+fn stall_only_defers_a_passive_deadline() {
+    let mut state = super::State::default();
+    let mut next = state.clone();
+    next.due = 10;
+    assert!(passive_stall(&state, &next));
+    next.attempts = 1;
+    assert!(!passive_stall(&state, &next));
+    state.pending = Some("delivery".into());
+    assert!(!passive_stall(&state, &state));
+}
+
 use std::{collections::HashMap, sync::Mutex};
 
 /// A restart may bring a passive look forward, never an action or retry.

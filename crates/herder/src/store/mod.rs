@@ -270,6 +270,11 @@ impl Writer {
         authority::store(path).writer(authority::Wait::bounded(std::time::Duration::from_secs(5)))?.open(path)
     }
 
+    /// A native outcome already exists; queue the receipt without retrying delivery.
+    pub(crate) fn for_settlement(path: &Path) -> Result<Self> {
+        authority::store(path).writer(authority::Wait::Forever)?.open(path)
+    }
+
     /// Open an existing supported database for reading only. A read snapshot
     /// never needs the exclusive write gate, so it stays available while one
     /// adapter is inside a native handoff.

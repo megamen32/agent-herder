@@ -137,9 +137,65 @@ fn busy() -> Error {
     Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None)
 }
 
-// A timed-out ticket must not obstruct the next waiter.
-fn eligible(active: usize, limit: usize, first: Option<u64>, ticket: Option<u64>) -> bool {
-    active < limit && first == ticket
+#[derive(Debug, PartialEq)]
+enum Admission {
+    Take,
+    Reject,
+    Expire,
+    Enqueue,
+    Park,
+}
+
+fn budget(wait: Wait, now: Instant) -> Option<Duration> {
+    match wait {
+        Wait::Try => Some(Duration::ZERO),
+        Wait::Forever => Some(BUSY),
+        Wait::Until(end) => end
+            .checked_duration_since(now)
+            .filter(|d| !d.is_zero())
+            .map(|d| d.min(BUSY)),
+    }
+}
+
+fn admission(
+    wait: Wait,
+    now: Instant,
+    available: bool,
+    first: Option<u64>,
+    ticket: Option<u64>,
+) -> Admission {
+    if budget(wait, now).is_none() {
+        Admission::Expire
+    } else if available && first == ticket {
+        Admission::Take
+    } else if matches!(wait, Wait::Try) {
+        Admission::Reject
+    } else if ticket.is_none() {
+        Admission::Enqueue
+    } else {
+        Admission::Park
+    }
+}
+
+#[test]
+fn admission_preserves_the_original_budget_and_queue_order() {
+    use Admission::*;
+    let now = Instant::now();
+    let end = Wait::Until(now);
+    for (wait, free, first, own, expected) in [
+        (Wait::Try, true, None, None, Take),
+        (Wait::Try, false, None, None, Reject),
+        (Wait::Try, true, Some(1), None, Reject),
+        (Wait::Forever, false, None, None, Enqueue),
+        (Wait::Forever, true, Some(1), Some(2), Park),
+        (Wait::Forever, true, Some(1), Some(1), Take),
+        (end, true, Some(1), Some(1), Expire),
+        (end, true, None, None, Expire),
+    ] {
+        assert_eq!(admission(wait, now, free, first, own), expected);
+    }
+    let remaining = Duration::from_millis(100);
+    assert_eq!(budget(Wait::Until(now + remaining), now), Some(remaining));
 }
 
 impl Sqlite {
@@ -147,6 +203,7 @@ impl Sqlite {
         let start = Instant::now();
         let Some(pool) = &self.0 else {
             return Ok(Reservation {
+                wait,
                 pool: None,
                 role,
                 start,
@@ -156,39 +213,38 @@ impl Sqlite {
         let mut ticket = None;
         loop {
             let lane = state.lane(role);
-            let expired = matches!(wait, Wait::Until(deadline) if Instant::now() >= deadline);
-            if !(ticket.is_some() && expired)
-                && eligible(
-                    lane.active,
-                    role.limit(),
-                    lane.queue.front().copied(),
-                    ticket,
-                )
-            {
-                if ticket.is_some() {
-                    lane.queue.pop_front();
+            match admission(
+                wait,
+                Instant::now(),
+                lane.active < role.limit(),
+                lane.queue.front().copied(),
+                ticket,
+            ) {
+                Admission::Take => {
+                    if ticket.is_some() {
+                        lane.queue.pop_front();
+                    }
+                    lane.active += 1;
+                    pool.ready.notify_all();
+                    break;
                 }
-                lane.active += 1;
-                pool.ready.notify_all();
-                break;
-            }
-            if matches!(wait, Wait::Try) {
-                return Err(busy());
-            }
-            if expired {
-                lane.queue.retain(|t| Some(*t) != ticket);
-                state.stats.timeouts += 1;
-                pool.ready.notify_all();
-                slow("queue_timeout", role, start);
-                return Err(busy());
-            }
-            if ticket.is_none() {
-                lane.next = lane.next.wrapping_add(1);
-                ticket = Some(lane.next);
-                lane.queue.push_back(lane.next);
-                state.stats.waits += 1;
-                #[cfg(test)]
-                pool.ready.notify_all();
+                Admission::Reject => return Err(busy()),
+                Admission::Expire => {
+                    lane.queue.retain(|t| Some(*t) != ticket);
+                    state.stats.timeouts += 1;
+                    pool.ready.notify_all();
+                    slow("queue_timeout", role, start);
+                    return Err(busy());
+                }
+                Admission::Enqueue => {
+                    lane.next = lane.next.wrapping_add(1);
+                    ticket = Some(lane.next);
+                    lane.queue.push_back(lane.next);
+                    state.stats.waits += 1;
+                    #[cfg(test)]
+                    pool.ready.notify_all();
+                }
+                Admission::Park => {}
             }
             state = match wait {
                 Wait::Until(deadline) => {
@@ -203,6 +259,7 @@ impl Sqlite {
         drop(state);
         slow("queue_wait", role, start);
         Ok(Reservation {
+            wait,
             pool: Some(pool.clone()),
             role,
             start: Instant::now(),
@@ -215,14 +272,7 @@ impl AuthorityStore for Sqlite {
     type Write = Reservation;
     type Error = Error;
     fn reader(&self, path: &Path, wait: Wait) -> Result<Writer> {
-        self.reserve(Role::Reader, wait)?.open_with_timeout(
-            path,
-            if matches!(wait, Wait::Try) {
-                Duration::ZERO
-            } else {
-                BUSY
-            },
-        )
+        self.reserve(Role::Reader, wait)?.open(path)
     }
     fn writer(&self, wait: Wait) -> Result<Reservation> {
         self.reserve(Role::Writer, wait)
@@ -234,15 +284,15 @@ impl AuthorityStore for Sqlite {
 }
 
 pub(crate) struct Reservation {
+    wait: Wait,
     pool: Option<Arc<Pool>>,
     role: Role,
     start: Instant,
 }
 impl Reservation {
     pub(crate) fn open(self, path: &Path) -> Result<Writer> {
-        self.open_with_timeout(path, BUSY)
-    }
-    fn open_with_timeout(self, path: &Path, timeout: Duration) -> Result<Writer> {
+        let remaining = || budget(self.wait, Instant::now()).ok_or_else(busy);
+        remaining()?;
         let read = self.role == Role::Reader;
         let cached = if let Some(pool) = &self.pool {
             if identity(path) != Some(pool.file) {
@@ -286,7 +336,7 @@ impl Reservation {
                 db
             }
         };
-        db.busy_timeout(timeout)?;
+        db.busy_timeout(remaining()?)?;
         let version: i32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if !matches!(version, 1..=5) {
             return Err(Error::SqliteFailure(
@@ -295,12 +345,12 @@ impl Reservation {
             ));
         }
         if !read && version >= 2 {
+            db.busy_timeout(remaining()?)?;
             Writer::validate_schema(&db, version)?;
         }
+        remaining()?;
         let db = Writer::configure(db, version)?;
-        if timeout != BUSY {
-            db.busy_timeout(timeout)?;
-        }
+        db.busy_timeout(remaining()?)?;
         if self
             .pool
             .as_ref()

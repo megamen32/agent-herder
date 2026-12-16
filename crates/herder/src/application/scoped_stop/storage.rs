@@ -15,6 +15,9 @@ impl ScopedAuthority {
         &self,
         wait: std::time::Duration,
     ) -> Result<(PinnedTargetGateGuard, Writer), GateError> {
+        if wait.is_zero() {
+            return self.lock();
+        }
         let deadline = std::time::Instant::now() + wait;
         loop {
             match self.lock_queued(Wait::Until(deadline), |_| GateError::Unavailable) {

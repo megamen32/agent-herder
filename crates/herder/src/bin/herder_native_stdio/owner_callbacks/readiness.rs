@@ -134,15 +134,28 @@ struct ReadinessRow {
 }
 
 fn pending(db: herder::store::authority::Lease, reference: &str) -> Vec<(String, String)> {
-    let mut rows = db.prepare("SELECT setting_key,value_json FROM settings WHERE scope=?1")
+    let rows = db.prepare("SELECT setting_key,value_json FROM settings WHERE scope=?1")
         .and_then(|mut statement| {
             statement.query_map(rusqlite::params![json!(["stall-readiness", reference]).to_string()],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
                 .map(|rows| rows.flatten().collect::<Vec<_>>())
         }).unwrap_or_default();
     // Finish the read transaction before callback_store commits on another connection.
-    rows.retain(|(intent, _)| !super::callback_recorded_in(&db, reference, intent));
-    rows
+    let observed = rows.into_iter().map(|row| {
+        let recorded = super::callback_recorded_in(&db, reference, &row.0);
+        (row, recorded)
+    }).collect();
+    drop(db);
+    unrecorded(observed)
+}
+
+fn unrecorded<T>(observed: Vec<(T, bool)>) -> Vec<T> {
+    observed.into_iter().filter_map(|(row, recorded)| (!recorded).then_some(row)).collect()
+}
+
+#[test]
+fn readiness_omits_known_intents() {
+    assert_eq!(unrecorded(vec![("sent", true), ("new", false)]), ["new"]);
 }
 
 #[test]

@@ -287,7 +287,7 @@ impl BoundedNativeHandoff for Control {
                     } else {
                         Err(SubmitError::DefinitelyNotSent { reason: "Codex queued delivery did not become idle".into() })
                     };
-                    if let Ok(writer) = Writer::open_file(&database) {
+                    if let Ok(writer) = Writer::for_settlement(&database) {
                         let now = format!("{:?}", std::time::SystemTime::now());
                         let _ = match result {
                             Ok(admission) => {
