@@ -2,6 +2,20 @@ use super::*;
 
 const NOW: i64 = 1_797_400_000_000; // 2026-12-16T05:46:40Z
 
+#[test]
+fn spending_rate_is_per_hour_until_reset() {
+    for (left, reset, now, expected) in [
+        (50.0, Some(3_600_000), 0, Some(50.0)),
+        (20.0, Some(7_200_000), 0, Some(10.0)),
+        (0.0, Some(3_600_000), 0, Some(0.0)),
+        (50.0, None, 0, None),
+        (50.0, Some(0), 0, None),
+        (50.0, Some(-1), 0, None),
+    ] {
+        assert_eq!(remaining_percent_per_hour(left, reset, now), expected);
+    }
+}
+
 fn stamp(ms: i64) -> String {
     DateTime::from_timestamp_millis(ms).unwrap().to_rfc3339()
 }

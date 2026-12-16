@@ -38,6 +38,11 @@ fn window_name(key: &str) -> &str {
 fn round(v: f64) -> f64 {
     (v * 10.).round() / 10.
 }
+/// Sustainable account-window consumption, in percentage points per hour.
+fn remaining_percent_per_hour(left: f64, reset_ms: Option<i64>, now_ms: i64) -> Option<f64> {
+    let duration = reset_ms?.checked_sub(now_ms)?;
+    (duration > 0).then(|| left * 3_600_000. / duration as f64)
+}
 
 fn millis(stamp: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(stamp)
@@ -110,7 +115,9 @@ pub fn summarize(
                 (a, b) => a.or(b),
             };
             entry.2 += usize::from(exhausted);
-            windows.push(json!({"window":name,"used_percent":used,"reset_at":reset.map(|r| r / 1000),"limit_reached":exhausted}));
+            windows.push(json!({"window":name,"used_percent":used,"remaining_percent":left,
+                "remaining_percent_per_hour":remaining_percent_per_hour(left, reset, now_ms),
+                "reset_at":reset.map(|r| r / 1000),"limit_reached":exhausted}));
         }
         let class = (windows.is_empty()).then(|| status_class(account.status.as_deref()));
         if let Some(c) = class {
