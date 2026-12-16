@@ -805,31 +805,23 @@ impl MultiOwner {
                 async move { (binding, call.await) }
             });
         let mut failed_sources = Vec::new();
-        for (binding, result) in futures_util::future::join_all(reads).await {
+        'owners: for (binding, result) in futures_util::future::join_all(reads).await {
             let result = match result {
                 Ok(CallToolResponse::Complete(result)) => result,
                 _ if field == "sessions" => {
                     complete = false;
-                    failed_sources.push(owner_fleet::unavailable_source(binding, "source_unavailable"));
+                    if let Some(source) = owner_fleet::unavailable_source(binding, Some(&json!({"code":"source_unavailable"}))) {
+                        failed_sources.push(source);
+                    }
                     continue;
                 }
                 Err(error) => return Err(error),
                 _ => return Err(unavailable()),
             };
             if result.is_error == Some(true) {
-                let code = result
-                    .structured_content
-                    .as_ref()
-                    .and_then(|error| error.get("code"))
-                    .and_then(Value::as_str);
-                // One unreachable or busy instance must not discard the other
-                // instances' verified data. Its failure stays visible.
-                if owner_fleet::optional_read_error(code) {
+                if let Some(source) = owner_fleet::unavailable_source(binding, result.structured_content.as_ref()) {
                     complete = false;
-                    failed_sources.push(owner_fleet::unavailable_source(
-                        binding,
-                        code.unwrap_or("source_unavailable"),
-                    ));
+                    failed_sources.push(source);
                     continue;
                 }
                 return Ok(result.into());
@@ -854,6 +846,11 @@ impl MultiOwner {
                         return Err(unavailable());
                     };
                     if result.is_error == Some(true) {
+                        if let Some(source) = owner_fleet::unavailable_source(binding, result.structured_content.as_ref()) {
+                            complete = false;
+                            failed_sources.push(source);
+                            continue 'owners;
+                        }
                         return Ok(result.into());
                     }
                     let Some(next) = result.structured_content else {
@@ -906,7 +903,7 @@ impl MultiOwner {
         if paged_search {
             let mut scope = args.clone();
             let cursor = scope.remove("cursor");
-            let snapshot = URL_SAFE_NO_PAD.encode(Sha256::digest(json!([&self.primary().policy.principal.0, scope, &rows, &sources]).to_string().as_bytes()));
+            let snapshot = URL_SAFE_NO_PAD.encode(Sha256::digest(json!([&self.primary().policy.principal.0, scope, &rows, owner_fleet::snapshot_sources(&sources)]).to_string().as_bytes()));
             let offset = if let Some(cursor) = cursor.filter(|v| !v.is_null()) {
                 let Some(offset) = owner_fleet::offset(&cursor, &snapshot, rows.len()) else {
                     return Ok(denied("invalid_cursor"));
