@@ -39,7 +39,7 @@ impl Pool {
     }
 }
 const MAX_ACCOUNTS: usize = 128;
-fn backend_id(kind: &str, key: &str) -> String {
+pub(crate) fn backend_id(kind: &str, key: &str) -> String {
     // Cache keys can be account labels. Publish a stable opaque identifier.
     let hash = Sha256::digest(key.as_bytes());
     format!(
@@ -50,7 +50,7 @@ fn backend_id(kind: &str, key: &str) -> String {
             .collect::<String>()
     )
 }
-fn path(setting: &str, default: &str, file: &str) -> Option<PathBuf> {
+pub(crate) fn path(setting: &str, default: &str, file: &str) -> Option<PathBuf> {
     env::var_os(setting)
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(default)))

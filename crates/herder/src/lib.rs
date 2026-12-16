@@ -1,6 +1,9 @@
 //! Shared building blocks for the Herder daemon.
 pub mod pr_patch;
 pub mod adapters {
+    pub mod opencode_auth;
+    pub mod openrouter_credits;
+    pub mod quota_envelope;
     pub mod quota_providers;
     mod legacy_autopilot;
     pub(crate) use legacy_autopilot::legacy_autopilot_harness;
@@ -107,6 +110,7 @@ pub mod application {
     pub mod recent;
     pub mod reconcile;
     pub mod resource;
+    pub mod plan_accounts;
     pub mod router_quota;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod scoped_stop;
