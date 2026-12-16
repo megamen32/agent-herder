@@ -56,16 +56,28 @@ pub(super) fn save(
     Ok(())
 }
 
-/// Only a session with a session parent to notify continues on its own by default.
-/// A claude.ai parent qualifies too: it reads the callback in its thread, and the
-/// watchdog continues the run between callbacks.
-fn notify_parent(record: &AttributionRecord) -> bool {
+/// Only a session with a parent to notify continues on its own by default. A
+/// claude.ai parent qualifies too: its sender is not an attributed session but a
+/// `cloud-completion` enrollment, and it reads the callback in its thread while
+/// the watchdog continues the run between callbacks.
+fn notify_parent(record: &AttributionRecord, cloud_parent: bool) -> bool {
     !record.callback_disabled
-        && [&record.created_by_session, &record.parent_session]
-            .into_iter()
-            .flatten()
-            .next()
-            .is_some()
+        && (cloud_parent
+            || [&record.created_by_session, &record.parent_session]
+                .into_iter()
+                .flatten()
+                .next()
+                .is_some())
+}
+
+/// Whether a claude.ai parent enrolled a callback for this session.
+fn cloud_parent(c: &rusqlite::Connection, session: &str) -> Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE scope=?1)",
+        rusqlite::params![json!(["cloud-completion", session]).to_string()],
+        |r| r.get(0),
+    )
+    .map_err(|_| "store_unavailable".into())
 }
 
 impl Watchdog {
@@ -85,7 +97,8 @@ impl Watchdog {
             .optional()
             .map_err(|_| "store_unavailable")?;
         let record = raw.as_deref().and_then(|raw| serde_json::from_str::<AttributionRecord>(raw).ok());
-        Ok(policy::enabled(self.auto.mode, record.as_ref().map(notify_parent)))
+        let cloud = cloud_parent(c, session)?;
+        Ok(policy::enabled(self.auto.mode, record.as_ref().map(|record| notify_parent(record, cloud))))
     }
 }
 
@@ -409,10 +422,7 @@ fn notify_run_readiness(
     let Ok(record) = serde_json::from_str::<AttributionRecord>(&raw) else {
         return;
     };
-    if record.callback_disabled {
-        return;
-    }
-    if record.created_by_session.is_none() && record.parent_session.is_none() {
+    if !notify_parent(&record, cloud_parent(connection, session).unwrap_or(false)) {
         return;
     }
     let scope = json!(["stall-readiness", session]).to_string();
@@ -468,7 +478,16 @@ mod tests {
             (&muted_chat, false),
             (&misplaced, true),
         ] {
-            assert_eq!(notify_parent(record), notify, "{record:?}");
+            assert_eq!(notify_parent(record, false), notify, "{record:?}");
         }
+    }
+
+    #[test]
+    fn a_claude_web_enrollment_is_a_parent_unless_callbacks_are_off() {
+        // session_create from a claude.ai thread attributes no session parent;
+        // the thread is only the sender of its cloud-completion enrollment.
+        assert!(notify_parent(&record(None, false), true));
+        assert!(!notify_parent(&record(None, true), true));
+        assert!(!notify_parent(&record(None, false), false));
     }
 }
