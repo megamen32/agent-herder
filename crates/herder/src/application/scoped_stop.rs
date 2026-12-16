@@ -24,7 +24,7 @@ pub mod message_index;
 pub mod migration_quarantine;
 pub mod process_automation;
 pub mod recovery_handoff;
-mod recovery_omniroute;
+mod recovery_omniroute; mod turn_settings_gate;
 pub mod registration;
 mod list_read;
 pub mod session_autopilot;
@@ -93,9 +93,9 @@ pub trait BoundedNativeHandoff {
             reason: "Codex settings unavailable".into(),
         })
     }
-    fn codex_turn_settings(&self) -> bool {
-        false
-    }
+    fn codex_turn_settings(&self) -> bool { false }
+    /// The adapter selects a model on every send, so a requested model alone is a valid setting.
+    fn model_switch(&self) -> bool { false }
 
     /// The mode this adapter prefers when the caller did not name a supported
     /// one. Trusted composition, never an MCP argument.
@@ -104,7 +104,7 @@ pub trait BoundedNativeHandoff {
     }
 
     fn check_attachment_support(&self, payload: SendPayload<'_>) -> Result<(), GateError> {
-        if payload.settings.is_some() && !self.codex_turn_settings() {
+        if !turn_settings_gate::settings_supported(payload.settings, self.codex_turn_settings(), self.model_switch()) {
             return Err(GateError::SettingsUnsupported);
         }
         if payload.attachments().is_empty() {

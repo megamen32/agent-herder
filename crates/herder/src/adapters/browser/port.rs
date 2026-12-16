@@ -191,6 +191,12 @@ impl Page {
         })
     }
 
+    pub(super) fn set_model(&mut self, model: Option<&str>) {
+        if let Self::ChatGpt(page) = self {
+            page.model = model.map(str::to_owned);
+        }
+    }
+
     pub(super) fn target(&self) -> &str {
         match self {
             Self::ChatGpt(page) => &page.identity().target_id,

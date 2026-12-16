@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{io, path::Path};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 const MAX_FRAME: usize = 4 * 1024 * 1024;
-mod methods; mod watchdog;
+mod methods; mod model; mod watchdog;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RpcError {
@@ -50,7 +50,7 @@ fn capabilities(config: &Config) -> Value {
     crate::adapters::ahap_dispatch::manifest::browser_init(json!({"harness":provider.name(),"name":match provider { Provider::ChatGpt => "ChatGPT", Provider::DeepSeek => "DeepSeek", Provider::Zai => "Z.ai" },
         "capabilities":{"singleTurn":false,"liveEmptyValid":matches!(provider, Provider::ChatGpt | Provider::Zai),"liveCache":matches!(provider, Provider::ChatGpt | Provider::Zai),"noSessionConvert":matches!(provider, Provider::ChatGpt | Provider::Zai),"quotaFallback":true,"nativeProtocol":transport,"methods":methods,"deliveryModes":["queue"],
         "controlCapabilities":{"cancelTurn":true,"permissionReply":false,"steer":false},
-        "browserFeatures":{"projects":false,"modelSwitch":false,"attachments":true,
+        "browserFeatures":{"projects":false,"modelSwitch":matches!(provider, Provider::ChatGpt),"attachments":true,
             "accountArchiveViaCdp":methods.contains(&"archiveSession"),
             "guardedRecovery":provider.supports_guarded_recovery(),
             "attachmentCaptionRequired":provider.requires_attachment_caption(),
@@ -82,7 +82,7 @@ fn send_options(
     if options.keys().any(|key| {
         !matches!(
             key.as_str(),
-            "message" | "attachments" | "inputId" | "queue" | "activeTurnOnly" | "steer" | "start"
+            "message" | "attachments" | "inputId" | "queue" | "activeTurnOnly" | "steer" | "start" | "model"
         )
     }) || ["activeTurnOnly", "start", "steer"].iter().any(|key| {
         options
@@ -282,7 +282,7 @@ impl Runner {
                 let mut result =
                     json!({"inputId":key,"sessionId":id,"harness":config.provider.name()});
                 let admission = match sessions
-                    .send(config, id, key, text, &files, recovery.as_ref())
+                    .send(config, id, key, text, &files, recovery.as_ref(), model::send_model(&params["options"])?)
                     .await
                 {
                     Ok(native) => {

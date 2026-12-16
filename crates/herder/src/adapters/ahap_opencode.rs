@@ -2,7 +2,7 @@
 //! This module owns no ledger; the scoped authority persists intents/receipts.
 #[path = "zcode/recovery.rs"]
 mod admission_readback;
-mod browser_interrupt;
+mod browser_interrupt; mod model_switch;
 pub(crate) mod chatgpt_callback;
 use crate::{
     adapters::{
@@ -933,6 +933,7 @@ impl BoundedNativeHandoff for AhapOpenCode {
     fn codex_turn_settings(&self) -> bool {
         self.policy.harness == "codex" && self.mutation_ready()
     }
+    fn model_switch(&self) -> bool { model_switch::declared(self.capabilities()) && self.mutation_ready() }
     fn current_turn_settings(
         &self,
         address: &SessionAddress,
@@ -1094,9 +1095,8 @@ impl BoundedNativeHandoff for AhapOpenCode {
                 options["serviceTier"] = json!(tier);
             }
         }
-        if let Some(turn) = &plan.expected_turn {
-            options["expectedTurnId"] = json!(turn);
-        }
+        if options.get("model").is_none() && let Some(model) = model_switch::requested_model(self.capabilities(), payload.settings) { options["model"] = json!(model); }
+        if let Some(turn) = &plan.expected_turn { options["expectedTurnId"] = json!(turn); }
         if self.automatic_delivery {
             options["origin"] = json!("automation");
         }
