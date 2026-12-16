@@ -119,12 +119,13 @@ class ApplyPromotion(unittest.TestCase):
             state["config"].write_text(json.dumps({"sourceSha": old, "runtime": "rust-http",
                                                    "binary": str(previous_binary)}))
             previous_command = rollout.render_service_command(
-                previous_binary, 18787, [], root, rollout.DEFAULT_PUBLIC_ORIGIN,
+                previous_binary, 18787, [root / 'versioned-profile'], root, rollout.DEFAULT_PUBLIC_ORIGIN,
             )
             state["dropin"].write_bytes(previous_command)
             args = promotion_args(root, old, new)
             with (patch.object(rollout, "paths", return_value=state),
                   patch.object(rollout, "candidate", return_value=(release, {"binary_sha256": "fixture"})),
+                  patch.object(rollout, 'render_service_command', wraps=rollout.render_service_command) as render,
                   patch.object(rollout, "quiesce_unit", side_effect=ValueError("unit_not_stoppable")),
                   patch.object(rollout.sys, "stdin", io.StringIO("no\n")),
                   patch.object(rollout.sys, "stderr", io.StringIO()),
@@ -132,6 +133,7 @@ class ApplyPromotion(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "unit_not_stoppable"):
                     rollout.apply(args, Mock())
                 commands.assert_not_called()
+                self.assertEqual(list(map(str, render.call_args.args[2])), [str(root / 'versioned-profile')])
             self.assertEqual(json.loads(state["config"].read_text())["sourceSha"], old)
             self.assertFalse(state["current"].exists())
             self.assertEqual(state["dropin"].read_bytes(), previous_command)
