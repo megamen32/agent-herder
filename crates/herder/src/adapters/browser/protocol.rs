@@ -18,7 +18,7 @@ pub(super) enum RpcError {
     Missing,
     RateLimited(Option<u64>),
     Unavailable,
-    TabLimit,
+    TabLimit([u32; 8]),
     TooLarge,
     Parse,
 }
@@ -31,7 +31,7 @@ impl RpcError {
             Self::Invalid => (-32602, "invalid browser adapter parameters"),
             Self::Identity | Self::Missing | Self::RateLimited(_) => return methods::read_error(self, id),
             Self::Unavailable => (-32000, "scoped browser operation unavailable"),
-            Self::TabLimit => return json!({"jsonrpc":"2.0","id":id,"error":crate::adapters::ahap::tab_limit::error()}),
+            Self::TabLimit(ids) => return json!({"jsonrpc":"2.0","id":id,"error":crate::adapters::ahap::tab_limit::error(&ids[..ids.partition_point(|id| *id != 0)])}),
             Self::TooLarge => (-32001, "AHAP frame exceeds 4 MiB"),
         };
         json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
