@@ -518,6 +518,7 @@ impl WaitAutomationApplication {
                         &input.0,
                         value["assistant"].as_str().unwrap_or_default(),
                         held,
+                        idle_only,
                     )? {
                         Some(key) => Some(key),
                         None => return Ok(()),

@@ -393,6 +393,7 @@ pub(super) fn admit(
     intent: &str,
     answer: &str,
     held: bool,
+    idle_only: bool,
 ) -> Result<Option<String>> {
     let (plan, history) = policy::plan(
         Observation {
@@ -410,7 +411,7 @@ pub(super) fn admit(
         &turn.session,
         intent,
         turn.now,
-        Readiness::Planned(plan, answer),
+        finished_readiness(plan, answer, idle_only),
     );
     let asked = std::mem::replace(&mut s.auto, history).asked;
     s.due = turn
@@ -443,6 +444,20 @@ pub(super) fn admit(
 enum Readiness<'a> {
     Planned(Plan, &'a str),
     GaveUp(&'a str),
+}
+
+fn finished_readiness(plan: Plan, answer: &str, idle_only: bool) -> Readiness<'_> {
+    // Verified idle is terminal on this port. Settle the callback, not the policy history.
+    if idle_only && plan == Plan::Wait {
+        let detail = if answer.trim().is_empty() {
+            "completed without an assistant response"
+        } else {
+            answer
+        };
+        Readiness::Planned(Plan::Stop, detail)
+    } else {
+        Readiness::Planned(plan, answer)
+    }
 }
 
 /// The callback a readiness asks for: its plan and the text the parent reads.
@@ -573,3 +588,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod terminal_tests;
