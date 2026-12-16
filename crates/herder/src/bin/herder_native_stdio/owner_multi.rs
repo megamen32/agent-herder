@@ -715,7 +715,6 @@ impl MultiOwner {
         if herder::mcp::catalog::COORDINATION_TOOLS.contains(&route_name) {
             return self.primary().server.call_tool(request, ctx).await;
         }
-        // Only these read operations may fan out. Mutations never probe adapters.
         let action = route_action.as_deref().unwrap_or("");
         if route_name == "session" && action == "context" {
             // A shared account can invoke this core from several conversations.
@@ -903,6 +902,7 @@ impl MultiOwner {
             .into());
         }
         sources.extend(failed_sources);
+        super::chat_registry::project(&self.bindings, field, &args, &mut rows, &mut sources);
         if paged_search {
             let mut scope = args.clone();
             let cursor = scope.remove("cursor");
