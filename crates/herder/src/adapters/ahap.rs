@@ -12,7 +12,7 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Condvar, Mutex,
-        mpsc::{self, Receiver, RecvTimeoutError},
+        mpsc::{self, Receiver},
     },
     thread,
     time::{Duration, Instant},
@@ -94,6 +94,18 @@ impl Drop for StateLease<'_> {
     }
 }
 impl State {
+    fn rpc_timeout(&mut self, method: &str) -> AhapError {
+        self.poison();
+        // Only a later safe read may reopen a reaped runner. Never retry initialization.
+        let exited = matches!(self.child.try_wait(), Ok(Some(_)));
+        self.transport_closed = exited && !matches!(method, "initialize" | "init");
+        eprintln!(
+            "ahap: rpc_timeout method={method} pid={} exited={exited} outcome=unknown",
+            self.child.id()
+        );
+        AhapError::OutcomeUnknown
+    }
+
     /// Do not release the caller's execution guard while our runner can still
     /// issue requests. A request already handed to the native service remains
     /// UNKNOWN even after the runner exits.
@@ -260,9 +272,9 @@ fn rpc(
     }
     match ack_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ok(())) => (),
-        failure => {
-            s.transport_closed =
-                matches!(failure, Ok(Err(())) | Err(RecvTimeoutError::Disconnected));
+        Err(mpsc::RecvTimeoutError::Timeout) => return Err(s.rpc_timeout(method)),
+        _ => {
+            s.transport_closed = true;
             s.poison();
             return Err(AhapError::OutcomeUnknown);
         }
@@ -270,22 +282,17 @@ fn rpc(
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            s.poison();
-            return Err(AhapError::OutcomeUnknown);
+            return Err(s.rpc_timeout(method));
         }
         let frame = match s.rx.recv_timeout(remaining) {
             Ok(Ok(v)) => v,
             Ok(Err(FrameError::Protocol)) => return Err(protocol_failure(s, method)),
-            Ok(Err(FrameError::Io)) => {
+            Ok(Err(FrameError::Io)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 s.transport_closed = true;
                 s.poison();
                 return Err(AhapError::OutcomeUnknown);
             }
-            Err(error) => {
-                s.transport_closed = error == RecvTimeoutError::Disconnected;
-                s.poison();
-                return Err(AhapError::OutcomeUnknown);
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => return Err(s.rpc_timeout(method)),
         };
         if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
             return Err(protocol_failure(s, method));
@@ -568,6 +575,7 @@ mod tests {
     use std::{
         fs,
         os::unix::fs::PermissionsExt,
+        sync::mpsc::RecvTimeoutError,
         time::{SystemTime, UNIX_EPOCH},
     };
     struct Fixture(PathBuf);
@@ -960,7 +968,8 @@ for line in sys.stdin:
 
     #[test]
     fn timeout_never_replays_a_possibly_sent_mutation() {
-        let (f, c) = fixture(SCRIPT, Duration::from_millis(100));
+        let (f, mut c) = fixture(SCRIPT, Duration::from_secs(2));
+        c.timeout = Duration::from_millis(100);
         assert!(matches!(
             c.call("sendMessage", json!({"id":"ses","options":{"message":"x"}})),
             Err(AhapError::OutcomeUnknown)
@@ -969,6 +978,11 @@ for line in sys.stdin:
             c.call("sendMessage", json!({})),
             Err(AhapError::Unavailable)
         ));
+        c.timeout = Duration::from_secs(2);
+        assert_eq!(
+            c.call("getSessionMessages", json!({"id":"ses"})).unwrap(),
+            json!([])
+        );
         drop(c);
         let trace = fs::read_to_string(f.0.join("trace")).unwrap();
         assert_eq!(trace.lines().filter(|m| *m == "sendMessage").count(), 1);
