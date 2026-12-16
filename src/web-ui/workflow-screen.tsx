@@ -256,8 +256,8 @@ export function WorkflowWorkspace({
 
   return <div className="workflow-page">
     <header className="workflow-hero">
-      <div><span className="eyebrow">CODE-FIRST AUTOMATION</span><h2>Workflows</h2><p>TypeScript — единственный редактор. Запуски, триггеры и трасса отделены от исходного кода.</p></div>
-      <div className="workflow-summary" aria-label="Сводка workflows">
+      <div><p>TypeScript — единственный редактор. Запуски, триггеры и трасса отделены от исходного кода.</p></div>
+      <div className="workflow-summary" aria-label="Сводка рабочих процессов">
         <span><b>{overview.definitions.length}</b> определений</span>
         <span><b>{overview.automations.filter((item) => item.enabled).length}</b> автоматизаций включено</span>
         <span><b>{overview.activeRuns.length}</b> активных запусков</span>
@@ -452,8 +452,8 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
     if (selectedExecution?.inspectionErrors) void inspectExecution(selectedExecution);
   };
 
-  if (loading) return <div className="workflow-page-state" role="status"><span className="workflow-loading-dot" />Загружаю workflows…</div>;
-  if (error) return <div className="workflow-page-state workflow-page-error" role="alert"><strong>Не удалось открыть workflows</strong><span>{error}</span><button type="button" className="quiet-button" onClick={() => void load()}>Повторить</button></div>;
+  if (loading) return <div className="workflow-page-state" role="status"><span className="workflow-loading-dot" />Загружаю рабочие процессы…</div>;
+  if (error) return <div className="workflow-page-state workflow-page-error" role="alert"><strong>Не удалось открыть рабочие процессы</strong><span>{error}</span><button type="button" className="quiet-button" onClick={() => void load()}>Повторить</button></div>;
   return <WorkflowWorkspace overview={overview} definition={definition} selectedExecution={selectedExecution} draftName={draftName} draftSource={draftSource} creating={creating} busy={busy} operationError={operationError}
     onSelectDefinition={(name) => { setOperationError(""); void openDefinition(name).catch((cause) => setOperationError(cause instanceof Error ? cause.message : "Не удалось открыть workflow")); }}
     onReloadDefinition={() => { if (definition) void operate(() => openDefinition(definition.name, true)); }}
