@@ -13,6 +13,17 @@ pub(super) enum Targets {
     Explicit(Vec<Target>),
 }
 
+impl Targets {
+    /// Whether the watchdog checks this session at all. A session it never
+    /// checks is never continued, so its callbacks must not be held back.
+    pub fn covers(&self, session: &str) -> bool {
+        match self {
+            Targets::Auto => true,
+            Targets::Explicit(targets) => targets.iter().any(|t| t.session_ref == session),
+        }
+    }
+}
+
 pub(super) fn parse_targets(raw: &str) -> Option<Targets> {
     match raw.trim() {
         "auto" | r#""auto""# => Some(Targets::Auto),
@@ -100,6 +111,14 @@ fn watchdog_selection() {
         assert!(matches!(parse_targets(raw), Some(Targets::Auto)));
     }
     assert!(matches!(parse_targets("[]"), Some(Targets::Explicit(v)) if v.is_empty()));
+}
+
+#[test]
+fn only_listed_sessions_are_covered_unless_auto() {
+    let listed = parse_targets(r#"[{"session_ref":"session:b"}]"#).unwrap();
+    assert!(listed.covers("session:b"));
+    assert!(!listed.covers("session:a"));
+    assert!(Targets::Auto.covers("session:a"));
     assert!(parse_targets("[{}]").is_none());
 }
 
