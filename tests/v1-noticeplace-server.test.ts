@@ -13,10 +13,12 @@ import { noticePlaceOwnerNodeStatus, validateNoticePlaceOwnerState } from '../sr
 const token = 'test-only-noticeplace-token';
 const coreRef='session:66ecba3bf525a89f494b9f2c7ebc8421';
 const nativeId='ses_e434b3fc0ffeNkQ5AJ1nuWLYgl';
+/** Exact shape of the direct Agent Herder MCP's inline session_create answer (tests/v1-noticeplace-rust.test.ts) as the real MCP port hands it to the runner. */
+const directInlineCreate={create:{effect:'confirmed',session_ref:coreRef},prompt:{native_receipt_id:'native-receipt-direct',outcome:'confirmed'},callback:{state:'unsupported',reason:'no_parent'}};
 let root: string;
 let servers: Server[];
 let wireCalls: Array<{tool:string,args:Record<string,unknown>;key?:string}>;
-let wireMode: 'normal'|'delayed-complete'|'unknown-create'|'partial-create'|'nested-create-prompt-unknown'|'iserror-create-unknown'|'human-stop'|'completed-without-admission' = 'normal';
+let wireMode: 'normal'|'direct-inline'|'delayed-complete'|'unknown-create'|'partial-create'|'nested-create-prompt-unknown'|'iserror-create-unknown'|'human-stop'|'completed-without-admission' = 'normal';
 let taskReads = 0;
 let ownerMode: 'confirmed'|'unknown'|'stopped' = 'confirmed';
 let sessionReadCalls:Array<{sessionRef:string;kind:'progress'|'details'}>;
@@ -42,7 +44,7 @@ function fakeRust(): NoticePlaceRustToolPort & { calls: Array<{tool:string,args:
   const state = { calls: [] as Array<{tool:string,args:Record<string,unknown>;key?:string}> };
   return { ...state, async call(tool,args,key) {
     state.calls.push({tool,args,key}); wireCalls.push({tool,args,key});
-    if (tool==='session_create') return {structuredContent:{task_ref:'task-create-1',status:'working',native_task:true}};
+    if (tool==='session_create') return wireMode==='direct-inline' ? directInlineCreate : {structuredContent:{task_ref:'task-create-1',status:'working',native_task:true}};
     if (tool==='compat_task') {
       taskReads++;
       if (wireMode==='delayed-complete' && taskReads===1) return {structuredContent:{resultType:'complete',taskId:'task-create-1',status:'working'}};
@@ -309,6 +311,18 @@ describe('V1 NoticePlace HTTP → Rust MCP consumer',()=>{
     expect(denied.status).toBe(403);
     const wrongModel=await fetch(`${url}/api/automation/project-launch`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify({...input,model:'omniroute/minimax-combo-m3.1'})});
     expect(wrongModel.status).toBe(400);
+  });
+
+  it('maps the direct server’s inline session_create answer to the durable session on the launch POST',async()=>{
+    wireMode='direct-inline';
+    const {url}=await listen();
+    const response=await fetch(`${url}/api/automation/project-launch`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify(input)});
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({outcome:'accepted',sessionId:nativeId,session_id:nativeId,core_session_ref:coreRef});
+    const log=new ProjectLaunchAttemptLog(join(root,'attempts.json'));
+    expect(await log.attempts('/workspace/infra',input.operation_id,true)).toEqual(expect.arrayContaining([expect.objectContaining({outcome:'accepted',delivery:'accepted',result:expect.objectContaining({ok:true,created:true,sessionId:coreRef,nativeInputMessageId:'native-receipt-direct',delivery:'accepted'})})]));
+    expect(wireCalls.filter(call=>call.tool==='session_create')).toHaveLength(1);
+    expect(wireCalls.filter(call=>call.tool==='compat_task')).toHaveLength(0);
   });
 
   it('keeps Rust UNKNOWN terminal across a facade restart',async()=>{
