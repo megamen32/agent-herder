@@ -191,7 +191,7 @@ pub(super) fn blocked_result(
         .ok_or(super::ChatGptReadError::InvalidResponse)
 }
 
-pub(super) fn block(mut file: File, header: Option<&str>) -> std::io::Result<()> {
+pub(super) fn block(mut file: File, header: Option<&str>) -> std::io::Result<u64> {
     let time = now();
     // Keep a cross-process failure marker even if the disk accepts zero bytes.
     file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
@@ -210,7 +210,8 @@ pub(super) fn block(mut file: File, header: Option<&str>) -> std::io::Result<()>
     file.set_len(len)?;
     file.sync_all()?;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    file.sync_all()
+    file.sync_all()?;
+    Ok(until.saturating_sub(time).saturating_mul(1000))
 }
 
 #[cfg(test)]
