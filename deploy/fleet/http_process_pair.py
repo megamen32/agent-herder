@@ -9,6 +9,28 @@ from pathlib import PurePosixPath
 import re
 
 
+def group_empty(events: list[str] | None, directory_exists: bool) -> bool:
+    if events is None:
+        return not directory_exists
+    return [line for line in events if line.startswith("populated")] == ["populated 0"]
+
+
+def port_ready(port: int, available: bool) -> bool:
+    return type(port) is int and 1 <= port <= 65535 and available
+
+
+def recoverable(phase: str, observed: tuple, previous: tuple, candidate: tuple) -> bool:
+    if phase == "stop_candidate":
+        return observed == candidate
+    if phase == "confirm_previous_stop":
+        return observed == previous
+    # Install order is drop-in, config, symlink. Reject unrelated combinations.
+    return phase == "restore" and observed in (
+        previous, (previous[0], candidate[1], previous[2]),
+        (candidate[0], candidate[1], previous[2]), candidate,
+    )
+
+
 def require(condition: bool, reason: str) -> None:
     if not condition:
         raise ValueError("process_pair_" + reason)

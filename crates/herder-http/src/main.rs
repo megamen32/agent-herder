@@ -12,6 +12,8 @@ mod access;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod adapter_profile;
 mod auth_trace;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod drain;
 mod hooks;
 mod oauth;
 mod oidc;
@@ -69,7 +71,11 @@ fn main() -> Result<(), &'static str> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut ownership = production::Ownership::default();
     // Drop the runtime (including blocking native calls) before releasing leases.
-    let result = tokio::runtime::Runtime::new()?.block_on(run(&mut ownership));
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run(&mut ownership));
+    ownership.drain.phase("runtime");
+    drop(runtime);
+    ownership.drain.phase("owner cleanup");
     ownership.finish()?;
     result
 }
@@ -535,11 +541,6 @@ async fn serve_http<H: ServerHandler + 'static>(
     let shutdown = production::shutdown(ownership.enabled())?;
     ownership.activate()?;
     eprintln!("herder-http: listening on {address}");
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown)
-    .await?;
+    ownership.drain.serve(listener, app, shutdown).await?;
     Ok(())
 }

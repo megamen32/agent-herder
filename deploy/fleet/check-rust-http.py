@@ -8,7 +8,9 @@ import hashlib
 import json
 from pathlib import Path
 import os
+import socket
 import stat
+import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -198,6 +200,84 @@ def check_candidate(release: Path) -> dict[str, object]:
         raise ValueError("invalid candidate source SHA")
     check_process_runtime(manifest, release)
     return manifest
+
+
+def unit_may_be_stopped(status: dict[str, str], cgroup_v2: bool) -> bool:
+    idle = status.get("MainPID") == "0" and status.get("ActiveState") in ("inactive", "failed")
+    return (cgroup_v2 and status.get("LoadState") == "loaded" and status.get("TriggeredBy") == ""
+            and (bool(status.get("ControlGroup")) or idle))
+
+
+def unit_status(unit: str) -> dict[str, str]:
+    result = subprocess.run(
+        ["systemctl", "--user", "show", unit, "-p", "LoadState", "-p", "ActiveState",
+         "-p", "MainPID", "-p", "ControlGroup", "-p", "TriggeredBy", "-p", "InvocationID", "-p", "Result"],
+        capture_output=True, text=True, check=True, timeout=10,
+    )
+    return dict(line.split("=", 1) for line in result.stdout.splitlines())
+
+
+def unit_is_stopped(status: dict[str, str], cgroup_v2: bool, timeout_proof: bool = False) -> bool:
+    timed_out = (status.get("ActiveState"), status.get("Result")) == ("failed", "timeout")
+    return (unit_may_be_stopped(status, cgroup_v2) and status.get("MainPID") == "0"
+            and (status.get("ActiveState") == "inactive" or (timed_out and timeout_proof)))
+
+
+class StopDecision(ValueError):
+    pass
+
+
+def request_stop_decision(unit, port, error, action):
+    reason = str(error)
+    question = f"Остановка {unit} не подтверждена: {reason}. Перепроверить и {action} (порт {port})? yes/no"
+    print(json.dumps({"state": "input_required", "reason": reason,
+                      "human_request": {"question": question, "choices": ["yes", "no"]}},
+                     ensure_ascii=False), file=sys.stderr, flush=True)
+    try:
+        answer = sys.stdin.readline().strip().lower()
+    except (OSError, EOFError):
+        answer = ""
+    if answer not in ("yes", "да"):
+        raise StopDecision(reason, "cancelled" if answer in ("no", "нет") else "input_required")
+
+
+def confirm_quiescence(groups: set[str], cgroup_root: Path, ports: tuple[int, ...]) -> None:
+    for name in groups:
+        path = cgroup_root / name.lstrip("/") / "cgroup.events"
+        try:
+            events = path.read_text().splitlines()
+        except FileNotFoundError:
+            events = None
+        if not pair.group_empty(events, path.parent.exists()):
+            raise ValueError("unit_not_stoppable")
+    for port in set(ports):
+        if not pair.port_ready(port, True):
+            raise ValueError("unit_port_invalid")
+        # Match the loopback listener. TIME_WAIT alone must not block a restart.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(("127.0.0.1", port))
+                probe.listen(1)
+                available = True
+            except OSError:
+                available = False
+        if not pair.port_ready(port, available):
+            raise ValueError("unit_port_unavailable")
+
+
+def release_state(paths: dict[str, Path]) -> tuple[bytes, bytes | None, str | None]:
+    link = paths["current"]
+    if not link.is_symlink() and link.exists():
+        raise ValueError("rust_current_link_invalid")
+    dropin = paths["dropin"]
+    return (paths["config"].read_bytes(), dropin.read_bytes() if dropin.exists() else None,
+            os.readlink(link) if link.is_symlink() else None)
+
+
+def require_unchanged(paths, expected) -> None:
+    if release_state(paths) != expected:
+        raise RuntimeError("current_release_changed")
 
 
 def main() -> int:

@@ -27,8 +27,13 @@ struct Binding {
     journal: Journal,
 }
 
+fn orphaned_panel(phase: Phase, owner: Backend, pending: bool) -> bool {
+    phase == Phase::PanelActive && owner == Backend::Rust && !pending
+}
+
 #[derive(Default)]
 pub struct Ownership {
+    pub drain: crate::drain::Drain,
     launcher: Option<PanelLauncher>,
     bindings: Vec<Binding>,
     activation: Option<PathBuf>,
@@ -80,7 +85,8 @@ impl Ownership {
             let journal = store.load()?;
             if journal.pending.is_some()
                 || !(journal.phase == Phase::Stopped
-                    || journal.phase == Phase::Draining && journal.generation == 0)
+                    || journal.phase == Phase::Draining && journal.generation == 0
+                    || orphaned_panel(journal.phase, journal.owner, journal.pending.is_some()))
             {
                 return Err("adapter generation requires reconciliation".into());
             }
@@ -148,6 +154,20 @@ impl Ownership {
         }
         self.launcher = Some(launcher);
         for mut b in candidates {
+            // Only this HTTP owner writes PanelBound. The directory lock held
+            // through runtime drop proves the former panel has exited; lifecycle
+            // compares the exact journal again under the adapter lock.
+            if orphaned_panel(
+                b.journal.phase,
+                b.journal.owner,
+                b.journal.pending.is_some(),
+            ) {
+                b.journal = b.store.lifecycle(&b.journal, || Ok(Step::PanelExited))?;
+                eprintln!(
+                    "herder-http: reconciled exited panel generation {}",
+                    b.journal.generation
+                );
+            }
             if b.journal.phase == Phase::Draining {
                 b.journal = b.store.lifecycle(&b.journal, || Ok(Step::FreshReader))?;
             }
@@ -249,6 +269,19 @@ pub fn shutdown(enabled: bool) -> io::Result<impl Future<Output = ()>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_bound_rust_panel_without_pending_work_can_be_retired() {
+        for (phase, owner, pending, expected) in [
+            (Phase::PanelActive, Backend::Rust, false, true),
+            (Phase::PanelActive, Backend::Ts, false, false),
+            (Phase::PanelActive, Backend::Rust, true, false),
+            (Phase::Starting, Backend::Rust, false, false),
+            (Phase::Active, Backend::Rust, false, false),
+        ] {
+            assert_eq!(orphaned_panel(phase, owner, pending), expected);
+        }
+    }
 
     #[test]
     fn reject_degraded_owner() {
