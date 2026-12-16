@@ -174,6 +174,12 @@ impl Sessions {
         {
             return Ok(bound);
         }
+        // Keep the original ticket available to recovery. An uncertain route
+        // must never silently become a confirmed destination.
+        if config.extension.is_none() && !pending && confirm.is_none() {
+            crate::application::human_request::escalation::warn("binding_receipt_recovery");
+            return Ok(json!({"digest":digest,"recovery":true}));
+        }
         // A failed question replacement can leave a different digest on disk.
         // Reconcile it with this observation before applying the scoped answer.
         if draft.state == DraftState::Uncertain {
@@ -181,7 +187,7 @@ impl Sessions {
                 .require_approval(&key, ticket, &digest)
                 .map_err(stored_error)?;
         }
-        let ask = json!({"route":route,"text":a.text,"digest":digest});
+        let ask = json!({"route":route,"text":a.text,"digest":digest,"extension":config.extension.is_some()});
         // Past this point the question is recorded, so only the owner's answer binds.
         match plan(draft.state, confirm, Some(&digest), false) {
             Plan::Bind => (),

@@ -27,7 +27,6 @@ impl Default for Config {
 /// The fences of one stall check, kept for the decisions made under its lock.
 #[derive(Clone)]
 pub(super) struct Turn {
-    pub human: Scope,
     pub scope: String,
     pub session: String,
     pub revision: u64,
@@ -36,13 +35,7 @@ pub(super) struct Turn {
     pub max: u32,
 }
 
-pub(super) fn save(
-    writer: &Writer,
-    scope: &str,
-    session: &str,
-    s: &State,
-    now: u64,
-) -> Result<()> {
+pub(super) fn save(writer: &Writer, scope: &str, session: &str, s: &State, now: u64) -> Result<()> {
     let raw = serde_json::to_string(s).map_err(|_| "invalid_stall_state")?;
     writer
         .connection()
@@ -77,13 +70,18 @@ fn cloud_parent(c: &rusqlite::Connection, session: &str) -> Result<bool> {
         rusqlite::params![json!(["cloud-completion", session]).to_string()],
         |r| r.get(0),
     )
-    .map_err(|_| "store_unavailable".into())
+    .map_err(|_| "store_unavailable")
 }
 
 impl Watchdog {
     /// A single-turn adapter only, and by default only a session created with
     /// `on_complete=notify_parent` for a parent session.
-    pub(super) fn enabled(&self, harness: &str, c: &rusqlite::Connection, session: &str) -> Result<bool> {
+    pub(super) fn enabled(
+        &self,
+        harness: &str,
+        c: &rusqlite::Connection,
+        session: &str,
+    ) -> Result<bool> {
         use crate::adapters::ahap_dispatch::manifest;
         if !manifest::caps(harness).single_turn {
             return Ok(false);
@@ -96,9 +94,14 @@ impl Watchdog {
             )
             .optional()
             .map_err(|_| "store_unavailable")?;
-        let record = raw.as_deref().and_then(|raw| serde_json::from_str::<AttributionRecord>(raw).ok());
+        let record = raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<AttributionRecord>(raw).ok());
         let cloud = cloud_parent(c, session)?;
-        Ok(policy::enabled(self.auto.mode, record.as_ref().map(|record| notify_parent(record, cloud))))
+        Ok(policy::enabled(
+            self.auto.mode,
+            record.as_ref().map(|record| notify_parent(record, cloud)),
+        ))
     }
 }
 
@@ -115,15 +118,14 @@ pub(super) enum Reconciled {
 
 pub(super) fn reconcile(
     turn: &Turn,
-    questions: &Store,
     writer: &Writer,
     principal: &str,
     address: &SessionAddress,
     input: &Input,
     s: &mut State,
 ) -> Result<Reconciled> {
-    use policy::Pending::*;
     use Reconciled::*;
+    use policy::Pending::*;
     let key = s.pending.clone().unwrap_or_default();
     let delivery: Option<(String, String)> = writer
         .connection()
@@ -174,25 +176,43 @@ pub(super) fn reconcile(
             return Ok(Redeliver);
         }
         Wait => s.due = turn.now.saturating_add(policy::POLL),
-        // Nobody else reconciles this key: a handoff that does not finish is brought to a person.
+        // The parent can reconcile this handoff without resending the input.
         HandingOff => {
             s.auto.waits = s.auto.waits.saturating_add(1);
             if policy::waited_out(s.auto.waits) {
-                ask(questions, &turn.human, &key, NOT_CONFIRMED)?;
-                record_readiness(writer, &turn.session, &key, turn.now, Readiness::GaveUp(NOT_CONFIRMED));
+                if !s.auto.asked {
+                    warn("handoff_unconfirmed");
+                }
+                record_readiness(
+                    writer,
+                    &turn.session,
+                    &key,
+                    turn.now,
+                    Readiness::GaveUp(NOT_CONFIRMED),
+                );
                 s.auto.asked = true;
-                s.due = turn.now.saturating_add(policy::delay(true, false, turn.interval));
+                s.due = turn
+                    .now
+                    .saturating_add(policy::delay(true, false, turn.interval));
             } else {
                 s.due = turn.now.saturating_add(policy::POLL);
             }
         }
         Ask => {
             if !s.auto.asked {
-                ask(questions, &turn.human, &key, NOT_CONFIRMED)?;
-                record_readiness(writer, &turn.session, &key, turn.now, Readiness::GaveUp(NOT_CONFIRMED));
+                warn("continuation_unconfirmed");
+                record_readiness(
+                    writer,
+                    &turn.session,
+                    &key,
+                    turn.now,
+                    Readiness::GaveUp(NOT_CONFIRMED),
+                );
             }
             s.auto.asked = true;
-            s.due = turn.now.saturating_add(policy::delay(true, false, turn.interval));
+            s.due = turn
+                .now
+                .saturating_add(policy::delay(true, false, turn.interval));
         }
     }
     save(writer, &turn.scope, &turn.session, s, turn.now)?;
@@ -302,16 +322,7 @@ impl WaitAutomationApplication {
             )?
             .is_empty(),
         ) {
-            ask(
-                &questions,
-                human,
-                key,
-                if automatic {
-                    "«Продолжай» не доставлено в ChatGPT. Как продолжить работу?"
-                } else {
-                    "ChatGPT остановлен, но продолжение отклонено. Как продолжить работу?"
-                },
-            )?;
+            warn("continuation_rejected");
         } else if response.is_none_or(|r| r.is_error == Some(true)) {
             return Err("continuation_not_confirmed");
         }
@@ -319,22 +330,25 @@ impl WaitAutomationApplication {
     }
 }
 /// Send again a delivery that never left, under the same key. The pause grows
-/// with every attempt, and a person decides once it would cover the stall interval.
+/// with every attempt, then the parent receives the outcome.
 /// `Ok(None)`: saved, nothing to deliver.
-pub(super) fn retry(
-    turn: &Turn,
-    questions: &Store,
-    writer: &Writer,
-    s: &mut State,
-) -> Result<Option<String>> {
+pub(super) fn retry(turn: &Turn, writer: &Writer, s: &mut State) -> Result<Option<String>> {
     let key = s.pending.clone().unwrap_or_default();
     if policy::gave_up(s.auto.attempts, turn.interval) {
         if !s.auto.asked {
-            ask(questions, &turn.human, &key, NOT_DELIVERED)?;
-            record_readiness(writer, &turn.session, &key, turn.now, Readiness::GaveUp(NOT_DELIVERED));
+            warn("continuation_retry_limit");
+            record_readiness(
+                writer,
+                &turn.session,
+                &key,
+                turn.now,
+                Readiness::GaveUp(NOT_DELIVERED),
+            );
         }
         s.auto.asked = true;
-        s.due = turn.now.saturating_add(policy::delay(true, false, turn.interval));
+        s.due = turn
+            .now
+            .saturating_add(policy::delay(true, false, turn.interval));
         save(writer, &turn.scope, &turn.session, s, turn.now)?;
         return Ok(None);
     }
@@ -350,7 +364,6 @@ pub(super) fn retry(
 /// Apply the pure plan to a finished answer. `Ok(None)`: saved, nothing to deliver.
 pub(super) fn admit(
     turn: &Turn,
-    questions: &Store,
     writer: &Writer,
     s: &mut State,
     intent: &str,
@@ -368,7 +381,13 @@ pub(super) fn admit(
         &s.auto,
         turn.max,
     );
-    record_readiness(writer, &turn.session, intent, turn.now, Readiness::Planned(plan, answer));
+    record_readiness(
+        writer,
+        &turn.session,
+        intent,
+        turn.now,
+        Readiness::Planned(plan, answer),
+    );
     let asked = std::mem::replace(&mut s.auto, history).asked;
     s.due = turn
         .now
@@ -379,25 +398,23 @@ pub(super) fn admit(
             json!([turn.scope, turn.session, intent, turn.revision]).to_string()
         ))
     );
-    // The key stays pending after a question so that the person's resume resets the history.
-    if matches!(plan, Plan::Continue | Plan::Ask(_)) {
-        s.pending = Some(key.clone());
-    }
-    s.auto.waits = 0;
+    // Only a real delivery may enter receipt recovery.
     if plan == Plan::Continue {
+        s.pending = Some(key.clone());
         s.auto.attempts = 1;
     }
-    if let Plan::Ask(reason) = plan
+    s.auto.waits = 0;
+    if let Plan::Ask(_) = plan
         && !asked
     {
-        ask(questions, &turn.human, &key, &policy::question(reason, answer))?;
+        warn("continuation_parent_handoff");
     }
     save(writer, &turn.scope, &turn.session, s, turn.now)?;
     Ok((plan == Plan::Continue).then_some(key))
 }
 
 /// Why the run is ready for its parent: the plan for a finished answer, or the
-/// watchdog giving up on a continuation and bringing it to a person.
+/// watchdog handing an unresolved continuation back to its parent.
 #[derive(Clone, Copy)]
 enum Readiness<'a> {
     Planned(Plan, &'a str),
@@ -410,7 +427,9 @@ fn readiness_callback(readiness: Readiness<'_>) -> Option<(&'static str, String)
     match readiness {
         Readiness::Planned(Plan::Continue | Plan::Wait, _) => None,
         Readiness::Planned(Plan::Stop, answer) => Some(("stop", answer.trim().to_owned())),
-        Readiness::Planned(Plan::Ask(reason), answer) => Some(("ask", policy::question(reason, answer))),
+        Readiness::Planned(Plan::Ask(reason), answer) => {
+            Some(("ask", policy::question(reason, answer)))
+        }
         Readiness::GaveUp(question) => Some(("ask", question.to_owned())),
     }
 }
@@ -418,7 +437,13 @@ fn readiness_callback(readiness: Readiness<'_>) -> Option<(&'static str, String)
 /// The run reached readiness: the parent hears one callback, not one per turn.
 /// The record is a request for the callback scan, which renders and sends it.
 /// Best effort: without a readable parent attribution nothing is recorded.
-fn record_readiness(writer: &Writer, session: &str, event: &str, now: u64, readiness: Readiness<'_>) {
+fn record_readiness(
+    writer: &Writer,
+    session: &str,
+    event: &str,
+    now: u64,
+    readiness: Readiness<'_>,
+) {
     let Some((plan, detail)) = readiness_callback(readiness) else {
         return;
     };
@@ -507,9 +532,18 @@ mod tests {
         for (readiness, expected) in [
             (Readiness::Planned(Plan::Continue, "x"), None),
             (Readiness::Planned(Plan::Wait, "x"), None),
-            (Readiness::Planned(Plan::Stop, " done \n"), Some(("stop", "done".to_owned()))),
-            (Readiness::GaveUp(NOT_DELIVERED), Some(("ask", NOT_DELIVERED.to_owned()))),
-            (Readiness::GaveUp(NOT_CONFIRMED), Some(("ask", NOT_CONFIRMED.to_owned()))),
+            (
+                Readiness::Planned(Plan::Stop, " done \n"),
+                Some(("stop", "done".to_owned())),
+            ),
+            (
+                Readiness::GaveUp(NOT_DELIVERED),
+                Some(("ask", NOT_DELIVERED.to_owned())),
+            ),
+            (
+                Readiness::GaveUp(NOT_CONFIRMED),
+                Some(("ask", NOT_CONFIRMED.to_owned())),
+            ),
         ] {
             assert_eq!(readiness_callback(readiness), expected);
         }

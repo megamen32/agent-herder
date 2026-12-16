@@ -20,12 +20,25 @@ const baseInput: StopHookInput = {
 
 const humanDecision = {
   kind: "human",
+  risk: "permission",
   title: "Agent Herder: нужно решение человека",
   body: "Инцидент нельзя закрыть автоматически.",
   severity: "high",
 } satisfies AutopilotDecision;
 
 describe("autopilot human decision branch", () => {
+  it("continues without a question for an unclassified decision", async () => {
+    const send = vi.fn();
+    const create = vi.fn();
+    const core = createAutopilotCore({
+      judge: { decide: async () => ({ ...humanDecision, risk: undefined }) },
+      humanRequests: { create }, deliverHumanQuestion: send, notify: { send },
+      allowSessions: new Set([baseInput.session_id]), receiptStore: new Map(), maxContinuationsPerSession: 1,
+    });
+    expect(await core.handleStop(baseInput)).toMatchObject({ decision: "block", reason: expect.stringContaining("reversible") });
+    expect(create).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
   it("creates exactly one Notice human request and no generic event", async () => {
     const root = await mkdtemp(join(tmpdir(), "autopilot-human-request-"));
     try {

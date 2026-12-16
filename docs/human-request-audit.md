@@ -1,0 +1,30 @@
+# Когда Agent Herder задаёт вопрос владельцу
+
+Область: `crates/` и `src/`. В таблице Rust-пути указаны от `crates/herder/src/`, если не указан другой корень. Критерий — создаёт ли сам Herder новый вопрос, или только исполняет уже полученную команду. Вопросы о правах и секретах сохраняются и без риска потери данных. Цель «не больше одного в сутки» — метрика, не квота на подтверждения.
+
+| Место | Условие | Необратимая потеря? | Решение |
+|---|---|---|---|
+| `application/scoped_stop/wait_automation/watchdog.rs` → `advance.rs` | Три перезапуска без прогресса, нет автоматического перехода в новый чат | Нет | ПРОДОЛЖАТЬ С ПРЕДУПРЕЖДЕНИЕМ: наблюдать до прогресса, без четвёртого прерывания |
+| `watchdog/pending.rs` → `watchdog.rs` | Неизвестный исход прерывания, замещение или смена поколения | Нет | ПРОДОЛЖАТЬ С ПРЕДУПРЕЖДЕНИЕМ: сверять ключ и квитанцию; не повторять возможный эффект |
+| `watchdog/auto_continue.rs` → `admit` | Вопрос в ответе, повтор ответа или исчерпан лимит | Нет | ПРОДОЛЖАТЬ С ПРЕДУПРЕЖДЕНИЕМ: передать результат родительской сессии, не резервировать несуществующую отправку |
+| `watchdog/auto_continue.rs` → `reconcile`, `retry`, `deliver_continuation` | Handoff не подтверждён, доставка отклонена или исчерпаны повторы | Нет | ПРОДОЛЖАТЬ С ПРЕДУПРЕЖДЕНИЕМ: сверка; повтор только для доказанно неотправленного сообщения |
+| `watchdog/handoff.rs`, `handoff/core.rs` | Неизвестная кнопка, автоматизация выключена, клик невозможен, не подтверждён или достигнут предел | Нет | ПРОДОЛЖАТЬ С ПРЕДУПРЕЖДЕНИЕМ: следующий осмотр, без слепого клика |
+| `adapters/browser/sessions/foreign_draft_plan.rs`, `foreign_draft.rs` | Чужой текст можно сохранить и восстановить | Нет | ПРОДОЛЖАТЬ С ПРЕДУПРЕЖДЕНИЕМ при ошибке записи: резервная копия в памяти; не логировать текст |
+| `foreign_draft_plan.rs` → `foreign_confirmation.rs` | Вложения или нечитаемый черновик требуют удаления без восстановимой копии | Да | ОСТАВИТЬ: подтверждение до удаления |
+| `adapters/browser/sessions/binding.rs`, `application/scoped_stop/create_prompt.rs`, `application/human_request/mod.rs` | Первое сообщение: точное совпадение или доступно восстановление квитанции; видимый неоднозначный кандидат вне extension | Нет | ПРОДОЛЖАТЬ С ПРЕДУПРЕЖДЕНИЕМ при неопределённости; сохранить билет, не присваивать чужой чат |
+| Там же; `bin/herder_native_stdio/owner_human_request.rs` → `supersede` | Не подтверждён адрес назначения extension или нет кандидата и восстановление невозможно; ранее запрошенный адрес изменился | Нет, права на адресат | ОСТАВИТЬ: разрешение только на конкретную привязку, не переносить ответ на другой адрес |
+| `adapters/acp_port/runtime.rs` → `Ask::open`, `src/permission-control/notice-bridge.ts` | Разовое разрешение инструмента, нативное разрешение | Нет, права | ОСТАВИТЬ |
+| `src/autopilot/index.ts` → `createAutopilotCore` (включая `autopilot-hook.ts`, `autopilot-runner.ts`, `automation/v1-noticeplace-autopilot.ts`) | `human` или `choice` без явного защищённого риска, в том числе неизвестное значение | Нет | ПРОДОЛЖАТЬ С ПРЕДУПРЕЖДЕНИЕМ: обратимый следующий шаг в той же сессии |
+| Там же | Исчерпан бюджет продолжений | Нет | ПРОДОЛЖАТЬ С ПРЕДУПРЕЖДЕНИЕМ: отпустить Stop hook без карточки и без нового цикла |
+| Там же → `createResumableHumanQuestion` / `ChoiceRegistry` | Требуются права или подтверждение потери данных | Права или да | ОСТАВИТЬ, без согласия по таймауту. Секреты — только специальным каналом |
+| `bin/herder_native_stdio/owner_human_request.rs` → `Store::create`; `src/mcp/human-request-tools.ts`, `src/mcp-tools/human-request.ts`, `src/web/server.ts` → `src/human-request/question-binding.ts` / `registry.ts` | Явный вызов create через MCP или доверенный HTTP-производитель, включая `secret` | Задаёт вызывающий | ОСТАВИТЬ как явный API, не автоматическое решение Herder |
+| `src/human-request/native-user-input-notice.ts`, `async-user-input-notice.ts` | Уже заданный нативный вопрос с точной привязкой к сессии и элементу; адаптер ожидает настоящий ответ | В контракте нет признака | ОСТАВИТЬ транспорт нативного запроса; не подставлять выдуманный ответ |
+| `application/migration/delivery.rs`, `bin/herder_native_stdio/outboxes/notices.rs`, `src/human-request/notice-question.ts`, `ask-human-producer.ts` | Импорт или доставка существующего вопроса | Нет нового решения | ОСТАВИТЬ прежний идентификатор и дедупликацию |
+| `application/launcher_admission.rs`, `launcher_judge.rs`, `launcher_registry.rs`, `scoped_stop/{recovery_handoff,session_autopilot/policy,mcp_stop,resume_after}.rs`, `src/autopilot/{pending-question-gate,unfinished-session-launcher}.ts`, `src/human-request/resume-admission.ts` | `needs_human`, ожидание, STOP, проверка прав и существующих вопросов | Нет нового решения | ОСТАВИТЬ: читают состояние, не создают вопрос |
+| `application/scoped_stop/create_task.rs`, `application/reconcile`, `crates/herder-http/src/{production,panel}.rs`, `src/session-supervisor.ts`, `src/resume-transport.ts` | Возврат статуса, восстановление квитанции, маршрутизация и возобновление | Нет нового решения | ОСТАВИТЬ: не переотправлять UNKNOWN |
+
+`Ask` в плане родительского callback, вопросы координатору и `ChildQuestion` в workflow — сообщения между исполнителями, не новые записи владельцу. Старые открытые запросы не считаются разрешёнными автоматически.
+
+## Ответ провайдера
+
+`human_request_resolve` читает ответ непосредственно при привязке. Для обычного вопроса продолжение запрашивает `human_request_get(include_answer=true)`. Оба пути используют `notice_answer`. На server-100 `ASK_HUMAN_ENV_FILE` указывает на `~/.config/agent-herder/herder.env`. Там есть `NOTIFY_CENTER_TOKEN` и `NOTIFY_CENTER_EVENT_URL` с окончанием `/v1/events`, но нет `ASK_HUMAN_URL` или `NOTIFY_CENTER_HUMAN_REQUEST_URL`. Отправитель выводил `/v1/human-requests` из адреса событий, читатель раньше завершался до HTTP-запроса. Теперь читатель использует тот же запасной путь; недостающие ключи файла берутся из окружения. Менять systemd не требуется. Проверки вида ответа, ссылки, запроса и нативной сессии остаются обязательными.
