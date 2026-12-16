@@ -273,7 +273,7 @@ pub async fn ocx_capacity() -> Value {
         Ok(result) => return result,
         Err(reason) => reason,
     };
-    let mut result = tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || {
         let cache = path("OPENCODEX_HOME", ".opencodex", "codex-quota-cache.json");
         let sample = match cache.as_deref() {
             Some(cache) => ocx(cache, now),
@@ -283,7 +283,19 @@ pub async fn ocx_capacity() -> Value {
     })
     .await
     .unwrap_or_else(|_| capacity_facts(&Pool::unknown("adapter_error")));
-    result["live_error_class"] = json!(live_error);
+    with_live_error(result, live_error)
+}
+fn with_live_error(mut result: Value, reason: &str) -> Value {
+    result["live_error_class"] = json!(reason);
+    if let Some(accounts) = result["accounts"].as_array_mut() {
+        for account in accounts {
+            account["live_error_class"] = json!(reason);
+            if account["state"] != "reported" {
+                account["snapshot_error_class"] = account["error_class"].clone();
+                account["error_class"] = json!(reason);
+            }
+        }
+    }
     result
 }
 /// The public facts are a pure function of the read pool.
@@ -340,6 +352,38 @@ fn capacity_facts(pool: &Pool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_errors_are_visible_on_every_cached_account() {
+        for (accounts, count) in [
+            (json!([]), 0),
+            (json!([{"state":"stale"}, {"state":"unknown"}]), 2),
+        ] {
+            let result = with_live_error(
+                json!({"accounts":accounts}),
+                "hub_relay_credential_unavailable",
+            );
+            assert_eq!(
+                result["live_error_class"],
+                "hub_relay_credential_unavailable"
+            );
+            assert_eq!(
+                result["accounts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|a| a["live_error_class"] == "hub_relay_credential_unavailable")
+                    .count(),
+                count
+            );
+            assert!(
+                result["accounts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|a| a["error_class"] == "hub_relay_credential_unavailable")
+            );
+        }
+    }
     #[test]
     fn ocx_cache_is_account_observation_not_model_inventory() {
         let p = std::env::temp_dir().join(format!("hx-ocx-read-{}.json", std::process::id()));
