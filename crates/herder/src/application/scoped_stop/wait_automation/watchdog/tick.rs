@@ -77,6 +77,7 @@ impl TickLog {
 impl WaitAutomationApplication {
     pub(in super::super) async fn tick_with_watchdog(&self, identity: &ConnectionIdentity) {
         self.reconcile_registered(identity).await;
+        self.reconcile_unknown_sends(identity);
         self.tick_handoffs(identity).await;
         let Some(w) = &self.watchdog else { return };
         let owner = &self.source.instance.instance_id;
