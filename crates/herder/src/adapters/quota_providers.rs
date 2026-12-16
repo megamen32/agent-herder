@@ -228,7 +228,7 @@ fn setting(name: &str) -> Option<String> {
     env::var(name).ok().filter(|s| !s.trim().is_empty())
 }
 // Quota display must not stall on a FIFO, device or unbounded credential file.
-fn credential_file(path: &std::path::Path) -> Option<Vec<u8>> {
+pub(crate) fn credential_file(path: &std::path::Path) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
@@ -355,11 +355,14 @@ pub async fn read_provider(provider: &str, home: Option<&std::path::Path>) -> Va
                     .ok()
                 })
                 .filter(|t| !t.trim().is_empty())
+                .or_else(|| super::opencode_auth::read("glm", credential_file))
                 .map(|t| (t, None)),
         ),
         "minimax" => (
             "https://www.minimax.io/v1/token_plan/remains",
-            setting("MINIMAX_API_KEY").map(|t| (t, None)),
+            setting("MINIMAX_API_KEY")
+                .or_else(|| super::opencode_auth::read("minimax", credential_file))
+                .map(|t| (t, None)),
         ),
         "codex" => (
             "https://chatgpt.com/backend-api/wham/usage",

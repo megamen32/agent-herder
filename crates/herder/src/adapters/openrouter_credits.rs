@@ -1,6 +1,7 @@
 //! OpenRouter is paid by a dollar balance, not by a time window. The balance
 //! comes from OpenRouter's own API with the key herder is configured with
-//! (`OPENROUTER_API_KEY`); without one the reading says so.
+//! (`OPENROUTER_API_KEY`, else OpenCode's `openrouter` entry); without one
+//! the reading says so.
 use reqwest::{Client, redirect::Policy};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -68,6 +69,9 @@ pub async fn read() -> Value {
         .ok()
         .map(|k| k.trim().to_owned())
         .filter(|k| !k.is_empty())
+        .or_else(|| {
+            super::opencode_auth::read("openrouter", super::quota_providers::credential_file)
+        })
     else {
         return unavailable("credential_unavailable");
     };
