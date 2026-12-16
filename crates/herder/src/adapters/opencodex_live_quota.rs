@@ -205,7 +205,7 @@ pub(super) async fn response_json(mut response: reqwest::Response) -> Result<Val
     serde_json::from_slice(&bytes).map_err(|_| "invalid_router_response")
 }
 
-pub async fn read(now: i64) -> Result<Value, &'static str> {
+pub async fn read() -> Result<Value, &'static str> {
     let config_path =
         crate::application::router_quota::path("OPENCODEX_HOME", ".opencodex", "config.json")
             .ok_or("router_cache_unavailable")?;
@@ -257,6 +257,10 @@ pub async fn read(now: i64) -> Result<Value, &'static str> {
         return Err("provider_http_error");
     }
     let body = response_json(response).await?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
     parse_pool(&body, now).ok_or("quota_fields_missing")
 }
 

@@ -183,6 +183,7 @@ fn window_selection_is_independent_of_usd_errors_but_obeys_all_windows() {
 fn known_auth_failure_is_not_hidden_by_an_unavailable_balance() {
     for (previous, current, expected) in [
         ("auth", "unknown", "auth"),
+        ("insufficient_balance", "unknown", "insufficient_balance"),
         ("auth", "reported", "balance_unavailable"),
         ("provider_error", "unknown", "balance_unavailable"),
     ] {

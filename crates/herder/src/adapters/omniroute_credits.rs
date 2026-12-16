@@ -91,8 +91,13 @@ pub fn merge(mut direct: Value, reading: Option<AccountRead>) -> Value {
                     .find(|old| old["backend_id"] == account["backend_id"])
                 {
                     account["windows"] = old["windows"].clone();
-                    if old["error_class"] == "auth" && account["state"] != "reported" {
-                        account["error_class"] = json!("auth");
+                    if matches!(
+                        old["error_class"].as_str(),
+                        Some("auth" | "insufficient_balance")
+                    ) && account["state"] != "reported"
+                    {
+                        account["balance_error_class"] = account["error_class"].clone();
+                        account["error_class"] = old["error_class"].clone();
                     }
                 }
             }

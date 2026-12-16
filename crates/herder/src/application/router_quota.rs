@@ -265,11 +265,7 @@ pub async fn router_backends(router: &'static str, model: String) -> Pool {
 /// their freshness. The store does not say which accounts serve a model, and
 /// the provider has no per-model windows at all.
 pub async fn ocx_capacity() -> Value {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64;
-    let live_error = match crate::adapters::opencodex_live_quota::read(now).await {
+    let live_error = match crate::adapters::opencodex_live_quota::read().await {
         Ok(result) => return result,
         Err(reason) => reason,
     };
