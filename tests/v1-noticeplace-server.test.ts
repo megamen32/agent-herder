@@ -360,7 +360,6 @@ describe('V1 NoticePlace HTTP → Rust MCP consumer',()=>{
 describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project-launch)',()=>{
   const lookupKey='/workspace/infra';
   const get=(url:string,project='infra-service',operationId=input.operation_id)=>fetch(`${url}/api/automation/project-launch?project=${encodeURIComponent(project)}&operation_id=${encodeURIComponent(operationId)}`,{headers:{authorization:`Bearer ${token}`}});
-  const receipt=(delivery:string,extra:Record<string,unknown>):Record<string,unknown>=>({ok:extra.ok??true,created:true,harness:'opencode',name:'noticeplace-incident',cwd:'/workspace/infra',sessionId:coreRef,inputId:attemptInputId(input.operation_id,'opencode'),delivery,...extra});
   /** Seed the durable attempt log exactly as dispatchProjectLaunch records attempts. */
   async function seed(mode:'in_flight'|'accepted'|'unknown'|'succeeded'|'failed'|'rejected',operationId=input.operation_id):Promise<void>{
     const log=new ProjectLaunchAttemptLog(join(root,'attempts.json'));
@@ -369,6 +368,7 @@ describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project
     if(mode==='in_flight')return;
     const atCompleted=new Date().toISOString();
     const base={harness:'opencode' as const,outcome:'accepted' as const,reason:'lookup seed completed',at:reserved.record.at,atCompleted,inputId,mode:'queue' as const,model:NOTICEPLACE_V1_MODEL};
+    const receipt=(delivery:string,extra:Record<string,unknown>):Record<string,unknown>=>({ok:extra.ok??true,created:true,harness:'opencode',name:'noticeplace-incident',cwd:'/workspace/infra',sessionId:coreRef,inputId,delivery,...extra});
     const complete=(attempt:Record<string,unknown>)=>log.complete(lookupKey,operationId,inputId,attempt as never);
     if(mode==='accepted')await complete({...base,sessionId:coreRef,delivery:'accepted',result:receipt('accepted',{})});
     if(mode==='unknown')await complete({...base,outcome:'admission_unknown',sessionId:coreRef,delivery:'admission_unknown',error:'receipt remains unknown',result:receipt('admission_unknown',{ok:false,admissionUnknown:true,pending:true,nonRetryable:true,error:'receipt remains unknown'})});
@@ -431,6 +431,14 @@ describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project
     const duplicate=await fetch(`${url}/api/automation/project-launch?project=other&project=infra-service&operation_id=${input.operation_id}`,{headers:{authorization:`Bearer ${token}`}});
     expect(duplicate.status).toBe(400);
     expect(wireCalls).toHaveLength(0);
+  });
+
+  it('rejects malformed or misbound durable attempts before exposing evidence',async()=>{
+    const {url}=await listen();
+    for(const rows of [[],[{}],[{harness:'opencode',outcome:'accepted',reason:'seed',at:new Date().toISOString(),inputId:attemptInputId('other','opencode'),sessionId:'private'}]]){
+      await writeFile(join(root,'attempts.json'),JSON.stringify({version:1,projects:{[lookupKey]:{[input.operation_id]:rows}}}));
+      expect((await get(url)).status).toBe(503);
+    }
   });
 
   it('does not report absence when the durable log format is unrecognized',async()=>{

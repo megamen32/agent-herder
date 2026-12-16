@@ -745,12 +745,21 @@ export class ProjectLaunchAttemptLog {
     return this.serial(async () => {
       const projects = (await this.read(strict)).projects;
       if (!strict) return projects[project]?.[operationId] ?? [];
-      if (strict && Object.hasOwn(projects, project)) {
-        const operations = projects[project];
-        if (!operations || typeof operations !== 'object' || Array.isArray(operations)) throw new Error('Invalid attempt log');
-        if (Object.hasOwn(operations, operationId) && !Array.isArray(operations[operationId])) throw new Error('Invalid attempt log');
-      }
-      return Object.hasOwn(projects, project) && Object.hasOwn(projects[project]!, operationId) ? projects[project]![operationId]! : [];
+      if (!Object.hasOwn(projects, project)) return [];
+      const operations = projects[project];
+      if (!operations || typeof operations !== 'object' || Array.isArray(operations)) throw new Error('Invalid attempt log');
+      if (!Object.hasOwn(operations, operationId)) return [];
+      const rows = operations[operationId];
+      if (!Array.isArray(rows) || !rows.length || rows.some(row =>
+        !row || typeof row.harness !== 'string' || !row.harness || row.inputId !== attemptInputId(operationId, row.harness) ||
+        !['in_flight','accepted','human_hold','admission_unknown','unavailable','quota_exhausted','pre_admission_rejected'].includes(row.outcome) ||
+        typeof row.at !== 'string' || typeof row.reason !== 'string' ||
+        [row.atCompleted,row.sessionId,row.result?.delivery,row.result?.nativeInputMessageId].some(v => v !== undefined && typeof v !== 'string') ||
+        (row.created !== undefined && typeof row.created !== 'boolean') ||
+        (row.result !== undefined && (!row.result || row.result.harness !== row.harness || row.result.sessionId !== row.sessionId ||
+          (row.result.inputId !== undefined && row.result.inputId !== row.inputId)))
+      )) throw new Error('Invalid attempt log');
+      return rows;
     });
   }
 
