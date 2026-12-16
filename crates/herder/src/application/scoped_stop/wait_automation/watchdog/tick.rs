@@ -3,6 +3,14 @@ use std::time::{Duration, Instant};
 
 type Failure = (&'static str, &'static str);
 
+fn target_failure(previous: Option<Failure>, code: &'static str) -> Option<Failure> {
+    match code {
+        "scope_unavailable" => Some(("target", code)),
+        "scope_busy" => previous.or(Some(("target", code))),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FailureLog(Option<(Failure, Instant)>);
 
@@ -92,8 +100,8 @@ impl WaitAutomationApplication {
         let mut failure = None;
         for target in targets {
             if let Err(code) = self.check_stall(identity, w, target, &mut log).await {
-                if matches!(code, "scope_busy" | "scope_unavailable") {
-                    failure.get_or_insert(("target", code));
+                if let Some(scope) = target_failure(failure, code) {
+                    failure = Some(scope);
                 } else {
                     eprintln!("stall watchdog: {code} owner={owner:?} stage=target");
                 }
@@ -135,6 +143,15 @@ fn watchdog_log_is_one_line_with_only_short_refs_and_decisions() {
         unsafe_ref.line(0).unwrap(),
         "INFO stall watchdog: 1 target [redacted]=Noop"
     );
+}
+
+#[test]
+fn watchdog_contention_does_not_hide_unavailable_scope_or_other_errors() {
+    let busy = target_failure(None, "scope_busy");
+    let unavailable = Some(("target", "scope_unavailable"));
+    assert_eq!(target_failure(busy, "scope_unavailable"), unavailable);
+    assert_eq!(target_failure(unavailable, "scope_busy"), unavailable);
+    assert_eq!(target_failure(busy, "store_unavailable"), None);
 }
 
 #[test]
