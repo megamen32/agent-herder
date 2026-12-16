@@ -1,9 +1,9 @@
+use super::super::throttle;
 #[cfg(test)]
 use super::super::NormalizedMessage;
-use super::super::throttle;
 use super::*;
-use ChatGptReadError::InvalidResponse;
 use std::fs::File;
+use ChatGptReadError::InvalidResponse;
 mod attachments;
 mod candidate;
 use candidate::{candidate, witness_intact};
@@ -198,7 +198,12 @@ impl ChatGptReader {
                 .map_err(|_| InvalidResponse)?;
         Ok((
             candidate(&snapshot, &self.account_scope, ticket, text),
-            witness_intact(&snapshot, &self.account_scope, ticket),
+            witness_intact(
+                &snapshot,
+                &self.account_scope,
+                ticket,
+                observation["now"].as_u64(),
+            ),
         ))
     }
 }
