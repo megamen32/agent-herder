@@ -3,11 +3,15 @@ use super::*;
 #[test]
 fn direct_result_adds_balance_without_losing_account_identity() {
     for (direct, expected) in [
-        (json!({"state":"reported","balance_usd":12.0}), Some(12.0)),
+        (
+            json!({"state":"reported","balance_usd":12.0,"limit_reached":false}),
+            Some(12.0),
+        ),
         (json!({"state":"unknown","balance_usd":null}), None),
     ] {
         let row = merge_direct(parse_usage("a", &Value::Null), &direct);
         assert_eq!(row["balance_usd"].as_f64(), expected);
+        assert_eq!(row["limit_reached"], direct["limit_reached"]);
         assert!(row["backend_id"].as_str().unwrap().starts_with("omni-"));
     }
     let stale = parse_usage(

@@ -69,6 +69,7 @@ fn merge_direct(mut account: Value, direct: &Value) -> Value {
         "usage_usd",
         "limit_usd",
         "limit_remaining_usd",
+        "limit_reached",
     ] {
         account[field] = direct[field].clone();
     }
