@@ -49,16 +49,17 @@ pub(crate) fn remaining_percent_per_hour(
         .then(|| left / (duration as f64 / 3_600_000.))
         .filter(|rate| rate.is_finite())
 }
-pub(crate) fn remaining_sum(used: &[(String, f64)]) -> f64 {
-    used.iter().map(|(_, u)| 100. - u).sum()
+pub(crate) fn remaining_sum(remaining: &[(String, f64)]) -> f64 {
+    remaining.iter().map(|(_, value)| value).sum()
 }
 pub(crate) fn best_account(
-    used: &[(String, f64)],
+    remaining: &[(String, f64)],
     blocked: &std::collections::HashSet<String>,
 ) -> Option<String> {
-    used.iter()
+    remaining
+        .iter()
         .filter(|(id, _)| !blocked.contains(id))
-        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(id, _)| id.clone())
 }
 
@@ -173,8 +174,12 @@ pub fn summarize(
             // The pool's stock is the sum over accounts (two accounts at 90%
             // left hold 180 account-percent); a caller routes to the account
             // with the most left, never to an exhausted one.
-            let left = remaining_sum(used);
-            let best = best_account(used, &blocked);
+            let remaining: Vec<_> = used
+                .iter()
+                .map(|(id, value)| (id.clone(), 100.0 - value))
+                .collect();
+            let left = remaining_sum(&remaining);
+            let best = best_account(&remaining, &blocked);
             json!({"window":name,"used_percent":round(mean),"reset_at":reset.map(|r| r / 1000),
                 "accounts":used.len(),"exhausted_accounts":exhausted,
                 "remaining_sum_percent":round(left),"best_backend_id":best})

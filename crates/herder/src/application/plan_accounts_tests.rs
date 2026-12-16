@@ -23,7 +23,7 @@ fn sum_account_remaining_percent() {
     for (values, expected) in [
         (vec![], 0.0),
         (vec![0.0, 100.0], 100.0),
-        (vec![10.0, 80.0], 110.0),
+        (vec![10.0, 80.0], 90.0),
     ] {
         let rows: Vec<_> = values
             .iter()
@@ -38,8 +38,8 @@ fn sum_account_remaining_percent() {
 fn pick_most_remaining_unblocked_account() {
     for (rows, blocked, expected) in [
         (vec![], vec![], None),
-        (vec![("a", 80.0), ("b", 10.0)], vec![], Some("b")),
-        (vec![("a", 80.0), ("b", 10.0)], vec!["b"], Some("a")),
+        (vec![("a", 20.0), ("b", 90.0)], vec![], Some("b")),
+        (vec![("a", 20.0), ("b", 90.0)], vec!["b"], Some("a")),
         (vec![("a", 80.0)], vec!["a"], None),
     ] {
         let rows: Vec<_> = rows

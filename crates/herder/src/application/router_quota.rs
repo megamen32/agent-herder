@@ -99,8 +99,7 @@ fn ocx(cache: &Path, now: i64) -> Result<Pool, &'static str> {
                 if now >= updated {
                     row.state = "stale".into();
                 }
-                // Name the real fact: the local cache stopped being refreshed.
-                // A snapshot older than a day says the collector is not running.
+                // An old snapshot does not establish whether a collector exists.
                 row.error_class = Some(
                     if now.saturating_sub(updated) > 86_400_000 {
                         "snapshot_collector_stale"
@@ -307,7 +306,7 @@ fn capacity_facts(pool: &Pool) -> Value {
         "accounts":accounts,
         "used_percent":null,"reset_at":null,"limit_reached":null,"allowed":null,
         "windows":[],
-        "note":"The OpenCodex store reports usage per ChatGPT account, never per model. Model routing for astra/sol/terra is not recorded here; its management API needs an admin token Herder does not hold."
+        "note":"The OpenCodex store reports usage per ChatGPT account, not per model. Model routing is not recorded here."
     });
     if pool.inventory_error.is_some() {
         return result;

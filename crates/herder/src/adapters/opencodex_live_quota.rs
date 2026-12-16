@@ -119,7 +119,7 @@ fn parse_pool(body: &Value, now: i64) -> Option<Value> {
                 groups
                     .entry((name.to_owned(), unit.to_owned()))
                     .or_default()
-                    .push((id.to_owned(), 100.0 - remaining));
+                    .push((id.to_owned(), remaining));
             }
         }
     }
