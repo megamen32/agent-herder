@@ -1,5 +1,59 @@
 use super::{GateError, Value, json, result};
 
+pub(super) fn explain(
+    db: &rusqlite::Connection,
+    intent: &str,
+    principal: &str,
+    target: &str,
+    hash: &str,
+    reply: Option<Value>,
+) -> Result<Option<Value>, GateError> {
+    let Some(body) = reply
+        .as_ref()
+        .map(|r| &r["structuredContent"])
+        .filter(|b| b["code"] == "create_not_sent")
+    else {
+        return Ok(reply);
+    };
+    let full: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM intents i JOIN tasks t USING(task_id)
+        WHERE i.intent_id=?1 AND i.principal=?2 AND i.target=?3 AND i.payload_hash=?4 AND i.state='rejected'
+        AND json_extract(t.result_json,'$.reason')=?5)", rusqlite::params![intent,principal,target,hash,crate::adapters::ahap::tab_limit::REASON], |row| row.get(0)).map_err(|_| GateError::Store)?;
+    if !full {
+        return Ok(reply);
+    }
+    let mut body = body.clone();
+    body["reason"] = json!("chatgpt_tab_limit");
+    body["fix"] = json!(
+        "Освободите место для новой вкладки ChatGPT в этом профиле. Черновик не создан, запрос не отправлен."
+    );
+    result(body, true).map(Some)
+}
+
+#[test]
+fn only_exact_tab_refusal_explains_a_full_profile() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE intents(intent_id,principal,target,payload_hash,state,task_id); CREATE TABLE tasks(task_id,result_json); INSERT INTO intents VALUES('i','p','owner','hash','rejected','t');").unwrap();
+    db.execute(
+        "INSERT INTO tasks VALUES('t',?1)",
+        [json!({"reason":"ChatGPT tab limit reached before draft creation"}).to_string()],
+    )
+    .unwrap();
+    for (owner, expected) in [("owner", true), ("other", false)] {
+        let visible = result(
+            json!({"code":"create_not_sent","create":{"effect":"none"},"prompt":{"effect":"none"}}),
+            true,
+        )
+        .unwrap();
+        let reply = explain(&db, "i", "p", owner, "hash", Some(visible))
+            .unwrap()
+            .unwrap();
+        let body = &reply["structuredContent"];
+        assert_eq!(body["reason"] == "chatgpt_tab_limit", expected);
+        assert_eq!(body["prompt"]["effect"], "none");
+        assert_eq!(body["code"], "create_not_sent");
+    }
+}
+
 pub(super) fn present(visible: Value, owner: &str) -> Result<Value, GateError> {
     let body = &visible["structuredContent"];
     if visible["isError"] != true || !body["human_request"].is_null() {

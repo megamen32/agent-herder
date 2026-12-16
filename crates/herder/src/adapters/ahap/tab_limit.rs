@@ -1,5 +1,7 @@
 use serde_json::{Map, Value, json};
 
+pub(crate) const REASON: &str = "ChatGPT tab limit reached before draft creation";
+
 pub(crate) fn error() -> Value {
     json!({"code": -32000, "message": "ChatGPT tab limit reached",
         "data": {"outcome": "not_submitted", "reason": "chatgpt_tab_limit"}})

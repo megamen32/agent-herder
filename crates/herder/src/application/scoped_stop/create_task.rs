@@ -386,7 +386,7 @@ impl ScopedAuthority {
             instance: instance.clone(),
             session_ref: session,
             delivery_task: child,
-            result: body,
+            result: confirmation::explain(db, root_intent_id, &principal.id.0, &target, &payload_hash, body)?,
             root_intent_id: Some(root_intent_id.into()),
             queued_payload_bound: queue_process.is_some() || bound.as_ref() == Some(&payload_hash),
             payload_hash: Some(payload_hash),

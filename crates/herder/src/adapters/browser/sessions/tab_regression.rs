@@ -1,6 +1,6 @@
 use super::*;
 use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
-use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 
 const REMOTE: &str = "c0010000-0000-4000-8000-000000000001";
 
@@ -98,15 +98,19 @@ impl BrowserMcp for Browser {
 
 #[tokio::test]
 async fn full_profile_closes_only_oldest_read_owned_answer_before_create() {
-    struct Full(Arc<Browser>,String);
+    struct Full(Arc<Browser>,String,AtomicBool);
     impl BrowserMcp for Full {
         fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            if tool == "browser_tab_release" && args["tabId"] == 7 { self.2.store(false,Ordering::SeqCst); }
+            if args["params"]["expression"].as_str().is_some_and(|s|s.contains("location.pathname")) && args["tabId"] == 6 {
+                return Ok(json!({"result":{"value":{"origin":"https://chatgpt.com","path":"/c/c0010000-0000-4000-8000-000000000006","href":"https://chatgpt.com/c/c0010000-0000-4000-8000-000000000006"}}}));
+            }
             if args["params"]["expression"].as_str().is_some_and(|s|s.contains("data-chatgpt-selection-message-id")) {
                 return Ok(json!({"result":{"value":{"marker":self.1,"href":"https://chatgpt.com/c/c0010000-0000-4000-8000-000000000007","role":"assistant","id":"answer","editors":[0],"files":0,"busy":self.0.1.load(Ordering::SeqCst),"user":false}}}));
             }
             if tool == "browser_tabs" && args["action"] == "list" {
                 let tabs: Vec<_> = (1..=8).filter(|id| *id != 7 || self.0.3.load(Ordering::SeqCst)==0)
-                    .map(|id| json!({"tabId":id,"windowId":1,"url":format!("https://chatgpt.com/c/c0010000-0000-4000-8000-00000000000{id}")})).collect();
+                    .map(|id| json!({"tabId":id,"leased":id==7 && self.2.load(Ordering::SeqCst),"windowId":1,"url":format!("https://chatgpt.com/c/c0010000-0000-4000-8000-00000000000{id}")})).collect();
                 return Ok(json!({"tabs":tabs,"leases":[]}));
             }
             if tool == "browser_tabs" && args["action"] == "close" {assert_eq!(args["tabId"],7);}
@@ -123,7 +127,7 @@ async fn full_profile_closes_only_oldest_read_owned_answer_before_create() {
         let draft=store.create("fixture").unwrap();
         store.begin(&draft.id).unwrap();
         let remote=format!("c0010000-0000-4000-8000-00000000000{id}");
-        config.bezbrowser=Some(Arc::new(Full(browser.clone(),draft.id.clone())));
+        config.bezbrowser=Some(Arc::new(Full(browser.clone(),draft.id.clone(),AtomicBool::new(false))));
         store.bind(&draft.id,&remote,"input",&format!("bezbrowser-tab-{id}")).unwrap();
         memory.remember_tab(&draft.id,id).unwrap();
         memory.remember_tab(&format!("idle:{remote}:answer"),read_at).unwrap();
@@ -132,10 +136,16 @@ async fn full_profile_closes_only_oldest_read_owned_answer_before_create() {
     assert!(matches!(super::super::tab_open::open(&config,super::super::tab_choice::Intent::Fresh).await,Err(RpcError::TabLimit)));
     assert_eq!(browser.3.load(Ordering::SeqCst),0);
     browser.1.store(false,Ordering::SeqCst);
-    let page=super::super::tab_open::open(&config,super::super::tab_choice::Intent::Fresh).await.unwrap();
+    memory.remember_tab("anchor",6).unwrap();
+    let draft=store.list().unwrap().into_iter().find(|d| d.target_id.as_deref()==Some("bezbrowser-tab-7")).unwrap();
+    config.bezbrowser=Some(Arc::new(Full(browser.clone(),draft.id,AtomicBool::new(true))));
+    let reader=Page::attach(&config,"bezbrowser-tab-7").await.unwrap();
+    let mut sessions=Sessions::with_anchor(&config,reader).unwrap();
+    sessions.create(&config,"fresh").await.unwrap();
+    assert_eq!(sessions.anchor.target(),"bezbrowser-tab-6");
     assert_eq!(memory.remembered_tab("evicted:c0010000-0000-4000-8000-000000000007").unwrap(),Some(7));
     assert_eq!(browser.3.load(Ordering::SeqCst),1);
-    page.release().await;
+    sessions.anchor.release().await;
 }
 
 #[tokio::test]
