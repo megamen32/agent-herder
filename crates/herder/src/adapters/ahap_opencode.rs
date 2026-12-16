@@ -807,7 +807,7 @@ fn transport_failure(e: AhapError) -> SubmitError {
     match e {
         AhapError::BrowserSendUnconfirmed(diagnostic) => SubmitError::BrowserOutcomeUnknown(diagnostic),
         AhapError::ChatGptTabLimit => SubmitError::DefinitelyNotSent {
-            reason: "ChatGPT tab limit reached before draft creation".into(),
+            reason: crate::adapters::ahap::tab_limit::REASON.into(),
         },
         AhapError::CodexInvalidCreateOptions => SubmitError::DefinitelyNotSent {
             reason: "invalid target directory or Codex settings".into(),

@@ -79,6 +79,9 @@ impl Sessions {
                 self.evict_reserved(config).await?;
                 tab_open::open(config, Intent::Fresh).await?
             }
+            Err(RpcError::TabLimit) if self.yield_completed_reader(config).await => {
+                tab_open::open(config, Intent::Fresh).await?
+            }
             Err(error) => return Err(error),
         };
         match super::reservation::reserve(config, &self.drafts, title, &mut page).await {

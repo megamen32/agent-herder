@@ -26,6 +26,33 @@ pub(super) fn invalidate(config: &Config, remote: &str) -> Result<(), RpcError> 
 }
 
 impl Sessions {
+    // At capacity our own reader lease can hide the only eligible completed tab.
+    pub(super) async fn yield_completed_reader(&mut self, config: &Config) -> bool {
+        if !matches!(self.anchor_slot, anchor::Slot::Reader) {
+            return false;
+        }
+        let Ok(entries) = tab_open::memory(config).and_then(|m| m.snapshot().map_err(stored_error))
+        else {
+            return false;
+        };
+        let Ok(drafts) = self.drafts.list() else {
+            return false;
+        };
+        let Some((tab, remote)) = policy::replacement(&entries, &drafts, self.anchor.target())
+        else {
+            return false;
+        };
+        let Ok(mut next) = Page::attach(config, &format!("bezbrowser-tab-{tab}")).await else {
+            return false;
+        };
+        if next.on_route(config.provider, remote).await != Ok(true) {
+            next.release().await;
+            return false;
+        }
+        std::mem::replace(&mut self.anchor, next).release().await;
+        true
+    }
+
     pub(super) async fn messages_for_remote(
         &mut self,
         config: &Config,
