@@ -113,6 +113,14 @@ pub(super) async fn call(
     request: CallToolRequestParams,
     ctx: RequestContext<RoleServer>,
 ) -> CallToolResponse {
+    let tool_name = request.name.to_string();
+    let requested_list = request
+        .arguments
+        .as_ref()
+        .and_then(|args| args.get("list"))
+        .and_then(Value::as_str)
+        .unwrap_or("default")
+        .to_owned();
     let result = async {
         let tool = request.name.to_string();
         let args = Value::Object(request.arguments.unwrap_or_default());
@@ -235,9 +243,23 @@ pub(super) async fn call(
     .await;
     match result {
         Ok(v) => CallToolResult::structured(v),
-        Err(code) => CallToolResult::structured_error(json!({"code":code,"effect":"none"})),
+        Err(code) => match unavailable_status(&tool_name, &requested_list, code) {
+            Some(value) => CallToolResult::structured(value),
+            None => CallToolResult::structured_error(json!({"code":code,"effect":"none"})),
+        },
     }
     .into()
+}
+
+fn unavailable_status(tool: &str, list: &str, code: &str) -> Option<Value> {
+    (tool == "watch_status" && code == "watch_store_unavailable").then(|| {
+        json!({
+            "list": list, "pins": [], "attention": [], "counts": {}, "interfaces": [],
+            "summary": "Watch store unavailable; results may be incomplete.",
+            "scope": {"count": 0, "complete": false, "limitations": ["watch store unavailable"]},
+            "warnings": ["watch store unavailable"]
+        })
+    })
 }
 
 fn owned_attribution_rows(
@@ -274,4 +296,19 @@ fn owned_attribution_rows(
         }
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod fail_open_tests {
+    use super::*;
+
+    #[test]
+    fn only_status_store_failures_return_an_incomplete_report() {
+        let fallback =
+            unavailable_status("watch_status", "default", "watch_store_unavailable").unwrap();
+        assert_eq!(fallback["pins"], json!([]));
+        assert_eq!(fallback["scope"]["complete"], false);
+        assert!(unavailable_status("watch_pin", "default", "watch_store_unavailable").is_none());
+        assert!(unavailable_status("watch_status", "default", "unauthorized").is_none());
+    }
 }
