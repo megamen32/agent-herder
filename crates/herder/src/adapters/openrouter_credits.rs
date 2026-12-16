@@ -1,0 +1,126 @@
+//! OpenRouter is paid by a dollar balance, not by a time window. The balance
+//! comes from OpenRouter's own API with the key herder is configured with
+//! (`OPENROUTER_API_KEY`); without one the reading says so.
+use reqwest::{Client, redirect::Policy};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+fn money(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|n| n.is_finite()).map(|n| (n * 100.).round() / 100.)
+}
+
+/// Pure: an account balance from `/api/v1/credits`, else the key's own
+/// spending cap from `/api/v1/key`.
+pub fn parse(credits: Option<&Value>, key: Option<&Value>) -> Value {
+    let mut out = json!({"provider":"openrouter","source":"openrouter_api","state":"unknown",
+        "error_class":"quota_fields_missing","balance_usd":null,"usage_usd":null,
+        "limit_usd":null,"limit_remaining_usd":null,"limit_reached":null});
+    if let Some(d) = credits.map(|b| &b["data"]) {
+        if let (Some(total), Some(used)) = (money(&d["total_credits"]), money(&d["total_usage"])) {
+            let left = ((total - used) * 100.).round() / 100.;
+            out["balance_usd"] = json!(left);
+            out["usage_usd"] = json!(used);
+            out["limit_reached"] = json!(left <= 0.);
+            out["state"] = json!("reported");
+            out["error_class"] = Value::Null;
+        }
+    }
+    if let Some(d) = key.map(|b| &b["data"]) {
+        if out["usage_usd"].is_null() {
+            out["usage_usd"] = json!(money(&d["usage"]));
+        }
+        out["limit_usd"] = json!(money(&d["limit"]));
+        out["limit_remaining_usd"] = json!(money(&d["limit_remaining"]));
+        if out["state"] != "reported" && d.is_object() {
+            let left = money(&d["limit_remaining"]);
+            out["state"] = json!("reported");
+            out["error_class"] = Value::Null;
+            // A key without a cap spends the account balance, which this key
+            // may not read: the cap is then not the limit.
+            out["limit_reached"] = json!(left.map(|l| l <= 0.));
+        }
+    }
+    out
+}
+
+fn unavailable(reason: &str) -> Value {
+    let mut out = parse(None, None);
+    out["error_class"] = json!(reason);
+    out
+}
+
+async fn get(client: &Client, url: &str, key: &str) -> Result<Value, &'static str> {
+    let response = client
+        .get(url)
+        .bearer_auth(key)
+        .send()
+        .await
+        .map_err(|e| if e.is_timeout() { "timeout" } else { "provider_unreachable" })?;
+    match response.status().as_u16() {
+        401 | 403 => Err("auth"),
+        s if !(200..300).contains(&s) => Err("provider_http_error"),
+        _ => response.json().await.map_err(|_| "quota_fields_missing"),
+    }
+}
+
+pub async fn read() -> Value {
+    let Some(key) = std::env::var("OPENROUTER_API_KEY")
+        .ok()
+        .map(|k| k.trim().to_owned())
+        .filter(|k| !k.is_empty())
+    else {
+        return unavailable("credential_unavailable");
+    };
+    let Ok(client) = Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_millis(3500))
+        .user_agent("agent-herder-quota-lens/1.0")
+        .build()
+    else {
+        return unavailable("adapter_error");
+    };
+    let (credits, key_info) = tokio::join!(
+        get(&client, "https://openrouter.ai/api/v1/credits", &key),
+        get(&client, "https://openrouter.ai/api/v1/key", &key)
+    );
+    match (credits, key_info) {
+        (Err(a), Err(_)) => unavailable(a),
+        (c, k) => parse(c.as_ref().ok(), k.as_ref().ok()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn balance_is_credits_minus_usage() {
+        let v = parse(Some(&json!({"data":{"total_credits":20.0,"total_usage":7.456}})), None);
+        assert_eq!((v["state"].as_str(), v["balance_usd"].as_f64()), (Some("reported"), Some(12.54)));
+        assert_eq!(v["limit_reached"], false);
+        let spent = parse(Some(&json!({"data":{"total_credits":5,"total_usage":5}})), None);
+        assert_eq!(spent["limit_reached"], true);
+    }
+
+    #[test]
+    fn a_key_cap_reports_when_the_balance_is_not_readable() {
+        let v = parse(None, Some(&json!({"data":{"usage":1.5,"limit":10,"limit_remaining":8.5}})));
+        assert_eq!((v["state"].as_str(), v["limit_remaining_usd"].as_f64()), (Some("reported"), Some(8.5)));
+        assert!(v["balance_usd"].is_null());
+        let uncapped = parse(None, Some(&json!({"data":{"usage":1.5,"limit":null,"limit_remaining":null}})));
+        assert!(uncapped["limit_reached"].is_null());
+        let both = parse(
+            Some(&json!({"data":{"total_credits":3,"total_usage":1}})),
+            Some(&json!({"data":{"usage":0.5,"limit":2,"limit_remaining":1.5}})),
+        );
+        assert_eq!((both["balance_usd"].as_f64(), both["usage_usd"].as_f64()), (Some(2.0), Some(1.0)));
+        assert_eq!(both["limit_usd"], 2.0);
+    }
+
+    #[test]
+    fn nothing_readable_is_unknown() {
+        assert_eq!(parse(None, None)["state"], "unknown");
+        assert_eq!(parse(Some(&json!({"data":{}})), None)["state"], "unknown");
+        assert_eq!(unavailable("auth")["error_class"], "auth");
+    }
+}

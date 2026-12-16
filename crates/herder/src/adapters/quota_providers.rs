@@ -98,11 +98,17 @@ fn normalize(provider: &str, status: u16, body: &Value, now_ms: i64) -> Value {
     if !(200..300).contains(&status) {
         return unavailable(provider, "provider_http_error");
     }
-    if code
-        .as_deref()
-        .is_some_and(|c| c != "0" && !(provider == "glm" && c == "200"))
-    {
-        return result;
+    let failed = body["success"] == false
+        || code
+            .as_deref()
+            .is_some_and(|c| c != "0" && !(provider == "glm" && c == "200"));
+    if failed {
+        let reason = super::quota_envelope::classify(
+            provider,
+            code.as_deref(),
+            super::quota_envelope::message(body),
+        );
+        return unavailable(provider, reason);
     }
     let mut windows = Vec::new();
     let mut limited = false;
@@ -157,17 +163,8 @@ fn normalize(provider: &str, status: u16, body: &Value, now_ms: i64) -> Value {
             }
         }
         "minimax" => {
-            for row in data["model_remains"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|r| {
-                    matches!(
-                        r["model_name"].as_str(),
-                        Some("general" | "MiniMax-M3.1-Flash")
-                    ) || r["model"] == "MiniMax-M3.1-Flash"
-                })
-            {
+            let rows = data["model_remains"].as_array().map(Vec::as_slice);
+            for row in super::quota_envelope::minimax_rows(rows.unwrap_or_default()) {
                 for (kind, remaining, deadline) in [
                     ("interval", "current_interval_remaining_percent", "end_time"),
                     (
@@ -176,6 +173,9 @@ fn normalize(provider: &str, status: u16, body: &Value, now_ms: i64) -> Value {
                         "weekly_end_time",
                     ),
                 ] {
+                    if kind == "weekly" && !super::quota_envelope::minimax_weekly_applies(row) {
+                        continue;
+                    }
                     let rem = pct(&row[remaining]);
                     let reset = row[deadline].as_i64();
                     complete &= rem.is_some() && reset.is_none_or(|ms| ms > now_ms);
@@ -188,11 +188,11 @@ fn normalize(provider: &str, status: u16, body: &Value, now_ms: i64) -> Value {
                             observed[&field] = json!(value);
                         }
                     }
-                    observed["model"] = json!(if row["model_name"] == "general" {
-                        "general"
-                    } else {
-                        "MiniMax-M3.1-Flash"
-                    });
+                    observed["model"] = row
+                        .get("model_name")
+                        .or_else(|| row.get("model"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
                     windows.push(observed);
                 }
             }
@@ -413,11 +413,47 @@ async fn read_uncached() -> Value {
             json!({"provider":"opencodex","state":"unknown","error_class":reason,"model_windows":"unavailable","windows":[]})
         })
     };
-    let (glm, minimax, codex, opencodex) =
-        tokio::join!(one("glm"), one("minimax"), one("codex"), ocx());
+    // The router's per-account windows join each plan reading; an absent
+    // router store adds nothing.
+    let pool = |provider: &'static str| async move {
+        bounded_with(READ_BUDGET, move || async move {
+            Ok(crate::application::plan_accounts::read(provider).await)
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let openrouter = || async move {
+        bounded_with(READ_BUDGET, move || async move {
+            Ok(super::openrouter_credits::read().await)
+        })
+        .await
+        .unwrap_or_else(|reason| {
+            json!({"provider":"openrouter","state":"unknown","error_class":reason})
+        })
+    };
+    let ((glm, glm_pool), (minimax, minimax_pool), codex, opencodex, (or_direct, or_pool)) = tokio::join!(
+        async { tokio::join!(one("glm"), pool("glm")) },
+        async { tokio::join!(one("minimax"), pool("minimax")) },
+        one("codex"),
+        ocx(),
+        async { tokio::join!(openrouter(), pool("openrouter")) },
+    );
+    let joined = |direct: Value, pool: Option<Value>, provider: &str| {
+        let mut row = crate::application::plan_accounts::merge(direct, pool);
+        row["call_count_exhausted"] = json!(exhausted(provider, &row));
+        row
+    };
+    let glm = joined(glm, glm_pool, "glm");
+    let minimax = joined(minimax, minimax_pool, "minimax");
+    let mut openrouter = or_direct;
+    if let Some(mut pool) = or_pool {
+        openrouter["accounts"] = pool["accounts"].take();
+        openrouter["windows"] = pool["windows"].take();
+    }
     // `providers` keeps its published three-plan contract; the account-pool
-    // facts are a sibling field.
-    json!({"checkedAt":chrono::DateTime::from_timestamp_millis(now).map(|t|t.to_rfc3339()),"providers":[glm,minimax,codex],"opencodex":opencodex})
+    // facts and the dollar-balance provider are sibling fields.
+    json!({"checkedAt":chrono::DateTime::from_timestamp_millis(now).map(|t|t.to_rfc3339()),"providers":[glm,minimax,codex],"opencodex":opencodex,"openrouter":openrouter})
 }
 #[cfg(test)]
 mod tests {
@@ -493,6 +529,14 @@ mod tests {
             assert_eq!(result["state"], "unknown");
             assert!(result["used_percent"].is_null());
         }
+    }
+    #[test]
+    fn a_failed_envelope_names_its_reason() {
+        let g = json!({"code":500,"msg":"当前用户不存在coding plan","success":false});
+        assert_eq!(normalize("glm", 200, &g, 0)["error_class"], "no_active_plan");
+        let m = json!({"base_resp":{"status_code":1008,"status_msg":"insufficient balance"}});
+        assert_eq!(normalize("minimax", 200, &m, 0)["error_class"], "insufficient_balance");
+        assert_eq!(normalize("minimax", 200, &m, 0)["state"], "unknown");
     }
     #[test]
     fn non_json_body_keeps_the_http_status_as_the_reason() {
