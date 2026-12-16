@@ -70,7 +70,7 @@ fn cloud_parent(c: &rusqlite::Connection, session: &str) -> Result<bool> {
         rusqlite::params![json!(["cloud-completion", session]).to_string()],
         |r| r.get(0),
     )
-    .map_err(|_| "store_unavailable".into())
+    .map_err(|_| "store_unavailable")
 }
 
 impl Watchdog {

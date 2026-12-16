@@ -353,9 +353,9 @@ impl WaitAutomationApplication {
                 let outcome =
                     pending::inspect(&writer, &human, &address, key, s.generation != generation)?;
                 match pending::superseded(outcome, displaced) {
-                    Ask(_) => {
+                    Rejected | Ask(_) => {
                         if !s.escalated {
-                            warn("stall_receipt_unknown");
+                            warn("stall_delivery_unconfirmed");
                         }
                         s.escalated = true;
                         s.due = now.saturating_add(interval);
