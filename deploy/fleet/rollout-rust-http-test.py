@@ -132,7 +132,7 @@ class ApplyPromotion(unittest.TestCase):
             old, new = "a" * 40, "b" * 40
             release = root / new
             state = {key: root / key for key in ("config", "current", "dropin")}
-            original = json.dumps({"sourceSha": old, "port": 19999}).encode()
+            original = json.dumps({"sourceSha": old, "webPort": 19999}).encode()
             state["config"].write_bytes(original)
             state["dropin"].write_bytes(b"previous service configuration")
             state["current"].symlink_to(root / old)
@@ -215,7 +215,7 @@ class ApplyPromotion(unittest.TestCase):
             self.assertEqual(state["dropin"].read_bytes(), commands[old])
             self.assertEqual(state["current"].readlink(), releases[old])
     def test_partial_stop_readback_failure_restores_only_after_fresh_safe_proof(self):
-        for outcome in ("inactive", "active", "readback_error"):
+        for outcome in ("inactive", "active", "readback_error", "legacy_busy_candidate"):
             with self.subTest(outcome=outcome):
                 self.assert_partial_stop_recovery(outcome)
     def test_stop_error_restores_only_after_verified_quiescence(self):
@@ -228,8 +228,6 @@ class ApplyPromotion(unittest.TestCase):
             old, new = "a" * 40, "b" * 40
             release = root / new
             state = {key: root / key for key in ("config", "current", "dropin")}
-            original = json.dumps({"sourceSha": old}).encode()
-            state["config"].write_bytes(original)
             state["current"].symlink_to(root / old)
             args = promotion_args(root, old, new)
             # An isolated cgroup root keeps the stop/confirm proofs host-independent.
@@ -237,7 +235,14 @@ class ApplyPromotion(unittest.TestCase):
             self.addCleanup(listener.close)
             listener.bind(("127.0.0.1", 0))
             args.port = listener.getsockname()[1]
-            if outcome == "busy":
+            legacy_port = args.port
+            if outcome == "legacy_busy_candidate":
+                with socket.socket() as free:
+                    free.bind(("127.0.0.1", 0))
+                    legacy_port = free.getsockname()[1]
+            original = json.dumps({"sourceSha": old, "webPort": legacy_port}).encode()
+            state["config"].write_bytes(original)
+            if outcome in ("busy", "legacy_busy_candidate"):
                 listener.listen()
             else:
                 listener.close()
@@ -253,6 +258,8 @@ class ApplyPromotion(unittest.TestCase):
                     shows.append(argv)
                     if len(shows) == 1:
                         return Mock(stdout=active)
+                    if outcome == "legacy_busy_candidate" and len(shows) == 2:
+                        return Mock(stdout=inactive)
                     if (not stop_error and len(shows) == 2) or outcome == "readback_error":
                         raise rollout.subprocess.CalledProcessError(1, argv)
                     self.assertEqual(len(shows), 2 if stop_error else 3, "read-only recovery is bounded")
@@ -291,11 +298,20 @@ class ApplyPromotion(unittest.TestCase):
                     rollout.apply(args, Mock())
             self.assertEqual(len(stops), 1, "an ambiguous stop must never be repeated")
             self.assertEqual(len(shows), 2 if stop_error else 3, "recovery must obtain fresh process evidence")
-            self.assertEqual(starts, [old] if outcome in ("inactive", "timeout") else [])
+            self.assertEqual(starts, [old] if outcome in ("inactive", "timeout", "legacy_busy_candidate") else [])
             if outcome == "changed":
                 self.assertEqual(state["dropin"].read_bytes(), b"concurrent change")
             self.assertEqual(state["config"].read_bytes(), original)
 class QuiesceAndLock(unittest.TestCase):
+    def test_timeout_requires_positive_proof(self):
+        for result, pid, proof, expected in [
+            ("timeout", "0", False, False), ("timeout", "0", True, True),
+            ("timeout", "42", True, False), ("exit-code", "0", True, False),
+        ]:
+            status = {"ActiveState": "failed", "Result": result, "MainPID": pid,
+                      "ControlGroup": "/herder.service", "LoadState": "loaded", "TriggeredBy": ""}
+            self.assertEqual(rollout.unit_is_stopped(status, True, proof), expected)
+
     def test_quiescence_evidence(self):
         for lines, exists, empty in [
             (None, False, True), (None, True, False), ([], True, False),

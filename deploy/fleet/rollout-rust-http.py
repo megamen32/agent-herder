@@ -591,7 +591,8 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         elif value is not None:
             write_atomic(path, value)
     # One last CAS check before the unit is touched.
-    old_port = current.get("port", port)
+    old_port = (current.get("port", port) if current.get("runtime") == "rust-http"
+                else current.get("webPort", 18789))
     if old_dropin and current.get("runtime") == "rust-http":
         if not isinstance(current.get("binary"), str):
             raise ValueError("rust_launch_snapshot_invalid")
