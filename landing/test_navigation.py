@@ -24,6 +24,8 @@ class PublicNavigationTests(unittest.TestCase):
     def test_analytics_and_github_click(self):
         self.assertIn('https://rybbit.bezrabotnyi.com/api/script.js?siteId=9', self.html)
         self.assertTrue(any(link.get('data-rybbit-event') == 'gh_click' for link in self.links))
+        self.assertTrue(any(link.get('data-rybbit-event') == 'docs_open' for link in self.links))
+        self.assertIn("window.rybbit?.event('install_copy')", (ROOT / 'landing.js').read_text())
     def test_only_public_external_destinations(self):
         allowed = {'github.com', 'bezrabotnyi.com', 'agentherder.bezrabotnyi.com',
                    'shtatno.bezrabotnyi.com', 'notify.bezrabotnyi.com',
