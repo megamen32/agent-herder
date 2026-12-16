@@ -17,12 +17,14 @@ pub(super) fn explain(
     };
     let reason: Option<String> = db.query_row("SELECT (SELECT CAST(json_extract(t.result_json,'$.reason') AS TEXT) FROM intents i JOIN tasks t USING(task_id)
         WHERE i.intent_id=?1 AND i.principal=?2 AND i.target=?3 AND i.payload_hash=?4 AND i.state='rejected')", rusqlite::params![intent,principal,target,hash], |row| row.get(0)).map_err(|_| GateError::Store)?;
-    let Some(ids) = reason
-        .as_deref()
-        .and_then(crate::adapters::ahap::tab_limit::candidates)
-    else {
-        return Ok(reply);
-    };
+    match explain_limit(reason.as_deref(), body) {
+        Some(body) => result(body, true).map(Some),
+        None => Ok(reply),
+    }
+}
+
+fn explain_limit(reason: Option<&str>, body: &Value) -> Option<Value> {
+    let ids = reason.and_then(crate::adapters::ahap::tab_limit::candidates)?;
     let mut body = body.clone();
     body["reason"] = json!("chatgpt_tab_limit");
     body["fix"] = if ids.is_empty() {
@@ -33,7 +35,23 @@ pub(super) fn explain(
         )
     };
     body["leased_idle_candidates"] = json!(ids);
-    result(body, true).map(Some)
+    Some(body)
+}
+
+#[test]
+fn only_capacity_reasons_supply_hints() {
+    let body = json!({"code":"create_not_sent"});
+    let reason = crate::adapters::ahap::tab_limit::REASON;
+    assert_eq!(
+        explain_limit(Some(reason), &body).unwrap()["leased_idle_candidates"],
+        json!([])
+    );
+    let detail = format!("{reason}; leased=[7,8]");
+    assert_eq!(
+        explain_limit(Some(&detail), &body).unwrap()["leased_idle_candidates"],
+        json!([7, 8])
+    );
+    assert!(explain_limit(Some("other"), &body).is_none());
 }
 
 #[test]

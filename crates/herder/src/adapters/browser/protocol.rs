@@ -411,11 +411,8 @@ pub(super) async fn serve(
             let result = runner.dispatch(method, params).await;
             let shutdown = method == "shutdown" && result.is_ok();
             let response = match result {
-                Ok(value) => {
-                    let mut frame = json!({"jsonrpc":"2.0","id":id});
-                    frame["result"] = value;
-                    frame
-                }
+                Ok(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
+                Err(RpcError::TabLimit(_)) if !crate::adapters::ahap::tab_limit::hints(method, params) => RpcError::TabLimit([0;8]).frame(id),
                 Err(error) => error.frame(id),
             };
             write_response(&mut output, id, response).await?;

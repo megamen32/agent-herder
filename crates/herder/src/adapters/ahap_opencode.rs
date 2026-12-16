@@ -902,7 +902,7 @@ impl BoundedFreshRootCreate for AhapOpenCode {
         };
         let result = self
             .client
-            .call(method, json!({"options":native}))
+            .call(method, crate::adapters::ahap::tab_limit::params(&self.policy.harness, native))
             .map_err(transport_failure)?;
         let id = result
             .get("id")

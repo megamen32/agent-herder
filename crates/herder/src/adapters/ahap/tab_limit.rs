@@ -2,6 +2,27 @@ use serde_json::{Map, Value, json};
 
 pub(crate) const REASON: &str = "ChatGPT tab limit reached before draft creation";
 
+pub(crate) fn params(harness: &str, options: Value) -> Value {
+    let mut params = json!({"options":options});
+    if harness == "chatgpt" {
+        params["tabLimitHints"] = json!(true);
+    }
+    params
+}
+
+pub(crate) fn hints(method: &str, params: &Value) -> bool {
+    method == "createSession" && params["tabLimitHints"] == true
+}
+
+#[test]
+fn legacy_clients_keep_the_exact_refusal() {
+    assert!(!hints("createSession", &json!({"options":{}})));
+    let request = params("chatgpt", json!({}));
+    assert!(hints("createSession", &request));
+    assert!(!hints("sendMessage", &request));
+    assert_eq!(params("codex", json!({})), json!({"options":{}}));
+}
+
 pub(crate) fn error(ids: &[u32]) -> Value {
     let mut value = json!({"code": -32000, "message": "ChatGPT tab limit reached",
         "data": {"outcome": "not_submitted", "reason": "chatgpt_tab_limit"}});
