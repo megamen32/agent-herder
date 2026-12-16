@@ -401,6 +401,14 @@ impl PassiveReader {
             .and_then(|(_, live)| live.ok_or(ChatGptReadError::InvalidResponse))
             .map_err(|error| classify_read_error(&error))
     }
+    pub(crate) async fn cached_preview(&mut self) -> Result<Option<String>, PassiveError> {
+        let rows = match self.reader.read_conversation(&self.conversation).await {
+            Ok(rows) => rows,
+            Err(ChatGptReadError::InvalidResponse) => return Ok(None),
+            Err(error) => return Err(classify_read_error(&error)),
+        };
+        Ok(rows.into_iter().last().filter(|row| row.role == super::Role::Assistant).map(|row| row.text))
+    }
     pub async fn read_conversation(&mut self) -> Result<ConversationSnapshot, PassiveError> {
         self.reader
             .read_conversation_snapshot(&self.conversation)

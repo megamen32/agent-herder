@@ -28,6 +28,11 @@ pub(super) fn snapshot(
     let Some(status @ ("running" | "idle" | "unknown")) = value["status"].as_str() else {
         return ReadFailure::Protocol.diagnostic(owner);
     };
+    if status == "unknown" && value["cacheMiss"] == "no_mounted_tab" {
+        return json!({"status":"unknown","runtimeStatus":"unknown","provider":provider,
+            "complete":false,"cacheMiss":"no_mounted_tab","assistant":null,
+            "limitations":["Нет открытой вкладки этого чата. Текущий статус и ответ недоступны."]});
+    }
     let assistant = value["assistant"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -39,6 +44,15 @@ pub(super) fn snapshot(
 
 #[test]
 fn only_matching_cached_activity_is_a_status() {
+    let missing = snapshot(
+        "web",
+        "a",
+        "x",
+        Ok(json!({"id":"x","status":"unknown","cacheMiss":"no_mounted_tab"})),
+    );
+    assert_eq!(missing["cacheMiss"], "no_mounted_tab");
+    assert_eq!(missing["status"], "unknown");
+    assert!(missing.get("source").is_none());
     for status in ["idle", "running", "unknown"] {
         let r = snapshot("web", "a", "x", Ok(json!({"id":"x","status":status})));
         assert_eq!(r["status"], status);

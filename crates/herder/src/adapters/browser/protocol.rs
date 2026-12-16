@@ -593,7 +593,7 @@ mod tests {
         assert_eq!(message_response(json!([]), false).unwrap(), json!([]));
     }
 
-    fn config(provider: Provider) -> Config {
+    pub(super) fn config(provider: Provider) -> Config {
         Config {
             provider,
             endpoint: String::new(),

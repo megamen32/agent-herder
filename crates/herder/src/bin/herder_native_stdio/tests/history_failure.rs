@@ -16,6 +16,7 @@ fn chatgpt_status_uses_only_the_authorized_cached_route() {
         let request = catalog::Request::Session(request).into_owner_read();
         let data = payload(f.invoke(request, |method, params| {
             assert_eq!(method, "watchdogObserve");
+            assert_eq!(params["statusOnly"], true);
             assert_eq!(params["id"], "native-owned");
             Ok(json!({"id":"native-owned","status":"idle","assistant":"done","input":"private"}))
         }));
