@@ -28,6 +28,13 @@ pub(super) fn select(
     })
 }
 
+fn timestamp(ms: u64) -> Option<String> {
+    i64::try_from(ms)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
 type Key = (std::path::PathBuf, String, String, String);
 static OBSERVED: std::sync::OnceLock<std::sync::Mutex<HashMap<Key, Observation>>> =
     std::sync::OnceLock::new();
@@ -75,7 +82,7 @@ pub(super) fn session(
 ) -> serde_json::Value {
     let (activity, time) = select(remote.and_then(|id| get(config, id)), fallback);
     let mut row = super::session(config, id, title, activity, remote);
-    if let Some(time) = time {
+    if let Some(time) = time.and_then(timestamp) {
         row["lastActivity"] = serde_json::json!(time);
     }
     row
@@ -84,6 +91,17 @@ pub(super) fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timestamp_formats_milliseconds_as_rfc3339() {
+        for (ms, expected) in [
+            (0, Some("1970-01-01T00:00:00.000Z")),
+            (123, Some("1970-01-01T00:00:00.123Z")),
+            (1_700_000_000_000, Some("2023-11-14T22:13:20.000Z")),
+            (u64::MAX, None),
+        ] {
+            assert_eq!(timestamp(ms).as_deref(), expected);
+        }
+    }
     #[test]
     fn listing_rows_use_cached_status_without_changing_unknown_fallback() {
         let config = super::super::Config {
@@ -117,7 +135,7 @@ mod tests {
                 },
             );
         for (remote, expected_status, expected_time) in [
-            ("cached", "running", Some(123)),
+            ("cached", "running", Some("1970-01-01T00:00:00.123Z")),
             ("unseen", "unknown", None),
         ] {
             let row = session(
@@ -129,7 +147,7 @@ mod tests {
             );
             assert_eq!(row["status"], expected_status);
             assert_eq!(
-                row.get("lastActivity").and_then(|v| v.as_u64()),
+                row.get("lastActivity").and_then(|v| v.as_str()),
                 expected_time
             );
         }

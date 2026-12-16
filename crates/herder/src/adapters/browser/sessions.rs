@@ -542,11 +542,10 @@ impl Sessions {
                 }
             }
             HintAction::Consume { recheck, disable } => {
-                if recheck { observed::record(config, id, BrowserActivity::Idle); }
                 self.consume_hint(disable).await;
                 if recheck {
-                    // A hint only asks for a fresh authoritative status read.
-                    // Its cached list observation does not change this result.
+                    // A hint only asks for a fresh authoritative read. It never
+                    // supplies Idle, text, completion or a cancellation result.
                     let page = match &mut self.writer {
                         Some((route,page)) if route==id => page,
                         _ => &mut self.anchor,
@@ -1304,6 +1303,7 @@ mod tests {
                 active.refresh(true).await;
             }
         }
+        if activities == ["busy", "busy", "fixture_error"] { assert_eq!(observed::get(&config, TEST_REMOTE).unwrap().activity, BrowserActivity::Busy); }
         sessions.prepare_close().await.unwrap();
         sessions.close().await;
         let calls = browser.calls.lock().unwrap().clone();
