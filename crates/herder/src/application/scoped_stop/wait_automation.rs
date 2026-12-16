@@ -47,6 +47,7 @@ use std::{
 };
 use urlobservation::UrlObservation;
 mod watchdog;
+mod ensure;
 #[path = "resume_after.rs"]
 pub mod resume_after;
 #[path = "wait_url_observation.rs"]
@@ -335,7 +336,7 @@ impl WaitAutomationApplication {
         Ok(rule)
     }
     fn read_rule(&self, principal: &str, rule_ref: &str) -> Result<Option<WaitRule>> {
-        let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
+        let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
         writer
             .get_setting(&Self::scope(principal), &Self::rule_key(rule_ref))
             .map_err(|_| "store_unavailable")?
@@ -343,7 +344,7 @@ impl WaitAutomationApplication {
             .transpose()
     }
     fn rules(&self, principal: &str) -> Result<Vec<WaitRule>> {
-        let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
+        let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
         Self::rules_locked(&writer, principal, &self.source.instance)
     }
     fn rules_locked(
@@ -366,30 +367,6 @@ impl WaitAutomationApplication {
         self.read_rule(principal, rule_ref)
             .map(|r| r.is_some_and(|r| r.target.owner.address().instance == self.source.instance))
             .map_err(|_| ())
-    }
-    fn ensure_state_locked(writer: &mut Writer, rule: &WaitRule) -> Result<()> {
-        let scope = Self::scope(&rule.principal);
-        let key = Self::state_key(&rule.rule_ref);
-        if writer
-            .get_setting(&scope, &key)
-            .map_err(|_| "store_unavailable")?
-            .is_none()
-        {
-            writer
-                .put_setting_once(
-                    &scope,
-                    &key,
-                    &serde_json::to_string(&WaitState::new(rule))
-                        .map_err(|_| "store_unavailable")?,
-                    &utc_millis(now_ms()?)?,
-                )
-                .map_err(|_| "store_unavailable")?;
-        }
-        Ok(())
-    }
-    fn ensure_state(&self, rule: &WaitRule) -> Result<()> {
-        let (_gate, mut writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
-        Self::ensure_state_locked(&mut writer, rule)
     }
     fn read_state_locked(writer: &Writer, rule: &WaitRule) -> Result<(u64, WaitState)> {
         let (revision, raw) = writer
@@ -439,7 +416,7 @@ impl WaitAutomationApplication {
         Ok((revision, state))
     }
     fn read_state(&self, rule: &WaitRule) -> Result<(u64, WaitState)> {
-        let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
+        let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
         Self::read_state_locked(&writer, rule)
     }
     fn state_cas_locked(
@@ -518,7 +495,7 @@ impl WaitAutomationApplication {
         )
     }
     fn intent_state(&self, rule: &WaitRule) -> Result<Option<String>> {
-        let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
+        let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
         Self::intent_state_locked(&writer, rule)
     }
     fn intent_state_locked(writer: &Writer, rule: &WaitRule) -> Result<Option<String>> {

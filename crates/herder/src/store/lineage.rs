@@ -382,7 +382,7 @@ mod tests {
                 FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
                 |_| Ok(super::super::WRITER_VERSION),
             )?;
-            Ok(Writer { connection })
+            Ok(Writer { connection: connection.into() })
         };
 
         let mut first = open()?;

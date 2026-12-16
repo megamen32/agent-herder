@@ -1,11 +1,95 @@
 use super::*;
 
-pub(in super::super) fn read_store(policy: &OwnerPolicy) -> ReadResult<Connection> {
+#[test]
+fn authority_reuses_snapshots_and_reads_during_uncommitted_write() {
+    let f = super::tests::Fixture::new();
+    f.own();
+    let p = &f.policy;
+    let authority =
+        ScopedAuthority::new(p.db.clone(), p.gate.clone(), p.generation.clone()).unwrap();
+    authority.enable_wal().unwrap();
+    let count = |db: &Connection| {
+        db.query_row(
+            "SELECT count(*) FROM settings WHERE scope='pool-test'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    authority
+        .callback_store(|writer| {
+            let db = writer.connection();
+            db.execute_batch(
+                "BEGIN IMMEDIATE; INSERT INTO settings VALUES('pool-test','k','{}',1,'1')",
+            )
+            .unwrap();
+            let a = read_store(p).unwrap();
+            let other = std::thread::scope(|scope| {
+                let b = scope.spawn(|| count(authority.read_snapshot().unwrap().connection()));
+                assert_eq!(count(&a), 0);
+                b.join().unwrap()
+            });
+            assert_eq!(other, 0);
+            db.execute_batch("COMMIT").unwrap();
+            assert_eq!(count(&a), 0);
+            drop(a);
+            assert_eq!(count(&read_store(p).unwrap()), 1);
+            db.execute_batch("BEGIN IMMEDIATE; DELETE FROM settings WHERE scope='pool-test'")
+                .unwrap();
+        })
+        .unwrap();
+    authority
+        .callback_store(|writer| {
+            assert!(writer.connection().is_autocommit());
+            assert_eq!(count(writer.connection()), 1);
+        })
+        .unwrap();
+    let stats = authority.pool_stats().unwrap();
+    assert_eq!((stats.reader_opens, stats.writer_opens), (2, 1));
+    assert!(stats.reuses >= 2);
+}
+
+#[test]
+fn pinned_reader_does_not_block_authority_commit() {
+    let f = super::tests::Fixture::new();
+    f.own();
+    let p = &f.policy;
+    let authority =
+        ScopedAuthority::new(p.db.clone(), p.gate.clone(), p.generation.clone()).unwrap();
+    authority.enable_wal().unwrap();
+    let reader = read_store(p).unwrap();
+    authority
+        .callback_store(|mut writer| {
+            writer
+                .connection()
+                .busy_timeout(std::time::Duration::ZERO)
+                .unwrap();
+            writer
+                .put_setting_once("completion-outbox-v1", "concurrent_commit", "{}", "1")
+                .unwrap();
+        })
+        .unwrap();
+    let visible = |db: &Connection| {
+        db.query_row(
+            "SELECT count(*) FROM settings WHERE setting_key='concurrent_commit'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(visible(&reader), 0);
+    assert_eq!(visible(&read_store(p).unwrap()), 1);
+}
+
+pub(in super::super) fn read_store(
+    policy: &OwnerPolicy,
+) -> ReadResult<herder::store::authority::Lease> {
     checked_store(
         policy,
         || {
-            let db = Connection::open_with_flags(&policy.db, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(|_| "scope_unavailable")?;
+            let db = Writer::open_read_only(&policy.db)
+                .map_err(|_| "scope_unavailable")?
+                .into_lease();
             db.execute_batch("BEGIN").map_err(|_| "scope_unavailable")?;
             Ok(db)
         },
