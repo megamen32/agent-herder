@@ -152,7 +152,9 @@ impl WaitAutomationApplication {
         let Some(watchdog) = &self.watchdog else {
             return false;
         };
-        if !crate::adapters::ahap_dispatch::manifest::caps(harness).single_turn {
+        if !crate::adapters::ahap_dispatch::manifest::caps(harness).single_turn
+            || !watchdog.targets.covers(session)
+        {
             return false;
         }
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
