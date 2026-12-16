@@ -42,6 +42,8 @@ use herder::{
 use herder::{application::scoped_stop::attribution::{AttributionRecord, Scope, scope_address, selected}, mcp::catalog::DeliveryPeer};
 #[path = "owner_children.rs"]
 mod owner_children;
+#[path = "chatgpt_status.rs"]
+mod chatgpt_status;
 use owner_children::attribution_rows;
 use rmcp::model::CallToolResult;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -119,6 +121,7 @@ pub async fn call(
         },
     );
     if matches!(request,catalog::Request::Export(catalog::Export::Export{options,..}) if options.observation_only)
+        && !super::owner_enroll::profiles::profile(&policy.harness).cached_status
         && let Some(r) = result.as_mut()
         && r.is_error != Some(true)
         && let Some(mut value) = r.structured_content.take()
@@ -541,6 +544,11 @@ pub(super) fn handle<E: Into<ReadFailure>>(
             if *format == ExportFormat::Common {
                 // A raw native blob is not a normalized, provenance-bearing transcript.
                 return Err("unsupported_format");
+            }
+            if options.observation_only && super::owner_enroll::profiles::profile(&policy.harness).cached_status {
+                let id = &address.native_session_id;
+                let read = native("watchdogObserve", json!({"id":id})).map_err(Into::into);
+                return Ok(chatgpt_status::snapshot(&instance.instance_id, id, read));
             }
             let revision = observation_revision(identity, policy, &canonical).ok();
             let mut raw = native("getRawTranscript", json!({"id":address.native_session_id}))

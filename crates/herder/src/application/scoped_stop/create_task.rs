@@ -13,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::Read;
+mod confirmation;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -537,6 +538,7 @@ impl ScopedAuthority {
                 ("create_queue_interrupted", "none")
             };
             let body = result(json!({"code":code,"effect":effect}), true)?;
+            let body = confirmation::present(body, &record.instance.instance_id)?;
             return Ok(Some(GetTaskResult::new(DetailedTask::new(
                 Task::new(id, TaskStatus::Completed, created, updated),
                 TaskPayload::Completed {
@@ -633,6 +635,7 @@ impl ScopedAuthority {
                     )?;
                 }
             }
+            visible = confirmation::present(visible, &record.instance.instance_id)?;
             if let Some(callback) = callback {
                 visible["structuredContent"]["callback"] = callback;
             }
