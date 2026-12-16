@@ -48,6 +48,7 @@ export type V1NoticePlaceServerOptions = {
   /** Read-only compatibility adapter supplied by the session-read owner. */
   sessionRead?: NoticePlaceSessionReadPort;
   nativeSessionRead?: V1NativeSessionReadPort;
+  executionRead?: {read(input:{sessionRef:string;nativeSessionId:string;nativeInputMessageId:string}):Promise<Record<string,unknown>>};
   /** Exact scoped identity lookup; required for all consumer-facing session IDs. */
   identity: NoticePlaceSessionIdentityPort;
   /** Authenticated Rust facade tool port used only for exact-session resume. */
@@ -242,13 +243,19 @@ export function createV1NoticePlaceServer(options: V1NoticePlaceServerOptions): 
         const coreRef = owning?.sessionId;
         let nativeId: string | null = null;
         if (coreRef) { try { nativeId = await options.identity.toNativeId(coreRef); } catch { nativeId = null; } }
+        const accepted=attempts.filter(attempt=>attempt.outcome==='accepted');
+        let execution:Record<string,unknown>={execution_state:'unknown' satisfies NoticePlaceExecutionState};
+        const exact=accepted.length===1?accepted[0]:undefined;
+        if(noticeplaceAdmissionState(attempts)==='admitted'&&exact?.sessionId&&exact.sessionId===coreRef&&nativeId&&exact.result?.nativeInputMessageId&&options.executionRead){
+          try{execution=await options.executionRead.read({sessionRef:exact.sessionId,nativeSessionId:nativeId,nativeInputMessageId:exact.result.nativeInputMessageId});}catch{/* Unknown is not evidence of failure. */}
+        }
         return send(response,200,{
           schema_version:1,
           canonical_project_key:canonicalProjectKey,
           operation_id:operationId,
           admission_state:noticeplaceAdmissionState(attempts),
           ...(nativeId && owning ? {session:{harness:owning.harness,id:nativeId,core_session_ref:coreRef}} : coreRef ? {core_session_ref:coreRef} : {}),
-          execution_state:'unknown' satisfies NoticePlaceExecutionState,
+          ...execution,
           source:'durable-attempt-log',
           evidence:attempts.map((attempt) => ({harness:attempt.harness,outcome:attempt.outcome,inputId:attempt.inputId,at:attempt.at,
             ...(attempt.atCompleted?{atCompleted:attempt.atCompleted}:{}),...(attempt.result?.delivery?{delivery:attempt.result.delivery}:{}),

@@ -5,6 +5,33 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { createNoticePlaceRuntime, createNoticePlaceSessionIdentity, loadNoticePlaceSecretReferences, createNoticePlaceCompletionRegistrar, createNoticePlaceRustAutopilotPort, createNoticePlaceSessionReadAdapter, noticePlaceSnapshot } from '../src/automation/v1-noticeplace-runtime.js';
 import { composeNoticePlaceOwnerRead, noticePlaceOwnerNodeStatus } from '../src/automation/v1-noticeplace-owner-state.js';
+import { classifyNoticePlaceExecution } from '../src/automation/v1-noticeplace-runtime.js';
+
+describe('exact operation execution evidence', () => {
+  const user={id:'u1',role:'user',text:'request'};
+  const assistant={id:'a1',role:'assistant',parent_id:'u1',created:1,completed:2,partial:false,phase:'stop',text:'done'};
+  const snapshot=(messages:unknown[],status='idle',complete=true)=>({sessionRef:'s1',nativeSessionId:'n1',revision:'rev',status,messages,complete});
+  it('classifies only the exact linked terminal assistant, even with later operations',()=>{
+    const history=[user,assistant,{id:'u2',role:'user'},{id:'a2',role:'assistant',parent_id:'u2',created:3,completed:4,phase:'stop',text:'other'}];
+    expect(classifyNoticePlaceExecution(snapshot(history),'u1')).toMatchObject({execution_state:'succeeded',result:{text:'done'},execution_evidence:{user_message_id:'u1',assistant_message_id:'a1',revision:'rev'}});
+    const failed=classifyNoticePlaceExecution(snapshot([user,{...assistant,terminal_failure:{cause:'provider',httpStatus:503,secret:'never'}}]),'u1');
+    expect(failed).toMatchObject({execution_state:'failed',error:{cause:'provider',httpStatus:503}});
+    expect(JSON.stringify(failed)).not.toContain('never');
+  });
+  it('requires exact nonterminal evidence and authoritative running status',()=>{
+    const ongoing={...assistant,completed:null,phase:'tool-calls'};
+    expect(classifyNoticePlaceExecution(snapshot([user,ongoing],'running'),'u1')).toMatchObject({execution_state:'running'});
+    expect(classifyNoticePlaceExecution(snapshot([user,ongoing]),'u1')).toMatchObject({execution_state:'unknown'});
+  });
+  it.each([
+    [[], 'u1', true], [[user,assistant], '', true], [[user,assistant], 'u1', false],
+    [[user,{...assistant,parent_id:'wrong'}], 'u1', true], [[user,assistant,assistant], 'u1', true],
+    [[user,user,assistant], 'u1', true], [[user,{...assistant,phase:'tool-calls'}], 'u1', true],
+    [[user,{...assistant,completed:null}], 'u1', true], [[user,{...assistant,completed:0}], 'u1', true],
+  ])('does not infer from incomplete, missing, ambiguous or conflicting evidence', (history,receipt,complete)=>{
+    expect(classifyNoticePlaceExecution(snapshot(history as unknown[],'idle',complete as boolean),receipt as string)).toMatchObject({execution_state:'unknown'});
+  });
+});
 
 const row = {
   session_ref: 'opaque-rust-ref', address: { native_session_id: 'native-session' },
@@ -28,6 +55,19 @@ describe('NoticePlace runtime Rust snapshot contract', () => {
   it('fails closed when the authoritative HumanStop row is absent or malformed', () => {
     expect(() => noticePlaceSnapshot({ ...row, human_stop: undefined }, messages)).toThrow('rust_authoritative_snapshot_contract_unavailable');
     expect(() => noticePlaceSnapshot({ ...row, human_stop: { held: 'false' } }, messages)).toThrow('rust_authoritative_snapshot_contract_unavailable');
+  });
+
+  it('uses the exact read-only Rust history and rejects incomplete pages',async()=>{
+    const calls:Array<{tool:string;args:Record<string,unknown>}>=[];
+    const port={async call(tool:string,args:Record<string,unknown>){calls.push({tool,args});
+      if(tool==='session_list')return {sessions:[row]};
+      return {session_ref:'opaque-rust-ref',page:{messages:[{id:'u1',role:'user'},{id:'a1',role:'assistant',parent_id:'u1',created:1,completed:2,partial:false,phase:'stop',text:'done'}],complete:true,next_cursor:null}};
+    }};
+    const rust=createNoticePlaceRustAutopilotPort(port,'opencode-noticeplace-local','queue');
+    const snapshot=await rust.snapshot('opaque-rust-ref',true);
+    expect(classifyNoticePlaceExecution(snapshot,'u1')).toMatchObject({execution_state:'succeeded'});
+    expect(calls).toContainEqual({tool:'session_messages',args:{session_ref:'opaque-rust-ref',cursor:'message-read-only-v1'}});
+    expect(classifyNoticePlaceExecution({...snapshot,complete:false},'u1')).toMatchObject({execution_state:'unknown'});
   });
 
   it('keeps a running session with no assistant turn armable without inventing a turn ID', () => {

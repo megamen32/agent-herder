@@ -67,7 +67,7 @@ function rustHumanStop(value: Record<string,unknown>): boolean {
   const code = value.code ?? prompt?.code;
   return code === 'human_stop' || code === 'human_stop_active';
 }
-type CreatePromptReceipt = {sessionRef?:string; state:'admitted'|'human_stop'|'not_sent'|'unknown'};
+type CreatePromptReceipt = {sessionRef?:string; nativeInputMessageId?:string; state:'admitted'|'human_stop'|'not_sent'|'unknown'};
 function createPromptReceipt(task: RustTaskRead): CreatePromptReceipt {
   if (task.kind !== 'completed') return {state:'unknown'};
   const {data,isError} = task;
@@ -81,18 +81,18 @@ function createPromptReceipt(task: RustTaskRead): CreatePromptReceipt {
   if (create.effect === 'none' && prompt.effect === 'none') return {state:'not_sent'};
   if (create.effect !== 'confirmed' || !sessionRef) return {state:'unknown'};
   if (prompt.effect === 'none') return {state:'not_sent',sessionRef};
-  if (isError !== true && prompt.outcome === 'confirmed') return {state:'admitted',sessionRef};
+  if (isError !== true && prompt.outcome === 'confirmed') return {state:'admitted',sessionRef,...(typeof prompt.native_receipt_id==='string'&&prompt.native_receipt_id?{nativeInputMessageId:prompt.native_receipt_id}:{})};
   // In particular create.confirmed + prompt.UNKNOWN retains sessionRef.
   return {state:'unknown',sessionRef};
 }
-type DeliverReceipt = {state:'admitted'|'human_stop'|'not_sent'|'unknown'};
+type DeliverReceipt = {state:'admitted'|'human_stop'|'not_sent'|'unknown';nativeInputMessageId?:string};
 function deliverReceipt(task: RustTaskRead): DeliverReceipt {
   if (task.kind !== 'completed') return {state:'unknown'};
   const {data,isError} = task;
   if (rustHumanStop(data)) return {state:'human_stop'};
   if (data.effect === 'none' && (data.code === 'adapter_refused' || data.code === 'human_stop' || data.code === 'human_stop_active')) return {state:'not_sent'};
   if (isError !== true && data.outcome === 'confirmed' && typeof data.native_receipt_id === 'string' && data.native_receipt_id)
-    return {state:'admitted'};
+    return {state:'admitted',nativeInputMessageId:data.native_receipt_id};
   return {state:'unknown'};
 }
 
@@ -161,7 +161,7 @@ export function createNoticePlaceRustRunner(options: {
         if (receipt.state === 'human_stop') return {ok:false,created:false,harness:request.harness,name:'noticeplace-incident',cwd:request.cwd,sessionId:existingSessionId,inputId:request.inputId,delivery:'not_attempted',nonRetryable:true,error:HUMAN_STOP_MESSAGE};
         if (receipt.state === 'unknown') return {ok:false,created:false,harness:request.harness,name:'noticeplace-incident',cwd:request.cwd,sessionId:existingSessionId,inputId:request.inputId,delivery:'admission_unknown',admissionUnknown:true,pending:true,nonRetryable:true,error:'Rust delivery receipt remains unknown; replay is prohibited.'};
         if (receipt.state === 'not_sent') return {ok:false,created:false,harness:request.harness,name:'noticeplace-incident',cwd:request.cwd,sessionId:existingSessionId,inputId:request.inputId,delivery:'not_attempted',nonRetryable:true,error:'Rust refused delivery before native admission.'};
-        return {ok:true,created:false,harness:request.harness,name:'noticeplace-incident',cwd:request.cwd,sessionId:existingSessionId,inputId:request.inputId,delivery:'accepted',model:request.model};
+        return {ok:true,created:false,harness:request.harness,name:'noticeplace-incident',cwd:request.cwd,sessionId:existingSessionId,inputId:request.inputId,nativeInputMessageId:receipt.nativeInputMessageId,delivery:'accepted',model:request.model};
       }
         const raw = await port.call('session_create', {instance_ref:instance.instanceRef,prompt:request.message,request_key:request.inputId}, request.inputId);
       const task = taskRef(raw);
@@ -171,7 +171,7 @@ export function createNoticePlaceRustRunner(options: {
       if (receipt.state === 'human_stop') return {ok:false,created:Boolean(sessionId),harness:request.harness,name:'noticeplace-incident',cwd:request.cwd,...(sessionId?{sessionId}:{}),inputId:request.inputId,delivery:'not_attempted',nonRetryable:true,error:HUMAN_STOP_MESSAGE};
       if (receipt.state === 'unknown') return {ok:false,created:Boolean(sessionId),harness:request.harness,name:'noticeplace-incident',cwd:request.cwd,...(sessionId?{sessionId}:{}),inputId:request.inputId,delivery:'admission_unknown',admissionUnknown:true,pending:true,nonRetryable:true,error:'Rust create/prompt receipt is incomplete; replay is prohibited.'};
       if (receipt.state === 'not_sent') return {ok:false,created:Boolean(sessionId),harness:request.harness,name:'noticeplace-incident',cwd:request.cwd,...(sessionId?{sessionId}:{}),inputId:request.inputId,delivery:'not_attempted',nonRetryable:true,error:'Rust confirmed that create or initial delivery had no effect.'};
-      return {ok:true,created:true,harness:request.harness,name:'noticeplace-incident',cwd:request.cwd,sessionId,inputId:request.inputId,delivery:'accepted',model:request.model};
+      return {ok:true,created:true,harness:request.harness,name:'noticeplace-incident',cwd:request.cwd,sessionId,inputId:request.inputId,nativeInputMessageId:receipt.nativeInputMessageId,delivery:'accepted',model:request.model};
     } catch {
       // A transport failure after a mutation is UNKNOWN; never replay with a new key.
       return {ok:false,created:Boolean(existingSessionId),harness:request.harness,name:'noticeplace-incident',cwd:request.cwd,...(existingSessionId?{sessionId:existingSessionId}:{}),inputId:request.inputId,delivery:'admission_unknown',admissionUnknown:true,nonRetryable:true,error:'Rust MCP result unavailable; operation remains UNKNOWN and will not be replayed.'};
