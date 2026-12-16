@@ -235,12 +235,26 @@ async fn run(case: Case) {
     tick().tick(&identity()).await;
     let continuations = match case {
         Case::Continue | Case::Stalled | Case::Limit | Case::LostAck | Case::Progress => 1,
+        Case::CloudParent => 1,
         _ => 0,
     };
     assert_eq!(sent().len(), continuations, "{case:?}");
     if continuations == 1 {
         assert_eq!(sent()[0].1, "продолжай");
         assert!(sent()[0].0.starts_with("auto-continue:"), "{}", sent()[0].0);
+    }
+    let readiness = || -> Vec<(String, String)> {
+        let c = Connection::open(&o.store.db).unwrap();
+        c.prepare("SELECT setting_key, json_extract(value_json,'$.plan') FROM settings WHERE scope LIKE '%stall-readiness%'")
+            .unwrap()
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    if continuations == 1 && case != Case::LostAck && case != Case::GivesUp {
+        // An interim turn records no readiness: the run is going on.
+        assert!(readiness().is_empty(), "{case:?}");
     }
     let questions = match case {
         Case::Question => 1,
@@ -249,6 +263,9 @@ async fn run(case: Case) {
     assert_eq!(requests().len(), questions, "{case:?}");
     if case == Case::Question {
         assert!(requests()[0].contains("Какой вариант: A или B?"), "{}", requests()[0]);
+        let rows = readiness();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].1, "ask");
     }
     match case {
         // The next turn runs, then finishes with a completion report.
@@ -262,6 +279,9 @@ async fn run(case: Case) {
             due();
             tick().tick(&identity()).await;
             assert_eq!(sent().len(), 1, "nothing follows a completion report");
+            let rows = readiness();
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].1, "stop");
         }
         // The same answer after every «продолжай» is no progress: three, then a person decides.
         Case::Stalled => {
@@ -294,6 +314,9 @@ async fn run(case: Case) {
             assert_eq!(sent().len(), 2);
             assert_eq!(requests().len(), 1);
             assert!(requests()[0].contains("шаг три"), "{}", requests()[0]);
+            let rows = readiness();
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].1, "ask");
         }
         // The same key is sent again, and the history resumes once it is delivered.
         Case::Retry => {
@@ -400,6 +423,16 @@ async fn run(case: Case) {
             tick().tick(&identity()).await;
             assert_eq!(sent().len(), 1);
         }
+        // A claude.ai parent gets its run continued and one readiness record.
+        Case::CloudParent => {
+            answer("ГОТОВО: ✅ всё сделано");
+            due();
+            tick().tick(&identity()).await;
+            assert_eq!(sent().len(), 1, "a completion report continues nothing");
+            let rows = readiness();
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].1, "stop");
+        }
         _ => {}
     }
     assert_eq!(
@@ -418,6 +451,11 @@ async fn auto_continue_sends_continue_until_the_turn_reports_completion() {
 }
 
 #[tokio::test]
+async fn auto_continue_continues_a_claude_ai_parents_run() {
+    run(Case::CloudParent).await;
+}
+
+#[tokio::test]
 async fn auto_continue_asks_a_person_at_the_limit_or_on_a_question() {
     run(Case::Limit).await;
     run(Case::Question).await;
@@ -432,7 +470,6 @@ async fn auto_continue_stays_out_without_notify_parent_or_when_stopped() {
     run(Case::Retry).await;
     run(Case::OffAfterRefusal).await;
     run(Case::LostAck).await;
-    run(Case::CloudParent).await;
 }
 
 #[tokio::test]

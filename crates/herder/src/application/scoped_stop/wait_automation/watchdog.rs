@@ -140,6 +140,26 @@ impl WaitAutomationApplication {
         }
         self
     }
+    /// Whether the stall watchdog continues finished turns of this session on
+    /// its own. The callback scan keeps such interim turns quiet: the parent
+    /// hears one readiness callback per run instead of one per turn.
+    pub fn auto_continues_session(
+        &self,
+        harness: &str,
+        db: &std::path::Path,
+        session: &str,
+    ) -> bool {
+        let Some(watchdog) = &self.watchdog else {
+            return false;
+        };
+        if !crate::adapters::ahap_dispatch::manifest::caps(harness).single_turn {
+            return false;
+        }
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()
+            .and_then(|connection| watchdog.enabled(harness, &connection, session).ok())
+            .unwrap_or(false)
+    }
     // Same registered corpus as session_list. Browser listSessions is capped and
     // reports unknown for bound drafts; get activity from the mounted cache below.
     fn registered_candidates(
