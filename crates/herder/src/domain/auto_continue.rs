@@ -1,4 +1,4 @@
-//! Pure policy for continuing a finished ChatGPT turn that did not report
+//! Pure policy for continuing a finished turn that did not report
 //! completion. Callers fence human stop, outstanding questions and the
 //! delivery again at effect time.
 use super::stall_watchdog::Status;
@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 
 /// The message that asks for the next step.
 pub const PROMPT: &str = "продолжай";
+pub const KEY: &str = "auto-continue:";
 pub const DEFAULT_MAX_CONTINUES: u32 = 20;
 /// Answers in a row that repeat the previous one before a person decides.
 pub const MAX_STALLED: u32 = 3;
@@ -200,6 +201,20 @@ pub fn fresh_input(known: bool, watched: bool, newer: bool) -> bool {
     known || watched && newer
 }
 
+#[test]
+fn watchdog_first_tick_distinguishes_fast_turn_from_preexisting_idle() {
+    assert!(fresh_since(false, 0, 11, Some(10)));
+    assert!(!fresh_since(false, 0, 10, Some(10)));
+    assert!(!fresh_since(false, 0, 11, None));
+    assert!(fresh_since(true, 10, 10, None));
+    assert!(!fresh_since(false, 12, 11, Some(10)));
+}
+
+pub fn fresh_since(known: bool, last: i64, current: i64, initial: Option<i64>) -> bool {
+    let baseline = if last > 0 { Some(last) } else { initial };
+    fresh_input(known, baseline.is_some(), baseline.is_some_and(|order| current > order))
+}
+
 /// Seconds until the next check: soon while a turn may still finish or a
 /// continuation is in flight, later once the session settled.
 pub fn delay(enabled: bool, active: bool, interval: u64) -> u64 {
@@ -268,7 +283,7 @@ pub fn pending(ours: bool, displaced: bool, delivery: Option<&str>, receipt: boo
 /// progress this many checks is brought to a person. It is never resent.
 pub const MAX_HANDOFF_CHECKS: u32 = 12;
 pub const NOT_CONFIRMED: &str =
-    "Доставка «продолжай» в ChatGPT не подтверждена. Проверьте чат перед повтором: как продолжить работу?";
+    "Доставка «продолжай» не подтверждена. Проверьте чат перед повтором: как продолжить работу?";
 
 pub fn waited_out(waits: u32) -> bool {
     waits >= MAX_HANDOFF_CHECKS
@@ -279,7 +294,7 @@ pub fn waited_out(waits: u32) -> bool {
 /// `attempts` counts every send of the pending continuation, the first one too.
 pub const MAX_DELIVERY_ATTEMPTS: u32 = 8;
 pub const NOT_DELIVERED: &str =
-    "«Продолжай» не доставлено в ChatGPT после восьми попыток. Как продолжить работу?";
+    "«Продолжай» не доставлено после восьми попыток. Как продолжить работу?";
 
 pub fn gave_up(attempts: u32, interval: u64) -> bool {
     retry_due(true, 0, interval, attempts) >= interval
@@ -298,9 +313,9 @@ pub fn attempt_delay(attempts: u32, interval: u64) -> u64 {
 /// The store accepts 4096 bytes per question; keep whole characters.
 pub fn question(reason: Ask, answer: &str) -> String {
     let head = match reason {
-        Ask::Question => "ChatGPT ждёт ответа на вопрос.",
-        Ask::Stalled => "ChatGPT три хода подряд не продвигается после «продолжай».",
-        Ask::Exhausted => "ChatGPT не сообщил о готовности после предела автопродолжений.",
+        Ask::Question => "Агент ждёт ответа на вопрос.",
+        Ask::Stalled => "Агент три хода подряд не продвигается после «продолжай».",
+        Ask::Exhausted => "Агент не сообщил о готовности после предела автопродолжений.",
     };
     let mut end = answer.len().min(3000);
     while !answer.is_char_boundary(end) {

@@ -40,6 +40,7 @@ pub mod adapters {
         pub mod create;
         pub mod read;
         mod recovery_quota;
+        pub mod watchdog;
     }
     pub mod chatgpt;
     pub mod deepseek;

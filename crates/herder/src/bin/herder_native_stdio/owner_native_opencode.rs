@@ -70,6 +70,7 @@ use std::{
 
 #[derive(Clone)]
 struct NativeControl {
+    automation: bool,
     create: OpenCodeCreateControl,
     control: OpenCodeSessionControl,
 }
@@ -110,7 +111,7 @@ impl BoundedNativeHandoff for NativeControl {
     ) -> Result<Admission, herder::domain::adapter::SubmitError> {
         // Scoped delivery invokes this synchronous handoff inside its snapshot runtime.
         // The gate has already checked the durable wait or canonical key binding.
-        if key.0.starts_with(WAIT_WAKE_PREFIX) || DeliveryKeyRegistry::applies(&key.0) {
+        if key.0.starts_with(WAIT_WAKE_PREFIX) || (self.automation && key.0.starts_with(herder::domain::auto_continue::KEY)) || DeliveryKeyRegistry::applies(&key.0) {
             return thread_block_on(
                 self.control
                     .submit_automatic_continuation(plan, message, key),
@@ -417,7 +418,7 @@ impl NativeSessionReader for NativeReader {
         key: &RequestKey,
     ) -> Result<Option<NativeReceipt>, ReadError> {
         if !key.0.starts_with("opencode-recovery:")
-            && !key.0.starts_with(WAIT_WAKE_PREFIX)
+            && !key.0.starts_with(WAIT_WAKE_PREFIX) && !key.0.starts_with(herder::domain::auto_continue::KEY)
             && !DeliveryKeyRegistry::applies(&key.0)
         {
             return Ok(None);
@@ -1428,6 +1429,7 @@ pub async fn build(
     let connection = OpenCodeConnection::open(instance.clone(), &profile, auth).await?;
     let automatic_continuation = connection.api().has_synthetic_queue;
     let control = Arc::new(NativeControl {
+        automation: false,
         create: OpenCodeCreateControl::new(connection.clone()),
         control: OpenCodeSessionControl::new(connection.clone()),
     });
@@ -1473,23 +1475,18 @@ pub async fn build(
         &authority,
         &identity,
     )?;
-    let mut deliver = ScopedDeliverApplication::new(
-        authority.clone(),
-        instance.clone(),
-        grants.clone(),
-        reader.clone(),
-        control.clone(),
-        "9999-12-31T23:59:59Z".into(),
-    )
-    .map_err(|_| "invalid OpenCode delivery policy")?
-    .with_delivery_mode(SendMode::Queue)
-    .map_err(|_| "invalid OpenCode delivery mode")?
-    .with_policy(policy.clone())
-    .with_automatic_continuation(automatic_continuation && config.is_some());
-    if let Some(config) = config {
-        deliver = deliver.with_delivery_keys(Arc::new(DeliveryKeyRegistry::new(config.resources)?));
-    }
-    let deliver = Arc::new(deliver);
+    let keys = config.map(|c| DeliveryKeyRegistry::new(c.resources)).transpose()?.map(Arc::new);
+    let delivery = |port| -> Result<_, &'static str> {
+        let app = ScopedDeliverApplication::new(authority.clone(), instance.clone(), grants.clone(),
+            reader.clone(), port, "9999-12-31T23:59:59Z".into())
+            .map_err(|_| "invalid OpenCode delivery policy")?
+            .with_delivery_mode(SendMode::Queue).map_err(|_| "invalid OpenCode delivery mode")?
+            .with_policy(policy.clone())
+            .with_automatic_continuation(automatic_continuation && keys.is_some());
+        Ok(Arc::new(match &keys { Some(k) => app.with_delivery_keys(k.clone()), None => app }))
+    };
+    let deliver = delivery(control.clone())?;
+    let automatic = delivery(Arc::new(NativeControl { automation: true, ..(*control).clone() }))?;
     let create = Arc::new(
         ScopedCreateApplication::new(
             authority.clone(),
@@ -1527,12 +1524,12 @@ pub async fn build(
         WaitAutomationApplication::new(
             source.clone(),
             registry,
-            deliver.clone(),
+            automatic,
             catalog::DeliveryMode::Queue,
             reconciler.clone(),
             policy.clone(),
         )
-        .with_workflow_jobs(Some(workflow_jobs.clone()))
+        .with_workflow_jobs(Some(workflow_jobs.clone())).with_owner_watchdog(Arc::new(control.control.clone()))
         .with_automatic_continuation(automatic_continuation)
         .with_recovery_handoff(handoff, control.clone()),
     );

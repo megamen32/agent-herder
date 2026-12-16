@@ -10,7 +10,7 @@ use crate::application::{
         mcp_stop::{BrowserInputInterrupt, latest_input},
     },
 };
-use crate::domain::auto_continue::{delay, fresh_input, retry_due};
+use crate::domain::auto_continue::{delay, fresh_since, retry_due};
 use crate::domain::stall_watchdog::{Action, Config, History, Snapshot, Status, Strategy, decide};
 
 mod handoff;
@@ -20,6 +20,7 @@ use advance::advance;
 use auto_continue::Turn;
 use targets::{Sample, Selection, Target, Targets, batch, parse_targets, select};
 pub(super) struct Watchdog {
+    initial_order: Option<i64>,
     control: Arc<dyn BrowserInputInterrupt>,
     targets: Targets,
     cursors: std::sync::Mutex<[String; 2]>,
@@ -64,7 +65,7 @@ fn ask(questions: &Store, human: &Scope, key: &str, question: &str) -> Result<()
         },
     )?;
     eprintln!(
-        "ChatGPT stall watchdog: human_request_get session_ref={} request_id={}",
+        "stall watchdog: human_request_get session_ref={} request_id={}",
         human.session_ref, record.request_id
     );
     Ok(())
@@ -98,6 +99,14 @@ impl AutomationTick for WaitAutomationApplication {
 }
 
 impl WaitAutomationApplication {
+    pub fn with_owner_watchdog(self, control: Arc<dyn BrowserInputInterrupt>) -> Self {
+        let targets = std::env::var("AGENT_HERDER_STALL_WATCHDOG").ok();
+        let prefix = format!("AGENT_HERDER_{}_AUTO_CONTINUE", self.source.harness().to_ascii_uppercase());
+        self.with_stall_watchdog(control, targets.as_deref()).with_auto_continue(
+            std::env::var(&prefix).ok().as_deref(),
+            std::env::var(format!("{prefix}_LIMIT")).ok().as_deref(),
+        )
+    }
     pub fn with_stall_watchdog(
         mut self,
         control: Arc<dyn BrowserInputInterrupt>,
@@ -106,6 +115,7 @@ impl WaitAutomationApplication {
         // A GenUI handoff is watched even when the stall watchdog itself is off.
         if crate::adapters::ahap_dispatch::manifest::caps(self.source.harness()).gen_ui_handoff {
             self.watchdog = Some(Watchdog {
+                initial_order: None,
                 control: control.clone(),
                 targets: Targets::Explicit(Vec::new()),
                 cursors: Default::default(),
@@ -115,12 +125,13 @@ impl WaitAutomationApplication {
                 auto: Default::default(),
             });
         }
-        if crate::adapters::ahap_dispatch::manifest::caps(self.source.harness()).single_turn
+        let caps = crate::adapters::ahap_dispatch::manifest::caps(self.source.harness());
+        if (caps.single_turn || caps.idle_continuation)
             && let Some(raw) = raw
         {
             if !control.watchdog_supported() {
                 eprintln!(
-                    "ChatGPT stall watchdog disabled: transport needs watchdogObserve and cancelTurn"
+                    "stall watchdog disabled: transport lacks required observation or delivery support"
                 );
                 return self;
             }
@@ -128,7 +139,16 @@ impl WaitAutomationApplication {
                 eprintln!("Invalid AGENT_HERDER_STALL_WATCHDOG targets");
                 return self;
             };
+            // Fast turns can finish between ticks. Never wake old resting inputs on startup.
+            let initial_order = if caps.idle_continuation {
+                self.authority.read_snapshot().ok().and_then(|writer| writer.connection()
+                    .query_row("SELECT coalesce(max(rowid),0) FROM intents", [], |r| r.get(0)).ok())
+            } else { None };
+            if caps.idle_continuation && initial_order.is_none() {
+                eprintln!("stall watchdog: initial input order unavailable; watching observed turns only");
+            }
             self.watchdog = Some(Watchdog {
+                initial_order,
                 control,
                 targets,
                 cursors: Default::default(),
@@ -162,7 +182,8 @@ impl WaitAutomationApplication {
         let Some(watchdog) = &self.watchdog else {
             return false;
         };
-        if !crate::adapters::ahap_dispatch::manifest::caps(harness).single_turn
+        let caps = crate::adapters::ahap_dispatch::manifest::caps(harness);
+        if !(caps.single_turn || caps.idle_continuation)
             || !watchdog.targets.covers(session)
         {
             return false;
@@ -265,7 +286,7 @@ impl WaitAutomationApplication {
             }
         };
         // A row saved while the session was blocked names no input yet.
-        let (watched, order) = (s.auto.order > 0, s.auto.order);
+        let order = s.auto.order;
         if now < s.due {
             return Ok(());
         }
@@ -385,7 +406,8 @@ impl WaitAutomationApplication {
         {
             s = State::default();
         }
-        s.auto.fresh = fresh_input(s.auto.fresh, watched, input_order > order);
+        let baseline = w.initial_order.filter(|_| revision == 0);
+        s.auto.fresh = fresh_since(s.auto.fresh, order, input_order, baseline);
         s.auto.order = order.max(input_order);
         s.generation = generation;
         s.input = input.0.clone();
@@ -400,6 +422,8 @@ impl WaitAutomationApplication {
             input_key: &input.1,
             now,
         };
+        let idle_only = crate::adapters::ahap_dispatch::manifest::caps(self.source.harness()).idle_continuation;
+        if idle_only && !enabled { return Ok(()); }
         let control = w.control.clone();
         let observation = tokio::task::spawn_blocking(move || control.watchdog_observe(&address))
             .await
@@ -433,14 +457,18 @@ impl WaitAutomationApplication {
             {
                 return Ok(());
             }
-            match select(matches!(w.targets, Targets::Auto), sample, now, interval) {
+            let selection = select(matches!(w.targets, Targets::Auto), sample, now, interval);
+            match selection {
                 Selection::Skip => return Ok(()),
                 Selection::Defer(due) => {
+                    if idle_only && observation.is_none() && !s.interrupted_sample {
+                        eprintln!("stall watchdog: no verified terminal answer; retrying observation");
+                    }
                     s.interrupted_sample = true;
                     s.due = due;
                     return save(&writer, &s);
                 }
-                Selection::Inspect => {}
+                Selection::Inspect | Selection::Track(_) => {}
             }
             let observed_address = proof.owner.address();
             let binding = ReceiptBinding {
@@ -461,6 +489,9 @@ impl WaitAutomationApplication {
                     && v["input"].as_str() == expected.as_deref()
                     && matches!(v["status"].as_str(), Some("running" | "idle"))
             }) else {
+                if idle_only && s.failures == 0 {
+                    eprintln!("stall watchdog: latest input receipt not confirmed; retrying observation");
+                }
                 s.failures = (s.failures + 1).min(10);
                 s.due = retry_due(enabled, now, interval, s.failures);
                 s.interrupted_sample = true;
@@ -468,6 +499,10 @@ impl WaitAutomationApplication {
             };
             if value["status"] == "running" {
                 s.auto.fresh = true;
+                if let Selection::Track(due) = selection {
+                    s.due = due;
+                    return save(&writer, &s);
+                }
             }
             // A finished turn that did not report completion continues at once.
             // A retry goes only to the finished turn it was decided for, never to a newer one.
@@ -509,6 +544,8 @@ impl WaitAutomationApplication {
             // Resume only that exact handoff; never infer an ACK from idle alone.
             if let Some(key) = retry.or(continuation) {
                 key
+            } else if idle_only {
+                return Ok(());
             } else if value["status"] == "idle"
                 && let Some(key) = s.pending.as_ref()
                 && input.1 != *key

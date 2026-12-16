@@ -225,7 +225,7 @@ impl NativeSessionControl for OpenCodeSessionControl {
     }
 }
 
-fn valid_session_id(value: &str) -> bool {
+pub(super) fn valid_session_id(value: &str) -> bool {
     value.starts_with("ses")
         && value.len() <= 4096
         && value
@@ -233,7 +233,7 @@ fn valid_session_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
-fn valid_message_id(value: &str) -> bool {
+pub(super) fn valid_message_id(value: &str) -> bool {
     value.strip_prefix("msg_").is_some_and(|suffix| {
         !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
     })

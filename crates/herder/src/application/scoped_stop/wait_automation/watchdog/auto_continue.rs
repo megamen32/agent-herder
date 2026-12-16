@@ -7,7 +7,7 @@ use crate::domain::auto_continue::{
 };
 use crate::domain::stall_watchdog::Status;
 
-pub(super) const KEY: &str = "auto-continue:";
+pub(super) use policy::KEY;
 type Input = (String, String, String, Option<String>);
 
 #[derive(Clone, Copy)]
@@ -81,11 +81,12 @@ fn cloud_parent(c: &rusqlite::Connection, session: &str) -> Result<bool> {
 }
 
 impl Watchdog {
-    /// A single-turn adapter only, and by default only a session created with
+    /// Only a capable adapter, and by default only a session created with
     /// `on_complete=notify_parent` for a parent session.
     pub(super) fn enabled(&self, harness: &str, c: &rusqlite::Connection, session: &str) -> Result<bool> {
         use crate::adapters::ahap_dispatch::manifest;
-        if !manifest::caps(harness).single_turn {
+        let caps = manifest::caps(harness);
+        if !(caps.single_turn || caps.idle_continuation) {
             return Ok(false);
         }
         let raw: Option<String> = c
@@ -307,7 +308,7 @@ impl WaitAutomationApplication {
                 human,
                 key,
                 if automatic {
-                    "«Продолжай» не доставлено в ChatGPT. Как продолжить работу?"
+                    "«Продолжай» не доставлено. Как продолжить работу?"
                 } else {
                     "ChatGPT остановлен, но продолжение отклонено. Как продолжить работу?"
                 },

@@ -667,7 +667,7 @@ fn valid_native_id(v: &str) -> bool {
 }
 
 /// Only the verified native synthetic projection can confirm automatic input.
-fn is_opencode_synthetic_input(row: &Value, session: &str) -> bool {
+pub(crate) fn is_opencode_synthetic_input(row: &Value, session: &str) -> bool {
     if row.get("role").and_then(Value::as_str) != Some("system")
         || row.get("nativeInputType").and_then(Value::as_str) != Some("synthetic")
         || row.get("sessionId").and_then(Value::as_str) != Some(session)
