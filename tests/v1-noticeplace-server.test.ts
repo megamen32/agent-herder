@@ -3,7 +3,7 @@ import { createServer, type Server } from 'node:http';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AutomationLaunchPolicyStore } from '../src/automation-launch-policy.js';
-import { dispatchProjectLaunch, ProjectLaunchAttemptLog } from '../src/automation/project-launch-dispatch.js';
+import { attemptInputId, dispatchProjectLaunch, ProjectLaunchAttemptLog } from '../src/automation/project-launch-dispatch.js';
 import { createNoticePlaceIncidentRouter, createNoticePlaceRustRunner, type NoticePlaceRustToolPort } from '../src/automation/v1-noticeplace-rust.js';
 import { resumeNoticePlaceSession } from '../src/automation/v1-noticeplace-resume.js';
 import { NOTICEPLACE_V1_MODEL } from '../src/automation/v1-noticeplace-launch.js';
@@ -59,7 +59,7 @@ function fakeRust(): NoticePlaceRustToolPort & { calls: Array<{tool:string,args:
   }};
 }
 
-async function listen(): Promise<{server:Server;url:string}> {
+async function listen(nativeSessionRead?: {read(input:unknown):Promise<{status:number;body:Record<string,unknown>}>}): Promise<{server:Server;url:string}> {
   const rust=fakeRust();
   const policyStore=new AutomationLaunchPolicyStore(join(root,'policy.json'));
   await policyStore.replace(policy);
@@ -87,7 +87,8 @@ async function listen(): Promise<{server:Server;url:string}> {
       }
       throw new Error(`unexpected resume tool ${tool}`);
     }},
-    sessionRead:{async read(sessionRef,kind){sessionReadCalls.push({sessionRef,kind});return kind==='progress'?{session:{id:sessionRef},progress:{items:['legacy-progress-shape']}}:{session:{id:sessionRef},details:{messages:['legacy-details-shape']}};}}});
+    sessionRead:{async read(sessionRef,kind){sessionReadCalls.push({sessionRef,kind});return kind==='progress'?{session:{id:sessionRef},progress:{items:['legacy-progress-shape']}}:{session:{id:sessionRef},details:{messages:['legacy-details-shape']}};}},
+    ...(nativeSessionRead?{nativeSessionRead:nativeSessionRead as never}:{})});
   servers.push(server);
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
   const address=server.address(); if(!address||typeof address==='string')throw new Error('missing local test address');
@@ -343,5 +344,130 @@ describe('V1 NoticePlace HTTP → Rust MCP consumer',()=>{
     const result=await (await fetch(`${url}/api/automation/project-launch`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify(input)})).json();
     expect(result).toMatchObject({outcome:'human_hold',sessionId:nativeId,session_id:nativeId,core_session_ref:coreRef});
     expect(wireCalls.filter(call=>call.tool==='session_create')).toHaveLength(1);
+  });
+});
+
+describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project-launch)',()=>{
+  const lookupKey='/workspace/infra';
+  const get=(url:string,project='infra-service',operationId=input.operation_id)=>fetch(`${url}/api/automation/project-launch?project=${encodeURIComponent(project)}&operation_id=${encodeURIComponent(operationId)}`,{headers:{authorization:`Bearer ${token}`}});
+  const receipt=(delivery:string,extra:Record<string,unknown>):Record<string,unknown>=>({ok:extra.ok??true,created:true,harness:'opencode',name:'noticeplace-incident',cwd:'/workspace/infra',sessionId:coreRef,inputId:attemptInputId(input.operation_id,'opencode'),delivery,...extra});
+  /** Seed the durable attempt log exactly as dispatchProjectLaunch records attempts. */
+  async function seed(mode:'in_flight'|'accepted'|'unknown'|'succeeded'|'failed'|'rejected',operationId=input.operation_id):Promise<void>{
+    const log=new ProjectLaunchAttemptLog(join(root,'attempts.json'));
+    const inputId=attemptInputId(operationId,'opencode');
+    const reserved=await log.reserve(lookupKey,operationId,{harness:'opencode',inputId,reason:'lookup seed'});
+    if(mode==='in_flight')return;
+    const atCompleted=new Date().toISOString();
+    const base={harness:'opencode' as const,outcome:'accepted' as const,reason:'lookup seed completed',at:reserved.record.at,atCompleted,inputId,mode:'queue' as const,model:NOTICEPLACE_V1_MODEL};
+    const complete=(attempt:Record<string,unknown>)=>log.complete(lookupKey,operationId,inputId,attempt as never);
+    if(mode==='accepted')await complete({...base,sessionId:coreRef,delivery:'accepted',result:receipt('accepted',{})});
+    if(mode==='unknown')await complete({...base,outcome:'admission_unknown',sessionId:coreRef,delivery:'admission_unknown',error:'receipt remains unknown',result:receipt('admission_unknown',{ok:false,admissionUnknown:true,pending:true,nonRetryable:true,error:'receipt remains unknown'})});
+    if(mode==='succeeded')await complete({...base,sessionId:coreRef,delivery:'completed',result:receipt('completed',{turnId:'turn-1',native_receipt_id:'exec-receipt-1'})});
+    if(mode==='failed')await complete({...base,sessionId:coreRef,delivery:'accepted_failed',error:'native turn failed after admission',result:receipt('accepted_failed',{ok:false,error:'native turn failed after admission'})});
+    if(mode==='rejected')await complete({...base,outcome:'pre_admission_rejected',delivery:'not_attempted',error:'quota exhausted before admission',result:{ok:false,created:false,harness:'opencode',name:'noticeplace-incident',cwd:'/workspace/infra',inputId,delivery:'not_attempted',failureCode:'quota_exhausted',nonRetryable:true,error:'quota exhausted before admission'}});
+  }
+
+  it('requires the same Notice Place bearer and an exact project/operation query',async()=>{
+    const {url}=await listen();
+    const anonymous=await fetch(`${url}/api/automation/project-launch?project=infra-service&operation_id=${input.operation_id}`);
+    expect(anonymous.status).toBe(403);
+    const wrong=await fetch(`${url}/api/automation/project-launch?project=infra-service&operation_id=${input.operation_id}`,{headers:{authorization:'Bearer invalid'}});
+    expect(wrong.status).toBe(403);
+    const missingOperation=await fetch(`${url}/api/automation/project-launch?project=infra-service`,{headers:{authorization:`Bearer ${token}`}});
+    expect(missingOperation.status).toBe(400);
+    const missingProject=await fetch(`${url}/api/automation/project-launch?operation_id=${input.operation_id}`,{headers:{authorization:`Bearer ${token}`}});
+    expect(missingProject.status).toBe(400);
+    expect(wireCalls).toHaveLength(0);
+  });
+
+  it('returns 404 only for the authoritative absence of this exact key and operation',async()=>{
+    const {url}=await listen();
+    const absent=await get(url,'infra-service','op-never-recorded');
+    expect(absent.status).toBe(404);
+    expect(await absent.json()).toMatchObject({schema_version:1});
+    await seed('accepted');
+    const otherOperation=await get(url,'infra-service','op-other-recorded');
+    expect(otherOperation.status).toBe(404);
+    expect(wireCalls).toHaveLength(0);
+  });
+
+  it('resolves aliases through the same canonical key and never discloses another key',async()=>{
+    const {url}=await listen();
+    await seed('accepted');
+    for(const project of ['infra-service','/workspace/infra']){
+      const response=await get(url,project);
+      expect(response.status,project).toBe(200);
+      expect((await response.json()).canonical_project_key).toBe('/workspace/infra');
+    }
+    // A contained folder keeps its own durable key, and a foreign project has none:
+    // neither may disclose the record of '/workspace/infra'.
+    for(const project of ['/workspace/infra/sub','/workspace/other-project']){
+      const foreign=await get(url,project);
+      expect(foreign.status,project).toBe(404);
+      expect(await foreign.json()).toMatchObject({schema_version:1});
+    }
+  });
+
+  it('maps a durable in_flight reservation to admitting and the accepted receipt to admitted',async()=>{
+    const {url}=await listen();
+    await seed('in_flight');
+    const inflight=await (await get(url)).json();
+    expect(inflight).toMatchObject({schema_version:1,canonical_project_key:'/workspace/infra',operation_id:input.operation_id,admission_state:'admitting',execution_state:'running',source:'durable-attempt-log'});
+    expect(inflight.session).toBeUndefined();
+    expect(inflight.result).toBeUndefined();
+    await seed('accepted');
+    const admitted=await (await get(url)).json();
+    expect(admitted).toMatchObject({admission_state:'admitted',execution_state:'running',session:{harness:'opencode',id:nativeId,core_session_ref:coreRef}});
+    expect(admitted.result).toBeUndefined();
+  });
+
+  it('omits session identity when the native id cannot be proven',async()=>{
+    identityMode='null';
+    const {url}=await listen();
+    await seed('accepted');
+    const body=await (await get(url)).json();
+    expect(body).toMatchObject({admission_state:'admitted',execution_state:'running',core_session_ref:coreRef});
+    expect(body.session).toBeUndefined();
+  });
+
+  it('reports unknown admission as unknown execution that never authorizes resend',async()=>{
+    const {url}=await listen();
+    await seed('unknown','op-unknown-admission');
+    const body=await (await get(url,'infra-service','op-unknown-admission')).json();
+    expect(body).toMatchObject({admission_state:'unknown',execution_state:'unknown'});
+    expect(body.result).toBeUndefined();
+  });
+
+  it('maps a definite pre-admission rejection to not_started with no execution',async()=>{
+    const {url}=await listen();
+    await seed('rejected','op-rejected-admission');
+    const body=await (await get(url,'infra-service','op-rejected-admission')).json();
+    expect(body).toMatchObject({admission_state:'not_started',execution_state:'unknown'});
+    expect(body.session).toBeUndefined();
+    expect(body.result).toBeUndefined();
+  });
+
+  it('returns terminal result and error only with authoritative durable proof',async()=>{
+    const {url}=await listen();
+    await seed('succeeded');
+    const succeeded=await (await get(url)).json();
+    expect(succeeded).toMatchObject({admission_state:'admitted',execution_state:'succeeded'});
+    expect(succeeded.result).toMatchObject({ok:true,delivery:'completed',sessionId:coreRef,native_receipt_id:'exec-receipt-1'});
+    await seed('failed','op-failed-execution');
+    const failed=await (await get(url,'infra-service','op-failed-execution')).json();
+    expect(failed).toMatchObject({admission_state:'admitted',execution_state:'failed'});
+    expect(failed.error).toBe('native turn failed after admission');
+    expect(failed.result).toBeUndefined();
+  });
+
+  it('never infers success from idle or live native session state',async()=>{
+    const nativeReads:Array<unknown>=[];
+    const {url}=await listen({async read(input){nativeReads.push(input);return {status:200,body:{session:{id:coreRef,harness:'opencode',status:'idle'},details:{messages:[]}}};}});
+    await seed('accepted');
+    const body=await (await get(url)).json();
+    expect(body).toMatchObject({admission_state:'admitted',execution_state:'running'});
+    expect(body.result).toBeUndefined();
+    expect(body.error).toBeUndefined();
+    expect(nativeReads).toHaveLength(0);
   });
 });
