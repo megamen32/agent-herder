@@ -339,6 +339,7 @@ pub(super) fn build_with_reason(
         .with_owner_label(instance.instance_id.clone())
         .with_create_policy(policy.clone());
     Ok(BoundOwner {
+        canonical_chat_owner: false,
         workflow_engine,
         legacy_workflow_owner: false,
         callback_mode: None,

@@ -1591,6 +1591,7 @@ pub async fn build(
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
     Ok(BoundOwner {
+        canonical_chat_owner: false,
         callback_mode: Some(catalog::DeliveryMode::Queue),
         callback_control: None,
         callback_events: Some(control.control.connection().clone()),
@@ -1611,7 +1612,6 @@ pub async fn build(
         startup_reason: None,
     })
 }
-
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
     let registry = Arc::new(DependencyRegistry::new());
     let fallback = opened.clone();
