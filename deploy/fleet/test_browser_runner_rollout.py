@@ -6,6 +6,14 @@ import browser_runner_rollout as runners
 
 
 class RunnerPlan(unittest.TestCase):
+    def test_explicit_profiles_win_and_only_unpaired_launches_inherit(self):
+        choose = runners.select_profiles
+        self.assertEqual(choose(['explicit'], ['live'], False, ['initial']), ['explicit'])
+        self.assertEqual(choose(None, ['live'], False, ['initial']), ['live'])
+        self.assertEqual(choose(None, [], False, ['initial']), [])
+        self.assertEqual(choose(None, None, False, ['initial']), ['initial'])
+        self.assertEqual(choose(None, ['live'], True, ['initial']), ['initial'])
+
     def setUp(self):
         self.docs = {Path('/authority') / name: json.dumps({
             'owner': {'kind': 'chatgpt', 'instance': name, 'executable': '/old/herder_native_stdio'},

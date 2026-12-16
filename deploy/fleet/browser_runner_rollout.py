@@ -8,6 +8,12 @@ import stat
 NAMES = {'chatgpt-maha', 'chatgpt-pro100', 'chatgpt-maha-srv', 'chatgpt-pro100-srv'}
 
 
+def select_profiles(explicit, active, paired, defaults):
+    if explicit:
+        return explicit
+    return active if active is not None and not paired else defaults
+
+
 def plan(docs, executable):
     seen, changes = set(), {}
     for path, data in docs.items():

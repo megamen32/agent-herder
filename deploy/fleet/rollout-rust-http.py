@@ -546,9 +546,8 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         auth_config = args.auth_config
         if auth_config is not None and not auth_config.is_absolute():
             raise ValueError("rust_auth_config_invalid")
-        profiles = args.owner_profiles or DEFAULT_OWNER_PROFILES
-        if not args.owner_profiles and old_release and not paired_transition:
-            profiles = pair.parse_launch(old_dropin, current['binary'])['profiles']
+        active = pair.parse_launch(old_dropin, current['binary'])['profiles'] if old_release and old_dropin else None
+        profiles = runners.select_profiles(args.owner_profiles, active, paired_transition, DEFAULT_OWNER_PROFILES)
         command = render_service_command(
             binary, port, profiles, args.web_root, public_origin,
             auth_config, runtime,
