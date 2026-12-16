@@ -116,9 +116,15 @@ fn watchdog_selection() {
 #[test]
 fn only_listed_sessions_are_covered_unless_auto() {
     let listed = parse_targets(r#"[{"session_ref":"session:b"}]"#).unwrap();
-    assert!(listed.covers("session:b"));
-    assert!(!listed.covers("session:a"));
-    assert!(Targets::Auto.covers("session:a"));
+    let empty = parse_targets("[]").unwrap();
+    for (targets, session, covered) in [
+        (&listed, "session:b", true),
+        (&listed, "session:a", false),
+        (&Targets::Auto, "session:a", true),
+        (&empty, "session:a", false),
+    ] {
+        assert_eq!(targets.covers(session), covered, "{session}");
+    }
     assert!(parse_targets("[{}]").is_none());
 }
 
