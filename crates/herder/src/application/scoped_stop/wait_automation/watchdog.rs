@@ -290,7 +290,7 @@ impl WaitAutomationApplication {
         }
         let proof = match self
             .source
-            .capture_with_gate_error(id, &session, true, gate_failure)
+            .capture_watch(id, &session)
         {
             Err("human_stop_active") => return Ok(()),
             result => result?,

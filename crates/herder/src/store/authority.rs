@@ -44,6 +44,7 @@ pub(crate) struct Stats {
     pub reuses: u64,
     pub waits: u64,
     pub timeouts: u64,
+    pub writer_try_busy: u64,
 }
 
 #[derive(Default)]
@@ -228,7 +229,12 @@ impl Sqlite {
                     pool.ready.notify_all();
                     break;
                 }
-                Admission::Reject => return Err(busy()),
+                Admission::Reject => {
+                    if role == Role::Writer {
+                        state.stats.writer_try_busy += 1;
+                    }
+                    return Err(busy());
+                }
                 Admission::Expire => {
                     lane.queue.retain(|t| Some(*t) != ticket);
                     state.stats.timeouts += 1;
@@ -311,8 +317,8 @@ impl Reservation {
             if (s.reader_opens + s.writer_opens + s.reuses).is_multiple_of(1024) {
                 drop(state);
                 eprintln!(
-                    "authority operation=pool reader_opens={} writer_opens={} reuses={} waits={} timeouts={}",
-                    s.reader_opens, s.writer_opens, s.reuses, s.waits, s.timeouts
+                    "authority operation=pool reader_opens={} writer_opens={} reuses={} waits={} timeouts={} writer_try_busy={}",
+                    s.reader_opens, s.writer_opens, s.reuses, s.waits, s.timeouts, s.writer_try_busy
                 );
             }
             db
@@ -498,4 +504,5 @@ fn one_writer_queues_in_order_and_timeout_removes_its_ticket() {
         assert_eq!(rx.recv_timeout(BUSY).unwrap(), 2);
     });
     assert_eq!(store.stats().unwrap().timeouts, 1);
+    assert_eq!(store.stats().unwrap().writer_try_busy, 1);
 }

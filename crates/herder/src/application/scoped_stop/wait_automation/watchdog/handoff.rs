@@ -78,15 +78,16 @@ impl WaitAutomationApplication {
             return;
         }
         let now = Utc::now().timestamp() as u64;
+        let owner = &self.source.instance.instance_id;
         match self.handoff_targets(identity, now).await {
             Ok(targets) => {
                 for session in targets {
                     if let Err(code) = self.check_handoff(identity, &session).await {
-                        eprintln!("ChatGPT handoff watchdog: {code}");
+                        eprintln!("ChatGPT handoff watchdog: {code} owner={owner:?} stage=target");
                     }
                 }
             }
-            Err(code) => eprintln!("ChatGPT handoff watchdog: {code}"),
+            Err(code) => eprintln!("ChatGPT handoff watchdog: {code} owner={owner:?} stage=discovery"),
         }
     }
 
@@ -161,7 +162,7 @@ impl WaitAutomationApplication {
             return Ok(());
         };
         // A human stop on the chat is the human's decision: never click past it.
-        let proof = match self.source.capture(identity, &session, true) {
+        let proof = match self.source.capture_watch(identity, &session) {
             Err("human_stop_active") => return Ok(()),
             result => result?,
         };
@@ -197,9 +198,8 @@ impl WaitAutomationApplication {
         .and_then(|value| core::observation(&value, &native))
         .unwrap_or_default();
         let waiting = {
-            let Some((_gate, writer)) = uncontended(self.authority.lock())? else {
-                return Ok(());
-            };
+            let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
+            writer.connection().execute_batch("BEGIN").map_err(|_| "store_unavailable")?;
             !Self::blocking_rules_locked(&writer, principal, &session.0, &self.source.instance)?
                 .is_empty()
         };

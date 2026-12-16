@@ -48,6 +48,7 @@ use std::{
 use urlobservation::UrlObservation;
 mod watchdog;
 mod ensure;
+mod passive;
 #[path = "resume_after.rs"]
 pub mod resume_after;
 #[path = "wait_url_observation.rs"]
@@ -443,7 +444,12 @@ impl WaitAutomationApplication {
             .map_err(|_| "store_unavailable")
     }
     fn state_cas(&self, rule: &WaitRule, revision: u64, state: &WaitState) -> Result<bool> {
-        let (_gate, mut writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
+        let (actual, current) = self.read_state(rule)?;
+        if actual != revision || current == *state {
+            return Ok(actual == revision);
+        }
+        let (_gate, mut writer) = self.authority.lock_bounded(std::time::Duration::from_millis(150))
+            .map_err(|err| if matches!(err, super::GateError::Busy) { "scope_busy" } else { "scope_unavailable" })?;
         Self::state_cas_locked(&mut writer, rule, revision, state)
     }
     fn authorized_rule(
@@ -1246,26 +1252,6 @@ impl WaitAutomationApplication {
         }
         let _ = self.state_cas(rule, revision, &state)?;
         self.snapshot(rule)
-    }
-    pub async fn reconcile_registered(&self, identity: &ConnectionIdentity) {
-        let Ok(principal) = self.principal(identity) else {
-            return;
-        };
-        if !super::automation_driver::has_rule_hint(&self.authority, &Self::scope(principal)) {
-            return;
-        }
-        let Ok(rules) = self.rules(principal) else {
-            return;
-        };
-        let capability = tokio::sync::OnceCell::new();
-        for rule in rules {
-            if let Err(reason) = self.reconcile_rule(identity, &rule, &capability).await {
-                eprintln!(
-                    "wait rule reconciliation failed: rule_ref={} reason={reason}",
-                    rule.rule_ref
-                );
-            }
-        }
     }
     fn change(
         &self,
