@@ -1,6 +1,6 @@
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 
-export const NOTICEPLACE_HERDER_MCP_URL = 'https://mcp.bezrabotnyi.com/server/shell-roomhacker-server-100-agentherder/mcp';
+export const NOTICEPLACE_HERDER_MCP_URL = 'https://mcp.bezrabotnyi.com/server/agent-herder/mcp';
 
 export type NoticePlaceMcpClient = {
   connect(transport: unknown): Promise<void>;

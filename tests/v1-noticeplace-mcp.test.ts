@@ -22,7 +22,8 @@ describe('NoticePlace scoped Rust MCP port', () => {
 
     const response = await port.call('compat_task', { action: 'get', task_ref: 'create-operation:fixture' }) as Record<string, unknown>;
 
-    expect(endpoint?.href).toBe(NOTICEPLACE_HERDER_MCP_URL);
+    expect(endpoint?.href).toBe('https://mcp.bezrabotnyi.com/server/agent-herder/mcp');
+    expect(NOTICEPLACE_HERDER_MCP_URL).toBe('https://mcp.bezrabotnyi.com/server/agent-herder/mcp');
     expect(await auth?.()).toBe('protected-test-token');
     expect(response).toMatchObject({ taskId: 'create-operation:fixture', resultType: 'complete', status: 'completed' });
     expect((response.result as Record<string, unknown>).structuredContent).toMatchObject({ create: { session_ref: 'opaque-session' } });
