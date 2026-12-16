@@ -41,16 +41,16 @@ const pageHref = (page: "chat" | "projects" | "machines" | "search" | "jobs" | "
 };
 
 export function CodexNavigation(props: NavigationProps) {
-  const items: Array<{ id: keyof typeof paths; label: string; action: () => void; href?: string }> = [
+  const items: Array<{ id: keyof typeof paths; label: string; shortLabel?: string; action: () => void; href?: string }> = [
     { id: "chat", label: "Чаты", action: props.onChat, href: pageHref("chat") },
     { id: "new", label: "Новый чат", action: props.onNew },
     { id: "projects", label: "Проекты", action: props.onProjects, href: pageHref("projects") },
     { id: "machines", label: "Машины", action: props.onMachines, href: pageHref("machines") },
     { id: "search", label: "Поиск", action: props.onSearch, href: pageHref("search") },
-    { id: "jobs", label: "Запланированные задачи", action: props.onJobs, href: pageHref("jobs") },
-    { id: "workflows", label: "Workflows", action: props.onWorkflows, href: pageHref("workflows") },
+    { id: "jobs", label: "Запланированные задачи", shortLabel: "Задачи", action: props.onJobs, href: pageHref("jobs") },
+    { id: "workflows", label: "Рабочие процессы", shortLabel: "Процессы", action: props.onWorkflows, href: pageHref("workflows") },
     { id: "statistics", label: "Статистика", action: props.onStatistics, href: pageHref("statistics") },
-    { id: "logs", label: LOGS_NEW_TAB_LABEL, action: () => window.open(LOGS_PAGE_HREF, "_blank", "noopener"), href: LOGS_PAGE_HREF },
+    { id: "logs", label: LOGS_NEW_TAB_LABEL, shortLabel: "Логи", action: () => window.open(LOGS_PAGE_HREF, "_blank", "noopener"), href: LOGS_PAGE_HREF },
     { id: "settings", label: "Настройки", action: props.onSettings, href: pageHref("settings") },
     { id: "menu", label: "Ещё", action: props.onMenu },
   ];
@@ -85,7 +85,7 @@ export function CodexNavigation(props: NavigationProps) {
           : item.id === props.active;
       const className = `nav-item-${item.id} ${item.id === "menu" ? "nav-menu-toggle " : ""}${selected ? "active" : ""}`;
       const icon = <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d={paths[item.id]} /></svg>;
-      const label = <span className="nav-label">{item.id === "logs" ? "Логи" : item.label}</span>;
+      const label = <span className="nav-label">{item.shortLabel ?? item.label}</span>;
       const href = item.href;
       if (href === undefined) return <button key={item.id} type="button" title={item.label} aria-label={item.label} aria-controls={item.id === "chat" ? "herder-chat-list" : undefined} aria-expanded={item.id === "chat" ? props.chatsOpen : item.id === "menu" ? props.menuOpen : undefined} aria-pressed={item.id === "menu" ? undefined : selected} className={className} onClick={item.action}>{icon}{label}</button>;
       if (item.id === "logs") return <a key={item.id} href={href} target="_blank" rel="noopener" title={item.label} aria-label={item.label} className={className}>{icon}{label}</a>;
