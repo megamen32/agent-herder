@@ -5,17 +5,34 @@ use std::collections::HashMap;
 pub(super) struct Observation {
     pub activity: BrowserActivity,
     pub at_ms: u64,
+    sequence: u128,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Observed,
+    Sent,
 }
 
 pub(super) fn update(
     previous: Option<Observation>,
     activity: BrowserActivity,
     at_ms: u64,
+    sequence: u128,
+    kind: Kind,
 ) -> Option<Observation> {
-    if activity == BrowserActivity::Unknown || previous.is_some_and(|old| old.at_ms > at_ms) {
+    if activity == BrowserActivity::Unknown || previous.is_some_and(|old| old.sequence >= sequence)
+    {
         previous
     } else {
-        Some(Observation { activity, at_ms })
+        let at_ms = previous
+            .filter(|old| old.activity == activity && kind == Kind::Observed)
+            .map_or(at_ms, |old| old.at_ms);
+        Some(Observation {
+            activity,
+            at_ms,
+            sequence,
+        })
     }
 }
 
@@ -36,8 +53,12 @@ fn timestamp(ms: u64) -> Option<String> {
 }
 
 type Key = (std::path::PathBuf, String, String, String);
-static OBSERVED: std::sync::OnceLock<std::sync::Mutex<HashMap<Key, Observation>>> =
-    std::sync::OnceLock::new();
+#[derive(Default)]
+struct Observations {
+    sequence: u128,
+    entries: HashMap<Key, Observation>,
+}
+static OBSERVED: std::sync::OnceLock<std::sync::Mutex<Observations>> = std::sync::OnceLock::new();
 
 fn key(config: &super::Config, remote: &str) -> Key {
     (
@@ -48,7 +69,7 @@ fn key(config: &super::Config, remote: &str) -> Key {
     )
 }
 
-pub(super) fn record(config: &super::Config, remote: &str, activity: BrowserActivity) {
+pub(super) fn record(config: &super::Config, remote: &str, activity: BrowserActivity, kind: Kind) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -59,8 +80,18 @@ pub(super) fn record(config: &super::Config, remote: &str, activity: BrowserActi
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let key = key(config, remote);
-    if let Some(value) = update(map.get(&key).copied(), activity, now) {
-        map.insert(key, value);
+    map.sequence = map
+        .sequence
+        .checked_add(1)
+        .expect("observation sequence exhausted");
+    if let Some(value) = update(
+        map.entries.get(&key).copied(),
+        activity,
+        now,
+        map.sequence,
+        kind,
+    ) {
+        map.entries.insert(key, value);
     }
 }
 
@@ -69,6 +100,7 @@ pub(super) fn get(config: &super::Config, remote: &str) -> Option<Observation> {
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .entries
         .get(&key(config, remote))
         .copied()
 }
@@ -127,11 +159,13 @@ mod tests {
             .get_or_init(Default::default)
             .lock()
             .unwrap()
+            .entries
             .insert(
                 key(&config, "cached"),
                 Observation {
                     activity: BrowserActivity::Busy,
                     at_ms: 123,
+                    sequence: 1,
                 },
             );
         for (remote, expected_status, expected_time) in [
@@ -155,34 +189,78 @@ mod tests {
     #[test]
     fn observations_keep_latest_known_status() {
         use BrowserActivity::{Busy, Idle, Unknown};
+        use Kind::{Observed, Sent};
         let old = Some(Observation {
             activity: Busy,
             at_ms: 10,
+            sequence: 4,
         });
-        for (previous, next, time, expected) in [
-            (None, Unknown, 1, None),
+        for (previous, next, time, sequence, kind, expected) in [
+            (None, Unknown, 1, 1, Observed, None),
             (
                 None,
                 Idle,
                 2,
+                2,
+                Observed,
                 Some(Observation {
                     activity: Idle,
                     at_ms: 2,
+                    sequence: 2,
                 }),
             ),
-            (old, Unknown, 20, old),
-            (old, Idle, 9, old),
+            (old, Unknown, 20, 5, Observed, old),
+            (old, Idle, 99, 3, Observed, old),
+            (
+                old,
+                Idle,
+                9,
+                5,
+                Observed,
+                Some(Observation {
+                    activity: Idle,
+                    at_ms: 9,
+                    sequence: 5,
+                }),
+            ),
+            (
+                old,
+                Busy,
+                20,
+                5,
+                Observed,
+                Some(Observation {
+                    activity: Busy,
+                    at_ms: 10,
+                    sequence: 5,
+                }),
+            ),
+            (
+                old,
+                Busy,
+                9,
+                5,
+                Sent,
+                Some(Observation {
+                    activity: Busy,
+                    at_ms: 9,
+                    sequence: 5,
+                }),
+            ),
             (
                 old,
                 Idle,
                 11,
+                5,
+                Observed,
                 Some(Observation {
                     activity: Idle,
                     at_ms: 11,
+                    sequence: 5,
                 }),
             ),
         ] {
-            assert_eq!(update(previous, next, time), expected);
+            assert_eq!(update(previous, next, time, sequence, kind), expected);
         }
         for (value, fallback, expected) in [
             (None, Unknown, (Unknown, None)),

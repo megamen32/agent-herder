@@ -487,7 +487,7 @@ impl Sessions {
         // Native state remains authoritative and does not wait behind an
         // optional observer on this sequential AHAP connection.
         let status = self.read_activity(config, id, target).await?;
-        observed::record(config, id, status);
+        observed::record(config, id, status, observed::Kind::Observed);
         let binding = self.answer_binding(config, id);
         if let Some(hint) = &mut self.answer_ready
             && let Some(active) = &mut hint.active
@@ -551,7 +551,7 @@ impl Sessions {
                         _ => &mut self.anchor,
                     };
                     let rechecked = page.activity(id).await.ok();
-                    if let Some(value) = rechecked { observed::record(config, id, value); }
+                    if let Some(value) = rechecked { observed::record(config, id, value, observed::Kind::Observed); }
                     return Ok(native_hint_recheck_status(status, rechecked));
                 }
             }
@@ -1092,9 +1092,7 @@ impl Sessions {
                 match (&draft.state, draft.remote_id.as_deref()) {
                     (DraftState::Pending, None) if recovery.is_none() => {
                         self.restore_if_needed(config, &key).await.map_err(|_| BeforeSend)?;
-                        let result = self.first(config, deadline, &key, input, text, files).await;
-                        if result.is_ok() && let Ok(draft) = self.drafts.get(&key) && let Some(remote) = draft.remote_id { observed::record(config, &remote, BrowserActivity::Busy); }
-                        return result;
+                        return self.first(config, deadline, &key, input, text, files).await;
                     }
                     (DraftState::Admitted, Some(remote)) => (remote, draft.target_id.as_deref()),
                     _ if recovery.is_some() => return Err(BeforeSend),
@@ -1113,7 +1111,7 @@ impl Sessions {
         if confirmed != remote || !super::valid_label(&message) {
             return Err(Unknown);
         }
-        observed::record(config, remote, BrowserActivity::Busy); Ok(message)
+        observed::record(config, remote, BrowserActivity::Busy, observed::Kind::Sent); Ok(message)
     }
 }
 

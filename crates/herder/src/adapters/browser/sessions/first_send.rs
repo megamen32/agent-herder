@@ -164,6 +164,7 @@ impl Sessions {
                 self.drafts
                     .bind(key, &remote, &message, fresh.target())
                     .map_err(|_| Unknown)?;
+                observed::record(config, &remote, BrowserActivity::Busy, observed::Kind::Sent);
                 self.release_writer().await;
                 if config.provider == Provider::ChatGpt && config.bezbrowser.is_none() {
                     // The sending tab keeps the sent text as the home draft in
