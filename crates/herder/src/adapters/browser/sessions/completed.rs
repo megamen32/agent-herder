@@ -44,6 +44,24 @@ impl Sessions {
                 .1
                 .messages(remote, session, limit)
                 .await?
+        } else if let Some(target) = self.saved_target(config, remote)?
+            && target != self.anchor.target()
+        {
+            // The page cache belongs to the mounted conversation, not the owner's anchor.
+            let reader = crate::adapters::chatgpt::passive::observe_cached(
+                config.bezbrowser.clone().ok_or(RpcError::Unavailable)?,
+                config.identity.clone(),
+                config.browser_id.as_deref().ok_or(RpcError::Unavailable)?,
+                remote,
+                &config.scope,
+            )
+            .await
+            .map_err(|_| RpcError::Unavailable)?
+            .ok_or(RpcError::Missing)?;
+            let mut page = Page::ChatGpt(reader.into_reader());
+            let result = page.messages(remote, session, limit).await;
+            page.release().await;
+            result?
         } else {
             self.anchor.messages(remote, session, limit).await?
         };

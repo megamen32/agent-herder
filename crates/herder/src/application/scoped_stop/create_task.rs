@@ -13,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::Read;
+mod confirmation;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,11 +43,7 @@ fn result(value: Value, is_error: bool) -> Result<Value, GateError> {
 
 fn prompt_unknown(record: &Record) -> bool {
     record.result.as_ref().is_some_and(|result| {
-        result.get("isError").and_then(Value::as_bool) == Some(true)
-            && result
-                .pointer("/structuredContent/prompt/effect")
-                .and_then(Value::as_str)
-                == Some("unknown")
+        result["isError"] == true && result["structuredContent"]["prompt"]["effect"] == "unknown"
     })
 }
 /// A legacy aggregate sometimes omitted its child when the prompt ACK was
@@ -537,6 +534,7 @@ impl ScopedAuthority {
                 ("create_queue_interrupted", "none")
             };
             let body = result(json!({"code":code,"effect":effect}), true)?;
+            let body = confirmation::present(body, &record.instance.instance_id)?;
             return Ok(Some(GetTaskResult::new(DetailedTask::new(
                 Task::new(id, TaskStatus::Completed, created, updated),
                 TaskPayload::Completed {
@@ -633,6 +631,7 @@ impl ScopedAuthority {
                     )?;
                 }
             }
+            visible = confirmation::present(visible, &record.instance.instance_id)?;
             if let Some(callback) = callback {
                 visible["structuredContent"]["callback"] = callback;
             }
