@@ -40,6 +40,8 @@ pub mod scoped_profile;
 mod owner_watch;
 #[path = "registry_cleanup.rs"]
 mod registry_cleanup;
+#[path = "chat_registry.rs"]
+mod chat_registry;
 
 #[path = "owner_callback_turns.rs"]
 mod owner_callback_turns;
