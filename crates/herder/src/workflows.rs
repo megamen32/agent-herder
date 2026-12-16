@@ -1373,7 +1373,7 @@ pub fn codex_ask_observation(
     }
 }
 
-fn normalize_workflow_args(args: Value) -> Value {
+pub(crate) fn normalize_workflow_args(args: Value) -> Value {
     match args {
         Value::String(raw) => serde_json::from_str::<Value>(&raw)
             .ok()
@@ -2031,7 +2031,7 @@ impl WorkflowApplication {
         if !created {
             if manual_key.is_some() && job.metadata.as_ref().is_none_or(|existing| {
                 let requested = existing.get("requested_cpu_limit_ms").unwrap_or(&existing["cpu_limit_ms"]);
-                existing["args"] != metadata["args"] || requested != &metadata["requested_cpu_limit_ms"] || existing["leader"] != metadata["leader"]
+                !crate::application::claude_web_parent::limit_handoff::same_input(&name, &existing["args"], &metadata["args"]) || requested != &metadata["requested_cpu_limit_ms"] || existing["leader"] != metadata["leader"]
             }) {
                 return Err("workflow_request_key_conflict");
             }

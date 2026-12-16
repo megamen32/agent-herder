@@ -11,11 +11,28 @@ pub(crate) fn ingress(
         return Ok((args, key));
     }
     let model = std::env::var("AGENT_HERDER_LIMIT_HANDOFF_MODEL").ok();
-    let (input, key) = prepare(&args, model.as_deref())?;
+    let (input, key) = prepare(args, model.as_deref())?;
     Ok((input, Some(key)))
 }
 
-fn prepare(args: &Value, model: Option<&str>) -> Result<(Value, String), &'static str> {
+pub(crate) fn same_input(name: &str, saved: &Value, incoming: &Value) -> bool {
+    if name != "limit-handoff"
+        || !saved["create"]["model"].is_string()
+        || !incoming["create"]["model"].is_string()
+    {
+        return saved == incoming;
+    }
+    let mut replay = incoming.clone();
+    replay["create"]["model"] = saved["create"]["model"].clone();
+    // Older runs stored only the derived create request and reset.
+    if saved.get("event").is_none() {
+        replay.as_object_mut().unwrap().remove("event");
+    }
+    saved == &replay
+}
+
+fn prepare(args: Value, model: Option<&str>) -> Result<(Value, String), &'static str> {
+    let args = crate::workflows::normalize_workflow_args(args);
     let invalid = "invalid_limit_handoff_event";
     if !matches!(args["event"].as_str(), Some("rate_limited" | "exhausted")) {
         return Err(invalid);
@@ -50,7 +67,7 @@ fn prepare(args: &Value, model: Option<&str>) -> Result<(Value, String), &'stati
     });
     let parent_ref = format!("{}:{}", parent.host_id, parent.native_session_id);
     Ok((
-        json!({"parent_ref":parent_ref,"create":create,"reset_at_ms":reset}),
+        json!({"event":args["event"],"parent_ref":parent_ref,"create":create,"reset_at_ms":reset}),
         format!("limit-handoff:{id}"),
     ))
 }
@@ -70,10 +87,46 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn limit_handoff_input_replay() {
+        let event = json!({"event":"exhausted","event_id":"a","brief":"finish","reset_at_ms":42,
+            "parent":{"hostId":"claude-web","harness":"claude","nativeSessionId":"session_abc"}});
+        let saved = prepare(event.clone(), Some("first")).unwrap().0;
+        let retry = prepare(event.clone(), Some("next")).unwrap().0;
+        assert!(same_input("limit-handoff", &saved, &retry));
+        assert!(!same_input("other", &saved, &retry));
+        for (field, value) in [
+            ("event", json!("rate_limited")),
+            ("brief", json!("changed")),
+            ("reset_at_ms", json!(43)),
+            ("event_id", json!("b")),
+        ] {
+            let mut changed = event.clone();
+            changed[field] = value;
+            assert!(!same_input(
+                "limit-handoff",
+                &saved,
+                &prepare(changed, None).unwrap().0
+            ));
+        }
+        let mut legacy = saved;
+        legacy.as_object_mut().unwrap().remove("event");
+        assert!(same_input("limit-handoff", &legacy, &retry));
+    }
+
+    #[test]
+    fn limit_handoff_input_string() {
+        let event = json!({"event":"exhausted","event_id":"a","brief":"finish",
+            "parent":{"hostId":"claude-web","harness":"claude","nativeSessionId":"session_abc"}});
+        let raw = Value::String(event.to_string());
+        assert_eq!(prepare(raw, None), prepare(event, None));
+        assert!(prepare(json!("bad"), None).is_err());
+    }
+
+    #[test]
     fn limit_handoff_event_preserves_brief_and_fences_replays() {
         let mut args = json!({"event":"rate_limited", "event_id":"abc", "reset_at_ms":1234,
             "brief":"  exact\nbrief ","parent":{"hostId":"claude-web","harness":"claude","nativeSessionId":"session_abc"}});
-        let (input, key) = prepare(&args, None).unwrap();
+        let (input, key) = prepare(args.clone(), None).unwrap();
         assert_eq!(input["parent_ref"], "claude-web:session_abc");
         let input = &input["create"];
         assert_eq!(input["prompt"], args["brief"]);
@@ -82,14 +135,14 @@ mod tests {
         assert_eq!(reset(input["request_key"].as_str().unwrap()), Some(1234));
         args["event"] = json!("exhausted");
         assert_eq!(
-            prepare(&args, Some("alternate")).unwrap().0["create"]["model"],
+            prepare(args.clone(), Some("alternate")).unwrap().0["create"]["model"],
             "alternate"
         );
         args["parent"]["hostId"] = json!("untrusted");
-        assert!(prepare(&args, None).is_err());
+        assert!(prepare(args.clone(), None).is_err());
         args["parent"]["hostId"] = json!("claude-web");
         args["event"] = json!("completed");
-        assert!(prepare(&args, None).is_err());
+        assert!(prepare(args, None).is_err());
         assert_eq!(reset("normal"), None);
         assert_eq!(reset("limit-handoff:bad:abc"), None);
     }
@@ -98,7 +151,7 @@ mod tests {
     fn limit_handoff_unknown_reset_keeps_the_enrollment() {
         let args = json!({"event":"exhausted", "event_id":"missing-reset", "brief":"finish",
             "parent":{"hostId":"claude-web","harness":"claude","nativeSessionId":"session_abc"}});
-        let (input, _) = prepare(&args, None).unwrap();
+        let (input, _) = prepare(args, None).unwrap();
         assert_eq!(input["reset_at_ms"], 0);
         assert_eq!(input["create"]["on_complete"], "notify_parent");
     }
