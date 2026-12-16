@@ -350,7 +350,7 @@ pub(super) async fn admit(
     if !policy.is_null() {
         let local_only = gated && policy["localOnly"] == true;
         r["cachePolicy"] = policy;
-        r["gateDenied"] = json!(cache_only || local_only || (gated && gate.is_none()));
+        let dom_only = r["op"] == "model"; r["gateDenied"] = json!(cache_only || local_only || dom_only || (gated && gate.is_none()));
         return Ok(Admission::Native(gate));
     }
     if extension {

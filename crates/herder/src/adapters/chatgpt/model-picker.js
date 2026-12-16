@@ -13,7 +13,8 @@ async function useChatGptModelPicker(request, {visible, exact}) {
   const step = request.step ?? {};
   if (step.kind === 'open' && picker() && !menu()) { picker().click(); await pause(300); }
   if (step.kind === 'radio' && radios()[step.index]) { radios()[step.index].click(); await pause(300); }
-  for (let i = 0; step.kind === 'key' && slider() && i < Math.min(step.times ?? 1, 10); i++) { press(slider(), step.key); await pause(120); }
+  const route = location.pathname;
+  for (let i = 0; step.kind === 'key' && slider() && location.pathname === route && i < Math.min(step.times ?? 1, 10); i++) { press(slider(), step.key); await pause(120); }
   if (step.kind === 'close' && menu()) { press(menu(), 'Escape'); await pause(200); }
   const described = knob()?.getAttribute('aria-describedby');
   return {
