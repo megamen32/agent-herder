@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 
 NAMES = {'chatgpt-maha', 'chatgpt-pro100', 'chatgpt-maha-srv', 'chatgpt-pro100-srv'}
 
@@ -34,14 +35,33 @@ def plan(docs, executable):
     return changes
 
 
-def verify(rows, expected):
+def runner_options(parser):
+    parser.add_argument('--chatgpt-runner', nargs=3, metavar=('PATH', 'OLD_SHA256', 'NEW_SHA256'))
+    parser.add_argument('--expect-missing', action='append', choices=sorted(NAMES), default=[],
+                        help='Allow this runner to be absent before promotion only (repeatable)')
+    args = parser.parse_args()
+    if args.expect_missing and not args.chatgpt_runner:
+        parser.error('--expect-missing requires --chatgpt-runner')
+    if args.chatgpt_runner and (args.same_revision_config or args.rollback or args.owner_profiles):
+        parser.error('--chatgpt-runner derives profiles from the live HTTP release during promotion')
+    return args
+
+
+def verify(rows, expected, expect_missing=None):
+    # None is strict post-start acceptance; staging passes an explicit allowance, possibly empty.
+    allowed = set(expect_missing or ())
+    if allowed - NAMES:
+        raise ValueError(f'unknown ChatGPT runners: {sorted(allowed - NAMES)}')
     found = {}
     for name, pid, path, digest in rows:
         if name in found or expected.get(name) != (path, digest):
             raise ValueError(f'unexpected or duplicate runner: {name} pid={pid} {path} sha256={digest}')
         found[name] = {'pid': pid, 'sha256': digest, 'path': path}
-    if set(found) != NAMES:
-        raise ValueError(f'missing ChatGPT children: {sorted(NAMES - set(found))}')
+    missing = sorted(NAMES - found.keys() - allowed)
+    if missing:
+        hint = '' if expect_missing is None else '; if expected, add ' + ' '.join(
+            f'--expect-missing {name}' for name in missing)
+        raise ValueError(f'missing ChatGPT children: {missing}{hint}')
     return found
 
 
@@ -95,7 +115,7 @@ def snapshot(path, data, write):
         raise ValueError(f'conflicting snapshot: {path}')
 
 
-def stage(paths, runner, previous_hash, new_hash, backup, pid, digest, write):
+def stage(paths, runner, previous_hash, new_hash, backup, pid, digest, write, expect_missing=()):
     trusted(runner)
     if digest(runner) != new_hash:
         raise ValueError('candidate runner hash mismatch')
@@ -112,7 +132,9 @@ def stage(paths, runner, previous_hash, new_hash, backup, pid, digest, write):
         trusted(executable)
         if digest(executable) != previous_hash:
             raise ValueError(f'rollback runner changed: {executable}')
-    verify(children(pid, digest), old)
+    live = verify(children(pid, digest), old, expect_missing)
+    for name in sorted(NAMES - live.keys()):
+        print(f'{name}: expected missing before promotion; required after restart', file=sys.stderr)
     selected = dict.fromkeys(paths)
     for path, data in changes.items():
         name = json.loads(data)['owner']['instance']
@@ -139,4 +161,4 @@ def prepare(args, launch, backup, pid, digest, write):
             or args.public_origin not in (None, launch['public_origin'])
             or (str(args.auth_config) if args.auth_config else None) != launch['auth_config']):
         raise ValueError('live profile selection or HTTP settings differ from requested launch')
-    return stage(list(map(Path, live)), Path(runner), old, new, backup, pid, digest, write)
+    return stage(list(map(Path, live)), Path(runner), old, new, backup, pid, digest, write, args.expect_missing)
