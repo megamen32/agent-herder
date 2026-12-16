@@ -48,6 +48,7 @@ use std::{
 use urlobservation::UrlObservation;
 mod ensure;
 mod passive;
+mod persistence;
 #[path = "resume_after.rs"]
 pub mod resume_after;
 #[path = "wait_url_observation.rs"]
@@ -451,35 +452,6 @@ impl WaitAutomationApplication {
                 &utc_millis(now_ms()?)?,
             )
             .map_err(|_| "store_unavailable")
-    }
-    fn state_cas(&self, rule: &WaitRule, revision: u64, state: &WaitState) -> Result<bool> {
-        let (actual, current) = self.read_state(rule)?;
-        if actual != revision || current == *state {
-            return Ok(actual == revision);
-        }
-        Self::commit_state(
-            &self.authority,
-            rule,
-            revision,
-            state,
-            std::time::Duration::ZERO,
-        )
-    }
-    fn commit_state(
-        authority: &ScopedAuthority,
-        rule: &WaitRule,
-        revision: u64,
-        state: &WaitState,
-        budget: std::time::Duration,
-    ) -> Result<bool> {
-        let (_gate, mut writer) = authority.lock_bounded(budget).map_err(|err| {
-            if matches!(err, super::GateError::Busy) {
-                "scope_busy"
-            } else {
-                "scope_unavailable"
-            }
-        })?;
-        Self::state_cas_locked(&mut writer, rule, revision, state)
     }
     fn authorized_rule(
         &self,
@@ -998,24 +970,7 @@ impl WaitAutomationApplication {
                 state.completed_at = Some(utc_millis(now_ms()?)?);
             }
         }
-        if let Err(reason) = self.state_cas(rule, revision, &state) {
-            if reason != "scope_busy" {
-                return Err(reason);
-            }
-            let authority = self.authority.clone();
-            let rule = rule.clone();
-            tokio::task::spawn_blocking(move || {
-                Self::commit_state(
-                    &authority,
-                    &rule,
-                    revision,
-                    &state,
-                    std::time::Duration::from_millis(150),
-                )
-            })
-            .await
-            .map_err(|_| "scope_unavailable")??;
-        }
+        self.persist_receipt(rule, revision, state).await?;
         self.snapshot(rule)
     }
     async fn reconcile_rule(
