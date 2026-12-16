@@ -110,15 +110,41 @@ fn the_pool_is_limited_only_when_every_reported_account_is() {
 }
 
 #[test]
+fn an_account_without_a_fresh_window_leaves_the_pool_limit_unknown() {
+    let spent = snap("a", "session", 0., 60_000, 1_000_000);
+    let unread = [acct("a", "active"), acct("b", "active")];
+    assert!(summarize("glm", &unread, &[spent.clone()], NOW).unwrap()["limit_reached"].is_null());
+    let dead_key = [acct("a", "active"), acct("b", "expired")];
+    assert_eq!(summarize("glm", &dead_key, &[spent], NOW).unwrap()["limit_reached"], true);
+}
+
+#[test]
+fn the_pick_skips_an_account_spent_in_any_window() {
+    let accounts = [acct("a", "active"), acct("b", "active")];
+    let snaps = [
+        snap("a", "session", 99., 60_000, 1_000_000),
+        snap("a", "weekly", 0., 60_000, 9_000_000),
+        snap("b", "session", 50., 60_000, 1_000_000),
+        snap("b", "weekly", 50., 60_000, 9_000_000),
+    ];
+    let v = summarize("glm", &accounts, &snaps, NOW).unwrap();
+    assert_eq!(v["best_backend_id"], v["accounts"][1]["backend_id"]);
+    assert_eq!(v["limit_reached"], false);
+}
+
+#[test]
 fn merge_prefers_a_reporting_plan_api_then_the_router_pool() {
     let pool_ok = json!({"provider":"glm","state":"reported","source":"omniroute","accounts":[{"backend_id":"omni-1"}]});
     let pool_unknown = json!({"provider":"glm","state":"unknown","error_class":"auth","accounts":[{"backend_id":"omni-1"}]});
     let direct_ok = json!({"provider":"glm","state":"reported","used_percent":3.0});
     let direct_err = json!({"provider":"glm","state":"unknown","error_class":"no_active_plan"});
 
-    let v = merge(direct_ok.clone(), Some(pool_ok.clone()));
+    let mut pool_full = pool_ok.clone();
+    pool_full["remaining_sum_percent"] = json!(180.0);
+    let v = merge(direct_ok.clone(), Some(pool_full));
     assert_eq!((v["source"].as_str(), v["used_percent"].as_f64()), (Some("plan_api"), Some(3.0)));
     assert_eq!(v["accounts"][0]["backend_id"], "omni-1");
+    assert_eq!(v["pool"]["remaining_sum_percent"], 180.0);
 
     let v = merge(direct_err.clone(), Some(pool_ok));
     assert_eq!((v["source"].as_str(), v["state"].as_str()), (Some("omniroute"), Some("reported")));

@@ -179,7 +179,7 @@ fn normalize(provider: &str, status: u16, body: &Value, now_ms: i64) -> Value {
                     let rem = pct(&row[remaining]);
                     let reset = row[deadline].as_i64();
                     complete &= rem.is_some() && reset.is_none_or(|ms| ms > now_ms);
-                    limited |= rem == Some(0.);
+                    limited |= rem == Some(0.) && reset.is_none_or(|ms| ms > now_ms);
                     let mut observed =
                         window(kind, rem.map(|p| 100. - p), reset.map(|ms| ms / 1000));
                     for suffix in ["total_count", "usage_count"] {
@@ -524,6 +524,11 @@ mod tests {
                 "minimax",
                 200,
                 json!({"model_remains":[{"model_name":"general","end_time":1,"current_interval_remaining_percent":40,"current_weekly_remaining_percent":20}]}),
+            ),
+            (
+                "minimax",
+                200,
+                json!({"model_remains":[{"model_name":"general","end_time":1,"current_interval_remaining_percent":0,"current_weekly_remaining_percent":20}]}),
             ),
             ("codex", 503, json!({})),
             ("codex", 200, json!({"rate_limit":{"allowed":true}})),

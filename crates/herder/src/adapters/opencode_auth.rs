@@ -32,11 +32,17 @@ pub fn aliases(provider: &str) -> &'static [&'static str] {
 }
 
 fn file() -> Option<PathBuf> {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .filter(|p| p.is_absolute())
+    data_dir(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
         .map(|p| p.join("opencode/auth.json"))
+}
+
+/// Pure: XDG says an empty or relative `XDG_DATA_HOME` falls back to
+/// `$HOME/.local/share`.
+fn data_dir(xdg: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    xdg.map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.map(|h| PathBuf::from(h).join(".local/share")))
+        .filter(|p| p.is_absolute())
 }
 
 /// Effectful edge: read OpenCode's auth file through the bounded credential reader.
@@ -63,5 +69,16 @@ mod tests {
         assert_eq!(key(&auth, aliases("openrouter")), None);
         assert_eq!(key(&auth, aliases("codex")), None);
         assert_eq!(key(&json!([]), aliases("glm")), None);
+    }
+
+    #[test]
+    fn empty_or_relative_xdg_falls_back_to_home() {
+        let home = Some("/home/u".into());
+        let want = Some(PathBuf::from("/home/u/.local/share"));
+        assert_eq!(data_dir(Some("".into()), home.clone()), want);
+        assert_eq!(data_dir(Some("rel".into()), home.clone()), want);
+        assert_eq!(data_dir(None, home.clone()), want);
+        assert_eq!(data_dir(Some("/x".into()), home), Some(PathBuf::from("/x")));
+        assert_eq!(data_dir(None, Some("rel".into())), None);
     }
 }

@@ -74,6 +74,8 @@ pub fn summarize(
     let mut reported = 0;
     let mut limited = 0;
     let mut classes = Vec::new();
+    // Accounts with any exhausted window are never the routing pick.
+    let mut blocked = std::collections::HashSet::new();
     for account in accounts {
         let id = backend_id("omni", &account.id);
         let mut latest: BTreeMap<&str, &Snapshot> = BTreeMap::new();
@@ -102,11 +104,7 @@ pub fn summarize(
             let exhausted = s.exhausted || left <= 0.;
             hit |= exhausted;
             let entry = pool.entry(name.to_owned()).or_default();
-            if !exhausted {
-                entry.0.push((id.clone(), used));
-            } else {
-                entry.0.push((String::new(), used));
-            }
+            entry.0.push((id.clone(), used));
             entry.1 = match (entry.1, reset) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
@@ -120,6 +118,9 @@ pub fn summarize(
         } else {
             reported += 1;
             limited += usize::from(hit);
+        }
+        if hit {
+            blocked.insert(id.clone());
         }
         rows.push(json!({
             "backend_id": id,
@@ -139,7 +140,7 @@ pub fn summarize(
             let left: f64 = used.iter().map(|(_, u)| 100. - u).sum();
             let best = used
                 .iter()
-                .filter(|(id, _)| !id.is_empty())
+                .filter(|(id, _)| !blocked.contains(id))
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(id, _)| id.clone());
             json!({"window":name,"used_percent":round(mean),"reset_at":reset.map(|r| r / 1000),
@@ -154,7 +155,12 @@ pub fn summarize(
     });
     if reported > 0 {
         out["state"] = json!("reported");
-        out["limit_reached"] = json!(limited == reported);
+        // An account the router cannot read now may still have room; one
+        // whose key or balance is gone cannot serve and does not count.
+        let unread = classes
+            .iter()
+            .any(|c| matches!(*c, "no_fresh_account_snapshot" | "provider_error"));
+        out["limit_reached"] = if unread { Value::Null } else { json!(limited == reported) };
         let lead = windows
             .iter()
             .find(|w| w["window"] == "session")
@@ -180,19 +186,21 @@ pub fn merge(direct: Value, pool: Option<Value>) -> Value {
     let Some(mut pool) = pool else {
         return direct;
     };
-    if direct["state"] == "reported" {
-        let mut out = direct;
-        out["source"] = json!("plan_api");
-        out["accounts"] = pool["accounts"].take();
-        return out;
-    }
-    if pool["state"] == "reported" {
+    if direct["state"] != "reported" && pool["state"] == "reported" {
         pool["plan_api_error"] = direct["error_class"].clone();
         return pool;
     }
+    // The plan API's own windows stay as they are; the router's pool
+    // summary rides beside them.
     let mut out = direct;
     out["source"] = json!("plan_api");
     out["accounts"] = pool["accounts"].take();
+    out["pool"] = json!({
+        "state": pool["state"], "error_class": pool["error_class"],
+        "windows": pool["windows"], "limit_reached": pool["limit_reached"],
+        "remaining_sum_percent": pool["remaining_sum_percent"],
+        "best_backend_id": pool["best_backend_id"],
+    });
     out
 }
 

@@ -6,8 +6,15 @@ use reqwest::{Client, redirect::Policy};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+fn raw(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|n| n.is_finite())
+}
+/// Rounded to cents for display only; decisions use the raw amounts.
+fn cents(n: f64) -> f64 {
+    (n * 100.).round() / 100.
+}
 fn money(v: &Value) -> Option<f64> {
-    v.as_f64().filter(|n| n.is_finite()).map(|n| (n * 100.).round() / 100.)
+    raw(v).map(cents)
 }
 
 /// Pure: an account balance from `/api/v1/credits`, else the key's own
@@ -17,10 +24,10 @@ pub fn parse(credits: Option<&Value>, key: Option<&Value>) -> Value {
         "error_class":"quota_fields_missing","balance_usd":null,"usage_usd":null,
         "limit_usd":null,"limit_remaining_usd":null,"limit_reached":null});
     if let Some(d) = credits.map(|b| &b["data"]) {
-        if let (Some(total), Some(used)) = (money(&d["total_credits"]), money(&d["total_usage"])) {
-            let left = ((total - used) * 100.).round() / 100.;
-            out["balance_usd"] = json!(left);
-            out["usage_usd"] = json!(used);
+        if let (Some(total), Some(used)) = (raw(&d["total_credits"]), raw(&d["total_usage"])) {
+            let left = total - used;
+            out["balance_usd"] = json!(cents(left));
+            out["usage_usd"] = json!(cents(used));
             out["limit_reached"] = json!(left <= 0.);
             out["state"] = json!("reported");
             out["error_class"] = Value::Null;
@@ -33,7 +40,7 @@ pub fn parse(credits: Option<&Value>, key: Option<&Value>) -> Value {
         out["limit_usd"] = json!(money(&d["limit"]));
         out["limit_remaining_usd"] = json!(money(&d["limit_remaining"]));
         if out["state"] != "reported" && d.is_object() {
-            let left = money(&d["limit_remaining"]);
+            let left = raw(&d["limit_remaining"]);
             out["state"] = json!("reported");
             out["error_class"] = Value::Null;
             // A key without a cap spends the account balance, which this key
@@ -88,7 +95,9 @@ pub async fn read() -> Value {
         get(&client, "https://openrouter.ai/api/v1/key", &key)
     );
     match (credits, key_info) {
-        (Err(a), Err(_)) => unavailable(a),
+        // `/credits` refuses an ordinary key by design; the `/key` reason is
+        // the one about this key.
+        (Err(_), Err(key_error)) => unavailable(key_error),
         (c, k) => parse(c.as_ref().ok(), k.as_ref().ok()),
     }
 }
@@ -104,6 +113,11 @@ mod tests {
         assert_eq!(v["limit_reached"], false);
         let spent = parse(Some(&json!({"data":{"total_credits":5,"total_usage":5}})), None);
         assert_eq!(spent["limit_reached"], true);
+        // A fraction of a cent left is not exhaustion, though it displays as 0.
+        let tiny = parse(Some(&json!({"data":{"total_credits":20,"total_usage":19.996}})), None);
+        assert_eq!((tiny["balance_usd"].as_f64(), tiny["limit_reached"].as_bool()), (Some(0.0), Some(false)));
+        let key_tiny = parse(None, Some(&json!({"data":{"usage":1,"limit":1,"limit_remaining":0.004}})));
+        assert_eq!(key_tiny["limit_reached"], false);
     }
 
     #[test]
