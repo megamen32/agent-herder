@@ -46,12 +46,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use urlobservation::UrlObservation;
-mod watchdog;
 mod ensure;
+mod passive;
+mod persistence;
 #[path = "resume_after.rs"]
 pub mod resume_after;
 #[path = "wait_url_observation.rs"]
 mod urlobservation;
+mod watchdog;
 use resume_after::{Wait, check_retry, deadline, recover};
 type Result<T> = std::result::Result<T, &'static str>;
 const CONTINUATION_UNSUPPORTED: &str = "automatic_continuation_unsupported";
@@ -336,7 +338,10 @@ impl WaitAutomationApplication {
         Ok(rule)
     }
     fn read_rule(&self, principal: &str, rule_ref: &str) -> Result<Option<WaitRule>> {
-        let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
+        let writer = self
+            .authority
+            .read_snapshot()
+            .map_err(|_| "scope_unavailable")?;
         writer
             .get_setting(&Self::scope(principal), &Self::rule_key(rule_ref))
             .map_err(|_| "store_unavailable")?
@@ -344,7 +349,10 @@ impl WaitAutomationApplication {
             .transpose()
     }
     fn rules(&self, principal: &str) -> Result<Vec<WaitRule>> {
-        let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
+        let writer = self
+            .authority
+            .read_snapshot()
+            .map_err(|_| "scope_unavailable")?;
         Self::rules_locked(&writer, principal, &self.source.instance)
     }
     fn rules_locked(
@@ -416,7 +424,10 @@ impl WaitAutomationApplication {
         Ok((revision, state))
     }
     fn read_state(&self, rule: &WaitRule) -> Result<(u64, WaitState)> {
-        let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
+        let writer = self
+            .authority
+            .read_snapshot()
+            .map_err(|_| "scope_unavailable")?;
         Self::read_state_locked(&writer, rule)
     }
     fn state_cas_locked(
@@ -441,10 +452,6 @@ impl WaitAutomationApplication {
                 &utc_millis(now_ms()?)?,
             )
             .map_err(|_| "store_unavailable")
-    }
-    fn state_cas(&self, rule: &WaitRule, revision: u64, state: &WaitState) -> Result<bool> {
-        let (_gate, mut writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
-        Self::state_cas_locked(&mut writer, rule, revision, state)
     }
     fn authorized_rule(
         &self,
@@ -495,7 +502,10 @@ impl WaitAutomationApplication {
         )
     }
     fn intent_state(&self, rule: &WaitRule) -> Result<Option<String>> {
-        let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
+        let writer = self
+            .authority
+            .read_snapshot()
+            .map_err(|_| "scope_unavailable")?;
         Self::intent_state_locked(&writer, rule)
     }
     fn intent_state_locked(writer: &Writer, rule: &WaitRule) -> Result<Option<String>> {
@@ -960,7 +970,7 @@ impl WaitAutomationApplication {
                 state.completed_at = Some(utc_millis(now_ms()?)?);
             }
         }
-        let _ = self.state_cas(rule, revision, &state)?;
+        self.persist_receipt(rule, revision, state).await?;
         self.snapshot(rule)
     }
     async fn reconcile_rule(
@@ -1246,26 +1256,6 @@ impl WaitAutomationApplication {
         }
         let _ = self.state_cas(rule, revision, &state)?;
         self.snapshot(rule)
-    }
-    pub async fn reconcile_registered(&self, identity: &ConnectionIdentity) {
-        let Ok(principal) = self.principal(identity) else {
-            return;
-        };
-        if !super::automation_driver::has_rule_hint(&self.authority, &Self::scope(principal)) {
-            return;
-        }
-        let Ok(rules) = self.rules(principal) else {
-            return;
-        };
-        let capability = tokio::sync::OnceCell::new();
-        for rule in rules {
-            if let Err(reason) = self.reconcile_rule(identity, &rule, &capability).await {
-                eprintln!(
-                    "wait rule reconciliation failed: rule_ref={} reason={reason}",
-                    rule.rule_ref
-                );
-            }
-        }
     }
     fn change(
         &self,

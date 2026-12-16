@@ -29,7 +29,10 @@ impl WaitAutomationApplication {
         let Some(watcher) = &self.watchdog else {
             return Ok(Vec::new());
         };
-        let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
+        let writer = self
+            .authority
+            .read_snapshot()
+            .map_err(|_| "scope_unavailable")?;
         let scope = json!(["handoff", principal, instance.instance_id]).to_string();
         let since = (Utc::now() - chrono::Duration::hours(RECENT_HOURS))
             .to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -78,15 +81,18 @@ impl WaitAutomationApplication {
             return;
         }
         let now = Utc::now().timestamp() as u64;
+        let owner = &self.source.instance.instance_id;
         match self.handoff_targets(identity, now).await {
             Ok(targets) => {
                 for session in targets {
                     if let Err(code) = self.check_handoff(identity, &session).await {
-                        eprintln!("ChatGPT handoff watchdog: {code}");
+                        eprintln!("ChatGPT handoff watchdog: {code} owner={owner:?} stage=target");
                     }
                 }
             }
-            Err(code) => eprintln!("ChatGPT handoff watchdog: {code}"),
+            Err(code) => {
+                eprintln!("ChatGPT handoff watchdog: {code} owner={owner:?} stage=discovery")
+            }
         }
     }
 
@@ -119,6 +125,7 @@ impl WaitAutomationApplication {
         session: &str,
         state: &State,
         now: u64,
+        observation: Option<&SessionProof>,
     ) -> Result<()> {
         let (_gate, writer) = {
             let mut waits = 0..50;
@@ -132,6 +139,9 @@ impl WaitAutomationApplication {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         };
+        if let Some(proof) = observation {
+            self.source.validate_locked(proof, &writer)?;
+        }
         let raw = serde_json::to_string(state).map_err(|_| "invalid_handoff_state")?;
         writer
             .connection()
@@ -161,7 +171,7 @@ impl WaitAutomationApplication {
             return Ok(());
         };
         // A human stop on the chat is the human's decision: never click past it.
-        let proof = match self.source.capture(identity, &session, true) {
+        let proof = match self.source.capture_watch(identity, &session) {
             Err("human_stop_active") => return Ok(()),
             result => result?,
         };
@@ -175,7 +185,10 @@ impl WaitAutomationApplication {
         };
         let questions = Store::open(&self.authority.db.with_extension("human-requests.sqlite"))?;
         let state: State = {
-            let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
+            let writer = self
+                .authority
+                .read_snapshot()
+                .map_err(|_| "scope_unavailable")?;
             writer
                 .get_setting_versioned(&scope, &session.0)
                 .map_err(|_| "store_unavailable")?
@@ -197,9 +210,14 @@ impl WaitAutomationApplication {
         .and_then(|value| core::observation(&value, &native))
         .unwrap_or_default();
         let waiting = {
-            let Some((_gate, writer)) = uncontended(self.authority.lock())? else {
-                return Ok(());
-            };
+            let writer = self
+                .authority
+                .read_snapshot()
+                .map_err(|_| "scope_unavailable")?;
+            writer
+                .connection()
+                .execute_batch("BEGIN")
+                .map_err(|_| "store_unavailable")?;
             !Self::blocking_rules_locked(&writer, principal, &session.0, &self.source.instance)?
                 .is_empty()
         };
@@ -232,7 +250,7 @@ impl WaitAutomationApplication {
         }
         // The record comes first: after a crash the next look redoes every effect
         // it still sees a reason for, and never repeats the click it already reserved.
-        self.save_handoff_state(&scope, &session.0, &state, now)
+        self.save_handoff_state(&scope, &session.0, &state, now, Some(&proof))
             .await?;
         for asked in &effects.withdraw {
             questions.withdraw(&human, asked)?;
@@ -246,7 +264,7 @@ impl WaitAutomationApplication {
         // The stop, the question or a wait rule may have changed while the tab was read.
         if !self.handoff_still_allowed(identity, &proof, &human, &questions)? {
             return self
-                .save_handoff_state(&scope, &session.0, &core::release(state, now), now)
+                .save_handoff_state(&scope, &session.0, &core::release(state, now), now, None)
                 .await;
         }
         let key = key.clone();
@@ -260,7 +278,7 @@ impl WaitAutomationApplication {
             core::settle(state, handoff.as_ref(), clicked.as_ref(), &session.0, now);
         if let Some(Action::Ask { .. }) = late {
             warn("handoff_not_confirmed");
-            self.save_handoff_state(&scope, &session.0, &settled, now)
+            self.save_handoff_state(&scope, &session.0, &settled, now, None)
                 .await?;
         }
         Ok(())
