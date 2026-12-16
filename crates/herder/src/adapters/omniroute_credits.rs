@@ -1,0 +1,172 @@
+//! Reuse OmniRoute's local usage endpoint for connected OpenRouter accounts.
+use reqwest::{Client, redirect::Policy};
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{Value, json};
+use std::{collections::HashMap, time::Duration};
+
+fn provider_keys(body: &Value) -> HashMap<String, String> {
+    body["connections"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let id = row["id"].as_str()?;
+            let key = row["apiKey"].as_str()?;
+            (row["provider"] == "openrouter" && key.starts_with("sk-or-") && !key.contains('*'))
+                .then(|| (id.to_owned(), key.to_owned()))
+        })
+        .collect()
+}
+
+fn settings(text: &str) -> Option<(u16, String)> {
+    let mut port = None;
+    let mut key = None;
+    for line in text.lines().map(str::trim).filter(|s| !s.starts_with('#')) {
+        if let Some((name, value)) = line.split_once('=') {
+            let value = value.trim().trim_matches(['\'', '"']);
+            match name.trim().trim_start_matches("export ") {
+                "PORT" => port = value.parse::<u16>().ok().filter(|n| *n > 0),
+                "OMNIROUTE_API_KEY" => key = (!value.is_empty()).then(|| value.to_owned()),
+                _ => {}
+            }
+        }
+    }
+    Some((port?, key?))
+}
+
+fn parse_usage(id: &str, data: &Value) -> Value {
+    let credits = &data["quotas"]["credits"];
+    let amount = credits["remaining"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .filter(|_| credits["currency"] == "USD");
+    json!({"backend_id":crate::application::router_quota::backend_id("omni",id),
+        "state":if amount.is_some() {"reported"} else {"unknown"},
+        "error_class":if amount.is_some() {"balance_or_key_limit_ambiguous"} else {"balance_unavailable"},
+        "available_usd":amount,"balance_usd":null})
+}
+
+pub fn merge(mut direct: Value, accounts: Option<Vec<Value>>) -> Value {
+    if let Some(accounts) = accounts {
+        if direct["state"] != "reported" && accounts.iter().any(|a| a["state"] == "reported") {
+            direct["state"] = json!("reported");
+            direct["error_class"] = if accounts.iter().any(|a| a["balance_usd"].is_number()) {
+                Value::Null
+            } else {
+                json!("balance_or_key_limit_ambiguous")
+            };
+            direct["source"] = json!("omniroute_usage_api");
+        }
+        direct["accounts"] = json!(accounts);
+    }
+    direct
+}
+
+fn merge_direct(mut account: Value, direct: &Value) -> Value {
+    for field in [
+        "balance_usd",
+        "usage_usd",
+        "limit_usd",
+        "limit_remaining_usd",
+    ] {
+        account[field] = direct[field].clone();
+    }
+    if direct["state"] == "reported" {
+        account["state"] = direct["state"].clone();
+        account["error_class"] = if direct["balance_usd"].is_null() {
+            json!("balance_unavailable")
+        } else {
+            direct["error_class"].clone()
+        };
+    } else if direct["error_class"] == "auth" {
+        account["state"] = json!("unknown");
+        account["error_class"] = json!("auth");
+        account["available_usd"] = Value::Null;
+    } else if direct["error_class"].is_string() {
+        account["error_class"] = direct["error_class"].clone();
+    }
+    account
+}
+
+fn load() -> Option<(u16, String, Vec<String>)> {
+    let file = crate::application::router_quota::path("OMNIROUTE_HOME", ".omniroute", ".env")?;
+    let text = super::opencodex_live_quota::read_small(&file, 256 * 1024)?;
+    let (port, key) = settings(&text)?;
+    let db = Connection::open_with_flags(
+        file.with_file_name("storage.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .ok()?;
+    db.busy_timeout(Duration::from_millis(150)).ok()?;
+    let mut stmt = db.prepare("SELECT id FROM provider_connections WHERE provider='openrouter' AND is_active=1 ORDER BY priority,id LIMIT 64").ok()?;
+    let ids = stmt
+        .query_map([], |r| r.get(0))
+        .ok()?
+        .collect::<Result<Vec<String>, _>>()
+        .ok()?;
+    Some((port, key, ids))
+}
+
+pub async fn read() -> Option<Vec<Value>> {
+    let (port, key, ids) = tokio::task::spawn_blocking(load).await.ok()??;
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
+        .timeout(Duration::from_millis(1000))
+        .build()
+        .ok()?;
+    let endpoint = format!("http://127.0.0.1:{port}/api/providers?provider=openrouter&limit=64");
+    let keys = match client.get(endpoint).bearer_auth(&key).send().await {
+        Ok(response) if response.status().is_success() => {
+            super::opencodex_live_quota::response_json(response)
+                .await
+                .ok()
+                .map(|v| provider_keys(&v))
+                .unwrap_or_default()
+        }
+        _ => HashMap::new(),
+    };
+    let futures = ids.into_iter().map(|id| {
+        let client = client.clone();
+        let key = key.clone();
+        let upstream = keys.get(&id).cloned();
+        async move {
+            let read = async {
+                let mut url =
+                    reqwest::Url::parse(&format!("http://127.0.0.1:{port}/api/usage/")).ok()?;
+                url.path_segments_mut().ok()?.push(&id);
+                let response = client.get(url).bearer_auth(key).send().await.ok()?;
+                if !response.status().is_success() {
+                    return None;
+                }
+                super::opencodex_live_quota::response_json(response)
+                    .await
+                    .ok()
+            };
+            let direct = async {
+                match upstream {
+                    Some(key) => Some(
+                        tokio::time::timeout(
+                            Duration::from_millis(2500),
+                            super::openrouter_credits::read_key(&key),
+                        )
+                        .await
+                        .unwrap_or_else(|_| json!({"state":"unknown","error_class":"timeout"})),
+                    ),
+                    None => None,
+                }
+            };
+            let (read, direct) = tokio::join!(read, direct);
+            let result = parse_usage(&id, read.as_ref().unwrap_or(&Value::Null));
+            match direct {
+                Some(value) => merge_direct(result, &value),
+                None => result,
+            }
+        }
+    });
+    Some(futures_util::future::join_all(futures).await)
+}
+
+#[cfg(test)]
+#[path = "omniroute_credits_tests.rs"]
+mod tests;

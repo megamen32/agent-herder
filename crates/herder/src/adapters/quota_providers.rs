@@ -435,12 +435,12 @@ async fn read_uncached() -> Value {
             json!({"provider":"openrouter","state":"unknown","error_class":reason})
         })
     };
-    let ((glm, glm_pool), (minimax, minimax_pool), codex, opencodex, (or_direct, or_pool)) = tokio::join!(
+    let ((glm, glm_pool), (minimax, minimax_pool), codex, opencodex, (or_direct, or_pool, or_live)) = tokio::join!(
         async { tokio::join!(one("glm"), pool("glm")) },
         async { tokio::join!(one("minimax"), pool("minimax")) },
         one("codex"),
         ocx(),
-        async { tokio::join!(openrouter(), pool("openrouter")) },
+        async { tokio::join!(openrouter(), pool("openrouter"), async { bounded_with(READ_BUDGET, || async { Ok(super::omniroute_credits::read().await) }).await.ok().flatten() }) },
     );
     let joined = |direct: Value, pool: Option<Value>, provider: &str| {
         let mut row = crate::application::plan_accounts::merge(direct, pool);
@@ -454,6 +454,7 @@ async fn read_uncached() -> Value {
         openrouter["accounts"] = pool["accounts"].take();
         openrouter["windows"] = pool["windows"].take();
     }
+    let openrouter = super::omniroute_credits::merge(openrouter, or_live);
     // `providers` keeps its published three-plan contract; the account-pool
     // facts and the dollar-balance provider are sibling fields.
     json!({"checkedAt":chrono::DateTime::from_timestamp_millis(now).map(|t|t.to_rfc3339()),"providers":[glm,minimax,codex],"opencodex":opencodex,"openrouter":openrouter})

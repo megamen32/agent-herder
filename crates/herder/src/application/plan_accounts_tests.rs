@@ -11,6 +11,8 @@ fn spending_rate_is_per_hour_until_reset() {
         (50.0, None, 0, None),
         (50.0, Some(0), 0, None),
         (50.0, Some(-1), 0, None),
+        (f64::MAX, Some(1), 0, None),
+        (-1.0, Some(1), 0, None),
     ] {
         assert_eq!(remaining_percent_per_hour(left, reset, now), expected);
     }
@@ -215,6 +217,30 @@ fn the_pick_skips_an_account_spent_in_any_window() {
     let v = summarize("glm", &accounts, &snaps, NOW).unwrap();
     assert_eq!(v["best_backend_id"], v["accounts"][1]["backend_id"]);
     assert_eq!(v["limit_reached"], false);
+}
+
+#[test]
+fn the_pick_skips_accounts_with_invalid_credentials_or_empty_balance() {
+    for status in ["expired", "credits_exhausted"] {
+        let accounts = [acct("a", status), acct("b", "active")];
+        let snaps = [
+            snap("a", "session", 99., 60_000, 1_000_000),
+            snap("b", "session", 40., 60_000, 1_000_000),
+        ];
+        let result = summarize("glm", &accounts, &snaps, NOW).unwrap();
+        assert_eq!(
+            result["best_backend_id"],
+            result["accounts"][1]["backend_id"]
+        );
+        assert_eq!(
+            result["accounts"][0]["error_class"],
+            if status == "expired" {
+                "auth"
+            } else {
+                "insufficient_balance"
+            }
+        );
+    }
 }
 
 #[test]

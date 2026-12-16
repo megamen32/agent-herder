@@ -1,0 +1,100 @@
+use super::*;
+
+#[test]
+fn direct_result_adds_balance_without_losing_account_identity() {
+    for (direct, expected) in [
+        (json!({"state":"reported","balance_usd":12.0}), Some(12.0)),
+        (json!({"state":"unknown","balance_usd":null}), None),
+    ] {
+        let row = merge_direct(parse_usage("a", &Value::Null), &direct);
+        assert_eq!(row["balance_usd"].as_f64(), expected);
+        assert!(row["backend_id"].as_str().unwrap().starts_with("omni-"));
+    }
+    let stale = parse_usage(
+        "a",
+        &json!({"quotas":{"credits":{"remaining":2,"currency":"USD"}}}),
+    );
+    let denied = merge_direct(stale, &json!({"state":"unknown","error_class":"auth"}));
+    assert_eq!(denied["error_class"], "auth");
+    assert!(denied["available_usd"].is_null());
+}
+
+#[test]
+fn provider_keys_reject_masked_or_other_providers() {
+    let body = json!({"connections":[
+        {"id":"a","provider":"openrouter","apiKey":"sk-or-v1-fixture"},
+        {"id":"b","provider":"openrouter","apiKey":"sk-or-v1-****end"},
+        {"id":"c","provider":"other","apiKey":"sk-or-v1-fixture"}
+    ]});
+    let got = provider_keys(&body);
+    assert_eq!(got.len(), 1);
+    assert!(got.contains_key("a"));
+    assert!(provider_keys(&Value::Null).is_empty());
+}
+
+#[test]
+fn parses_local_router_settings_without_exposing_values() {
+    for (input, port, key) in [
+        (
+            "PORT=20130\nOMNIROUTE_API_KEY=abc\n",
+            Some(20130),
+            Some("abc"),
+        ),
+        ("PORT=0\nOMNIROUTE_API_KEY=\n", None, None),
+        ("# PORT=1\n", None, None),
+    ] {
+        let result = settings(input);
+        assert_eq!(result.as_ref().map(|s| s.0), port);
+        assert_eq!(result.as_ref().map(|s| s.1.as_str()), key);
+    }
+}
+
+#[test]
+fn router_money_is_not_mislabeled_as_account_balance() {
+    for (input, state, amount) in [
+        (
+            json!({"quotas":{"credits":{"remaining":12.5,"currency":"USD"}}}),
+            "reported",
+            Some(12.5),
+        ),
+        (
+            json!({"quotas":{"credits":{"remaining":4,"currency":"EUR"}}}),
+            "unknown",
+            None,
+        ),
+        (json!({"message":"unavailable"}), "unknown", None),
+    ] {
+        let result = parse_usage("id", &input);
+        assert_eq!(result["state"], state);
+        assert_eq!(result["available_usd"].as_f64(), amount);
+        assert!(result["balance_usd"].is_null());
+    }
+}
+
+#[test]
+fn merge_keeps_direct_balance_and_adds_account_readings() {
+    for (direct, accounts, state, source) in [
+        (
+            json!({"state":"unknown"}),
+            vec![json!({"state":"reported"})],
+            "reported",
+            Some("omniroute_usage_api"),
+        ),
+        (
+            json!({"state":"reported","source":"direct"}),
+            vec![json!({"state":"reported"})],
+            "reported",
+            Some("direct"),
+        ),
+        (
+            json!({"state":"unknown"}),
+            vec![json!({"state":"unknown"})],
+            "unknown",
+            None,
+        ),
+    ] {
+        let result = merge(direct, Some(accounts));
+        assert_eq!(result["state"], state);
+        assert_eq!(result["source"].as_str(), source);
+    }
+}

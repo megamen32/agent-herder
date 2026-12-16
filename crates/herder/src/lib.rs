@@ -1,6 +1,8 @@
 //! Shared building blocks for the Herder daemon.
 pub mod pr_patch;
 pub mod adapters {
+    pub mod omniroute_credits;
+    pub mod opencodex_live_quota;
     pub mod opencode_auth;
     pub mod openrouter_credits;
     pub mod quota_envelope;

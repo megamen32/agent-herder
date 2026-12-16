@@ -94,7 +94,11 @@ fn ocx(cache: &Path, now: i64) -> Result<Pool, &'static str> {
             let Some(updated) = data["updatedAt"].as_i64() else {
                 return row;
             };
+            row.age_seconds = (now >= updated).then(|| now.saturating_sub(updated) / 1000);
             if !(0..=300_000).contains(&now.saturating_sub(updated)) {
+                if now >= updated {
+                    row.state = "stale".into();
+                }
                 // Name the real fact: the local cache stopped being refreshed.
                 // A snapshot older than a day says the collector is not running.
                 row.error_class = Some(
@@ -262,11 +266,15 @@ pub async fn router_backends(router: &'static str, model: String) -> Pool {
 /// their freshness. The store does not say which accounts serve a model, and
 /// the provider has no per-model windows at all.
 pub async fn ocx_capacity() -> Value {
-    tokio::task::spawn_blocking(move || {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let live_error = match crate::adapters::opencodex_live_quota::read(now).await {
+        Ok(result) => return result,
+        Err(reason) => reason,
+    };
+    let mut result = tokio::task::spawn_blocking(move || {
         let cache = path("OPENCODEX_HOME", ".opencodex", "codex-quota-cache.json");
         let sample = match cache.as_deref() {
             Some(cache) => ocx(cache, now),
@@ -275,7 +283,9 @@ pub async fn ocx_capacity() -> Value {
         capacity_facts(&sample.unwrap_or_else(Pool::unknown))
     })
     .await
-    .unwrap_or_else(|_| capacity_facts(&Pool::unknown("adapter_error")))
+    .unwrap_or_else(|_| capacity_facts(&Pool::unknown("adapter_error")));
+    result["live_error_class"] = json!(live_error);
+    result
 }
 /// The public facts are a pure function of the read pool.
 fn capacity_facts(pool: &Pool) -> Value {
@@ -285,7 +295,7 @@ fn capacity_facts(pool: &Pool) -> Value {
         .map(|account| {
             json!({"backend_id":account.backend_id,"state":account.state,
                 "used_percent":account.used_percent,"reset_at":account.reset_at,
-                "error_class":account.error_class})
+                "age_seconds":account.age_seconds,"error_class":account.error_class})
         })
         .collect();
     let mut result = json!({
@@ -319,7 +329,12 @@ fn capacity_facts(pool: &Pool) -> Value {
             result["used_percent"] = json!(account.used_percent);
             result["reset_at"] = json!(account.reset_at);
         }
-        None => result["error_class"] = json!("no_fresh_account_snapshot"),
+        None => {
+            if pool.accounts.iter().any(|account| account.state == "stale") {
+                result["state"] = json!("stale");
+            }
+            result["error_class"] = json!("no_fresh_account_snapshot");
+        }
     }
     result
 }
@@ -344,7 +359,8 @@ mod tests {
                 .iter()
                 .any(|a| a.used_percent == Some(19.) && a.remaining.is_none())
         );
-        assert!(q.accounts.iter().any(|a| a.state == "unknown"));
+        assert!(q.accounts.iter().any(|a| a.state == "stale"));
+        assert!(q.accounts.iter().any(|a| a.age_seconds == Some(309)));
         // Freshness keeps two honest classes: minutes old vs a collector that
         // stopped a day ago. BTreeMap keeps account order stable.
         let classes: Vec<&str> = stale
@@ -381,7 +397,12 @@ mod tests {
         let mut b = BackendQuota::unknown("ocx", "call_count_unreported");
         b.state = "reported".into();
         b.used_percent = Some(9.);
-        let stale = || BackendQuota::unknown("ocx", "snapshot_collector_stale");
+        let stale = || {
+            let mut account = BackendQuota::unknown("ocx", "snapshot_collector_stale");
+            account.state = "stale".into();
+            account.age_seconds = Some(86_401);
+            account
+        };
         let fresh = capacity_facts(&Pool {
             mode: Mode::Sum,
             accounts: vec![a, b, stale()],
@@ -402,7 +423,8 @@ mod tests {
             inventory_error: None,
             membership: "unreported",
         });
-        assert_eq!(cold["state"], "unknown");
+        assert_eq!(cold["state"], "stale");
+        assert_eq!(cold["accounts"][0]["age_seconds"], 86_401);
         assert_eq!(cold["error_class"], "no_fresh_account_snapshot");
         assert!(cold["used_percent"].is_null());
     }
