@@ -871,6 +871,7 @@ impl MultiOwner {
                     data["complete"] = next["complete"].clone();
                 }
             }
+            super::registry_cleanup::maintain(binding, &mut data, &ctx, field, &args).await;
             let Some(items) = data.get(field).and_then(Value::as_array) else {
                 return Err(unavailable());
             };
@@ -888,8 +889,6 @@ impl MultiOwner {
                 };
             total_hits += data.get("total_hits").and_then(Value::as_u64).unwrap_or(0);
             has_more |= data.get("has_more") == Some(&Value::Bool(true));
-            // The rows already sit in the merged `field` array; repeating them
-            // per source doubled every fan-out answer.
             if let Some(object) = data.as_object_mut() {
                 object.remove(field);
                 object.insert(format!("{field}_count"), json!(item_count));

@@ -189,6 +189,7 @@ pub fn excerpt(text: &str, budget: usize) -> String {
 pub fn classify(runtime: &str, event: Option<&str>) -> &'static str {
     match runtime {
         "owner_unreachable" => "owner_unreachable",
+        "stale" => "stale",
         "active" | "running" | "busy" => "running",
         "failed" | "systemError" => "failed",
         "stopped" | "archived" => "stopped",
