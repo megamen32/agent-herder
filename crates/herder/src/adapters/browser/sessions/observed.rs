@@ -85,6 +85,56 @@ pub(super) fn session(
 mod tests {
     use super::*;
     #[test]
+    fn listing_rows_use_cached_status_without_changing_unknown_fallback() {
+        let config = super::super::Config {
+            provider: super::super::Provider::ChatGpt,
+            identity: crate::adapters::cdp::CdpTargetIdentity {
+                node_id: "node".into(),
+                instance_id: "instance".into(),
+                browser_context_id: "context".into(),
+                target_id: "target".into(),
+            },
+            endpoint: String::new(),
+            scope: "observed-row-test".into(),
+            origin_port: None,
+            extension: None,
+            browser_id: None,
+            bezbrowser_namespace: None,
+            bezbrowser_legacy_namespace: None,
+            bezbrowser: None,
+            home: "/observed-row-test".into(),
+            cwd: "/observed-row-test".into(),
+        };
+        OBSERVED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(
+                key(&config, "cached"),
+                Observation {
+                    activity: BrowserActivity::Busy,
+                    at_ms: 123,
+                },
+            );
+        for (remote, expected_status, expected_time) in [
+            ("cached", "running", Some(123)),
+            ("unseen", "unknown", None),
+        ] {
+            let row = session(
+                &config,
+                remote,
+                remote,
+                BrowserActivity::Unknown,
+                Some(remote),
+            );
+            assert_eq!(row["status"], expected_status);
+            assert_eq!(
+                row.get("lastActivity").and_then(|v| v.as_u64()),
+                expected_time
+            );
+        }
+    }
+    #[test]
     fn observations_keep_latest_known_status() {
         use BrowserActivity::{Busy, Idle, Unknown};
         let old = Some(Observation {
