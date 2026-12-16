@@ -37,6 +37,14 @@ describe('NoticePlace scoped Rust MCP port', () => {
     expect(client.connect).toHaveBeenCalledTimes(1);
     expect(client.callTool).toHaveBeenCalledTimes(2);
   });
+
+  it('connects through the explicit endpoint, not only the built-in relay URL', async () => {
+    const client: NoticePlaceMcpClient = { connect: vi.fn(async () => undefined), callTool: vi.fn(async () => ({ structuredContent: { ok: true } })), close: vi.fn(async () => undefined) };
+    let endpoint: URL | undefined;
+    const port = new NoticePlaceMcpPort(async () => 'private', () => client, (url) => { endpoint = url; return {}; }, 'https://herder-direct.example/mcp');
+    await port.call('session_list', {});
+    expect(endpoint?.href).toBe('https://herder-direct.example/mcp');
+  });
 });
 
 

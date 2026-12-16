@@ -43,6 +43,35 @@ const messages = { page: { messages: [
   { id: 'a1', role: 'assistant', turnId: 'turn-exact', text: 'done' },
 ] } };
 
+const { noticePlaceMcpPortMock } = vi.hoisted(() => ({ noticePlaceMcpPortMock: vi.fn() }));
+vi.mock('../src/automation/v1-noticeplace-mcp.js', () => ({ NoticePlaceMcpPort: noticePlaceMcpPortMock }));
+vi.mock('../src/adapters/opencode.js', () => ({ OpenCodeAdapter: class { async init(): Promise<void> {} } }));
+
+describe('createNoticePlaceRuntime protected endpoint wiring', () => {
+  it('passes the validated protected profile endpoint to the MCP port', async () => {
+    const temp = await mkdtemp(join(tmpdir(), 'herder-noticeplace-endpoint-'));
+    const envFile = join(temp, 'fixture.env');
+    const profileFile = join(temp, 'gptadmin-profile.json');
+    await writeFile(envFile, 'NOTICEPLACE_TEST_BEARER=fixture-bearer\n', { mode: 0o600 });
+    await writeFile(profileFile, JSON.stringify({ endpoint: 'https://herder-direct.example/mcp', authorization: 'Bearer fixture-token' }), { mode: 0o600 });
+    process.env.NOTICEPLACE_TEST_BEARER = 'fixture-bearer';
+    try {
+      const config = {
+        incidentProgressPlanId: 'repair', noticeplaceBearerEnv: 'NOTICEPLACE_TEST_BEARER', noticeplaceEnvFile: envFile,
+        gptadmin: { target: 'test', profileFile }, policyPath: join(temp, 'policy.json'), stateDirectory: temp, cwd: temp,
+        instance: { instanceRef: 'opencode-noticeplace-local', harness: 'opencode', model: 'minimax-coding-plan/MiniMax-M3.1-Flash', deliveryMode: 'queue', baseUrl: 'http://127.0.0.1:4095' },
+      } as never;
+      // The protected policy file is absent on purpose: construction wires the port
+      // before the policy gate stops the launch, so the wiring is observable here.
+      await expect(createNoticePlaceRuntime(config)).rejects.toThrow('noticeplace_launch_policy_unavailable');
+      expect(noticePlaceMcpPortMock.mock.calls.at(-1)?.at(-1)).toBe('https://herder-direct.example/mcp');
+    } finally {
+      delete process.env.NOTICEPLACE_TEST_BEARER;
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('NoticePlace runtime Rust snapshot contract', () => {
   it('derives terminal turn from native messages and a stable revision from row plus messages', () => {
     const snapshot = noticePlaceSnapshot(row, messages);

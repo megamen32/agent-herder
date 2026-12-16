@@ -190,7 +190,7 @@ export async function createNoticePlaceRuntime(config:Config) {
   if(typeof profile.endpoint!=='string'||typeof auth!=='string'||!auth||typeof process.env[config.noticeplaceBearerEnv]!=='string')throw new Error('noticeplace_protected_profile_incomplete');
   const token=auth.replace(/^Bearer\s+/iu,'');
   if(!token||/\r|\n/u.test(token))throw new Error('noticeplace_protected_profile_incomplete');
-  const mcp=new NoticePlaceMcpPort(async()=>token);
+  const mcp=new NoticePlaceMcpPort(async()=>token,undefined,undefined,profile.endpoint);
   const port={call:(tool:'session_list'|'session_create'|'deliver_message'|'compat_task'|'session_stop'|'session_messages',args:Record<string,unknown>,_operationKey?:string)=>mcp.call(tool,args)};
   const stateDir=resolve(config.stateDirectory);
   const instance={instanceRef:config.instance.instanceRef,harness:'opencode' as const,model:NOTICEPLACE_V1_MODEL as typeof NOTICEPLACE_V1_MODEL,cwd:resolve(config.cwd),deliveryMode:config.instance.deliveryMode};
