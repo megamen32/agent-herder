@@ -1,3 +1,6 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { LogsPage, LOGS_PAGE_HREF } from "../src/web-ui/logs-page.js";
 import { describe, expect, it } from "vitest";
 import {
   chipFields, filterEvents, formatLogTime, inferLevel, levelClass, lineToRow, logFacets, mergeEvents, messageTemplate,
@@ -197,4 +200,13 @@ describe("readLogWindow", () => {
       expect(calls).toBe(1);
     }
   });
+});
+
+it("renders a standalone logs page with a way back to chats", () => {
+  const page = renderToStaticMarkup(createElement(LogsPage));
+  expect(LOGS_PAGE_HREF).toBe("/?page=logs");
+  expect(page).toContain('<main class="logs-page">');
+  expect(page).toContain('href="/"');
+  expect(page).toContain("Сводка повторов");
+  expect(page).not.toContain("herder-chat-list");
 });
