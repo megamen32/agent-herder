@@ -25,6 +25,11 @@ impl ScopedAuthority {
 }
 
 impl ListRead<'_> {
+    // A pending SQLite commit can block a second reader behind our own snapshot.
+    pub(crate) fn connection(&self) -> &rusqlite::Connection {
+        self.writer.connection()
+    }
+
     pub(crate) fn resolve(
         &self,
         identity: &ConnectionIdentity,
