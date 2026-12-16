@@ -35,6 +35,12 @@ fn settings(text: &str) -> Option<(u16, String)> {
     Some((port?, key?))
 }
 
+fn limit_accounts(mut ids: Vec<String>) -> (Vec<String>, bool) {
+    let partial = ids.len() > 64;
+    ids.truncate(64);
+    (ids, partial)
+}
+
 fn parse_usage(id: &str, data: &Value) -> Value {
     let credits = &data["quotas"]["credits"];
     let amount = credits["remaining"]
@@ -47,8 +53,13 @@ fn parse_usage(id: &str, data: &Value) -> Value {
         "available_usd":amount,"balance_usd":null})
 }
 
-pub fn merge(mut direct: Value, accounts: Option<Vec<Value>>) -> Value {
-    if let Some(accounts) = accounts {
+pub struct AccountRead {
+    pub accounts: Vec<Value>,
+    pub partial: bool,
+}
+
+pub fn merge(mut direct: Value, reading: Option<AccountRead>) -> Value {
+    if let Some(AccountRead { accounts, partial }) = reading {
         if direct["state"] != "reported" && accounts.iter().any(|a| a["state"] == "reported") {
             direct["state"] = json!("reported");
             direct["error_class"] = if accounts.iter().any(|a| a["balance_usd"].is_number()) {
@@ -59,6 +70,7 @@ pub fn merge(mut direct: Value, accounts: Option<Vec<Value>>) -> Value {
             direct["source"] = json!("omniroute_usage_api");
         }
         direct["accounts"] = json!(accounts);
+        direct["accounts_partial"] = json!(partial);
     }
     direct
 }
@@ -90,7 +102,7 @@ fn merge_direct(mut account: Value, direct: &Value) -> Value {
     account
 }
 
-fn load() -> Option<(u16, String, Vec<String>)> {
+fn load() -> Option<(u16, String, Vec<String>, bool)> {
     let file = crate::application::router_quota::path("OMNIROUTE_HOME", ".omniroute", ".env")?;
     let text = super::opencodex_live_quota::read_small(&file, 256 * 1024)?;
     let (port, key) = settings(&text)?;
@@ -100,17 +112,18 @@ fn load() -> Option<(u16, String, Vec<String>)> {
     )
     .ok()?;
     db.busy_timeout(Duration::from_millis(150)).ok()?;
-    let mut stmt = db.prepare("SELECT id FROM provider_connections WHERE provider='openrouter' AND is_active=1 ORDER BY priority,id LIMIT 64").ok()?;
+    let mut stmt = db.prepare("SELECT id FROM provider_connections WHERE provider='openrouter' AND is_active=1 ORDER BY priority,id LIMIT 65").ok()?;
     let ids = stmt
         .query_map([], |r| r.get(0))
         .ok()?
         .collect::<Result<Vec<String>, _>>()
         .ok()?;
-    Some((port, key, ids))
+    let (ids, partial) = limit_accounts(ids);
+    Some((port, key, ids, partial))
 }
 
-pub async fn read() -> Option<Vec<Value>> {
-    let (port, key, ids) = tokio::task::spawn_blocking(load).await.ok()??;
+pub async fn read() -> Option<AccountRead> {
+    let (port, key, ids, partial) = tokio::task::spawn_blocking(load).await.ok()??;
     let client = Client::builder()
         .no_proxy()
         .redirect(Policy::none())
@@ -166,7 +179,10 @@ pub async fn read() -> Option<Vec<Value>> {
             }
         }
     });
-    Some(futures_util::future::join_all(futures).await)
+    Some(AccountRead {
+        accounts: futures_util::future::join_all(futures).await,
+        partial,
+    })
 }
 
 #[cfg(test)]

@@ -1,6 +1,14 @@
 use super::*;
 
 #[test]
+fn account_limit_warns_when_inventory_is_incomplete() {
+    for (count, kept, partial) in [(0, 0, false), (64, 64, false), (65, 64, true)] {
+        let (ids, warning) = limit_accounts((0..count).map(|i| i.to_string()).collect());
+        assert_eq!((ids.len(), warning), (kept, partial));
+    }
+}
+
+#[test]
 fn direct_result_adds_balance_without_losing_account_identity() {
     for (direct, expected) in [
         (
@@ -102,8 +110,15 @@ fn merge_keeps_direct_balance_and_adds_account_readings() {
             None,
         ),
     ] {
-        let result = merge(direct, Some(accounts));
+        let result = merge(
+            direct,
+            Some(AccountRead {
+                accounts,
+                partial: true,
+            }),
+        );
         assert_eq!(result["state"], state);
         assert_eq!(result["source"].as_str(), source);
+        assert_eq!(result["accounts_partial"], true);
     }
 }
