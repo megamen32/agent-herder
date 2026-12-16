@@ -36,6 +36,7 @@ fn settings(text: &str) -> Option<(u16, String)> {
 }
 
 fn limit_accounts(mut ids: Vec<String>) -> (Vec<String>, bool) {
+    // shortcut: pools above 64 accounts are partial; paginate when larger pools are needed.
     let partial = ids.len() > 64;
     ids.truncate(64);
     (ids, partial)
