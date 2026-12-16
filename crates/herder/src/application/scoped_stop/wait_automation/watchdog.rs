@@ -10,7 +10,7 @@ use crate::application::{
         mcp_stop::{BrowserInputInterrupt, latest_input},
     },
 };
-use crate::domain::auto_continue::{delay, fresh_since, retry_due};
+use crate::domain::auto_continue::{delay, retry_due};
 use crate::domain::stall_watchdog::{Action, Config, History, Snapshot, Status, Strategy, decide};
 
 mod handoff;
@@ -406,9 +406,7 @@ impl WaitAutomationApplication {
         {
             s = State::default();
         }
-        let baseline = w.initial_order.filter(|_| revision == 0);
-        s.auto.fresh = fresh_since(s.auto.fresh, order, input_order, baseline);
-        s.auto.order = order.max(input_order);
+        s.auto = auto_continue::observe_order(s.auto, order, input_order, w.initial_order);
         s.generation = generation;
         s.input = input.0.clone();
         let delivery = auto_continue::Delivery {

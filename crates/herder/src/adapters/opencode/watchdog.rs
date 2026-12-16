@@ -1,4 +1,7 @@
-use super::{control::OpenCodeSessionControl, read::OpenCodeSessionReader};
+use super::{
+    control::OpenCodeSessionControl,
+    read::{OpenCodeSessionReader, OpenCodeSessionTime},
+};
 use crate::{
     application::scoped_stop::{InterruptAttempt, mcp_stop::BrowserInputInterrupt},
     domain::address::SessionAddress,
@@ -138,6 +141,10 @@ fn live_status(
     }
 }
 
+fn same_turn(before: &OpenCodeSessionTime, after: &OpenCodeSessionTime) -> bool {
+    before.busy == after.busy && before.idle == after.idle
+}
+
 impl BrowserInputInterrupt for OpenCodeSessionControl {
     fn watchdog_supported(&self) -> bool {
         self.connection().api().has_synthetic_queue
@@ -161,31 +168,37 @@ impl BrowserInputInterrupt for OpenCodeSessionControl {
             .ok()?
             .block_on(async {
                 let id = &address.native_session_id;
-                let reply = peer
-                    .request(
-                        "watchdog",
-                        reqwest::Method::GET,
-                        &format!("/api/session/{id}/message?order=desc&limit=200"),
-                    )
-                    .ok()?
-                    .send()
-                    .await
-                    .ok()?;
-                if !reply.status().is_success() {
-                    return None;
+                let reader = OpenCodeSessionReader::new(peer.clone());
+                let mut session = reader.get_session(address, "watchdog").await.ok()?;
+                for _ in 0..2 {
+                    let before = session.time;
+                    let reply = peer
+                        .request(
+                            "watchdog",
+                            reqwest::Method::GET,
+                            &format!("/api/session/{id}/message?order=desc&limit=200"),
+                        )
+                        .ok()?
+                        .send()
+                        .await
+                        .ok()?;
+                    if !reply.status().is_success() {
+                        return None;
+                    }
+                    let page = reply.json::<Value>().await.ok()?;
+                    session = reader.get_session(address, "watchdog").await.ok()?;
+                    if !same_turn(&before, &session.time) {
+                        continue;
+                    }
+                    let status = live_status(
+                        session.time.is_busy()?,
+                        session.needs_permission == Some(true),
+                        session.time.archived.is_some(),
+                        session.outcome.as_deref(),
+                    )?;
+                    return native(id, status, page["data"].as_array()?);
                 }
-                let page = reply.json::<Value>().await.ok()?;
-                let session = OpenCodeSessionReader::new(peer.clone())
-                    .get_session(address, "watchdog")
-                    .await
-                    .ok()?;
-                let status = live_status(
-                    session.time.is_busy()?,
-                    session.needs_permission == Some(true),
-                    session.time.archived.is_some(),
-                    session.outcome.as_deref(),
-                )?;
-                native(id, status, page["data"].as_array()?)
+                None
             })
     }
 }
@@ -193,6 +206,22 @@ impl BrowserInputInterrupt for OpenCodeSessionControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watchdog_rejects_turn_changes_even_when_both_reads_are_idle() {
+        let time = |busy, idle| OpenCodeSessionTime {
+            created: 0.,
+            updated: 0.,
+            busy: Some(busy),
+            idle: Some(idle),
+            archived: None,
+        };
+        let before = time(1., 3.);
+        assert!(same_turn(&before, &before));
+        for after in [time(2., 3.), time(1., 4.), time(4., 5.)] {
+            assert!(!same_turn(&before, &after));
+        }
+    }
 
     #[test]
     fn watchdog_only_latest_finished_answer_for_exact_input() {

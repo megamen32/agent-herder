@@ -8,6 +8,29 @@ use crate::domain::auto_continue::{
 use crate::domain::stall_watchdog::Status;
 
 pub(super) use policy::KEY;
+
+pub(super) fn observe_order(
+    history: policy::History,
+    previous: i64,
+    current: i64,
+    initial: Option<i64>,
+) -> policy::History {
+    // Stop and blocked ticks can leave a persisted row without an observed order.
+    policy::History {
+        fresh: policy::fresh_since(history.fresh, previous, current, initial),
+        order: previous.max(current),
+        ..history
+    }
+}
+
+#[test]
+fn watchdog_saved_empty_history_keeps_startup_boundary() {
+    for (previous, current, fresh) in [(0, 11, true), (0, 10, false), (11, 11, false)] {
+        let history = observe_order(policy::History::default(), previous, current, Some(10));
+        assert_eq!((history.fresh, history.order), (fresh, current));
+    }
+}
+
 type Input = (String, String, String, Option<String>);
 
 #[derive(Clone, Copy)]
