@@ -897,7 +897,7 @@ impl MultiOwner {
         if paged_search {
             let mut scope = args.clone();
             let cursor = scope.remove("cursor");
-            let snapshot = URL_SAFE_NO_PAD.encode(Sha256::digest(json!([&self.primary().policy.principal.0, scope, &rows, &sources]).to_string().as_bytes()));
+            let snapshot = URL_SAFE_NO_PAD.encode(Sha256::digest(json!([&self.primary().policy.principal.0, scope, &rows, owner_fleet::snapshot_sources(&sources)]).to_string().as_bytes()));
             let offset = if let Some(cursor) = cursor.filter(|v| !v.is_null()) {
                 let Some(cursor) = cursor.as_str().filter(|s| s.len() <= 4096) else {
                     return Ok(denied("invalid_cursor"));

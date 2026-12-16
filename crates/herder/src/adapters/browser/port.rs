@@ -15,12 +15,15 @@ pub(super) enum Page {
     Zai(ZaiReader),
 }
 
+#[test]
+fn cold_account_limit_still_uses_the_not_submitted_refusal() {
+    assert_eq!(RpcError::from(ChatGptReadError::ProviderStatus(429)), RpcError::Unavailable);
+}
+
 impl From<ChatGptReadError> for RpcError {
     fn from(value: ChatGptReadError) -> Self {
         match value {
             ChatGptReadError::ProviderStatus(404) => Self::Missing,
-            ChatGptReadError::ProviderStatus(429) => Self::RateLimited(None),
-            ChatGptReadError::RateLimited(ms) => Self::RateLimited(Some(ms)),
             ChatGptReadError::AccountMismatch | ChatGptReadError::WrongOrigin => Self::Identity,
             _ => Self::Unavailable,
         }
@@ -401,7 +404,11 @@ impl Page {
     ) -> Result<Value, RpcError> {
         let rows = match self {
             Self::ChatGpt(page) => {
-                let rows = page.read_conversation(remote).await?;
+                let rows = page.read_conversation(remote).await.map_err(|error| match error {
+                    ChatGptReadError::ProviderStatus(429) => RpcError::RateLimited(None),
+                    ChatGptReadError::RateLimited(ms) => RpcError::RateLimited(Some(ms)),
+                    other => RpcError::from(other),
+                })?;
                 let skip = rows.len().saturating_sub(limit);
                 rows.into_iter()
                     .skip(skip)

@@ -18,24 +18,72 @@ fn partial_reads_keep_healthy_owners_but_never_mask_access_denial() {
 }
 
 pub(super) fn unavailable_source(binding: &BoundOwner, failure: Option<&Value>) -> Option<Value> {
+    source(
+        &binding.instance.instance_id,
+        &binding.instance.node.0,
+        &binding.harness,
+        binding.startup_reason.as_deref(),
+        failure,
+    )
+}
+
+fn source(
+    owner: &str,
+    node: &str,
+    harness: &str,
+    startup: Option<&str>,
+    failure: Option<&Value>,
+) -> Option<Value> {
     let failure = failure?;
     let code = failure["code"].as_str()?;
     if !optional_read_error(Some(code)) {
         return None;
     }
-    let mut error = json!({"code":code,"effect":"none","owner":binding.instance.instance_id});
+    let mut error = json!({"code":code,"effect":"none","owner":owner});
     for key in ["stage", "error", "retry_after_ms"] {
         if let Some(value) = failure.get(key) {
             error[key] = value.clone();
         }
     }
-    if let Some(startup_reason) = binding.startup_reason.as_deref() {
+    if let Some(startup_reason) = startup {
         error["reason"] = json!(startup_reason);
     }
-    Some(
-        json!({"instance_ref":binding.instance.instance_id,"node_ref":binding.instance.node.0,
-        "harness":binding.harness,"error":error}),
-    )
+    Some(json!({"instance_ref":owner,"node_ref":node,"harness":harness,"error":error}))
+}
+
+pub(super) fn snapshot_sources(sources: &[Value]) -> Vec<Value> {
+    let mut stable = sources.to_vec();
+    for item in &mut stable {
+        if let Some(error) = item.get_mut("error").and_then(Value::as_object_mut) {
+            error.remove("retry_after_ms");
+        }
+    }
+    stable
+}
+
+#[test]
+fn owner_is_trusted_and_only_delay_is_excluded_from_cursor() {
+    let make = |failure: Option<&Value>| source("a", "node", "chatgpt", Some("offline"), failure);
+    for invalid in [
+        None,
+        Some(json!({})),
+        Some(json!({"code":1})),
+        Some(json!({"code":"unauthorized"})),
+    ] {
+        assert_eq!(make(invalid.as_ref()), None);
+    }
+    let a = make(Some(&json!({"code":"owner_read_cooling_down","owner":"fake","stage":"owner","error":"cooling_down","retry_after_ms":500}))).unwrap();
+    assert_eq!(
+        a,
+        json!({"instance_ref":"a","node_ref":"node","harness":"chatgpt","error":{
+        "owner":"a","code":"owner_read_cooling_down","effect":"none","stage":"owner","error":"cooling_down","retry_after_ms":500,"reason":"offline"}})
+    );
+    let mut b = a.clone();
+    b["error"]["retry_after_ms"] = json!(100);
+    let snapshot = snapshot_sources(&[a]);
+    assert_eq!(snapshot, snapshot_sources(std::slice::from_ref(&b)));
+    b["error"]["stage"] = json!("rpc");
+    assert_ne!(snapshot, snapshot_sources(&[b]));
 }
 
 /// A read that failed on one instance must not discard the other instances'
