@@ -806,24 +806,14 @@ impl MultiOwner {
                 async move { (binding, call.await) }
             });
         let mut failed_sources = Vec::new();
-        for (binding, result) in futures_util::future::join_all(reads).await {
+        'owners: for (binding, result) in futures_util::future::join_all(reads).await {
             let CallToolResponse::Complete(result) = result? else {
                 return Err(unavailable());
             };
             if result.is_error == Some(true) {
-                let code = result
-                    .structured_content
-                    .as_ref()
-                    .and_then(|error| error.get("code"))
-                    .and_then(Value::as_str);
-                // One unreachable or busy instance must not discard the other
-                // instances' verified data. Its failure stays visible.
-                if owner_fleet::optional_read_error(code) {
+                if let Some(source) = owner_fleet::unavailable_source(binding, result.structured_content.as_ref()) {
                     complete = false;
-                    failed_sources.push(owner_fleet::unavailable_source(
-                        binding,
-                        code.unwrap_or("source_unavailable"),
-                    ));
+                    failed_sources.push(source);
                     continue;
                 }
                 return Ok(result.into());
@@ -848,6 +838,11 @@ impl MultiOwner {
                         return Err(unavailable());
                     };
                     if result.is_error == Some(true) {
+                        if let Some(source) = owner_fleet::unavailable_source(binding, result.structured_content.as_ref()) {
+                            complete = false;
+                            failed_sources.push(source);
+                            continue 'owners;
+                        }
                         return Ok(result.into());
                     }
                     let Some(next) = result.structured_content else {

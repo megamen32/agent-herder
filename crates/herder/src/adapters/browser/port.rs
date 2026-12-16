@@ -19,6 +19,8 @@ impl From<ChatGptReadError> for RpcError {
     fn from(value: ChatGptReadError) -> Self {
         match value {
             ChatGptReadError::ProviderStatus(404) => Self::Missing,
+            ChatGptReadError::ProviderStatus(429) => Self::RateLimited(None),
+            ChatGptReadError::RateLimited(ms) => Self::RateLimited(Some(ms)),
             ChatGptReadError::AccountMismatch | ChatGptReadError::WrongOrigin => Self::Identity,
             _ => Self::Unavailable,
         }

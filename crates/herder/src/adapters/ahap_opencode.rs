@@ -302,15 +302,15 @@ impl AhapOpenCode {
             && self.mutation_ready()
     }
 
-    /// Invoke only a method advertised by the existing TypeScript port.
-    /// No retries, inferred completeness, or native protocol implementation.
+    pub fn owner_read(&self, method: &str, params: Value) -> Result<Value, AhapError> {
+        self.client.call(method, params)
+    }
+
     pub fn raw_call(&self, method: &str, params: Value) -> Result<Value, ReadError> {
-        if !self.client.supports(method) {
-            return Err(ReadError(format!("AHAP method not advertised: {method}")));
-        }
-        self.client
-            .call(method, params)
-            .map_err(|_| ReadError(format!("AHAP {method} unavailable")))
+        self.owner_read(method, params).map_err(|err| match err {
+            AhapError::Unsupported => ReadError(format!("AHAP method not advertised: {method}")),
+            _ => ReadError(format!("AHAP {method} unavailable")),
+        })
     }
 
     pub fn list_sessions(&self, options: Value) -> Result<Value, ReadError> {

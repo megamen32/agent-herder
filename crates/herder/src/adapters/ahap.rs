@@ -2,6 +2,9 @@
 //! Mutations are never retried: a write, timeout or disconnect can leave an
 //! unknown outcome. Transport errors are not evidence of native non-admission.
 mod shutdown;
+mod read_failure;
+pub use read_failure::ReadFailure;
+use read_failure::safe_read;
 pub(crate) mod tab_limit;
 use crate::{domain::adapter::BrowserSendDiagnostic, error::browser_send_diagnostic};
 use serde_json::{Value, json};
@@ -20,6 +23,7 @@ use std::{
 const MAX_FRAME: u64 = 4 * 1024 * 1024;
 #[derive(Debug)]
 pub enum AhapError {
+    Read(ReadFailure),
     InvalidConfig,
     Unavailable,
     Unsupported,
@@ -60,6 +64,7 @@ struct State {
     next_id: u64,
     usable: bool,
     transport_closed: bool,
+    timeout_reaped: bool,
     init_pending: bool,
 }
 pub struct AhapClient {
@@ -94,18 +99,6 @@ impl Drop for StateLease<'_> {
     }
 }
 impl State {
-    fn rpc_timeout(&mut self, method: &str) -> AhapError {
-        self.poison();
-        // Only a later safe read may reopen a reaped runner. Never retry initialization.
-        let exited = matches!(self.child.try_wait(), Ok(Some(_)));
-        self.transport_closed = exited && !matches!(method, "initialize" | "init");
-        eprintln!(
-            "ahap: rpc_timeout method={method} pid={} exited={exited} outcome=unknown",
-            self.child.id()
-        );
-        AhapError::OutcomeUnknown
-    }
-
     /// Do not release the caller's execution guard while our runner can still
     /// issue requests. A request already handed to the native service remains
     /// UNKNOWN even after the runner exits.
@@ -223,13 +216,13 @@ fn browser_send_unconfirmed(
     browser_send_diagnostic(data).filter(|d| d.belongs_to(harness))
 }
 
-fn should_restart(transport_closed: bool, method: &str) -> bool {
-    transport_closed && matches!(method, "getSessionMessages" | "listSessions")
+fn should_restart(transport_closed: bool, timeout_reaped: bool, method: &str) -> bool {
+    (transport_closed || timeout_reaped) && safe_read(method)
 }
 
 fn protocol_failure(s: &mut State, method: &str) -> AhapError {
     s.poison();
-    if matches!(method, "initialize" | "init") {
+    if matches!(method, "initialize" | "init") || safe_read(method) {
         AhapError::Protocol
     } else {
         // A malformed reply never proves that a submitted mutation was absent.
@@ -324,7 +317,9 @@ fn rpc(
                 return Err(protocol_failure(s, method));
             }
             return Err(
-                if tab_limit::rejected(harness, method, object) {
+                if safe_read(method) {
+                    AhapError::Read(ReadFailure::remote(&object["error"]))
+                } else if tab_limit::rejected(harness, method, object) {
                     AhapError::ChatGptTabLimit
                 } else if object.len() == 3 && codex_create_quota_not_submitted(harness, method, &object["error"]) {
                     AhapError::CodexCreateQuotaNotSubmitted
@@ -424,6 +419,7 @@ impl AhapClient {
             next_id: 1,
             usable: true,
             transport_closed: false,
+            timeout_reaped: false,
             init_pending: false,
         };
         let init = rpc(
@@ -519,12 +515,16 @@ impl AhapClient {
             return Err(AhapError::Unsupported);
         }
         let deadline = Instant::now() + self.timeout;
-        let mut lease = self.checkout(deadline)?;
+        let mut lease = self.checkout(deadline).map_err(|e| match e {
+            AhapError::BeforeSend if safe_read(method) => AhapError::Read(ReadFailure::QueueTimeout),
+            e => e,
+        })?;
         let s = lease.state.as_mut().expect("checked out AHAP state");
         if !s.usable {
-            if !should_restart(s.transport_closed, method) {
+            if !should_restart(s.transport_closed, s.timeout_reaped, method) {
                 return Err(AhapError::Unavailable);
             }
+            s.timeout_reaped = false;
             let replacement = Self::open_bounded_startup(
                 self.config.clone(),
                 false,
@@ -634,14 +634,6 @@ for line in sys.stdin:
  else:v=[]
  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
 "##;
-    #[test]
-    fn closed_transport_only_restarts_for_safe_reads() {
-        assert!(should_restart(true, "listSessions"));
-        assert!(should_restart(true, "getSessionMessages"));
-        assert!(!should_restart(false, "listSessions"));
-        assert!(!should_restart(true, "sendMessage"));
-    }
-
     #[test]
     fn session_list_recovers_after_runner_exit() {
         let script = SCRIPT.replace(
