@@ -121,4 +121,11 @@ fn merge_keeps_direct_balance_and_adds_account_readings() {
         assert_eq!(result["source"].as_str(), source);
         assert_eq!(result["accounts_partial"], true);
     }
+    let direct = json!({"state":"unknown","accounts":[{"backend_id":"omni-a","windows":[{"window":"daily"}]}]});
+    let report = AccountRead {
+        accounts: vec![json!({"backend_id":"omni-a","state":"reported","balance_usd":1.0})],
+        partial: false,
+    };
+    let result = merge(direct, Some(report));
+    assert_eq!(result["accounts"][0]["windows"][0]["window"], "daily");
 }

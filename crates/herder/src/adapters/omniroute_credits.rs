@@ -59,7 +59,11 @@ pub struct AccountRead {
 }
 
 pub fn merge(mut direct: Value, reading: Option<AccountRead>) -> Value {
-    if let Some(AccountRead { accounts, partial }) = reading {
+    if let Some(AccountRead {
+        mut accounts,
+        partial,
+    }) = reading
+    {
         if direct["state"] != "reported" && accounts.iter().any(|a| a["state"] == "reported") {
             direct["state"] = json!("reported");
             direct["error_class"] = if accounts.iter().any(|a| a["balance_usd"].is_number()) {
@@ -68,6 +72,16 @@ pub fn merge(mut direct: Value, reading: Option<AccountRead>) -> Value {
                 json!("balance_or_key_limit_ambiguous")
             };
             direct["source"] = json!("omniroute_usage_api");
+        }
+        if let Some(previous) = direct["accounts"].as_array() {
+            for account in &mut accounts {
+                if let Some(old) = previous
+                    .iter()
+                    .find(|old| old["backend_id"] == account["backend_id"])
+                {
+                    account["windows"] = old["windows"].clone();
+                }
+            }
         }
         direct["accounts"] = json!(accounts);
         direct["accounts_partial"] = json!(partial);
