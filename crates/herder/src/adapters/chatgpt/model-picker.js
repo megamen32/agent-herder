@@ -1,6 +1,8 @@
 // DOM I/O for the ChatGPT model picker: perform the step herder chose
 // (native/model_step.rs decides) and return what the picker shows now.
-async function useChatGptModelPicker(request, {visible}) {
+async function useChatGptModelPicker(request, {visible, exact}) {
+  // Never touch a picker on a conversation other than the target one.
+  if (request.id && !exact(request.id)) return {picker: null, open: false, heading: null, radios: [], level: null, value: null};
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const picker = () => [...document.querySelectorAll('button[data-selected-reasoning-effort]')].find(visible) ?? null;
   const menu = () => [...document.querySelectorAll('[role="menu"]')].find(m => m.querySelector('[data-model-picker-view],[data-reasoning-slider]')) ?? null;

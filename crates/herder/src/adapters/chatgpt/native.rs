@@ -398,7 +398,7 @@ impl ChatGptReader {
         let ticket = RandomState::new().hash_one(()).to_string();
         let args =
             json!({"id": conversation_id, "text": text, "ticket": ticket, "recovery": recovery});
-        self.select_model().await; let mut baseline = args.clone();
+        self.select_model(conversation_id).await; let mut baseline = args.clone();
         if conversation_id.is_none() && let Some((priors, until)) = prior_homes {
             baseline["priorHomes"] = json!(priors); baseline["clearBefore"] = until.into();
         }

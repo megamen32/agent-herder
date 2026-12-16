@@ -127,6 +127,12 @@ fn checked(o: &Observation) -> Option<usize> {
     o.radios.iter().position(|r| r.checked)
 }
 
+/// `Selected` only when the menu heading shows the whole wanted label,
+/// e.g. a radio click that did not land leaves the old model.
+fn confirmed(wanted: &str, o: &Observation) -> Outcome {
+    if label_matches(&heading(o), wanted) { Outcome::Selected } else { Outcome::UnknownModel }
+}
+
 /// The next step towards `wanted`, given what the picker shows now.
 pub(super) fn next(wanted: &str, o: &Observation, progress: Progress) -> (Step, Progress) {
     use Progress::*;
@@ -153,10 +159,10 @@ pub(super) fn next(wanted: &str, o: &Observation, progress: Progress) -> (Step, 
                 _ => next(wanted, o, picked),
             }
         }
-        p @ Picked { level: None, .. } => (Step::Close(Outcome::Selected), p),
+        p @ Picked { level: None, .. } => (Step::Close(confirmed(wanted, o)), p),
         Picked { level: Some(level), start } => {
             if label_matches(level_name(o), &level) {
-                (Step::Close(Outcome::Selected), Picked { level: Some(level), start })
+                (Step::Close(confirmed(wanted, o)), Picked { level: Some(level), start })
             } else if o.level.is_none() {
                 next(wanted, o, RestoreRadio { start })
             } else {
@@ -165,7 +171,7 @@ pub(super) fn next(wanted: &str, o: &Observation, progress: Progress) -> (Step, 
         }
         Climb { level, start, rights } => {
             if label_matches(level_name(o), &level) {
-                (Step::Close(Outcome::Selected), Climb { level, start, rights })
+                (Step::Close(confirmed(wanted, o)), Climb { level, start, rights })
             } else if rights >= SLIDER_STEPS {
                 next(wanted, o, RestoreRadio { start })
             } else {

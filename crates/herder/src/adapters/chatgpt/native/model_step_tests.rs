@@ -107,3 +107,12 @@ fn steps_become_picker_requests() {
     assert_eq!(Step::Key("ArrowLeft", 8).request(), json!({"kind": "key", "key": "ArrowLeft", "times": 8}));
     assert_eq!(Step::Close(Outcome::Selected).request(), json!({"kind": "close"}));
 }
+
+#[test]
+fn a_radio_click_that_did_not_land_is_not_reported_as_selected() {
+    let astra = menu("6.3 Astra\nСредний", "GPT-6.3 Astra", Some("Средний"), Some(2));
+    let picked = Progress::Picked { level: None, start: Start::default() };
+    assert_eq!(next("6.2 Sol", &astra, picked).0, Step::Close(Outcome::UnknownModel));
+    let climbed = Progress::Climb { level: "средний".into(), start: Start::default(), rights: 0 };
+    assert_eq!(next("6.2 Sol Средний", &astra, climbed).0, Step::Close(Outcome::UnknownModel));
+}
