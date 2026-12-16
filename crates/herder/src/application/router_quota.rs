@@ -274,6 +274,10 @@ pub async fn ocx_capacity() -> Value {
         Err(reason) => reason,
     };
     let result = tokio::task::spawn_blocking(move || {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
         let cache = path("OPENCODEX_HOME", ".opencodex", "codex-quota-cache.json");
         let sample = match cache.as_deref() {
             Some(cache) => ocx(cache, now),

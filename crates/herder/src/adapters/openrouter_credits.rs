@@ -95,13 +95,20 @@ pub async fn read() -> Value {
     else {
         return unavailable("credential_unavailable");
     };
-    read_key(&key).await
+    read_key(&key, Duration::from_millis(3500)).await
 }
 
-pub(super) async fn read_key(key: &str) -> Value {
+fn combine(credits: Result<Value, &'static str>, key: Result<Value, &'static str>) -> Value {
+    match (credits, key) {
+        (Err(_), Err(key_error)) => unavailable(key_error),
+        (c, k) => parse(c.as_ref().ok(), k.as_ref().ok()),
+    }
+}
+
+pub(super) async fn read_key(key: &str, budget: Duration) -> Value {
     let Ok(client) = Client::builder()
         .redirect(Policy::none())
-        .timeout(Duration::from_millis(3500))
+        .timeout(budget)
         .user_agent("agent-herder-quota-lens/1.0")
         .build()
     else {
@@ -111,17 +118,38 @@ pub(super) async fn read_key(key: &str) -> Value {
         get(&client, "https://openrouter.ai/api/v1/credits", key),
         get(&client, "https://openrouter.ai/api/v1/key", key)
     );
-    match (credits, key_info) {
-        // `/credits` refuses an ordinary key by design; the `/key` reason is
-        // the one about this key.
-        (Err(_), Err(key_error)) => unavailable(key_error),
-        (c, k) => parse(c.as_ref().ok(), k.as_ref().ok()),
-    }
+    combine(credits, key_info)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_endpoint_answers_are_preserved() {
+        for (credits, key, state, balance, limit) in [
+            (
+                Err("timeout"),
+                Ok(json!({"data":{"limit_remaining":3}})),
+                "reported",
+                None,
+                Some(3.0),
+            ),
+            (
+                Ok(json!({"data":{"total_credits":4,"total_usage":1}})),
+                Err("timeout"),
+                "reported",
+                Some(3.0),
+                None,
+            ),
+            (Err("timeout"), Err("auth"), "unknown", None, None),
+        ] {
+            let result = combine(credits, key);
+            assert_eq!(result["state"], state);
+            assert_eq!(result["balance_usd"].as_f64(), balance);
+            assert_eq!(result["limit_remaining_usd"].as_f64(), limit);
+        }
+    }
 
     #[test]
     fn balance_is_credits_minus_usage() {

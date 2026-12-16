@@ -91,14 +91,31 @@ pub fn merge(mut direct: Value, reading: Option<AccountRead>) -> Value {
                     .find(|old| old["backend_id"] == account["backend_id"])
                 {
                     account["windows"] = old["windows"].clone();
+                    if old["error_class"] == "auth" && account["state"] != "reported" {
+                        account["error_class"] = json!("auth");
+                    }
                 }
             }
         }
+        let blocked: std::collections::HashSet<&str> = accounts
+            .iter()
+            .filter(|account| {
+                account["windows"].as_array().is_some_and(|windows| {
+                    windows.iter().any(|window| {
+                        window["limit_reached"] == true
+                            || window["remaining_percent"]
+                                .as_f64()
+                                .is_some_and(|left| left <= 0.0)
+                    })
+                })
+            })
+            .filter_map(|account| account["backend_id"].as_str())
+            .collect();
         if let Some(windows) = direct["windows"].as_array_mut() {
             for window in windows {
                 let candidates: Vec<(String, f64, Option<i64>)> = accounts
                     .iter()
-                    .filter(|account| account["state"] == "reported")
+                    .filter(|account| account["error_class"] != "auth")
                     .filter_map(|account| {
                         let id = account["backend_id"].as_str()?;
                         let item = account["windows"]
@@ -140,7 +157,7 @@ pub fn merge(mut direct: Value, reading: Option<AccountRead>) -> Value {
                 window["best_backend_id"] = json!(
                     candidates
                         .iter()
-                        .filter(|(_, left, _)| *left > 0.0)
+                        .filter(|(id, left, _)| *left > 0.0 && !blocked.contains(id.as_str()))
                         .max_by(|a, b| a.1.total_cmp(&b.1))
                         .map(|(id, _, _)| id)
                 );
@@ -238,12 +255,8 @@ pub async fn read() -> Option<AccountRead> {
             let direct = async {
                 match upstream {
                     Some(key) => Some(
-                        tokio::time::timeout(
-                            Duration::from_millis(2500),
-                            super::openrouter_credits::read_key(&key),
-                        )
-                        .await
-                        .unwrap_or_else(|_| json!({"state":"unknown","error_class":"timeout"})),
+                        super::openrouter_credits::read_key(&key, Duration::from_millis(2200))
+                            .await,
                     ),
                     None => None,
                 }

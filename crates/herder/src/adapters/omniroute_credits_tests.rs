@@ -158,3 +158,44 @@ fn pool_avoids_auth_failures_and_excludes_credit_percentages() {
     assert_eq!(fallback["windows"].as_array().unwrap().len(), 1);
     assert_eq!(fallback["windows"][0]["window"], "daily");
 }
+
+#[test]
+fn window_selection_is_independent_of_usd_errors_but_obeys_all_windows() {
+    for (other_window, expected) in [(30.0, "a"), (0.0, "b")] {
+        let direct = json!({"windows":[{"window":"daily"}],"accounts":[
+            {"backend_id":"a","windows":[{"window":"daily","remaining_percent":90},{"window":"weekly","remaining_percent":other_window}]},
+            {"backend_id":"b","windows":[{"window":"daily","remaining_percent":40}]}
+        ]});
+        let reading = AccountRead {
+            partial: false,
+            accounts: vec![
+                json!({"backend_id":"a","state":"unknown","error_class":"timeout"}),
+                json!({"backend_id":"b","state":"reported"}),
+            ],
+        };
+        let result = merge(direct, Some(reading));
+        assert_eq!(result["windows"][0]["remaining_sum_percent"], 130.0);
+        assert_eq!(result["windows"][0]["best_backend_id"], expected);
+    }
+}
+
+#[test]
+fn known_auth_failure_is_not_hidden_by_an_unavailable_balance() {
+    for (previous, current, expected) in [
+        ("auth", "unknown", "auth"),
+        ("auth", "reported", "balance_unavailable"),
+        ("provider_error", "unknown", "balance_unavailable"),
+    ] {
+        let direct = json!({"accounts":[{"backend_id":"a","error_class":previous,"windows":[]}]});
+        let reading = AccountRead {
+            partial: false,
+            accounts: vec![
+                json!({"backend_id":"a","state":current,"error_class":"balance_unavailable"}),
+            ],
+        };
+        assert_eq!(
+            merge(direct, Some(reading))["accounts"][0]["error_class"],
+            expected
+        );
+    }
+}
