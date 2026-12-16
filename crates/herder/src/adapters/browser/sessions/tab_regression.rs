@@ -133,7 +133,11 @@ async fn full_profile_closes_only_oldest_read_owned_answer_before_create() {
         memory.remember_tab(&format!("idle:{remote}:answer"),read_at).unwrap();
     }
     browser.1.store(true,Ordering::SeqCst);
-    assert!(matches!(super::super::tab_open::open(&config,super::super::tab_choice::Intent::Fresh).await,Err(RpcError::TabLimit)));
+    assert!(matches!(super::super::tab_open::open(&config,super::super::tab_choice::Intent::Fresh).await,Err(RpcError::TabLimit([0,0,0,0,0,0,0,0]))));
+    let leased = config.bezbrowser.clone();
+    config.bezbrowser=Some(Arc::new(Full(browser.clone(),String::new(),AtomicBool::new(true))));
+    assert!(matches!(super::super::tab_open::open(&config,super::super::tab_choice::Intent::Fresh).await,Err(RpcError::TabLimit([7,0,0,0,0,0,0,0]))));
+    config.bezbrowser = leased;
     assert_eq!(browser.3.load(Ordering::SeqCst),0);
     browser.1.store(false,Ordering::SeqCst);
     memory.remember_tab("anchor",6).unwrap();

@@ -489,19 +489,36 @@ impl WaitAutomationApplication {
                 StoredReceipt::Found(r) => w.control.input_message_id(&r.native_id),
                 _ => None,
             };
-            let Some(value) = observation.filter(|v| {
-                expected.is_some()
-                    && v["input"].as_str() == expected.as_deref()
-                    && matches!(v["status"].as_str(), Some("running" | "idle"))
-            }) else {
-                if idle_only && s.failures == 0 {
-                    eprintln!("stall watchdog: latest input receipt not confirmed; retrying observation");
-                }
-                s.failures = (s.failures + 1).min(10);
+            let value = observation
+                .filter(|v| {
+                    expected.is_some()
+                        && v["input"].as_str() == expected.as_deref()
+                        && matches!(v["status"].as_str(), Some("running" | "idle"))
+                })
+                .or_else(|| {
+                    if idle_only && s.failures == 0 {
+                        eprintln!("stall watchdog: latest input receipt not confirmed; retrying observation");
+                    }
+                    s.failures = (s.failures + 1).min(10);
+                    // The live page probe flaps on a busy browser; after three
+                    // misses settle the turn from the protected history read.
+                    (s.failures >= 3)
+                        .then_some(expected.as_deref())
+                        .flatten()
+                        .and_then(|input| {
+                            auto_continue::settled_from_history(
+                                self.source.reader.as_ref(),
+                                &observed_address,
+                                input,
+                            )
+                        })
+                });
+            let Some(value) = value else {
                 s.due = retry_due(enabled, now, interval, s.failures);
                 s.interrupted_sample = true;
                 return save(&writer, &s);
             };
+            s.failures = 0;
             if value["status"] == "running" {
                 s.auto.fresh = true;
                 if let Selection::Track(due) = selection {

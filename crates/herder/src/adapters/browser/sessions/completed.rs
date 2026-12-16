@@ -212,7 +212,29 @@ pub(in crate::adapters::browser) async fn make_room(
         let _ = memory.forget_tab(&idle);
         return Ok(());
     }
-    Err(RpcError::TabLimit)
+    Err(RpcError::TabLimit(leased_idle(&entries, tabs, browser, &drafts)))
+}
+
+// Historical evidence for the operator only; never authorizes a close or lease transfer.
+fn leased_idle(entries: &BTreeMap<String, u64>, tabs: &[TabFact<'_>], browser: &str, drafts: &[Draft]) -> [u32; 8] {
+    let mut ids = [0; 8];
+    let mut next = 0;
+    for tab in tabs {
+        let Some(remote) = tab.path.strip_prefix("/c/") else { continue };
+        let Ok(id) = u32::try_from(tab.id) else { continue };
+        if tab.browser != browser || tab.origin != "https://chatgpt.com" || !tab.leased
+            || tab.owner.is_some() || entries.get("anchor") == Some(&tab.id) || ids.contains(&id)
+            || !valid_route(remote) || policy::binding(drafts, remote, tab.id, Some(entries)).is_none() {
+            continue;
+        }
+        let prefix = format!("idle:{remote}:");
+        if entries.keys().any(|key| key.strip_prefix(&prefix).is_some_and(valid_route)) {
+            ids[next] = id;
+            next += 1;
+            if next == ids.len() { break; }
+        }
+    }
+    ids
 }
 
 // Only an explicit send may restore an evicted chat. History reads never open a tab.

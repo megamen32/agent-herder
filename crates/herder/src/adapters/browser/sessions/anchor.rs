@@ -7,14 +7,14 @@ fn missing_anchor(error: &ChatGptReadError) -> bool {
 }
 
 fn evict_before_open(reserved: usize) -> bool { reserved >= 3 }
-fn retry_open(error: RpcError, reserved: usize) -> bool { matches!(error, RpcError::Unavailable | RpcError::TabLimit) && reserved > 0 }
+fn retry_open(error: RpcError, reserved: usize) -> bool { matches!(error, RpcError::Unavailable | RpcError::TabLimit(_)) && reserved > 0 }
 
 #[test]
 fn reservation_eviction_decisions() {
     for (count, expected) in [(0, false), (2, false), (3, true), (4, true)] {
         assert_eq!(evict_before_open(count), expected);
     }
-    for (error, count, expected) in [(RpcError::Unavailable, 0, false), (RpcError::Unavailable, 1, true), (RpcError::TabLimit, 0, false), (RpcError::TabLimit, 1, true), (RpcError::Identity, 2, false)] {
+    for (error, count, expected) in [(RpcError::Unavailable, 0, false), (RpcError::Unavailable, 1, true), (RpcError::TabLimit([0;8]), 0, false), (RpcError::TabLimit([0;8]), 1, true), (RpcError::Identity, 2, false)] {
         assert_eq!(retry_open(error, count), expected);
     }
 }
@@ -79,7 +79,7 @@ impl Sessions {
                 self.evict_reserved(config).await?;
                 tab_open::open(config, Intent::Fresh).await?
             }
-            Err(RpcError::TabLimit) if self.yield_completed_reader(config).await => {
+            Err(RpcError::TabLimit(_)) if self.yield_completed_reader(config).await => {
                 tab_open::open(config, Intent::Fresh).await?
             }
             Err(error) => return Err(error),

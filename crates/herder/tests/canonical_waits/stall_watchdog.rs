@@ -1,4 +1,5 @@
 use super::*;
+use sha2::{Digest, Sha256};
 use herder::application::scoped_stop::{InterruptAttempt, mcp_stop::BrowserInputInterrupt};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -162,11 +163,22 @@ async fn run_ticks(case: Case) {
         for _ in 0..3 {
             watcher.tick(&identity()).await;
         }
-        assert_eq!(
-            fs::read_dir(o.store.root.join("automation-wakes"))
-                .unwrap()
-                .count(),
-            1
+        // The stall rule wakes even while another owner writes; the handoff
+        // watcher wakes its own rule beside it, and nothing dispatches.
+        let wakes: Vec<_> = fs::read_dir(o.store.root.join("automation-wakes"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        let digest = Sha256::digest(format!("[\"stall\",\"{}\"]", o.session));
+        let stall = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert!(
+            wakes
+                .iter()
+                .any(|wake| wake.to_string_lossy().starts_with(&stall)),
+            "{wakes:?}"
         );
         assert_eq!(o.native.submits.load(Ordering::SeqCst), 1);
         drop(held);

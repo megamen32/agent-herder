@@ -15,6 +15,8 @@ struct Browser {
     page: Arc<Page>,
     native: Arc<Native>,
     interrupts: AtomicUsize,
+    /// The page probe reports an input the watchdog cannot correlate.
+    flap: AtomicBool,
 }
 impl BrowserInputInterrupt for Browser {
     fn watchdog_supported(&self) -> bool {
@@ -22,9 +24,14 @@ impl BrowserInputInterrupt for Browser {
     }
     fn watchdog_observe(&self, _: &SessionAddress) -> Option<Value> {
         let key = self.native.last_key.lock().unwrap().clone()?;
+        let input = if self.flap.load(Ordering::SeqCst) {
+            "flap".to_owned()
+        } else {
+            format!("fixture-{key}")
+        };
         Some(
             serde_json::json!({"status":*self.page.status.lock().unwrap(),
-            "assistant":*self.page.answer.lock().unwrap(),"input":format!("fixture-{key}")}),
+            "assistant":*self.page.answer.lock().unwrap(),"input":input}),
         )
     }
     fn input_message_id(&self, id: &str) -> Option<String> {
@@ -84,6 +91,8 @@ enum Case {
     Held,
     /// A finished session nobody watched, as after a rollout, until a new input arrives.
     Resting,
+    /// The page probe never correlates its input; the history read settles the turn.
+    Flaps,
     /// The first delivery fails before any intent exists.
     Retry,
     /// The mode is switched off between that failure and the next check.
@@ -172,6 +181,7 @@ async fn run(case: Case) {
         page: page.clone(),
         native: o.native.clone(),
         interrupts: AtomicUsize::new(0),
+        flap: AtomicBool::new(case == Case::Flaps),
     });
     let recording = Arc::new(Recording {
         inner: initial.clone(),
@@ -438,6 +448,22 @@ async fn run(case: Case) {
             assert_eq!(rows.len(), 1, "{rows:?}");
             assert_eq!(rows[0].1, "stop");
         }
+        // The page probe never correlates: three misses settle the turn from
+        // history, and the completion report becomes one readiness record.
+        Case::Flaps => {
+            *o.native.turn.lock().unwrap() = Some(NativeTurn {
+                turn_id: "fixture-first".into(),
+                status: herder::application::scoped_stop::wait_automation::NativeTurnStatus::Completed,
+                failure: None,
+                last_assistant: Some("ГОТОВО: ✅ всё сделано".into()),
+            });
+            due();
+            tick().tick(&identity()).await;
+            assert_eq!(sent().len(), 0, "nothing continues a completion report");
+            let rows = readiness();
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].1, "stop");
+        }
         _ => {}
     }
     assert_eq!(
@@ -458,6 +484,11 @@ async fn auto_continue_sends_continue_until_the_turn_reports_completion() {
 #[tokio::test]
 async fn auto_continue_continues_a_claude_ai_parents_run() {
     run(Case::CloudParent).await;
+}
+
+#[tokio::test]
+async fn auto_continue_settles_a_flapping_page_probe_from_history() {
+    run(Case::Flaps).await;
 }
 
 #[tokio::test]
