@@ -25,7 +25,15 @@ pub(super) struct Watchdog {
     cursors: std::sync::Mutex<[String; 2]>,
     handoff: std::sync::Mutex<String>,
     empty_ticks: std::sync::atomic::AtomicUsize,
+    failures: std::sync::Mutex<tick::FailureLog>,
     auto: auto_continue::Config,
+}
+
+fn gate_failure(error: GateError) -> &'static str {
+    match error {
+        GateError::Busy => "scope_busy",
+        _ => "scope_unavailable",
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -103,6 +111,7 @@ impl WaitAutomationApplication {
                 cursors: Default::default(),
                 handoff: Default::default(),
                 empty_ticks: Default::default(),
+                failures: Default::default(),
                 auto: Default::default(),
             });
         }
@@ -125,6 +134,7 @@ impl WaitAutomationApplication {
                 cursors: Default::default(),
                 handoff: Default::default(),
                 empty_ticks: Default::default(),
+                failures: Default::default(),
                 auto: Default::default(),
             });
         }
@@ -169,7 +179,8 @@ impl WaitAutomationApplication {
     ) -> Result<Vec<Target>> {
         let principal = self.source.principal(identity)?;
         let instance = &self.source.instance;
-        let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
+        // Parallel owners share the write gate. Discovery only reads pinned state.
+        let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
         let mut stmt = writer
             .connection()
             .prepare(
@@ -239,7 +250,7 @@ impl WaitAutomationApplication {
             return Ok(());
         };
         let (mut s, revision): (State, u64) = {
-            let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
+            let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
             match writer
                 .get_setting_versioned(&scope, &session.0)
                 .map_err(|_| "store_unavailable")?
@@ -256,7 +267,7 @@ impl WaitAutomationApplication {
         if now < s.due {
             return Ok(());
         }
-        let proof = match self.source.capture(id, &session, true) {
+        let proof = match self.source.capture_with_gate_error(id, &session, true, gate_failure) {
             Err("human_stop_active") => return Ok(()),
             result => result?,
         };
@@ -291,7 +302,7 @@ impl WaitAutomationApplication {
         let mut again = None;
         let input_order;
         let input = {
-            let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
+            let (_gate, writer) = self.authority.lock().map_err(gate_failure)?;
             self.source.validate_locked(&proof, &writer)?;
             enabled = w.enabled(self.source.harness(), writer.connection(), &session.0)?;
             if questions.has_outstanding(&human)?
@@ -392,7 +403,7 @@ impl WaitAutomationApplication {
             .await
             .map_err(|_| "observation_failed")?;
         let key = {
-            let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
+            let (_gate, writer) = self.authority.lock().map_err(gate_failure)?;
             let held = match self.source.validate_locked(&proof, &writer) {
                 Ok(()) => false,
                 Err("human_stop_active") => true,

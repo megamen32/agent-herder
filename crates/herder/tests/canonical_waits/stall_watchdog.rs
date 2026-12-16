@@ -154,8 +154,20 @@ async fn run_ticks(case: Case) {
             }),
         )
     };
-    tick().tick(&identity()).await;
-    tick().tick(&identity()).await;
+    let watcher = tick();
+    if case == Case::Auto {
+        let m = fs::metadata(&o.store.gate).unwrap();
+        let held = acquire_pinned(&o.store.gate, m.dev(), m.ino()).unwrap();
+        // Discovery reaches the session wake lock even while another owner writes.
+        for _ in 0..3 {
+            watcher.tick(&identity()).await;
+        }
+        assert_eq!(fs::read_dir(o.store.root.join("automation-wakes")).unwrap().count(), 1);
+        assert_eq!(o.native.submits.load(Ordering::SeqCst), 1);
+        drop(held);
+    }
+    watcher.tick(&identity()).await;
+    watcher.tick(&identity()).await;
     assert_eq!(browser.0.load(Ordering::SeqCst), 0);
     if case == Case::PriorManual {
         o.store.change("INSERT INTO humanstop_interrupts(intent_id,session_ref,native_turn_id,state,updated_at)
