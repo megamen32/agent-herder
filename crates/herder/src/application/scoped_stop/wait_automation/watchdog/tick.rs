@@ -1,4 +1,38 @@
 use super::*;
+use std::time::{Duration, Instant};
+
+type Failure = (&'static str, &'static str);
+
+#[derive(Default)]
+pub(super) struct FailureLog(Option<(Failure, Instant)>);
+
+impl FailureLog {
+    fn report(&mut self, now: Instant, failure: Option<Failure>) -> bool {
+        let Some(error) = failure else {
+            self.0 = None;
+            return false;
+        };
+        if let Some((previous, at)) = self.0
+            && previous == error
+            && now.duration_since(at) < Duration::from_secs(60)
+        {
+            return false;
+        }
+        self.0 = Some((error, now));
+        true
+    }
+}
+
+impl Watchdog {
+    fn diagnostic(&self, owner: &str, failure: Option<Failure>) {
+        let mut log = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        if log.report(Instant::now(), failure)
+            && let Some((stage, code)) = failure
+        {
+            eprintln!("stall watchdog: {code} owner={owner:?} stage={stage}; retrying next tick");
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct TickLog(Vec<String>);
@@ -37,6 +71,7 @@ impl WaitAutomationApplication {
         self.reconcile_registered(identity).await;
         self.tick_handoffs(identity).await;
         let Some(w) = &self.watchdog else { return };
+        let owner = &self.source.instance.instance_id;
         let candidates;
         let targets = match &w.targets {
             // GenUI handoffs can be enabled independently of stall monitoring.
@@ -48,16 +83,25 @@ impl WaitAutomationApplication {
                     &candidates
                 }
                 Err(code) => {
-                    eprintln!("stall watchdog: {code}");
+                    w.diagnostic(owner, Some(("discovery", code)));
                     return;
                 }
             },
         };
         let mut log = TickLog::default();
+        let mut failure = None;
         for target in targets {
             if let Err(code) = self.check_stall(identity, w, target, &mut log).await {
-                eprintln!("stall watchdog: {code}");
+                if matches!(code, "scope_busy" | "scope_unavailable") {
+                    failure.get_or_insert(("target", code));
+                } else {
+                    eprintln!("stall watchdog: {code} owner={owner:?} stage=target");
+                }
             }
+        }
+        w.diagnostic(owner, failure);
+        if failure.is_some() && log.0.is_empty() {
+            return;
         }
         let empty_tick = if log.0.is_empty() {
             w.empty_ticks.fetch_add(1, Ordering::Relaxed)
@@ -91,6 +135,21 @@ fn watchdog_log_is_one_line_with_only_short_refs_and_decisions() {
         unsafe_ref.line(0).unwrap(),
         "INFO stall watchdog: 1 target [redacted]=Noop"
     );
+}
+
+#[test]
+fn watchdog_failure_backoff_is_local_and_resets_on_recovery() {
+    let start = std::time::Instant::now();
+    let mut first = FailureLog::default();
+    let mut second = FailureLog::default();
+    let error = Some(("discovery", "scope_unavailable"));
+    assert!(first.report(start, error));
+    assert!(!first.report(start + std::time::Duration::from_secs(59), error));
+    assert!(second.report(start, error));
+    let later = start + std::time::Duration::from_secs(60);
+    assert!(first.report(later, error));
+    assert!(!first.report(later, None));
+    assert!(first.report(later, error));
 }
 
 #[test]
