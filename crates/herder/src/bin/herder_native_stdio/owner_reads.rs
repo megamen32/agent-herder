@@ -40,6 +40,8 @@ use herder::{
     store::Writer,
 };
 use herder::{application::scoped_stop::attribution::{AttributionRecord, Scope, scope_address, selected}, mcp::catalog::DeliveryPeer};
+#[path = "owner_reads/callback_status.rs"]
+mod callback_status;
 #[path = "owner_children.rs"]
 mod owner_children;
 use owner_children::attribution_rows;
@@ -48,13 +50,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, num::NonZeroUsize, os::unix::fs::MetadataExt, sync::Arc};
-
 const CORPUS_LIMIT: usize = 256;
 const PAGE_SIZE: usize = 50;
 const REFRESH_LIMIT: usize = 4;
 const SEARCH_TEXT_LIMIT: usize = 1024 * 1024;
 type ReadResult<T> = Result<T, &'static str>;
-
 struct SearchFailurePolicy {
     retry_literal: bool,
     code: &'static str,
@@ -568,7 +568,7 @@ pub(super) fn handle(
                 options,
             )?;
             if options.observation_only {
-                return Ok(exported);
+                return Ok(callback_status::observe(policy, &canonical.0, exported));
             }
             exported["indexing"] = match ingest(
                 identity,
