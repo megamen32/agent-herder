@@ -62,16 +62,18 @@ fn only_a_clean_candidate_binds_without_a_question() {
 /// shows no candidate yet, is left to receipt recovery where that transport can
 /// recover an unbound draft. A foreign navigation or a lost witness cannot be
 /// recovered: ask the owner.
-fn unseen_needs_question(extension: bool, recoverable: bool) -> bool {
-    extension || !recoverable
+fn unseen_needs_question(extension: bool, recoverable: bool, pending: bool) -> bool {
+    extension || !recoverable || pending
 }
 
 #[test]
 fn only_a_recoverable_unseen_page_skips_the_question() {
-    assert!(!unseen_needs_question(false, true));
-    assert!(unseen_needs_question(false, false));
-    assert!(unseen_needs_question(true, true));
-    assert!(unseen_needs_question(true, false));
+    assert!(!unseen_needs_question(false, true, false));
+    assert!(unseen_needs_question(false, false, false));
+    assert!(unseen_needs_question(true, true, false));
+    assert!(unseen_needs_question(true, false, false));
+    // A stored question has dropped the ticket, so recovery could not bind.
+    assert!(unseen_needs_question(false, true, true));
 }
 
 impl Sessions {
@@ -123,11 +125,17 @@ impl Sessions {
                 }
                 .await;
                 let recoverable = observed.as_ref().map_or(true, |(_, intact)| *intact);
+                let pending = self.drafts.approval_pending(&key).map_err(stored_error)?;
                 match observed {
                     Ok((Some(candidate), _)) => candidate,
                     // A transiently unreadable page is not a reason to stop: where
                     // receipt recovery can bind an unbound draft, leave it unfenced.
-                    _ if !unseen_needs_question(config.extension.is_some(), recoverable) => {
+                    _ if !unseen_needs_question(
+                        config.extension.is_some(),
+                        recoverable,
+                        pending,
+                    ) =>
+                    {
                         return Ok(json!({"digest":"unseen","text":a.text,"recovery":true}));
                     }
                     _ => {
