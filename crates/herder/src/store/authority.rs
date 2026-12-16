@@ -44,6 +44,7 @@ pub(crate) struct Stats {
     pub reuses: u64,
     pub waits: u64,
     pub timeouts: u64,
+    pub writer_try_busy: u64,
 }
 
 #[derive(Default)]
@@ -228,7 +229,17 @@ impl Sqlite {
                     pool.ready.notify_all();
                     break;
                 }
-                Admission::Reject => return Err(busy()),
+                Admission::Reject => {
+                    if role == Role::Writer {
+                        state.stats.writer_try_busy += 1;
+                        let count = state.stats.writer_try_busy;
+                        if count.is_power_of_two() || count.is_multiple_of(1024) {
+                            drop(state);
+                            report_refusal(count);
+                        }
+                    }
+                    return Err(busy());
+                }
                 Admission::Expire => {
                     lane.queue.retain(|t| Some(*t) != ticket);
                     state.stats.timeouts += 1;
@@ -311,8 +322,13 @@ impl Reservation {
             if (s.reader_opens + s.writer_opens + s.reuses).is_multiple_of(1024) {
                 drop(state);
                 eprintln!(
-                    "authority operation=pool reader_opens={} writer_opens={} reuses={} waits={} timeouts={}",
-                    s.reader_opens, s.writer_opens, s.reuses, s.waits, s.timeouts
+                    "authority operation=pool reader_opens={} writer_opens={} reuses={} waits={} timeouts={} writer_try_busy={}",
+                    s.reader_opens,
+                    s.writer_opens,
+                    s.reuses,
+                    s.waits,
+                    s.timeouts,
+                    s.writer_try_busy
                 );
             }
             db
@@ -365,6 +381,30 @@ impl Reservation {
             },
         })
     }
+}
+
+// A stalled log sink must not block a nonblocking writer request.
+fn report_refusal(count: u64) {
+    use std::{
+        io::Write,
+        sync::{OnceLock, mpsc},
+    };
+    static LOG: OnceLock<mpsc::SyncSender<u64>> = OnceLock::new();
+    let sender = LOG.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let _ = std::thread::Builder::new()
+            .name("writer-log".into())
+            .spawn(move || {
+                for n in rx {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "authority operation=writer_refused writer_try_busy={n}"
+                    );
+                }
+            });
+        tx
+    });
+    let _ = sender.try_send(count);
 }
 
 impl Drop for Reservation {
@@ -498,4 +538,5 @@ fn one_writer_queues_in_order_and_timeout_removes_its_ticket() {
         assert_eq!(rx.recv_timeout(BUSY).unwrap(), 2);
     });
     assert_eq!(store.stats().unwrap().timeouts, 1);
+    assert_eq!(store.stats().unwrap().writer_try_busy, 1);
 }
