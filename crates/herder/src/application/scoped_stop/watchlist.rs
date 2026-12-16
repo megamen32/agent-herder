@@ -57,7 +57,9 @@ impl ScopedAuthority {
         };
         let scope = json!(["watchlist", principal.id.0]).to_string();
         let list = list_name(action)?;
-        let (_gate, writer) = self.lock().map_err(|_| "watch_store_unavailable")?;
+        let (_gate, writer) = self
+            .lock_bounded(std::time::Duration::from_millis(150))
+            .map_err(|_| "watch_store_unavailable")?;
         let db = writer.connection();
         let old: Option<String> = db
             .query_row(

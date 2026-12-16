@@ -235,6 +235,16 @@ pub(super) async fn call(
                 status["scope"] =
                     json!({"complete":false,"count":total,"limitations":["status row limit"]});
             }
+            let warnings = source_warnings(
+                bindings
+                    .iter()
+                    .filter(|b| !b.adapter_available)
+                    .map(|b| b.instance.instance_id.as_str()),
+            );
+            if !warnings.is_empty() {
+                status["warnings"] = json!(warnings);
+                status["scope"]["complete"] = json!(false);
+            }
             Ok(status)
         } else {
             Ok(json!({"list":list,"pins":pins}))
@@ -260,6 +270,15 @@ fn unavailable_status(tool: &str, list: &str, code: &str) -> Option<Value> {
             "warnings": ["watch store unavailable"]
         })
     })
+}
+
+fn source_warnings<'a>(sources: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    sources
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|id| format!("{id} unavailable"))
+        .collect()
 }
 
 fn owned_attribution_rows(
@@ -301,6 +320,15 @@ fn owned_attribution_rows(
 #[cfg(test)]
 mod fail_open_tests {
     use super::*;
+
+    #[test]
+    fn unavailable_sources_warn_once() {
+        assert_eq!(
+            source_warnings(["b", "a", "b"]),
+            ["a unavailable", "b unavailable"]
+        );
+        assert!(source_warnings([]).is_empty());
+    }
 
     #[test]
     fn only_status_store_failures_return_an_incomplete_report() {

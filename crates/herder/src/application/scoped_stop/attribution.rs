@@ -311,7 +311,9 @@ impl ScopedAuthority {
             return Err("invalid_session");
         }
         let scope = scope_key(session_ref);
-        let (_gate, writer) = self.lock().map_err(|_| "watch_store_unavailable")?;
+        let (_gate, writer) = self
+            .lock_bounded(std::time::Duration::from_millis(150))
+            .map_err(|_| "watch_store_unavailable")?;
         let db = writer.connection();
         let mut record = AttributionRecord {
             created_by_session: None,

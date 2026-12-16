@@ -807,8 +807,15 @@ impl MultiOwner {
             });
         let mut failed_sources = Vec::new();
         for (binding, result) in futures_util::future::join_all(reads).await {
-            let CallToolResponse::Complete(result) = result? else {
-                return Err(unavailable());
+            let result = match result {
+                Ok(CallToolResponse::Complete(result)) => result,
+                _ if field == "sessions" => {
+                    complete = false;
+                    failed_sources.push(owner_fleet::unavailable_source(binding, "source_unavailable"));
+                    continue;
+                }
+                Err(error) => return Err(error),
+                _ => return Err(unavailable()),
             };
             if result.is_error == Some(true) {
                 let code = result
@@ -889,9 +896,7 @@ impl MultiOwner {
             }
             sources.push(json!({"instance_ref":binding.instance.instance_id,"result":data}));
         }
-        // Every source failed: report the concrete reason instead of an empty
-        // result that would look like an empty fleet.
-        if sources.is_empty() && !failed_sources.is_empty() {
+        if field != "sessions" && sources.is_empty() && !failed_sources.is_empty() {
             return Ok(CallToolResult::structured_error(json!({
                 "code":"fleet_read_unavailable","effect":"none","sources":failed_sources,
                 "message":"No configured instance returned a verified read result.",
@@ -904,18 +909,9 @@ impl MultiOwner {
             let cursor = scope.remove("cursor");
             let snapshot = URL_SAFE_NO_PAD.encode(Sha256::digest(json!([&self.primary().policy.principal.0, scope, &rows, &sources]).to_string().as_bytes()));
             let offset = if let Some(cursor) = cursor.filter(|v| !v.is_null()) {
-                let Some(cursor) = cursor.as_str().filter(|s| s.len() <= 4096) else {
+                let Some(offset) = owner_fleet::offset(&cursor, &snapshot, rows.len()) else {
                     return Ok(denied("invalid_cursor"));
                 };
-                let Ok(bytes) = URL_SAFE_NO_PAD.decode(cursor) else {
-                    return Ok(denied("invalid_cursor"));
-                };
-                let Ok((saved, offset)) = serde_json::from_slice::<(String, usize)>(&bytes) else {
-                    return Ok(denied("invalid_cursor"));
-                };
-                if saved != snapshot || offset == 0 || offset >= rows.len() || offset % 50 != 0 {
-                    return Ok(denied("invalid_cursor"));
-                }
                 offset
             } else {
                 0
