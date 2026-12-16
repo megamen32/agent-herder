@@ -11,7 +11,7 @@ pub(crate) fn declarations(name: &str) -> Value {
         DEFAULT => json!({"turnReceipt":true,"scanWorkspaces":true,"exclusiveWriter":true,
             "nativeWorkflowTurns":true,"quotaProvider":"codex"}),
         CREATE_MODEL_OWNER => {
-            json!({"modelAtCreate":true,"noticeHold":true,"callbackAlias":"openchamber"})
+            json!({"modelAtCreate":true,"noticeHold":true,"callbackAlias":"openchamber","idleContinuation":true})
         }
         "claude" => json!({"cloudParentHost":"claude-web"}),
         "chatgpt" => json!({"singleTurn":true,"sendDiagnostics":true,"foreignDraftWarnings":true,"genUiHandoff":true}),
@@ -61,6 +61,7 @@ pub(crate) fn quota_model(model: &str) -> Option<&str> {
 
 #[test]
 fn local_port_contracts() {
+    assert_eq!(declarations(CREATE_MODEL_OWNER)["idleContinuation"], true);
     assert_eq!(callback_owner("openchamber"), "opencode");
     assert_eq!(callback_owner("other"), "other");
     for id in ["chatgpt", "opencode", "codex", "claude"] {
@@ -100,6 +101,7 @@ fn local_port_contracts() {
             (name == "opencode").then_some("openchamber")
         );
         assert_eq!(c.single_turn, name == "chatgpt");
+        assert_eq!(c.idle_continuation, name == CREATE_MODEL_OWNER);
         assert_eq!(c.foreign_draft_warnings, name == "chatgpt");
         assert_eq!(c.send_diagnostics, name == "chatgpt");
         assert_eq!(c.preclick_diagnostics, name == "zai");

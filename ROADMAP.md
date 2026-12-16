@@ -1,5 +1,8 @@
 # Roadmap
 
+- [ ] #496: Persist pending limit-handoff escalation if the relay is still down at the create or callback deadline. Reconcile the human request by its original key after recovery before retrying.
+- [ ] #496: Extract the handoff recipe's retry, deadline and escalation decisions into pure functions with table-driven tests, keeping relay calls and clock reads at the edges.
+
 - Set `AGENT_HERDER_STALL_WATCHDOG=auto` on each ChatGPT owner (maha and pro100) to discover registered sessions each tick. Only cached `running` sessions with a verified latest input qualify. Human stops and outstanding questions block recovery. Unset or `[]` disables monitoring; an explicit array limits it to the listed sessions.
 
 - [x] ChatGPT stall watchdog: opt in through `AGENT_HERDER_STALL_WATCHDOG` on the owner, e.g. `[{"session_ref":"<registered session>","interval_secs":1800,"cooldown_secs":1800}]`. Both durations are optional; cooldown defaults to the sampling interval. Uses the existing automation tick and the mounted page cache. Only `continue` is enabled. After three attempts with no progress the next eligible sample creates a human request. Discover it with `human_request_get` using the session reference and `request_id: "pending"`; resolve using the exact returned ID.

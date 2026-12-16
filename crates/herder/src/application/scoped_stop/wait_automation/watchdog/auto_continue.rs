@@ -7,7 +7,30 @@ use crate::domain::auto_continue::{
 };
 use crate::domain::stall_watchdog::Status;
 
-pub(super) const KEY: &str = "auto-continue:";
+pub(super) use policy::KEY;
+
+pub(super) fn observe_order(
+    history: policy::History,
+    previous: i64,
+    current: i64,
+    initial: Option<i64>,
+) -> policy::History {
+    // Stop and blocked ticks can leave a persisted row without an observed order.
+    policy::History {
+        fresh: policy::fresh_since(history.fresh, previous, current, initial),
+        order: previous.max(current),
+        ..history
+    }
+}
+
+#[test]
+fn watchdog_saved_empty_history_keeps_startup_boundary() {
+    for (previous, current, fresh) in [(0, 11, true), (0, 10, false), (11, 11, false)] {
+        let history = observe_order(policy::History::default(), previous, current, Some(10));
+        assert_eq!((history.fresh, history.order), (fresh, current));
+    }
+}
+
 type Input = (String, String, String, Option<String>);
 
 #[derive(Clone, Copy)]
@@ -74,7 +97,7 @@ fn cloud_parent(c: &rusqlite::Connection, session: &str) -> Result<bool> {
 }
 
 impl Watchdog {
-    /// A single-turn adapter only, and by default only a session created with
+    /// Only a capable adapter, and by default only a session created with
     /// `on_complete=notify_parent` for a parent session.
     pub(super) fn enabled(
         &self,
@@ -83,7 +106,8 @@ impl Watchdog {
         session: &str,
     ) -> Result<bool> {
         use crate::adapters::ahap_dispatch::manifest;
-        if !manifest::caps(harness).single_turn {
+        let caps = manifest::caps(harness);
+        if !(caps.single_turn || caps.idle_continuation) {
             return Ok(false);
         }
         let raw: Option<String> = c
@@ -369,6 +393,7 @@ pub(super) fn admit(
     intent: &str,
     answer: &str,
     held: bool,
+    idle_only: bool,
 ) -> Result<Option<String>> {
     let (plan, history) = policy::plan(
         Observation {
@@ -386,7 +411,7 @@ pub(super) fn admit(
         &turn.session,
         intent,
         turn.now,
-        Readiness::Planned(plan, answer),
+        finished_readiness(plan, answer, idle_only),
     );
     let asked = std::mem::replace(&mut s.auto, history).asked;
     s.due = turn
@@ -419,6 +444,20 @@ pub(super) fn admit(
 enum Readiness<'a> {
     Planned(Plan, &'a str),
     GaveUp(&'a str),
+}
+
+fn finished_readiness(plan: Plan, answer: &str, idle_only: bool) -> Readiness<'_> {
+    // Verified idle is terminal on this port. Settle the callback, not the policy history.
+    if idle_only && plan == Plan::Wait {
+        let detail = if answer.trim().is_empty() {
+            "completed without an assistant response"
+        } else {
+            answer
+        };
+        Readiness::Planned(Plan::Stop, detail)
+    } else {
+        Readiness::Planned(plan, answer)
+    }
 }
 
 /// The callback a readiness asks for: its plan and the text the parent reads.
@@ -549,3 +588,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod terminal_tests;

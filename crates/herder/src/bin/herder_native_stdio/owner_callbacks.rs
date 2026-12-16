@@ -186,7 +186,7 @@ fn tracked_children(binding: &BoundOwner) -> Result<Vec<TrackedChild>, &'static 
             row.map_err(|_| "callback_store_unavailable")?;
         let (parent, completion) = if explicit {
             let Ok(mut callback) = serde_json::from_str::<CloudCompletion>(&raw) else { continue };
-            if !is_claude_web(&callback.sender) { continue; }
+            if !is_claude_web(&callback.sender) || !readiness::ready(callback.not_before_ms, now()) { continue; }
             if profiles::profile(&binding.harness).callback_inputs {
                 use herder::adapters::ahap_opencode::chatgpt_callback::chatgpt_callback_input;
                 let Some(input) = chatgpt_callback_input(&callback.turn_id) else { continue };
@@ -1463,7 +1463,7 @@ mod tests {
         row.completion = Some(CloudCompletion {
             sender: parent,
             turn_id: "turn".into(),
-            name: None,
+            name: None, not_before_ms: None,
         });
         let explicit = key(&row);
         let seen = HashMap::from([(base.clone(), CallbackStamp::settled(7))]);

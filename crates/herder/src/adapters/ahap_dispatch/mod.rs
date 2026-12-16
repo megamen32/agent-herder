@@ -40,6 +40,7 @@ pub enum Phase {
 }
 
 pub struct Profile<'a> {
+    synthetic_queue: bool,
     local_manifest: bool,
     stop_hook: Option<&'a str>,
     launcher_caps: &'a [&'a str],
@@ -62,6 +63,7 @@ impl<'a> Profile<'a> {
             methods.push(spec);
         }
         Ok(Self {
+            synthetic_queue: false,
             local_manifest: false,
             harness,
             methods,
@@ -73,6 +75,11 @@ impl<'a> Profile<'a> {
 
     pub(crate) fn with_stop_hook(mut self, ingress: &'a str) -> Self {
         self.stop_hook = Some(ingress);
+        self
+    }
+
+    pub fn with_synthetic_queue(mut self, supported: bool) -> Self {
+        self.synthetic_queue = supported;
         self
     }
 
@@ -94,6 +101,11 @@ impl<'a> Profile<'a> {
     pub(crate) fn initialize_result(&self) -> Value {
         let mut caps = if self.local_manifest { manifest::declarations(self.harness) } else { json!({}) };
         caps["methods"] = json!(self.methods.iter().map(|m| m.name).collect::<Vec<_>>());
+        if self.synthetic_queue {
+            caps["nativeProtocol"] = json!("v2");
+            caps["nativeAutomaticContinuation"] = json!("synthetic-queue-v1");
+            caps["deliveryModes"] = json!(["queue", "steer"]);
+        }
         for name in self.launcher_caps {
             caps[*name] = json!(true);
         }

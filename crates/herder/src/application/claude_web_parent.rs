@@ -1,6 +1,7 @@
 //! Claude Web completion routing uses Claude Code 2.1.333 or newer with an
 //! isolated claude.ai CLI profile. Older builds without `--cloud` cannot send.
 mod busy_spawn;
+pub mod limit_handoff;
 use super::completion::{OutboxItem, ParentSink, ParentSinkError};
 use crate::{
     domain::address::SessionRef,
@@ -131,20 +132,19 @@ pub fn parse_usage_reset(message: &str) -> Option<u64> {
         .ok()
         .map(|value| value.timestamp_millis().max(0) as u64 + 3_000)
 }
-
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CloudCompletion {
     pub sender: DeliveryPeer,
     pub turn_id: String,
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before_ms: Option<u64>,
 }
-
 pub fn is_claude_web(peer: &DeliveryPeer) -> bool {
     crate::adapters::ahap_dispatch::manifest::caps(&peer.harness).cloud_parent_host.as_deref() == Some(peer.host_id.as_str())
         && valid_session(&peer.native_session_id)
 }
-
 pub fn cloud_wait_session(reference: &str) -> Option<&str> {
     reference
         .strip_prefix("claude-web:")
@@ -551,7 +551,7 @@ mod tests {
                 harness: "claude".into(),
                 native_session_id: "session_test".into(),
             },
-            turn_id: "turn".into(),
+            turn_id: "turn".into(), not_before_ms: None,
             name: Some("hx_cb_test".into()),
         };
         registration.enroll(&mut writer, &child, "0").unwrap();
