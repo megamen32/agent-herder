@@ -1325,7 +1325,10 @@ fn paginate_listing(
         return Err("unsupported_cursor");
     };
     let catalog::Sessions::List { cursor: bound, panel_snapshot, .. } = &mut scope else { return Err("unsupported_cursor"); };
-    // Panel consumes one bounded, authorized snapshot; only MCP needs a cursor.
+    let (policy, now) = (super::registry_cleanup::Policy::load(), super::registry_cleanup::now_ms());
+    for row in value["sessions"].as_array_mut().into_iter().flatten() {
+        policy.mark(row, now);
+    }
     if *panel_snapshot && cursor.is_none() { return Ok(value); }
     *bound = None;
     let snapshot = URL_SAFE_NO_PAD.encode(Sha256::digest(
@@ -1333,9 +1336,7 @@ fn paginate_listing(
             .to_string()
             .as_bytes(),
     ));
-    let rows = value["sessions"]
-        .as_array()
-        .ok_or("invalid_source_response")?;
+    let rows = value["sessions"].as_array().ok_or("invalid_source_response")?;
     let offset = if let Some(cursor) = cursor {
         if cursor.len() > 4096 {
             return Err("unsupported_cursor");
@@ -1355,8 +1356,7 @@ fn paginate_listing(
     let end = offset.saturating_add(PAGE_SIZE).min(rows.len());
     let next =
         (end < rows.len()).then(|| URL_SAFE_NO_PAD.encode(json!([snapshot, end]).to_string()));
-    let page = rows[offset..end].to_vec();
-    value["sessions"] = json!(page);
+    value["sessions"] = json!(&rows[offset..end]);
     if next.is_some() {
         value["complete"] = json!(false);
     }

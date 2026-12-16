@@ -223,10 +223,14 @@ pub(super) async fn call(
                         (pin, data)
                     }
                 });
-            let (observations, plans) = tokio::join!(
+            let (mut observations, plans) = tokio::join!(
                 futures_util::future::join_all(observations),
                 herder::application::model_quotas::read()
             );
+            let policy = super::registry_cleanup::Policy::load();
+            for (_, snapshot) in &mut observations {
+                policy.mark(snapshot, now);
+            }
             let mut status = herder::application::scoped_stop::watchlist::with_plan_summary(
                 report(list, observations, minutes, now),
                 &plans,
