@@ -715,7 +715,6 @@ impl MultiOwner {
         if herder::mcp::catalog::COORDINATION_TOOLS.contains(&route_name) {
             return self.primary().server.call_tool(request, ctx).await;
         }
-        // Only these read operations may fan out. Mutations never probe adapters.
         let action = route_action.as_deref().unwrap_or("");
         if route_name == "session" && action == "context" {
             // A shared account can invoke this core from several conversations.
@@ -807,8 +806,17 @@ impl MultiOwner {
             });
         let mut failed_sources = Vec::new();
         'owners: for (binding, result) in futures_util::future::join_all(reads).await {
-            let CallToolResponse::Complete(result) = result? else {
-                return Err(unavailable());
+            let result = match result {
+                Ok(CallToolResponse::Complete(result)) => result,
+                _ if field == "sessions" => {
+                    complete = false;
+                    if let Some(source) = owner_fleet::unavailable_source(binding, Some(&json!({"code":"source_unavailable"}))) {
+                        failed_sources.push(source);
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+                _ => return Err(unavailable()),
             };
             if result.is_error == Some(true) {
                 if let Some(source) = owner_fleet::unavailable_source(binding, result.structured_content.as_ref()) {
@@ -859,6 +867,7 @@ impl MultiOwner {
                     data["complete"] = next["complete"].clone();
                 }
             }
+            super::registry_cleanup::maintain(binding, &mut data, &ctx, field, &args).await;
             let Some(items) = data.get(field).and_then(Value::as_array) else {
                 return Err(unavailable());
             };
@@ -876,17 +885,13 @@ impl MultiOwner {
                 };
             total_hits += data.get("total_hits").and_then(Value::as_u64).unwrap_or(0);
             has_more |= data.get("has_more") == Some(&Value::Bool(true));
-            // The rows already sit in the merged `field` array; repeating them
-            // per source doubled every fan-out answer.
             if let Some(object) = data.as_object_mut() {
                 object.remove(field);
                 object.insert(format!("{field}_count"), json!(item_count));
             }
             sources.push(json!({"instance_ref":binding.instance.instance_id,"result":data}));
         }
-        // Every source failed: report the concrete reason instead of an empty
-        // result that would look like an empty fleet.
-        if sources.is_empty() && !failed_sources.is_empty() {
+        if field != "sessions" && sources.is_empty() && !failed_sources.is_empty() {
             return Ok(CallToolResult::structured_error(json!({
                 "code":"fleet_read_unavailable","effect":"none","sources":failed_sources,
                 "message":"No configured instance returned a verified read result.",
@@ -894,23 +899,15 @@ impl MultiOwner {
             .into());
         }
         sources.extend(failed_sources);
+        super::chat_registry::project(&self.bindings, field, &args, &mut rows, &mut sources);
         if paged_search {
             let mut scope = args.clone();
             let cursor = scope.remove("cursor");
             let snapshot = URL_SAFE_NO_PAD.encode(Sha256::digest(json!([&self.primary().policy.principal.0, scope, &rows, owner_fleet::snapshot_sources(&sources)]).to_string().as_bytes()));
             let offset = if let Some(cursor) = cursor.filter(|v| !v.is_null()) {
-                let Some(cursor) = cursor.as_str().filter(|s| s.len() <= 4096) else {
+                let Some(offset) = owner_fleet::offset(&cursor, &snapshot, rows.len()) else {
                     return Ok(denied("invalid_cursor"));
                 };
-                let Ok(bytes) = URL_SAFE_NO_PAD.decode(cursor) else {
-                    return Ok(denied("invalid_cursor"));
-                };
-                let Ok((saved, offset)) = serde_json::from_slice::<(String, usize)>(&bytes) else {
-                    return Ok(denied("invalid_cursor"));
-                };
-                if saved != snapshot || offset == 0 || offset >= rows.len() || offset % 50 != 0 {
-                    return Ok(denied("invalid_cursor"));
-                }
                 offset
             } else {
                 0

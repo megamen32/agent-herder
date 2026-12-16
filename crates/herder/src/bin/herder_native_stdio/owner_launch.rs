@@ -1837,7 +1837,6 @@ fn build_owner(
         autopilot: autopilot.clone(),
         workflows: workflows.clone(),
     });
-    // The sandbox reads herder through this owner application under the owner identity.
     let _ = workflows.attach_reads(app.clone());
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
@@ -1848,6 +1847,7 @@ fn build_owner(
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
     Ok(super::owner_opencode::BoundOwner {
+        canonical_chat_owner: false,
         callback_mode: Some(catalog::DeliveryMode::Start),
         callback_control: Some(super::owner_opencode::CallbackCodex {
             control: control.create.share_native_control(),

@@ -57,7 +57,9 @@ impl ScopedAuthority {
         };
         let scope = json!(["watchlist", principal.id.0]).to_string();
         let list = list_name(action)?;
-        let (_gate, writer) = self.lock().map_err(|_| "watch_store_unavailable")?;
+        let (_gate, writer) = self
+            .lock_bounded(std::time::Duration::from_millis(150))
+            .map_err(|_| "watch_store_unavailable")?;
         let db = writer.connection();
         let old: Option<String> = db
             .query_row(
@@ -187,6 +189,7 @@ pub fn excerpt(text: &str, budget: usize) -> String {
 pub fn classify(runtime: &str, event: Option<&str>) -> &'static str {
     match runtime {
         "owner_unreachable" => "owner_unreachable",
+        "stale" => "stale",
         "active" | "running" | "busy" => "running",
         "failed" | "systemError" => "failed",
         "stopped" | "archived" => "stopped",
