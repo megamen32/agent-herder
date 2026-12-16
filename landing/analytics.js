@@ -12,9 +12,10 @@ window.addEventListener('load', () => {
     medium: ['oss', 'social', 'referral', 'email', 'organic'],
     campaign: ['install', 'release', 'docs'],
   };
-  const properties = Object.fromEntries(Object.entries(allowed).flatMap(([key, values]) => {
+  const properties = Object.fromEntries(Object.entries(allowed).map(([key, values]) => {
     const value = query.get(`utm_${key}`);
-    return values.includes(value) ? [[key, value]] : [];
+    return [key, values.includes(value) ? value : null];
   }));
-  if (Object.keys(properties).length) window.rybbit?.event('campaign', properties);
+  // A campaign is only complete with all three labels; partial labels are noise.
+  if (Object.values(properties).every(Boolean)) window.rybbit?.event('campaign', properties);
 });
