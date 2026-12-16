@@ -198,6 +198,10 @@ fn an_account_without_a_fresh_window_leaves_the_pool_limit_unknown() {
     let spent = snap("a", "session", 0., 60_000, 1_000_000);
     let unread = [acct("a", "active"), acct("b", "active")];
     assert!(summarize("glm", &unread, &[spent.clone()], NOW).unwrap()["limit_reached"].is_null());
+    assert_eq!(
+        summarize("glm", &unread, &[spent.clone()], NOW).unwrap()["windows"][0]["partial"],
+        true
+    );
     let dead_key = [acct("a", "active"), acct("b", "expired")];
     assert_eq!(
         summarize("glm", &dead_key, &[spent], NOW).unwrap()["limit_reached"],

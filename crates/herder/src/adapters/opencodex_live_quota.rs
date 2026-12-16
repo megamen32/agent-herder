@@ -142,7 +142,7 @@ fn parse_pool(body: &Value, now: i64) -> Option<Value> {
         .map(|((name, unit), used)| {
             json!({"window":name,"unit":unit,
         "remaining_sum":crate::application::plan_accounts::remaining_sum(used),
-        "remaining_sum_percent":if unit == "percent" {Some(crate::application::plan_accounts::remaining_sum(used))} else {None},
+        "remaining_sum_percent":if unit == "percent" {Some(crate::application::plan_accounts::remaining_sum(used))} else {None},"partial":used.len() < rows.len() || partial,
         "best_backend_id":crate::application::plan_accounts::best_account(used, &blocked)})
         })
         .collect();

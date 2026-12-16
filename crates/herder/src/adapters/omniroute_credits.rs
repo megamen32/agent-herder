@@ -117,6 +117,7 @@ pub fn merge(mut direct: Value, reading: Option<AccountRead>) -> Value {
                     })
                     .collect();
                 window["accounts"] = json!(candidates.len());
+                window["partial"] = json!(partial || candidates.len() < accounts.len());
                 window["exhausted_accounts"] = json!(
                     candidates
                         .iter()

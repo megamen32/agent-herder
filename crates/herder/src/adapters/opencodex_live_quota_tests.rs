@@ -84,6 +84,7 @@ fn pool_windows_preserve_accounts_and_staleness() {
             > 16.0
     );
     assert_eq!(result["windows"][0]["remaining_sum_percent"], 80.0);
+    assert_eq!(result["windows"][0]["partial"], true);
     assert_eq!(
         result["windows"][0]["best_backend_id"],
         result["accounts"][0]["backend_id"]

@@ -149,6 +149,7 @@ fn pool_avoids_auth_failures_and_excludes_credit_percentages() {
     assert_eq!(result["windows"].as_array().unwrap().len(), 1);
     assert_eq!(result["windows"][0]["best_backend_id"], "b");
     assert_eq!(result["windows"][0]["remaining_sum_percent"], 40.0);
+    assert_eq!(result["windows"][0]["partial"], true);
     assert_eq!(result["windows"][0]["exhausted_accounts"], 1);
     let fallback = merge(
         json!({"windows":[{"window":"credits"},{"window":"daily"}]}),

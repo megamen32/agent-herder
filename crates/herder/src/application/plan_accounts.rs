@@ -182,7 +182,7 @@ pub fn summarize(
             let best = best_account(&remaining, &blocked);
             json!({"window":name,"used_percent":round(mean),"reset_at":reset.map(|r| r / 1000),
                 "accounts":used.len(),"exhausted_accounts":exhausted,
-                "remaining_sum_percent":round(left),"best_backend_id":best})
+                "remaining_sum_percent":round(left),"partial":used.len() < accounts.len(),"best_backend_id":best})
         })
         .collect();
     let mut out = json!({
@@ -210,6 +210,7 @@ pub fn summarize(
             out["used_percent"] = w["used_percent"].clone();
             out["reset_at"] = w["reset_at"].clone();
             out["remaining_sum_percent"] = w["remaining_sum_percent"].clone();
+            out["partial"] = w["partial"].clone();
         }
         // The lead window's pick, else any window's: windows refresh apart,
         // so the only fresh reading of an unspent account may be weekly.
@@ -258,6 +259,7 @@ pub fn merge(direct: Value, pool: Option<Value>) -> Value {
         "state": pool["state"], "error_class": pool["error_class"],
         "windows": pool["windows"], "limit_reached": pool["limit_reached"],
         "remaining_sum_percent": pool["remaining_sum_percent"],
+        "partial": pool["partial"],
         "best_backend_id": pool["best_backend_id"],
     });
     out
