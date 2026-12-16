@@ -66,12 +66,73 @@ const stepLabel = (step: WorkflowStep): string => ({
   code: "Код",
 }[step.kind]);
 
-function StepOutline({ title, steps, actual }: { title: string; steps: WorkflowStep[]; actual: boolean }) {
+type FlowStatus = WorkflowStep["status"];
+export interface FlowNode { id: string; kind: WorkflowStep["kind"] | "end"; title: string; status: FlowStatus; current: boolean; href?: string; x: number; y: number }
+export interface FlowEdge { from: string; to: string; done: boolean; path: string }
+export interface FlowLayout { nodes: FlowNode[]; edges: FlowEdge[]; width: number; height: number }
+export const FLOW = { width: 300, height: 50, gap: 26, pad: 12 } as const;
+const ACTIVE_RUN: WorkflowRunStatus[] = ["queued", "running", "waiting", "cancelling"];
+const FINISHED_AS: Partial<Record<WorkflowRunStatus, FlowStatus>> = { completed: "completed", failed: "failed", cancelled: "failed", interrupted: "failed" };
+
+/** Short label for a node; the full text stays in the list view and tooltip. */
+export const clipLabel = (text: string, limit = 42): string => text.length <= limit ? text : `${text.slice(0, limit - 1).trimEnd()}…`;
+
+/** Pure: steps (declared or traced) plus run status -> a start..end chain with the current step marked. */
+export function flowNodes(steps: WorkflowStep[], runStatus?: WorkflowRunStatus): Array<Omit<FlowNode, "x" | "y">> {
+  const actual = runStatus !== undefined;
+  const body = actual ? steps.filter((step) => !step.id.startsWith("event-")) : steps.length < 2 ? steps : steps.filter((step) => step.id !== "code");
+  const active = actual && ACTIVE_RUN.includes(runStatus);
+  const end: FlowStatus = !actual ? "unknown" : FINISHED_AS[runStatus] ?? "pending";
+  const nodes = [
+    { id: "flow:start", kind: "trigger" as const, title: actual ? "Запуск" : "Старт", status: actual ? "completed" as const : "unknown" as const, current: false },
+    ...body.map((step) => ({ id: step.id, kind: step.kind, title: step.session ? `${step.label} · ${step.session.label}` : step.label, status: step.status, current: false, href: step.session?.url })),
+    { id: "flow:end", kind: "end" as const, title: !actual ? "Конец" : runStatus ? statusLabel[runStatus] : "", status: end, current: false },
+  ];
+  const current = active ? nodes.findIndex((node) => ["running", "waiting", "pending"].includes(node.status)) : -1;
+  return nodes.map((node, index) => ({ ...node, current: index === current }));
+}
+
+/** Pure: a top-to-bottom chain layout with arrow paths between consecutive nodes. */
+export function layoutFlow(nodes: Array<Omit<FlowNode, "x" | "y">>): FlowLayout {
+  const step = FLOW.height + FLOW.gap;
+  const placed = nodes.map((node, index) => ({ ...node, x: FLOW.pad, y: FLOW.pad + index * step }));
+  const middle = FLOW.pad + FLOW.width / 2;
+  const edges = placed.slice(1).map((node, index) => {
+    const from = placed[index];
+    return { from: from.id, to: node.id, done: from.status === "completed" && node.status !== "unknown", path: `M ${middle} ${from.y + FLOW.height} L ${middle} ${node.y - 3}` };
+  });
+  return { nodes: placed, edges, width: FLOW.width + FLOW.pad * 2, height: Math.max(0, placed.length * step - FLOW.gap) + FLOW.pad * 2 };
+}
+
+const FLOW_STATUS_TEXT: Record<FlowStatus, string> = { pending: "ожидает", running: "работает", waiting: "ждёт", completed: "готово", failed: "ошибка", skipped: "пропущен", unknown: "" };
+const flowStatusText = (node: FlowNode): string => node.kind === "end" || node.id === "flow:start" ? "" : FLOW_STATUS_TEXT[node.status];
+
+function FlowGraph({ steps, runStatus, title }: { steps: WorkflowStep[]; runStatus?: WorkflowRunStatus; title: string }) {
+  const layout = layoutFlow(flowNodes(steps, runStatus));
+  const markerId = `workflow-arrow-${runStatus ? "run" : "declared"}`;
+  return <svg className="workflow-flow" viewBox={`0 0 ${layout.width} ${layout.height}`} width={layout.width} role="img" aria-label={`${title}: граф из ${layout.nodes.length} узлов`}>
+    <defs><marker id={markerId} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" /></marker></defs>
+    {layout.edges.map((edge) => <path key={`${edge.from}->${edge.to}`} className={`workflow-flow-edge${edge.done ? " done" : ""}`} d={edge.path} markerEnd={`url(#${markerId})`} />)}
+    {layout.nodes.map((node) => {
+      const box = <g className={`workflow-flow-node workflow-flow-${node.status} workflow-flow-kind-${node.kind}${node.current ? " workflow-flow-current" : ""}`} transform={`translate(${node.x} ${node.y})`}>
+        <title>{node.title}</title>
+        <rect width={FLOW.width} height={FLOW.height} rx={node.kind === "trigger" || node.kind === "end" ? FLOW.height / 2 : 9} />
+        <rect className="workflow-flow-bar" width="4" height={FLOW.height - 16} x="9" y="8" rx="2" />
+        <text className="workflow-flow-kind" x="22" y="19">{node.kind === "end" ? "Финиш" : stepLabel({ kind: node.kind } as WorkflowStep)}</text>
+        <text className="workflow-flow-title" x="22" y="37">{clipLabel(node.title)}</text>
+        <text className="workflow-flow-status" x={FLOW.width - 12} y="19" textAnchor="end">{node.current ? "● сейчас" : flowStatusText(node)}</text>
+      </g>;
+      return node.href ? <a key={node.id} href={node.href} target="_blank" rel="noreferrer">{box}</a> : <React.Fragment key={node.id}>{box}</React.Fragment>;
+    })}
+  </svg>;
+}
+
+function StepOutline({ title, steps, actual, runStatus }: { title: string; steps: WorkflowStep[]; actual: boolean; runStatus?: WorkflowRunStatus }) {
   return <section className="workflow-step-group" aria-label={title}>
     <div className="workflow-step-heading"><h4>{title}</h4><small>{actual ? "Фактическая трасса" : "Объявлено в TypeScript"}</small></div>
-    {steps.length === 0
+    {steps.length === 0 && !(actual && runStatus)
       ? <p className="workflow-empty-inline">Шагов пока нет.</p>
-      : <ol className="workflow-graph" data-trace={actual ? "actual" : "declared"}>{steps.map((step) => <li className={`workflow-node workflow-node-${step.status}`} key={step.id}>
+      : <><FlowGraph steps={steps} runStatus={actual ? runStatus : undefined} title={title} /><details className="workflow-step-list"><summary>Шаги списком</summary><ol className="workflow-graph" data-trace={actual ? "actual" : "declared"}>{steps.map((step) => <li className={`workflow-node workflow-node-${step.status}`} key={step.id}>
         <span className={`workflow-node-kind workflow-kind-${step.kind}`}>{stepLabel(step)}</span>
         <strong>{step.kind === "code" ? "Произвольный TypeScript" : step.label}</strong>
         {step.kind === "code" && <small>{step.label}</small>}
@@ -81,7 +142,7 @@ function StepOutline({ title, steps, actual }: { title: string; steps: WorkflowS
         {step.receipt && <small>Квитанция: {step.receipt}</small>}
         {step.session && <a className="workflow-session-link" href={step.session.url} target="_blank" rel="noreferrer">{step.session.label} ↗</a>}
         {step.error && <p className="workflow-step-error">{step.error}</p>}
-      </li>)}</ol>}
+      </li>)}</ol></details></>}
   </section>;
 }
 
@@ -97,7 +158,7 @@ export function WorkflowInspection({ definition, execution, onRetry }: { definit
       : <>
     {execution?.inspectionErrors?.graph
       ? <p role="alert">Не удалось загрузить трассу: {execution.inspectionErrors.graph}</p>
-      : <StepOutline title="Трасса запуска" steps={execution?.steps ?? []} actual />}
+      : <StepOutline title="Трасса запуска" steps={execution?.steps ?? []} actual runStatus={execution?.status} />}
     {execution?.error && <div className="workflow-run-error" role="alert">{execution.error}</div>}
     <section className="workflow-state" aria-label="Состояние workflow только для чтения">
       <div className="workflow-step-heading"><h4>Durable state</h4><small>Текущее состояние workflow, секреты скрыты</small></div>
