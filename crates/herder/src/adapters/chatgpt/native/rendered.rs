@@ -304,7 +304,8 @@ pub(super) async fn admit(
 ) -> Result<Admission, ChatGptReadError> {
     let op = r["op"].as_str().ok_or(InvalidResponse)?;
     let extension = reader.cdp.is_extension();
-    let cache_only = op == "read" && r["watchdogCacheOnly"] == true;
+    let cache_only = op == "read" && (r["watchdogCacheOnly"] == true
+        || (reader.cdp.is_bezbrowser() && r["displayOnly"] == true));
     let gated = !cache_only
         && reader.cdp.is_bezbrowser()
         && throttle::needs_gate(op, !r["recovery"].is_null());

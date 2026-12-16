@@ -43,11 +43,7 @@ fn result(value: Value, is_error: bool) -> Result<Value, GateError> {
 
 fn prompt_unknown(record: &Record) -> bool {
     record.result.as_ref().is_some_and(|result| {
-        result.get("isError").and_then(Value::as_bool) == Some(true)
-            && result
-                .pointer("/structuredContent/prompt/effect")
-                .and_then(Value::as_str)
-                == Some("unknown")
+        result["isError"] == true && result["structuredContent"]["prompt"]["effect"] == "unknown"
     })
 }
 /// A legacy aggregate sometimes omitted its child when the prompt ACK was

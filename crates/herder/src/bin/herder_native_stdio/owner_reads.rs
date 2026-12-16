@@ -42,8 +42,8 @@ use herder::{
 use herder::{application::scoped_stop::attribution::{AttributionRecord, Scope, scope_address, selected}, mcp::catalog::DeliveryPeer};
 #[path = "owner_children.rs"]
 mod owner_children;
-#[path = "chatgpt_status.rs"]
-mod chatgpt_status;
+#[path = "owner_status.rs"]
+mod owner_status;
 use owner_children::attribution_rows;
 use rmcp::model::CallToolResult;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -124,17 +124,9 @@ pub async fn call(
         && !super::owner_enroll::profiles::profile(&policy.harness).cached_status
         && let Some(r) = result.as_mut()
         && r.is_error != Some(true)
-        && let Some(mut value) = r.structured_content.take()
+        && let Some(value) = r.structured_content.take()
     {
-        let model = value["model"].as_str().unwrap_or("");
-        let (provider, model) = value["provider"]
-            .as_str()
-            .map(|p| (p, model))
-            .or_else(|| model.split_once('/'))
-            .unwrap_or(("", model));
-        value["interfaceQuota"] =
-            herder::application::interface_quota::snapshot(provider, model, None, None).await;
-        *r = CallToolResult::structured(value);
+        *r = CallToolResult::structured(owner_status::with_quota(value).await);
     }
     if matches!(
         request,
@@ -548,7 +540,7 @@ pub(super) fn handle<E: Into<ReadFailure>>(
             if options.observation_only && super::owner_enroll::profiles::profile(&policy.harness).cached_status {
                 let id = &address.native_session_id;
                 let read = native("watchdogObserve", json!({"id":id})).map_err(Into::into);
-                return Ok(chatgpt_status::snapshot(&instance.instance_id, id, read));
+                return Ok(owner_status::snapshot(&policy.harness, &instance.instance_id, id, read));
             }
             let revision = observation_revision(identity, policy, &canonical).ok();
             let mut raw = native("getRawTranscript", json!({"id":address.native_session_id}))

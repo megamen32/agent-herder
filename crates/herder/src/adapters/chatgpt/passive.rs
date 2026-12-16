@@ -237,8 +237,8 @@ pub(super) fn cache_policy(op: &str, display: bool, denied: bool) -> serde_json:
     match op {
         "read" | "list" | "activity" => json!({
             "maxAge": 30_000, "reuse": 15_000, "observeBytes": OBSERVE_BYTES,
-            "localOnly": op == "activity",
-            "mounted": denied && display && op == "read",
+            "localOnly": op == "activity" || (display && op == "read"),
+            "mounted": display && op == "read",
             "sidebar": denied && op == "list",
         }),
         // A DOM-only read: the page's account pin replaces the session request.
@@ -253,16 +253,16 @@ pub(super) fn watchdog_cache_policy() -> serde_json::Value {
 }
 
 #[test]
-fn only_display_can_use_old_mounted_data_during_cooldown() {
+fn only_display_uses_mounted_data_with_or_without_cooldown() {
     for (op, display, denied, mounted, sidebar) in [
         ("read", true, true, true, false),
-        ("read", true, false, false, false),
+        ("read", true, false, true, false),
         ("read", false, true, false, false),
         ("activity", true, true, false, false),
         ("list", false, true, false, true),
     ] {
         let policy = cache_policy(op, display, denied);
-        assert_eq!(policy["localOnly"], op == "activity");
+        assert_eq!(policy["localOnly"], op == "activity" || (op == "read" && display));
         assert_eq!(policy["mounted"], mounted);
         assert_eq!(policy["sidebar"], sidebar);
     }
@@ -388,6 +388,9 @@ pub fn snapshot_complete(
     }
 }
 impl PassiveReader {
+    pub(crate) fn into_reader(self) -> ChatGptReader {
+        self.reader
+    }
     pub async fn read_cached_activity(&mut self) -> Result<crate::adapters::browser::BrowserActivity, PassiveError> {
         self.reader.session_activity(&self.conversation).await.map_err(|error| classify_read_error(&error))
     }
