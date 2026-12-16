@@ -43,6 +43,18 @@ fn remaining_percent_per_hour(left: f64, reset_ms: Option<i64>, now_ms: i64) -> 
     let duration = reset_ms?.checked_sub(now_ms)?;
     (duration > 0).then(|| left * 3_600_000. / duration as f64)
 }
+fn remaining_sum(used: &[(String, f64)]) -> f64 {
+    used.iter().map(|(_, u)| 100. - u).sum()
+}
+fn best_account(
+    used: &[(String, f64)],
+    blocked: &std::collections::HashSet<String>,
+) -> Option<String> {
+    used.iter()
+        .filter(|(id, _)| !blocked.contains(id))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(id, _)| id.clone())
+}
 
 fn millis(stamp: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(stamp)
@@ -115,9 +127,11 @@ pub fn summarize(
                 (a, b) => a.or(b),
             };
             entry.2 += usize::from(exhausted);
-            windows.push(json!({"window":name,"used_percent":used,"remaining_percent":left,
+            windows.push(
+                json!({"window":name,"used_percent":used,"remaining_percent":left,
                 "remaining_percent_per_hour":remaining_percent_per_hour(left, reset, now_ms),
-                "reset_at":reset.map(|r| r / 1000),"limit_reached":exhausted}));
+                "reset_at":reset.map(|r| r / 1000),"limit_reached":exhausted}),
+            );
         }
         let class = (windows.is_empty()).then(|| status_class(account.status.as_deref()));
         if let Some(c) = class {
@@ -144,12 +158,8 @@ pub fn summarize(
             // The pool's stock is the sum over accounts (two accounts at 90%
             // left hold 180 account-percent); a caller routes to the account
             // with the most left, never to an exhausted one.
-            let left: f64 = used.iter().map(|(_, u)| 100. - u).sum();
-            let best = used
-                .iter()
-                .filter(|(id, _)| !blocked.contains(id))
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(id, _)| id.clone());
+            let left = remaining_sum(used);
+            let best = best_account(used, &blocked);
             json!({"window":name,"used_percent":round(mean),"reset_at":reset.map(|r| r / 1000),
                 "accounts":used.len(),"exhausted_accounts":exhausted,
                 "remaining_sum_percent":round(left),"best_backend_id":best})
@@ -167,7 +177,11 @@ pub fn summarize(
         let unread = classes
             .iter()
             .any(|c| matches!(*c, "no_fresh_account_snapshot" | "provider_error"));
-        out["limit_reached"] = if unread { Value::Null } else { json!(limited == reported) };
+        out["limit_reached"] = if unread {
+            Value::Null
+        } else {
+            json!(limited == reported)
+        };
         let lead = windows
             .iter()
             .find(|w| w["window"] == "session")
@@ -182,13 +196,25 @@ pub fn summarize(
         out["best_backend_id"] = lead
             .map(|w| w["best_backend_id"].clone())
             .filter(|b| !b.is_null())
-            .or_else(|| windows.iter().map(|w| w["best_backend_id"].clone()).find(|b| !b.is_null()))
+            .or_else(|| {
+                windows
+                    .iter()
+                    .map(|w| w["best_backend_id"].clone())
+                    .find(|b| !b.is_null())
+            })
             .unwrap_or(Value::Null);
     } else {
         // One shared reason when every account agrees, else the generic one.
-        let first = classes.first().copied().unwrap_or("no_fresh_account_snapshot");
+        let first = classes
+            .first()
+            .copied()
+            .unwrap_or("no_fresh_account_snapshot");
         let same = classes.iter().all(|c| *c == first);
-        out["error_class"] = json!(if same { first } else { "no_fresh_account_snapshot" });
+        out["error_class"] = json!(if same {
+            first
+        } else {
+            "no_fresh_account_snapshot"
+        });
     }
     Some(out)
 }
