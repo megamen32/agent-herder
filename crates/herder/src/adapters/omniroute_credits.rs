@@ -60,6 +60,16 @@ pub struct AccountRead {
 }
 
 pub fn merge(mut direct: Value, reading: Option<AccountRead>) -> Value {
+    if let Some(windows) = direct["windows"].as_array_mut() {
+        windows.retain(|window| window["window"] != "credits");
+    }
+    if let Some(accounts) = direct["accounts"].as_array_mut() {
+        for account in accounts {
+            if let Some(windows) = account["windows"].as_array_mut() {
+                windows.retain(|window| window["window"] != "credits");
+            }
+        }
+    }
     if let Some(AccountRead {
         mut accounts,
         partial,
@@ -81,14 +91,10 @@ pub fn merge(mut direct: Value, reading: Option<AccountRead>) -> Value {
                     .find(|old| old["backend_id"] == account["backend_id"])
                 {
                     account["windows"] = old["windows"].clone();
-                    if let Some(windows) = account["windows"].as_array_mut() {
-                        windows.retain(|window| window["window"] != "credits");
-                    }
                 }
             }
         }
         if let Some(windows) = direct["windows"].as_array_mut() {
-            windows.retain(|window| window["window"] != "credits");
             for window in windows {
                 let candidates: Vec<(String, f64, Option<i64>)> = accounts
                     .iter()
