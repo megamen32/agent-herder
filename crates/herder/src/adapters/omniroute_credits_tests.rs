@@ -129,3 +129,22 @@ fn merge_keeps_direct_balance_and_adds_account_readings() {
     let result = merge(direct, Some(report));
     assert_eq!(result["accounts"][0]["windows"][0]["window"], "daily");
 }
+
+#[test]
+fn pool_avoids_auth_failures_and_excludes_credit_percentages() {
+    let direct = json!({"state":"unknown", "windows":[{"window":"credits"},{"window":"daily"}], "accounts":[
+        {"backend_id":"a","windows":[{"window":"daily","remaining_percent":90}]},
+        {"backend_id":"b","windows":[{"window":"daily","remaining_percent":40}]}
+    ]});
+    let reading = AccountRead {
+        partial: false,
+        accounts: vec![
+            json!({"backend_id":"a","state":"unknown","error_class":"auth"}),
+            json!({"backend_id":"b","state":"reported","limit_reached":true}),
+        ],
+    };
+    let result = merge(direct, Some(reading));
+    assert_eq!(result["windows"].as_array().unwrap().len(), 1);
+    assert_eq!(result["windows"][0]["best_backend_id"], "b");
+    assert_eq!(result["windows"][0]["remaining_sum_percent"], 40.0);
+}

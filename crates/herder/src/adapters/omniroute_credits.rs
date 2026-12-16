@@ -80,7 +80,57 @@ pub fn merge(mut direct: Value, reading: Option<AccountRead>) -> Value {
                     .find(|old| old["backend_id"] == account["backend_id"])
                 {
                     account["windows"] = old["windows"].clone();
+                    if let Some(windows) = account["windows"].as_array_mut() {
+                        windows.retain(|window| window["window"] != "credits");
+                    }
                 }
+            }
+        }
+        if let Some(windows) = direct["windows"].as_array_mut() {
+            windows.retain(|window| window["window"] != "credits");
+            for window in windows {
+                let candidates: Vec<(String, f64, Option<i64>)> = accounts
+                    .iter()
+                    .filter(|account| account["state"] == "reported")
+                    .filter_map(|account| {
+                        let id = account["backend_id"].as_str()?;
+                        let item = account["windows"]
+                            .as_array()?
+                            .iter()
+                            .find(|item| item["window"] == window["window"])?;
+                        let left = item["remaining_percent"]
+                            .as_f64()
+                            .filter(|p| (0.0..=100.0).contains(p))?;
+                        Some((id.to_owned(), left, item["reset_at"].as_i64()))
+                    })
+                    .collect();
+                window["accounts"] = json!(candidates.len());
+                window["exhausted_accounts"] = json!(
+                    candidates
+                        .iter()
+                        .filter(|(_, left, _)| *left <= 0.0)
+                        .count()
+                );
+                let total = candidates.iter().map(|(_, left, _)| left).sum::<f64>();
+                window["remaining_sum_percent"] = if candidates.is_empty() {
+                    Value::Null
+                } else {
+                    json!(total)
+                };
+                window["used_percent"] = if candidates.is_empty() {
+                    Value::Null
+                } else {
+                    json!(100.0 - total / candidates.len() as f64)
+                };
+                window["reset_at"] =
+                    json!(candidates.iter().filter_map(|(_, _, reset)| *reset).min());
+                window["best_backend_id"] = json!(
+                    candidates
+                        .iter()
+                        .filter(|(_, left, _)| *left > 0.0)
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(id, _, _)| id)
+                );
             }
         }
         direct["accounts"] = json!(accounts);
