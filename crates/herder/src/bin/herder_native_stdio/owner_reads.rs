@@ -1474,12 +1474,12 @@ fn registered_listing(
         return Err("invalid_instance");
     }
     // Mine only uses stored create attribution. Tree also needs native parent edges.
-    let mine = caller_session.filter(|_| scope.unwrap_or("mine") == "mine" && parent.is_none());
+    let mine = caller_session.filter(|_| scope == Some("mine") || scope.is_none() && parent.is_none());
     let corpus = registered_corpus_with_limit(identity, policy, instance, limit, mine)?;
     let observed = observation(&corpus)?;
     let corpus = owner_children::by_parent(policy, corpus, &observed, parent)?;
-    // A parent names itself: its children are not narrowed to the caller's own creates.
-    let selected = scope_select(caller_session.filter(|_| parent.is_none()), scope, policy, &corpus, &observed)?;
+    // A parent names itself; an explicit scope still narrows it to the caller's sessions.
+    let selected = scope_select(caller_session.filter(|_| parent.is_none() || scope.is_some()), scope, policy, &corpus, &observed)?;
     let corpus = Corpus { sessions: selected, truncated: corpus.truncated };
     project_registered_listing(
         identity,
@@ -1649,7 +1649,7 @@ pub(super) async fn native_opencode_registered_list(
             }
         }
         let corpus = owner_children::by_parent(policy, corpus, &observed, parent.as_deref())?;
-        let corpus = Corpus {sessions: scope_select(caller_session.filter(|_| parent.is_none()), scope.as_deref(), policy, &corpus, &observed)?, truncated: corpus.truncated};
+        let corpus = Corpus {sessions: scope_select(caller_session.filter(|_| parent.is_none() || scope.is_some()), scope.as_deref(), policy, &corpus, &observed)?, truncated: corpus.truncated};
         let value = project_registered_listing(identity, caller_session, policy, instance, project_ref.as_deref(), scope.is_some() || caller_session.is_some(), corpus, observed)?;
         let value = owner_children::with_parents(policy, value)?;
         paginate_listing(value, identity, caller_session, instance, request, cursor.as_deref())

@@ -13,8 +13,10 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// The stored attribution of one session. A claude.ai parent of a session
-/// created before parents were recorded is still named by its callback enrollment.
+/// The stored attribution of one session. A session with no recorded creator
+/// or parent is watched by the claude.ai chat that enrolled for its callback
+/// (a create before parents were recorded, or `session_register`); that chat
+/// is the parent it reports to.
 struct Records<'db> {
     created: rusqlite::Statement<'db>,
     enrolled: rusqlite::Statement<'db>,
@@ -91,17 +93,20 @@ pub(super) fn attribution_rows(
 
 /// Names the recorded parent of every listed session that has no native
 /// parent thread, so the web panel can show children under their parent.
+/// Enrichment only: a store or record that cannot be read leaves the row as it is.
 pub(super) fn with_parents(policy: &OwnerPolicy, mut value: Value) -> ReadResult<Value> {
     let Some(rows) = value["sessions"].as_array_mut() else {
         return Ok(value);
     };
-    let db = read_store(policy)?;
-    let mut records = Records::new(&db)?;
+    let Ok(db) = read_store(policy) else { return Ok(value) };
+    let Ok(mut records) = Records::new(&db) else { return Ok(value) };
     for row in rows.iter_mut().filter(|row| row["parent"].is_null()) {
         let Some(reference) = row["session_ref"].as_str() else { continue };
-        let record = records.read(reference)?;
-        if let Some(parent) = record.created_by_session.or(record.parent_session) {
-            row["parentSession"] = serde_json::to_value(parent).map_err(|_| "scope_unavailable")?;
+        let Ok(record) = records.read(reference) else { continue };
+        if let Some(parent) = record.created_by_session.or(record.parent_session)
+            && let Ok(parent) = serde_json::to_value(parent)
+        {
+            row["parentSession"] = parent;
         }
     }
     Ok(value)
@@ -194,7 +199,7 @@ mod tests {
         assert!(children(&f).is_empty());
         // Created now: the parent is recorded at create.
         f.create("alice", "new", &f.policy.instance, "native-new");
-        let record = create_record(Some(&cloud()), None, false);
+        let record = create_record(Some(&cloud()), true, None, false);
         put(&f, json!(["attribution", "new"]), "created_by", serde_json::to_string(&record).unwrap());
         // Created earlier: only the callback enrollment names the parent.
         f.create("alice", "old", &f.policy.instance, "native-old");

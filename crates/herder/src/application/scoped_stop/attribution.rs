@@ -78,14 +78,16 @@ pub fn selected(
     selected
 }
 
-/// The record a create writes. A claude.ai parent is only the parent: its
-/// callback has its own enrollment, and the creator scan must not notify it twice.
+/// The record a create writes. A claude.ai sender named by the create is only
+/// the parent: its callback has its own enrollment, and the creator scan must
+/// not notify it twice. A bound caller session stays the creator.
 pub fn create_record(
     caller: Option<&DeliveryPeer>,
+    explicit_sender: bool,
     label: Option<&str>,
     callback_disabled: bool,
 ) -> AttributionRecord {
-    let cloud = caller.is_some_and(crate::application::claude_web_parent::is_claude_web);
+    let cloud = explicit_sender && caller.is_some_and(crate::application::claude_web_parent::is_claude_web);
     AttributionRecord {
         callback_disabled,
         created_by_session: caller.filter(|_| !cloud).cloned(),
@@ -147,6 +149,7 @@ impl ScopedAuthority {
         &self,
         session_ref: &str,
         caller: Option<&DeliveryPeer>,
+        explicit_sender: bool,
         fallback_label: Option<&str>,
         callback_disabled: bool,
     ) -> Result<(), ()> {
@@ -158,7 +161,7 @@ impl ScopedAuthority {
         {
             return Err(());
         }
-        let record = create_record(caller, fallback_label, callback_disabled);
+        let record = create_record(caller, explicit_sender, fallback_label, callback_disabled);
         let scope = scope_key(session_ref);
         let (_gate, mut writer) = self.lock().map_err(|_| ())?;
         let old: Option<String> = writer
@@ -366,12 +369,13 @@ mod tests {
         };
         let agent = peer("agent");
         let cases = [
-            (Some(&cloud), None, Some(&cloud)),
-            (Some(&agent), Some(&agent), Some(&agent)),
-            (None, None, None),
+            (Some(&cloud), true, None, Some(&cloud)),
+            (Some(&cloud), false, Some(&cloud), Some(&cloud)),
+            (Some(&agent), true, Some(&agent), Some(&agent)),
+            (None, false, None, None),
         ];
-        for (caller, created, parent) in cases {
-            let record = create_record(caller, Some("label"), true);
+        for (caller, explicit, created, parent) in cases {
+            let record = create_record(caller, explicit, Some("label"), true);
             assert_eq!(record.created_by_session.as_ref(), created);
             assert_eq!(record.parent_session.as_ref(), parent);
             assert!(record.callback_disabled);
