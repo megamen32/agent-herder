@@ -48,7 +48,7 @@ mod owner_children;
 mod owner_status;
 use owner_children::attribution_rows;
 use rmcp::model::CallToolResult;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, num::NonZeroUsize, os::unix::fs::MetadataExt, sync::Arc};

@@ -1,5 +1,7 @@
 # Roadmap
 
+- [ ] #504: [Move authority storage to PostgreSQL](docs/authority-storage.md) when a second writer host or sustained queue saturation justifies it. Move SQL behind domain operations before switching adapters.
+
 - [ ] #496: Persist pending limit-handoff escalation if the relay is still down at the create or callback deadline. Reconcile the human request by its original key after recovery before retrying.
 - [ ] #496: Extract the handoff recipe's retry, deadline and escalation decisions into pure functions with table-driven tests, keeping relay calls and clock reads at the edges.
 

@@ -133,7 +133,7 @@ struct ReadinessRow {
     name: Option<String>,
 }
 
-fn pending(db: rusqlite::Connection, reference: &str) -> Vec<(String, String)> {
+fn pending(db: herder::store::authority::Lease, reference: &str) -> Vec<(String, String)> {
     let mut rows = db.prepare("SELECT setting_key,value_json FROM settings WHERE scope=?1")
         .and_then(|mut statement| {
             statement.query_map(rusqlite::params![json!(["stall-readiness", reference]).to_string()],
@@ -155,7 +155,7 @@ fn readiness_releases_snapshot_before_outbox_commit() {
         INSERT INTO settings VALUES('["stall-readiness","child"]','turn','{}');"#).unwrap();
     let reader = rusqlite::Connection::open(&path).unwrap();
     reader.execute_batch("BEGIN").unwrap();
-    let mut rows = pending(reader, "child").into_iter();
+    let mut rows = pending(reader.into(), "child").into_iter();
     assert_eq!(rows.next().unwrap().0, "turn");
     writer.execute("INSERT INTO settings VALUES('completion-outbox-v1','event','{}')", []).unwrap();
     assert!(rows.next().is_none());
