@@ -62,18 +62,20 @@ fn only_a_clean_candidate_binds_without_a_question() {
 /// shows no candidate yet, is left to receipt recovery where that transport can
 /// recover an unbound draft. A foreign navigation or a lost witness cannot be
 /// recovered: ask the owner.
-fn unseen_needs_question(extension: bool, recoverable: bool, pending: bool) -> bool {
-    extension || !recoverable || pending
+fn unseen_needs_question(receipt_recovery: bool, recoverable: bool, pending: bool) -> bool {
+    !receipt_recovery || !recoverable || pending
 }
 
 #[test]
 fn only_a_recoverable_unseen_page_skips_the_question() {
-    assert!(!unseen_needs_question(false, true, false));
-    assert!(unseen_needs_question(false, false, false));
-    assert!(unseen_needs_question(true, true, false));
+    assert!(!unseen_needs_question(true, true, false));
     assert!(unseen_needs_question(true, false, false));
+    // Only bezbrowser's receipt reader asks for recoverInputId; the extension
+    // and direct CDP read plain history and would never bind the attempt.
+    assert!(unseen_needs_question(false, true, false));
+    assert!(unseen_needs_question(false, false, false));
     // A stored question has dropped the ticket, so recovery could not bind.
-    assert!(unseen_needs_question(false, true, true));
+    assert!(unseen_needs_question(true, true, true));
 }
 
 impl Sessions {
@@ -131,7 +133,7 @@ impl Sessions {
                     // A transiently unreadable page is not a reason to stop: where
                     // receipt recovery can bind an unbound draft, leave it unfenced.
                     _ if !unseen_needs_question(
-                        config.extension.is_some(),
+                        config.extension.is_none() && config.bezbrowser.is_some(),
                         recoverable,
                         pending,
                     ) =>
