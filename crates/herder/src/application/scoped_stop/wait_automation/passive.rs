@@ -2,7 +2,11 @@ use super::*;
 
 // Only skip work when the stored state and the delivery agree. In particular,
 // cancelled waits may still have an uncertain delivery that needs reconciliation.
-fn quiet(state: &WaitState, intent: Option<&str>) -> bool {
+fn quiet(state: Result<(u64, WaitState)>, intent: Result<Option<String>>) -> bool {
+    let (Ok((_, state)), Ok(intent)) = (state, intent) else {
+        return false;
+    };
+    let intent = intent.as_deref();
     match intent {
         None => state.settled() && state.delivery_task.is_none(),
         Some(phase @ ("confirmed" | "rejected")) => {
@@ -20,13 +24,10 @@ impl WaitAutomationApplication {
     ) -> Result<Vec<WaitRule>> {
         let mut rules = Self::rules_locked(writer, principal, instance)?;
         rules.retain(|rule| {
-            let Ok((_, state)) = Self::read_state_locked(writer, rule) else {
-                return true;
-            };
-            let Ok(intent) = Self::intent_state_locked(writer, rule) else {
-                return true;
-            };
-            !quiet(&state, intent.as_deref())
+            !quiet(
+                Self::read_state_locked(writer, rule),
+                Self::intent_state_locked(writer, rule),
+            )
         });
         Ok(rules)
     }
@@ -91,7 +92,15 @@ fn quiet_requires_a_finished_matching_delivery_or_an_inactive_wait() {
         state.phase = phase.into();
         state.delivery_task = intent.map(|_| "task".into());
         state.completed_at = complete.then(|| "done".into());
-        assert_eq!(quiet(&state, intent), skip, "{phase} {intent:?}");
+        assert!(!quiet(Ok((1, state.clone())), Err("store_unavailable")));
+        assert_eq!(
+            quiet(Ok((1, state)), Ok(intent.map(String::from))),
+            skip,
+            "{phase} {intent:?}"
+        );
+    }
+    for reason in ["missing_wait_state", "invalid_wait_state"] {
+        assert!(!quiet(Err(reason), Ok(Some("confirmed".into()))));
     }
 }
 

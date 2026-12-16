@@ -46,13 +46,13 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use urlobservation::UrlObservation;
-mod watchdog;
 mod ensure;
 mod passive;
 #[path = "resume_after.rs"]
 pub mod resume_after;
 #[path = "wait_url_observation.rs"]
 mod urlobservation;
+mod watchdog;
 use resume_after::{Wait, check_retry, deadline, recover};
 type Result<T> = std::result::Result<T, &'static str>;
 const CONTINUATION_UNSUPPORTED: &str = "automatic_continuation_unsupported";
@@ -337,7 +337,10 @@ impl WaitAutomationApplication {
         Ok(rule)
     }
     fn read_rule(&self, principal: &str, rule_ref: &str) -> Result<Option<WaitRule>> {
-        let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
+        let writer = self
+            .authority
+            .read_snapshot()
+            .map_err(|_| "scope_unavailable")?;
         writer
             .get_setting(&Self::scope(principal), &Self::rule_key(rule_ref))
             .map_err(|_| "store_unavailable")?
@@ -345,7 +348,10 @@ impl WaitAutomationApplication {
             .transpose()
     }
     fn rules(&self, principal: &str) -> Result<Vec<WaitRule>> {
-        let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
+        let writer = self
+            .authority
+            .read_snapshot()
+            .map_err(|_| "scope_unavailable")?;
         Self::rules_locked(&writer, principal, &self.source.instance)
     }
     fn rules_locked(
@@ -417,7 +423,10 @@ impl WaitAutomationApplication {
         Ok((revision, state))
     }
     fn read_state(&self, rule: &WaitRule) -> Result<(u64, WaitState)> {
-        let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
+        let writer = self
+            .authority
+            .read_snapshot()
+            .map_err(|_| "scope_unavailable")?;
         Self::read_state_locked(&writer, rule)
     }
     fn state_cas_locked(
@@ -448,8 +457,28 @@ impl WaitAutomationApplication {
         if actual != revision || current == *state {
             return Ok(actual == revision);
         }
-        let (_gate, mut writer) = self.authority.lock_bounded(std::time::Duration::from_millis(150))
-            .map_err(|err| if matches!(err, super::GateError::Busy) { "scope_busy" } else { "scope_unavailable" })?;
+        Self::commit_state(
+            &self.authority,
+            rule,
+            revision,
+            state,
+            std::time::Duration::ZERO,
+        )
+    }
+    fn commit_state(
+        authority: &ScopedAuthority,
+        rule: &WaitRule,
+        revision: u64,
+        state: &WaitState,
+        budget: std::time::Duration,
+    ) -> Result<bool> {
+        let (_gate, mut writer) = authority.lock_bounded(budget).map_err(|err| {
+            if matches!(err, super::GateError::Busy) {
+                "scope_busy"
+            } else {
+                "scope_unavailable"
+            }
+        })?;
         Self::state_cas_locked(&mut writer, rule, revision, state)
     }
     fn authorized_rule(
@@ -501,7 +530,10 @@ impl WaitAutomationApplication {
         )
     }
     fn intent_state(&self, rule: &WaitRule) -> Result<Option<String>> {
-        let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
+        let writer = self
+            .authority
+            .read_snapshot()
+            .map_err(|_| "scope_unavailable")?;
         Self::intent_state_locked(&writer, rule)
     }
     fn intent_state_locked(writer: &Writer, rule: &WaitRule) -> Result<Option<String>> {
@@ -966,7 +998,24 @@ impl WaitAutomationApplication {
                 state.completed_at = Some(utc_millis(now_ms()?)?);
             }
         }
-        let _ = self.state_cas(rule, revision, &state)?;
+        if let Err(reason) = self.state_cas(rule, revision, &state) {
+            if reason != "scope_busy" {
+                return Err(reason);
+            }
+            let authority = self.authority.clone();
+            let rule = rule.clone();
+            tokio::task::spawn_blocking(move || {
+                Self::commit_state(
+                    &authority,
+                    &rule,
+                    revision,
+                    &state,
+                    std::time::Duration::from_millis(150),
+                )
+            })
+            .await
+            .map_err(|_| "scope_unavailable")??;
+        }
         self.snapshot(rule)
     }
     async fn reconcile_rule(

@@ -232,6 +232,11 @@ impl Sqlite {
                 Admission::Reject => {
                     if role == Role::Writer {
                         state.stats.writer_try_busy += 1;
+                        let count = state.stats.writer_try_busy;
+                        if count.is_power_of_two() || count.is_multiple_of(1024) {
+                            drop(state);
+                            eprintln!("authority operation=writer_refused writer_try_busy={count}");
+                        }
                     }
                     return Err(busy());
                 }
