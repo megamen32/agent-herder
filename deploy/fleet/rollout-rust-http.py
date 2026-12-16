@@ -681,7 +681,6 @@ def main() -> int:
                         help="auth configuration file passed to herder-http; {\"mode\":\"none\"} keeps the built-in OAuth door off")
     parser.add_argument("--restart-cmd")
     parser.add_argument("--trusted-owner-profile", dest="owner_profiles", action="append")
-    parser.add_argument('--chatgpt-runner', nargs=3, metavar=('PATH', 'OLD_SHA256', 'NEW_SHA256'))
     parser.add_argument("--web-root", type=Path)
     parser.add_argument("--rollback", action="store_true")
     parser.add_argument("--same-revision-config", action="store_true")
@@ -693,9 +692,7 @@ def main() -> int:
     parser.add_argument("--expected-binary-sha256")
     parser.add_argument("--expected-invocation")
     parser.add_argument("--apply", action="store_true")
-    args = parser.parse_args()
-    if args.chatgpt_runner and (args.same_revision_config or args.rollback or args.owner_profiles):
-        parser.error('--chatgpt-runner derives profiles from the live HTTP release during promotion')
+    args = runners.runner_options(parser)
     if args.restart_cmd is None:
         args.restart_cmd = f"systemctl --user restart {args.unit}"
     if shlex.split(args.restart_cmd) != ["systemctl", "--user", "restart", args.unit]:
