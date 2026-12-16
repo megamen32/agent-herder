@@ -107,18 +107,18 @@ pub fn with_enrolled_parent(mut record: AttributionRecord, sender: Option<Delive
 }
 
 /// Who a create's completion callback goes to. The request that admits the
-/// prompt decides: an opt-out wins and reads nothing; a recovered create falls
+/// prompt decides: an opt-out wins (the caller reads nothing); a recovered create falls
 /// back to the parent the stored attribution names, unless it disabled callbacks.
 pub fn callback_target(
     opted_out: bool,
     recovered: bool,
     sender: Option<DeliveryPeer>,
-    stored: impl FnOnce() -> Option<AttributionRecord>,
+    stored: Option<AttributionRecord>,
 ) -> Option<DeliveryPeer> {
     if opted_out {
         None
     } else if recovered {
-        stored()
+        stored
             .filter(|record| !record.callback_disabled)
             .and_then(|record| record.parent_session)
     } else {
@@ -433,10 +433,7 @@ mod tests {
             (false, true, None, None, None),
         ];
         for (opted_out, recovered, sender, record, expected) in cases {
-            let target = callback_target(opted_out, recovered, sender.map(peer), || {
-                assert!(!opted_out, "an opt-out reads nothing");
-                record.clone()
-            });
+            let target = callback_target(opted_out, recovered, sender.map(peer), record.clone());
             assert_eq!(target.map(|p| p.native_session_id), expected.map(str::to_owned));
         }
     }

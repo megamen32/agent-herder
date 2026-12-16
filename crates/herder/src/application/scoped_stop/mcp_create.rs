@@ -663,12 +663,13 @@ where
                     recovered,
                 } = &outcome
                 {
-                    let callback_sender = super::attribution::callback_target(
-                        on_complete == Some(catalog::OnComplete::None),
-                        *recovered,
-                        sender.clone(),
-                        || authority.read_attribution(&identity, &principal_id, &session.0).ok().flatten(),
-                    );
+                    let opted_out = on_complete == Some(catalog::OnComplete::None);
+                    let stored = (*recovered && !opted_out)
+                        .then(|| authority.read_attribution(&identity, &principal_id, &session.0).ok())
+                        .flatten()
+                        .flatten();
+                    let callback_sender =
+                        super::attribution::callback_target(opted_out, *recovered, sender.clone(), stored);
                     if let Some(sender) =
                         callback_sender.filter(crate::application::claude_web_parent::is_claude_web)
                     {
