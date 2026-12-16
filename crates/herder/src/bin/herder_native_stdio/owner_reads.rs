@@ -539,7 +539,7 @@ pub(super) fn handle<E: Into<ReadFailure>>(
             }
             if options.observation_only && super::owner_enroll::profiles::profile(&policy.harness).cached_status {
                 let id = &address.native_session_id;
-                let read = native("watchdogObserve", json!({"id":id})).map_err(Into::into);
+                let read = native("watchdogObserve", json!({"id":id,"statusOnly":true})).map_err(Into::into);
                 return Ok(owner_status::snapshot(&policy.harness, &instance.instance_id, id, read));
             }
             let revision = observation_revision(identity, policy, &canonical).ok();
