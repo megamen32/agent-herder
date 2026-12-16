@@ -1,7 +1,7 @@
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, it, expect } from "vitest";
-import { AppErrorBoundary, CrashScreen, describeCrash, hasModelSource } from "../src/web-ui/session-metadata.js";
+import { AppErrorBoundary, CrashScreen, crashRecoveryUrl, describeCrash, hasModelSource } from "../src/web-ui/session-metadata.js";
 
 describe("hasModelSource", () => {
   it.each([
@@ -41,5 +41,16 @@ describe("crash screen", () => {
   it("derives a failed state from a render error and passes children through otherwise", () => {
     expect(AppErrorBoundary.getDerivedStateFromError(new Error("x"))).toEqual({ error: new Error("x"), failed: true });
     expect(renderToStaticMarkup(<AppErrorBoundary><span>ok</span></AppErrorBoundary>)).toBe("<span>ok</span>");
+  });
+});
+
+describe("crashRecoveryUrl", () => {
+  it.each([
+    ["https://h/#/session/chatgpt%3Ax?hostId=s100", "https://h/"],
+    ["https://h/?page=statistics#/session/a", "https://h/"],
+    ["https://h/?token=t&page=logs", "https://h/?token=t"],
+    ["https://h/sub/?a=1", "https://h/sub/?a=1"],
+  ])("%s -> %s", (href, expected) => {
+    expect(crashRecoveryUrl(href)).toBe(expected);
   });
 });

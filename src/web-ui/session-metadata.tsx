@@ -1,5 +1,6 @@
 import React from "react";
 import "./app-crash.css";
+import { readPanelLayout, writePanelLayout } from "./ui-layout.js";
 
 /**
  * The metadata of one session: the project, the goal and the stage.
@@ -175,10 +176,21 @@ export function CrashScreen({ message, onHome, onReload }: CrashScreenProps) {
   </main>;
 }
 
-/** Эффект на краю: забыть открытую сессию и уйти на главную. */
+/** Адрес списка сессий после сбоя: без раздела (`page`) и ссылки на сессию, прочие параметры остаются. */
+export function crashRecoveryUrl(href: string): string {
+  const url = new URL(href);
+  url.searchParams.delete("page");
+  url.hash = "";
+  return url.toString();
+}
+
+/** Эффект на краю: забыть открытую сессию, закрыть панель сессии и открыть список. */
 function leaveCrashedSession() {
-  try { localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY); } catch { /* хранилище недоступно */ }
-  window.location.hash = "";
+  try {
+    localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
+    writePanelLayout({ ...readPanelLayout(), inspectorOpen: false });
+  } catch { /* хранилище недоступно */ }
+  window.history.replaceState(null, "", crashRecoveryUrl(window.location.href));
   window.location.reload();
 }
 
