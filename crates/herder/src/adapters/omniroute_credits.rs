@@ -102,6 +102,11 @@ pub fn merge(mut direct: Value, reading: Option<AccountRead>) -> Value {
                         let left = item["remaining_percent"]
                             .as_f64()
                             .filter(|p| (0.0..=100.0).contains(p))?;
+                        let left = if item["limit_reached"] == true {
+                            0.0
+                        } else {
+                            left
+                        };
                         Some((id.to_owned(), left, item["reset_at"].as_i64()))
                     })
                     .collect();
