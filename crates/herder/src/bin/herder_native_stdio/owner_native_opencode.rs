@@ -1430,7 +1430,7 @@ pub async fn build(
     let automatic_continuation = connection.api().has_synthetic_queue;
     let control = Arc::new(NativeControl {
         automation: false,
-        create: OpenCodeCreateControl::new(connection.clone()),
+        create: OpenCodeCreateControl::new(connection.clone()).with_profile_directory(profile.runtime_cwd.clone()),
         control: OpenCodeSessionControl::new(connection.clone()),
     });
     let principal = PrincipalId(opened.owner.principal);
