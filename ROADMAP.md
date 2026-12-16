@@ -48,6 +48,11 @@
 - [ ] quota-lens forecast v2 — proposed 2026-09-06; user request: more realistic ETA than gaussian point estimate. Tier 1 (do when quota history ≥ 3 days): interval forecast instead of point (median + 80% band from pairwise rate spread), robust burn-rate (Theil–Sen or trimmed mean) instead of gaussian mean, hour-of-day burn-risk heatmap from accumulated history. Tier 2 (only after 2–3 weeks of data): empirical-Bayes hourly rate priors (Gamma, shrinkage to global mean) → posterior ETA distribution; day-of-week factor only if variance decomposition shows effect. Rejected for now as premature: full MCMC/Kalman/ML.
 
 ## Backlog
+
+**PR #474 — аварийное завершение herder-http и откат**
+
+- [ ] Если общий лимит остановки истёк во время очистки lease, отличать аварийный выход от штатного и показывать, какие журналы остались в `PanelActive`. Проверить на нескольких привязках с зависшей очисткой одной из них.
+- [ ] Обеспечить откат на бинарник до исправления: он сам не восстанавливает `PanelActive`. Перед его запуском сверить осиротевшие записи совместимой версией под эксклюзивной блокировкой и проверить переход в `Stopped`. В тесте подтвердить запуск старой версии после аварийного выхода и сохранность lease живого владельца.
 - [ ] Review the existing dependency vulnerabilities reported by `npm ci` (5 moderate, 11 high, 2 critical); assess applicability before updating dependencies.
 
 - [ ] Remove existing unused-code warnings in browser tab selection and workflow startup reported by `cargo check --bins`.
