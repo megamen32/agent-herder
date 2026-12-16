@@ -139,9 +139,20 @@ fn parse_pool(body: &Value, now: i64) -> Option<Value> {
     } else {
         "unknown"
     };
+    let headline = rows
+        .iter()
+        .flat_map(|r| r["windows"].as_array().into_iter().flatten())
+        .filter(|window| window["state"] == "reported")
+        .filter_map(|window| {
+            window["used_percent"]
+                .as_f64()
+                .map(|p| (p, window["reset_at"].as_i64()))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0));
     Some(
         json!({"provider":"opencodex","source":"opencodex_api","state":state,"accounts":rows,
         "model_membership":"unreported","model_windows":"unavailable","windows":windows,
+        "used_percent":headline.map(|h| h.0),"reset_at":headline.and_then(|h| h.1),"limit_reached":null,"allowed":null,
         "error_class":if state == "unknown" {Some("no_fresh_account_snapshot")} else {None}}),
     )
 }

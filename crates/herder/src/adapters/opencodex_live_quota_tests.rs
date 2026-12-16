@@ -75,6 +75,7 @@ fn pool_windows_preserve_accounts_and_staleness() {
         );
     }
     assert_eq!(result["state"], "reported");
+    assert_eq!(result["used_percent"], 20.0);
     assert!(
         result["accounts"][0]["windows"][0]["remaining_percent_per_hour"]
             .as_f64()
