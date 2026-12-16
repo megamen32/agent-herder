@@ -75,6 +75,7 @@ fn pool_windows_preserve_accounts_and_staleness() {
         );
     }
     assert_eq!(result["state"], "reported");
+    assert_eq!(result["accounts"][1]["age_seconds"], 86460);
     assert_eq!(result["used_percent"], 20.0);
     assert!(
         result["accounts"][0]["windows"][0]["remaining_percent_per_hour"]
@@ -99,6 +100,16 @@ fn pool_rejects_invalid_or_missing_inventory() {
     ] {
         assert!(parse_pool(&body, 0).is_none());
     }
+}
+
+#[test]
+fn pool_keeps_valid_accounts_when_one_entry_is_malformed() {
+    let body = json!({"schema":"ocx.quota-pool/1","providers":[{"provider":"openai","accounts":[
+        {"state":"available","windows":[]}, {"accountRef":"valid","state":"unknown"}
+    ]}]});
+    let result = parse_pool(&body, 0).unwrap();
+    assert_eq!(result["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(result["inventory_partial"], true);
 }
 
 #[test]

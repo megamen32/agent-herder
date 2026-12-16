@@ -58,10 +58,19 @@ fn parse_pool(body: &Value, now: i64) -> Option<Value> {
         .iter()
         .find(|p| p["provider"] == "openai")?;
     let mut rows = Vec::new();
-    for account in provider["accounts"].as_array()?.iter().take(128) {
-        let id = account["accountRef"].as_str()?;
+    let accounts = provider["accounts"].as_array()?;
+    let mut partial = accounts.len() > 128;
+    for account in accounts.iter().take(128) {
+        let Some(id) = account["accountRef"].as_str() else {
+            partial = true;
+            continue;
+        };
         let mut windows = Vec::new();
-        for window in account["windows"].as_array()?.iter().take(32) {
+        let account_windows = account["windows"].as_array();
+        if account_windows.is_none_or(|values| values.len() > 32) {
+            partial = true;
+        }
+        for window in account_windows.into_iter().flatten().take(32) {
             let Some((unit, remaining)) = window_stock(window) else {
                 continue;
             };
@@ -91,7 +100,12 @@ fn parse_pool(body: &Value, now: i64) -> Option<Value> {
         } else {
             "stale"
         };
+        let age = windows
+            .iter()
+            .filter_map(|window| window["age_seconds"].as_i64())
+            .min();
         rows.push(json!({"backend_id":crate::application::router_quota::backend_id("ocx",id),
+            "age_seconds":age,
             "eligible":account["state"] == "available" && !windows.iter().any(|w| w["state"] == "reported" && w["limit_reached"] == true),
             "state":state,"error_class":account_failure(account["state"].as_str().unwrap_or("unknown")).or(if state == "stale" {Some("stale_snapshot")} else if state == "unknown" {Some("window_unavailable")} else {None}),"windows":windows}));
     }
@@ -152,6 +166,7 @@ fn parse_pool(body: &Value, now: i64) -> Option<Value> {
     Some(
         json!({"provider":"opencodex","source":"opencodex_api","state":state,"accounts":rows,
         "model_membership":"unreported","model_windows":"unavailable","windows":windows,
+        "inventory_partial":partial,
         "used_percent":headline.map(|h| h.0),"reset_at":headline.and_then(|h| h.1),"limit_reached":null,"allowed":null,
         "error_class":if state == "unknown" {Some("no_fresh_account_snapshot")} else {None}}),
     )
