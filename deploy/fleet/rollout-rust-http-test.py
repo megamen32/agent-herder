@@ -1,5 +1,6 @@
 import importlib.util
 import fcntl
+import io
 from argparse import Namespace
 import json
 import os
@@ -21,6 +22,45 @@ def promotion_args(root, old, new, *, rollback=False, profile=None):
                      rollback=rollback, public_origin=None, port=18787, auth_config=None,
                      owner_profiles=[profile] if profile else None, web_root=root)
 class ApplyPromotion(unittest.TestCase):
+    def test_wrapper_forwards_prompt_before_reading_answer(self):
+        dev = load("dev_release", "deploy/fleet/dev-release.py")
+        with tempfile.TemporaryDirectory() as directory, patch.object(dev.sys, "stdout", io.StringIO()) as output:
+            with patch.object(dev.subprocess, "run", return_value=Mock(returncode=3, stdout='', stderr=None)) as run:
+                self.assertEqual(dev.run_command(['rollout'], 'rollback', Path(directory), True), 3)
+            self.assertFalse(run.call_args.kwargs.get('capture_output'))
+            self.assertIsNone(run.call_args.kwargs.get('stderr'))
+            self.assertEqual(json.loads(output.getvalue())['state'], 'input_required')
+
+    def test_unconfirmed_stop_never_silently_restores_or_repeats(self):
+        for answer in ("", "no\n"):
+            with self.subTest(answer=answer), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                args = promotion_args(root, "a" * 40, "b" * 40)
+                state = {key: root / key for key in ("config", "current", "dropin")}
+                original = json.dumps({"sourceSha": args.previous_sha}).encode()
+                state["config"].write_bytes(original)
+                def uncertain(unit, **kwargs):
+                    kwargs["on_stop"]("/herder.service")
+                    raise ValueError("unit_not_stoppable")
+                diagnostic = io.StringIO()
+                with (patch.object(rollout, "paths", return_value=state),
+                      patch.object(rollout, "candidate", return_value=(root / args.sha, {"binary_sha256": "fixture"})),
+                      patch.object(rollout, "quiesce_unit", side_effect=uncertain) as stop,
+                      patch.object(rollout, "confirm_unit_stopped") as proof,
+                      patch.object(rollout.sys, "stdin", io.StringIO(answer)),
+                      patch.object(rollout.sys, "stderr", diagnostic),
+                      patch.object(rollout.subprocess, "run") as cmd):
+                    with self.assertRaises(rollout.StopDecision):
+                        rollout.apply(args, Mock())
+                question = json.loads(diagnostic.getvalue())
+                self.assertEqual(question["state"], "input_required")
+                self.assertIn(args.unit, question["human_request"]["question"])
+                self.assertIn("unit_not_stoppable", question["reason"])
+                stop.assert_called_once()
+                proof.assert_not_called()
+                cmd.assert_not_called()
+                self.assertEqual(state["config"].read_bytes(), original)
+
     def test_apply_switches_writes_receipt_and_reports_readiness(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -86,6 +126,8 @@ class ApplyPromotion(unittest.TestCase):
             with (patch.object(rollout, "paths", return_value=state),
                   patch.object(rollout, "candidate", return_value=(release, {"binary_sha256": "fixture"})),
                   patch.object(rollout, "quiesce_unit", side_effect=ValueError("unit_not_stoppable")),
+                  patch.object(rollout.sys, "stdin", io.StringIO("no\n")),
+                  patch.object(rollout.sys, "stderr", io.StringIO()),
                   patch.object(rollout.subprocess, "run", return_value=Mock(returncode=0)) as commands):
                 with self.assertRaisesRegex(ValueError, "unit_not_stoppable"):
                     rollout.apply(args, Mock())
@@ -293,10 +335,13 @@ class ApplyPromotion(unittest.TestCase):
                   patch.object(rollout, "candidate", return_value=(release, {"binary_sha256": "fixture"})),
                   patch.object(rollout, "quiesce_unit", side_effect=quiesce),
                   patch.object(rollout, "confirm_unit_stopped", side_effect=confirm, create=True),
+                  patch.object(rollout.sys, "stdin", io.StringIO("yes\n")),
+                  patch.object(rollout.sys, "stderr", io.StringIO()) as diagnostic,
                   patch.object(rollout.subprocess, "run", side_effect=command)):
                 with self.assertRaises((ValueError, RuntimeError, rollout.subprocess.CalledProcessError)):
                     rollout.apply(args, Mock())
             self.assertEqual(len(stops), 1, "an ambiguous stop must never be repeated")
+            self.assertIn("human_request", diagnostic.getvalue())
             self.assertEqual(len(shows), 2 if stop_error else 3, "recovery must obtain fresh process evidence")
             self.assertEqual(starts, [old] if outcome in ("inactive", "timeout", "legacy_busy_candidate") else [])
             if outcome == "changed":

@@ -207,12 +207,30 @@ def unit_is_stopped(status: dict[str, str], cgroup_v2: bool, timeout_proof: bool
             and (status.get("ActiveState") == "inactive" or (timed_out and timeout_proof)))
 
 
+class StopDecision(ValueError):
+    pass
+
+
+def request_stop_decision(unit, port, error, action):
+    reason = str(error)
+    question = f"Остановка {unit} не подтверждена: {reason}. Перепроверить и {action} (порт {port})? yes/no"
+    print(json.dumps({"state": "input_required", "reason": reason,
+                      "human_request": {"question": question, "choices": ["yes", "no"]}},
+                     ensure_ascii=False), file=sys.stderr, flush=True)
+    try:
+        answer = sys.stdin.readline().strip().lower()
+    except (OSError, EOFError):
+        answer = ""
+    if answer not in ("yes", "да"):
+        raise StopDecision(reason, "cancelled" if answer in ("no", "нет") else "input_required")
+
+
 def confirm_unit_stopped(unit: str, previous_group: str, cgroup_root: Path = Path("/sys/fs/cgroup"), *,
                          ports: tuple[int, ...] = ()) -> None:
     after = unit_status(unit)
     groups = {previous_group, after.get("ControlGroup", "")} - {""}
     if not unit_is_stopped(after, (cgroup_root / "cgroup.controllers").is_file(), bool(groups and ports)):
-        raise ValueError("unit_not_stoppable")
+        raise ValueError(f"unit_not_stoppable: {after}")
     CHECK["confirm_quiescence"](groups, cgroup_root, ports)
 
 
@@ -222,16 +240,10 @@ def quiesce_unit(unit: str, cgroup_root: Path = Path("/sys/fs/cgroup"), *,
     before = unit_status(unit)
     group = before.get("ControlGroup", "")
     if not unit_may_be_stopped(before, (cgroup_root / "cgroup.controllers").is_file()):
-        raise ValueError("unit_not_stoppable")
+        raise ValueError(f"unit_not_stoppable: {before}")
     if on_stop is not None:
         on_stop(group)
-    try:
-        subprocess.run(["systemctl", "--user", "stop", unit], check=True)
-    except subprocess.CalledProcessError:
-        # The initial stop is reconciled by apply's recovery path. A failed
-        # candidate stop also needs fresh evidence before restoring the owner.
-        if on_stop is not None:
-            raise
+    subprocess.run(["systemctl", "--user", "stop", unit], check=True)
     confirm_unit_stopped(unit, group, cgroup_root, ports=ports)
 
 
@@ -608,7 +620,14 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         nonlocal stop_attempted, previous_group
         stop_attempted, previous_group = True, group
     try:
-        quiesce_unit(args.unit, on_stop=record_stop, ports=(port,))
+        try:
+            quiesce_unit(args.unit, on_stop=record_stop, ports=(port,))
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            if stop_attempted:
+                raise
+            request_stop_decision(args.unit, port, error, "продолжить выкат после остановки")
+            require_unchanged(state, previous)
+            quiesce_unit(args.unit, on_stop=record_stop, ports=(port,))
         require_unchanged(state, previous)
         quiesced = True
         write_atomic(state["dropin"], command, 0o600)
@@ -642,17 +661,33 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
                 return result
             time.sleep(.5)
         raise ValueError("rust_runtime_readback_timeout")
-    except Exception:
+    except StopDecision:
+        raise
+    except Exception as failure:
         recovery = rollback_quiescence_action(quiesced, stop_attempted, candidate_started)
         if recovery == "unchanged":
             raise
         observed = release_state(state)
         if not pair.recoverable(recovery, observed, previous, (config, command, str(release))):
             raise RuntimeError("rust_rollback_state_changed")
-        if recovery == "stop_candidate":
-            quiesce_unit(args.unit, ports=(old_port,))
-        else:
-            confirm_unit_stopped(args.unit, previous_group, ports=(old_port,))
+        def approve_restore(error):
+            request_stop_decision(args.unit, old_port, error, "восстановить предыдущий релиз")
+            require_unchanged(state, observed)
+
+        if not quiesced:
+            approve_restore(failure)
+        try:
+            if recovery == "stop_candidate":
+                stop_attempted = False
+                quiesce_unit(args.unit, ports=(old_port,), on_stop=record_stop)
+            else:
+                confirm_unit_stopped(args.unit, previous_group, ports=(old_port,))
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            approve_restore(error)
+            if recovery == "stop_candidate" and not stop_attempted:
+                quiesce_unit(args.unit, ports=(old_port,), on_stop=record_stop)
+            else:
+                confirm_unit_stopped(args.unit, previous_group, ports=(old_port,))
         require_unchanged(state, observed)
         if old_dropin is None:
             state["dropin"].unlink(missing_ok=True)
@@ -735,6 +770,9 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
+    except StopDecision as decision:
+        print(json.dumps({"state": decision.args[1], "reason": decision.args[0]}))
+        raise SystemExit(3 if decision.args[1] == "input_required" else 4)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(json.dumps({"state": "failed", "error": str(error)}))
         raise SystemExit(1)

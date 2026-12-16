@@ -66,10 +66,15 @@ def run_command(command: list[str], label: str, state_dir: Path, apply: bool) ->
     if not apply:
         print(json.dumps({"state": "planned", "label": label, "command": command}, ensure_ascii=False))
         return 0
-    result = subprocess.run(command, check=False, capture_output=True, text=True)
+    # A rollout may wait for an answer while the HTTP service is down.
+    rollout = label in ("promote", "rollback")
+    result = subprocess.run(command, check=False, stdout=subprocess.PIPE,
+                            stderr=None if rollout else subprocess.PIPE, text=True)
     log.write_text((result.stdout or "") + ("\n" + result.stderr if result.stderr else ""))
-    lines = [line.strip() for line in (result.stdout + "\n" + result.stderr).splitlines() if line.strip()]
-    print(json.dumps({"state": "green" if result.returncode == 0 else "failed", "label": label, "returncode": result.returncode, "log": str(log), "tail": lines[-4:]}, ensure_ascii=False))
+    lines = [line.strip() for line in (result.stdout + "\n" + (result.stderr or "")).splitlines() if line.strip()]
+    states = {3: "input_required", 4: "cancelled"} if rollout else {}
+    state = "green" if result.returncode == 0 else states.get(result.returncode, "failed")
+    print(json.dumps({"state": state, "label": label, "returncode": result.returncode, "log": str(log), "tail": lines[-4:]}, ensure_ascii=False))
     return result.returncode
 
 
