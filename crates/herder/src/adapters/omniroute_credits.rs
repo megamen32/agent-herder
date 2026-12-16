@@ -9,6 +9,7 @@ fn provider_keys(body: &Value) -> HashMap<String, String> {
         .as_array()
         .into_iter()
         .flatten()
+        .take(64)
         .filter_map(|row| {
             let id = row["id"].as_str()?;
             let key = row["apiKey"].as_str()?;
@@ -39,7 +40,7 @@ fn parse_usage(id: &str, data: &Value) -> Value {
     let amount = credits["remaining"]
         .as_f64()
         .filter(|v| v.is_finite() && *v >= 0.0)
-        .filter(|_| credits["currency"] == "USD");
+        .filter(|_| credits["currency"] == "USD" && credits["unlimited"] != true);
     json!({"backend_id":crate::application::router_quota::backend_id("omni",id),
         "state":if amount.is_some() {"reported"} else {"unknown"},
         "error_class":if amount.is_some() {"balance_or_key_limit_ambiguous"} else {"balance_unavailable"},

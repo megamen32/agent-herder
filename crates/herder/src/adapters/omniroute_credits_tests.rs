@@ -62,6 +62,11 @@ fn router_money_is_not_mislabeled_as_account_balance() {
             "unknown",
             None,
         ),
+        (
+            json!({"quotas":{"credits":{"remaining":0,"currency":"USD","unlimited":true}}}),
+            "unknown",
+            None,
+        ),
         (json!({"message":"unavailable"}), "unknown", None),
     ] {
         let result = parse_usage("id", &input);
