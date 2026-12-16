@@ -133,6 +133,19 @@ fn the_pick_skips_an_account_spent_in_any_window() {
 }
 
 #[test]
+fn the_pick_falls_back_to_another_window_with_an_unspent_account() {
+    let accounts = [acct("a", "active"), acct("b", "active")];
+    let snaps = [
+        snap("a", "session", 99., 60_000, 1_000_000),
+        snap("a", "weekly", 0., 60_000, 9_000_000),
+        snap("b", "weekly", 50., 60_000, 9_000_000),
+    ];
+    let v = summarize("glm", &accounts, &snaps, NOW).unwrap();
+    assert_eq!(v["best_backend_id"], v["accounts"][1]["backend_id"]);
+    assert_eq!(v["used_percent"], 1.0);
+}
+
+#[test]
 fn merge_prefers_a_reporting_plan_api_then_the_router_pool() {
     let pool_ok = json!({"provider":"glm","state":"reported","source":"omniroute","accounts":[{"backend_id":"omni-1"}]});
     let pool_unknown = json!({"provider":"glm","state":"unknown","error_class":"auth","accounts":[{"backend_id":"omni-1"}]});

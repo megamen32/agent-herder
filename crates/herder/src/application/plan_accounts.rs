@@ -169,8 +169,14 @@ pub fn summarize(
             out["used_percent"] = w["used_percent"].clone();
             out["reset_at"] = w["reset_at"].clone();
             out["remaining_sum_percent"] = w["remaining_sum_percent"].clone();
-            out["best_backend_id"] = w["best_backend_id"].clone();
         }
+        // The lead window's pick, else any window's: windows refresh apart,
+        // so the only fresh reading of an unspent account may be weekly.
+        out["best_backend_id"] = lead
+            .map(|w| w["best_backend_id"].clone())
+            .filter(|b| !b.is_null())
+            .or_else(|| windows.iter().map(|w| w["best_backend_id"].clone()).find(|b| !b.is_null()))
+            .unwrap_or(Value::Null);
     } else {
         // One shared reason when every account agrees, else the generic one.
         let first = classes.first().copied().unwrap_or("no_fresh_account_snapshot");

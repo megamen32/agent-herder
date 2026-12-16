@@ -67,8 +67,13 @@ async fn get(client: &Client, url: &str, key: &str) -> Result<Value, &'static st
     match response.status().as_u16() {
         401 | 403 => Err("auth"),
         s if !(200..300).contains(&s) => Err("provider_http_error"),
-        _ => response.json().await.map_err(|_| "quota_fields_missing"),
+        _ => response.json().await.map_err(|e| body_error(e.is_timeout())),
     }
+}
+
+/// A body cut off by the deadline is a timeout, not a malformed answer.
+fn body_error(timed_out: bool) -> &'static str {
+    if timed_out { "timeout" } else { "quota_fields_missing" }
 }
 
 pub async fn read() -> Value {
@@ -118,6 +123,12 @@ mod tests {
         assert_eq!((tiny["balance_usd"].as_f64(), tiny["limit_reached"].as_bool()), (Some(0.0), Some(false)));
         let key_tiny = parse(None, Some(&json!({"data":{"usage":1,"limit":1,"limit_remaining":0.004}})));
         assert_eq!(key_tiny["limit_reached"], false);
+    }
+
+    #[test]
+    fn a_slow_body_is_a_timeout_and_a_bad_one_is_missing_fields() {
+        assert_eq!(body_error(true), "timeout");
+        assert_eq!(body_error(false), "quota_fields_missing");
     }
 
     #[test]
