@@ -37,6 +37,8 @@ vm.runInNewContext(fs.readFileSync(process.argv[1],'utf8'),{window,URLSearchPara
 if (JSON.stringify(events)!=='[["campaign",{"source":"github","medium":"oss","campaign":"install"}]]') process.exit(1);
 window.location.search='?utm_source=private-person&utm_campaign=private';load();
 if (events.length!==1) process.exit(2);
+window.location.search='?utm_source=car-vs-taxi&utm_medium=oss&utm_campaign=docs';load();
+if (events[1][1].source!=='car-vs-taxi') process.exit(3);
 """
         subprocess.run(['node', '-e', code, str(ROOT / 'analytics.js')], check=True)
     def test_only_public_external_destinations(self):
