@@ -22,8 +22,10 @@ impl BrowserInputInterrupt for Browser {
     }
     fn watchdog_observe(&self, _: &SessionAddress) -> Option<Value> {
         let key = self.native.last_key.lock().unwrap().clone()?;
-        Some(serde_json::json!({"status":*self.page.status.lock().unwrap(),
-            "assistant":*self.page.answer.lock().unwrap(),"input":format!("fixture-{key}")}))
+        Some(
+            serde_json::json!({"status":*self.page.status.lock().unwrap(),
+            "assistant":*self.page.answer.lock().unwrap(),"input":format!("fixture-{key}")}),
+        )
     }
     fn input_message_id(&self, id: &str) -> Option<String> {
         Some(id.into())
@@ -138,7 +140,9 @@ async fn run(case: Case) {
         .await;
     assert_eq!(o.native.submits.load(Ordering::SeqCst), 1);
     let parent = match case {
-        Case::CloudParent => r#"{"hostId":"claude-web","harness":"claude","nativeSessionId":"session_parent"}"#,
+        Case::CloudParent => {
+            r#"{"hostId":"claude-web","harness":"claude","nativeSessionId":"session_parent"}"#
+        }
         _ => r#"{"hostId":"node","harness":"codex","nativeSessionId":"parent"}"#,
     };
     if case != Case::Unattributed {
@@ -151,7 +155,11 @@ async fn run(case: Case) {
     }
     let o = Arc::new(o);
     let page = Arc::new(Page {
-        status: Mutex::new(if case == Case::Resting { "idle" } else { "running" }),
+        status: Mutex::new(if case == Case::Resting {
+            "idle"
+        } else {
+            "running"
+        }),
         answer: Mutex::new(
             match case {
                 Case::Question => "Какой вариант: A или B?",
@@ -256,13 +264,8 @@ async fn run(case: Case) {
         // An interim turn records no readiness: the run is going on.
         assert!(readiness().is_empty(), "{case:?}");
     }
-    let questions = match case {
-        Case::Question => 1,
-        _ => 0,
-    };
-    assert_eq!(requests().len(), questions, "{case:?}");
+    assert!(requests().is_empty(), "{case:?}");
     if case == Case::Question {
-        assert!(requests()[0].contains("Какой вариант: A или B?"), "{}", requests()[0]);
         let rows = readiness();
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].1, "ask");
@@ -293,12 +296,15 @@ async fn run(case: Case) {
             assert!(requests().is_empty());
             due();
             tick().tick(&identity()).await;
-            assert_eq!(sent().len(), 3, "a question replaces the fourth continuation");
-            assert!(requests()[0].contains("шаг один"), "{}", requests()[0]);
-            // Asked once for this answer.
+            assert_eq!(
+                sent().len(),
+                3,
+                "the fourth continuation would repeat a stall"
+            );
+            assert!(requests().is_empty());
             due();
             tick().tick(&identity()).await;
-            assert_eq!(requests().len(), 1);
+            assert!(requests().is_empty());
             assert_eq!(sent().len(), 3);
         }
         // Every answer is new, so only the configured limit stops it.
@@ -312,8 +318,7 @@ async fn run(case: Case) {
             due();
             tick().tick(&identity()).await;
             assert_eq!(sent().len(), 2);
-            assert_eq!(requests().len(), 1);
-            assert!(requests()[0].contains("шаг три"), "{}", requests()[0]);
+            assert!(requests().is_empty());
             let rows = readiness();
             assert_eq!(rows.len(), 1, "{rows:?}");
             assert_eq!(rows[0].1, "ask");
@@ -358,7 +363,7 @@ async fn run(case: Case) {
             assert_eq!(sent().len(), 4);
             assert!(requests().is_empty());
         }
-        // Eight attempts, each with a longer pause, then one question and no ninth attempt.
+        // Eight attempts, then a warning without a ninth attempt.
         Case::GivesUp => {
             for attempt in 2..=8 {
                 due();
@@ -369,10 +374,10 @@ async fn run(case: Case) {
             due();
             tick().tick(&identity()).await;
             assert_eq!(recording.refused.lock().unwrap().len(), 8);
-            assert_eq!(requests().len(), 1, "{:?}", requests());
+            assert!(requests().is_empty());
             due();
             tick().tick(&identity()).await;
-            assert_eq!(requests().len(), 1);
+            assert!(requests().is_empty());
             assert_eq!(recording.refused.lock().unwrap().len(), 8);
             assert!(sent().is_empty());
         }
@@ -390,15 +395,15 @@ async fn run(case: Case) {
             assert_eq!(sent().len(), 1);
             assert_eq!(sent()[0].0, refused[0]);
         }
-        // Taken by the adapter without a receipt: a person is asked once and it is not resent.
+        // Taken by the adapter without a receipt: neither ask nor resend.
         Case::LostAck => {
             due();
             tick().tick(&identity()).await;
             assert_eq!(sent().len(), 1);
-            assert_eq!(requests().len(), 1, "{:?}", requests());
+            assert!(requests().is_empty());
             due();
             tick().tick(&identity()).await;
-            assert_eq!(requests().len(), 1);
+            assert!(requests().is_empty());
             assert_eq!(sent().len(), 1);
         }
         // A new input that finishes between two checks is still watched.
@@ -456,7 +461,7 @@ async fn auto_continue_continues_a_claude_ai_parents_run() {
 }
 
 #[tokio::test]
-async fn auto_continue_asks_a_person_at_the_limit_or_on_a_question() {
+async fn auto_continue_reports_to_parent_without_owner_gate() {
     run(Case::Limit).await;
     run(Case::Question).await;
 }

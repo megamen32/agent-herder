@@ -72,7 +72,19 @@ fn provider_config(
     key: &str,
     environment: Option<&str>,
 ) -> Option<String> {
-    values.get(key).copied().or(environment).map(str::to_owned)
+    values
+        .get(key)
+        .copied()
+        .into_iter()
+        .chain(environment)
+        .map(str::trim)
+        .find(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
+fn from_events(events: &str) -> Option<String> {
+    let base = events.trim_end_matches('/').strip_suffix("/v1/events")?;
+    Some(format!("{base}/v1/human-requests"))
 }
 /// Fetch only a resolved non-secret answer from the owner-configured Notice producer.
 /// Provider outages leave request metadata and the native receipt readable.
@@ -109,6 +121,7 @@ pub async fn notice_answer(
     let token = config("NOTIFY_CENTER_TOKEN").ok_or("answer_provider_unavailable")?;
     let endpoint = config("ASK_HUMAN_URL")
         .or_else(|| config("NOTIFY_CENTER_HUMAN_REQUEST_URL"))
+        .or_else(|| from_events(&config("NOTIFY_CENTER_EVENT_URL")?))
         .ok_or("answer_provider_unavailable")?;
     let mut url = reqwest::Url::parse(&endpoint).map_err(|_| "answer_provider_unavailable")?;
     if !url
@@ -167,6 +180,18 @@ mod tests {
     use rmcp::model::{CallToolRequestParams, InputResponses};
     use serde_json::json;
     use std::collections::BTreeMap;
+    #[test]
+    fn event_endpoint_matches_notice_producer() {
+        for (event, expected) in [
+            (
+                "https://example.org/api/v1/events/",
+                Some("https://example.org/api/v1/human-requests"),
+            ),
+            ("https://example.org/events", None),
+        ] {
+            assert_eq!(from_events(event).as_deref(), expected);
+        }
+    }
     #[test]
     fn provider_configuration_falls_back_to_environment_per_key() {
         let values = std::collections::HashMap::from([("OTHER", "value"), ("TOKEN", "file")]);

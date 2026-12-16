@@ -3,7 +3,7 @@ mod advance;
 mod auto_continue;
 mod pending;
 use crate::application::{
-    human_request::{Question, Scope, Store},
+    human_request::{Scope, Store, escalation::warn},
     reconcile::{ReceiptBinding, StoredReceipt, load_native_receipt},
     scoped_stop::{
         InterruptDisposition,
@@ -53,22 +53,6 @@ struct State {
     #[serde(default)]
     auto: crate::domain::auto_continue::History,
 }
-fn ask(questions: &Store, human: &Scope, key: &str, question: &str) -> Result<()> {
-    let record = questions.create(
-        human,
-        key,
-        &Question {
-            kind: Default::default(),
-            incident_ref: None,
-            question: question.into(),
-        },
-    )?;
-    eprintln!(
-        "ChatGPT stall watchdog: human_request_get session_ref={} request_id={}",
-        human.session_ref, record.request_id
-    );
-    Ok(())
-}
 
 fn rejected(writer: &Writer, principal: &str, session: &str, key: &str) -> Result<bool> {
     writer.connection().query_row("SELECT EXISTS(SELECT 1 FROM intents WHERE principal=?1 AND target=?2 AND request_key=?3 AND state='rejected')",rusqlite::params![principal,session,key],|r|r.get(0)).map_err(|_|"store_unavailable")
@@ -86,7 +70,6 @@ fn undelivered_ack(writer: &Writer, principal: &str, session: &str, key: &str) -
         .map(|blocked| !blocked)
         .map_err(|_| "store_unavailable")
 }
-
 
 impl AutomationTick for WaitAutomationApplication {
     fn tick<'a>(
@@ -182,7 +165,10 @@ impl WaitAutomationApplication {
         let principal = self.source.principal(identity)?;
         let instance = &self.source.instance;
         // Parallel owners share the write gate. Discovery only reads pinned state.
-        let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
+        let writer = self
+            .authority
+            .read_snapshot()
+            .map_err(|_| "scope_unavailable")?;
         let mut stmt = writer
             .connection()
             .prepare(
@@ -252,7 +238,10 @@ impl WaitAutomationApplication {
             return Ok(());
         };
         let (mut s, revision): (State, u64) = {
-            let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
+            let writer = self
+                .authority
+                .read_snapshot()
+                .map_err(|_| "scope_unavailable")?;
             match writer
                 .get_setting_versioned(&scope, &session.0)
                 .map_err(|_| "store_unavailable")?
@@ -269,7 +258,10 @@ impl WaitAutomationApplication {
         if now < s.due {
             return Ok(());
         }
-        let proof = match self.source.capture_with_gate_error(id, &session, true, gate_failure) {
+        let proof = match self
+            .source
+            .capture_with_gate_error(id, &session, true, gate_failure)
+        {
             Err("human_stop_active") => return Ok(()),
             result => result?,
         };
@@ -292,7 +284,6 @@ impl WaitAutomationApplication {
         let save =
             |writer: &Writer, s: &State| auto_continue::save(writer, &scope, &session.0, s, now);
         let turn = Turn {
-            human: human.clone(),
             scope: scope.clone(),
             session: session.0.clone(),
             revision,
@@ -344,7 +335,8 @@ impl WaitAutomationApplication {
                 && key.starts_with(auto_continue::KEY)
             {
                 let pending = key.to_string();
-                match auto_continue::reconcile(&turn, &questions, &writer, principal, &address, &input, &mut s)? {
+                match auto_continue::reconcile(&turn, &writer, principal, &address, &input, &mut s)?
+                {
                     auto_continue::Reconciled::Proceed => {}
                     // A retry is a new send, so a mode switched off holds it.
                     // A retry is a new send: a mode switched off holds it without counting a failure.
@@ -361,9 +353,9 @@ impl WaitAutomationApplication {
                 let outcome =
                     pending::inspect(&writer, &human, &address, key, s.generation != generation)?;
                 match pending::superseded(outcome, displaced) {
-                    Ask(reason) => {
+                    Ask(_) => {
                         if !s.escalated {
-                            ask(&questions, &human, key, reason)?;
+                            warn("stall_receipt_unknown");
                         }
                         s.escalated = true;
                         s.due = now.saturating_add(interval);
@@ -476,7 +468,7 @@ impl WaitAutomationApplication {
                     s.due = now.saturating_add(crate::domain::auto_continue::POLL);
                     return save(&writer, &s);
                 }
-                match auto_continue::retry(&turn, &questions, &writer, &mut s)? {
+                match auto_continue::retry(&turn, &writer, &mut s)? {
                     Some(key) => Some(key),
                     None => return Ok(()),
                 }
@@ -484,22 +476,22 @@ impl WaitAutomationApplication {
                 None
             };
             // A finished turn that did not report completion continues at once.
-            let continuation = if retry.is_none() && value["status"] == "idle" && enabled && s.pending.is_none() {
-                match auto_continue::admit(
-                    &turn,
-                    &questions,
-                    &writer,
-                    &mut s,
-                    &input.0,
-                    value["assistant"].as_str().unwrap_or_default(),
-                    held,
-                )? {
-                    Some(key) => Some(key),
-                    None => return Ok(()),
-                }
-            } else {
-                None
-            };
+            let continuation =
+                if retry.is_none() && value["status"] == "idle" && enabled && s.pending.is_none() {
+                    match auto_continue::admit(
+                        &turn,
+                        &writer,
+                        &mut s,
+                        &input.0,
+                        value["assistant"].as_str().unwrap_or_default(),
+                        held,
+                    )? {
+                        Some(key) => Some(key),
+                        None => return Ok(()),
+                    }
+                } else {
+                    None
+                };
             let text = if value["status"] == "running" {
                 value["assistant"].as_str()
             } else {
@@ -536,12 +528,7 @@ impl WaitAutomationApplication {
                 });
                 match action {
                     Action::Escalate => {
-                        ask(
-                            &questions,
-                            &human,
-                            &key,
-                            "ChatGPT не продвигается после трёх попыток продолжения. Как поступить?",
-                        )?;
+                        warn("stall_restart_limit");
                         return save(&writer, &next);
                     }
                     Action::StopAndContinue => {

@@ -37,7 +37,7 @@ it.runIf(Boolean(process.env.NOTICEPLACE_TEST_ROOT))("updates one original Notic
   expect(judge.decide).toHaveBeenCalledTimes(1);
   const questionErrors: string[] = [];
   const requests = new HumanRequestRegistry(join(dir, "requests.json"));
-  await createAutopilotCore({ judge: { decide: async () => ({ kind: "human", title: "Нужно уточнение", body: "Какой результат показать?", severity: "medium" }) }, notify, receiptStore: restarted, allowSessions: new Set([hook.session_id]), maxContinuationsPerSession: 3, harness: "opencode", noticeIncident: binding,
+  await createAutopilotCore({ judge: { decide: async () => ({ kind: "human", risk: "permission", title: "Нужны права", body: "Разрешить доступ?", severity: "medium" }) }, notify, receiptStore: restarted, allowSessions: new Set([hook.session_id]), maxContinuationsPerSession: 3, harness: "opencode", noticeIncident: binding,
     humanRequests: requests, deliverHumanQuestion: async (question) => { try { await deliverIncidentQuestion(question, env); } catch (error) { questionErrors.push(String(error)); throw error; } },
   }).handleStop({ ...hook, turn_id: "turn-question" });
   expect(questionErrors).toEqual([]);
