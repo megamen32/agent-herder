@@ -1,5 +1,37 @@
 use super::*;
 
+#[test]
+fn pinned_reader_does_not_block_authority_commit() {
+    let f = super::tests::Fixture::new();
+    f.own();
+    let p = &f.policy;
+    let authority =
+        ScopedAuthority::new(p.db.clone(), p.gate.clone(), p.generation.clone()).unwrap();
+    authority.enable_wal().unwrap();
+    let reader = read_store(p).unwrap();
+    authority
+        .callback_store(|mut writer| {
+            writer
+                .connection()
+                .busy_timeout(std::time::Duration::ZERO)
+                .unwrap();
+            writer
+                .put_setting_once("completion-outbox-v1", "concurrent_commit", "{}", "1")
+                .unwrap();
+        })
+        .unwrap();
+    let visible = |db: &Connection| {
+        db.query_row(
+            "SELECT count(*) FROM settings WHERE setting_key='concurrent_commit'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(visible(&reader), 0);
+    assert_eq!(visible(&read_store(p).unwrap()), 1);
+}
+
 pub(in super::super) fn read_store(policy: &OwnerPolicy) -> ReadResult<Connection> {
     checked_store(
         policy,

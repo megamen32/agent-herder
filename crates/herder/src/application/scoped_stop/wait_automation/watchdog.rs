@@ -14,6 +14,7 @@ use crate::domain::auto_continue::{delay, retry_due};
 use crate::domain::stall_watchdog::{Action, Config, History, Snapshot, Status, Strategy, decide};
 
 mod handoff;
+mod idle;
 mod targets;
 mod tick;
 mod unknown_sends;
@@ -26,6 +27,8 @@ pub(super) struct Watchdog {
     targets: Targets,
     cursors: std::sync::Mutex<[String; 2]>,
     handoff: std::sync::Mutex<String>,
+    idle_stall: idle::Schedule,
+    idle_handoff: idle::Schedule,
     empty_ticks: std::sync::atomic::AtomicUsize,
     failures: std::sync::Mutex<tick::FailureLog>,
     auto: auto_continue::Config,
@@ -38,7 +41,7 @@ fn gate_failure(error: GateError) -> &'static str {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct State {
     at: u64,
     hash: Option<String>,
@@ -104,6 +107,8 @@ impl WaitAutomationApplication {
                 targets: Targets::Explicit(Vec::new()),
                 cursors: Default::default(),
                 handoff: Default::default(),
+                idle_stall: Default::default(),
+                idle_handoff: Default::default(),
                 empty_ticks: Default::default(),
                 failures: Default::default(),
                 auto: Default::default(),
@@ -137,6 +142,8 @@ impl WaitAutomationApplication {
                 targets,
                 cursors: Default::default(),
                 handoff: Default::default(),
+                idle_stall: Default::default(),
+                idle_handoff: Default::default(),
                 empty_ticks: Default::default(),
                 failures: Default::default(),
                 auto: Default::default(),
@@ -224,6 +231,7 @@ impl WaitAutomationApplication {
             let (id, pending) = row.map_err(|_| "store_unavailable")?;
             queues[usize::from(!pending)].push(id);
         }
+        w.idle_stall.filter(&mut queues[1], Utc::now().timestamp() as u64);
         let mut cursors = w.cursors.lock().map_err(|_| "scope_unavailable")?;
         let mut targets = Vec::new();
         for (queue, cursor) in queues.into_iter().zip(cursors.iter_mut()) {
@@ -277,7 +285,7 @@ impl WaitAutomationApplication {
         };
         // A row saved while the session was blocked names no input yet.
         let order = s.auto.order;
-        if now < s.due {
+        if now < s.due || (s.pending.is_none() && w.idle_stall.waiting(&session.0, now)) {
             return Ok(());
         }
         let proof = match self
@@ -303,8 +311,15 @@ impl WaitAutomationApplication {
             native_session_id: address.native_session_id.clone(),
         };
         let questions = Store::open(&self.authority.db.with_extension("human-requests.sqlite"))?;
-        let save =
-            |writer: &Writer, s: &State| auto_continue::save(writer, &scope, &session.0, s, now);
+        let mut previous = s.clone();
+        let mut save = |writer: &Writer, s: &State| {
+            previous.due = s.due;
+            if s.pending.is_none() && previous == *s {
+                w.idle_stall.defer(&session.0, s.due);
+                return Ok(());
+            }
+            auto_continue::save(writer, &scope, &session.0, s, now)
+        };
         let turn = Turn {
             scope: scope.clone(),
             session: session.0.clone(),

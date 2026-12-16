@@ -29,9 +29,7 @@ impl WaitAutomationApplication {
         let Some(watcher) = &self.watchdog else {
             return Ok(Vec::new());
         };
-        let Some((_gate, writer)) = uncontended(self.authority.lock())? else {
-            return Ok(Vec::new());
-        };
+        let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
         let scope = json!(["handoff", principal, instance.instance_id]).to_string();
         let since = (Utc::now() - chrono::Duration::hours(RECENT_HOURS))
             .to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -48,7 +46,7 @@ impl WaitAutomationApplication {
                  GROUP BY i.target ORDER BY i.target",
             )
             .map_err(|_| "store_unavailable")?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map(
                 rusqlite::params![
                     principal,
@@ -65,6 +63,7 @@ impl WaitAutomationApplication {
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|_| "store_unavailable")?;
         // Each look takes a few due chats, so one busy chat cannot starve the rest.
+        watcher.idle_handoff.filter(&mut rows, now);
         let mut cursor = watcher.handoff.lock().map_err(|_| "scope_unavailable")?;
         let selected = batch(rows, &cursor);
         if let Some(last) = selected.last() {
@@ -176,9 +175,7 @@ impl WaitAutomationApplication {
         };
         let questions = Store::open(&self.authority.db.with_extension("human-requests.sqlite"))?;
         let state: State = {
-            let Some((_gate, writer)) = uncontended(self.authority.lock())? else {
-                return Ok(());
-            };
+            let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
             writer
                 .get_setting_versioned(&scope, &session.0)
                 .map_err(|_| "store_unavailable")?
@@ -212,6 +209,7 @@ impl WaitAutomationApplication {
                 .require_automatic_continuation(&session.0)
                 .await
                 .is_ok();
+        let mut previous = state.clone();
         let (state, effects) = core::decide(
             state,
             core::HandoffView {
@@ -228,6 +226,11 @@ impl WaitAutomationApplication {
             &session.0,
             now,
         );
+        previous.due = state.due;
+        if previous == state && effects.act.is_none() && effects.withdraw.is_empty() && state.key.is_none() {
+            watcher.idle_handoff.defer(&session.0, state.due);
+            return Ok(());
+        }
         // The record comes first: after a crash the next look redoes every effect
         // it still sees a reason for, and never repeats the click it already reserved.
         self.save_handoff_state(&scope, &session.0, &state, now)

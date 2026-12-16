@@ -11,6 +11,19 @@ pub(crate) struct ListRead<'a> {
 }
 
 impl ScopedAuthority {
+    /// Once at owner startup, before background scans compete with readers.
+    pub(crate) fn enable_wal(&self) -> Result<(), GateError> {
+        let (_guard, writer) = self.lock()?;
+        let mode: String = writer
+            .connection()
+            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+            .map_err(|_| GateError::Store)?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(GateError::Store);
+        }
+        Ok(())
+    }
+
     pub(crate) fn list_read(&self) -> Result<ListRead<'_>, GateError> {
         let writer = self.read_snapshot()?;
         writer

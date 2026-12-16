@@ -133,6 +133,34 @@ struct ReadinessRow {
     name: Option<String>,
 }
 
+fn pending(db: rusqlite::Connection, reference: &str) -> Vec<(String, String)> {
+    let mut rows = db.prepare("SELECT setting_key,value_json FROM settings WHERE scope=?1")
+        .and_then(|mut statement| {
+            statement.query_map(rusqlite::params![json!(["stall-readiness", reference]).to_string()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .map(|rows| rows.flatten().collect::<Vec<_>>())
+        }).unwrap_or_default();
+    // Finish the read transaction before callback_store commits on another connection.
+    rows.retain(|(intent, _)| !super::callback_recorded_in(&db, reference, intent));
+    rows
+}
+
+#[test]
+fn readiness_releases_snapshot_before_outbox_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+    writer.execute_batch(r#"PRAGMA journal_mode=DELETE; CREATE TABLE settings(scope TEXT,setting_key TEXT,value_json TEXT);
+        INSERT INTO settings VALUES('["stall-readiness","child"]','turn','{}');"#).unwrap();
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let mut rows = pending(reader, "child").into_iter();
+    assert_eq!(rows.next().unwrap().0, "turn");
+    writer.execute("INSERT INTO settings VALUES('completion-outbox-v1','event','{}')", []).unwrap();
+    assert!(rows.next().is_none());
+}
+
 /// Turn the newest watchdog readiness record into one outbox row. The outbox
 /// keeps one row per run, so a replayed record changes nothing.
 pub(super) fn emit(
@@ -149,24 +177,10 @@ pub(super) fn emit(
     let Ok(db) = read_store(&binding.policy) else {
         return;
     };
-    let rows = db
-        .prepare("SELECT setting_key,value_json FROM settings WHERE scope=?1")
-        .and_then(|mut statement| {
-            statement
-                .query_map(
-                    rusqlite::params![json!(["stall-readiness", reference]).to_string()],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )
-                .map(|rows| rows.flatten().collect::<Vec<_>>())
-        })
-        .unwrap_or_default();
-    for (intent, raw) in rows {
+    for (intent, raw) in pending(db, reference) {
         let Ok(record) = serde_json::from_str::<ReadinessRow>(&raw) else {
             continue;
         };
-        if super::callback_recorded_in(&db, reference, &intent) {
-            continue;
-        }
         let status = if record.plan == "stop" {
             "completed"
         } else {
