@@ -6,7 +6,7 @@ import {AUTOCONTINUE_HARNESS_IDS,loadAutocontinueHarnesses,saveAutocontinueHarne
 import * as React from "react";
 import { requestBrowserStop } from "./browser-stop.js";
 import type { AgentActivityStatistics, DistributionSummary as StatisticsDistribution } from "../session-statistics.js";
-import { mountApp, hasModelSource } from "./app-root.js";
+import { createRoot } from "react-dom/client";
 import {ComposerSendControl,QueueProcessingControl,VoiceComposerControl,isComposerSubmitShortcut} from "./composer-controls.js";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -19,7 +19,7 @@ import { ScheduledTasksPanel } from "./scheduled-tasks.js";
 import { LaunchPolicySettings } from "./launch-policy-settings.js";
 import { FallbackModelsSettings } from "./fallback-models-controls.js";
 import { SettingsScreen } from "./settings/settings-screen.js";
-import { SessionMetadata } from "./session-metadata.js";
+import { SessionMetadata, AppErrorBoundary, hasModelSource } from "./session-metadata.js";
 import { ServiceTierControl, ServiceTierPanel, useServiceTierControl } from "./service-tier-control.js";
 import { AutopilotGoalPanel } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip } from "./native-permission.js";
@@ -2631,4 +2631,4 @@ function App() {
   </main>;
 }
 
-mountApp(<App />);
+createRoot(document.getElementById("root")!).render(<AppErrorBoundary><App /></AppErrorBoundary>);

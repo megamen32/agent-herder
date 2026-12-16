@@ -75,6 +75,9 @@ impl Panel {
             .or_else(|| row.as_object())
             .cloned()
             .unwrap_or_default();
+        // A registered row the adapter no longer sees carries nulls (model,
+        // cwd, title); the panel reads absent fields, never null strings.
+        native.retain(|_, value| !value.is_null());
         native.insert("id".into(), json!(id));
         native.insert("harness".into(), json!(harness));
         native.insert("hostId".into(), json!(host));
@@ -175,6 +178,18 @@ fn parent_key_prefers_the_recorded_parent_then_the_native_thread() {
     ];
     for (row, expected) in cases {
         assert_eq!(parent_key(&row, "codex").as_deref(), expected, "{row}");
+    }
+}
+
+#[test]
+fn source_row_drops_nulls_of_a_registered_only_row() {
+    let row = json!({"id":"chatgpt::c1","native":null,"model":null,"cwd":null,"title":null,"status":"unknown"});
+    let session = Panel::source_row(&row, "chatgpt", "h1").unwrap();
+    assert_eq!(session["title"], "chatgpt::c1");
+    assert_eq!(session["status"], "unknown");
+    assert_eq!(session["hostId"], "h1");
+    for key in ["model", "cwd", "native"] {
+        assert!(session.get(key).is_none(), "{key} should be absent: {session}");
     }
 }
 

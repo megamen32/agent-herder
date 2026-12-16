@@ -1,7 +1,7 @@
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, it, expect } from "vitest";
-import { AppErrorBoundary, CrashScreen, describeCrash, hasModelSource } from "../src/web-ui/app-root.js";
+import { AppErrorBoundary, CrashScreen, describeCrash, hasModelSource } from "../src/web-ui/session-metadata.js";
 
 describe("hasModelSource", () => {
   it.each([
