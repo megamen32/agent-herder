@@ -145,6 +145,56 @@ fn same_turn(before: &OpenCodeSessionTime, after: &OpenCodeSessionTime) -> bool 
     before.busy == after.busy && before.idle == after.idle
 }
 
+fn next_cursor<'a>(
+    rows: &[Value],
+    next: &'a Value,
+    seen: &[String],
+    max_pages: usize,
+) -> Option<&'a str> {
+    let cursor = next.as_str()?;
+    (seen.len() + 1 < max_pages
+        && !cursor.is_empty()
+        && !seen.iter().any(|old| old == cursor)
+        && !rows
+            .iter()
+            .any(|row| matches!(row["type"].as_str(), Some("user" | "synthetic"))))
+    .then_some(cursor)
+}
+
+async fn turn_rows(
+    control: &OpenCodeSessionControl,
+    id: &str,
+    max_pages: usize,
+) -> Option<Vec<Value>> {
+    let peer = control.connection();
+    let mut url = peer.endpoint().clone();
+    url.set_query(Some("order=desc&limit=200"));
+    let mut seen = Vec::new();
+    let mut rows = Vec::new();
+    loop {
+        let path = format!("/api/session/{id}/message?{}", url.query()?);
+        let reply = peer
+            .request("watchdog", reqwest::Method::GET, &path)
+            .ok()?
+            .send()
+            .await
+            .ok()?;
+        if !reply.status().is_success() {
+            return None;
+        }
+        let mut page = reply.json::<Value>().await.ok()?;
+        let start = rows.len();
+        rows.append(page.get_mut("data")?.as_array_mut()?);
+        let Some(cursor) = next_cursor(&rows[start..], &page["cursor"]["next"], &seen, max_pages)
+        else {
+            return Some(rows);
+        };
+        seen.push(cursor.to_owned());
+        url.set_query(None);
+        url.query_pairs_mut().append_pair("cursor", cursor);
+    }
+}
+
 impl BrowserInputInterrupt for OpenCodeSessionControl {
     fn watchdog_supported(&self) -> bool {
         self.connection().api().has_synthetic_queue
@@ -172,20 +222,7 @@ impl BrowserInputInterrupt for OpenCodeSessionControl {
                 let mut session = reader.get_session(address, "watchdog").await.ok()?;
                 for _ in 0..2 {
                     let before = session.time;
-                    let reply = peer
-                        .request(
-                            "watchdog",
-                            reqwest::Method::GET,
-                            &format!("/api/session/{id}/message?order=desc&limit=200"),
-                        )
-                        .ok()?
-                        .send()
-                        .await
-                        .ok()?;
-                    if !reply.status().is_success() {
-                        return None;
-                    }
-                    let page = reply.json::<Value>().await.ok()?;
+                    let rows = turn_rows(self, id, 8).await?;
                     session = reader.get_session(address, "watchdog").await.ok()?;
                     if !same_turn(&before, &session.time) {
                         continue;
@@ -196,7 +233,7 @@ impl BrowserInputInterrupt for OpenCodeSessionControl {
                         session.time.archived.is_some(),
                         session.outcome.as_deref(),
                     )?;
-                    return native(id, status, page["data"].as_array()?);
+                    return native(id, status, &rows);
                 }
                 None
             })
@@ -206,6 +243,28 @@ impl BrowserInputInterrupt for OpenCodeSessionControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_turn_pages_until_first_input_with_bounded_unique_cursors() {
+        let mut rows = vec![json!({"type":"busy"}); 200];
+        rows[0] = json!({"type":"assistant","finish":"stop","parentID":"msg_a",
+            "time":{"completed":3},"content":[{"type":"text","text":"done"}]});
+        let cursor = json!("a+b&c");
+        assert_eq!(next_cursor(&rows, &cursor, &[], 2), Some("a+b&c"));
+        assert_eq!(next_cursor(&rows, &cursor, &[], 1), None);
+        assert_eq!(next_cursor(&rows, &cursor, &["a+b&c".into()], 4), None);
+        for missing in [Value::Null, json!("")] {
+            assert_eq!(next_cursor(&rows, &missing, &[], 2), None);
+        }
+        rows.push(json!({"type":"busy"}));
+        rows.push(json!({"type":"user","id":"msg_a"}));
+        assert_eq!(next_cursor(&rows[200..], &cursor, &[], 2), None);
+        assert_eq!(native("ses_x", "idle", &rows).unwrap()["assistant"], "done");
+        assert_eq!(native("ses_x", "running", &rows).unwrap()["input"], "msg_a");
+        rows[200] = json!({"type":"synthetic"});
+        assert_eq!(next_cursor(&rows[200..201], &cursor, &[], 2), None);
+        assert!(native("ses_x", "running", &rows).is_none());
+    }
 
     #[test]
     fn watchdog_rejects_turn_changes_even_when_both_reads_are_idle() {
