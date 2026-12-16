@@ -663,19 +663,12 @@ where
                     recovered,
                 } = &outcome
                 {
-                    // The request that admits the prompt decides: an opt-out is never overridden by a stored parent.
-                    let callback_sender = if on_complete == Some(catalog::OnComplete::None) {
-                        None
-                    } else if *recovered {
-                        authority
-                            .read_attribution(&identity, &principal_id, &session.0)
-                            .ok()
-                            .flatten()
-                            .filter(|record| !record.callback_disabled)
-                            .and_then(|record| record.parent_session)
-                    } else {
-                        sender.clone()
-                    };
+                    let callback_sender = super::attribution::callback_target(
+                        on_complete == Some(catalog::OnComplete::None),
+                        *recovered,
+                        sender.clone(),
+                        || authority.read_attribution(&identity, &principal_id, &session.0).ok().flatten(),
+                    );
                     if let Some(sender) =
                         callback_sender.filter(crate::application::claude_web_parent::is_claude_web)
                     {

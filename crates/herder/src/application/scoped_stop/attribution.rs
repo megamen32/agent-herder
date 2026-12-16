@@ -106,6 +106,26 @@ pub fn with_enrolled_parent(mut record: AttributionRecord, sender: Option<Delive
     record
 }
 
+/// Who a create's completion callback goes to. The request that admits the
+/// prompt decides: an opt-out wins and reads nothing; a recovered create falls
+/// back to the parent the stored attribution names, unless it disabled callbacks.
+pub fn callback_target(
+    opted_out: bool,
+    recovered: bool,
+    sender: Option<DeliveryPeer>,
+    stored: impl FnOnce() -> Option<AttributionRecord>,
+) -> Option<DeliveryPeer> {
+    if opted_out {
+        None
+    } else if recovered {
+        stored()
+            .filter(|record| !record.callback_disabled)
+            .and_then(|record| record.parent_session)
+    } else {
+        sender
+    }
+}
+
 /// Whether the session was created by, or natively spawned from, the parent.
 pub fn child_of(record: &AttributionRecord, parent_native_id: &str) -> bool {
     [&record.created_by_session, &record.parent_session]
@@ -394,6 +414,31 @@ mod tests {
         };
         assert_eq!(with_enrolled_parent(known.clone(), sender.clone()), known);
         assert_eq!(with_enrolled_parent(AttributionRecord::default(), None), AttributionRecord::default());
+    }
+
+    #[test]
+    fn callback_target_follows_the_admitting_request() {
+        let stored = |disabled: bool| AttributionRecord {
+            callback_disabled: disabled,
+            parent_session: Some(peer("stored")),
+            ..Default::default()
+        };
+        let cases = [
+            (true, true, Some("sender"), Some(stored(false)), None),
+            (true, false, Some("sender"), None, None),
+            (false, false, Some("sender"), Some(stored(false)), Some("sender")),
+            (false, false, None, None, None),
+            (false, true, Some("sender"), Some(stored(false)), Some("stored")),
+            (false, true, None, Some(stored(true)), None),
+            (false, true, None, None, None),
+        ];
+        for (opted_out, recovered, sender, record, expected) in cases {
+            let target = callback_target(opted_out, recovered, sender.map(peer), || {
+                assert!(!opted_out, "an opt-out reads nothing");
+                record.clone()
+            });
+            assert_eq!(target.map(|p| p.native_session_id), expected.map(str::to_owned));
+        }
     }
 
     #[test]
