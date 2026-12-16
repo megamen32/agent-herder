@@ -3,6 +3,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlsplit
 import re
+import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parent
@@ -26,6 +27,17 @@ class PublicNavigationTests(unittest.TestCase):
         self.assertTrue(any(link.get('data-rybbit-event') == 'gh_click' for link in self.links))
         self.assertTrue(any(link.get('data-rybbit-event') == 'docs_open' for link in self.links))
         self.assertIn("window.rybbit?.event('install_copy')", (ROOT / 'landing.js').read_text())
+    def test_campaign_tracks_only_approved_values(self):
+        code = """
+const vm = require('node:vm'); const fs = require('node:fs');
+const events = []; let load;
+const window = {location:{search:'?utm_source=github&utm_medium=oss&utm_campaign=install&email=private@example.com'}, rybbit:{event:(...x)=>events.push(x)},addEventListener:(_,f)=>load=f};
+vm.runInNewContext(fs.readFileSync(process.argv[1],'utf8'),{window,URLSearchParams});load();
+if (JSON.stringify(events)!=='[["campaign",{"source":"github","medium":"oss","campaign":"install"}]]') process.exit(1);
+window.location.search='?utm_source=private-person&utm_campaign=private';load();
+if (events.length!==1) process.exit(2);
+"""
+        subprocess.run(['node', '-e', code, str(ROOT / 'analytics.js')], check=True)
     def test_only_public_external_destinations(self):
         allowed = {'github.com', 'bezrabotnyi.com', 'agentherder.bezrabotnyi.com',
                    'shtatno.bezrabotnyi.com', 'notify.bezrabotnyi.com',
