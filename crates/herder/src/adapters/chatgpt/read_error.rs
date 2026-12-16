@@ -10,6 +10,7 @@ pub enum ChatGptReadError {
     WrongOrigin,
     AccountMismatch,
     ProviderStatus(u16),
+    RateLimited(u64),
     InvalidResponse,
     Normalize(NormalizeError),
 }

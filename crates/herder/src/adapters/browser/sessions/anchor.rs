@@ -103,6 +103,7 @@ impl Sessions {
             Outcome::Bind(remote, message) => {
                 self.anchor_slot = Slot::Reader;
                 self.drafts.bind(key, &remote, &message, self.anchor.target()).map_err(|_| Unknown)?;
+                super::observed::record(config, &remote, super::BrowserActivity::Busy, super::observed::Kind::Sent);
                 Ok(message)
             }
             Outcome::Reset(error, discard) => {
