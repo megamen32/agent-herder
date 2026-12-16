@@ -58,15 +58,16 @@ fn only_a_clean_candidate_binds_without_a_question() {
     }
 }
 
-/// A page that failed to read leaves the attempt to receipt recovery where that
-/// transport can recover an unbound draft. A page that reads but shows no
-/// candidate (foreign navigation, lost witness) cannot be recovered: ask.
-fn unseen_needs_question(extension: bool, read_failed: bool) -> bool {
-    extension || !read_failed
+/// A failed page read, or a readable page whose own send witness is intact but
+/// shows no candidate yet, is left to receipt recovery where that transport can
+/// recover an unbound draft. A foreign navigation or a lost witness cannot be
+/// recovered: ask the owner.
+fn unseen_needs_question(extension: bool, recoverable: bool) -> bool {
+    extension || !recoverable
 }
 
 #[test]
-fn only_a_recoverable_read_failure_skips_the_question() {
+fn only_a_recoverable_unseen_page_skips_the_question() {
     assert!(!unseen_needs_question(false, true));
     assert!(unseen_needs_question(false, false));
     assert!(unseen_needs_question(true, true));
@@ -121,12 +122,12 @@ impl Sessions {
                     result.map_err(|_| RpcError::Unavailable)
                 }
                 .await;
-                let read_failed = observed.is_err();
+                let recoverable = observed.as_ref().map_or(true, |(_, intact)| *intact);
                 match observed {
-                    Ok(Some(candidate)) => candidate,
+                    Ok((Some(candidate), _)) => candidate,
                     // A transiently unreadable page is not a reason to stop: where
                     // receipt recovery can bind an unbound draft, leave it unfenced.
-                    _ if !unseen_needs_question(config.extension.is_some(), read_failed) => {
+                    _ if !unseen_needs_question(config.extension.is_some(), recoverable) => {
                         return Ok(json!({"digest":"unseen","text":a.text,"recovery":true}));
                     }
                     _ => {

@@ -251,7 +251,7 @@ impl ChatGptReader {
         &mut self,
         ticket: &str,
         text: &str,
-    ) -> Result<Option<(String, String, bool)>, ChatGptReadError> {
+    ) -> Result<(Option<(String, String, bool)>, bool), ChatGptReadError> {
         let observation = dom(
             self,
             json!({"scope":self.account_scope,"gateDenied":true,
@@ -261,7 +261,41 @@ impl ChatGptReader {
         let snapshot =
             serde_json::from_str(observation["snapshot"].as_str().ok_or(InvalidResponse)?)
                 .map_err(|_| InvalidResponse)?;
-        Ok(candidate(&snapshot, &self.account_scope, ticket, text))
+        Ok((
+            candidate(&snapshot, &self.account_scope, ticket, text),
+            witness_intact(&snapshot, &self.account_scope, ticket),
+        ))
+    }
+}
+
+/// Our own send witness is still on the page and saw no foreign navigation or
+/// outside send: a missing candidate is just "not rendered yet", so receipt
+/// recovery (which follows the same witness) can still bind the attempt.
+fn witness_intact(s: &Value, scope: &str, ticket: &str) -> bool {
+    s["scope"] == scope
+        && s["ticket"] == ticket
+        && s["clicked"].as_u64().is_some_and(|t| t > 0)
+        && s["interrupted"] != true
+        && s["outsideSend"] != true
+}
+
+#[test]
+fn only_an_intact_own_witness_is_left_to_recovery() {
+    let own = json!({"scope":"a","ticket":"t","clicked":1});
+    assert!(witness_intact(&own, "a", "t"));
+    assert!(
+        !witness_intact(&own, "a", "other"),
+        "lost or replaced witness"
+    );
+    assert!(!witness_intact(&own, "b", "t"));
+    for (key, value) in [
+        ("interrupted", json!(true)),
+        ("outsideSend", json!(true)),
+        ("clicked", json!(0)),
+    ] {
+        let mut s = own.clone();
+        s[key] = value;
+        assert!(!witness_intact(&s, "a", "t"), "{key}");
     }
 }
 
