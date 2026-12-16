@@ -741,8 +741,17 @@ export class ProjectLaunchAttemptLog {
   }
 
   /** Attempts recorded for one project operation, in attempt order. */
-  async attempts(project: string, operationId: string): Promise<ProjectLaunchAttempt[]> {
-    return this.serial(async () => (await this.read()).projects[project]?.[operationId] ?? []);
+  async attempts(project: string, operationId: string, strict = false): Promise<ProjectLaunchAttempt[]> {
+    return this.serial(async () => {
+      const projects = (await this.read(strict)).projects;
+      if (!strict) return projects[project]?.[operationId] ?? [];
+      if (strict && Object.hasOwn(projects, project)) {
+        const operations = projects[project];
+        if (!operations || typeof operations !== 'object' || Array.isArray(operations)) throw new Error('Invalid attempt log');
+        if (Object.hasOwn(operations, operationId) && !Array.isArray(operations[operationId])) throw new Error('Invalid attempt log');
+      }
+      return Object.hasOwn(projects, project) && Object.hasOwn(projects[project]!, operationId) ? projects[project]![operationId]! : [];
+    });
   }
 
   /**
@@ -783,10 +792,13 @@ export class ProjectLaunchAttemptLog {
     }));
   }
 
-  private async read(): Promise<AttemptFile> {
+  private async read(strict = false): Promise<AttemptFile> {
     try {
       const parsed = JSON.parse(await readFile(this.path, "utf8")) as AttemptFile;
-      if (parsed.version !== 1 || !parsed.projects || typeof parsed.projects !== "object") return { version: 1, projects: {} };
+      if (parsed.version !== 1 || !parsed.projects || typeof parsed.projects !== "object" || Array.isArray(parsed.projects)) {
+        if (strict) throw new Error('Invalid attempt log');
+        return { version: 1, projects: {} };
+      }
       return parsed;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, projects: {} };

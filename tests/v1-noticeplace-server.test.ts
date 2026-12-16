@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -377,7 +377,15 @@ describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project
     expect(missingOperation.status).toBe(400);
     const missingProject=await fetch(`${url}/api/automation/project-launch?operation_id=${input.operation_id}`,{headers:{authorization:`Bearer ${token}`}});
     expect(missingProject.status).toBe(400);
+    const duplicate=await fetch(`${url}/api/automation/project-launch?project=other&project=infra-service&operation_id=${input.operation_id}`,{headers:{authorization:`Bearer ${token}`}});
+    expect(duplicate.status).toBe(400);
     expect(wireCalls).toHaveLength(0);
+  });
+
+  it('does not report absence when the durable log format is unrecognized',async()=>{
+    const {url}=await listen();
+    await writeFile(join(root,'attempts.json'),JSON.stringify({version:2,projects:{}}));
+    expect((await get(url)).status).toBe(503);
   });
 
   it('returns 404 only for the authoritative absence of this exact key and operation',async()=>{
@@ -412,12 +420,12 @@ describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project
     const {url}=await listen();
     await seed('in_flight');
     const inflight=await (await get(url)).json();
-    expect(inflight).toMatchObject({schema_version:1,canonical_project_key:'/workspace/infra',operation_id:input.operation_id,admission_state:'admitting',execution_state:'running',source:'durable-attempt-log'});
+    expect(inflight).toMatchObject({schema_version:1,canonical_project_key:'/workspace/infra',operation_id:input.operation_id,admission_state:'admitting',execution_state:'unknown',source:'durable-attempt-log'});
     expect(inflight.session).toBeUndefined();
     expect(inflight.result).toBeUndefined();
     await seed('accepted');
     const admitted=await (await get(url)).json();
-    expect(admitted).toMatchObject({admission_state:'admitted',execution_state:'running',session:{harness:'opencode',id:nativeId,core_session_ref:coreRef}});
+    expect(admitted).toMatchObject({admission_state:'admitted',execution_state:'unknown',session:{harness:'opencode',id:nativeId,core_session_ref:coreRef}});
     expect(admitted.result).toBeUndefined();
   });
 
@@ -426,7 +434,7 @@ describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project
     const {url}=await listen();
     await seed('accepted');
     const body=await (await get(url)).json();
-    expect(body).toMatchObject({admission_state:'admitted',execution_state:'running',core_session_ref:coreRef});
+    expect(body).toMatchObject({admission_state:'admitted',execution_state:'unknown',core_session_ref:coreRef});
     expect(body.session).toBeUndefined();
   });
 
@@ -447,16 +455,16 @@ describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project
     expect(body.result).toBeUndefined();
   });
 
-  it('returns terminal result and error only with authoritative durable proof',async()=>{
+  it('does not mistake delivery receipts for authoritative execution outcomes',async()=>{
     const {url}=await listen();
     await seed('succeeded');
     const succeeded=await (await get(url)).json();
-    expect(succeeded).toMatchObject({admission_state:'admitted',execution_state:'succeeded'});
-    expect(succeeded.result).toMatchObject({ok:true,delivery:'completed',sessionId:coreRef,native_receipt_id:'exec-receipt-1'});
+    expect(succeeded).toMatchObject({admission_state:'admitted',execution_state:'unknown'});
+    expect(succeeded.result).toBeUndefined();
     await seed('failed','op-failed-execution');
     const failed=await (await get(url,'infra-service','op-failed-execution')).json();
-    expect(failed).toMatchObject({admission_state:'admitted',execution_state:'failed'});
-    expect(failed.error).toBe('native turn failed after admission');
+    expect(failed).toMatchObject({admission_state:'admitted',execution_state:'unknown'});
+    expect(failed.error).toBeUndefined();
     expect(failed.result).toBeUndefined();
   });
 
@@ -465,7 +473,7 @@ describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project
     const {url}=await listen({async read(input){nativeReads.push(input);return {status:200,body:{session:{id:coreRef,harness:'opencode',status:'idle'},details:{messages:[]}}};}});
     await seed('accepted');
     const body=await (await get(url)).json();
-    expect(body).toMatchObject({admission_state:'admitted',execution_state:'running'});
+    expect(body).toMatchObject({admission_state:'admitted',execution_state:'unknown'});
     expect(body.result).toBeUndefined();
     expect(body.error).toBeUndefined();
     expect(nativeReads).toHaveLength(0);

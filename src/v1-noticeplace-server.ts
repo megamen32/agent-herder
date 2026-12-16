@@ -97,23 +97,6 @@ function noticeplaceAdmissionState(attempts: ProjectLaunchAttempt[]): NoticePlac
   return 'unknown';
 }
 
-/** The latest attempt with authoritative terminal execution proof, if any durable receipt carries one. */
-function noticeplaceTerminalAttempt(attempts: ProjectLaunchAttempt[]): ProjectLaunchAttempt | undefined {
-  return [...attempts].reverse().find((attempt) => {
-    const delivery = attempt.result?.delivery;
-    return delivery === 'completed' || delivery === 'accepted_failed' || (delivery === 'failed' && attempt.outcome === 'accepted');
-  });
-}
-
-/** Pure: terminal execution proof comes only from a durable native receipt; admission alone means still running. */
-function noticeplaceExecutionState(attempts: ProjectLaunchAttempt[]): NoticePlaceExecutionState {
-  if (attempts.some((attempt) => attempt.outcome === 'in_flight')) return 'running';
-  const terminal = noticeplaceTerminalAttempt(attempts);
-  if (terminal) return terminal.result?.delivery === 'completed' ? 'succeeded' : 'failed';
-  if (attempts.some((attempt) => attempt.outcome === 'accepted')) return 'running';
-  return 'unknown';
-}
-
 function incidentIdentity(body: Record<string, unknown>, message: string): string | undefined {
   const direct = textField(body,'incident_id',512);
   if (direct) return direct;
@@ -243,30 +226,29 @@ export function createV1NoticePlaceServer(options: V1NoticePlaceServerOptions): 
         // Versioned read-only admission lookup. Same narrow bearer and the same
         // durable key rule as POST: a project resolving elsewhere discloses nothing.
         if (!hasNoticeplaceHealthBearer(request.headers.authorization)) return send(response,403,{error:'NoticePlace incident launch is not authorized'});
+        if (url.searchParams.getAll('project').length !== 1 || url.searchParams.getAll('operation_id').length !== 1) return send(response,400,{error:'project and operation_id must each occur once'});
         const query: Record<string,unknown> = Object.fromEntries(url.searchParams);
         const project = textField(query,'project',4096), operationId = textField(query,'operation_id',512);
         if (!project || !operationId) return send(response,400,{error:'project and operation_id query parameters are required'});
         const loaded = await options.policyStore.load();
         if (loaded.kind !== 'valid') return send(response,503,{error:'Launch policy unavailable'});
         const canonicalProjectKey = attemptKeyOf(loaded.policy,project);
-        const attempts = await options.attempts.attempts(canonicalProjectKey,operationId);
+        let attempts: ProjectLaunchAttempt[];
+        try { attempts = await options.attempts.attempts(canonicalProjectKey,operationId,true); }
+        catch { return send(response,503,{error:'Durable admission log unavailable'}); }
         // 404 only on authoritative absence; unknown state never authorizes a resend.
         if (attempts.length === 0) return send(response,404,{schema_version:1,error:'no durable admission record for this project and operation'});
         const owning = [...attempts].reverse().find((attempt) => typeof attempt.sessionId === 'string' && attempt.sessionId);
         const coreRef = owning?.sessionId;
         let nativeId: string | null = null;
         if (coreRef) { try { nativeId = await options.identity.toNativeId(coreRef); } catch { nativeId = null; } }
-        const terminal = noticeplaceTerminalAttempt(attempts);
-        const succeeded = terminal?.result?.delivery === 'completed';
         return send(response,200,{
           schema_version:1,
           canonical_project_key:canonicalProjectKey,
           operation_id:operationId,
           admission_state:noticeplaceAdmissionState(attempts),
           ...(nativeId && owning ? {session:{harness:owning.harness,id:nativeId,core_session_ref:coreRef}} : coreRef ? {core_session_ref:coreRef} : {}),
-          execution_state:noticeplaceExecutionState(attempts),
-          ...(terminal && succeeded ? {result:terminal.result} : {}),
-          ...(terminal && !succeeded && terminal.error ? {error:terminal.error} : {}),
+          execution_state:'unknown' satisfies NoticePlaceExecutionState,
           source:'durable-attempt-log',
           evidence:attempts.map((attempt) => ({harness:attempt.harness,outcome:attempt.outcome,inputId:attempt.inputId,at:attempt.at,
             ...(attempt.atCompleted?{atCompleted:attempt.atCompleted}:{}),...(attempt.result?.delivery?{delivery:attempt.result.delivery}:{}),
