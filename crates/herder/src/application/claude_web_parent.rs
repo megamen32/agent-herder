@@ -1,5 +1,6 @@
 //! Claude Web completion routing uses Claude Code 2.1.333 or newer with an
 //! isolated claude.ai CLI profile. Older builds without `--cloud` cannot send.
+mod busy_spawn;
 use super::completion::{OutboxItem, ParentSink, ParentSinkError};
 use crate::{
     domain::address::SessionRef,
@@ -310,8 +311,7 @@ impl ClaudeCliCloudSessionSender {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let mut child = command
-            .spawn()
+        let mut child = busy_spawn::spawn_retrying_busy(&mut command)
             .map_err(|_| ParentSinkError::unknown("cloud_sender_unreachable"))?;
         let (send, receive) = std::sync::mpsc::channel();
         let mut stdout = child.stdout.take().expect("piped stdout");

@@ -10,13 +10,19 @@ enum Plan {
     Conflict,
 }
 
-fn plan(state: DraftState, confirm: Option<&str>, digest: Option<&str>) -> Plan {
+/// A clean candidate proves the attempt: our own ticket and click, the exact
+/// rendered input, and a route produced by our own navigation (no foreign
+/// navigation or outside send, unknown before the send). Bind it without a
+/// question. Anything else still needs the owner's answer for that digest.
+fn plan(state: DraftState, confirm: Option<&str>, digest: Option<&str>, clean: bool) -> Plan {
     use Plan::*;
     match (state, confirm, digest) {
         (DraftState::Uncertain, _, None) => Observe,
         (DraftState::Admitted, Some(_), None) => Replay,
+        (DraftState::Uncertain, _, Some("unseen")) => Ask,
+        (DraftState::Uncertain, _, Some(_)) if clean => Bind,
         (DraftState::Admitted | DraftState::Uncertain, Some(answer), Some(actual))
-            if answer == actual && actual != "unseen" =>
+            if answer == actual =>
         {
             Bind
         }
@@ -26,21 +32,45 @@ fn plan(state: DraftState, confirm: Option<&str>, digest: Option<&str>) -> Plan 
 }
 
 #[test]
-fn approval_is_specific_to_the_visible_candidate() {
+fn only_a_clean_candidate_binds_without_a_question() {
     use DraftState::*;
     use Plan::*;
-    for (state, answer, digest, expected) in [
-        (Uncertain, None, None, Observe),
-        (Admitted, Some("a"), None, Replay),
-        (Uncertain, Some("a"), Some("b"), Ask),
-        (Uncertain, Some("a"), Some("a"), Bind),
-        (Uncertain, Some("unseen"), Some("unseen"), Ask),
-        (Admitted, Some("a"), Some("b"), Conflict),
-        (Pending, None, None, Conflict),
-        (Admitted, Some("a"), Some("a"), Bind),
+    for (state, answer, digest, clean, expected) in [
+        (Uncertain, None, None, false, Observe),
+        (Admitted, Some("a"), None, false, Replay),
+        (Uncertain, None, Some("a"), true, Bind),
+        (Uncertain, Some("a"), Some("b"), true, Bind),
+        (Uncertain, None, Some("a"), false, Ask),
+        (Uncertain, Some("a"), Some("b"), false, Ask),
+        (Uncertain, Some("a"), Some("a"), false, Bind),
+        (Uncertain, None, Some("unseen"), true, Ask),
+        (Uncertain, Some("unseen"), Some("unseen"), false, Ask),
+        (Admitted, Some("a"), Some("b"), true, Conflict),
+        (Admitted, None, Some("a"), true, Conflict),
+        (Pending, None, None, false, Conflict),
+        (Admitted, Some("a"), Some("a"), false, Bind),
     ] {
-        assert_eq!(plan(state, answer, digest), expected);
+        assert_eq!(
+            plan(state, answer, digest, clean),
+            expected,
+            "{state:?} {answer:?} {digest:?} {clean}"
+        );
     }
+}
+
+/// A page that failed to read leaves the attempt to receipt recovery where that
+/// transport can recover an unbound draft. A page that reads but shows no
+/// candidate (foreign navigation, lost witness) cannot be recovered: ask.
+fn unseen_needs_question(extension: bool, read_failed: bool) -> bool {
+    extension || !read_failed
+}
+
+#[test]
+fn only_a_recoverable_read_failure_skips_the_question() {
+    assert!(!unseen_needs_question(false, true));
+    assert!(unseen_needs_question(false, false));
+    assert!(unseen_needs_question(true, true));
+    assert!(unseen_needs_question(true, false));
 }
 
 impl Sessions {
@@ -61,10 +91,11 @@ impl Sessions {
             .ok_or(RpcError::Identity)?;
         let ticket = a.ticket.as_deref().ok_or(RpcError::Identity)?;
         let confirm = p["confirm"].as_str();
-        let (route, message) = match plan(draft.state, confirm, None) {
+        let (route, message, clean) = match plan(draft.state, confirm, None, false) {
             Plan::Replay => (
                 draft.remote_id.ok_or(RpcError::Identity)?,
                 draft.first_message.ok_or(RpcError::Identity)?,
+                false,
             ),
             Plan::Observe => {
                 let observed = async {
@@ -87,12 +118,18 @@ impl Sessions {
                     if let Some(page) = attached {
                         page.release().await;
                     }
-                    result.map_err(|_| RpcError::Identity)
+                    result.map_err(|_| RpcError::Unavailable)
                 }
                 .await;
+                let read_failed = observed.is_err();
                 match observed {
-                    Ok(pair) => pair,
-                    Err(_) => {
+                    Ok(Some(candidate)) => candidate,
+                    // A transiently unreadable page is not a reason to stop: where
+                    // receipt recovery can bind an unbound draft, leave it unfenced.
+                    _ if !unseen_needs_question(config.extension.is_some(), read_failed) => {
+                        return Ok(json!({"digest":"unseen","text":a.text,"recovery":true}));
+                    }
+                    _ => {
                         self.drafts
                             .require_approval(&key, ticket, "unseen")
                             .map_err(stored_error)?;
@@ -111,6 +148,21 @@ impl Sessions {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
+        // Once the owner has been asked, only their answer for this digest binds.
+        let pending = self.drafts.approval_pending(&key).map_err(stored_error)?;
+        let bound = json!({"bound":true,"route":route,"message":message});
+        // A clean candidate with no question binds in one locked transition:
+        // bind_checked(None) fails if a question appeared meanwhile, and then
+        // the owner keeps the decision. No question is recorded on success.
+        if draft.state == DraftState::Uncertain
+            && plan(draft.state, None, Some(&digest), clean && !pending) == Plan::Bind
+            && self
+                .drafts
+                .bind_checked(&key, &route, &message, &a.target, None)
+                .is_ok()
+        {
+            return Ok(bound);
+        }
         // A failed question replacement can leave a different digest on disk.
         // Reconcile it with this observation before applying the scoped answer.
         if draft.state == DraftState::Uncertain {
@@ -118,16 +170,24 @@ impl Sessions {
                 .require_approval(&key, ticket, &digest)
                 .map_err(stored_error)?;
         }
-        match plan(draft.state, confirm, Some(&digest)) {
+        let ask = json!({"route":route,"text":a.text,"digest":digest});
+        // Past this point the question is recorded, so only the owner's answer binds.
+        match plan(draft.state, confirm, Some(&digest), false) {
             Plan::Bind => (),
-            Plan::Ask => {
-                return Ok(json!({"route":route,"text":a.text,"digest":digest}));
-            }
+            Plan::Ask => return Ok(ask),
             _ => return Err(RpcError::Identity),
         }
-        self.drafts
-            .bind_checked(&key, &route, &message, &a.target, Some(&digest))
-            .map_err(stored_error)?;
-        Ok(json!({"bound":true,"route":route,"message":message}))
+        // The question is already recorded above; if binding fails, ask rather
+        // than leave a fenced attempt with no question (fail open).
+        Ok(
+            match self
+                .drafts
+                .bind_checked(&key, &route, &message, &a.target, Some(&digest))
+            {
+                Ok(()) => bound,
+                Err(_) if draft.state == DraftState::Uncertain => ask,
+                Err(error) => return Err(stored_error(error)),
+            },
+        )
     }
 }
