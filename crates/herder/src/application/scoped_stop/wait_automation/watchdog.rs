@@ -527,7 +527,7 @@ impl WaitAutomationApplication {
             // A finished turn that did not report completion continues at once.
             let continuation =
                 if retry.is_none() && value["status"] == "idle" && enabled && s.pending.is_none() {
-                    match auto_continue::admit(
+                    let decision = auto_continue::admit(
                         &turn,
                         &writer,
                         &mut s,
@@ -535,7 +535,9 @@ impl WaitAutomationApplication {
                         value["assistant"].as_str().unwrap_or_default(),
                         held,
                         idle_only,
-                    )? {
+                    );
+                    save(&writer, &s)?;
+                    match decision {
                         Some(key) => Some(key),
                         None => return Ok(()),
                     }
