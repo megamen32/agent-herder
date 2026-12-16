@@ -200,6 +200,9 @@ fn session(s: OpenCodeSession) -> Reply {
     } else {
         "idle"
     };
+    if status == "idle" && matches!(s.outcome.as_deref(), Some("failed" | "interrupted")) {
+        meta["continuationBlocked"] = json!(true);
+    }
     let mut out = json!({"id":s.address.native_session_id,"hostId":s.address.instance.node.0,"harness":"opencode","cwd":s.directory,"title":s.title.unwrap_or_default(),"status":status,"lastActivity":updated.to_rfc3339(),"needsPermission":s.needs_permission.unwrap_or(false),"meta":meta});
     if let Some(m) = s.model {
         out["model"] = json!(m)

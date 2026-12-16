@@ -85,9 +85,15 @@ fn export_keeps_every_row_and_session_metadata() {
         model: None,
         directory: "/x".into(),
     };
-    let v = session(s).unwrap();
+    let v = session(s.clone()).unwrap();
     assert_eq!(v["meta"]["parentID"], "ses_root");
     assert_eq!(v["status"], "running");
+    for (outcome, blocked) in [("failed", true), ("interrupted", true), ("succeeded", false)] {
+        let mut idle = s.clone();
+        idle.time.idle = Some(3.);
+        idle.outcome = Some(outcome.into());
+        assert_eq!(session(idle).unwrap()["meta"]["continuationBlocked"] == true, blocked);
+    }
 }
 
 #[test]

@@ -134,6 +134,14 @@ impl BrowserInputInterrupt for AhapOpenCode {
 }
 
 #[test]
+fn watchdog_rejects_interrupted_idle_even_with_stop_text() {
+    let rows = [json!({"role":"user","id":"msg_a","nativeMessageId":"msg_a"}),
+        json!({"role":"assistant","phase":"stop","parts":[{"type":"text","text":"next"}]})];
+    let session = json!({"id":"ses_x","harness":"port","status":"idle","meta":{"continuationBlocked":true}});
+    assert!(observed("ses_x", "port", &session, &rows).is_none());
+}
+
+#[test]
 fn watchdog_session_guards() {
     let rows = [json!({"role":"user","id":"msg_a","nativeMessageId":"msg_a"})];
     let mut session = json!({"id":"ses_x","harness":"port","status":"running"});
@@ -155,6 +163,7 @@ fn observed(id: &str, harness: &str, session: &Value, rows: &[Value]) -> Option<
         || session["meta"]["automationStop"] == true
         || session["meta"]["automationStop"].is_object()
         || session["meta"]["archived"] == true
+        || session["meta"]["continuationBlocked"] == true
         || session["meta"]["nativeStateObserved"] == false
     {
         return None;
