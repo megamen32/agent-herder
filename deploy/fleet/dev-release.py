@@ -24,11 +24,6 @@ RUST_CHECK = ROOT / "deploy/fleet/check-rust-http.py"
 RUST_ROLLOUT = ROOT / "deploy/fleet/rollout-rust-http.py"
 DEFAULT_CATALOG = Path(os.environ.get("AGENT_HERDER_DEV_FLEET_DIR", str(Path.home() / "agents-projects/.fleet-candidate"))).expanduser()
 DEFAULT_STATE = Path(os.environ.get("AGENT_HERDER_DEV_RELEASE_STATE", str(Path.home() / ".local/state/agent-herder/dev-releases"))).expanduser()
-DEFAULT_OWNER_PROFILES = [
-    Path.home() / "herder-artifacts/installed-v1/herder-owner-home/authority/profile-process-leases-native-3b1169868914-d16539f44e0e9f35af4f.json",
-    Path.home() / "herder-artifacts/ci-runs/resume-browser-20261110-01a1c551/zcode-install13/herder-owner-home/authority/profile-process-leases-dbfdf4cdac41-eecbbdaaca3f87bf34c8.json",
-    Path.home() / "herder-artifacts/ci-runs/resume-browser-20261110-01a1c551/browser-profile-stage/herder-owner-home/authority/profile-browser-diagnostic-a7fbc548-chatgpt.json",
-]
 
 
 def full_sha(repo: Path, value: str | None) -> str:
@@ -107,7 +102,7 @@ def promote_command(args: argparse.Namespace, sha: str, previous: str) -> list[s
             "--previous-sha", previous, "--port", str(args.port),
             *public_origin_args, *auth_config_args, *web_root_args,
             "--restart-cmd", args.restart_cmd,
-            *sum((["--trusted-owner-profile", str(profile)] for profile in (args.owner_profiles or DEFAULT_OWNER_PROFILES)), []),
+            *sum((["--trusted-owner-profile", str(profile)] for profile in args.owner_profiles), []),
             "--apply"]
     return command
 

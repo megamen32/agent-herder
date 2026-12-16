@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import os
+import re
 import socket
 import stat
 import subprocess
@@ -15,6 +16,35 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import http_process_pair as pair
+import main_guard
+
+
+def backup_release(backup, previous, write):
+    old_config, old_dropin, old_link = previous
+    backup.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for name, value in {
+        "node-config.json": old_config, "zzzz-rust-runtime.conf": old_dropin,
+        "current-target": (old_link + "\n").encode() if old_link is not None else None,
+    }.items():
+        path = backup / name
+        if path.exists():
+            if value is None or path.read_bytes() != value:
+                raise ValueError("rollback_backup_conflict")
+        elif value is not None:
+            write(path, value)
+
+
+def validate_same_revision(args: argparse.Namespace) -> None:
+    hashes = (args.expected_config_sha256, args.expected_dropin_sha256,
+              args.expected_link_sha256, args.expected_binary_sha256)
+    if (args.rollback or args.sha != args.previous_sha
+            or not re.fullmatch(r"[a-f0-9]{40}", args.sha)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", args.operation_id or "")
+            or not all(re.fullmatch(r"[a-f0-9]{64}", h or "") for h in hashes)
+            or not re.fullmatch(r"[a-fA-F0-9]{32}", args.expected_invocation or "")):
+        raise ValueError("same_revision_guard_invalid")
+    if os.environ.get(main_guard.EMERGENCY_ENV):
+        raise ValueError("same_revision_emergency_forbidden")
 
 
 def digest(path: Path) -> str:

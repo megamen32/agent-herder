@@ -119,12 +119,13 @@ class ApplyPromotion(unittest.TestCase):
             state["config"].write_text(json.dumps({"sourceSha": old, "runtime": "rust-http",
                                                    "binary": str(previous_binary)}))
             previous_command = rollout.render_service_command(
-                previous_binary, 18787, [], root, rollout.DEFAULT_PUBLIC_ORIGIN,
+                previous_binary, 18787, [root / 'versioned-profile'], root, rollout.DEFAULT_PUBLIC_ORIGIN,
             )
             state["dropin"].write_bytes(previous_command)
             args = promotion_args(root, old, new)
             with (patch.object(rollout, "paths", return_value=state),
                   patch.object(rollout, "candidate", return_value=(release, {"binary_sha256": "fixture"})),
+                  patch.object(rollout, 'render_service_command', wraps=rollout.render_service_command) as render,
                   patch.object(rollout, "quiesce_unit", side_effect=ValueError("unit_not_stoppable")),
                   patch.object(rollout.sys, "stdin", io.StringIO("no\n")),
                   patch.object(rollout.sys, "stderr", io.StringIO()),
@@ -132,6 +133,7 @@ class ApplyPromotion(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "unit_not_stoppable"):
                     rollout.apply(args, Mock())
                 commands.assert_not_called()
+                self.assertEqual(list(map(str, render.call_args.args[2])), [str(root / 'versioned-profile')])
             self.assertEqual(json.loads(state["config"].read_text())["sourceSha"], old)
             self.assertFalse(state["current"].exists())
             self.assertEqual(state["dropin"].read_bytes(), previous_command)
@@ -207,6 +209,36 @@ class ApplyPromotion(unittest.TestCase):
             self.assertEqual(state["config"].read_bytes(), original)
             self.assertEqual(state["dropin"].read_bytes(), b"previous service configuration")
             self.assertEqual(state["current"].readlink(), root / old)
+    def test_wrong_runner_after_ready_restores_original_profile_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old, new = 'a' * 40, 'b' * 40
+            args = promotion_args(root, old, new)
+            args.chatgpt_runner = ['runner', 'old', 'new']
+            state = {key: root / key for key in ('config', 'current', 'dropin')}
+            binary = root / old / 'herder-http'
+            state['current'].symlink_to(root / old)
+            original = rollout.render_service_command(binary, 18787, [root / 'old-profile'], root,
+                                                      rollout.DEFAULT_PUBLIC_ORIGIN)
+            state['dropin'].write_bytes(original)
+            state['config'].write_text(json.dumps({'sourceSha': old, 'runtime': 'rust-http', 'binary': str(binary)}))
+            starts = []
+            def command(argv, **kwargs):
+                if 'start' in argv:
+                    starts.append(state['dropin'].read_bytes())
+            with (patch.object(rollout, 'paths', return_value=state),
+                  patch.object(rollout, 'candidate', side_effect=lambda c, sha: (root / sha, {'binary_sha256': 'fixture'})),
+                  patch.object(rollout, 'active_generation', return_value=(42, 'live')),
+                  patch.object(rollout.runners, 'prepare', return_value=([root / 'new-profile'], {'chatgpt-maha': ('new', 'new')})),
+                  patch.object(rollout.runners, 'children', return_value=[('chatgpt-maha', 43, 'new', 'old')]),
+                  patch.object(rollout, 'quiesce_unit'), patch.object(rollout, 'mcp_ready', return_value=True),
+                  patch.object(rollout.subprocess, 'run', side_effect=command)):
+                with self.assertRaisesRegex(ValueError, 'unexpected or duplicate runner'):
+                    rollout.apply(args, Mock())
+            self.assertIn(b'new-profile', starts[0])
+            self.assertEqual(starts[1:], [original])
+            self.assertEqual(state['current'].readlink(), root / old)
+
     def test_manual_rollback_restores_recorded_release(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
