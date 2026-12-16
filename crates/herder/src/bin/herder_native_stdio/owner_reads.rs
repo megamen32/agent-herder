@@ -26,7 +26,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use herder::{
-    adapters::{ahap_opencode::AhapOpenCode, opencode::read::OpenCodeSessionReader},
+    adapters::{ahap::ReadFailure, ahap_opencode::AhapOpenCode, opencode::read::OpenCodeSessionReader},
     application::scoped_stop::{
         ScopedAuthority, create_prompt::FreshSessionGrantPolicy, registration,
     },
@@ -94,9 +94,9 @@ pub async fn call(
         &|method, params| {
             use herder::application::scoped_stop::BoundedFreshRootCreate;
             if adapter.instance() != instance {
-                return Err(ReadError("AHAP instance mismatch".into()));
+                return Err(ReadFailure::Identity);
             }
-            let mut raw = adapter.raw_call(method, params.clone())?;
+            let mut raw = adapter.owner_read(method, params.clone())?;
             if method == "getRawTranscript"
                 && matches!(request, catalog::Request::Export(_))
                 && raw.is_object()
@@ -491,14 +491,14 @@ fn native_messages_with_observation(
     Ok((public, observed))
 }
 
-pub(super) fn handle(
+pub(super) fn handle<E: Into<ReadFailure>>(
     identity: &ConnectionIdentity,
     caller_session: Option<&DeliveryPeer>,
     request: &catalog::Request,
     policy: &OwnerPolicy,
     instance: &InstanceRef,
     workspace: &std::path::Path,
-    native: &impl Fn(&str, Value) -> Result<Value, ReadError>,
+    native: &impl Fn(&str, Value) -> Result<Value, E>,
 ) -> Option<CallToolResult> {
     use catalog::{Discover, Export, ExportFormat, Request, Search, Session, Sessions};
     if let Some(result) = indexed_call(identity, request, policy, instance) {
@@ -604,19 +604,19 @@ pub(super) fn handle(
             if include_observation {
                 params["includeIndexObservation"] = json!(true);
             }
-            let messages =
-                native("getSessionMessages", params).map_err(|_| "source_unavailable")?;
+            let messages = match native("getSessionMessages", params) {
+                Ok(messages) => messages,
+                Err(e) => return Ok(e.into().diagnostic(&instance.instance_id)),
+            };
             let (messages, rows) = native_messages_with_observation(messages, include_observation)?;
             if let Some(expected) = &revision {
                 observe_messages_at(identity, policy, &canonical, &rows, false, expected);
             }
-            Ok(
-                json!({"session_ref":canonical.0,"requested_reference":session_ref,
+            Ok(json!({"session_ref":canonical.0,"requested_reference":session_ref,
                     "reference_kind":if native_reference{"native_session_id"}else{"session_ref"},
                     "native_session_id":address.native_session_id,
                     "page":{"messages":messages,"next_cursor":null,
-                    "complete":false,"limitations":["Показаны последние сообщения. Прежний API не предоставляет курсор для проверки полноты истории."]}}),
-            )
+                    "complete":false,"limitations":["Показаны последние сообщения. Прежний API не предоставляет курсор для проверки полноты истории."]}}))
         }
         Request::Session(Session::Context { session_ref }) => {
             let (session, address, native_reference) = match session_ref {
@@ -1811,9 +1811,9 @@ pub(super) fn codex_registered_list(
     })
 }
 
-fn observe(
+fn observe<E>(
     corpus: &Corpus,
-    native: &impl Fn(&str, Value) -> Result<Value, ReadError>,
+    native: &impl Fn(&str, Value) -> Result<Value, E>,
 ) -> ReadResult<BTreeMap<String, Value>> {
     if corpus.sessions.is_empty() {
         return Ok(BTreeMap::new());
@@ -2238,16 +2238,8 @@ mod tests {
             request: catalog::Request,
             native: impl Fn(&str, Value) -> Result<Value, ReadError>,
         ) -> CallToolResult {
-            handle(
-                &identity("alice"),
-                None,
-                &request,
-                &self.policy,
-                &self.policy.instance,
-                &self.root,
-                &native,
-            )
-            .unwrap()
+            handle(&identity("alice"), None, &request, &self.policy,
+                &self.policy.instance, &self.root, &native).unwrap()
         }
         fn index_v5(&self) -> ScopedAuthority {
             self.index(&[]);
@@ -2910,6 +2902,8 @@ mod tests {
             assert!(!truncated, "{harness}");
         }
     }
+    mod history_failure;
+
     fn search(query: &str) -> catalog::Request {
         catalog::Request::Search(catalog::Search::Search {
             query: query.into(),

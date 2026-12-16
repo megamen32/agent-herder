@@ -273,6 +273,7 @@ async fn confirmed_anchor_send_keeps_the_same_target_without_cleanup_tabs() {
     sessions.drafts.begin(&draft.id).unwrap();
     sessions.finish_anchor(&config, &draft.id, poll_deadline(), "hello", true,
         Ok((REMOTE.into(), "message".into()))).await.unwrap();
+    assert_eq!(observed::get(&config, REMOTE).unwrap().activity, BrowserActivity::Busy);
     assert_eq!(sessions.drafts.get(&draft.id).unwrap().target_id.as_deref(), Some("bezbrowser-tab-1"));
     assert_eq!(sessions.saved_target(&config, REMOTE).unwrap().as_deref(), Some("bezbrowser-tab-1"));
     assert!(!sessions.anchor_slot.matches(&draft.id));

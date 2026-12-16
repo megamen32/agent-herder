@@ -36,7 +36,7 @@ describe("autopilot core", () => {
     const root = await mkdtemp(join(tmpdir(), "autopilot-choice-retry-"));
     try {
       const registry = new ChoiceRegistry(join(root, "choices.json"));
-      const judge = { decide: vi.fn(async () => ({ kind: "choice", choices: [
+      const judge = { decide: vi.fn(async () => ({ kind: "choice", risk: "permission", choices: [
         { choiceId: "red", label: "Красный", nextGoal: "Confirm red" },
         { choiceId: "blue", label: "Синий", nextGoal: "Confirm blue" },
       ] } satisfies AutopilotDecision)) };
@@ -59,7 +59,7 @@ describe("autopilot core", () => {
     try {
       const path = join(root, "receipts.json");
       const registry = new ChoiceRegistry(join(root, "choices.json"));
-      const judge = { decide: vi.fn(async () => ({ kind: "choice", choices: [
+      const judge = { decide: vi.fn(async () => ({ kind: "choice", risk: "permission", choices: [
         { choiceId: "red", label: "Красный", nextGoal: "Confirm red" },
         { choiceId: "blue", label: "Синий", nextGoal: "Confirm blue" },
       ] } satisfies AutopilotDecision)) };
@@ -176,7 +176,7 @@ describe("autopilot core", () => {
   it("builds a human notification payload with stable dedup and correlation fields", async () => {
     const sink = { send: vi.fn(async () => undefined) };
     const core = createAutopilotCore({
-      judge: { decide: vi.fn(async () => ({ kind: "human", title: "Need approval", body: "Please review the blocked path", severity: "high" } satisfies AutopilotDecision)) },
+      judge: { decide: vi.fn(async () => ({ kind: "human", risk: "permission", title: "Need approval", body: "Please review the blocked path", severity: "high" } satisfies AutopilotDecision)) },
       notify: sink,
       allowSessions: new Set(["session-1"]),
       receiptStore: new Map(),
@@ -192,7 +192,7 @@ describe("autopilot core", () => {
     }));
   });
 
-  it("fails closed when the session continuation budget is exhausted", async () => {
+  it("releases the hook without contacting the owner at the continuation limit", async () => {
     const sink = { send: vi.fn(async () => undefined) };
     const core = createAutopilotCore({
       judge: { decide: vi.fn(async () => ({ kind: "continue", nextGoal: "more" } satisfies AutopilotDecision)) },
@@ -203,10 +203,7 @@ describe("autopilot core", () => {
     });
 
     await expect(core.handleStop(baseInput)).resolves.toEqual({});
-    expect(sink.send).toHaveBeenCalledWith(expect.objectContaining({
-      title: expect.stringContaining("лимит автопродолжений"),
-      body: expect.stringContaining("more"),
-    }));
+    expect(sink.send).not.toHaveBeenCalled();
   });
 
   it("rejects disallowed sessions before touching the judge", async () => {
@@ -528,7 +525,7 @@ describe("autopilot core", () => {
 
     await expect(core.handleStop({ ...baseInput, turn_id: "turn-after-budget" })).resolves.toEqual({});
     expect(judge.decide).toHaveBeenCalledTimes(1);
-    expect(sink.send).toHaveBeenCalledTimes(1);
+    expect(sink.send).not.toHaveBeenCalled();
   });
 
   it("still lets the judge declare done after the continuation budget is spent", async () => {
@@ -568,8 +565,8 @@ describe("autopilot core", () => {
   it("parses an OpenAI-compatible judge response without exposing credentials", async () => {
     const fetchImpl = vi.fn<typeof fetch>(async (_url, init) => {
       const request = JSON.parse(String(init?.body));
-      expect(request.messages[0].content).toContain("proceed, modify, or abort");
-      expect(request.messages[0].content).toContain("remaining_continuations is 0");
+      expect(request.messages[0].content).toContain("missing permission or irreversible data loss");
+      expect(request.messages[0].content).toContain("dedicated secret channel");
       expect(request.messages[1].content).toContain("session-1");
       expect(request.messages[1].content).toContain("bounded evidence");
       expect(request.stream).toBe(false);

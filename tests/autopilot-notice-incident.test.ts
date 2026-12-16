@@ -143,7 +143,7 @@ it("carries the same original incident through human/choice question outboxes wi
   const receipts = new Map(), notify = { send: vi.fn(async () => {}) };
   let first: any;
   const deliver = vi.fn(async (question: any) => { first = question; throw new Error("Notice caller unavailable"); });
-  const judge = { decide: vi.fn(async () => ({ kind: "choice", choices: [{ choiceId: "detailed", label: "Показать подробности", nextGoal: "Покажи подробности" }, { choiceId: "brief", label: "Показать кратко", nextGoal: "Покажи кратко" }] })) };
+  const judge = { decide: vi.fn(async () => ({ kind: "choice", risk: "permission", choices: [{ choiceId: "detailed", label: "Показать подробности", nextGoal: "Покажи подробности" }, { choiceId: "brief", label: "Показать кратко", nextGoal: "Покажи кратко" }] })) };
   const options = { judge, notify, humanRequests: registry, receiptStore: receipts, allowSessions: new Set([hook.session_id]), maxContinuationsPerSession: 3, harness: "opencode" as const, noticeIncident: binding };
   await createAutopilotCore({ ...options, deliverHumanQuestion: deliver }).handleStop(hook);
   expect(first.noticeIncident).toEqual(binding);

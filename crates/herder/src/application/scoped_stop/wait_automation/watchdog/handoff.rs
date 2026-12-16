@@ -2,7 +2,7 @@
 //! `core::decide` says and record it. Every decision lives in `core`.
 use super::*;
 use crate::adapters::ahap_dispatch::manifest::caps;
-use crate::application::human_request::{Question, Scope, Store};
+use crate::application::human_request::{Scope, Store, escalation::warn};
 mod core;
 use core::{Action, State};
 
@@ -19,7 +19,11 @@ fn uncontended<T>(result: std::result::Result<T, GateError>) -> Result<Option<T>
 }
 
 impl WaitAutomationApplication {
-    async fn handoff_targets(&self, identity: &ConnectionIdentity, now: u64) -> Result<Vec<String>> {
+    async fn handoff_targets(
+        &self,
+        identity: &ConnectionIdentity,
+        now: u64,
+    ) -> Result<Vec<String>> {
         let principal = self.source.principal(identity)?;
         let instance = &self.source.instance;
         let Some(watcher) = &self.watchdog else {
@@ -110,7 +114,13 @@ impl WaitAutomationApplication {
     }
 
     /// A click that is not recorded would be repeated, so the gate is waited for briefly.
-    async fn save_handoff_state(&self, scope: &str, session: &str, state: &State, now: u64) -> Result<()> {
+    async fn save_handoff_state(
+        &self,
+        scope: &str,
+        session: &str,
+        state: &State,
+        now: u64,
+    ) -> Result<()> {
         let (_gate, writer) = {
             let mut waits = 0..50;
             loop {
@@ -198,7 +208,10 @@ impl WaitAutomationApplication {
         };
         // The owner's own switch for work that continues without a human.
         let automatic = handoff.is_none()
-            || self.require_automatic_continuation(&session.0).await.is_ok();
+            || self
+                .require_automatic_continuation(&session.0)
+                .await
+                .is_ok();
         let (state, effects) = core::decide(
             state,
             core::HandoffView {
@@ -217,12 +230,13 @@ impl WaitAutomationApplication {
         );
         // The record comes first: after a crash the next look redoes every effect
         // it still sees a reason for, and never repeats the click it already reserved.
-        self.save_handoff_state(&scope, &session.0, &state, now).await?;
+        self.save_handoff_state(&scope, &session.0, &state, now)
+            .await?;
         for asked in &effects.withdraw {
             questions.withdraw(&human, asked)?;
         }
-        if let Some(Action::Ask { key, question }) = &effects.act {
-            self.ask_handoff(&questions, &human, &session.0, key, question)?;
+        if let Some(Action::Ask { .. }) = &effects.act {
+            warn("handoff_unavailable");
         }
         let Some(Action::Click { key }) = &effects.act else {
             return Ok(());
@@ -240,35 +254,13 @@ impl WaitAutomationApplication {
         })
         .await
         .map_err(|_| "click_failed")?;
-        let (settled, late) = core::settle(state, handoff.as_ref(), clicked.as_ref(), &session.0, now);
-        if let Some(Action::Ask { key, question }) = late {
-            self.ask_handoff(&questions, &human, &session.0, &key, &question)?;
-            self.save_handoff_state(&scope, &session.0, &settled, now).await?;
+        let (settled, late) =
+            core::settle(state, handoff.as_ref(), clicked.as_ref(), &session.0, now);
+        if let Some(Action::Ask { .. }) = late {
+            warn("handoff_not_confirmed");
+            self.save_handoff_state(&scope, &session.0, &settled, now)
+                .await?;
         }
-        Ok(())
-    }
-
-    fn ask_handoff(
-        &self,
-        questions: &Store,
-        human: &Scope,
-        session: &str,
-        key: &str,
-        question: &str,
-    ) -> Result<()> {
-        let record = questions.create(
-            human,
-            key,
-            &Question {
-                kind: Default::default(),
-                incident_ref: None,
-                question: question.into(),
-            },
-        )?;
-        eprintln!(
-            "ChatGPT handoff watchdog: human_request_get session_ref={} request_id={}",
-            session, record.request_id
-        );
         Ok(())
     }
 }
