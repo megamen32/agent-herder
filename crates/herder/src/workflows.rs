@@ -1901,8 +1901,8 @@ impl WorkflowApplication {
         &self, name: String, source: String, args: Value, cpu_limit: Option<u64>,
         manual_key: Option<String>, cron: Option<&CronOccurrence>, leader: Option<Value>,
     ) -> Result<JobRecord, &'static str> {
+        let (args, manual_key) = crate::application::claude_web_parent::limit_handoff::ingress(&name, args, manual_key)?;
         if manual_key.as_ref().is_some_and(|key| key.is_empty() || key.len() > 200) { return Err("workflow_request_key_invalid"); }
-        // Keep retries compatible with runs admitted before string arguments were normalized.
         let args_key = format!(
             "{}{}{}",
             digest(args.to_string().as_bytes()),

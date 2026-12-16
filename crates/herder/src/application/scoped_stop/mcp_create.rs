@@ -676,7 +676,7 @@ where
                         let callback = crate::application::claude_web_parent::CloudCompletion {
                             sender,
                             turn_id: receipt.native_id.clone(),
-                            name: None,
+                            name: None, not_before_ms: crate::application::claude_web_parent::limit_handoff::reset(&request_key),
                         };
                         let _ = authority.callback_store(|mut writer| {
                             callback.enroll(&mut writer, session, &now)
