@@ -152,7 +152,7 @@ fn allowed_adapter_env(kind: &str, name: &str) -> bool {
                 | "AHAP_ZCODE_TRANSPORT"
                 | "AHAP_ZCODE_CREATE_MODEL"
         ),
-        p if p.browser => matches!(
+        p if p.browser => herder::adapters::browser::is_owner_env(name) || matches!(
             name,
             "AHAP_BROWSER_TRANSPORT"
                 | "AHAP_BEZBROWSER_CONFIG"

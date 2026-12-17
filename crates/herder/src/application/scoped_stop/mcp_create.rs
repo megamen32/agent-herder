@@ -17,8 +17,12 @@ use crate::{
     },
 };
 use rmcp::model::CallToolResult;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
+
+#[path = "model_fallback.rs"]
+mod model_fallback;
+use model_fallback::{Catalog, Verdict, verdict, warning, with_warnings};
 
 fn input_error(
     code: &'static str,
@@ -124,29 +128,18 @@ impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
     }
 }
 impl<C: BoundedFreshRootCreate, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
-    /// The instance catalog is the only list of models a create may name.
-    fn check_model(creator: &C, model: Option<&str>) -> Option<CallToolResult> {
-        let model = model?;
-        let (code, issue, expected, correction) = match creator.model_in_catalog(model) {
-            Ok(true) => return None,
-            Ok(false) => (
-                "unsupported_model",
-                "model is not in the instance catalog",
-                "a model id listed by discover models for this instance",
-                "Call discover models for this instance and retry with a listed id.",
-            ),
-            Err(_) => (
-                "model_catalog_unavailable",
-                "the instance model catalog could not be read",
-                "a reachable instance catalog",
-                "Retry, or omit model to use the instance default.",
-            ),
+    /// The instance catalog is the only list of models a create may name. An
+    /// unusable model falls back to the default with a warning (fail open).
+    fn settle_model(creator: &C, supported: bool, model: Option<&str>) -> (Option<String>, Vec<Value>) {
+        let catalog = || match model.map(|m| creator.model_in_catalog(m)) {
+            Some(Ok(true)) => Catalog::Listed,
+            Some(Ok(false)) => Catalog::Unlisted,
+            _ => Catalog::Unavailable,
         };
-        let mut result = input_error(code, "model", issue, expected, correction);
-        if let Some(value) = result.structured_content.as_mut() {
-            value["model"] = json!(model);
+        match verdict(model, supported, catalog) {
+            Verdict::Keep => (model.map(str::to_owned), vec![]),
+            Verdict::Fallback(reason) => (None, vec![warning(reason, model.unwrap_or_default())]),
         }
-        Some(result)
     }
 }
 impl<C, I, G, R, D, P> ApplicationPort for ScopedCreateApplication<C, I, G, R, D, P>
@@ -188,11 +181,11 @@ where
                         json!({"code":"invalid_named_target","effect":"none"}),
                     ));
                 }
-                if !recover_only
-                    && let Some(result) = Self::check_model(self.creator.as_ref(), model.as_deref())
-                {
-                    return Some(result);
-                }
+                let (model, warnings) = if recover_only {
+                    (model.clone(), vec![])
+                } else {
+                    Self::settle_model(self.creator.as_ref(), true, model.as_deref())
+                };
                 let Caller::Principal(principal) = identity.caller() else {
                     return Some(CallToolResult::structured_error(
                         json!({"code":"unauthorized","effect":"none"}),
@@ -259,7 +252,7 @@ where
                     Ok(Ok(RecoveredCreate::Created {
                         session, address, ..
                     })) => CallToolResult::structured(
-                        json!({"state":"created","session_ref":session,"address":address,"launchCwd":cwd}),
+                        with_warnings(json!({"state":"created","session_ref":session,"address":address,"launchCwd":cwd}), &warnings),
                     ),
                     Ok(Ok(RecoveredCreate::DefinitelyNotSent { .. })) => {
                         CallToolResult::structured_error(
@@ -369,6 +362,9 @@ where
                 output_schema: None,
             };
             let settings = settings.unwrap_or_default().overlay(&flat);
+            let supported = owner.is_some() && settings.model.as_deref().is_none_or(valid_owner_model);
+            let (effective_model, model_warnings) = Self::settle_model(self.creator.as_ref(), supported, settings.model.as_deref());
+            let settings = crate::domain::turn_settings::TurnSettings { model: effective_model, ..settings };
             let crate::domain::turn_settings::TurnSettings {
                 model,
                 reasoning_effort,
@@ -378,26 +374,9 @@ where
             let settings = (settings != Default::default()).then_some(settings);
             let at_create = owner.is_some_and(|(_, _, id)| crate::adapters::ahap_dispatch::manifest::caps(id).model_at_create);
             let delivery_settings = first_message_settings(settings.clone(), at_create);
-            if model
-                .as_deref()
-                .is_some_and(|s| owner.is_none() || !valid_owner_model(s))
-            {
-                return Some(input_error(
-                    "invalid_model",
-                    "model",
-                    "invalid model",
-                    "protected route model",
-                    "Select the model supported by the owner binding.",
-                ));
-            }
             let admission = crate::mcp::transport::QUEUED_CREATE
                 .try_with(Clone::clone)
                 .ok();
-            if admission.is_none()
-                && let Some(result) = Self::check_model(self.creator.as_ref(), model.as_deref())
-            {
-                return Some(result);
-            }
             if reasoning_effort.as_deref().is_some_and(|s| {
                 owner.is_none()
                     || !matches!(
@@ -539,7 +518,7 @@ where
                     Ok((task, Some(reservation))) => Some((admission, task, reservation)),
                     Ok((task, None)) => {
                         return Some(CallToolResult::structured(
-                            json!({"_herder_create_task":task,"state":"queued"}),
+                            with_warnings(json!({"_herder_create_task":task,"state":"queued"}), &model_warnings),
                         ));
                     }
                     Err(code) => {
@@ -585,36 +564,6 @@ where
                     }
                     Err(_) => return Err(GateError::Unavailable),
                 };
-                if queued
-                    && matches!(
-                        authority.recover_create_with_options(
-                            &identity,
-                            &grants,
-                            &instance,
-                            &request_key,
-                            payload,
-                            &options,
-                        ),
-                        Ok(super::create_recovery::RecoveredCreate::Missing)
-                    )
-                    && let Some(error) =
-                        Self::check_model(creator.as_ref(), options.model.as_deref())
-                {
-                    let code = if error
-                        .structured_content
-                        .as_ref()
-                        .is_some_and(|body| body["code"] == "unsupported_model")
-                    {
-                        "unsupported_model"
-                    } else {
-                        "model_catalog_unavailable"
-                    };
-                    return record(CreatePromptOutcome::CreateQueueFailed {
-                        code,
-                        effect: "none",
-                        reason: None,
-                    });
-                }
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -701,13 +650,13 @@ where
                     .await;
                 });
                 return Some(CallToolResult::structured(
-                    json!({"_herder_create_task":task,"state":"queued"}),
+                    with_warnings(json!({"_herder_create_task":task,"state":"queued"}), &model_warnings),
                 ));
             }
             let run = tokio::task::spawn_blocking(execute).await;
             match run {
                 Ok(Ok(id)) => Some(CallToolResult::structured(
-                    json!({"_herder_create_task":id}),
+                    with_warnings(json!({"_herder_create_task":id}), &model_warnings),
                 )),
                 Ok(Err(GateError::InvalidAttachments(reason))) => {
                     Some(CallToolResult::structured_error(json!(
