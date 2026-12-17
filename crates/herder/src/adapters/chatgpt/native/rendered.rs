@@ -314,12 +314,22 @@ fn decide(r: &Value, s: &Value, cooldown: bool, now: u64) -> Outcome {
     }
 }
 
+fn mounted_followup(r: &Value) -> bool {
+    r["id"].is_string() && r["recovery"].is_null()
+        && matches!(r["op"].as_str(), Some("baseline" | "fill" | "click" | "receipt"))
+}
+
 pub(super) async fn admit(
     reader: &mut ChatGptReader,
     r: &mut Value,
 ) -> Result<Admission, ChatGptReadError> {
     let op = r["op"].as_str().ok_or(InvalidResponse)?;
     let extension = reader.cdp.is_extension();
+    if reader.cdp.is_bezbrowser() && mounted_followup(r) {
+        r["cachePolicy"] = super::super::passive::watchdog_cache_policy();
+        r["gateDenied"] = json!(true);
+        return Ok(Admission::Native(None));
+    }
     let cache_only = op == "read"
         && (r["watchdogCacheOnly"] == true
             || (reader.cdp.is_bezbrowser() && r["displayOnly"] == true));
@@ -390,6 +400,18 @@ pub(super) async fn admit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_chat_uses_page_data_without_relaxing_recovery() {
+        for op in ["baseline", "fill", "click", "receipt"] {
+            let mut r = json!({"op":op,"id":"existing"});
+            assert!(mounted_followup(&r));
+            r["recovery"] = json!({});
+            assert!(!mounted_followup(&r));
+            assert!(!mounted_followup(&json!({"op":op,"id":null})));
+        }
+        assert!(!mounted_followup(&json!({"op":"download","id":"existing"})));
+    }
 
     #[test]
     fn first_send_keeps_local_checks_and_receipt_when_reads_are_paused() {
