@@ -785,6 +785,24 @@ impl ExecutionStore {
         worker_binary: &Path,
         backend: WorkerBackend,
     ) -> io::Result<ExecutionSnapshot> {
+        self.launch_worker(execution_ref, Some(worker_binary), backend)
+    }
+
+    /// The implicit owner worker is always this Linux process image, never a
+    /// configured pathname or a worker launched by a service manager.
+    pub(crate) fn launch_prepared_with_service_image(
+        &self,
+        execution_ref: &str,
+    ) -> io::Result<ExecutionSnapshot> {
+        self.launch_worker(execution_ref, None, WorkerBackend::Direct)
+    }
+
+    fn launch_worker(
+        &self,
+        execution_ref: &str,
+        worker_binary: Option<&Path>,
+        backend: WorkerBackend,
+    ) -> io::Result<ExecutionSnapshot> {
         let dir = self.execution_directory(execution_ref)?;
         // Shares its admission boundary with try_cancel_unlaunched. A worker
         // additionally owns worker.lock before reading or changing Prepared.
@@ -800,15 +818,27 @@ impl ExecutionStore {
         if remote && lock_is_held(&dir.join("worker.lock"))? {
             return self.status(execution_ref);
         }
-        if !worker_binary.is_absolute() {
-            return Err(invalid(
-                "worker executable must be an absolute configured path",
-            ));
-        }
-        let worker_binary = worker_binary.canonicalize()?;
-        if !worker_binary.is_file() {
-            return Err(invalid("worker executable is not a file"));
-        }
+        let worker_binary = match worker_binary {
+            Some(path) => {
+                if !path.is_absolute() {
+                    return Err(invalid(
+                        "worker executable must be an absolute configured path",
+                    ));
+                }
+                let path = path.canonicalize()?;
+                if !path.is_file() {
+                    return Err(invalid("worker executable is not a file"));
+                }
+                path
+            }
+            None if cfg!(target_os = "linux") && !remote && backend == WorkerBackend::Direct => {
+                // In the forked child this kernel link still denotes the image
+                // already running. Do not resolve it through the release catalog:
+                // that path can be replaced or removed after service startup.
+                PathBuf::from("/proc/self/exe")
+            }
+            None => return Err(invalid("service image worker requires direct local Linux execution")),
+        };
         #[cfg(target_os = "linux")]
         if backend == WorkerBackend::LaunchdUser {
             return Err(io::Error::new(

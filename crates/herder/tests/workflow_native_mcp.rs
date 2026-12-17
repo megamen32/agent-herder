@@ -144,6 +144,9 @@ impl Fixture {
         let binary = std::env::var_os("HERDER_NATIVE_EXEC_BASELINE_BINARY")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_herder_native_stdio")));
+        self.start_binary(&binary, installed)
+    }
+    fn start_binary(&self, binary: &Path, installed: bool) -> Mcp {
         let mut command = Command::new(binary);
         command.env_clear();
         if installed {
@@ -563,10 +566,28 @@ fn native_mcp_bash_defaults_to_service_user_without_exec_configuration() {
     let mut profile: Value = serde_json::from_slice(&fs::read(&f.profile).unwrap()).unwrap();
     profile["owner"].as_object_mut().unwrap().remove("native_exec");
     fs::write(&f.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
-    let mut client = f.start_with_process_config(false);
+    // Mirror the deployed artifact: immutable binary below a release
+    // catalog writable by a deployment group. The owner profile is separate.
+    let releases = f.root.path().join("group-writable-releases");
+    fs::create_dir(&releases).unwrap();
+    fs::set_permissions(&releases, fs::Permissions::from_mode(0o775)).unwrap();
+    assert_eq!(fs::metadata(&releases).unwrap().mode() & 0o777, 0o775);
+    let release = releases.join("sha");
+    fs::create_dir(&release).unwrap();
+    fs::set_permissions(&release, fs::Permissions::from_mode(0o700)).unwrap();
+    let binary = release.join("herder_native_stdio");
+    let source = std::env::var_os("HERDER_NATIVE_EXEC_BASELINE_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_herder_native_stdio")));
+    fs::copy(source, &binary).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o500)).unwrap();
+    let mut client = f.start_binary(&binary, false);
     client.save("service-bash", r#"export default async function main() {
         return await exec({argv:["/bin/bash","-c","id -u; id -g; id -G; pwd"], timeoutMs:5000});
     }"#);
+    // A deployment may remove the catalog entry after startup. Only the
+    // currently mapped image can run the exact worker in that case.
+    fs::remove_file(&binary).unwrap();
     let id = client.run("service-bash", json!({}));
     let done = client.until(&id, |value| value["state"] == "completed");
     assert_eq!(done["result"]["exitCode"], 0);

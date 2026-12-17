@@ -7,7 +7,7 @@ use herder::application::scoped_stop::ScopedAuthority;
 use herder::{
     application::process_bindings::ProcessRuntimeConfig,
     auth::identity::ConnectionIdentity,
-    process::{ExecutionStore, isolation::trusted_executable},
+    process::ExecutionStore,
     workflows::{
         native_exec::NativeExec,
         native_policy::{NativeExecConfig, NativeExecPolicy},
@@ -45,8 +45,6 @@ fn open_default(
     if !cfg!(target_os = "linux") || unsafe { libc::geteuid() == 0 || libc::getegid() == 0 } {
         return Ok(None);
     }
-    let worker = std::env::current_exe()?.canonicalize()?;
-    trusted_executable(&worker)?;
     let parent = owner
         .db
         .parent()
@@ -68,16 +66,12 @@ fn open_default(
     let authority = Arc::clone(authority);
     let policy = policy.with_authority_check(Arc::new(move || authority.read_snapshot().is_ok()));
     let store = ExecutionStore::open(&root, &owner.instance.node.0)?;
-    Ok(Some(Arc::new(
-        NativeExec::new(
-            store,
-            worker,
-            policy,
-            identity.clone(),
-            owner.instance.instance_id.clone(),
-        )
-        .with_service_worker(),
-    )))
+    Ok(Some(Arc::new(NativeExec::new_service_worker(
+        store,
+        policy,
+        identity.clone(),
+        owner.instance.instance_id.clone(),
+    ))))
 }
 
 /// Native authorization comes from the same protected owner and runtime config
