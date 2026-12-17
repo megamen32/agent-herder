@@ -386,18 +386,29 @@ describe("workflow code and inspection", () => {
     const refresh = source.slice(source.indexOf('const timer = window.setInterval'), source.indexOf('const operate ='));
     expect(refresh).not.toContain('setDraftSource');
     expect(refresh).not.toContain('setDefinition');
-    expect(source).toContain("Workflow definitions have not been saved yet");
+    expect(renderToStaticMarkup(<WorkflowWorkspace overview={{ ...overview, definitions: [] }} />)).toContain("Нет сохранённых сценариев");
     expect(css).toContain("@media (max-width: 720px)");
     expect(css).toContain("grid-template-columns: 1fr");
     expect(css).toContain(":focus-visible");
     expect(css).toContain("prefers-reduced-motion: reduce");
     expect(main).toContain("{showWorkflows && <WorkflowScreen />}");
-    expect(navigation).toContain('label: "Workflows"');
+    expect(navigation).toContain('label: "Рабочие процессы"');
     const workspaceCss = readFileSync(new URL("../src/web-ui/workspace.css", import.meta.url), "utf8");
     const mobile = workspaceCss.slice(workspaceCss.lastIndexOf("@media(max-width:900px)"));
     const domOrder = ["jobs", "workflows", "menu"].sort((a, b) =>
       navigation.indexOf('id: "' + a + '"') - navigation.indexOf('id: "' + b + '"'));
     const order = (id: string) => Number(mobile.match(new RegExp("\\.nav-item-" + id + "\\s*\\{[^}]*order:\\s*(\\d+)"))?.[1] ?? 0);
     expect([...domOrder].sort((a, b) => order(a) - order(b))).toEqual(domOrder);
+  });
+});
+
+describe("workflow first-screen layout", () => {
+  it("uses a compact picker and puts the declared diagram ahead of code and run details", () => {
+    const html = renderToStaticMarkup(<WorkflowWorkspace overview={overview} definition={definition} selectedExecution={overview.executions[0]} />);
+    expect(html).toContain('<select');
+    expect(html.indexOf('aria-label="Схема workflow"')).toBeGreaterThan(0);
+    expect(html.indexOf('aria-label="Схема workflow"')).toBeLessThan(html.indexOf('aria-label="Код workflow на TypeScript"'));
+    expect(html.indexOf('Трасса и состояние запуска')).toBeGreaterThan(html.indexOf('aria-label="Код workflow на TypeScript"'));
+    expect(html).not.toContain('placeholder="review-release"');
   });
 });

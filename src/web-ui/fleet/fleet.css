@@ -17,3 +17,6 @@
 .fleet-cabinet-loading{display:grid;place-items:center;align-content:center;gap:8px;min-height:150px;margin:6px 0;color:var(--muted);text-align:center}
 .fleet-cabinet-loading strong{color:var(--text);font-size:var(--text-md);font-weight:500}
 .fleet-cabinet-loading small{max-width:360px;font-size:var(--text-xs);line-height:1.5}
+.fleet-machine-actions{display:grid;justify-items:start;gap:8px;min-width:0}
+.fleet-machine-actions small{color:var(--muted)}
+.fleet-quick-nav button[aria-pressed=true]{border-color:var(--accent,#61c5af);color:var(--accent,#61c5af)}

@@ -217,7 +217,6 @@ describe("mobile chat and session controls", () => {
   });
 
   it("keeps automation modes discoverable on mobile with their current state", () => {
-    // Правая панель показывается по выбору владельца, и выбор переживает перезагрузку.
     expect(main).toContain('React.useState(() => initialPanelLayout(window.location.search,window.self!==window.top))');
     expect(main).toContain('writePanelLayout(layout)');
     expect(main).toContain('{chatMenuOpen && <div className="chat-menu nav-flyout"');
@@ -225,14 +224,15 @@ describe("mobile chat and session controls", () => {
     expect(main).toContain('Автопилот · общие настройки (в этом чате ${activeAutopilotEnabled ? "включён" : "выключен"})');
     expect(polish).toContain('.header-actions .desktop-chat-menu, .header-actions .session-inspector-button { display: grid; }');
     expect(styles).toContain('@media (max-width: 900px)');
-    expect(styles).toContain('.inspector-pane { display: flex; flex-direction: column; position: fixed; inset: 0; z-index: 45;');
+    expect(main).not.toContain('inspector-scrim');
+    expect(styles).not.toContain('.inspector-pane { display: flex; flex-direction: column; position: fixed;');
   });
 
   it("exposes Machines from the session-list header without selecting or creating a chat", () => {
     const list = main.slice(main.indexOf("function SessionList("), main.indexOf("function App("));
     expect(list).toContain('className="quiet-button sessions-machines-button" onClick={onMachines}>Машины</button>');
     const render = main.slice(main.indexOf('<SessionList '));
-    expect(render).toContain('onMachines={() => { setShowSearch(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setShowProjects(false); setMobileView("chat"); setFleetCreationMode(false); setShowFleet(true); setShowLogs(false); setAutomationSettings(undefined); }}');
+    expect(render).toContain('onMachines={() => { setShowSearch(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setShowProjects(false); setMobileView("chat"); setFleetCreationMode(false); setShowFleet(true); setAutomationSettings(undefined); }}');
   });
 
   it("keeps the existing chat menu available throughout mobile and tablet widths", () => {

@@ -1,7 +1,10 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { LogsPage, LOGS_PAGE_HREF } from "../src/web-ui/logs-console.js";
 import { describe, expect, it } from "vitest";
 import {
   chipFields, filterEvents, formatLogTime, inferLevel, levelClass, lineToRow, logFacets, mergeEvents, messageTemplate,
-  parseKeyValues, parseMessage, splitOutcome, responseRows, sessionRefs, summarizePatterns, tailWindow, toEvent,
+  parseKeyValues, parseMessage, splitOutcome, readLogWindow, responseRows, sessionRefs, summarizePatterns, tailWindow, toEvent,
   type LogFilter, type LogLevel, type LogRow,
 } from "../src/web-ui/logs-console.js";
 
@@ -162,4 +165,48 @@ describe("formatting", () => {
     for (const level of ["error", "warn", "info", "debug"]) expect(levelClass(level)).toBe(`log-level log-level-${level}`);
     expect(levelClass("other")).toBe("log-level");
   });
+});
+
+describe("readLogWindow", () => {
+  const window = { at: "now", truncated: false, cursor: "s=fresh", rows: [] };
+  const failed = () => Response.json({ error: "journal_unavailable" }, { status: 503 });
+
+  it("recovers a rejected cursor with one replacement window and resumes from its cursor", async () => {
+    const seen: string[] = [];
+    const read = async (p: URLSearchParams) => {
+      seen.push(p.toString());
+      return p.get("after") === "s=old" ? failed() : Response.json(window);
+    };
+    const reset = await readLogWindow(read, 1000, "15 min ago", "s=old");
+    expect(reset).toEqual({ data: window, incremental: false });
+    expect((await readLogWindow(read, 1000, "15 min ago", reset.data.cursor!)).incremental).toBe(true);
+    expect(seen).toEqual([
+      "lines=1000&level=debug&after=s%3Dold",
+      "lines=1000&level=debug&since=15+min+ago",
+      "lines=1000&level=debug&after=s%3Dfresh",
+    ]);
+  });
+
+  it("tries the full window only once if journald stays unavailable", async () => {
+    let calls = 0;
+    await expect(readLogWindow(async () => { calls++; return failed(); }, 500, "", "s=old")).rejects.toThrow("journal_unavailable");
+    expect(calls).toBe(2);
+  });
+
+  it("does not recover on authentication errors or obsolete requests", async () => {
+    for (const [response, current] of [[Response.json({}, { status: 401 }), true], [failed(), false]] as const) {
+      let calls = 0;
+      await expect(readLogWindow(async () => { calls++; return response; }, 500, "", "s=old", () => current)).rejects.toThrow();
+      expect(calls).toBe(1);
+    }
+  });
+});
+
+it("renders a standalone logs page with a way back to chats", () => {
+  const page = renderToStaticMarkup(createElement(LogsPage));
+  expect(LOGS_PAGE_HREF).toBe("/?page=logs");
+  expect(page).toContain('<main class="logs-page">');
+  expect(page).toContain('href="/"');
+  expect(page).toContain("Сводка повторов");
+  expect(page).not.toContain("herder-chat-list");
 });

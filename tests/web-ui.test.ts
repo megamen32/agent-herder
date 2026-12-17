@@ -118,7 +118,7 @@ describe("browser load timings", () => {
 
 describe("activity statistics dashboard", () => {
   it("renders a dedicated statistics view with coverage, histogram, and refresh controls", () => {
-    expect(reactSource).toContain("function StatisticsView");
+    expect(reactSource).toContain('import { QuotaPanel, StatisticsView } from "./quota-panel.js";');
     expect(reactSource).toContain("Что реально покрывают разные таймауты");
     expect(reactSource).toContain("Распределение возвратов к записи");
     expect(reactSource).toContain("/api/statistics/activity?days=");
