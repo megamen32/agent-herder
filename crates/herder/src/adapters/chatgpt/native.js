@@ -138,6 +138,19 @@ async function chatGptNative(operation, request) {
     if (!validId(id)) fail('invalid');
     return identified(id, await get('/backend-api/conversation/' + encodeURIComponent(id)));
   };
+  // The page's query cache survives an account switch inside the same tab.
+  // Decision: query data is reusable only if it was fetched after the current
+  // identity was first seen here. Unknown identity time means "no restriction".
+  const identityKey = page ? account + '\n' + (user ?? '') : null;
+  const epochSlot = Symbol.for('agent-herder.chatgpt.identity-epoch');
+  if (page) {
+    const seen = globalThis[epochSlot];
+    if (seen?.key !== identityKey) {
+      globalThis[epochSlot] = {key: identityKey, since: seen ? Date.now() : performance.timeOrigin};
+    }
+  }
+  const identitySince = page ? globalThis[epochSlot]?.since : null;
+  const reactDataCurrent = updatedAt => identitySince == null || updatedAt > identitySince;
   const cachedConversation = id => {
     if (!page || !exact(id)) return;
     const node = document.querySelector('main') || document.body;
@@ -154,7 +167,8 @@ async function chatGptNative(operation, request) {
         // data for display, never to advance an autopilot cursor or infer idle.
         const mounted = passive.mounted && row?.isActive?.();
         if (state?.status === 'success' && !state.isInvalidated && state.fetchStatus !== 'fetching' &&
-            age >= 0 && (age < passive.maxAge || mounted) && data?.conversation_id === id && data.mapping?.[data.current_node]) return data;
+            age >= 0 && (age < passive.maxAge || mounted) && reactDataCurrent(state.dataUpdatedAt) &&
+            data?.conversation_id === id && data.mapping?.[data.current_node]) return data;
         return;
       }
     }
