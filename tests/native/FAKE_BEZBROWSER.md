@@ -74,9 +74,31 @@ for readable failures. The real bezbrowser codes are not in this repository.
   completes (the reply appears in the fixture) but the owner waits on that
   cache until its deadline.
 
+## Tab-limit scenarios (`bezbrowser_tabs_smoke.py`)
+
+`--hold-tabs '[{"url","owner","ttlMs"}]'` opens chatgpt.com tabs before serving, with
+leases held by `owner` for `ttlMs`. Only chatgpt.com pages count toward herder's limit
+(`tab_open.rs`, `below_limit`), so `--hold` (about:blank) does not fill a profile.
+Each audit record carries `open`, the profile's tab count after the call.
+
+- `ask_manual` (passes, about 0.3 s): seven foreign leases. Nothing herder owns can free a
+  slot, so the owner is asked at once.
+- `ask_wait` (passes, about 60 s): seven herder-owned live leases that never clear. The
+  create waits 60 s (`tab_capacity::WAIT`), then the owner is asked.
+- `wait` (FAILS, see below): one herder-owned lease expires after 4 s. Herder keeps that
+  tab because of the stop-button probe, so the create still waits 60 s and is asked.
+- `evict` (FAILS, see below): herder's fifth chat cannot evict its oldest finished tab.
+
+Open finding, same cause in both failing phases: `observation.rs:9` tests
+`document.querySelector('[data-testid=stop-button],...')` with no visibility check. The
+fixture always renders `<button data-testid="stop-button" hidden>`, so every fixture chat
+reads `busy=true` and `evict.rs` (`settled`) keeps it. Either the fixture should not keep
+an idle stop button in the DOM, or the probe should ignore hidden elements. The fixture is
+already past 600 lines and is not edited here.
+
 ## Status
 
-- `fake_bezbrowser_core.test.mjs`: 47 table tests, passing.
+- `fake_bezbrowser_core.test.mjs`: table tests, passing (includes `parseHoldTabs`).
 - `bezbrowser_smoke.py`: NOT passing yet. Delivery: first send reaches the
   fixture, the owner then polls the cache until the 75 s task deadline. Tab limit:
   the refusal is `outcome_unknown` rather than a readable tab-limit message.
