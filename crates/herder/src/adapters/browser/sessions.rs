@@ -566,6 +566,7 @@ impl Sessions {
         id: &str,
         target: Option<&str>,
     ) -> Result<BrowserActivity, RpcError> {
+        self.release_finished_writer(config).await;
         if let Some((route, page)) = &mut self.writer
             && route == id
         {
@@ -588,8 +589,7 @@ impl Sessions {
                             return Err(error);
                         }
                     };
-                    self.release_writer().await;
-                    self.writer = Some((id.to_owned(), page));
+                    self.cache_writer(config, id, page).await;
                     return Ok(observed);
                 }
                 Ok(false) => page.release().await,
