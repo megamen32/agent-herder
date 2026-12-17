@@ -7,6 +7,7 @@ pub mod adapters {
     pub mod opencodex_live_quota;
     pub mod openrouter_credits;
     pub mod quota_envelope;
+    pub mod plan_pool;
     pub mod quota_providers;
     pub(crate) use legacy_autopilot::legacy_autopilot_harness;
     pub mod ahap;
@@ -98,6 +99,7 @@ pub mod application {
     pub mod model_quotas;
     pub mod models;
     pub mod plan_accounts;
+    pub mod plan_credentials;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod process_bindings;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
