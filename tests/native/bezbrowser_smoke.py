@@ -44,7 +44,7 @@ def write_private(path, value):
 def start_fixture(stack, home, case):
     env = private_env(home)
     env.update({key: os.environ[key] for key in PLAYWRIGHT_KEYS if key in os.environ})
-    fixture = JsonLines([shutil.which("node"), HERE / "browser_adapter_fixture.mjs", "chatgpt", "9222", case],
+    fixture = JsonLines([shutil.which("node"), HERE / "browser_adapter_fixture.mjs", "chatgpt", os.environ.get("FIXTURE_ORIGIN_PORT", "9222"), case],
                         env, home)
     stack.callback(fixture.close)
     setup = fixture.call("setup")

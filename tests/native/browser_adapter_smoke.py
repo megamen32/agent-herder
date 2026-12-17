@@ -936,7 +936,7 @@ def run_case(args, bins, harness, surface, content, case):
             if key in os.environ:
                 env[key] = os.environ[key]
         fixture_argv = [shutil.which("node"), HERE / "browser_adapter_fixture.mjs", harness,
-                        "9222", case]
+                        os.environ.get("FIXTURE_ORIGIN_PORT", "9222"), case]
         if args.extension:
             fixture_argv.append("--extension")
         fixture = JsonLines(fixture_argv, env, home)
