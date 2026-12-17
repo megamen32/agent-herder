@@ -33,28 +33,21 @@ type Config = {
 function object(value:unknown):Record<string,unknown>{return value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:{};}
 function canonical(value:unknown):unknown{return Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.entries(value as Record<string,unknown>).sort(([a],[b])=>a.localeCompare(b)).map(([key,item])=>[key,canonical(item)])):value;}
 
-export function classifyNoticePlaceExecution(snapshot:{sessionRef:string;nativeSessionId:string;revision:string;status:string;messages:unknown[];complete:boolean},receipt:string,created=false){
+export function classifyNoticePlaceExecution(snapshot:{sessionRef:string;nativeSessionId:string;revision:string;status:string;messages:unknown[];complete:boolean},receipt:string,_created=false){
   const unknown={execution_state:'unknown' as const,execution_evidence:{revision:snapshot.revision,source:'rust-session-messages'}};
   if(!receipt||!snapshot.complete)return unknown;
   const rows=snapshot.messages.map(object),users=rows.filter(row=>row.id===receipt);
   if(users.length!==1||users[0]!.role!=='user')return unknown;
-  const linked=rows.filter(row=>row.role==='assistant'&&row.parent_id===receipt);
-  // Dedicated-session correlation: only when the durable admission proves this
-  // operation CREATED the session, a complete history of exactly one user (the
-  // receipt) and exactly one assistant links them by cardinality, never by
-  // order. Every other shape stays unknown.
+  const native=rows.filter(row=>row.role==='assistant'&&Array.isArray(row.input_message_ids)&&row.input_message_ids.includes(receipt));
+  const terminal=native.filter(row=>row.phase==='stop'||row.terminal_failure!==undefined);
+  if(terminal.some(row=>!Array.isArray(row.input_message_ids)||row.input_message_ids.length!==1))return unknown;
+  if(terminal.length===1&&(typeof terminal[0]!.execution_turn_id!=='string'||!terminal[0]!.execution_turn_id||native.some(row=>row.execution_turn_id!==terminal[0]!.execution_turn_id)))return unknown;
+  const linked=rows.filter(row=>row.role==='assistant'&&row.parent_id===receipt&&row.input_message_ids===undefined);
   const linkedProven=linked.length===1;
-  let assistant:Record<string,unknown>|undefined=linkedProven?linked[0]:undefined;
-  if(!linkedProven&&created===true
-    &&rows.every(row=>typeof row.id==='string'&&row.id)
-    &&rows.every(row=>row.role==='user'||row.role==='assistant')){
-    const assistants=rows.filter(row=>row.role==='assistant');
-    const userRows=rows.filter(row=>row.role==='user');
-    if(assistants.length===1&&userRows.length===1)assistant=assistants[0]!;
-  }
+  const assistant:Record<string,unknown>|undefined=terminal.length===1?terminal[0]:terminal.length===0&&native.length===0&&linkedProven?linked[0]:undefined;
   if(!assistant)return unknown;
   if(typeof assistant.id!=='string'||!assistant.id||rows.filter(row=>row.id===assistant.id).length!==1)return unknown;
-  const execution_evidence={user_message_id:receipt,assistant_message_id:assistant.id,revision:snapshot.revision,source:'rust-session-messages'};
+  const execution_evidence={user_message_id:receipt,assistant_message_id:assistant.id,...(typeof assistant.execution_turn_id==='string'?{turn_id:assistant.execution_turn_id}:{}),revision:snapshot.revision,source:'rust-session-messages'};
   const completed=typeof assistant.created==='number'&&typeof assistant.completed==='number'&&assistant.completed>=assistant.created&&assistant.partial===false;
   if(completed&&assistant.terminal_failure!==undefined){
     const failure=object(assistant.terminal_failure);

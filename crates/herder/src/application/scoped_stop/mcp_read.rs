@@ -428,6 +428,21 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                     ));
                 }
             };
+            if read_only {
+                let result = self.reader.lock().map_err(|_| ()).and_then(|mut reader| {
+                    let messages = reader.read_message_snapshot(&address)?.ok_or(())?;
+                    if serde_json::to_vec(&messages).map_err(|_| ())?.len() > 16 * 1024 * 1024 {
+                        return Err(());
+                    }
+                    let current = self.authority.resolve_session_read(identity, &self.grants, &session, &self.instance).map_err(|_| ())?.0;
+                    if current != address { return Err(()); }
+                    Ok(json!({"session_ref":session.0,"page":{"messages":messages,"next_cursor":null,"complete":true}}))
+                });
+                return Some(match result {
+                    Ok(data) => CallToolResult::structured(data),
+                    Err(_) => CallToolResult::structured_error(json!({"code":"source_unavailable","effect":"none"})),
+                });
+            }
             let index_revision = self.authority.message_observation_revision(identity, &self.grants, &session, &self.instance).ok().filter(|_| !read_only);
             if workflow_turn {
                 use crate::workflows::{WorkflowReadError, codex_ask_observation};

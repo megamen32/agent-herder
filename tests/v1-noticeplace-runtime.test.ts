@@ -11,6 +11,15 @@ describe('exact operation execution evidence', () => {
   const user={id:'u1',role:'user',text:'request'};
   const assistant={id:'a1',role:'assistant',parent_id:'u1',created:1,completed:2,partial:false,phase:'stop',text:'done'};
   const snapshot=(messages:unknown[],status='idle',complete=true)=>({sessionRef:'s1',nativeSessionId:'n1',revision:'rev',status,messages,complete});
+  it('uses the runner input IDs, not step order, and rejects multi-input attribution',()=>{
+    const tool={id:'a-tool',role:'assistant',input_message_ids:['u1'],execution_turn_id:'turn-1',created:1,completed:2,partial:false,text:''};
+    const terminal={id:'a-final',role:'assistant',input_message_ids:['u1'],execution_turn_id:'turn-1',created:3,completed:4,partial:false,phase:'stop',text:'done'};
+    expect(classifyNoticePlaceExecution(snapshot([user,tool,terminal]),'u1')).toMatchObject({execution_state:'succeeded',result:{text:'done'}});
+    expect(classifyNoticePlaceExecution(snapshot([user,tool,{...terminal,input_message_ids:['u1','u2']}]),'u1')).toMatchObject({execution_state:'unknown'});
+    expect(classifyNoticePlaceExecution(snapshot([user,tool,{...terminal,execution_turn_id:'other'}]),'u1')).toMatchObject({execution_state:'unknown'});
+    expect(classifyNoticePlaceExecution(snapshot([user,tool,{...terminal,execution_turn_id:undefined}]),'u1')).toMatchObject({execution_state:'unknown'});
+    expect(classifyNoticePlaceExecution(snapshot([user,tool,terminal]),'u2')).toMatchObject({execution_state:'unknown'});
+  });
   it('classifies only the exact linked terminal assistant, even with later operations',()=>{
     const history=[user,assistant,{id:'u2',role:'user'},{id:'a2',role:'assistant',parent_id:'u2',created:3,completed:4,phase:'stop',text:'other'}];
     expect(classifyNoticePlaceExecution(snapshot(history),'u1')).toMatchObject({execution_state:'succeeded',result:{text:'done'},execution_evidence:{user_message_id:'u1',assistant_message_id:'a1',revision:'rev'}});
@@ -37,16 +46,16 @@ describe('dedicated-session correlation (operation-created session cardinality)'
   const loneUser={id:'u1',role:'user',text:'request'};
   const loneAssistant={id:'a1',role:'assistant',created:1,completed:2,partial:false,phase:'stop',text:'done'};
   const snap=(messages:unknown[],status='idle',complete=true)=>({sessionRef:'s1',nativeSessionId:'n1',revision:'rev',status,messages,complete});
-  it('links the single terminal assistant to the single receipt without order when the operation created the session',()=>{
-    expect(classifyNoticePlaceExecution(snap([loneUser,loneAssistant]),'u1',true)).toMatchObject({execution_state:'succeeded',result:{text:'done'},execution_evidence:{user_message_id:'u1',assistant_message_id:'a1',revision:'rev',source:'rust-session-messages'}});
+  it('does not infer ownership from created-session cardinality',()=>{
+    expect(classifyNoticePlaceExecution(snap([loneUser,loneAssistant]),'u1',true)).toMatchObject({execution_state:'unknown'});
   });
   it('never correlates without the durable created flag',()=>{
     expect(classifyNoticePlaceExecution(snap([loneUser,loneAssistant]),'u1')).toMatchObject({execution_state:'unknown'});
     expect(classifyNoticePlaceExecution(snap([loneUser,loneAssistant]),'u1',false)).toMatchObject({execution_state:'unknown'});
   });
-  it('reports the bounded terminal failure through cardinality and hides private details',()=>{
+  it('does not infer terminal failure from cardinality',()=>{
     const failed=classifyNoticePlaceExecution(snap([loneUser,{...loneAssistant,phase:undefined,terminal_failure:{cause:'provider',httpStatus:503,secret:'never'}}]),'u1',true);
-    expect(failed).toMatchObject({execution_state:'failed',error:{cause:'provider',httpStatus:503}});
+    expect(failed).toMatchObject({execution_state:'unknown'});
     expect(JSON.stringify(failed)).not.toContain('never');
   });
   it('never grants running through cardinality',()=>{

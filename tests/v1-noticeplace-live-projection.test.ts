@@ -6,8 +6,7 @@ import { classifyNoticePlaceExecution, noticePlaceSnapshot } from '../src/automa
 // (127.0.0.1:4095), projected by the deployed central Rust pass-through
 // (proof: crates/herder/src/adapters/opencode/read/live_payload_contract_tests.rs).
 // The live payloads carry no session model and no assistant parentID; the
-// classifier may only correlate through the dedicated-session cardinality
-// invariant with the durable attempt's created flag (fail closed otherwise).
+// classifier must not infer ownership from dedicated-session cardinality.
 const LIVE_SESSION_ROW = {
   id: 'ses_d7e975706ffetqpb6G4f6umJiO',
   title: 'Terminal lookup QA',
@@ -38,10 +37,10 @@ describe('deployed classifier against exact live native evidence', () => {
     expect(snapshot.model).toBeUndefined();
   });
 
-  it('classifies the preserved real operation succeeded with NP_TERMINAL_PROOF_OK through dedicated-session cardinality', () => {
+  it('keeps the preserved unlinked real operation UNKNOWN even when the session was created', () => {
     const snapshot = noticePlaceSnapshot(LIVE_SESSION_ROW, LIVE_MESSAGES);
     const verdict = classifyNoticePlaceExecution(snapshot, RECEIPT, true);
-    expect(verdict).toMatchObject({ execution_state: 'succeeded', result: { text: 'NP_TERMINAL_PROOF_OK' }, execution_evidence: { user_message_id: RECEIPT, assistant_message_id: 'msg_28168a9e2001d4lmdlK4q9jfos', source: 'rust-session-messages' } });
+    expect(verdict).toMatchObject({ execution_state: 'unknown' });
   });
 
   it('stays UNKNOWN for the same live evidence without the durable created flag', () => {

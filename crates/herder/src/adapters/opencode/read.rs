@@ -165,6 +165,10 @@ enum MessageWire {
         id: String,
         #[serde(rename = "parentID")]
         parent_id: Option<String>,
+        #[serde(rename = "inputMessageIDs")]
+        input_message_ids: Option<Vec<String>>,
+        #[serde(rename = "executionTurnID")]
+        execution_turn_id: Option<String>,
         time: AssistantTimeWire,
         #[serde(default)]
         content: Vec<AssistantContentWire>,
@@ -223,6 +227,8 @@ impl PartTimeWire {
 pub struct OpenCodeMessage {
     pub id: String,
     pub parent_id: Option<String>,
+    pub input_message_ids: Option<Vec<String>>,
+    pub execution_turn_id: Option<String>,
     pub role: String,
     pub text: String,
     pub created: f64,
@@ -736,6 +742,8 @@ fn project_message(message: MessageWire) -> Option<OpenCodeMessage> {
         MessageWire::User { id, time, text } => Some(OpenCodeMessage {
             id,
             parent_id: None,
+            input_message_ids: None,
+            execution_turn_id: None,
             role: "user".into(),
             text,
             created: time.created,
@@ -749,6 +757,8 @@ fn project_message(message: MessageWire) -> Option<OpenCodeMessage> {
         MessageWire::Assistant {
             id,
             parent_id,
+            input_message_ids,
+            execution_turn_id,
             time,
             content,
             finish,
@@ -777,6 +787,8 @@ fn project_message(message: MessageWire) -> Option<OpenCodeMessage> {
             Some(OpenCodeMessage {
                 id,
                 parent_id,
+                input_message_ids,
+                execution_turn_id,
                 role: "assistant".into(),
                 text,
                 created: time.created,

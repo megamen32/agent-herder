@@ -376,7 +376,7 @@ describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project
   const lookupKey='/workspace/infra';
   const get=(url:string,project='infra-service',operationId=input.operation_id)=>fetch(`${url}/api/automation/project-launch?project=${encodeURIComponent(project)}&operation_id=${encodeURIComponent(operationId)}`,{headers:{authorization:`Bearer ${token}`}});
   /** Seed the durable attempt log exactly as dispatchProjectLaunch records attempts. */
-  async function seed(mode:'in_flight'|'accepted'|'accepted-receipt'|'resumed'|'unknown'|'succeeded'|'failed'|'rejected',operationId=input.operation_id):Promise<void>{
+  async function seed(mode:'in_flight'|'accepted'|'accepted-receipt'|'resumed'|'unknown'|'succeeded'|'failed'|'rejected',operationId=input.operation_id,receiptId='native-receipt-1'):Promise<void>{
     const log=new ProjectLaunchAttemptLog(join(root,'attempts.json'));
     const inputId=attemptInputId(operationId,'opencode');
     const reserved=await log.reserve(lookupKey,operationId,{harness:'opencode',inputId,reason:'lookup seed'});
@@ -386,13 +386,29 @@ describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project
     const receipt=(delivery:string,extra:Record<string,unknown>):Record<string,unknown>=>({ok:extra.ok??true,created:true,harness:'opencode',name:'noticeplace-incident',cwd:'/workspace/infra',sessionId:coreRef,inputId,delivery,...extra});
     const complete=(attempt:Record<string,unknown>)=>log.complete(lookupKey,operationId,inputId,attempt as never);
     if(mode==='accepted')await complete({...base,sessionId:coreRef,created:true,delivery:'accepted',result:receipt('accepted',{})});
-    if(mode==='accepted-receipt')await complete({...base,sessionId:coreRef,created:true,delivery:'accepted',result:receipt('accepted',{nativeInputMessageId:'native-receipt-1'})});
+    if(mode==='accepted-receipt')await complete({...base,sessionId:coreRef,created:true,delivery:'accepted',result:receipt('accepted',{nativeInputMessageId:receiptId})});
     if(mode==='resumed')await complete({...base,sessionId:coreRef,created:false,delivery:'accepted',result:receipt('accepted',{created:false,nativeInputMessageId:'native-receipt-1'})});
     if(mode==='unknown')await complete({...base,outcome:'admission_unknown',sessionId:coreRef,delivery:'admission_unknown',error:'receipt remains unknown',result:receipt('admission_unknown',{ok:false,admissionUnknown:true,pending:true,nonRetryable:true,error:'receipt remains unknown'})});
     if(mode==='succeeded')await complete({...base,sessionId:coreRef,delivery:'completed',result:receipt('completed',{turnId:'turn-1',native_receipt_id:'exec-receipt-1'})});
     if(mode==='failed')await complete({...base,sessionId:coreRef,delivery:'accepted_failed',error:'native turn failed after admission',result:receipt('accepted_failed',{ok:false,error:'native turn failed after admission'})});
     if(mode==='rejected')await complete({...base,outcome:'pre_admission_rejected',delivery:'not_attempted',error:'quota exhausted before admission',result:{ok:false,created:false,harness:'opencode',name:'noticeplace-incident',cwd:'/workspace/infra',inputId,delivery:'not_attempted',failureCode:'quota_exhausted',nonRetryable:true,error:'quota exhausted before admission'}});
   }
+
+  it.runIf(Boolean(process.env.HERDER_PROJECTED_OWNERSHIP_FIXTURE))('returns terminal evidence from an isolated real runner HTTP payload through Rust projection',async()=>{
+    const fixture=JSON.parse(await readFile(process.env.HERDER_PROJECTED_OWNERSHIP_FIXTURE!,'utf8')) as {receipt:string;messages:unknown[]};
+    const port=createNoticePlaceRustAutopilotPort({async call(tool){
+      if(tool==='session_list')return {sessions:[{session_ref:coreRef,address:{native_session_id:nativeId},native:{harness:'opencode',cwd:lookupKey,status:'idle'},human_stop:{held:false}}],next_cursor:null};
+      if(tool==='session_messages')return {session_ref:coreRef,page:{messages:fixture.messages,complete:true,next_cursor:null}};
+      throw new Error(`unexpected synthetic read ${tool}`);
+    }},'opencode-instance-test','queue');
+    executionRead={async read(input){const snapshot=await port.snapshot(input.sessionRef,true);return classifyNoticePlaceExecution(snapshot,input.nativeInputMessageId,input.created);}};
+    await seed('accepted-receipt',input.operation_id,fixture.receipt);
+    const {url}=await listen();
+    const result=await (await get(url)).json();
+    expect(result).toMatchObject({admission_state:'admitted',execution_state:'succeeded',execution_evidence:{user_message_id:fixture.receipt}});
+    expect(result.result.text).toBe('ses_instance_first');
+    expect(wireCalls).toEqual([]);
+  });
 
   it('keeps unlinked and simulated compacted histories unknown through GET and restart',async()=>{
     const user={id:'native-receipt-1',role:'user',text:'synthetic input',created:1};
@@ -424,6 +440,9 @@ describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project
       expect(body).not.toHaveProperty('result');
     };
     await assertUnknown(first.url);
+    messages=[user,{...assistant('linked-tool','tool-calls'),input_message_ids:['native-receipt-1'],execution_turn_id:'turn-1'},{...assistant('linked-stop','stop'),input_message_ids:['native-receipt-1'],execution_turn_id:'turn-1'}];
+    const linked=await get(first.url);
+    expect(await linked.json()).toMatchObject({admission_state:'admitted',execution_state:'succeeded',result:{text:'synthetic reply'},execution_evidence:{user_message_id:'native-receipt-1',assistant_message_id:'linked-stop'}});
     messages=[{id:'other-user',role:'user',text:'other input',created:1},{id:'another-user',role:'user',text:'another input',created:2},assistant('misleading-stop','stop')];
     await assertUnknown(first.url);
     await new Promise<void>(resolve=>first.server.close(()=>resolve()));
@@ -431,7 +450,7 @@ describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project
     const restarted=await listen();
     await assertUnknown(restarted.url);
     expect(await readFile(join(root,'attempts.json'),'utf8')).toBe(original);
-    expect(reads).toEqual(['session_list','session_messages','session_list','session_messages','session_list','session_messages']);
+    expect(reads).toEqual(['session_list','session_messages','session_list','session_messages','session_list','session_messages','session_list','session_messages']);
     expect(wireCalls).toEqual([]);
   });
 

@@ -753,6 +753,8 @@ mod workflow_reader_tests {
         OpenCodeMessage {
             id: id.into(),
             parent_id: None,
+            input_message_ids: None,
+            execution_turn_id: None,
             role: role.into(),
             text: text.into(),
             created,

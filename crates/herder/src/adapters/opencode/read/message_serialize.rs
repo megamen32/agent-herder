@@ -6,6 +6,12 @@ impl Serialize for OpenCodeMessage {
         let mut message = serializer.serialize_struct("OpenCodeMessage", 9)?;
         message.serialize_field("id", &self.id)?;
         message.serialize_field("parent_id", &self.parent_id)?;
+        if let Some(ids) = &self.input_message_ids {
+            message.serialize_field("input_message_ids", ids)?;
+        }
+        if let Some(turn) = &self.execution_turn_id {
+            message.serialize_field("execution_turn_id", turn)?;
+        }
         message.serialize_field("role", &self.role)?;
         message.serialize_field("text", &self.text)?;
         message.serialize_field("created", &self.created)?;
