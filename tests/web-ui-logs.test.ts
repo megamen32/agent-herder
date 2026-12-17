@@ -1,6 +1,6 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { LogsPage, LOGS_PAGE_HREF } from "../src/web-ui/logs-page.js";
+import { LogsPage, LOGS_PAGE_HREF } from "../src/web-ui/logs-console.js";
 import { describe, expect, it } from "vitest";
 import {
   chipFields, filterEvents, formatLogTime, inferLevel, levelClass, lineToRow, logFacets, mergeEvents, messageTemplate,

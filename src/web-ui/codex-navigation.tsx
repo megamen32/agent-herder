@@ -1,5 +1,5 @@
 import * as React from "react";
-import { LOGS_PAGE_HREF, LOGS_NEW_TAB_LABEL } from "./logs-page.js";
+import { LOGS_PAGE_HREF, LOGS_NEW_TAB_LABEL } from "./logs-console.js";
 
 type NavigationProps = {
   active: "chat" | "jobs" | "workflows" | "statistics" | "machines" | "search" | "projects" | "settings" | "logs";

@@ -217,7 +217,6 @@ describe("mobile chat and session controls", () => {
   });
 
   it("keeps automation modes discoverable on mobile with their current state", () => {
-    // Сводка видна только после явного открытия и не накрывает переписку.
     expect(main).toContain('React.useState(() => initialPanelLayout(window.location.search,window.self!==window.top))');
     expect(main).toContain('writePanelLayout(layout)');
     expect(main).toContain('{chatMenuOpen && <div className="chat-menu nav-flyout"');
