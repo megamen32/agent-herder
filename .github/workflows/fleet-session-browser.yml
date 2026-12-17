@@ -77,7 +77,16 @@ jobs:
               --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" --extension --recovery "$scenario" \
               --output "$RUNNER_TEMP/browser-recovery-$scenario"
           done
-
+      - name: Keep fixture receipts for diagnosis
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-fixture-receipts
+          path: |
+            ${{ runner.temp }}/browser-delivery-*
+            ${{ runner.temp }}/browser-recovery-*
+          if-no-files-found: ignore
+          retention-days: 7
 
   installed-browser:
     name: Installed Vibe functional smoke
