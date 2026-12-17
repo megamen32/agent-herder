@@ -179,9 +179,6 @@ pub struct BridgeRequest {
     pub token: Option<String>,
     pub fence: Option<u64>,
     pub deployment_target: Option<DeploymentTarget>,
-    /// Free-text goal of the holder, shown to whoever is refused the lease.
-    #[serde(default)]
-    pub purpose: Option<String>,
     #[serde(default)]
     pub cleanup: bool,
 }
@@ -888,14 +885,7 @@ impl Bridge {
         request.token = Some(token.clone());
         let id = token_claim_id(&token)?;
         let now = claim::now_seconds().map_err(unavailable)?;
-        let entry = Entry::new(owner.native_session_id.clone(), id, duration, now).with_info(
-            lease_queue::HolderInfo {
-                purpose: request.purpose.clone(),
-                harness: Some(owner.harness.clone()),
-                host: Some(owner.host_id.clone()),
-                pid: owner.process.as_ref().map(|p| p.pid),
-            },
-        );
+        let entry = Entry::for_owner(owner, id, duration, now);
         let mut error = None;
         let response = lease_queue::apply_with(
             &lease_queue::directory(),

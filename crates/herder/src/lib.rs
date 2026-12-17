@@ -136,6 +136,7 @@ pub mod domain {
     pub mod auto_continue;
     pub mod completion;
     pub mod harness_caps;
+    pub mod lease_holder;
     pub mod recovery;
     pub mod resource;
     pub mod stall_watchdog;

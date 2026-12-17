@@ -395,7 +395,6 @@ fn verify_original(
         fence: Some(request.proof.fence),
         deployment_target: Some(request.proof.deployment_target.clone()),
         ttl_seconds: None,
-        purpose: None,
         cleanup: false,
     };
     // An expired generation is historical evidence only. No lease is extended.
@@ -1038,7 +1037,6 @@ pub fn reconcile(config_path: &Path, request: ReconcileRequest) -> Result<Value>
         fence: Some(request.proof.fence),
         deployment_target: Some(request.proof.deployment_target.clone()),
         ttl_seconds: None,
-        purpose: None,
         cleanup: false,
     };
     let mapping = bridge.mapping(&proof_request)?.clone();

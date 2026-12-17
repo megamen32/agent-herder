@@ -482,7 +482,6 @@ pub fn project_integration(
                             token: None,
                             fence: None,
                             deployment_target: None,
-                            purpose: None,
                             cleanup: false,
                         })
                         .ok()

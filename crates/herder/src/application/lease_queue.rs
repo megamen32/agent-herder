@@ -10,32 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Who is behind a lease: free-text goal plus where the process lives. All
-/// fields are advisory; a holder that supplies none is still a valid holder.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HolderInfo {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub purpose: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub harness: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pid: Option<u32>,
-}
-impl HolderInfo {
-    pub fn is_empty(&self) -> bool {
-        self.purpose.is_none() && self.harness.is_none() && self.host.is_none() && self.pid.is_none()
-    }
-}
-/// Pure orphan decision: a holder is dead only when its pid lives on this host
-/// and no such process exists. Anything unknown counts as alive (TTL decides).
-pub fn is_orphan(info: Option<&HolderInfo>, local_host: &str, pid_alive: bool) -> bool {
-    match info {
-        Some(HolderInfo { host: Some(host), pid: Some(_), .. }) => host == local_host && !pid_alive,
-        _ => false,
-    }
-}
+pub use crate::domain::lease_holder::{HolderInfo, is_orphan};
 fn local_host() -> String {
     fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|s| s.trim().to_owned())
@@ -71,6 +46,20 @@ pub struct Entry {
     pub info: Option<HolderInfo>,
 }
 impl Entry {
+    /// Entry of a release owner: its harness, host and pid are the holder info.
+    pub fn for_owner(
+        owner: &super::project_release_bridge::ReleaseOwner,
+        id: String,
+        ttl: u64,
+        now: u64,
+    ) -> Self {
+        Self::new(owner.native_session_id.clone(), id, ttl, now).with_info(HolderInfo {
+            purpose: None,
+            harness: Some(owner.harness.clone()),
+            host: Some(owner.host_id.clone()),
+            pid: owner.process.as_ref().map(|p| p.pid),
+        })
+    }
     pub fn with_info(mut self, info: HolderInfo) -> Self {
         self.info = Some(info).filter(|i| !i.is_empty());
         self
@@ -244,6 +233,13 @@ fn disposition(e: &Entry, pos: usize, now: u64) -> Value {
     let mut result = e.view(pos, now);
     result["status"] = json!(if pos == 0 { "granted" } else { "queued" });
     result
+}
+
+/// The queue operation behind `resource_acquire`.
+pub fn acquire_op(holder: &str, ttl: Option<u64>, info: Option<&HolderInfo>, now: std::time::Duration) -> Operation {
+    let id = format!("q-{}-{}", std::process::id(), now.as_nanos());
+    let entry = Entry::new(holder.to_owned(), id, ttl.unwrap_or(300), now.as_secs());
+    Operation::Acquire(info.cloned().map_or(entry.clone(), |i| entry.with_info(i)))
 }
 
 pub enum Operation {
