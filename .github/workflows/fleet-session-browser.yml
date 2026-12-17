@@ -9,6 +9,7 @@ on:
       - 'crates/**'
       - 'tests/native/**'
       - 'integrations/chrome/**'
+      - 'deploy/fleet/owner-bootstrap/**'
       - 'acceptance/native/**'
       - '.github/workflows/fleet-session-browser.yml'
   workflow_dispatch:
@@ -36,7 +37,12 @@ jobs:
         with:
           node-version: '22'
       - name: Fetch browser-chat-kit next to the checkout (build.mjs reads ../browser-chat-kit)
-        run: git clone --depth 1 https://github.com/megamen32/browser-chat-kit "$GITHUB_WORKSPACE/../browser-chat-kit"
+        run: |
+          # Pinned revision: bump it deliberately when the kit changes.
+          kit="$GITHUB_WORKSPACE/../browser-chat-kit"
+          git init -q "$kit"
+          git -C "$kit" fetch --depth 1 https://github.com/megamen32/browser-chat-kit b4badbd2732245504333921ea745564d08af5c8a
+          git -C "$kit" checkout -q FETCH_HEAD
       - name: Install the Linux fixture tools and pinned harness binaries
         shell: bash
         run: |
