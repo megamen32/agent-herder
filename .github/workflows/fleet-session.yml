@@ -32,7 +32,7 @@ on:
 permissions:
   contents: read
 
-# Fast tier (every PR): routing on ubuntu + arch-guard. Full tier (push to main,
+# Fast tier (every PR): routing on ubuntu + arch-guard + cargo check/unit tests of affected crates. Full tier (push to main,
 # nightly, manual, or a PR labelled `full-ci`): macOS, Rust core, native recovery.
 concurrency:
   group: fleet-session-${{ github.ref }}
@@ -133,6 +133,55 @@ jobs:
             --binary target-rust-core/release/herder-http \
             --bootstrap target-rust-core/release/ahap-owner-bootstrap \
             --report "$RUNNER_TEMP/mcp-external-blackbox.json"
+
+  rust-fast:
+    # Fast tier for PRs: debug check + unit tests only for crates the diff touches
+    # and the crates that depend on them (scripts/affected-crates.py).
+    name: Rust affected crates (fast)
+    if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Affected crates
+        id: affected
+        run: |
+          python3 -m unittest tests/native/test_affected_crates.py
+          crates=$(python3 scripts/affected-crates.py "origin/${{ github.base_ref }}" | tr '\n' ' ')
+          echo "crates=$crates" >> "$GITHUB_OUTPUT"
+          echo "affected: ${crates:-none}"
+      - uses: actions/setup-node@v4
+        if: steps.affected.outputs.crates != ''
+        with:
+          node-version: '22'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.affected.outputs.crates != ''
+        with:
+          workspaces: |
+            crates/herder
+            crates/herder-http
+            crates/herder-compat
+            crates/cd-updater-core
+            crates/codex-rollout-page
+          shared-key: rust-fast
+      - name: TypeScript for the workflow compiler tests
+        if: steps.affected.outputs.crates != ''
+        run: npm install --prefix "$RUNNER_TEMP/ts" --no-save --no-audit --no-fund typescript@5.9.3
+      - name: cargo check and unit tests (debug)
+        if: steps.affected.outputs.crates != ''
+        env:
+          AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
+        run: |
+          for c in ${{ steps.affected.outputs.crates }}; do
+            echo "::group::$c"
+            m="crates/$c/Cargo.toml"
+            cargo check --locked --manifest-path "$m" --all-targets
+            cargo test --locked --manifest-path "$m" --lib --bins
+            echo "::endgroup::"
+          done
 
   native-recovery:
     if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
