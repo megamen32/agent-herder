@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
-import { createNoticePlaceRuntime, createNoticePlaceSessionIdentity, loadNoticePlaceSecretReferences, createNoticePlaceCompletionRegistrar, createNoticePlaceRustAutopilotPort, createNoticePlaceSessionReadAdapter, noticePlaceSnapshot } from '../src/automation/v1-noticeplace-runtime.js';
+import { createNoticePlaceRuntime, createNoticePlaceSessionIdentity, loadNoticePlaceSecretReferences, createNoticePlaceCompletionRegistrar, createNoticePlaceRustAutopilotPort, createNoticePlaceSessionReadAdapter, noticePlaceSnapshot, noticePlaceSessionPage } from '../src/automation/v1-noticeplace-runtime.js';
 import { composeNoticePlaceOwnerRead, noticePlaceOwnerNodeStatus } from '../src/automation/v1-noticeplace-owner-state.js';
 import { classifyNoticePlaceExecution } from '../src/automation/v1-noticeplace-runtime.js';
 
@@ -104,6 +104,104 @@ describe('NoticePlace runtime Rust snapshot contract', () => {
     expect(snapshot.status).toBe('running');
     expect(snapshot.turnId).toBe('');
     expect(snapshot.revision).toMatch(/^[a-f0-9]{64}$/u);
+  });
+});
+
+describe('noticePlaceSessionPage pure decision', () => {
+  const fifteenth = Array.from({ length: 15 }, (_, index) => `page-${index + 1}`);
+  const accepts: Array<[string, unknown, string[], { rows: unknown[]; cursor: string | undefined }]> = [
+    ['a last page with a null cursor', { sessions: [{ session_ref: 'a' }], next_cursor: null }, [], { rows: [{ session_ref: 'a' }], cursor: undefined }],
+    ['a last page without a cursor field', { sessions: [] }, [], { rows: [], cursor: undefined }],
+    ['a page naming the next cursor', { sessions: [], next_cursor: 'page-1' }, [], { rows: [], cursor: 'page-1' }],
+    ['the last allowed page ending', { sessions: [], next_cursor: null }, fifteenth, { rows: [], cursor: undefined }],
+  ];
+  it.each(accepts)('accepts %s', (_name, payload, followed, expected) => {
+    expect(noticePlaceSessionPage(payload, followed)).toEqual(expected);
+  });
+  const refuses: Array<[string, unknown, string[]]> = [
+    ['page without rows', { next_cursor: null }, []],
+    ['error envelope', { isError: true, content: [] }, []],
+    ['numeric cursor', { sessions: [], next_cursor: 50 }, []],
+    ['blank cursor', { sessions: [], next_cursor: '\t' }, []],
+    ['cursor naming its own page again', { sessions: [], next_cursor: 'page-1' }, ['page-1']],
+    ['cursor naming an earlier page again', { sessions: [], next_cursor: 'page-2' }, ['page-1', 'page-2', 'page-3']],
+    ['cursor past the page limit', { sessions: [], next_cursor: 'page-16' }, fifteenth],
+  ];
+  it.each(refuses)('refuses a %s', (_name, payload, followed) => {
+    expect(() => noticePlaceSessionPage(payload, followed)).toThrow('rust_session_registry_unknown');
+  });
+});
+
+describe('NoticePlace runtime bounded session registry pages', () => {
+  const older = { ...row, session_ref: 'session:older', address: { native_session_id: 'ses_older' }, native: { ...row.native, id: 'ses_older' } };
+  const admitted = { ...row, session_ref: 'session:50ea2cfa92ffb88f1560d20a1683f539', address: { native_session_id: 'ses_d7e975706ffetqpb6G4f6umJiO' }, native: { ...row.native, id: 'ses_d7e975706ffetqpb6G4f6umJiO' } };
+  const history = { session_ref: admitted.session_ref, page: { messages: [
+    { id: 'msg_receipt', role: 'user', turnId: 'turn-exact', text: 'incident' },
+    { id: 'msg_answer', role: 'assistant', parent_id: 'msg_receipt', turnId: 'turn-exact', created: 1, completed: 2, partial: false, phase: 'stop', text: 'done' },
+  ], complete: true, next_cursor: null } };
+  /** Pages keyed by their cursor ('' = first page). Only the two read tools exist; any other call fails the test. */
+  const registry = (pages: Record<string, { sessions?: unknown[]; next_cursor?: unknown }>) => {
+    const calls: Array<{ tool: string; args: Record<string, unknown>; key?: string }> = [];
+    return { calls, port: { async call(tool: string, args: Record<string, unknown>, key?: string) {
+      calls.push({ tool, args, ...(key ? { key } : {}) });
+      if (tool === 'session_list') return pages[String(args.cursor ?? '')];
+      if (tool === 'session_messages') return history;
+      throw new Error(`unexpected tool ${tool}`);
+    } } };
+  };
+  /** One row per page; every page but the last names the next, the last names `tail`. */
+  const chain = (pages: number, tail: string | null) => Object.fromEntries(Array.from({ length: pages }, (_, index) => [
+    index ? `page-${index}` : '', { sessions: [older], next_cursor: index === pages - 1 ? tail : `page-${index + 1}` },
+  ]));
+  const listing = (pages: number) => Array.from({ length: pages }, (_, index) => ({ tool: 'session_list', args: { instance_ref: 'opencode-noticeplace-local', ...(index ? { cursor: `page-${index}` } : {}) } }));
+  /** Listings apart from every other call: the snapshot starts its read-only history read in parallel with its listing. */
+  const split = (calls: Array<{ tool: string; args: Record<string, unknown>; key?: string }>) => [calls.filter(call => call.tool === 'session_list'), calls.filter(call => call.tool !== 'session_list')];
+  const readOnlyHistory = [{ tool: 'session_messages', args: { session_ref: admitted.session_ref, cursor: 'message-read-only-v1' } }];
+
+  it('reads page two, so the admitted session keeps its exact scoped identity and terminal read-only proof', async () => {
+    const { calls, port } = registry({ '': { sessions: [older], next_cursor: 'page-1' }, 'page-1': { sessions: [admitted], next_cursor: null } });
+    const rust = createNoticePlaceRustAutopilotPort(port, 'opencode-noticeplace-local', 'queue');
+    const identity = createNoticePlaceSessionIdentity(rust.listSessions, row.native.cwd);
+    expect((await rust.listSessions()).map(session => session.session_ref)).toEqual([older.session_ref, admitted.session_ref]);
+    expect(await identity.toNativeId(admitted.session_ref)).toBe('ses_d7e975706ffetqpb6G4f6umJiO');
+    expect(await identity.toCoreRef('ses_d7e975706ffetqpb6G4f6umJiO')).toBe(admitted.session_ref);
+    expect(await identity.toNativeId('session:not-admitted')).toBeNull();
+    const snapshot = await rust.snapshot(admitted.session_ref, true);
+    expect(snapshot).toMatchObject({ sessionRef: admitted.session_ref, nativeSessionId: 'ses_d7e975706ffetqpb6G4f6umJiO', cwd: row.native.cwd, complete: true });
+    expect(classifyNoticePlaceExecution(snapshot, 'msg_receipt')).toMatchObject({ execution_state: 'succeeded', result: { text: 'done' }, execution_evidence: { user_message_id: 'msg_receipt', assistant_message_id: 'msg_answer' } });
+    // Read-only: five complete listings plus one read-only history, nothing else and no operation key.
+    expect(split(calls)).toEqual([[...Array(5).fill(listing(2)).flat()], readOnlyHistory]);
+  });
+
+  it.each([
+    ['malformed later page', { '': { sessions: [older], next_cursor: 'page-1' }, 'page-1': { next_cursor: null } }],
+    ['cursor that is not a string', { '': { sessions: [older], next_cursor: 12 } }],
+    ['blank cursor', { '': { sessions: [older], next_cursor: ' ' } }],
+    ['self cursor cycle', chain(2, 'page-1')],
+    ['cursor cycle', chain(3, 'page-1')],
+    ['cursor beyond the page limit', chain(16, 'page-16')],
+  ])('fails closed on a %s instead of proving absence or identity', async (_name, pages) => {
+    const { calls, port } = registry(pages);
+    const rust = createNoticePlaceRustAutopilotPort(port, 'opencode-noticeplace-local', 'queue');
+    await expect(rust.listSessions()).rejects.toThrow('rust_session_registry_unknown');
+    // The GET route turns this refusal into UNKNOWN without a session block.
+    await expect(createNoticePlaceSessionIdentity(rust.listSessions, row.native.cwd).toNativeId(admitted.session_ref)).rejects.toThrow('rust_session_registry_unknown');
+    await expect(rust.snapshot(admitted.session_ref, true)).rejects.toThrow('rust_session_registry_unknown');
+    // Each of the three listings stops at the bad page or the limit; the only other call is the read-only history.
+    expect(split(calls)).toEqual([[...Array(3).fill(listing(Math.min(16, Object.keys(pages).length))).flat()], readOnlyHistory]);
+  });
+
+  it('accepts a listing that ends on the last allowed page', async () => {
+    const { calls, port } = registry(chain(16, null));
+    expect(await createNoticePlaceRustAutopilotPort(port, 'opencode-noticeplace-local', 'queue').listSessions()).toHaveLength(16);
+    expect(calls).toEqual(listing(16));
+  });
+
+  it('keeps a reference repeated across pages unknown instead of picking one', async () => {
+    const { port } = registry({ '': { sessions: [older, admitted], next_cursor: 'page-1' }, 'page-1': { sessions: [admitted], next_cursor: null } });
+    const rust = createNoticePlaceRustAutopilotPort(port, 'opencode-noticeplace-local', 'queue');
+    expect(await createNoticePlaceSessionIdentity(rust.listSessions, row.native.cwd).toNativeId(admitted.session_ref)).toBeNull();
+    await expect(rust.snapshot(admitted.session_ref, true)).rejects.toThrow('exact_rust_session_unavailable');
   });
 });
 

@@ -118,13 +118,29 @@ export function createNoticePlaceCompletionRegistrar(source:NoticePlaceCompletio
   };
 }
 
+const SESSION_REGISTRY_PAGE_LIMIT=16;
+/** Pure page decision: accept the rows and name the next cursor, or refuse when a complete listing cannot be proven. */
+export function noticePlaceSessionPage(payload:unknown,followed:ReadonlyArray<string>){
+  const page=object(payload),rows=page.sessions,next=page.next_cursor;
+  if(!Array.isArray(rows))throw new Error('rust_session_registry_unknown');
+  if(next==null)return {rows,cursor:undefined};
+  // A cursor on the last allowed page leaves the listing incomplete.
+  if(followed.length>=SESSION_REGISTRY_PAGE_LIMIT-1||typeof next!=='string'||!next.trim()||followed.includes(next))throw new Error('rust_session_registry_unknown');
+  return {rows,cursor:next};
+}
+
 export function createNoticePlaceRustAutopilotPort(port:{call(tool:string,args:Record<string,unknown>,operationKey?:string):Promise<unknown>},instanceRef:string,deliveryMode:'start'|'queue'){
   if(deliveryMode!=='start'&&deliveryMode!=='queue')throw new Error('noticeplace_delivery_mode_required');
   const value=(value:unknown):Record<string,unknown>=>object(value);
   const listSessions=async()=>{
-    const payload=value(await port.call('session_list',{instance_ref:instanceRef}));
-    if(!Array.isArray(payload.sessions))throw new Error('rust_session_registry_unknown');
-    return payload.sessions as Array<{session_ref:string;address:{native_session_id:string};native:{harness:string;cwd:string}|null;human_stop?:{held?:unknown}}>;
+    const rows:unknown[]=[],followed:string[]=[];
+    let cursor:string|undefined;
+    for(;;){
+      const page=noticePlaceSessionPage(await port.call('session_list',{instance_ref:instanceRef,...(cursor?{cursor}:{})}),followed);
+      rows.push(...page.rows);
+      if(!page.cursor)return rows as Array<{session_ref:string;address:{native_session_id:string};native:{harness:string;cwd:string}|null;human_stop?:{held?:unknown}}>;
+      cursor=page.cursor;followed.push(cursor);
+    }
   };
   const snapshot=async(sessionRef:string,readOnly=false)=>{
     const [rows,messageValue]=await Promise.all([listSessions(),port.call('session_messages',{session_ref:sessionRef,...(readOnly?{cursor:'message-read-only-v1'}:{})})]);
