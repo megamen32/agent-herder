@@ -1,4 +1,5 @@
 //! Ordinary user and secret requests. Native permission decisions use their own dispatcher.
+pub mod escalation;
 mod resolution;
 mod store;
 pub use resolution::{
@@ -35,13 +36,22 @@ pub fn binding_question(candidate: &Value, input: &str) -> Option<Question> {
     })
 }
 
-/// After a fresh send herder asks the owner only about a candidate it could not
-/// bind. A bound chat needs nothing, and an unreadable page that receipt recovery
-/// can still bind is left to it instead of a question that stops the session.
+/// An unverified destination needs permission when there is no candidate or
+/// the transport cannot recover a receipt. Never grant access by guessing.
 pub fn binding_needs_owner(candidate: &Value) -> bool {
-    candidate["bound"] != true
-        && candidate["recovery"] != true
-        && candidate["digest"].as_str().is_some()
+    use escalation::{Decision, Risk, policy};
+    if candidate["bound"] == true
+        || candidate["recovery"] == true
+        || !candidate["digest"].is_string()
+    {
+        return false;
+    }
+    let risk = if candidate["extension"] == true || !candidate["route"].is_string() {
+        Risk::Permission
+    } else {
+        Risk::Routine
+    };
+    policy(risk) == Decision::Ask
 }
 
 #[test]
@@ -50,11 +60,16 @@ fn a_fresh_send_asks_only_about_an_unbound_visible_candidate() {
     assert!(!binding_needs_owner(
         &json!({"bound":true,"route":"r","message":"m"})
     ));
-    assert!(!binding_needs_owner(&json!({"digest":"unseen","text":"t","recovery":true})));
+    assert!(!binding_needs_owner(
+        &json!({"digest":"unseen","text":"t","recovery":true})
+    ));
     assert!(binding_needs_owner(&json!({"digest":"unseen","text":"t"})));
     assert!(!binding_needs_owner(&json!({})));
-    assert!(binding_needs_owner(
+    assert!(!binding_needs_owner(
         &json!({"route":"r","text":"t","digest":"abc"})
+    ));
+    assert!(binding_needs_owner(
+        &json!({"route":"r","digest":"abc","extension":true})
     ));
 }
 

@@ -25,15 +25,22 @@ impl BrowserInputInterrupt for Browser {
     fn handoff_observe(&self, address: &SessionAddress) -> Option<Value> {
         self.observes.fetch_add(1, Ordering::SeqCst);
         let (status, handoff) = match *self.page.lock().unwrap() {
-            Page::Pending => ("idle", serde_json::json!({"key":KEY,"text":LABEL,"kind":"continue"})),
+            Page::Pending => (
+                "idle",
+                serde_json::json!({"key":KEY,"text":LABEL,"kind":"continue"}),
+            ),
             Page::Running => ("running", Value::Null),
             Page::Unobserved => return None,
         };
-        Some(serde_json::json!({"id": address.native_session_id, "status": status, "handoff": handoff}))
+        Some(
+            serde_json::json!({"id": address.native_session_id, "status": status, "handoff": handoff}),
+        )
     }
     fn handoff_click(&self, address: &SessionAddress, key: &str) -> Option<Value> {
         self.clicks.lock().unwrap().push(key.to_owned());
-        Some(serde_json::json!({"id": address.native_session_id, "key": key, "clicked": true, "confirmed": null}))
+        Some(
+            serde_json::json!({"id": address.native_session_id, "key": key, "clicked": true, "confirmed": null}),
+        )
     }
     fn handoff_click_supported(&self) -> bool {
         self.can_click.load(Ordering::SeqCst)
@@ -170,16 +177,23 @@ impl ApplicationPort for RefuseDeliver {
 }
 
 #[tokio::test]
-async fn handoff_watcher_clicks_once_backs_off_when_the_chat_runs_and_asks_when_it_cannot_click() {
+async fn handoff_watcher_monitors_without_owner_when_it_cannot_click() {
     let f = fixture(true).await;
     // One exact key is clicked once; the next look waits for the click to take effect.
     f.tick().await;
     assert_eq!((f.clicks(), f.questions()), (1, (0, 0)));
     assert_eq!(f.browser.clicks.lock().unwrap().as_slice(), [KEY]);
     let state = f.state();
-    assert_eq!((state["key"].as_str(), state["attempts"].as_u64()), (Some(KEY), Some(1)));
+    assert_eq!(
+        (state["key"].as_str(), state["attempts"].as_u64()),
+        (Some(KEY), Some(1))
+    );
     f.tick().await;
-    assert_eq!(f.clicks(), 1, "before the next look is due nothing is clicked again");
+    assert_eq!(
+        f.clicks(),
+        1,
+        "before the next look is due nothing is clicked again"
+    );
 
     // The click started the next turn: nothing more to click, and the attempts are forgotten.
     f.show(Page::Running);
@@ -187,27 +201,29 @@ async fn handoff_watcher_clicks_once_backs_off_when_the_chat_runs_and_asks_when_
     f.tick().await;
     assert_eq!(f.clicks(), 1);
     let state = f.state();
-    assert_eq!((state["key"].as_str(), state["attempts"].as_u64()), (None, Some(0)));
+    assert_eq!(
+        (state["key"].as_str(), state["attempts"].as_u64()),
+        (None, Some(0))
+    );
 
-    // Without a transport that can click, the human is asked once, not spammed.
+    // Without a transport that can click, keep observing.
     f.show(Page::Pending);
     f.browser.can_click.store(false, Ordering::SeqCst);
     f.due();
     f.tick().await;
-    assert_eq!((f.clicks(), f.questions()), (1, (1, 1)));
+    assert_eq!((f.clicks(), f.questions()), (1, (0, 0)));
     f.due();
     f.tick().await;
-    assert_eq!((f.clicks(), f.questions()), (1, (1, 1)), "the open question already covers the handoff");
+    assert_eq!((f.clicks(), f.questions()), (1, (0, 0)));
 
-    // Once the chat moved on by hand, the question is closed and never blocks the chat again.
     f.show(Page::Running);
     f.due();
     f.tick().await;
-    assert_eq!(f.questions(), (1, 0), "the unanswered question is withdrawn");
+    assert_eq!(f.questions(), (0, 0));
 }
 
 #[tokio::test]
-async fn handoff_watcher_keeps_its_budget_through_a_lost_look_and_asks_once_after_three_clicks() {
+async fn handoff_watcher_keeps_its_budget_without_asking_after_three_clicks() {
     let f = fixture(true).await;
     f.tick().await;
     assert_eq!(f.clicks(), 1);
@@ -216,7 +232,10 @@ async fn handoff_watcher_keeps_its_budget_through_a_lost_look_and_asks_once_afte
     f.due();
     f.tick().await;
     let state = f.state();
-    assert_eq!((state["key"].as_str(), state["attempts"].as_u64()), (Some(KEY), Some(1)));
+    assert_eq!(
+        (state["key"].as_str(), state["attempts"].as_u64()),
+        (Some(KEY), Some(1))
+    );
     f.show(Page::Pending);
     for attempt in 2..=3 {
         f.due();
@@ -226,13 +245,12 @@ async fn handoff_watcher_keeps_its_budget_through_a_lost_look_and_asks_once_afte
     }
     f.due();
     f.tick().await;
-    assert_eq!((f.clicks(), f.questions()), (3, (1, 1)), "never a fourth click");
+    assert_eq!(
+        (f.clicks(), f.questions()),
+        (3, (0, 0)),
+        "never a fourth click"
+    );
     f.due();
     f.tick().await;
-    assert_eq!((f.clicks(), f.questions()), (3, (1, 1)));
-    let question: String = Connection::open(f.owner.store.db.with_extension("human-requests.sqlite"))
-        .unwrap()
-        .query_row("SELECT question FROM requests", [], |r| r.get(0))
-        .unwrap();
-    assert!(question.contains(LABEL) && question.contains("3 раза"), "{question}");
+    assert_eq!((f.clicks(), f.questions()), (3, (0, 0)));
 }

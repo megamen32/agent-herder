@@ -1,22 +1,25 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AutomationLaunchPolicyStore } from '../src/automation-launch-policy.js';
-import { dispatchProjectLaunch, ProjectLaunchAttemptLog } from '../src/automation/project-launch-dispatch.js';
+import { attemptInputId, dispatchProjectLaunch, ProjectLaunchAttemptLog } from '../src/automation/project-launch-dispatch.js';
 import { createNoticePlaceIncidentRouter, createNoticePlaceRustRunner, type NoticePlaceRustToolPort } from '../src/automation/v1-noticeplace-rust.js';
 import { resumeNoticePlaceSession } from '../src/automation/v1-noticeplace-resume.js';
 import { NOTICEPLACE_V1_MODEL } from '../src/automation/v1-noticeplace-launch.js';
 import { createV1NoticePlaceServer } from '../src/v1-noticeplace-server.js';
 import { noticePlaceOwnerNodeStatus, validateNoticePlaceOwnerState } from '../src/automation/v1-noticeplace-owner-state.js';
+import { classifyNoticePlaceExecution, createNoticePlaceRustAutopilotPort } from '../src/automation/v1-noticeplace-runtime.js';
 
 const token = 'test-only-noticeplace-token';
 const coreRef='session:66ecba3bf525a89f494b9f2c7ebc8421';
 const nativeId='ses_e434b3fc0ffeNkQ5AJ1nuWLYgl';
+/** Exact shape of the direct Agent Herder MCP's inline session_create answer (tests/v1-noticeplace-rust.test.ts) as the real MCP port hands it to the runner. */
+const directInlineCreate={create:{effect:'confirmed',session_ref:coreRef},prompt:{native_receipt_id:'native-receipt-direct',outcome:'confirmed'},callback:{state:'unsupported',reason:'no_parent'}};
 let root: string;
 let servers: Server[];
 let wireCalls: Array<{tool:string,args:Record<string,unknown>;key?:string}>;
-let wireMode: 'normal'|'delayed-complete'|'unknown-create'|'partial-create'|'nested-create-prompt-unknown'|'iserror-create-unknown'|'human-stop'|'completed-without-admission' = 'normal';
+let wireMode: 'normal'|'direct-inline'|'delayed-complete'|'unknown-create'|'partial-create'|'nested-create-prompt-unknown'|'iserror-create-unknown'|'human-stop'|'completed-without-admission' = 'normal';
 let taskReads = 0;
 let ownerMode: 'confirmed'|'unknown'|'stopped' = 'confirmed';
 let sessionReadCalls:Array<{sessionRef:string;kind:'progress'|'details'}>;
@@ -25,8 +28,9 @@ let autopilotCalls:string[];
 let resumeTaskReads=0;
 let identityMode:'confirmed'|'null'|'throws'='confirmed';
 let deliveryMode:'start'|'queue'='queue';
+let executionRead: undefined|{read(input:{sessionRef:string;nativeSessionId:string;nativeInputMessageId:string;created:boolean}):Promise<Record<string,unknown>>};
 
-beforeEach(async () => { root = await mkdtemp(join(process.cwd(),'.tmp/noticeplace-v1-')); servers=[]; wireCalls=[]; wireMode='normal'; taskReads=0; ownerMode='confirmed'; sessionReadCalls=[]; resumeMode='confirmed'; autopilotCalls=[]; resumeTaskReads=0; identityMode='confirmed'; deliveryMode='queue'; vi.stubEnv('NOTICEPLACE_HEALTH_LAUNCH_TOKEN',token); });
+beforeEach(async () => { root = await mkdtemp(join(process.cwd(),'.tmp/noticeplace-v1-')); servers=[]; wireCalls=[]; wireMode='normal'; taskReads=0; ownerMode='confirmed'; sessionReadCalls=[]; resumeMode='confirmed'; autopilotCalls=[]; resumeTaskReads=0; identityMode='confirmed'; deliveryMode='queue'; executionRead=undefined; vi.stubEnv('NOTICEPLACE_HEALTH_LAUNCH_TOKEN',token); });
 afterEach(async () => { await Promise.all(servers.map(s=>new Promise<void>(resolve=>s.close(()=>resolve())))); vi.unstubAllEnvs(); await rm(root,{recursive:true,force:true}); });
 
 const policy = {
@@ -41,7 +45,7 @@ function fakeRust(): NoticePlaceRustToolPort & { calls: Array<{tool:string,args:
   const state = { calls: [] as Array<{tool:string,args:Record<string,unknown>;key?:string}> };
   return { ...state, async call(tool,args,key) {
     state.calls.push({tool,args,key}); wireCalls.push({tool,args,key});
-    if (tool==='session_create') return {structuredContent:{task_ref:'task-create-1',status:'working',native_task:true}};
+    if (tool==='session_create') return wireMode==='direct-inline' ? directInlineCreate : {structuredContent:{task_ref:'task-create-1',status:'working',native_task:true}};
     if (tool==='compat_task') {
       taskReads++;
       if (wireMode==='delayed-complete' && taskReads===1) return {structuredContent:{resultType:'complete',taskId:'task-create-1',status:'working'}};
@@ -59,7 +63,7 @@ function fakeRust(): NoticePlaceRustToolPort & { calls: Array<{tool:string,args:
   }};
 }
 
-async function listen(): Promise<{server:Server;url:string}> {
+async function listen(nativeSessionRead?: {read(input:unknown):Promise<{status:number;body:Record<string,unknown>}>}): Promise<{server:Server;url:string}> {
   const rust=fakeRust();
   const policyStore=new AutomationLaunchPolicyStore(join(root,'policy.json'));
   await policyStore.replace(policy);
@@ -71,7 +75,7 @@ async function listen(): Promise<{server:Server;url:string}> {
     return {ok:true,state:{disarmed:ownerMode==='confirmed'?false:true,records:[{scope:'*',forbidden:ownerMode==='stopped'}]},nodes:['server-100','server-44','server-88'].map(hostId=>({hostId,status:'confirmed'}))};
   }};
   const autopilot={async get({sessionId}:{sessionId:string}){autopilotCalls.push(`get:${sessionId}`);return {enabled:false,sessionId};},async arm({sessionId,enabled}:{sessionId:string;enabled:boolean}){autopilotCalls.push(`arm:${sessionId}`);return {enabled,sessionId};}};
-  const server=createV1NoticePlaceServer({policyStore,attempts,runner,ownerState,autopilot,
+  const server=createV1NoticePlaceServer({policyStore,attempts,runner,ownerState,autopilot,...(executionRead?{executionRead}:{}),
     identity:{async toCoreRef(id){return id===nativeId||id===coreRef?coreRef:null;},async toNativeId(ref){if(identityMode==='throws')throw new Error('identity lookup unavailable');return identityMode==='null'?null:ref===coreRef?nativeId:null;}},
     resume:{deliveryMode,async call(tool,args,key){wireCalls.push({tool,args,key});
       if(tool==='deliver_message'&&resumeMode==='immediate-human-stop')return {isError:true,structuredContent:{code:'human_stop_active',effect:'none'}};
@@ -87,7 +91,8 @@ async function listen(): Promise<{server:Server;url:string}> {
       }
       throw new Error(`unexpected resume tool ${tool}`);
     }},
-    sessionRead:{async read(sessionRef,kind){sessionReadCalls.push({sessionRef,kind});return kind==='progress'?{session:{id:sessionRef},progress:{items:['legacy-progress-shape']}}:{session:{id:sessionRef},details:{messages:['legacy-details-shape']}};}}});
+    sessionRead:{async read(sessionRef,kind){sessionReadCalls.push({sessionRef,kind});return kind==='progress'?{session:{id:sessionRef},progress:{items:['legacy-progress-shape']}}:{session:{id:sessionRef},details:{messages:['legacy-details-shape']}};}},
+    ...(nativeSessionRead?{nativeSessionRead:nativeSessionRead as never}:{})});
   servers.push(server);
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
   const address=server.address(); if(!address||typeof address==='string')throw new Error('missing local test address');
@@ -95,6 +100,15 @@ async function listen(): Promise<{server:Server;url:string}> {
 }
 
 describe('V1 NoticePlace HTTP → Rust MCP consumer',()=>{
+  it('durably preserves the native input receipts for create and resumed delivery',async()=>{
+    const {url}=await listen();
+    const post=(operation_id:string)=>fetch(`${url}/api/automation/project-launch`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify({...input,operation_id})});
+    await post('receipt-create');
+    await post('receipt-resume');
+    const log=new ProjectLaunchAttemptLog(join(root,'attempts.json'));
+    expect(await log.attempts('/workspace/infra','receipt-create',true)).toEqual(expect.arrayContaining([expect.objectContaining({result:expect.objectContaining({nativeInputMessageId:'native-receipt-1'})})]));
+    expect(await log.attempts('/workspace/infra','receipt-resume',true)).toEqual(expect.arrayContaining([expect.objectContaining({result:expect.objectContaining({nativeInputMessageId:'native-receipt-2'})})]));
+  });
   it('can disarm only the addressed test session after repair',async()=>{
     const {url}=await listen();
     const response=await fetch(`${url}/api/autopilot/sessions/opencode/${nativeId}`,{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({enabled:false,cwd:'/workspace/infra'})});
@@ -300,6 +314,18 @@ describe('V1 NoticePlace HTTP → Rust MCP consumer',()=>{
     expect(wrongModel.status).toBe(400);
   });
 
+  it('maps the direct server’s inline session_create answer to the durable session on the launch POST',async()=>{
+    wireMode='direct-inline';
+    const {url}=await listen();
+    const response=await fetch(`${url}/api/automation/project-launch`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify(input)});
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({outcome:'accepted',sessionId:nativeId,session_id:nativeId,core_session_ref:coreRef});
+    const log=new ProjectLaunchAttemptLog(join(root,'attempts.json'));
+    expect(await log.attempts('/workspace/infra',input.operation_id,true)).toEqual(expect.arrayContaining([expect.objectContaining({outcome:'accepted',delivery:'accepted',result:expect.objectContaining({ok:true,created:true,sessionId:coreRef,nativeInputMessageId:'native-receipt-direct',delivery:'accepted'})})]));
+    expect(wireCalls.filter(call=>call.tool==='session_create')).toHaveLength(1);
+    expect(wireCalls.filter(call=>call.tool==='compat_task')).toHaveLength(0);
+  });
+
   it('keeps Rust UNKNOWN terminal across a facade restart',async()=>{
     wireMode='unknown-create';
     const first=await listen();
@@ -343,5 +369,238 @@ describe('V1 NoticePlace HTTP → Rust MCP consumer',()=>{
     const result=await (await fetch(`${url}/api/automation/project-launch`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify(input)})).json();
     expect(result).toMatchObject({outcome:'human_hold',sessionId:nativeId,session_id:nativeId,core_session_ref:coreRef});
     expect(wireCalls.filter(call=>call.tool==='session_create')).toHaveLength(1);
+  });
+});
+
+describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project-launch)',()=>{
+  const lookupKey='/workspace/infra';
+  const get=(url:string,project='infra-service',operationId=input.operation_id)=>fetch(`${url}/api/automation/project-launch?project=${encodeURIComponent(project)}&operation_id=${encodeURIComponent(operationId)}`,{headers:{authorization:`Bearer ${token}`}});
+  /** Seed the durable attempt log exactly as dispatchProjectLaunch records attempts. */
+  async function seed(mode:'in_flight'|'accepted'|'accepted-receipt'|'resumed'|'unknown'|'succeeded'|'failed'|'rejected',operationId=input.operation_id):Promise<void>{
+    const log=new ProjectLaunchAttemptLog(join(root,'attempts.json'));
+    const inputId=attemptInputId(operationId,'opencode');
+    const reserved=await log.reserve(lookupKey,operationId,{harness:'opencode',inputId,reason:'lookup seed'});
+    if(mode==='in_flight')return;
+    const atCompleted=new Date().toISOString();
+    const base={harness:'opencode' as const,outcome:'accepted' as const,reason:'lookup seed completed',at:reserved.record.at,atCompleted,inputId,mode:'queue' as const,model:NOTICEPLACE_V1_MODEL};
+    const receipt=(delivery:string,extra:Record<string,unknown>):Record<string,unknown>=>({ok:extra.ok??true,created:true,harness:'opencode',name:'noticeplace-incident',cwd:'/workspace/infra',sessionId:coreRef,inputId,delivery,...extra});
+    const complete=(attempt:Record<string,unknown>)=>log.complete(lookupKey,operationId,inputId,attempt as never);
+    if(mode==='accepted')await complete({...base,sessionId:coreRef,created:true,delivery:'accepted',result:receipt('accepted',{})});
+    if(mode==='accepted-receipt')await complete({...base,sessionId:coreRef,created:true,delivery:'accepted',result:receipt('accepted',{nativeInputMessageId:'native-receipt-1'})});
+    if(mode==='resumed')await complete({...base,sessionId:coreRef,created:false,delivery:'accepted',result:receipt('accepted',{created:false,nativeInputMessageId:'native-receipt-1'})});
+    if(mode==='unknown')await complete({...base,outcome:'admission_unknown',sessionId:coreRef,delivery:'admission_unknown',error:'receipt remains unknown',result:receipt('admission_unknown',{ok:false,admissionUnknown:true,pending:true,nonRetryable:true,error:'receipt remains unknown'})});
+    if(mode==='succeeded')await complete({...base,sessionId:coreRef,delivery:'completed',result:receipt('completed',{turnId:'turn-1',native_receipt_id:'exec-receipt-1'})});
+    if(mode==='failed')await complete({...base,sessionId:coreRef,delivery:'accepted_failed',error:'native turn failed after admission',result:receipt('accepted_failed',{ok:false,error:'native turn failed after admission'})});
+    if(mode==='rejected')await complete({...base,outcome:'pre_admission_rejected',delivery:'not_attempted',error:'quota exhausted before admission',result:{ok:false,created:false,harness:'opencode',name:'noticeplace-incident',cwd:'/workspace/infra',inputId,delivery:'not_attempted',failureCode:'quota_exhausted',nonRetryable:true,error:'quota exhausted before admission'}});
+  }
+
+  it('correlates the only prompt across its tool-call loop and keeps multi-input and compacted histories unknown through GET and restart',async()=>{
+    const user={id:'native-receipt-1',role:'user',text:'synthetic input',created:1};
+    const assistant=(id:string,phase:string)=>({id,role:'assistant',text:'synthetic reply',created:2,completed:3,partial:false,phase});
+    let messages:unknown[]=[user,assistant('assistant-tool','tool-calls'),assistant('assistant-stop','stop')];
+    const reads:string[]=[];
+    const port=createNoticePlaceRustAutopilotPort({async call(tool,args){
+      reads.push(tool);
+      if(tool==='session_list')return {sessions:[{session_ref:coreRef,address:{native_session_id:nativeId},native:{harness:'opencode',cwd:lookupKey,status:'idle'},human_stop:{held:false}}],next_cursor:null};
+      if(tool==='session_messages'){
+        expect(args).toEqual({session_ref:coreRef,cursor:'message-read-only-v1'});
+        return {session_ref:coreRef,page:{messages,complete:true,next_cursor:null}};
+      }
+      throw new Error(`unexpected synthetic read ${tool}`);
+    }},'opencode-instance-test','queue');
+    executionRead={async read(input){
+      const snapshot=await port.snapshot(input.sessionRef,true);
+      if(snapshot.nativeSessionId!==input.nativeSessionId||snapshot.cwd!==lookupKey)throw new Error('fixture binding mismatch');
+      return classifyNoticePlaceExecution(snapshot,input.nativeInputMessageId,input.created);
+    }};
+    await seed('accepted-receipt');
+    const original=await readFile(join(root,'attempts.json'),'utf8');
+    const first=await listen();
+    const assertExecution=async(url:string,state:'succeeded'|'unknown')=>{
+      const response=await get(url);
+      expect(response.status).toBe(200);
+      const body=await response.json();
+      expect(body).toMatchObject({admission_state:'admitted',execution_state:state,execution_evidence:{source:'rust-session-messages',revision:expect.any(String)},...(state==='succeeded'?{result:{text:'synthetic reply'},execution_evidence:{user_message_id:'native-receipt-1',assistant_message_id:'assistant-stop'}}:{})});
+      if(state==='unknown')expect(body).not.toHaveProperty('result');
+    };
+    await assertExecution(first.url,'succeeded');
+    messages=[{id:'other-user',role:'user',text:'other input',created:1},{id:'another-user',role:'user',text:'another input',created:2},assistant('misleading-stop','stop')];
+    await assertExecution(first.url,'unknown');
+    await new Promise<void>(resolve=>first.server.close(()=>resolve()));
+    messages=[assistant('compacted-stop','stop')]; // Simulates missing input after compaction, not native compaction itself.
+    const restarted=await listen();
+    await assertExecution(restarted.url,'unknown');
+    expect(await readFile(join(root,'attempts.json'),'utf8')).toBe(original);
+    expect(reads).toEqual(['session_list','session_messages','session_list','session_messages','session_list','session_messages']);
+    expect(wireCalls).toEqual([]);
+  });
+
+  it('reads only the exact persisted operation receipt after restart, without touching admission',async()=>{
+    const read=vi.fn(async()=>({execution_state:'succeeded',result:{text:'done'},execution_evidence:{user_message_id:'native-receipt-1',assistant_message_id:'a1',revision:'r1',source:'rust-session-messages'}}));
+    executionRead={read};
+    const first=await listen();
+    await fetch(`${first.url}/api/automation/project-launch`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify(input)});
+    const before=await readFile(join(root,'attempts.json'),'utf8');
+    const restarted=await listen();
+    expect(await (await get(restarted.url)).json()).toMatchObject({schema_version:1,execution_state:'succeeded',result:{text:'done'}});
+    expect(read).toHaveBeenCalledWith({sessionRef:coreRef,nativeSessionId:nativeId,nativeInputMessageId:'native-receipt-1',created:true});
+    expect(await readFile(join(root,'attempts.json'),'utf8')).toBe(before);
+    await get(restarted.url,'infra-service','missing');
+    await get(restarted.url,'/workspace/other-project',input.operation_id);
+    await fetch(`${restarted.url}/api/automation/project-launch?project=infra-service&operation_id=${input.operation_id}`,{headers:{authorization:'Bearer invalid'}});
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('threads the durable created flag fail-closed so a resumed session cannot correlate by cardinality',async()=>{
+    const read=vi.fn(async(_input:{sessionRef:string;nativeSessionId:string;nativeInputMessageId:string;created:boolean})=>({execution_state:'unknown'})); executionRead={read};
+    const {url}=await listen();
+    await seed('resumed');
+    expect(await (await get(url)).json()).toMatchObject({execution_state:'unknown'});
+    expect(read).toHaveBeenCalledWith({sessionRef:coreRef,nativeSessionId:nativeId,nativeInputMessageId:'native-receipt-1',created:false});
+  });
+
+  it('passes each operation’s own receipt when they share one session',async()=>{
+    const read=vi.fn(async(_input:{sessionRef:string;nativeSessionId:string;nativeInputMessageId:string})=>({execution_state:'unknown'})); executionRead={read};
+    const {url}=await listen();
+    const post=(operation_id:string)=>fetch(`${url}/api/automation/project-launch`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify({...input,operation_id})});
+    await post('first-operation'); await post('second-operation');
+    await get(url,'infra-service','first-operation'); await get(url,'infra-service','second-operation');
+    expect(read.mock.calls.map(([value])=>value.nativeInputMessageId)).toEqual(['native-receipt-1','native-receipt-2']);
+  });
+
+  it('does not call the execution reader without a durable native receipt',async()=>{
+    const read=vi.fn(async()=>({execution_state:'succeeded'})); executionRead={read};
+    const {url}=await listen(); await seed('accepted');
+    expect(await (await get(url)).json()).toMatchObject({execution_state:'unknown'});
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('returns unknown when the execution snapshot fails',async()=>{
+    executionRead={read:async()=>{throw new Error('private provider details');}};
+    const {url}=await listen();
+    await fetch(`${url}/api/automation/project-launch`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify(input)});
+    const body=await (await get(url)).json();
+    expect(body).toMatchObject({execution_state:'unknown'});
+    expect(JSON.stringify(body)).not.toContain('private provider details');
+  });
+
+  it('requires the same Notice Place bearer and an exact project/operation query',async()=>{
+    const {url}=await listen();
+    const anonymous=await fetch(`${url}/api/automation/project-launch?project=infra-service&operation_id=${input.operation_id}`);
+    expect(anonymous.status).toBe(403);
+    const wrong=await fetch(`${url}/api/automation/project-launch?project=infra-service&operation_id=${input.operation_id}`,{headers:{authorization:'Bearer invalid'}});
+    expect(wrong.status).toBe(403);
+    const missingOperation=await fetch(`${url}/api/automation/project-launch?project=infra-service`,{headers:{authorization:`Bearer ${token}`}});
+    expect(missingOperation.status).toBe(400);
+    const missingProject=await fetch(`${url}/api/automation/project-launch?operation_id=${input.operation_id}`,{headers:{authorization:`Bearer ${token}`}});
+    expect(missingProject.status).toBe(400);
+    const duplicate=await fetch(`${url}/api/automation/project-launch?project=other&project=infra-service&operation_id=${input.operation_id}`,{headers:{authorization:`Bearer ${token}`}});
+    expect(duplicate.status).toBe(400);
+    expect(wireCalls).toHaveLength(0);
+  });
+
+  it('rejects malformed or misbound durable attempts before exposing evidence',async()=>{
+    const {url}=await listen();
+    for(const rows of [[],[{}],[{harness:'opencode',outcome:'accepted',reason:'seed',at:new Date().toISOString(),inputId:attemptInputId('other','opencode'),sessionId:'private'}]]){
+      await writeFile(join(root,'attempts.json'),JSON.stringify({version:1,projects:{[lookupKey]:{[input.operation_id]:rows}}}));
+      expect((await get(url)).status).toBe(503);
+    }
+  });
+
+  it('does not report absence when the durable log format is unrecognized',async()=>{
+    const {url}=await listen();
+    await writeFile(join(root,'attempts.json'),JSON.stringify({version:2,projects:{}}));
+    expect((await get(url)).status).toBe(503);
+  });
+
+  it('returns 404 only for the authoritative absence of this exact key and operation',async()=>{
+    const {url}=await listen();
+    const absent=await get(url,'infra-service','op-never-recorded');
+    expect(absent.status).toBe(404);
+    expect(await absent.json()).toMatchObject({schema_version:1});
+    await seed('accepted');
+    const otherOperation=await get(url,'infra-service','op-other-recorded');
+    expect(otherOperation.status).toBe(404);
+    expect(wireCalls).toHaveLength(0);
+  });
+
+  it('resolves aliases through the same canonical key and never discloses another key',async()=>{
+    const {url}=await listen();
+    await seed('accepted');
+    for(const project of ['infra-service','/workspace/infra']){
+      const response=await get(url,project);
+      expect(response.status,project).toBe(200);
+      expect((await response.json()).canonical_project_key).toBe('/workspace/infra');
+    }
+    // A contained folder keeps its own durable key, and a foreign project has none:
+    // neither may disclose the record of '/workspace/infra'.
+    for(const project of ['/workspace/infra/sub','/workspace/other-project']){
+      const foreign=await get(url,project);
+      expect(foreign.status,project).toBe(404);
+      expect(await foreign.json()).toMatchObject({schema_version:1});
+    }
+  });
+
+  it('maps a durable in_flight reservation to admitting and the accepted receipt to admitted',async()=>{
+    const {url}=await listen();
+    await seed('in_flight');
+    const inflight=await (await get(url)).json();
+    expect(inflight).toMatchObject({schema_version:1,canonical_project_key:'/workspace/infra',operation_id:input.operation_id,admission_state:'admitting',execution_state:'unknown',source:'durable-attempt-log'});
+    expect(inflight.session).toBeUndefined();
+    expect(inflight.result).toBeUndefined();
+    await seed('accepted');
+    const admitted=await (await get(url)).json();
+    expect(admitted).toMatchObject({admission_state:'admitted',execution_state:'unknown',session:{harness:'opencode',id:nativeId,core_session_ref:coreRef}});
+    expect(admitted.result).toBeUndefined();
+  });
+
+  it('omits session identity when the native id cannot be proven',async()=>{
+    identityMode='null';
+    const {url}=await listen();
+    await seed('accepted');
+    const body=await (await get(url)).json();
+    expect(body).toMatchObject({admission_state:'admitted',execution_state:'unknown',core_session_ref:coreRef});
+    expect(body.session).toBeUndefined();
+  });
+
+  it('reports unknown admission as unknown execution that never authorizes resend',async()=>{
+    const {url}=await listen();
+    await seed('unknown','op-unknown-admission');
+    const body=await (await get(url,'infra-service','op-unknown-admission')).json();
+    expect(body).toMatchObject({admission_state:'unknown',execution_state:'unknown'});
+    expect(body.result).toBeUndefined();
+  });
+
+  it('maps a definite pre-admission rejection to not_started with no execution',async()=>{
+    const {url}=await listen();
+    await seed('rejected','op-rejected-admission');
+    const body=await (await get(url,'infra-service','op-rejected-admission')).json();
+    expect(body).toMatchObject({admission_state:'not_started',execution_state:'unknown'});
+    expect(body.session).toBeUndefined();
+    expect(body.result).toBeUndefined();
+  });
+
+  it('does not mistake delivery receipts for authoritative execution outcomes',async()=>{
+    const {url}=await listen();
+    await seed('succeeded');
+    const succeeded=await (await get(url)).json();
+    expect(succeeded).toMatchObject({admission_state:'admitted',execution_state:'unknown'});
+    expect(succeeded.result).toBeUndefined();
+    await seed('failed','op-failed-execution');
+    const failed=await (await get(url,'infra-service','op-failed-execution')).json();
+    expect(failed).toMatchObject({admission_state:'admitted',execution_state:'unknown'});
+    expect(failed.error).toBeUndefined();
+    expect(failed.result).toBeUndefined();
+  });
+
+  it('never infers success from idle or live native session state',async()=>{
+    const nativeReads:Array<unknown>=[];
+    const {url}=await listen({async read(input){nativeReads.push(input);return {status:200,body:{session:{id:coreRef,harness:'opencode',status:'idle'},details:{messages:[]}}};}});
+    await seed('accepted');
+    const body=await (await get(url)).json();
+    expect(body).toMatchObject({admission_state:'admitted',execution_state:'unknown'});
+    expect(body.result).toBeUndefined();
+    expect(body.error).toBeUndefined();
+    expect(nativeReads).toHaveLength(0);
   });
 });

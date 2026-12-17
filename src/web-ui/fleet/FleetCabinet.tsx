@@ -30,16 +30,15 @@ export function FleetCabinet({creationMode=false,defaultHostId,onSelectedHostCha
  const partial=sessionSnapshot?.hostId===hostId&&(!sessionSnapshot.complete||sessionSnapshot.stale);
  const [loaded,setLoaded]=useState(false),[loading,setLoading]=useState(true),[error,setError]=useState(''),[hostsPollError,setHostsPollError]=useState(''),[hostsAuthRequired,setHostsAuthRequired]=useState(false),[hostsComplete,setHostsComplete]=useState<boolean|undefined>(undefined),[refresh,setRefresh]=useState(0);
  const [harness,setHarness]=useState<FleetHarness>('codex'),[name,setName]=useState(''),[cwd,setCwd]=useState(''),[model,setModel]=useState('');
+ const [action,setAction]=useState<'history'|'create'>('history');
+ const requestedFocus=useRef<'history'|'create'|null>(null);
  const [serviceTier,setServiceTier]=useState<'normal'|'fast'>('normal');
  const [clock,setClock]=useState(Date.now());
  const [sending,setSending]=useState(false),[receipt,setReceipt]=useState<FleetCreateReceipt|null>(null);
  const [directRead,setDirectRead]=useState(false),[view,setView]=useState<{address:MeshAddress;title:string;cwd?:string;model?:string;historyUnavailable?:boolean;messages:{text?:string;role?:string;kind?:string}[]}|null>(null),[reading,setReading]=useState(false);
  const viewRequest=useRef<AbortController|null>(null);
  const viewElement=useRef<HTMLElement|null>(null);
- const sessionsElement=useRef<HTMLElement|null>(null),formElement=useRef<HTMLFormElement|null>(null),nameElement=useRef<HTMLInputElement|null>(null);
- const jumpTo=(section:HTMLElement|null,focusTarget:HTMLElement|null=section)=>{
-  section?.scrollIntoView({block:'start'});focusTarget?.focus({preventScroll:true});
- };
+ const sessionsElement=useRef<HTMLElement|null>(null),nameElement=useRef<HTMLInputElement|null>(null);
  useEffect(()=>{if(view){viewElement.current?.scrollIntoView({block:'nearest'});viewElement.current?.focus({preventScroll:true});}},[view]);
  useEffect(()=>{setServiceTier('normal');},[harness,creationMode]);
  const inspect=async(address:MeshAddress)=>{
@@ -88,7 +87,26 @@ export function FleetCabinet({creationMode=false,defaultHostId,onSelectedHostCha
  const selected=visibleHosts.find(h=>h.hostId===hostId);
  const allowed=selected?.createHarnesses??[];
  useEffect(()=>{if(selected?.state!=='ready'||selected.expiresAt===null)return;const timer=window.setTimeout(()=>setClock(Date.now()),Math.max(0,selected.expiresAt-Date.now()));return()=>window.clearTimeout(timer);},[selected?.hostId,selected?.state,selected?.expiresAt]);
- const canCreate=loaded&&!loading&&!hostsAuthRequired&&selected?.state==='ready'&&selected.expiresAt!==null&&selected.expiresAt>clock&&allowed.includes(harness);
+ const createAvailable=loaded&&!loading&&!hostsAuthRequired&&selected?.state==='ready'&&selected.expiresAt!==null&&selected.expiresAt>clock&&allowed.length>0;
+ const canCreate=createAvailable&&allowed.includes(harness);
+ const historyVisible=loaded&&!creationMode&&action==='history';
+ const createVisible=createAvailable&&(creationMode||action==='create');
+ const focusView=(next:'history'|'create')=>{
+  if(next===action){
+   (next==='history'?sessionsElement.current:nameElement.current)?.focus();
+   return;
+  }
+  requestedFocus.current=next;
+  setAction(next);
+ };
+ useEffect(()=>{
+  const target=requestedFocus.current==='history'&&historyVisible?sessionsElement.current:requestedFocus.current==='create'&&createVisible?nameElement.current:null;
+  if(target){requestedFocus.current=null;target.focus();}
+ },[historyVisible,createVisible]);
+ const pickHost=(id:string)=>{
+  requestedFocus.current=null;setAction('history');setHostId(id);onSelectedHostChange?.(id);
+  if(receipt?.state!=='unknown')setReceipt(null);
+ };
  useEffect(()=>{if(!allowed.includes(harness)&&allowed.length)setHarness(allowed[0]!);},[selected]);
  const submit=async(event:FormEvent)=>{
   event.preventDefault();if(ownMutation.current||receipt?.state==='unknown'||!canCreate)return;
@@ -101,27 +119,36 @@ export function FleetCabinet({creationMode=false,defaultHostId,onSelectedHostCha
   finally{ownMutation.current=false;setSending(false);}
  };
  return <section className={`fleet-cabinet${creationMode?' fleet-cabinet-creating':''}`} aria-label="Машины и сессии">
-  <header><div><h2>{creationMode?'Новая сессия':'Машины'}</h2><p>{creationMode?'Проверьте выбранную машину и заполните параметры нового чата.':'Выберите, где смотреть историю и создавать сессии.'}</p></div><div className="fleet-header-actions">{!creationMode&&<nav className="fleet-quick-nav" aria-label="Переходы по кабинету"><button type="button" disabled={noHostSnapshot} onClick={()=>jumpTo(sessionsElement.current)}>К сессиям</button><button type="button" disabled={noHostSnapshot} onClick={()=>jumpTo(formElement.current,sending?formElement.current:nameElement.current)}>Новая сессия</button></nav>}<button type="button" className="quiet-button" disabled={loading} onClick={()=>setRefresh(r=>r+1)}>{loading?'Проверяю…':authMissingWithoutSnapshot?'Повторить проверку доступа':noHostSnapshot?'Повторить чтение':'Проверить связь'}</button></div></header>
+  <header><div><h2>{creationMode?'Новая сессия':'Машины'}</h2><p>{creationMode?'Проверьте выбранную машину и заполните параметры нового чата.':'Проверьте связь и выберите машину.'}</p></div><div className="fleet-header-actions"><button type="button" className="quiet-button" disabled={loading} onClick={()=>setRefresh(r=>r+1)}>{loading?'Проверяю…':authMissingWithoutSnapshot?'Повторить проверку доступа':noHostSnapshot?'Повторить чтение':'Проверить связь'}</button></div></header>
   {loading&&<div className="fleet-cabinet-loading" role="status" aria-live="polite"><div className="session-loading-orbit"><span /><span /><span /></div><strong>Получаю список машин</strong><small>Последнее известное состояние подгрузится мгновенно; свежие данные машина подтверждает в фоне.</small></div>}
   {creationMode&&selected&&<p className="fleet-creation-target"><strong>{machineName(selected)} · {machineStatus(selected)}</strong><small>{machineReason(selected)}</small></p>}
-  <details className="fleet-machine-choice" open={!creationMode||!selected} hidden={noHostSnapshot}><summary>{creationMode?"Изменить машину":"Выбор машины"}</summary><fieldset className="fleet-machine-picker"><legend>Машина</legend><div className="fleet-hosts"><label className={`fleet-machine-option ${!hostId?'selected':''}`}><input type="radio" name="fleet-machine" value="" checked={!hostId} disabled={loading||sending} onChange={()=>{setHostId('');onSelectedHostChange?.('');if(receipt?.state!=='unknown')setReceipt(null);}}/><span><strong>Все машины</strong><small>Общий список сессий</small></span></label>{visibleHosts.map(h=><label key={h.hostId} className={`fleet-machine-option ${hostId===h.hostId?'selected':''}`}><input type="radio" name="fleet-machine" value={h.hostId} checked={hostId===h.hostId} disabled={loading||sending} onChange={()=>{setHostId(h.hostId);onSelectedHostChange?.(h.hostId);if(receipt?.state!=='unknown')setReceipt(null);}}/><span><strong>{machineName(h)}</strong><span className={`machine-status ${h.state}`}>{machineStatus(h)}</span><small>{machineReason(h)}</small></span></label>)}</div></fieldset></details>
+  <details className="fleet-machine-choice" open={!creationMode||!selected} hidden={noHostSnapshot}><summary>{creationMode?"Изменить машину":"Выбор машины"}</summary><fieldset className="fleet-machine-picker"><legend>Машина</legend><div className="fleet-hosts"><label className={`fleet-machine-option ${!hostId?'selected':''}`}><input type="radio" name="fleet-machine" value="" checked={!hostId} disabled={loading||sending} onChange={()=>pickHost('')}/><span><strong>Все машины</strong><small>Общий список сессий</small></span></label>{visibleHosts.map(h=><label key={h.hostId} className={`fleet-machine-option ${hostId===h.hostId?'selected':''}`}><input type="radio" name="fleet-machine" value={h.hostId} checked={hostId===h.hostId} disabled={loading||sending} onChange={()=>pickHost(h.hostId)}/><span><strong>{machineName(h)}</strong><span className={`machine-status ${h.state}`}>{machineStatus(h)}</span><small>{machineReason(h)}</small></span></label>)}</div></fieldset></details>
   {!creationMode&&selected?.uiUrl&&<a className="fleet-native-link" href={selected.uiUrl}>Открыть отдельный кабинет · {machineName(selected)} ↗</a>}
   {error&&<p role="alert">{error}</p>}{hostsPollError&&<p role="alert">{hostsPollError} Показано последнее полученное состояние.</p>}{!loading&&hostsComplete===false&&<p role="status">Не все машины подтвердили связь. Кабинет обновляет состояние каждые 30 секунд, пока открыт; у каждой машины указана её последняя причина.</p>}{!creationMode&&sessionSnapshot?.hostId===hostId&&sessionSnapshot.stale&&sessionSnapshot.hasPrevious&&<p role="status">Показан последний успешно полученный список; обновить его пока не удалось.</p>}{!creationMode&&partial&&!sessionSnapshot?.stale&&<p>Показан неполный список сессий. Состояние подключения указано на карточках машин.</p>}
-  <section ref={sessionsElement} tabIndex={-1} className="fleet-session-list" aria-label="Список сессий" hidden={creationMode||noHostSnapshot}><h3>Сессии</h3><ul className="fleet-sessions" hidden={creationMode||noHostSnapshot}>{sessions.map(s=>{const host=visibleHosts.find(h=>h.hostId===s.address.hostId);const link=host&&fleetSessionLink(host,s.address);const working=activity.get(`${s.address.hostId.toLowerCase()}|${s.address.harness}|${s.address.nativeSessionId}`);const goal=working?activeGoal(working):'';return <li key={s.key}><strong>{s.title||s.address.nativeSessionId}</strong><span>{host?.label??s.address.hostId} · {s.address.harness} · {working?'Выполняет задачу':fleetSessionStatus(s.status)}</span>{goal&&<small>Цель: {goal}</small>}<span>Текущий проект: {s.project.currentCwd??'не подтверждён'}</span>{s.project.launchCwd&&<small>Каталог запуска: {s.project.launchCwd}</small>}{directRead?<button type="button" onClick={()=>inspect(s.address)}>Открыть сессию</button>:onSelectSession?<button type="button" onClick={()=>onSelectSession(s)}>Открыть сессию</button>:link&&<a href={link}>Открыть сессию</a>}</li>;})}</ul></section>
-  {reading&&<p role="status">Читаю сессию выбранной машины…</p>}
-  {view&&<article ref={viewElement} tabIndex={-1} className="fleet-session-view" aria-label="Сессия выбранной машины"><h3>{view.title}</h3><p>{hosts.find(h=>h.hostId===view.address.hostId)?.label??view.address.hostId} · {view.address.harness} · {view.model}</p><p>{view.cwd}</p>{view.historyUnavailable?<p>История этой нативной сессии пока недоступна. Сессия подтверждена; сообщения не отправлялись повторно.</p>:view.messages.length?view.messages.map((m,i)=><div key={i}><strong>{m.role==='user'?'Вы':m.role==='assistant'?'Агент':'Сообщение'}</strong><pre>{m.text??''}</pre></div>):<p>Сессия пока пустая.</p>}<button type="button" onClick={()=>setView(null)}>Закрыть просмотр</button></article>}
-  <form ref={formElement} tabIndex={-1} aria-label="Новая сессия" onSubmit={submit} hidden={noHostSnapshot}>{!creationMode&&<><h3>Новая сессия</h3><p>{selected?`На машине: ${machineName(selected)}`:'Для создания выберите одну машину выше.'}</p></>}
+  {loaded&&!creationMode&&<div className="fleet-machine-actions" role="group" aria-label="Действия для машины">
+   <strong>{selected?machineName(selected):'Все машины'}</strong>
+   <div className="fleet-quick-nav">
+    <button type="button" aria-pressed={historyVisible} onClick={()=>focusView('history')}>История сессий</button>
+    <button type="button" aria-pressed={createVisible} disabled={!createAvailable} onClick={()=>focusView('create')}>Новая сессия</button>
+   </div>
+   {!createAvailable&&<small>{!selected?'Для новой сессии выберите одну машину.':loading?'Проверяю доступность создания.':'На этой машине создание пока недоступно.'}</small>}
+  </div>}
+  {loaded&&creationMode&&!createAvailable&&!loading&&<p role="status">{selected?'На этой машине создание пока недоступно.':'Для новой сессии выберите одну машину.'}</p>}
+  {historyVisible&&<section ref={sessionsElement} tabIndex={-1} className="fleet-session-list" aria-label="Список сессий"><h3>История сессий</h3>{sessionSnapshot?.hostId!==hostId?<p role="status">Загружаю историю…</p>:!sessions.length&&<p role="status">Сессий пока нет.</p>}<ul className="fleet-sessions">{sessions.map(s=>{const host=visibleHosts.find(h=>h.hostId===s.address.hostId);const link=host&&fleetSessionLink(host,s.address);const working=activity.get(`${s.address.hostId.toLowerCase()}|${s.address.harness}|${s.address.nativeSessionId}`);const goal=working?activeGoal(working):'';return <li key={s.key}><strong>{s.title||s.address.nativeSessionId}</strong><span>{host?.label??s.address.hostId} · {s.address.harness} · {working?'Выполняет задачу':fleetSessionStatus(s.status)}</span>{goal&&<small>Цель: {goal}</small>}<span>Текущий проект: {s.project.currentCwd??'не подтверждён'}</span>{s.project.launchCwd&&<small>Каталог запуска: {s.project.launchCwd}</small>}{directRead?<button type="button" onClick={()=>inspect(s.address)}>Открыть сессию</button>:onSelectSession?<button type="button" onClick={()=>onSelectSession(s)}>Открыть сессию</button>:link&&<a href={link}>Открыть сессию</a>}</li>;})}</ul></section>}
+  {historyVisible&&reading&&<p role="status">Читаю сессию выбранной машины…</p>}
+  {(historyVisible||creationMode)&&view&&<article ref={viewElement} tabIndex={-1} className="fleet-session-view" aria-label="Сессия выбранной машины"><h3>{view.title}</h3><p>{hosts.find(h=>h.hostId===view.address.hostId)?.label??view.address.hostId} · {view.address.harness} · {view.model}</p><p>{view.cwd}</p>{view.historyUnavailable?<p>История этой нативной сессии пока недоступна. Сессия подтверждена; сообщения не отправлялись повторно.</p>:view.messages.length?view.messages.map((m,i)=><div key={i}><strong>{m.role==='user'?'Вы':m.role==='assistant'?'Агент':'Сообщение'}</strong><pre>{m.text??''}</pre></div>):<p>Сессия пока пустая.</p>}<button type="button" onClick={()=>setView(null)}>Закрыть просмотр</button></article>}
+  {createVisible&&<form aria-label="Новая сессия" onSubmit={submit}>{!creationMode&&<><h3>Новая сессия</h3><p>{selected?`На машине: ${machineName(selected)}`:'Для создания выберите одну машину выше.'}</p></>}
    <label>Среда <select value={harness} onChange={e=>setHarness(e.target.value as FleetHarness)} disabled={!allowed.length||sending}>{allowed.map(h=><option key={h}>{h}</option>)}</select></label>
    {harness==='codex'&&<label>Режим Codex <select aria-label="Режим Codex" value={serviceTier} onChange={e=>setServiceTier(e.target.value as 'normal'|'fast')} disabled={sending}><option value="normal">Normal</option><option value="fast">Fast</option></select><small>Fast расходует больше квоты.</small></label>}
    <label>Название <input ref={nameElement} required maxLength={128} value={name} onChange={e=>setName(e.target.value)} disabled={sending}/></label>
    <label>Каталог проекта на выбранной машине <input required placeholder={hostId==='MacBook-Pro-User.local'?'/Users/user/project':'/home/roomhacker/project'} maxLength={4096} value={cwd} onChange={e=>setCwd(e.target.value)} disabled={sending}/></label>
    <label>Модель <input placeholder="По умолчанию" maxLength={128} value={model} onChange={e=>setModel(e.target.value)} disabled={sending}/></label>
    <button disabled={sending||!canCreate||receipt?.state==='unknown'}>{sending?'Создаётся…':'Создать на выбранной машине'}</button>
-  </form>
+  </form>}
   {directRead&&receipt?.state==='created'&&receipt.address&&<button type="button" onClick={()=>inspect(receipt.address!)}>Открыть созданную сессию</button>}
   {!directRead&&receipt?.state==='created'&&receipt.address&&fleetSessionLink(hosts.find(h=>h.hostId===receipt.address!.hostId),receipt.address)&&<a className="fleet-created-link" href={fleetSessionLink(hosts.find(h=>h.hostId===receipt.address!.hostId),receipt.address)}>Открыть созданную сессию</a>}
   {receipt&&<p role="status">{receipt.state==='created'?'Сессия создана на выбранной машине.':receipt.state==='unknown'?'Ответ не получен. Создание могло завершиться; повторная отправка отключена. Проверьте список сессий.':'Сессия не создана. Проверьте доступность машины и среды.'}</p>}
   {receipt?.state==='unknown'&&<div><p>Можно сохранить этот запрос для проверки и начать другой. Исходный запрос повторно не отправляется.</p><button type="button" disabled={sending} onClick={deferUnknown}>Отложить проверку и начать другой запрос</button></div>}
-  {!!archived.length&&<details><summary>Запросы с неизвестным результатом: {archived.length}</summary><ul>{archived.map(v=><li key={v.request.inputId}>{v.request.name} · {hosts.find(h=>h.hostId===v.request.hostId)?.label??v.request.hostId} · {v.request.harness}<button type="button" disabled={sending||loading} onClick={()=>setHostId(v.request.hostId)}>Показать сессии этой машины</button></li>)}</ul></details>}
+  {!!archived.length&&<details><summary>Запросы с неизвестным результатом: {archived.length}</summary><ul>{archived.map(v=><li key={v.request.inputId}>{v.request.name} · {hosts.find(h=>h.hostId===v.request.hostId)?.label??v.request.hostId} · {v.request.harness}<button type="button" disabled={sending||loading} onClick={()=>{pickHost(v.request.hostId);focusView('history');}}>Показать сессии этой машины</button></li>)}</ul></details>}
  </section>;
 }

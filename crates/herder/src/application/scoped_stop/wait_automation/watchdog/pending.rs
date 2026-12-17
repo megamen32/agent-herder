@@ -5,6 +5,7 @@ pub(super) enum Outcome {
     Unclaimed,
     Resume,
     Count,
+    Rejected,
     Ask(&'static str),
 }
 
@@ -17,7 +18,7 @@ pub(super) fn superseded(outcome: Outcome, displaced: bool) -> Outcome {
         (true, Outcome::Resume) => Outcome::Ask(
             "Появился другой ввод. Продолжение остановленного ответа не отправлено. Как поступить?",
         ),
-        (true, Outcome::Count) => Outcome::Unclaimed,
+        (true, Outcome::Count | Outcome::Rejected) => Outcome::Unclaimed,
         (_, other) => other,
     }
 }
@@ -35,6 +36,8 @@ fn watchdog_escalation_guards() {
     assert!(matches!(superseded(Outcome::Resume, true), Outcome::Ask(_)));
     assert_eq!(superseded(Outcome::Resume, false), Outcome::Resume);
     assert_eq!(superseded(Outcome::Count, true), Outcome::Unclaimed);
+    assert_eq!(superseded(Outcome::Rejected, true), Outcome::Unclaimed);
+    assert_eq!(superseded(Outcome::Rejected, false), Outcome::Rejected);
 }
 
 fn decide_pending(
@@ -52,9 +55,7 @@ fn decide_pending(
         ),
         (Some("acknowledged"), None) => Resume,
         (Some("acknowledged"), Some("confirmed" | "admitted")) if receipt => Count,
-        (_, Some("rejected")) => {
-            Ask("ChatGPT остановлен, но продолжение отклонено. Как продолжить работу?")
-        }
+        (_, Some("rejected")) => Rejected,
         (_, Some("prepared")) => {
             Ask("ChatGPT остановлен, но продолжение не передано. Как поступить?")
         }
@@ -114,7 +115,7 @@ fn watchdog_pending_outcomes_require_evidence() {
         (None, false, false, Some(Resume)),
         (None, false, true, None),
         (Some("prepared"), false, false, None),
-        (Some("rejected"), false, false, None),
+        (Some("rejected"), false, false, Some(Rejected)),
         (Some("unknown"), true, false, None),
         (Some("admitted"), false, false, None),
         (Some("admitted"), true, false, Some(Count)),

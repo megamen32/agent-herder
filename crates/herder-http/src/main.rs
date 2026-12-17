@@ -69,6 +69,10 @@ fn main() -> Result<(), &'static str> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if herder::process::worker_cli::is_local_worker_invocation() {
+        herder::process::worker_cli::worker_main();
+        return Ok(());
+    }
     let mut ownership = production::Ownership::default();
     // Drop the runtime (including blocking native calls) before releasing leases.
     let runtime = tokio::runtime::Runtime::new()?;
@@ -213,6 +217,11 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         write_token_file(&path, &token)?;
         println!("OAuth token written to {}", path.display());
         return Ok(());
+    }
+    if matches!(&cfg, access::Config::OAuth { .. } | access::Config::Oidc(_)) {
+        for profile in &mut profiles {
+            profile.enable_service_account_exec();
+        }
     }
     ownership.claim(&mut profiles)?;
     let owner = profiles[0].owner.clone();

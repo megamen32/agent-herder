@@ -13,6 +13,8 @@ mod owner_coordination;
 pub mod owner_enroll;
 #[path = "owner_extra_harnesses.rs"]
 mod owner_extra_harnesses;
+#[path = "owner_exec.rs"]
+mod owner_exec;
 #[path = "owner_launch.rs"]
 pub mod owner_launch;
 #[path = "owner_multi.rs"]

@@ -81,17 +81,16 @@ function liveCodexSession(cwd: string): AgentSession {
 }
 
 describe("autopilot policy hook and timeout sweep", () => {
-  it.each(["verify", null])("uses the judge's productive timeout recommendation %s instead of the first observation", async (recommendedChoiceId) => {
+  it.each(["verify", null])("continues without an owner card for routine choice %s", async (recommendedChoiceId) => {
     const root = await mkdtemp(join(tmpdir(), "autopilot-recommendation-"));
     const registry = new ChoiceRegistry(join(root, "choices.json"));
-    await createAutopilotCore({
+    const result = await createAutopilotCore({
       judge: { decide: async () => ({ kind: "choice", choices, recommendedChoiceId }) },
       notify: { send: async () => undefined }, receiptStore: new Map(), allowSessions: new Set(),
       maxContinuationsPerSession: 2, effectivePolicy: effective(policy()), choiceRegistry: registry,
     }).handleStop(input);
-    const pending = (await registry.list())[0]!;
-    expect(pending.timeoutChoiceId).toBe(recommendedChoiceId ?? undefined);
-    expect(Boolean(pending.expiresAt)).toBe(recommendedChoiceId !== null);
+    expect(result).toMatchObject({ decision: "block" });
+    expect(await registry.list()).toEqual([]);
   });
   it("uses the shared Notice Place recipient when no autopilot-specific override exists", () => {
     expect(resolveNotificationRecipient({ NOTIFY_CENTER_RECIPIENT: "owner" })).toBe("owner");
@@ -125,12 +124,12 @@ describe("autopilot policy hook and timeout sweep", () => {
     expect(other.decide).not.toHaveBeenCalled();
   });
 
-  it("snapshots the matching policy revision, selector-derived timeout target and context switches", async () => {
+  it("keeps the policy context but never grants permission on timeout", async () => {
     const root = await mkdtemp(join(tmpdir(), "agent-herder-hook-policy-"));
     const registry = new ChoiceRegistry(join(root, "choices.json"));
     const sink = { send: vi.fn(async () => undefined) };
     await createAutopilotCore({
-      judge: { decide: vi.fn(async () => ({ kind: "choice", choices })) },
+      judge: { decide: vi.fn(async () => ({ kind: "choice", risk: "permission", choices })) },
       notify: sink,
       allowSessions: new Set(),
       receiptStore: new Map(),
@@ -141,11 +140,11 @@ describe("autopilot policy hook and timeout sweep", () => {
     const pending = (await registry.get(String(sink.send.mock.calls[0]?.[0]?.choice_request_id)))!;
     expect(pending).toMatchObject({
       policyRevision: "r-test",
-      timeoutChoiceId: "inspect",
       maxContinuationsPerSession: 3,
       status: "pending",
     });
-    expect(Date.parse(pending.expiresAt!)).toBeGreaterThan(Date.now());
+    expect(pending.expiresAt).toBeUndefined();
+    expect(pending.timeoutChoiceId).toBeUndefined();
     const body = String(sink.send.mock.calls[0]?.[0]?.body);
     expect(body).toContain("Автопилот предлагает выбрать следующий шаг.");
     expect(body).not.toContain("Последний ответ агента");

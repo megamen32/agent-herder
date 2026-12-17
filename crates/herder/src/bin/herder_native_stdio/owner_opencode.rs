@@ -1000,7 +1000,7 @@ pub fn build_with_registry(
             policy.clone(),
         )
         .with_workflow_jobs(Some(workflow_jobs))
-        .with_stall_watchdog(adapter.clone(), std::env::var("AGENT_HERDER_STALL_WATCHDOG").ok().as_deref()).with_auto_continue(std::env::var("AGENT_HERDER_CHATGPT_AUTO_CONTINUE").ok().as_deref(), std::env::var("AGENT_HERDER_CHATGPT_AUTO_CONTINUE_LIMIT").ok().as_deref())
+        .with_owner_watchdog(adapter.clone())
         .with_automatic_continuation(automatic_continuation)
         .with_recovery_handoff(handoff, adapter.clone()),
     );

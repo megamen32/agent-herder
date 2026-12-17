@@ -23,15 +23,15 @@ pub fn parse(credits: Option<&Value>, key: Option<&Value>) -> Value {
     let mut out = json!({"provider":"openrouter","source":"openrouter_api","state":"unknown",
         "error_class":"quota_fields_missing","balance_usd":null,"usage_usd":null,
         "limit_usd":null,"limit_remaining_usd":null,"limit_reached":null});
-    if let Some(d) = credits.map(|b| &b["data"]) {
-        if let (Some(total), Some(used)) = (raw(&d["total_credits"]), raw(&d["total_usage"])) {
-            let left = total - used;
-            out["balance_usd"] = json!(cents(left));
-            out["usage_usd"] = json!(cents(used));
-            out["limit_reached"] = json!(left <= 0.);
-            out["state"] = json!("reported");
-            out["error_class"] = Value::Null;
-        }
+    if let Some(d) = credits.map(|b| &b["data"])
+        && let (Some(total), Some(used)) = (raw(&d["total_credits"]), raw(&d["total_usage"]))
+    {
+        let left = total - used;
+        out["balance_usd"] = json!(cents(left));
+        out["usage_usd"] = json!(cents(used));
+        out["limit_reached"] = json!(left <= 0.);
+        out["state"] = json!("reported");
+        out["error_class"] = Value::Null;
     }
     if let Some(d) = key.map(|b| &b["data"]) {
         if out["usage_usd"].is_null() {
@@ -58,22 +58,30 @@ fn unavailable(reason: &str) -> Value {
 }
 
 async fn get(client: &Client, url: &str, key: &str) -> Result<Value, &'static str> {
-    let response = client
-        .get(url)
-        .bearer_auth(key)
-        .send()
-        .await
-        .map_err(|e| if e.is_timeout() { "timeout" } else { "provider_unreachable" })?;
+    let response = client.get(url).bearer_auth(key).send().await.map_err(|e| {
+        if e.is_timeout() {
+            "timeout"
+        } else {
+            "provider_unreachable"
+        }
+    })?;
     match response.status().as_u16() {
         401 | 403 => Err("auth"),
         s if !(200..300).contains(&s) => Err("provider_http_error"),
-        _ => response.json().await.map_err(|e| body_error(e.is_timeout())),
+        _ => response
+            .json()
+            .await
+            .map_err(|e| body_error(e.is_timeout())),
     }
 }
 
 /// A body cut off by the deadline is a timeout, not a malformed answer.
 fn body_error(timed_out: bool) -> &'static str {
-    if timed_out { "timeout" } else { "quota_fields_missing" }
+    if timed_out {
+        "timeout"
+    } else {
+        "quota_fields_missing"
+    }
 }
 
 pub async fn read() -> Value {
@@ -87,24 +95,30 @@ pub async fn read() -> Value {
     else {
         return unavailable("credential_unavailable");
     };
+    read_key(&key, Duration::from_millis(3500)).await
+}
+
+fn combine(credits: Result<Value, &'static str>, key: Result<Value, &'static str>) -> Value {
+    match (credits, key) {
+        (Err(_), Err(key_error)) => unavailable(key_error),
+        (c, k) => parse(c.as_ref().ok(), k.as_ref().ok()),
+    }
+}
+
+pub(super) async fn read_key(key: &str, budget: Duration) -> Value {
     let Ok(client) = Client::builder()
         .redirect(Policy::none())
-        .timeout(Duration::from_millis(3500))
+        .timeout(budget)
         .user_agent("agent-herder-quota-lens/1.0")
         .build()
     else {
         return unavailable("adapter_error");
     };
     let (credits, key_info) = tokio::join!(
-        get(&client, "https://openrouter.ai/api/v1/credits", &key),
-        get(&client, "https://openrouter.ai/api/v1/key", &key)
+        get(&client, "https://openrouter.ai/api/v1/credits", key),
+        get(&client, "https://openrouter.ai/api/v1/key", key)
     );
-    match (credits, key_info) {
-        // `/credits` refuses an ordinary key by design; the `/key` reason is
-        // the one about this key.
-        (Err(_), Err(key_error)) => unavailable(key_error),
-        (c, k) => parse(c.as_ref().ok(), k.as_ref().ok()),
-    }
+    combine(credits, key_info)
 }
 
 #[cfg(test)]
@@ -112,16 +126,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn partial_endpoint_answers_are_preserved() {
+        for (credits, key, state, balance, limit) in [
+            (
+                Err("timeout"),
+                Ok(json!({"data":{"limit_remaining":3}})),
+                "reported",
+                None,
+                Some(3.0),
+            ),
+            (
+                Ok(json!({"data":{"total_credits":4,"total_usage":1}})),
+                Err("timeout"),
+                "reported",
+                Some(3.0),
+                None,
+            ),
+            (Err("timeout"), Err("auth"), "unknown", None, None),
+        ] {
+            let result = combine(credits, key);
+            assert_eq!(result["state"], state);
+            assert_eq!(result["balance_usd"].as_f64(), balance);
+            assert_eq!(result["limit_remaining_usd"].as_f64(), limit);
+        }
+    }
+
+    #[test]
     fn balance_is_credits_minus_usage() {
-        let v = parse(Some(&json!({"data":{"total_credits":20.0,"total_usage":7.456}})), None);
-        assert_eq!((v["state"].as_str(), v["balance_usd"].as_f64()), (Some("reported"), Some(12.54)));
+        let v = parse(
+            Some(&json!({"data":{"total_credits":20.0,"total_usage":7.456}})),
+            None,
+        );
+        assert_eq!(
+            (v["state"].as_str(), v["balance_usd"].as_f64()),
+            (Some("reported"), Some(12.54))
+        );
         assert_eq!(v["limit_reached"], false);
-        let spent = parse(Some(&json!({"data":{"total_credits":5,"total_usage":5}})), None);
+        let spent = parse(
+            Some(&json!({"data":{"total_credits":5,"total_usage":5}})),
+            None,
+        );
         assert_eq!(spent["limit_reached"], true);
         // A fraction of a cent left is not exhaustion, though it displays as 0.
-        let tiny = parse(Some(&json!({"data":{"total_credits":20,"total_usage":19.996}})), None);
-        assert_eq!((tiny["balance_usd"].as_f64(), tiny["limit_reached"].as_bool()), (Some(0.0), Some(false)));
-        let key_tiny = parse(None, Some(&json!({"data":{"usage":1,"limit":1,"limit_remaining":0.004}})));
+        let tiny = parse(
+            Some(&json!({"data":{"total_credits":20,"total_usage":19.996}})),
+            None,
+        );
+        assert_eq!(
+            (
+                tiny["balance_usd"].as_f64(),
+                tiny["limit_reached"].as_bool()
+            ),
+            (Some(0.0), Some(false))
+        );
+        let key_tiny = parse(
+            None,
+            Some(&json!({"data":{"usage":1,"limit":1,"limit_remaining":0.004}})),
+        );
         assert_eq!(key_tiny["limit_reached"], false);
     }
 
@@ -133,16 +194,28 @@ mod tests {
 
     #[test]
     fn a_key_cap_reports_when_the_balance_is_not_readable() {
-        let v = parse(None, Some(&json!({"data":{"usage":1.5,"limit":10,"limit_remaining":8.5}})));
-        assert_eq!((v["state"].as_str(), v["limit_remaining_usd"].as_f64()), (Some("reported"), Some(8.5)));
+        let v = parse(
+            None,
+            Some(&json!({"data":{"usage":1.5,"limit":10,"limit_remaining":8.5}})),
+        );
+        assert_eq!(
+            (v["state"].as_str(), v["limit_remaining_usd"].as_f64()),
+            (Some("reported"), Some(8.5))
+        );
         assert!(v["balance_usd"].is_null());
-        let uncapped = parse(None, Some(&json!({"data":{"usage":1.5,"limit":null,"limit_remaining":null}})));
+        let uncapped = parse(
+            None,
+            Some(&json!({"data":{"usage":1.5,"limit":null,"limit_remaining":null}})),
+        );
         assert!(uncapped["limit_reached"].is_null());
         let both = parse(
             Some(&json!({"data":{"total_credits":3,"total_usage":1}})),
             Some(&json!({"data":{"usage":0.5,"limit":2,"limit_remaining":1.5}})),
         );
-        assert_eq!((both["balance_usd"].as_f64(), both["usage_usd"].as_f64()), (Some(2.0), Some(1.0)));
+        assert_eq!(
+            (both["balance_usd"].as_f64(), both["usage_usd"].as_f64()),
+            (Some(2.0), Some(1.0))
+        );
         assert_eq!(both["limit_usd"], 2.0);
     }
 

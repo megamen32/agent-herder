@@ -17,6 +17,7 @@ pub(super) enum ForeignDraftPlan {
 }
 
 pub(super) fn foreign_draft_plan(value: &Value, durable: Option<bool>) -> ForeignDraftPlan {
+    use crate::application::human_request::escalation::{Decision, Risk, policy};
     let text = value["text"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -24,12 +25,18 @@ pub(super) fn foreign_draft_plan(value: &Value, durable: Option<bool>) -> Foreig
     if value["status"] == "empty" {
         return ForeignDraftPlan::Empty;
     }
-    if value["reason"] == "attachments" || value["status"] == "attachments" {
-        return ForeignDraftPlan::Ask(Question::Attachments, text);
-    }
-    match (value["status"].as_str(), text, durable) {
-        (Some("save"), Some(text), Some(false)) => ForeignDraftPlan::ProceedWithWarning(text),
-        (Some("save"), Some(text), _) => ForeignDraftPlan::Save(text),
+    let attachments = value["reason"] == "attachments" || value["status"] == "attachments";
+    let risk = if !attachments && value["status"] == "save" && text.is_some() {
+        Risk::Routine
+    } else {
+        Risk::DataLoss
+    };
+    match (policy(risk), text, durable) {
+        (Decision::WarnAndContinue, Some(text), Some(false)) => {
+            ForeignDraftPlan::ProceedWithWarning(text)
+        }
+        (Decision::WarnAndContinue, Some(text), _) => ForeignDraftPlan::Save(text),
+        (_, text, _) if attachments => ForeignDraftPlan::Ask(Question::Attachments, text),
         (_, text, _) => ForeignDraftPlan::Ask(Question::Unreadable, text),
     }
 }

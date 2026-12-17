@@ -30,14 +30,14 @@ export function isEmbeddedLhc(search:string, framed:boolean):boolean {
 /** An embedded plan starts at its chat; the ordinary browser keeps its choice. */
 export function initialPanelLayout(search:string, framed:boolean, storage?:Storage):PanelLayout {
   const base=readPanelLayout(storage);
-  return isEmbeddedLhc(search,framed)?{...base,chatListOpen:false,headerOpen:false,inspectorOpen:false}:base;
+  return isEmbeddedLhc(search,framed)?{...base,chatListOpen:false,headerOpen:false,inspectorOpen:false}:{...base,inspectorOpen:false};
 }
 
 /** The layout a browser that never chose anything gets. */
 export function defaultPanelLayout(): PanelLayout {
   // The list shows the working sessions by default: the counter above it
   // promises exactly that many, and the rest waits one click away.
-  return { chatListOpen: true, headerOpen: false, inspectorOpen: !globalThis.matchMedia?.("(max-width: 900px)").matches, listFilter: "all" };
+  return { chatListOpen: true, headerOpen: false, inspectorOpen: false, listFilter: "all" };
 }
 
 /** The stored layout, or the default one when the browser stored nothing sane. */

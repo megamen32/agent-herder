@@ -29,7 +29,12 @@ impl AhapOpenCode {
         self.client.supports("sessionHandoff")
     }
     /// The reply must name this exact chat; anything else is no observation.
-    fn handoff_call(&self, method: &str, address: &SessionAddress, mut args: Value) -> Option<Value> {
+    fn handoff_call(
+        &self,
+        method: &str,
+        address: &SessionAddress,
+        mut args: Value,
+    ) -> Option<Value> {
         if !self.handoff_transport() || !self.matches(address) || !self.client.supports(method) {
             return None;
         }
@@ -41,16 +46,31 @@ impl AhapOpenCode {
 
 impl BrowserInputInterrupt for AhapOpenCode {
     fn watchdog_supported(&self) -> bool {
-        self.policy.harness == "chatgpt"
+        let caps = crate::adapters::ahap_dispatch::manifest::caps(&self.policy.harness);
+        if caps.idle_continuation {
+            return self.automatic_continuation_supported()
+                && self.client.supports("getSession")
+                && self.client.supports("getSessionMessages");
+        }
+        caps.single_turn
             && self.supports_browser_interrupt()
             && self.client.supports("watchdogObserve")
     }
     fn watchdog_observe(&self, address: &SessionAddress) -> Option<Value> {
-        if self.policy.harness != "chatgpt"
-            || !self.matches(address)
-            || !self.supports_browser_interrupt()
-        {
+        if !self.matches(address) || !self.watchdog_supported() {
             return None;
+        }
+        if crate::adapters::ahap_dispatch::manifest::caps(&self.policy.harness).idle_continuation {
+            let rows = self.messages(address, 200).ok()?;
+            let session = self
+                .raw_call("getSession", json!({"id":address.native_session_id}))
+                .ok()?;
+            return observed(
+                &address.native_session_id,
+                &self.policy.harness,
+                &session,
+                rows.as_array()?,
+            );
         }
         let value = self
             .raw_call("watchdogObserve", json!({"id":address.native_session_id}))
@@ -111,4 +131,42 @@ impl BrowserInputInterrupt for AhapOpenCode {
             _ => OutcomeUnknown,
         }
     }
+}
+
+#[test]
+fn watchdog_rejects_interrupted_idle_even_with_stop_text() {
+    let rows = [json!({"role":"user","id":"msg_a","nativeMessageId":"msg_a"}),
+        json!({"role":"assistant","phase":"stop","parts":[{"type":"text","text":"next"}]})];
+    let session = json!({"id":"ses_x","harness":"port","status":"idle","meta":{"continuationBlocked":true}});
+    assert!(observed("ses_x", "port", &session, &rows).is_none());
+}
+
+#[test]
+fn watchdog_session_guards() {
+    let rows = [json!({"role":"user","id":"msg_a","nativeMessageId":"msg_a"})];
+    let mut session = json!({"id":"ses_x","harness":"port","status":"running"});
+    assert!(observed("ses_x", "port", &session, &rows).is_some());
+    assert!(observed("ses_y", "port", &session, &rows).is_none());
+    for key in ["needsPermission", "humanStop"] {
+        session[key] = json!(true);
+        assert!(observed("ses_x", "port", &session, &rows).is_none());
+        session[key] = json!(false);
+    }
+}
+
+fn observed(id: &str, harness: &str, session: &Value, rows: &[Value]) -> Option<Value> {
+    if session["id"] != id
+        || session["harness"] != harness
+        || session["needsPermission"] == true
+        || session["humanStop"] == true
+        || session["meta"]["humanStop"] == true
+        || session["meta"]["automationStop"] == true
+        || session["meta"]["automationStop"].is_object()
+        || session["meta"]["archived"] == true
+        || session["meta"]["continuationBlocked"] == true
+        || session["meta"]["nativeStateObserved"] == false
+    {
+        return None;
+    }
+    crate::adapters::opencode::watchdog::project(id, session["status"].as_str()?, rows)
 }

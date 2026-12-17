@@ -26,7 +26,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use herder::{
-    adapters::{ahap_opencode::AhapOpenCode, opencode::read::OpenCodeSessionReader},
+    adapters::{ahap::ReadFailure, ahap_opencode::AhapOpenCode, opencode::read::OpenCodeSessionReader},
     application::scoped_stop::{
         ScopedAuthority, create_prompt::FreshSessionGrantPolicy, registration,
     },
@@ -40,21 +40,23 @@ use herder::{
     store::Writer,
 };
 use herder::{application::scoped_stop::attribution::{AttributionRecord, Scope, scope_address, selected}, mcp::catalog::DeliveryPeer};
+#[path = "owner_reads/callback_status.rs"]
+mod callback_status;
 #[path = "owner_children.rs"]
 mod owner_children;
+#[path = "owner_status.rs"]
+mod owner_status;
 use owner_children::attribution_rows;
 use rmcp::model::CallToolResult;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, num::NonZeroUsize, os::unix::fs::MetadataExt, sync::Arc};
-
 const CORPUS_LIMIT: usize = 256;
 const PAGE_SIZE: usize = 50;
 const REFRESH_LIMIT: usize = 4;
 const SEARCH_TEXT_LIMIT: usize = 1024 * 1024;
 type ReadResult<T> = Result<T, &'static str>;
-
 struct SearchFailurePolicy {
     retry_literal: bool,
     code: &'static str,
@@ -94,9 +96,9 @@ pub async fn call(
         &|method, params| {
             use herder::application::scoped_stop::BoundedFreshRootCreate;
             if adapter.instance() != instance {
-                return Err(ReadError("AHAP instance mismatch".into()));
+                return Err(ReadFailure::Identity);
             }
-            let mut raw = adapter.raw_call(method, params.clone())?;
+            let mut raw = adapter.owner_read(method, params.clone())?;
             if method == "getRawTranscript"
                 && matches!(request, catalog::Request::Export(_))
                 && raw.is_object()
@@ -119,19 +121,12 @@ pub async fn call(
         },
     );
     if matches!(request,catalog::Request::Export(catalog::Export::Export{options,..}) if options.observation_only)
+        && !super::owner_enroll::profiles::profile(&policy.harness).cached_status
         && let Some(r) = result.as_mut()
         && r.is_error != Some(true)
-        && let Some(mut value) = r.structured_content.take()
+        && let Some(value) = r.structured_content.take()
     {
-        let model = value["model"].as_str().unwrap_or("");
-        let (provider, model) = value["provider"]
-            .as_str()
-            .map(|p| (p, model))
-            .or_else(|| model.split_once('/'))
-            .unwrap_or(("", model));
-        value["interfaceQuota"] =
-            herder::application::interface_quota::snapshot(provider, model, None, None).await;
-        *r = CallToolResult::structured(value);
+        *r = CallToolResult::structured(owner_status::with_quota(value).await);
     }
     if matches!(
         request,
@@ -491,14 +486,14 @@ fn native_messages_with_observation(
     Ok((public, observed))
 }
 
-pub(super) fn handle(
+pub(super) fn handle<E: Into<ReadFailure>>(
     identity: &ConnectionIdentity,
     caller_session: Option<&DeliveryPeer>,
     request: &catalog::Request,
     policy: &OwnerPolicy,
     instance: &InstanceRef,
     workspace: &std::path::Path,
-    native: &impl Fn(&str, Value) -> Result<Value, ReadError>,
+    native: &impl Fn(&str, Value) -> Result<Value, E>,
 ) -> Option<CallToolResult> {
     use catalog::{Discover, Export, ExportFormat, Request, Search, Session, Sessions};
     if let Some(result) = indexed_call(identity, request, policy, instance) {
@@ -542,6 +537,11 @@ pub(super) fn handle(
                 // A raw native blob is not a normalized, provenance-bearing transcript.
                 return Err("unsupported_format");
             }
+            if options.observation_only && super::owner_enroll::profiles::profile(&policy.harness).cached_status {
+                let id = &address.native_session_id;
+                let read = native("watchdogObserve", json!({"id":id,"statusOnly":true})).map_err(Into::into);
+                return Ok(owner_status::snapshot(&policy.harness, &instance.instance_id, id, read));
+            }
             let revision = observation_revision(identity, policy, &canonical).ok();
             let mut raw = native("getRawTranscript", json!({"id":address.native_session_id}))
                 .map_err(|_| "source_unavailable")?;
@@ -568,7 +568,7 @@ pub(super) fn handle(
                 options,
             )?;
             if options.observation_only {
-                return Ok(exported);
+                return Ok(callback_status::observe(policy, &canonical.0, exported));
             }
             exported["indexing"] = match ingest(
                 identity,
@@ -604,19 +604,19 @@ pub(super) fn handle(
             if include_observation {
                 params["includeIndexObservation"] = json!(true);
             }
-            let messages =
-                native("getSessionMessages", params).map_err(|_| "source_unavailable")?;
+            let messages = match native("getSessionMessages", params) {
+                Ok(messages) => messages,
+                Err(e) => return Ok(e.into().diagnostic(&instance.instance_id)),
+            };
             let (messages, rows) = native_messages_with_observation(messages, include_observation)?;
             if let Some(expected) = &revision {
                 observe_messages_at(identity, policy, &canonical, &rows, false, expected);
             }
-            Ok(
-                json!({"session_ref":canonical.0,"requested_reference":session_ref,
+            Ok(json!({"session_ref":canonical.0,"requested_reference":session_ref,
                     "reference_kind":if native_reference{"native_session_id"}else{"session_ref"},
                     "native_session_id":address.native_session_id,
                     "page":{"messages":messages,"next_cursor":null,
-                    "complete":false,"limitations":["Показаны последние сообщения. Прежний API не предоставляет курсор для проверки полноты истории."]}}),
-            )
+                    "complete":false,"limitations":["Показаны последние сообщения. Прежний API не предоставляет курсор для проверки полноты истории."]}}))
         }
         Request::Session(Session::Context { session_ref }) => {
             let (session, address, native_reference) = match session_ref {
@@ -1270,41 +1270,10 @@ fn session_read_grant(
 /// Open a read snapshot only from the pinned, private authoritative store.
 /// Its SQL rows are candidates, not grants; every returned binding is resolved
 /// again by the existing policy and scoped authority before any native fetch.
-pub(super) fn read_store(policy: &OwnerPolicy) -> ReadResult<Connection> {
-    let dm = std::fs::symlink_metadata(&policy.db).map_err(|_| "scope_unavailable")?;
-    let gm = std::fs::symlink_metadata(&policy.gate).map_err(|_| "scope_unavailable")?;
-    if !dm.is_file()
-        || !gm.is_file()
-        || dm.nlink() != 1
-        || gm.nlink() != 1
-        || dm.uid() != gm.uid()
-        || dm.mode() & 0o077 != 0
-        || gm.mode() & 0o077 != 0
-        || !policy.db.is_absolute()
-        || !policy.gate.is_absolute()
-        || policy.db.parent() != policy.gate.parent()
-    {
-        return Err("scope_unavailable");
-    }
-    let db = Connection::open_with_flags(&policy.db, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|_| "scope_unavailable")?;
-    db.execute_batch("BEGIN").map_err(|_| "scope_unavailable")?;
-    Writer::validate_scoped_schema(&db).map_err(|_| "scope_unavailable")?;
-    let bound: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM humanstop_authority WHERE singleton=1 AND generation=?1 AND gate_device=?2 AND gate_inode=?3 AND database_device=?4 AND database_inode=?5)",
-        params![policy.generation, gm.dev() as i64, gm.ino() as i64, dm.dev() as i64, dm.ino() as i64], |r|r.get(0))
-        .map_err(|_| "scope_unavailable")?;
-    let dn = std::fs::symlink_metadata(&policy.db).map_err(|_| "scope_unavailable")?;
-    let gn = std::fs::symlink_metadata(&policy.gate).map_err(|_| "scope_unavailable")?;
-    if !bound
-        || dn.dev() != dm.dev()
-        || dn.ino() != dm.ino()
-        || gn.dev() != gm.dev()
-        || gn.ino() != gm.ino()
-    {
-        return Err("scope_unavailable");
-    }
-    Ok(db)
-}
+#[path = "owner_reads/store_snapshot.rs"]
+mod store_snapshot;
+pub(super) use store_snapshot::read_store;
+use store_snapshot::checked_store;
 
 pub(super) struct Corpus {
     pub(super) sessions: Vec<(SessionRef, SessionAddress)>,
@@ -1380,10 +1349,10 @@ fn registered_corpus_with_limit(
     limit: usize,
     mine: Option<&DeliveryPeer>,
 ) -> ReadResult<Corpus> {
-    let db = read_store(policy)?;
-    let grants = policy.list_grants(&db, identity, instance)?;
     let authority = ScopedAuthority::new(policy.db.clone(), policy.gate.clone(), policy.generation.clone()).map_err(|_| "scope_unavailable")?;
-    let reader = authority.list_read().map_err(|_| "scope_unavailable")?;
+    let reader = checked_store(policy, || authority.list_read().map_err(|_| "scope_unavailable"), |r| r.connection())?;
+    let db = reader.connection();
+    let grants = policy.list_grants(db, identity, instance)?;
     let mut stmt = db.prepare("SELECT b.session_ref,b.native_session_id FROM session_bindings b JOIN lineage l ON l.session_ref=b.session_ref JOIN humanstop_sessions h ON h.session_ref=b.session_ref WHERE l.creator_ref=?1 AND b.node_ref=?2 AND b.instance_id=?3 AND h.authority_generation=?4 ORDER BY b.session_ref LIMIT ?5")
         .map_err(|_| "scope_unavailable")?;
     let candidates = stmt
@@ -1537,14 +1506,14 @@ fn project_registered_listing(
     )
     .map_err(|_| "scope_unavailable")?;
     let authority = authority.with_caller_session(caller_session.cloned());
-    let reader = authority.list_read().map_err(|_| "scope_unavailable")?;
-    let db = read_store(policy)?;
-    let grants = policy.list_grants(&db, identity, instance)?;
+    let reader = checked_store(policy, || authority.list_read().map_err(|_| "scope_unavailable"), |r| r.connection())?;
+    let db = reader.connection();
+    let grants = policy.list_grants(db, identity, instance)?;
     let mut sessions = Vec::with_capacity(corpus.sessions.len());
     for (reference, address) in &corpus.sessions {
         let metadata = observed.get(&address.native_session_id);
         let workspace =
-            registration::read_workspace(&db, reference).map_err(|_| "scope_unavailable")?;
+            registration::read_workspace(db, reference).map_err(|_| "scope_unavailable")?;
         if project_ref
             .is_some_and(|p| !session_matches_project(metadata, workspace.workspace.as_ref(), p))
         {
@@ -1811,9 +1780,9 @@ pub(super) fn codex_registered_list(
     })
 }
 
-fn observe(
+fn observe<E>(
     corpus: &Corpus,
-    native: &impl Fn(&str, Value) -> Result<Value, ReadError>,
+    native: &impl Fn(&str, Value) -> Result<Value, E>,
 ) -> ReadResult<BTreeMap<String, Value>> {
     if corpus.sessions.is_empty() {
         return Ok(BTreeMap::new());
@@ -2238,16 +2207,8 @@ mod tests {
             request: catalog::Request,
             native: impl Fn(&str, Value) -> Result<Value, ReadError>,
         ) -> CallToolResult {
-            handle(
-                &identity("alice"),
-                None,
-                &request,
-                &self.policy,
-                &self.policy.instance,
-                &self.root,
-                &native,
-            )
-            .unwrap()
+            handle(&identity("alice"), None, &request, &self.policy,
+                &self.policy.instance, &self.root, &native).unwrap()
         }
         fn index_v5(&self) -> ScopedAuthority {
             self.index(&[]);
@@ -2910,6 +2871,8 @@ mod tests {
             assert!(!truncated, "{harness}");
         }
     }
+    mod history_failure;
+
     fn search(query: &str) -> catalog::Request {
         catalog::Request::Search(catalog::Search::Search {
             query: query.into(),
@@ -3040,6 +3003,25 @@ mod tests {
             payload(f.invoke(export("unregistered", catalog::ExportFormat::Native), never))["code"],
             "unauthorized"
         );
+    }
+
+    #[test]
+    fn list_snapshot_survives_pending_commit() {
+        let f = Fixture::new();
+        f.own();
+        let p = &f.policy;
+        let id = identity("alice");
+        let session = SessionRef("owned".into());
+        let grant = session_read_grant(&id, p, &p.instance, &session).unwrap();
+        let authority = ScopedAuthority::new(p.db.clone(), p.gate.clone(), p.generation.clone()).unwrap();
+        let reader = checked_store(p, || authority.list_read().map_err(|_| "scope_unavailable"), |r| r.connection()).unwrap();
+        let writer = Connection::open(&p.db).unwrap();
+        writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE; CREATE TABLE pending_test(i)").unwrap();
+        assert_eq!(writer.execute_batch("COMMIT").unwrap_err().sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
+        assert!(reader.resolve(&id, &[grant], &session, &p.instance).is_ok());
+        drop(reader);
+        writer.execute_batch("COMMIT").unwrap();
     }
 
     #[test]

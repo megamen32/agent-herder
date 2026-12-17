@@ -132,3 +132,14 @@ fn chatgpt_message_byte_limit() {
         assert_eq!(super::send_options(super::Provider::ChatGpt, &value).is_ok(), accepted);
     }
 }
+pub(super) fn read_error(reason: super::RpcError, id: &serde_json::Value) -> serde_json::Value {
+    use super::RpcError;
+    let (message, error, retry) = match reason {
+        RpcError::Identity => ("provider, account or target identity mismatch", "identity_mismatch", None),
+        RpcError::Missing => ("browser session not found", "not_found", None),
+        RpcError::RateLimited(ms) => ("provider rate limit", "rate_limited", ms),
+        _ => unreachable!(),
+    };
+    serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":message,
+        "data":{"error":error,"retry_after_ms":retry}}})
+}

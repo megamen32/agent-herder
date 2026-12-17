@@ -1,0 +1,119 @@
+use super::{AhapError, State};
+use crate::domain::adapter::ReadError;
+use serde_json::{Value, json};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadFailure {
+    QueueTimeout,
+    RpcTimeout,
+    Closed,
+    Protocol,
+    Unavailable,
+    Unsupported,
+    Initialization,
+    Remote,
+    Identity,
+    Missing,
+    RateLimited(Option<u64>),
+}
+
+pub(super) fn safe_read(method: &str) -> bool {
+    matches!(method, "getSessionMessages" | "listSessions")
+}
+
+impl State {
+    pub(super) fn rpc_timeout(&mut self, method: &str) -> AhapError {
+        self.poison();
+        let exited = matches!(self.child.try_wait(), Ok(Some(_)));
+        self.timeout_reaped = exited && !matches!(method, "initialize" | "init");
+        eprintln!(
+            "ahap: rpc_timeout method={method} pid={} exited={exited} outcome=unknown",
+            self.child.id()
+        );
+        if safe_read(method) {
+            AhapError::Read(ReadFailure::RpcTimeout)
+        } else {
+            AhapError::OutcomeUnknown
+        }
+    }
+}
+
+impl From<ReadError> for ReadFailure {
+    fn from(_: ReadError) -> Self {
+        Self::Unavailable
+    }
+}
+
+impl From<AhapError> for ReadFailure {
+    fn from(error: AhapError) -> Self {
+        match error {
+            AhapError::Read(reason) => reason,
+            AhapError::Initialization { .. } => Self::Initialization,
+            AhapError::Protocol => Self::Protocol,
+            AhapError::Unsupported => Self::Unsupported,
+            AhapError::OutcomeUnknown => Self::Closed,
+            AhapError::Remote => Self::Remote,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+impl ReadFailure {
+    pub(super) fn remote(error: &Value) -> Self {
+        match error["data"]["error"].as_str() {
+            Some("rate_limited") => Self::RateLimited(error["data"]["retry_after_ms"].as_u64()),
+            Some("identity_mismatch") => Self::Identity,
+            Some("not_found") => Self::Missing,
+            _ => Self::Remote,
+        }
+    }
+
+    pub fn diagnostic(self, owner: &str) -> Value {
+        let (stage, error, delay) = match self {
+            Self::QueueTimeout => ("queue", "timeout", Some(250)),
+            Self::RpcTimeout => ("rpc", "timeout", None),
+            Self::Closed => ("transport", "closed", None),
+            Self::Protocol => ("rpc", "invalid_response", None),
+            Self::Unavailable => ("adapter", "unavailable", None),
+            Self::Unsupported => ("adapter", "unsupported", None),
+            Self::Initialization => ("adapter", "initialization_failed", None),
+            Self::Remote => ("adapter", "remote_error", None),
+            Self::Identity => ("provider", "identity_mismatch", None),
+            Self::Missing => ("provider", "not_found", None),
+            Self::RateLimited(ms) => ("provider", "rate_limited", ms),
+        };
+        json!({"code":"source_unavailable","effect":"none","owner":owner,"stage":stage,
+            "error":error,"retry_after_ms":delay,"complete":false,
+            "message":format!("Не удалось прочитать данные {owner}: {stage} / {error}."),
+            "expected":"Проверяемый ответ указанного владельца.",
+            "correction":"Продолжайте с доступными источниками. Повторяйте только чтение."})
+    }
+}
+
+#[test]
+fn read_error_table_does_not_echo_remote_text() {
+    for (failure, stage, error, retry) in [
+        (ReadFailure::QueueTimeout, "queue", "timeout", Some(250)),
+        (ReadFailure::RpcTimeout, "rpc", "timeout", None),
+        (ReadFailure::Closed, "transport", "closed", None),
+        (
+            ReadFailure::remote(&json!({"data":{"error":"rate_limited","retry_after_ms":850}})),
+            "provider",
+            "rate_limited",
+            Some(850),
+        ),
+        (
+            ReadFailure::remote(&json!({"message":"private","data":{"error":"private"}})),
+            "adapter",
+            "remote_error",
+            None,
+        ),
+    ] {
+        let d = failure.diagnostic("test-owner");
+        assert_eq!(d["owner"], "test-owner");
+        assert_eq!(d["stage"], stage);
+        assert_eq!(d["error"], error);
+        assert_eq!(d["retry_after_ms"], json!(retry));
+        assert!(!d.to_string().contains("private"));
+    }
+}

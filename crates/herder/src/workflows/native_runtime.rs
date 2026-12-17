@@ -39,9 +39,14 @@ fn launch_failure(cancel: &Result<UnlaunchedCancellation, io::Error>) -> LaunchF
     }
 }
 
+enum NativeExecWorker {
+    Configured(PathBuf),
+    ServiceImage,
+}
+
 pub struct NativeExec {
     pub(super) store: ExecutionStore,
-    pub(super) worker_binary: PathBuf,
+    worker: NativeExecWorker,
     pub(super) policy: NativeExecPolicy,
     pub(super) identity: ConnectionIdentity,
     pub(super) instance_ref: String,
@@ -56,7 +61,22 @@ impl NativeExec {
     ) -> Self {
         Self {
             store,
-            worker_binary,
+            worker: NativeExecWorker::Configured(worker_binary),
+            policy,
+            identity,
+            instance_ref,
+        }
+    }
+    /// Re-execute the exact service image with its current Linux credentials.
+    pub fn new_service_worker(
+        store: ExecutionStore,
+        policy: NativeExecPolicy,
+        identity: ConnectionIdentity,
+        instance_ref: String,
+    ) -> Self {
+        Self {
+            store,
+            worker: NativeExecWorker::ServiceImage,
             policy,
             identity,
             instance_ref,
@@ -236,10 +256,15 @@ impl NativeExec {
             snapshot.worker_lock_held,
         ) == ObserveAction::Launch
         {
-            snapshot = match self
-                .store
-                .launch_prepared(&descriptor.execution_id, &self.worker_binary)
-            {
+            let launch = match &self.worker {
+                NativeExecWorker::Configured(binary) => {
+                    self.store.launch_prepared(&descriptor.execution_id, binary)
+                }
+                NativeExecWorker::ServiceImage => self
+                    .store
+                    .launch_prepared_with_service_image(&descriptor.execution_id),
+            };
+            snapshot = match launch {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     let cancellation = self.store.try_cancel_unlaunched(&descriptor.execution_id);

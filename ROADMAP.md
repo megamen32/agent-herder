@@ -1,5 +1,10 @@
 # Roadmap
 
+- [ ] #504: [Move authority storage to PostgreSQL](docs/authority-storage.md) when a second writer host or sustained queue saturation justifies it. Move SQL behind domain operations before switching adapters.
+
+- [ ] #496: Persist pending limit-handoff escalation if the relay is still down at the create or callback deadline. Reconcile the human request by its original key after recovery before retrying.
+- [ ] #496: Extract the handoff recipe's retry, deadline and escalation decisions into pure functions with table-driven tests, keeping relay calls and clock reads at the edges.
+
 - Set `AGENT_HERDER_STALL_WATCHDOG=auto` on each ChatGPT owner (maha and pro100) to discover registered sessions each tick. Only cached `running` sessions with a verified latest input qualify. Human stops and outstanding questions block recovery. Unset or `[]` disables monitoring; an explicit array limits it to the listed sessions.
 
 - [x] ChatGPT stall watchdog: opt in through `AGENT_HERDER_STALL_WATCHDOG` on the owner, e.g. `[{"session_ref":"<registered session>","interval_secs":1800,"cooldown_secs":1800}]`. Both durations are optional; cooldown defaults to the sampling interval. Uses the existing automation tick and the mounted page cache. Only `continue` is enabled. After three attempts with no progress the next eligible sample creates a human request. Discover it with `human_request_get` using the session reference and `request_id: "pending"`; resolve using the exact returned ID.
@@ -36,6 +41,7 @@
 - [ ] Review the existing npm dependency audit findings reported by `npm ci` (5 moderate, 11 high, 2 critical) and update affected dependencies after assessing impact.
 
 - [ ] Перенести AHAP-раннеры на Rust: припаркованные изменения TypeScript не проходят архитектурный запрет на новые и увеличенные файлы в `src/`; сохранить обработку событий и отсутствие повторов мутаций.
+- [ ] Перенести чтение реестра Notice Place v1 на Rust: листинг в `src/automation/v1-noticeplace-runtime.ts` увеличен (+16 строк, `f7b29c3d`) для постраничного чтения и не проходит архитектурный запрет на рост `.ts` в `src/`; сохранить отказ при неполном списке, единственную точную привязку сессии и только читающие вызовы.
 - [ ] Подключить quota/models caps к launcher при переносе TS launcher: передавать снимок capabilities из initialize адаптера; необъявленные возможности остаются выключенными.
 
 - [ ] **Установить семантический автопилот Codex после автопродолжателя и проверить его на рабочем сервере.**
@@ -99,3 +105,8 @@
 ### PR #275 — session search
 - **Известный bounded-риск вне найденных unresolved threads:** в `PhaseRunner.stop_child` (`run_phase.py`) проверять завершение всей группы процессов, а не считать завершение родителя завершением группы; исходный review thread для этого пункта не найден. Оставлено: `run_phase.py` и `PhaseRunner` отсутствуют в текущем дереве репозитория, поэтому их потребитель и место исправления не подтверждены.
 - **Не сохранять текст наблюдения без разрешённого экспорта:** для новых status/observation текст больше не индексируется, а явный export индексируется после успешного archive. Оставлено: политика и безопасное удаление уже сохранённых наблюдений требуют отдельной миграции с различением происхождения записей, которого существующая схема не хранит. [Aggregate review #275](https://github.com/megamen32/agent-herder/pull/275#pullrequestreview-6314529301)
+
+## Остатки ревью #521 (аренда: кто держит)
+- **Осиротевший держатель релиз-моста:** записи моста не несут pid, поэтому очередь не освобождает их по мёртвому процессу (каноническая аренда переживает процесс). Нужно освобождать точный осиротевший claim с проверкой execution binding и execution lock, затем очередь. Исходный тред: [#521](https://github.com/megamen32/agent-herder/pull/521).
+- **Текст цели для релиз-моста:** `purpose` сейчас передаётся только через `resource_acquire` (`info`); TS-клиент релиза его не отправляет.
+- **Освобождение по queue_id:** `lease_release` освобождает по session_id; привязать к queue_id, проверенному под той же блокировкой.
