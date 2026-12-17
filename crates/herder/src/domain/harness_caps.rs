@@ -19,6 +19,7 @@ pub struct HarnessCaps {
     pub harness: String,
     pub stop_hook_ingress: Option<String>,
     pub single_turn: bool,
+    pub idle_continuation: bool,
     /// The adapter reports GenUI handoff buttons of a finished turn and can click them.
     pub gen_ui_handoff: bool,
     pub quick_snapshot: bool,
@@ -116,6 +117,7 @@ impl HarnessCaps {
                 == Some(&Value::Bool(true)),
             cold_busy_queue: caps.get("coldBusyQueue") == Some(&Value::Bool(true)),
             single_turn: flag("singleTurn"),
+            idle_continuation: flag("idleContinuation"),
             gen_ui_handoff: flag("genUiHandoff"),
             turn_receipt: flag("turnReceipt"),
             external_receipts: flag("externalReceipts"),

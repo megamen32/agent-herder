@@ -1,17 +1,15 @@
 //! Account telemetry from the same three read-only endpoints as the TypeScript quota lens.
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, redirect::Policy};
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// One provider read must not stall the whole lens. Measured from this host:
 /// the TLS handshake to chatgpt.com alone takes 0.4-1.8 s and the usage
 /// response arrives in 1.5-3.4 s, so a shorter budget drops healthy reads.
-const READ_BUDGET: Duration = Duration::from_millis(4000);
+pub(crate) const READ_BUDGET: Duration = Duration::from_millis(4000);
 
 pub fn adapter(provider: &str, base_url: Option<&str>) -> &'static str {
     let host = base_url
@@ -98,11 +96,17 @@ fn normalize(provider: &str, status: u16, body: &Value, now_ms: i64) -> Value {
     if !(200..300).contains(&status) {
         return unavailable(provider, "provider_http_error");
     }
-    if code
-        .as_deref()
-        .is_some_and(|c| c != "0" && !(provider == "glm" && c == "200"))
-    {
-        return result;
+    let failed = body["success"] == false
+        || code
+            .as_deref()
+            .is_some_and(|c| c != "0" && !(provider == "glm" && c == "200"));
+    if failed {
+        let reason = super::quota_envelope::classify(
+            provider,
+            code.as_deref(),
+            super::quota_envelope::message(body),
+        );
+        return unavailable(provider, reason);
     }
     let mut windows = Vec::new();
     let mut limited = false;
@@ -157,17 +161,8 @@ fn normalize(provider: &str, status: u16, body: &Value, now_ms: i64) -> Value {
             }
         }
         "minimax" => {
-            for row in data["model_remains"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|r| {
-                    matches!(
-                        r["model_name"].as_str(),
-                        Some("general" | "MiniMax-M3.1-Flash")
-                    ) || r["model"] == "MiniMax-M3.1-Flash"
-                })
-            {
+            let rows = data["model_remains"].as_array().map(Vec::as_slice);
+            for row in super::quota_envelope::minimax_rows(rows.unwrap_or_default()) {
                 for (kind, remaining, deadline) in [
                     ("interval", "current_interval_remaining_percent", "end_time"),
                     (
@@ -176,10 +171,13 @@ fn normalize(provider: &str, status: u16, body: &Value, now_ms: i64) -> Value {
                         "weekly_end_time",
                     ),
                 ] {
+                    if kind == "weekly" && !super::quota_envelope::minimax_weekly_applies(row) {
+                        continue;
+                    }
                     let rem = pct(&row[remaining]);
                     let reset = row[deadline].as_i64();
                     complete &= rem.is_some() && reset.is_none_or(|ms| ms > now_ms);
-                    limited |= rem == Some(0.);
+                    limited |= rem == Some(0.) && reset.is_none_or(|ms| ms > now_ms);
                     let mut observed =
                         window(kind, rem.map(|p| 100. - p), reset.map(|ms| ms / 1000));
                     for suffix in ["total_count", "usage_count"] {
@@ -188,11 +186,11 @@ fn normalize(provider: &str, status: u16, body: &Value, now_ms: i64) -> Value {
                             observed[&field] = json!(value);
                         }
                     }
-                    observed["model"] = json!(if row["model_name"] == "general" {
-                        "general"
-                    } else {
-                        "MiniMax-M3.1-Flash"
-                    });
+                    observed["model"] = row
+                        .get("model_name")
+                        .or_else(|| row.get("model"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
                     windows.push(observed);
                 }
             }
@@ -228,7 +226,7 @@ fn setting(name: &str) -> Option<String> {
     env::var(name).ok().filter(|s| !s.trim().is_empty())
 }
 // Quota display must not stall on a FIFO, device or unbounded credential file.
-fn credential_file(path: &std::path::Path) -> Option<Vec<u8>> {
+pub(crate) fn credential_file(path: &std::path::Path) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
@@ -246,28 +244,7 @@ fn credential_file(path: &std::path::Path) -> Option<Vec<u8>> {
     file.take(128 * 1024 + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() <= 128 * 1024).then_some(bytes)
 }
-fn codex_credentials(home: Option<&std::path::Path>) -> Option<(String, Option<String>)> {
-    let path = home
-        .map(|p| p.join("auth.json"))
-        .or_else(|| setting("QUOTA_LENS_CODEX_AUTH").map(PathBuf::from))
-        .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".codex/auth.json")))?;
-    let data: Value = serde_json::from_slice(&credential_file(&path)?).ok()?;
-    let token = data.pointer("/tokens/access_token")?.as_str()?.to_owned();
-    let account = data
-        .pointer("/tokens/account_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            let decoded = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
-            let claims: Value = serde_json::from_slice(&decoded).ok()?;
-            claims["https://api.openai.com/auth"]["chatgpt_account_id"]
-                .as_str()
-                .map(str::to_owned)
-        });
-    Some((token, account))
-}
-async fn fetch(
+pub(crate) async fn fetch(
     client: &Client,
     provider: &str,
     endpoint: &str,
@@ -327,45 +304,45 @@ fn unparsed(provider: &str, status: u16) -> Value {
         unknown(provider)
     }
 }
+pub(crate) fn client() -> Option<Client> {
+    // Measured: the TLS handshake alone costs 0.4-1.8 s and the usage response
+    // arrives within 3.4 s, so 900 ms cut off a healthy provider read.
+    Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_millis(3500))
+        .user_agent("agent-herder-quota-lens/1.0")
+        .build()
+        .ok()
+}
+
+pub(crate) fn endpoint(provider: &str) -> Option<&'static str> {
+    match provider {
+        "glm" => Some("https://api.z.ai/api/monitor/usage/quota/limit"),
+        "minimax" => Some("https://www.minimax.io/v1/token_plan/remains"),
+        "codex" => Some("https://chatgpt.com/backend-api/wham/usage"),
+        _ => None,
+    }
+}
+
 pub async fn read_provider(provider: &str, home: Option<&std::path::Path>) -> Value {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64;
-    // Measured: the TLS handshake alone costs 0.4-1.8 s and the usage response
-    // arrives within 3.4 s, so 900 ms cut off a healthy provider read.
-    let Ok(client) = Client::builder()
-        .redirect(Policy::none())
-        .timeout(Duration::from_millis(3500))
-        .user_agent("agent-herder-quota-lens/1.0")
-        .build()
-    else {
+    let Some(client) = client() else {
         return unavailable(provider, "adapter_error");
     };
-    let (endpoint, credentials) = match provider {
-        "glm" => (
-            "https://api.z.ai/api/monitor/usage/quota/limit",
-            ["ANTHROPIC_AUTH_TOKEN", "ZAI_API_KEY", "GLM_API_KEY"]
-                .into_iter()
-                .find_map(setting)
-                .or_else(|| {
-                    String::from_utf8(credential_file(std::path::Path::new(&setting(
-                        "AGENT_HERDER_GLM_TOKEN_FILE",
-                    )?))?)
-                    .ok()
-                })
-                .filter(|t| !t.trim().is_empty())
-                .map(|t| (t, None)),
-        ),
-        "minimax" => (
-            "https://www.minimax.io/v1/token_plan/remains",
-            setting("MINIMAX_API_KEY").map(|t| (t, None)),
-        ),
-        "codex" => (
-            "https://chatgpt.com/backend-api/wham/usage",
-            codex_credentials(home),
-        ),
+    let credentials = match provider {
+        "glm" => crate::application::plan_credentials::herder_glm_key().map(|t| (t, None)),
+        "minimax" => setting("MINIMAX_API_KEY")
+            .or_else(|| super::opencode_auth::read("minimax", credential_file))
+            .map(|t| (t, None)),
+        "codex" => crate::application::plan_credentials::codex_cli_entry(home)
+            .map(|e| (e.token.unwrap_or_default(), e.account)),
         _ => return unavailable(provider, "unsupported_provider"),
+    };
+    let Some(endpoint) = endpoint(provider) else {
+        return unavailable(provider, "unsupported_provider");
     };
     let mut result = fetch(&client, provider, endpoint, credentials, now).await;
     result["call_count_exhausted"] = json!(exhausted(provider, &result));
@@ -397,7 +374,16 @@ async fn read_uncached() -> Value {
         .as_millis() as i64;
     // Every reader runs in parallel under its own bounded budget, so a slow or
     // unreachable provider answers with a named reason instead of stalling.
+    // GLM and Codex read every account the local stores hold; MiniMax stays a
+    // single-key reading.
     let one = |provider: &'static str| async move {
+        bounded_with(READ_BUDGET, move || async move {
+            Ok(super::plan_pool::read(provider, None).await)
+        })
+        .await
+        .unwrap_or_else(|reason| unavailable(provider, reason))
+    };
+    let minimax_one = |provider: &'static str| async move {
         bounded_with(READ_BUDGET, move || async move {
             Ok(read_provider(provider, None).await)
         })
@@ -413,11 +399,57 @@ async fn read_uncached() -> Value {
             json!({"provider":"opencodex","state":"unknown","error_class":reason,"model_windows":"unavailable","windows":[]})
         })
     };
-    let (glm, minimax, codex, opencodex) =
-        tokio::join!(one("glm"), one("minimax"), one("codex"), ocx());
+    // The router's per-account windows join each plan reading; an absent
+    // router store adds nothing.
+    let pool = |provider: &'static str| async move {
+        bounded_with(READ_BUDGET, move || async move {
+            Ok(crate::application::plan_accounts::read(provider).await)
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let openrouter = || async move {
+        bounded_with(READ_BUDGET, move || async move {
+            Ok(super::openrouter_credits::read().await)
+        })
+        .await
+        .unwrap_or_else(
+            |reason| json!({"provider":"openrouter","state":"unknown","error_class":reason}),
+        )
+    };
+    let ((glm, glm_pool), (minimax, minimax_pool), codex, opencodex, (or_direct, or_pool, or_live)) = tokio::join!(
+        async { tokio::join!(one("glm"), pool("glm")) },
+        async { tokio::join!(minimax_one("minimax"), pool("minimax")) },
+        one("codex"),
+        ocx(),
+        async {
+            tokio::join!(openrouter(), pool("openrouter"), async {
+                bounded_with(READ_BUDGET, || async {
+                    Ok(super::omniroute_credits::read().await)
+                })
+                .await
+                .ok()
+                .flatten()
+            })
+        },
+    );
+    let joined = |direct: Value, pool: Option<Value>, provider: &str| {
+        let mut row = crate::application::plan_accounts::merge(direct, pool);
+        row["call_count_exhausted"] = json!(exhausted(provider, &row));
+        row
+    };
+    let glm = joined(glm, glm_pool, "glm");
+    let minimax = joined(minimax, minimax_pool, "minimax");
+    let mut openrouter = or_direct;
+    if let Some(mut pool) = or_pool {
+        openrouter["accounts"] = pool["accounts"].take();
+        openrouter["windows"] = pool["windows"].take();
+    }
+    let openrouter = super::omniroute_credits::merge(openrouter, or_live);
     // `providers` keeps its published three-plan contract; the account-pool
-    // facts are a sibling field.
-    json!({"checkedAt":chrono::DateTime::from_timestamp_millis(now).map(|t|t.to_rfc3339()),"providers":[glm,minimax,codex],"opencodex":opencodex})
+    // facts and the dollar-balance provider are sibling fields.
+    json!({"checkedAt":chrono::DateTime::from_timestamp_millis(now).map(|t|t.to_rfc3339()),"providers":[glm,minimax,codex],"opencodex":opencodex,"openrouter":openrouter})
 }
 #[cfg(test)]
 mod tests {
@@ -486,6 +518,11 @@ mod tests {
                 200,
                 json!({"model_remains":[{"model_name":"general","end_time":1,"current_interval_remaining_percent":40,"current_weekly_remaining_percent":20}]}),
             ),
+            (
+                "minimax",
+                200,
+                json!({"model_remains":[{"model_name":"general","end_time":1,"current_interval_remaining_percent":0,"current_weekly_remaining_percent":20}]}),
+            ),
             ("codex", 503, json!({})),
             ("codex", 200, json!({"rate_limit":{"allowed":true}})),
         ] {
@@ -493,6 +530,20 @@ mod tests {
             assert_eq!(result["state"], "unknown");
             assert!(result["used_percent"].is_null());
         }
+    }
+    #[test]
+    fn a_failed_envelope_names_its_reason() {
+        let g = json!({"code":500,"msg":"当前用户不存在coding plan","success":false});
+        assert_eq!(
+            normalize("glm", 200, &g, 0)["error_class"],
+            "no_active_plan"
+        );
+        let m = json!({"base_resp":{"status_code":1008,"status_msg":"insufficient balance"}});
+        assert_eq!(
+            normalize("minimax", 200, &m, 0)["error_class"],
+            "insufficient_balance"
+        );
+        assert_eq!(normalize("minimax", 200, &m, 0)["state"], "unknown");
     }
     #[test]
     fn non_json_body_keeps_the_http_status_as_the_reason() {

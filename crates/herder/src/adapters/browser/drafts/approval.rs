@@ -35,6 +35,19 @@ pub(super) fn check_restart(store: &DraftStore, id: &str, route: &str) {
             .bind_checked(id, route, "message", "tab-2", Some("expected"))
             .unwrap();
     }
+    let clean = store.create("clean").unwrap().id;
+    store.begin(&clean).unwrap();
+    store
+        .arm_chatgpt(&clean, "input-3", "text", "ticket-3", "tab-3", vec![])
+        .unwrap();
+    store.uncertain(&clean).unwrap();
+    store
+        .bind_checked(&clean, route, "message", "tab-3", None)
+        .unwrap();
+    assert!(
+        !store.approval_pending(&clean).unwrap(),
+        "a clean bind leaves no question"
+    );
 }
 
 fn needs_update(
@@ -86,6 +99,13 @@ impl DraftStore {
             &self.target_binding,
             self.legacy_target_binding.as_deref(),
         ))
+    }
+    /// A question already shown to the owner keeps the decision with the owner.
+    pub(in crate::adapters::browser) fn approval_pending(&self, id: &str) -> io::Result<bool> {
+        let (provider, dir, guard) = self.directory(false)?;
+        guard.lock_shared()?;
+        let record = read_record(&dir, provider, id)?;
+        Ok(record.extra.contains_key("bindingApproval"))
     }
     // Once a candidate is shown, late receipt recovery cannot silently override the answer.
     pub(in crate::adapters::browser) fn require_approval(

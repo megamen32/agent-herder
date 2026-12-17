@@ -1,0 +1,78 @@
+/* A docked column on desktop; an explicit separate view on narrow screens. */
+@media (min-width: 901px) and (max-width: 1180px) {
+  .oc-app:not(.no-sessions):not(.no-inspector) {
+    grid-template-columns: var(--navigation-rail-width, 132px) clamp(176px, 22vw, 260px) minmax(0, 1fr) clamp(252px, 27vw, 300px);
+  }
+  .oc-app.no-sessions:not(.no-inspector) {
+    grid-template-columns: var(--navigation-rail-width, 132px) 0 minmax(0, 1fr) clamp(252px, 27vw, 300px);
+  }
+}
+.inspector-pane {
+  position: static;
+  align-self: stretch;
+  min-height: 0;
+  width: auto;
+  gap: 12px;
+  padding: 0 16px 22px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  box-shadow: none;
+}
+.inspector-pane .inspector-heading {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--border);
+  padding: 10px 0;
+  margin: 0;
+}
+.inspector-heading h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: 0;
+}
+.inspector-overview {
+  border-radius: var(--radius-m, 12px);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  padding: 12px;
+  order: -1;
+}
+.inspector-overview .inspector-title { font-size: 14px; line-height: 1.4; margin: 0 0 5px; }
+.inspector-overview .inspector-status { margin: 0; }
+.inspector-overview dl {
+  margin: 12px 0 0;
+  padding-top: 9px;
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 5px 10px;
+  font-size: 12px;
+}
+.inspector-overview dt, .inspector-overview dd { margin: 0; letter-spacing: 0; text-transform: none; font-size: inherit; }
+.inspector-section { border: 1px solid var(--border); border-radius: var(--radius-m, 12px); }
+.inspector-section > summary { cursor: pointer; font-weight: 560; font-size: 13px; padding: 10px 12px; }
+.inspector-section[open] > summary { border-bottom: 1px solid var(--border); }
+.inspector-section-body { display: grid; gap: 12px; padding: 12px; }
+.inspector-section-body textarea {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s, 8px);
+  background: var(--surface-1);
+  color: var(--text);
+  resize: vertical;
+}
+@media (max-width: 900px) {
+  .oc-app.mobile-chat-active:not(.no-inspector) > .chat-pane { display: none; }
+  .oc-app.mobile-chat-active:not(.no-inspector) > .inspector-pane {
+    border-left: 0;
+    height: 100%;
+    padding-bottom: max(22px, env(safe-area-inset-bottom));
+  }
+  .oc-app.mobile-sessions-active > .inspector-pane { display: none; }
+}

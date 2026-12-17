@@ -609,15 +609,9 @@ fn codex_kind() -> String {
     THREAD_OWNER.into()
 }
 
-#[derive(Clone)]
-pub struct OpenedOwner {
-    pub authority: ScopedAuthority,
-    pub owner: OwnerProfile,
-    pub database: PathBuf,
-    pub legacy_workflow_owner: bool,
-    pub gate: PathBuf,
-    pub generation: String,
-}
+#[path = "scoped_opened_owner.rs"]
+mod opened_owner;
+pub use opened_owner::OpenedOwner;
 
 /// Reject symlinks and any executable path component writable by another UID.
 fn trusted_executable(path: &Path) -> io::Result<()> {
@@ -837,14 +831,7 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
     }) {
         return Err(invalid().into());
     }
-    Ok(OpenedOwner {
-        authority,
-        legacy_workflow_owner: owner.has_native_codex_binding(),
-        owner,
-        database: profile.database,
-        gate: profile.gate,
-        generation: profile.generation,
-    })
+    Ok(OpenedOwner::new(authority, owner, profile.database, profile.gate, profile.generation))
 }
 
 /// A protected profile grants only exact existing native identities in its

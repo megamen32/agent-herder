@@ -5,12 +5,16 @@ mod drafts;
 mod extension;
 mod refusal;
 pub use refusal::Refusal;
+#[cfg(unix)]
+mod tab_capacity;
 mod tab_choice;
 #[cfg(unix)]
 #[path = "drafts/tab_memory.rs"]
 mod tab_memory;
 #[cfg(unix)]
 mod tab_open;
+#[cfg(unix)]
+mod tab_room;
 pub(crate) mod page;
 #[cfg(unix)]
 mod port;

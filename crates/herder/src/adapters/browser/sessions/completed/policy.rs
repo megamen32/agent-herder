@@ -1,4 +1,32 @@
 use super::*;
+use std::collections::BTreeMap;
+
+pub(super) fn replacement<'a>(
+    entries: &BTreeMap<String, u64>,
+    drafts: &'a [Draft],
+    reader: &str,
+) -> Option<(u64, &'a str)> {
+    let current = reader.strip_prefix("bezbrowser-tab-")?.parse().ok()?;
+    let home = *entries.get("anchor")?;
+    if current == home {
+        return None;
+    }
+    let route = |tab| {
+        let remote = drafts
+            .iter()
+            .find(|d| entries.get(&d.id) == Some(&tab))?
+            .remote_id
+            .as_deref()?;
+        binding(drafts, remote, tab, Some(entries))?;
+        Some(remote)
+    };
+    let remote = route(current)?;
+    let prefix = format!("idle:{remote}:");
+    if !entries.keys().any(|key| key.starts_with(&prefix)) {
+        return None;
+    }
+    Some((home, route(home)?))
+}
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Publication {
@@ -96,6 +124,33 @@ mod tests {
             assert_eq!(binding(&ds, remote, tab, Some(&map)).is_some(), ok);
         }
         assert!(binding(&[d.clone(), d.clone()], "chat", 7, None).is_none());
+        let home = Draft {
+            id: "draft:b".into(),
+            remote_id: Some("home".into()),
+            target_id: Some("bezbrowser-tab-6".into()),
+            ..d.clone()
+        };
+        let pair = [d.clone(), home];
+        for (reader, anchor, idle, expected) in [
+            (7, 6, true, Some((6, "home"))),
+            (7, 6, false, None),
+            (7, 7, true, None),
+            (7, 5, true, None),
+            (9, 6, true, None),
+        ] {
+            let mut entries = BTreeMap::from([
+                ("anchor".into(), anchor),
+                ("draft:a".into(), 7),
+                ("draft:b".into(), 6),
+            ]);
+            if idle {
+                entries.insert("idle:chat:answer".into(), 1);
+            }
+            assert_eq!(
+                replacement(&entries, &pair, &format!("bezbrowser-tab-{reader}")),
+                expected
+            );
+        }
         assert!(
             binding(
                 &[Draft {

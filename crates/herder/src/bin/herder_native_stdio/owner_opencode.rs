@@ -676,6 +676,7 @@ pub struct BoundOwner {
     pub(super) callback_control: Option<CallbackCodex>,
     pub(super) callback_events: Option<herder::adapters::opencode::connection::OpenCodeConnection>,
     pub adapter_available: bool,
+    pub canonical_chat_owner: bool,
     pub workflow_engine: bool,
     pub legacy_workflow_owner: bool,
     pub autopilot:
@@ -727,10 +728,7 @@ pub(super) fn open_adapter(
         None => return Err("missing trusted AHAP runner".into()),
     };
     let mut env = vec![
-        (
-            "HOME".into(),
-            owner.code_home.to_string_lossy().into_owned(),
-        ),
+        ("HOME".into(), owner.code_home.to_string_lossy().into_owned()),
         ("PATH".into(), "/usr/bin:/bin".into()),
     ];
     if let Some(endpoint) = owner.ahap_base_url.clone() {
@@ -809,6 +807,7 @@ pub fn build_with_registry(
         instance_id: opened.owner.instance.clone(),
     };
     let model_source = super::owner_policy::models::Source::profile(&opened.owner);
+    let canonical_chat_owner = opened.owner.canonical_chat_owner();
     let harness = opened.owner.kind.clone();
     let (adapter, delivery_mode) = match open_adapter(&opened.owner, &instance) {
         Ok(adapter) => adapter,
@@ -1001,7 +1000,7 @@ pub fn build_with_registry(
             policy.clone(),
         )
         .with_workflow_jobs(Some(workflow_jobs))
-        .with_stall_watchdog(adapter.clone(), std::env::var("AGENT_HERDER_STALL_WATCHDOG").ok().as_deref()).with_auto_continue(std::env::var("AGENT_HERDER_CHATGPT_AUTO_CONTINUE").ok().as_deref(), std::env::var("AGENT_HERDER_CHATGPT_AUTO_CONTINUE_LIMIT").ok().as_deref())
+        .with_owner_watchdog(adapter.clone())
         .with_automatic_continuation(automatic_continuation)
         .with_recovery_handoff(handoff, adapter.clone()),
     );
@@ -1042,6 +1041,7 @@ pub fn build_with_registry(
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
     Ok(BoundOwner {
+        canonical_chat_owner,
         callback_mode: automatic_continuation.then_some(if delivery_mode == SendMode::Start {
             catalog::DeliveryMode::Start
         } else {

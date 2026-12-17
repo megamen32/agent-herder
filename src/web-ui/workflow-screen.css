@@ -1,6 +1,5 @@
 .workflow-page { min-height: 0; flex: 1; overflow: auto; padding: 28px; background: var(--bg); color: var(--text); }
 .workflow-hero { display: flex; align-items: flex-start; justify-content: space-between; gap: 28px; max-width: 1500px; margin: 0 auto 22px; }
-.workflow-hero h2 { margin: 5px 0 7px; font-size: 30px; font-weight: 550; }
 .workflow-hero p, .workflow-section-heading p, .workflow-inspection-note { margin: 0; color: var(--muted); line-height: 1.55; }
 .workflow-summary { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
 .workflow-summary span { display: grid; gap: 2px; min-width: 110px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-1); color: var(--muted); font-size: 11px; }
@@ -143,4 +142,70 @@
 @media (prefers-reduced-motion: reduce) {
   .workflow-loading-dot { animation: none; }
   .workflow-automation header > button span { transition: none; }
+}
+
+.workflow-flow { display: block; max-width: 100%; height: auto; margin: 0 auto 10px; overflow: visible; }
+.workflow-flow marker path { fill: var(--muted); }
+.workflow-flow-edge { fill: none; stroke: var(--border); stroke-width: 1.6; stroke-dasharray: 4 4; }
+.workflow-flow-edge.done { stroke: color-mix(in srgb, var(--status-done) 65%, var(--border)); stroke-dasharray: none; }
+.workflow-flow-node rect { fill: var(--surface-2); stroke: var(--border); stroke-width: 1.2; }
+.workflow-flow-node .workflow-flow-bar { fill: var(--muted); stroke: none; }
+.workflow-flow-kind-agent .workflow-flow-bar { fill: var(--accent); }
+.workflow-flow-kind-phase .workflow-flow-bar, .workflow-flow-kind-trigger .workflow-flow-bar { fill: var(--status-running); }
+.workflow-flow-kind-wait .workflow-flow-bar, .workflow-flow-kind-branch .workflow-flow-bar, .workflow-flow-kind-retry .workflow-flow-bar { fill: var(--status-waiting); }
+.workflow-flow-kind-receipt .workflow-flow-bar, .workflow-flow-kind-end .workflow-flow-bar { fill: var(--status-done); }
+.workflow-flow-completed rect:first-of-type { stroke: color-mix(in srgb, var(--status-done) 55%, var(--border)); }
+.workflow-flow-failed rect:first-of-type { stroke: var(--status-error); fill: color-mix(in srgb, var(--status-error) 10%, var(--surface-2)); }
+.workflow-flow-running rect:first-of-type, .workflow-flow-waiting rect:first-of-type { stroke: var(--status-running); }
+.workflow-flow-unknown rect:first-of-type, .workflow-flow-pending rect:first-of-type { stroke-dasharray: 5 4; }
+.workflow-flow-current rect:first-of-type { stroke: var(--status-running); stroke-width: 2.4; stroke-dasharray: none; animation: workflow-flow-pulse 1.6s ease-in-out infinite; }
+.workflow-flow text { fill: var(--text); font-family: inherit; }
+.workflow-flow-kind { fill: var(--muted) !important; font-size: 9px; letter-spacing: .08em; text-transform: uppercase; }
+.workflow-flow-title { font-size: 12.5px; font-weight: 550; }
+.workflow-flow-status { fill: var(--muted) !important; font-size: 10px; }
+.workflow-flow-current .workflow-flow-status { fill: var(--status-running) !important; }
+.workflow-flow-failed .workflow-flow-status { fill: var(--status-error) !important; }
+.workflow-flow a .workflow-flow-title { fill: var(--accent); }
+.workflow-step-list { margin: 0 0 12px; }
+.workflow-step-list summary { margin-bottom: 8px; color: var(--muted); font-size: 11px; cursor: pointer; }
+@keyframes workflow-flow-pulse { 50% { stroke-opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .workflow-flow-current rect:first-of-type { animation: none; } }
+
+/* The definition workspace starts with the work, not the dashboard. */
+.workflow-hero[hidden] { display: none; }
+.workflow-page-code { padding: clamp(10px, 2vw, 22px); }
+.workflow-page-code .workflow-tabs { margin-bottom: 10px; }
+.workflow-definition-layout {
+  grid-template-columns: minmax(0, .9fr) minmax(0, 1.35fr);
+  align-items: start; gap: 10px; min-height: 0;
+}
+.workflow-definition-toolbar {
+  grid-column: 1 / -1; display: flex; align-items: flex-end; gap: 8px; min-width: 0;
+}
+.workflow-definition-picker { display: grid; min-width: 0; gap: 3px; flex: 1; max-width: 440px; font-size: 12px; color: var(--muted); }
+.workflow-definition-picker select {
+  min-width: 0; width: 100%; min-height: 38px; padding: 6px 9px;
+  color: var(--text); background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px;
+}
+.workflow-definition-toolbar > button { flex: 0 0 auto; min-height: 38px; }
+.workflow-definition-layout > .workflow-diagram { grid-column: auto; overflow: hidden; }
+.workflow-diagram > header, .workflow-editor > .workflow-panel-heading { padding: 9px 13px; align-items: center; }
+.workflow-diagram > header h3, .workflow-editor > .workflow-panel-heading h3 { margin: 0; }
+.workflow-diagram .workflow-step-group { padding: 8px 12px 10px; }
+.workflow-diagram .workflow-step-heading { margin-bottom: 5px; }
+.workflow-diagram-scroll {
+  overflow: auto; max-height: clamp(180px, 49dvh, 500px); border-radius: 8px;
+  background: var(--bg);
+}
+.workflow-diagram-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.workflow-diagram-scroll .workflow-flow { margin: 0 auto; }
+.workflow-editor .workflow-code-field { display: flex; flex-direction: column; flex: 0 0 auto; padding: 6px 12px 0; }
+.workflow-editor .workflow-code-field > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.workflow-editor .workflow-code-field textarea { height: clamp(220px, 49dvh, 500px); min-height: 160px; }
+.workflow-run-extras { grid-column: 1 / -1; min-width: 0; }
+.workflow-run-extras > summary { cursor: pointer; padding: 8px 2px; color: var(--muted); }
+@media (max-width: 760px) {
+  .workflow-definition-layout { grid-template-columns: minmax(0, 1fr); }
+  .workflow-diagram-scroll { max-height: clamp(128px, 24dvh, 190px); }
+  .workflow-editor .workflow-code-field textarea { height: 260px; }
 }

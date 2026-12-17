@@ -15,6 +15,8 @@ struct Browser {
     page: Arc<Page>,
     native: Arc<Native>,
     interrupts: AtomicUsize,
+    /// The page probe reports an input the watchdog cannot correlate.
+    flap: AtomicBool,
 }
 impl BrowserInputInterrupt for Browser {
     fn watchdog_supported(&self) -> bool {
@@ -22,8 +24,15 @@ impl BrowserInputInterrupt for Browser {
     }
     fn watchdog_observe(&self, _: &SessionAddress) -> Option<Value> {
         let key = self.native.last_key.lock().unwrap().clone()?;
-        Some(serde_json::json!({"status":*self.page.status.lock().unwrap(),
-            "assistant":*self.page.answer.lock().unwrap(),"input":format!("fixture-{key}")}))
+        let input = if self.flap.load(Ordering::SeqCst) {
+            "flap".to_owned()
+        } else {
+            format!("fixture-{key}")
+        };
+        Some(
+            serde_json::json!({"status":*self.page.status.lock().unwrap(),
+            "assistant":*self.page.answer.lock().unwrap(),"input":input}),
+        )
     }
     fn input_message_id(&self, id: &str) -> Option<String> {
         Some(id.into())
@@ -82,6 +91,8 @@ enum Case {
     Held,
     /// A finished session nobody watched, as after a rollout, until a new input arrives.
     Resting,
+    /// The page probe never correlates its input; the history read settles the turn.
+    Flaps,
     /// The first delivery fails before any intent exists.
     Retry,
     /// The mode is switched off between that failure and the next check.
@@ -138,7 +149,9 @@ async fn run(case: Case) {
         .await;
     assert_eq!(o.native.submits.load(Ordering::SeqCst), 1);
     let parent = match case {
-        Case::CloudParent => r#"{"hostId":"claude-web","harness":"claude","nativeSessionId":"session_parent"}"#,
+        Case::CloudParent => {
+            r#"{"hostId":"claude-web","harness":"claude","nativeSessionId":"session_parent"}"#
+        }
         _ => r#"{"hostId":"node","harness":"codex","nativeSessionId":"parent"}"#,
     };
     if case != Case::Unattributed {
@@ -151,7 +164,11 @@ async fn run(case: Case) {
     }
     let o = Arc::new(o);
     let page = Arc::new(Page {
-        status: Mutex::new(if case == Case::Resting { "idle" } else { "running" }),
+        status: Mutex::new(if case == Case::Resting {
+            "idle"
+        } else {
+            "running"
+        }),
         answer: Mutex::new(
             match case {
                 Case::Question => "Какой вариант: A или B?",
@@ -164,6 +181,7 @@ async fn run(case: Case) {
         page: page.clone(),
         native: o.native.clone(),
         interrupts: AtomicUsize::new(0),
+        flap: AtomicBool::new(case == Case::Flaps),
     });
     let recording = Arc::new(Recording {
         inner: initial.clone(),
@@ -235,6 +253,7 @@ async fn run(case: Case) {
     tick().tick(&identity()).await;
     let continuations = match case {
         Case::Continue | Case::Stalled | Case::Limit | Case::LostAck | Case::Progress => 1,
+        Case::CloudParent => 1,
         _ => 0,
     };
     assert_eq!(sent().len(), continuations, "{case:?}");
@@ -242,13 +261,24 @@ async fn run(case: Case) {
         assert_eq!(sent()[0].1, "продолжай");
         assert!(sent()[0].0.starts_with("auto-continue:"), "{}", sent()[0].0);
     }
-    let questions = match case {
-        Case::Question => 1,
-        _ => 0,
+    let readiness = || -> Vec<(String, String)> {
+        let c = Connection::open(&o.store.db).unwrap();
+        c.prepare("SELECT setting_key, json_extract(value_json,'$.plan') FROM settings WHERE scope LIKE '%stall-readiness%'")
+            .unwrap()
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
     };
-    assert_eq!(requests().len(), questions, "{case:?}");
+    if continuations == 1 && case != Case::LostAck && case != Case::GivesUp {
+        // An interim turn records no readiness: the run is going on.
+        assert!(readiness().is_empty(), "{case:?}");
+    }
+    assert!(requests().is_empty(), "{case:?}");
     if case == Case::Question {
-        assert!(requests()[0].contains("Какой вариант: A или B?"), "{}", requests()[0]);
+        let rows = readiness();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].1, "ask");
     }
     match case {
         // The next turn runs, then finishes with a completion report.
@@ -262,6 +292,9 @@ async fn run(case: Case) {
             due();
             tick().tick(&identity()).await;
             assert_eq!(sent().len(), 1, "nothing follows a completion report");
+            let rows = readiness();
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].1, "stop");
         }
         // The same answer after every «продолжай» is no progress: three, then a person decides.
         Case::Stalled => {
@@ -273,12 +306,15 @@ async fn run(case: Case) {
             assert!(requests().is_empty());
             due();
             tick().tick(&identity()).await;
-            assert_eq!(sent().len(), 3, "a question replaces the fourth continuation");
-            assert!(requests()[0].contains("шаг один"), "{}", requests()[0]);
-            // Asked once for this answer.
+            assert_eq!(
+                sent().len(),
+                3,
+                "the fourth continuation would repeat a stall"
+            );
+            assert!(requests().is_empty());
             due();
             tick().tick(&identity()).await;
-            assert_eq!(requests().len(), 1);
+            assert!(requests().is_empty());
             assert_eq!(sent().len(), 3);
         }
         // Every answer is new, so only the configured limit stops it.
@@ -292,8 +328,10 @@ async fn run(case: Case) {
             due();
             tick().tick(&identity()).await;
             assert_eq!(sent().len(), 2);
-            assert_eq!(requests().len(), 1);
-            assert!(requests()[0].contains("шаг три"), "{}", requests()[0]);
+            assert!(requests().is_empty());
+            let rows = readiness();
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].1, "ask");
         }
         // The same key is sent again, and the history resumes once it is delivered.
         Case::Retry => {
@@ -335,7 +373,7 @@ async fn run(case: Case) {
             assert_eq!(sent().len(), 4);
             assert!(requests().is_empty());
         }
-        // Eight attempts, each with a longer pause, then one question and no ninth attempt.
+        // Eight attempts, then a warning without a ninth attempt.
         Case::GivesUp => {
             for attempt in 2..=8 {
                 due();
@@ -346,10 +384,10 @@ async fn run(case: Case) {
             due();
             tick().tick(&identity()).await;
             assert_eq!(recording.refused.lock().unwrap().len(), 8);
-            assert_eq!(requests().len(), 1, "{:?}", requests());
+            assert!(requests().is_empty());
             due();
             tick().tick(&identity()).await;
-            assert_eq!(requests().len(), 1);
+            assert!(requests().is_empty());
             assert_eq!(recording.refused.lock().unwrap().len(), 8);
             assert!(sent().is_empty());
         }
@@ -367,15 +405,15 @@ async fn run(case: Case) {
             assert_eq!(sent().len(), 1);
             assert_eq!(sent()[0].0, refused[0]);
         }
-        // Taken by the adapter without a receipt: a person is asked once and it is not resent.
+        // Taken by the adapter without a receipt: neither ask nor resend.
         Case::LostAck => {
             due();
             tick().tick(&identity()).await;
             assert_eq!(sent().len(), 1);
-            assert_eq!(requests().len(), 1, "{:?}", requests());
+            assert!(requests().is_empty());
             due();
             tick().tick(&identity()).await;
-            assert_eq!(requests().len(), 1);
+            assert!(requests().is_empty());
             assert_eq!(sent().len(), 1);
         }
         // A new input that finishes between two checks is still watched.
@@ -400,6 +438,32 @@ async fn run(case: Case) {
             tick().tick(&identity()).await;
             assert_eq!(sent().len(), 1);
         }
+        // A claude.ai parent gets its run continued and one readiness record.
+        Case::CloudParent => {
+            answer("ГОТОВО: ✅ всё сделано");
+            due();
+            tick().tick(&identity()).await;
+            assert_eq!(sent().len(), 1, "a completion report continues nothing");
+            let rows = readiness();
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].1, "stop");
+        }
+        // The page probe never correlates: three misses settle the turn from
+        // history, and the completion report becomes one readiness record.
+        Case::Flaps => {
+            *o.native.turn.lock().unwrap() = Some(NativeTurn {
+                turn_id: "fixture-first".into(),
+                status: herder::application::scoped_stop::wait_automation::NativeTurnStatus::Completed,
+                failure: None,
+                last_assistant: Some("ГОТОВО: ✅ всё сделано".into()),
+            });
+            due();
+            tick().tick(&identity()).await;
+            assert_eq!(sent().len(), 0, "nothing continues a completion report");
+            let rows = readiness();
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].1, "stop");
+        }
         _ => {}
     }
     assert_eq!(
@@ -418,7 +482,17 @@ async fn auto_continue_sends_continue_until_the_turn_reports_completion() {
 }
 
 #[tokio::test]
-async fn auto_continue_asks_a_person_at_the_limit_or_on_a_question() {
+async fn auto_continue_continues_a_claude_ai_parents_run() {
+    run(Case::CloudParent).await;
+}
+
+#[tokio::test]
+async fn auto_continue_settles_a_flapping_page_probe_from_history() {
+    run(Case::Flaps).await;
+}
+
+#[tokio::test]
+async fn auto_continue_reports_to_parent_without_owner_gate() {
     run(Case::Limit).await;
     run(Case::Question).await;
 }
@@ -432,7 +506,6 @@ async fn auto_continue_stays_out_without_notify_parent_or_when_stopped() {
     run(Case::Retry).await;
     run(Case::OffAfterRefusal).await;
     run(Case::LostAck).await;
-    run(Case::CloudParent).await;
 }
 
 #[tokio::test]

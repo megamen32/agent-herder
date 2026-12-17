@@ -5,6 +5,10 @@ use super::{
 };
 #[path = "owner_callbacks/retry.rs"]
 mod retry;
+#[path = "owner_callbacks/readiness.rs"]
+mod readiness;
+#[path = "owner_callbacks/startup.rs"]
+mod startup;
 use retry::{CallbackStamp, busy_stamp, callback_stamp, unchanged};
 use herder::{
     application::{
@@ -16,7 +20,7 @@ use herder::{
         scoped_stop::ScopedAuthority,
     },
     domain::{
-        address::{InstanceRef, SessionAddress, SessionRef},
+        address::{InstanceRef, SessionAddress},
         completion::ChildCompletion,
     },
     mcp::catalog::DeliveryPeer,
@@ -104,7 +108,7 @@ fn scan_includes(kind: ScanKind<'_>, owner: &BoundOwner, native_session_id: &str
     }
 }
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
 
@@ -184,7 +188,7 @@ fn tracked_children(binding: &BoundOwner) -> Result<Vec<TrackedChild>, &'static 
             row.map_err(|_| "callback_store_unavailable")?;
         let (parent, completion) = if explicit {
             let Ok(mut callback) = serde_json::from_str::<CloudCompletion>(&raw) else { continue };
-            if !is_claude_web(&callback.sender) { continue; }
+            if !is_claude_web(&callback.sender) || !readiness::ready(callback.not_before_ms, now()) { continue; }
             if profiles::profile(&binding.harness).callback_inputs {
                 use herder::adapters::ahap_opencode::chatgpt_callback::chatgpt_callback_input;
                 let Some(input) = chatgpt_callback_input(&callback.turn_id) else { continue };
@@ -273,46 +277,7 @@ fn callback_parent_route(
     .map(|(reference, address, _)| (reference, address))
 }
 
-use super::{owner_callback_turns::ObservedTurn, owner_enroll::profiles};
-
-fn cloud_message(harness: &str, name: &str, id: &str, turn: &ObservedTurn) -> String {
-    let (outcome, detail) = match turn.status.as_str() {
-        "failed" => (
-            "failed",
-            turn.failure
-                .clone()
-                .unwrap_or_else(|| "FAILED (failed): failed".into()),
-        ),
-        "stopped" => (
-            "interrupted",
-            turn.failure
-                .clone()
-                .unwrap_or_else(|| "FAILED (interrupted): interrupted".into()),
-        ),
-        "retrying" => (
-            "retrying",
-            "turn failed with capacity, herder retrying (attempt 1)".into(),
-        ),
-        "completed" => (
-            "completed",
-            match turn
-                .last_assistant
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(answer) if turn.enrolled_turn != turn.turn_id => {
-                    format!("finished after retry: {answer}")
-                }
-                Some(answer) => format!("finished: {answer}"),
-                None => "completed without an assistant response".to_owned(),
-            },
-        ),
-        _ => ("unknown", turn.status.clone()),
-    };
-    let harness = profiles::profile(harness).label.unwrap_or(harness);
-    format!("[herder callback] {harness} {name} ({id}) outcome={outcome}: {detail}")
-}
+use super::owner_enroll::profiles;
 
 #[cfg(test)]
 mod callback_tests {
@@ -347,56 +312,6 @@ mod callback_tests {
     #[test]
     fn codex_recovery_is_not_skipped_for_an_existing_outbox_row() {
         assert!(!skip_recorded_before_native_read(false, true));
-    }
-
-    #[test]
-    fn cloud_outcomes() {
-        use super::super::owner_callback_turns::terminal_turns;
-        let thread = json!({"turns":[
-            {"id":"a","status":"inProgress","error":{"codexErrorInfo":"serverOverloaded",
-             "message":"Selected model is at capacity. Bearer fixture"},"items":[
-             {"type":"agentMessage","phase":"commentary","text":"stale"}]},
-            {"id":"b","status":"failed","error":{"message":"another failure"}},
-            {"id":"c","status":"completed","items":[{"type":"agentMessage","phase":"final_answer","text":"done"}]},
-            {"id":"d","status":"interrupted"},
-            {"id":"e","status":"aborted"},
-            {"id":"f","status":"completed","items":[{"type":"agentMessage","phase":"commentary","text":"stale"}]}
-        ]});
-        let retries = ["b", "c", "e"].map(str::to_owned).into();
-        let outcomes: Vec<_> = terminal_turns(&thread, &retries)
-            .iter()
-            .map(|turn| cloud_message("codex", "probe", "child", turn))
-            .collect();
-        assert_eq!(
-            outcomes,
-            [
-                "[herder callback] Codex probe (child) outcome=failed: FAILED (server_overloaded): Selected model is at capacity. [redacted]",
-                "[herder callback] Codex probe (child) outcome=retrying: turn failed with capacity, herder retrying (attempt 1)",
-                "[herder callback] Codex probe (child) outcome=failed: FAILED (failed): another failure",
-                "[herder callback] Codex probe (child) outcome=completed: finished after retry: done",
-                "[herder callback] Codex probe (child) outcome=interrupted: FAILED (interrupted): interrupted",
-                "[herder callback] Codex probe (child) outcome=interrupted: FAILED (aborted): aborted",
-                "[herder callback] Codex probe (child) outcome=completed: completed without an assistant response",
-            ]
-        );
-    }
-
-    #[test]
-    fn cloud_outcome_uses_the_child_harness_label() {
-        let turn = ObservedTurn {
-            turn_id: "turn".into(),
-            enrolled_turn: "turn".into(),
-            status: "failed".into(),
-            title: None,
-            last_assistant: None,
-            cause: None,
-            failure: Some("FAILED (unrecognized_provider): Unknown provider".into()),
-        };
-
-        assert_eq!(
-            cloud_message("opencode", "session", "child", &turn),
-            "[herder callback] OpenCode session (child) outcome=failed: FAILED (unrecognized_provider): Unknown provider"
-        );
     }
 }
 
@@ -443,7 +358,7 @@ fn callback_recorded(binding: &BoundOwner, child: &str, turn: &str) -> bool {
     callback_recorded_in(&db, child, turn)
 }
 
-fn callback_recorded_in(db: &rusqlite::Connection, child: &str, turn: &str) -> bool {
+pub(super) fn callback_recorded_in(db: &rusqlite::Connection, child: &str, turn: &str) -> bool {
     let key = completion::outbox_key(child, turn);
     completion::outbox_status(db, &key).is_some()
 }
@@ -659,6 +574,9 @@ fn scan(
             if cyclic(&target, &edges[&policy.principal.0]) {
                 continue;
             }
+            // One readiness callback per continued run; interim turns stay quiet.
+            let gate = readiness::gate(child_owner, &reference, &parent);
+            readiness::emit(child_owner, &authority, &reference, &target.native_session_id, &parent, &gate);
             let controlled = child_owner.callback_control.is_some();
             let Some(((child, address), Ok(observation))) = scan_work(
                 selected_child,
@@ -711,35 +629,22 @@ fn scan(
             ) else {
                 continue;
             };
-            // A claude.ai parent is addressed by its own sender. Every other
-            // parent is addressed by the binding that will deliver to it.
-            let parent_ref = if is_claude_web(&parent) {
-                SessionRef(format!("{}:{}", profiles::WEB_HOST, parent.native_session_id))
-            } else {
-                SessionRef(format!(
-                    "callback-parent:{}:{}:{}",
-                    parent.harness, parent.host_id, parent.native_session_id
-                ))
-            };
             let wanted = observation.turns.into_iter().filter(|turn| {
-                !(completion.as_ref().is_some_and(|callback| {
-                    callback.turn_id != turn.enrolled_turn || turn.status == "needs_input"
-                }) || (completion.is_none()
-                    && explicit.contains(&(reference.clone(), turn.enrolled_turn.clone()))))
+                gate.admits(turn, completion.as_ref(), &explicit, &reference)
             });
-            for turn in reportable(wanted, is_claude_web(&parent)) {
-                let body = if is_claude_web(&parent) {
+            for turn in reportable(wanted, gate.cloud) {
+                let body = if gate.cloud {
                     let name = completion
                         .as_ref()
                         .and_then(|item| item.name.as_deref())
                         .or(turn.title.as_deref())
                         .unwrap_or("session");
-                    cloud_message(&target.harness, name, &address.native_session_id, &turn)
+                    readiness::cloud_message(&target.harness, name, &address.native_session_id, &turn)
                 } else if turn.failure.is_some() || turn.status == "retrying" {
                     format!(
                         "[Herder] Child {} {}",
                         child.0,
-                        cloud_message(
+                        readiness::cloud_message(
                             &target.harness,
                             "session",
                             &address.native_session_id,
@@ -759,7 +664,7 @@ fn scan(
                 let event = ChildCompletion {
                     event_id: turn.turn_id.clone(),
                     child: child.clone(),
-                    parent: Some(parent_ref.clone()),
+                    parent: Some(gate.parent_ref.clone()),
                     confirmed: true,
                     parent_stopped: false,
                 };
@@ -1150,23 +1055,7 @@ async fn watch_opencode_events(
 }
 
 pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
-    let cloud_bindings = bindings.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let Some(owners) = cloud_bindings.upgrade() else {
-                break;
-            };
-            // A restart can pick a different primary if an adapter is offline.
-            let mut authorities = std::collections::HashSet::new();
-            for owner in owners
-                .iter()
-                .filter(|owner| authorities.insert(&owner.policy.db))
-            {
-                owner.server.poll_codex_cloud().await;
-            }
-        }
-    });
+    startup::start(&bindings);
     let lease_bindings = bindings.clone();
     let lease_runtime = tokio::runtime::Handle::current();
     tokio::spawn(async move {
@@ -1316,6 +1205,7 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use herder::domain::address::SessionRef;
 
     #[test]
     fn callback_stamp_limits_revision_retries_and_resets_on_a_new_native_stamp() {
@@ -1559,7 +1449,7 @@ mod tests {
         row.completion = Some(CloudCompletion {
             sender: parent,
             turn_id: "turn".into(),
-            name: None,
+            name: None, not_before_ms: None,
         });
         let explicit = key(&row);
         let seen = HashMap::from([(base.clone(), CallbackStamp::settled(7))]);

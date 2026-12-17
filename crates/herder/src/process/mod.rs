@@ -20,6 +20,7 @@ pub mod scratch_policy;
 pub(crate) mod storage;
 mod types;
 mod worker;
+pub mod worker_cli;
 
 pub use native_spawn::run as run_isolated_child;
 pub use platform::{capture_process, observe_process};

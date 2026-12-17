@@ -5,22 +5,16 @@ use super::*;
 use ChatGptReadError::InvalidResponse;
 use std::fs::File;
 mod attachments;
+mod candidate;
+use candidate::{candidate, witness_intact};
 
 pub(super) enum Admission {
     Native(Option<File>),
     Return(Value),
 }
 
-pub(super) fn prepare(args: &mut Value, op: &str, scope: &str, bez: bool) {
-    args["op"] = json!(op);
-    args["scope"] = json!(scope);
-    match op {
-        "baseline" if bez => args["observeBytes"] = json!(super::super::passive::OBSERVE_BYTES),
-        "fill" => args["cdpInput"] = json!(true),
-        "click" if bez => args["cdpClick"] = json!(true),
-        _ => (),
-    }
-}
+mod request;
+pub(super) use request::{prepare, cache_miss};
 
 pub(super) fn validate(result: &Value, scope: &str) -> Result<(), ChatGptReadError> {
     match result["origin"].as_str() {
@@ -56,8 +50,13 @@ pub(super) fn blocked(
     result: &Value,
 ) -> Result<Option<Value>, ChatGptReadError> {
     let gated = gate.is_some();
-    let stored =
-        gate.is_none_or(|file| throttle::block(file, result["retryAfter"].as_str()).is_ok());
+    let delay = gate.map(|file| throttle::block(file, result["retryAfter"].as_str()));
+    if r["op"] == "read"
+        && let Some(Ok(ms)) = delay
+    {
+        return Err(ChatGptReadError::RateLimited(ms));
+    }
+    let stored = delay.is_none_or(|result| result.is_ok());
     if gated && stored && first(r) {
         return Ok(Some(pending(r)));
     }
@@ -98,11 +97,9 @@ fn turn(r: &Value, s: &Value) -> Option<Value> {
     let route = s["route"].as_str()?;
     let user = s["user"].as_str()?;
     let answer = s["answer"].as_str()?;
-    let text = s["text"].as_str()?;
     let body = s["body"].as_str()?;
     if ![route, user, answer].into_iter().all(native_id)
         || user == answer
-        || text.is_empty()
         || body.is_empty()
         || s["clicked"].as_u64()? == 0
         || s["scope"] != r["scope"]
@@ -119,6 +116,22 @@ fn turn(r: &Value, s: &Value) -> Option<Value> {
     {
         return None;
     }
+    // A reconciled send may have no prompt passage or synchronous renderedId.
+    // Display the visible answer only; never manufacture a receipt or a user row.
+    if r["op"] == "read"
+        && r["displayOnly"] == true
+        && r["gateDenied"] == true
+        && r["id"] == route
+        && s["busy"] == false
+        && body.len() <= 512 * 1024
+        && (s["renderedId"].is_null() || s["renderedId"] == user)
+        && (s["renderedId"].is_null() || s["text"].as_str().is_none_or(str::is_empty))
+    {
+        return Some(
+            json!({"id":route,"omitted":true,"messages":[{"id":answer,"role":"assistant","text":body}]}),
+        );
+    }
+    let text = s["text"].as_str().filter(|v| !v.is_empty())?;
     if first(r)
         && r["ticket"].as_str()? == s["ticket"]
         && r["before"].as_array()?.is_empty()
@@ -152,7 +165,7 @@ const DOM: &str = r#"(request,{surface}) => {
     .map(({dataset:d})=>({id:d.fileId??d.attachmentId,name:d.fileName??d.filename,mime_type:d.mimeType,size:Number(d.fileSize)}));
   const snapshot = JSON.stringify({scope:w.scope,ticket:w.ticket,target:w.target,clicked:w.clicked,wanted:w.expected,shown,
     route:w.route,locals:w.locals,known:w.known?.has(w.route),expected:w.expected?.length,
-    interrupted:w.interrupted,outsideSend:w.outsideSend,renderedId:w.renderedId,href:location.href,
+    interrupted:w.interrupted,outsideSend:w.outsideSend,degraded:w.degraded,renderedId:w.renderedId,href:location.href,
     user:p?.dataset.acceptedPromptId,search:p?.dataset.chatgptSearchMessageIds,text:passage?.innerText,
     response:r?.dataset.responseBody,answer:a?.dataset.dilMessageId,body:a?.innerText,
     local:a?.closest('[data-response-annotation-conversation]')?.dataset.responseAnnotationConversation,
@@ -179,51 +192,12 @@ pub(super) async fn display_turn(
     turn(r, &snapshot).ok_or(InvalidResponse)
 }
 
-fn candidate(s: &Value, scope: &str, ticket: &str, text: &str) -> Option<(String, String)> {
-    let route = s["href"].as_str()?.strip_prefix("https://chatgpt.com/c/")?;
-    let user = s["user"].as_str()?;
-    (native_id(route)
-        && native_id(user)
-        && s["scope"] == scope
-        && s["ticket"] == ticket
-        && s["clicked"].as_u64()? > 0
-        && s.get("target")?.is_null()
-        && attachments::matches(s)
-        && if text.is_empty() {
-            s["expected"].as_u64()? > 0 && (s["text"].is_null() || s["text"] == "")
-        } else {
-            s["text"] == text
-        })
-    .then(|| (route.into(), user.into()))
-}
-
-#[test]
-fn visible_candidate_is_not_the_navigation_witness() {
-    let s = json!({"href":"https://chatgpt.com/c/new","route":"old","user":"input","scope":"a","ticket":"t","clicked":1,"target":null,"text":"prompt"});
-    assert_eq!(
-        candidate(&s, "a", "t", "prompt"),
-        Some(("new".into(), "input".into()))
-    );
-    assert_eq!(candidate(&s, "a", "other", "prompt"), None);
-    assert_eq!(candidate(&s, "a", "t", "other"), None);
-    let mut attachment = s;
-    attachment["text"] = Value::Null;
-    assert!(candidate(&attachment, "a", "t", "").is_none());
-    attachment["expected"] = json!(1);
-    attachment["wanted"] = json!([{"id":"file-a"}]);
-    attachment["shown"] = json!([{"id":"file-b"}]);
-    assert!(candidate(&attachment, "a", "t", "").is_none());
-    attachment["shown"] = attachment["wanted"].clone();
-    assert!(candidate(&attachment, "a", "t", "").is_some());
-    assert!(candidate(&attachment, "a", "other", "").is_none());
-}
-
 impl ChatGptReader {
     pub(crate) async fn binding_candidate(
         &mut self,
         ticket: &str,
         text: &str,
-    ) -> Result<(String, String), ChatGptReadError> {
+    ) -> Result<(Option<(String, String, bool)>, bool), ChatGptReadError> {
         let observation = dom(
             self,
             json!({"scope":self.account_scope,"gateDenied":true,
@@ -233,7 +207,15 @@ impl ChatGptReader {
         let snapshot =
             serde_json::from_str(observation["snapshot"].as_str().ok_or(InvalidResponse)?)
                 .map_err(|_| InvalidResponse)?;
-        candidate(&snapshot, &self.account_scope, ticket, text).ok_or(InvalidResponse)
+        Ok((
+            candidate(&snapshot, &self.account_scope, ticket, text),
+            witness_intact(
+                &snapshot,
+                &self.account_scope,
+                ticket,
+                observation["now"].as_u64(),
+            ),
+        ))
     }
 }
 
@@ -330,7 +312,12 @@ pub(super) async fn admit(
 ) -> Result<Admission, ChatGptReadError> {
     let op = r["op"].as_str().ok_or(InvalidResponse)?;
     let extension = reader.cdp.is_extension();
-    let cache_only = op == "read" && r["watchdogCacheOnly"] == true;
+    if reader.cdp.is_bezbrowser() && request::mounted_followup(r) {
+        return Ok(Admission::Native(None));
+    }
+    let cache_only = op == "read"
+        && (r["watchdogCacheOnly"] == true
+            || (reader.cdp.is_bezbrowser() && r["displayOnly"] == true));
     let gated = !cache_only
         && reader.cdp.is_bezbrowser()
         && throttle::needs_gate(op, !r["recovery"].is_null());
@@ -350,7 +337,8 @@ pub(super) async fn admit(
     if !policy.is_null() {
         let local_only = gated && policy["localOnly"] == true;
         r["cachePolicy"] = policy;
-        r["gateDenied"] = json!(cache_only || local_only || (gated && gate.is_none()));
+        let dom_only = r["op"] == "model";
+        r["gateDenied"] = json!(cache_only || local_only || dom_only || (gated && gate.is_none()));
         return Ok(Admission::Native(gate));
     }
     if extension {
@@ -552,6 +540,40 @@ mod tests {
         assert_eq!(decide(&r, &s, true, 4001), Outcome::Return(pending(&r)));
         s["locals"] = json!([s["local"], "other"]);
         assert_eq!(decide(&r, &s, false, 4001), Outcome::Reject);
+    }
+
+    #[test]
+    fn mounted_answer_without_prompt_passage_is_display_only() {
+        let (_, mut s) = fixture();
+        s.as_object_mut().unwrap().remove("text");
+        s["degraded"] = json!(true);
+        let r = json!({"op":"read","id":"chat","scope":"a","displayOnly":true,"gateDenied":true});
+        let partial = turn(&r, &s).unwrap();
+        assert_eq!(
+            partial["messages"],
+            json!([{"id":"reply","role":"assistant","text":"world"}])
+        );
+        assert_eq!(partial["omitted"], true);
+        for delta in [
+            json!({"route":"other"}),
+            json!({"scope":"other"}),
+            json!({"renderedId":"other"}),
+            json!({"busy":true}),
+            json!({"response":"other"}),
+            json!({"outsideSend":true}),
+        ] {
+            let mut changed = s.clone();
+            changed
+                .as_object_mut()
+                .unwrap()
+                .extend(delta.as_object().unwrap().clone());
+            assert!(turn(&r, &changed).is_none());
+        }
+        for key in ["displayOnly", "gateDenied"] {
+            let mut strict = r.clone();
+            strict[key] = json!(false);
+            assert!(turn(&strict, &s).is_none());
+        }
     }
 
     #[test]

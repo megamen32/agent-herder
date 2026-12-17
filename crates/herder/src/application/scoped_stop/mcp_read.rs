@@ -337,6 +337,9 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                 }) => (session_ref, None, Some((message_id, attachment_id))),
                 _ => return None,
             };
+            // This cursor requests the normal first page without indexing side effects.
+            let read_only = cursor.as_deref() == Some("message-read-only-v1");
+            let cursor = if read_only { None } else { cursor };
             let session = SessionRef(session_ref);
             if identity
                 .authorize(
@@ -425,10 +428,7 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                     ));
                 }
             };
-            let index_revision = self
-                .authority
-                .message_observation_revision(identity, &self.grants, &session, &self.instance)
-                .ok();
+            let index_revision = self.authority.message_observation_revision(identity, &self.grants, &session, &self.instance).ok().filter(|_| !read_only);
             if workflow_turn {
                 use crate::workflows::{WorkflowReadError, codex_ask_observation};
                 let reader = Arc::clone(&self.reader);
@@ -610,7 +610,7 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
             });
             let has_page = result.as_ref().is_ok_and(|data| data.get("page").is_some());
             let changed = index_changed.get();
-            let needs_completion = should_read_index_completion(has_page, changed)
+            let needs_completion = !read_only && should_read_index_completion(has_page, changed)
                 && self.authority.needs_completion_observation(
                     identity,
                     &self.grants,
