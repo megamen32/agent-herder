@@ -20,13 +20,17 @@
 //! to the visible snapshot. Message cursors remain unsupported here.
 //! Provisioner owns v4 migration and incomplete coverage is explicit.
 //! Errors carry code, message, expected, correction, effect. Parent owns wiring.
+#[path = "owner_reads/opencode_inventory.rs"]
+mod opencode_inventory;
+pub(super) use opencode_inventory::native_opencode_registered_list;
+
 use super::owner_policy::OwnerPolicy;
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use herder::{
-    adapters::{ahap::ReadFailure, ahap_opencode::AhapOpenCode, opencode::read::OpenCodeSessionReader},
+    adapters::{ahap::ReadFailure, ahap_opencode::AhapOpenCode},
     application::scoped_stop::{
         ScopedAuthority, create_prompt::FreshSessionGrantPolicy, registration,
     },
@@ -1553,80 +1557,6 @@ fn project_registered_listing(
         "scope":"authorized_registered_sessions","native_coverage_complete":observed.len()==corpus.sessions.len(),
         "limitations":if complete {vec![]} else {vec!["Registry bound or missing native metadata limits coverage."]}}),
     )
-}
-
-pub(super) async fn native_opencode_registered_list(
-    identity: &ConnectionIdentity,
-    launcher_session: Option<&DeliveryPeer>,
-    request: &catalog::Request,
-    policy: &OwnerPolicy,
-    reader: OpenCodeSessionReader,
-) -> Option<CallToolResult> {
-    let catalog::Request::Sessions(catalog::Sessions::List {
-        project_ref,
-        node_ref,
-        instance_ref,
-        cursor,
-        scope,
-        archived: _,
-        parent,
-        ..
-    }) = request
-    else {
-        return None;
-    };
-    let caller_session = identity.caller_session().or(launcher_session);
-    let instance = &policy.instance;
-    let result = async {
-        if !matches!(identity.caller(), Caller::Principal(p) if p.id == policy.principal) {
-            return Err("unauthorized");
-        }
-        if node_ref.as_ref().is_some_and(|value| value != &instance.node.0)
-            || instance_ref.as_ref().is_some_and(|value| value != &instance.instance_id)
-        {
-            return Err("invalid_instance");
-        }
-        let corpus = registered_corpus(identity, policy, instance)?;
-        let mut observed = BTreeMap::new();
-        if !corpus.sessions.is_empty() {
-            let page = reader.list_recent_sessions("herder-owner-registered-list", None, CORPUS_LIMIT as u32)
-                .await.map_err(|e| if e.0 == "session_list_transport" { "session_list_transport" } else { "source_unavailable" })?;
-            for session in page.sessions {
-                let id = session.address.native_session_id;
-                if !corpus.sessions.iter().any(|(_, address)| address.native_session_id == id) {
-                    continue;
-                }
-                let status = match session.time.is_busy() {
-                    Some(true) => "running",
-                    Some(false) => "idle",
-                    None => "unknown",
-                };
-                let mut row = json!({
-                    "id":id, "harness":policy.harness, "cwd":session.directory, "status":status,
-                    "hostId":instance.node.0, "parentThreadId":session.parent_session_id, "needsPermission":session.needs_permission.unwrap_or(false)
-                });
-                if session.time.updated.is_finite() && session.time.updated >= 0.0
-                    && let Some(updated) = chrono::DateTime::from_timestamp_millis(session.time.updated as i64) {
-                        row["lastActivity"] = json!(updated.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
-                    }
-                if let Some(model) = session.model {
-                    row["model"] = json!(model);
-                }
-                if observed.insert(id, row).is_some() {
-                    return Err("ambiguous_native_identity");
-                }
-            }
-        }
-        let corpus = Corpus {sessions: scope_select(caller_session.filter(|_| parent.is_none() || scope.is_some()), scope.as_deref(), policy, &corpus, &observed)?, truncated: corpus.truncated};
-        let corpus = owner_children::by_parent(policy, corpus, &observed, parent.as_deref())?;
-        let value = project_registered_listing(identity, caller_session, policy, instance, project_ref.as_deref(), scope.is_some() || caller_session.is_some(), corpus, observed)?;
-        let value = owner_children::with_parents(policy, value)?;
-        paginate_listing(value, identity, caller_session, instance, request, cursor.as_deref())
-    }.await;
-    Some(match result {
-        Ok(value) => CallToolResult::structured(value),
-        Err(code) => error(code),
-    })
 }
 
 pub(super) fn codex_registered_list(
