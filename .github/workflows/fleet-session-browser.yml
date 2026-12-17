@@ -77,6 +77,8 @@ jobs:
               --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" --extension --recovery "$scenario" \
               --output "$RUNNER_TEMP/browser-recovery-$scenario"
           done
+      - name: Unit-test the fake bezbrowser decisions (pure core, no I/O)
+        run: node --test tests/native/fake_bezbrowser_core.test.mjs
       - name: Keep fixture receipts for diagnosis
         if: always()
         uses: actions/upload-artifact@v4
