@@ -5,7 +5,7 @@ import {
   admitCreate, auditRecord, claimTab, clearScript, commandGate, focusScript, initialState,
   keyEventParams, liveLease, openTabCount, parseCall, releaseTab, syncTargets, tabIdFor,
   tabListing, targetIdFor, toolError, toolResult, classifyTool, TAB_LIMIT, themeScript,
-  conversationIdFromUrl, historyRefetchScript,
+  conversationIdFromUrl, historyRefetchScript, parseHoldTabs,
 } from "./fake_bezbrowser_core.mjs";
 
 const TTL = 1000;
@@ -260,4 +260,28 @@ describe("historyRefetchScript", () => {
     assert.match(script, /"\/backend-api\/conversation\/abc-123"/);
     assert.match(script, /then\(\(\) => true, \(\) => false\)/);
   });
+});
+
+describe("parseHoldTabs", () => {
+  const hold = { url: "https://chatgpt.com/c/abc-123", owner: "herder-chatgpt", ttlMs: 1000 };
+  const cases = [
+    { text: "[]", want: { ok: true, tabs: [] } },
+    { text: JSON.stringify([hold]), want: { ok: true, tabs: [hold] } },
+    { text: JSON.stringify([{ ...hold, url: "https://chatgpt.com/" }]), want: { ok: true, tabs: [{ ...hold, url: "https://chatgpt.com/" }] } },
+    { text: "{not json", want: { ok: false, code: "HOLD_TABS_JSON" } },
+    { text: JSON.stringify({ ...hold }), want: { ok: false, code: "HOLD_TABS_SHAPE" } },
+    { text: JSON.stringify([{ ...hold, url: "https://example.org/" }]), want: { ok: false, code: "HOLD_TABS_SHAPE" } },
+    { text: JSON.stringify([{ ...hold, url: "https://chatgpt.com/c/abc?x=1" }]), want: { ok: false, code: "HOLD_TABS_SHAPE" } },
+    { text: JSON.stringify([{ ...hold, owner: "" }]), want: { ok: false, code: "HOLD_TABS_SHAPE" } },
+    { text: JSON.stringify([{ ...hold, ttlMs: 0 }]), want: { ok: false, code: "HOLD_TABS_SHAPE" } },
+    { text: JSON.stringify([{ ...hold, ttlMs: 1.5 }]), want: { ok: false, code: "HOLD_TABS_SHAPE" } },
+    { text: JSON.stringify([{ ...hold, ttlMs: 60 * 60 * 1000 + 1 }]), want: { ok: false, code: "HOLD_TABS_SHAPE" } },
+    { text: JSON.stringify([null]), want: { ok: false, code: "HOLD_TABS_SHAPE" } },
+    { text: JSON.stringify(Array(TAB_LIMIT + 1).fill(hold)), want: { ok: false, code: "HOLD_TABS_SHAPE" } },
+  ];
+  for (const { text, want } of cases) {
+    it(`parses ${text.slice(0, 60)} as ${JSON.stringify(want)}`, () => {
+      assert.deepEqual(parseHoldTabs(text), want);
+    });
+  }
 });

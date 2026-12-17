@@ -146,6 +146,28 @@ export function classifyTool(name) {
   return kinds[name] ?? null;
 }
 
+/**
+ * Tabs to open before serving, from `--hold-tabs`: `[{url, owner, ttlMs}]`.
+ * Only chatgpt.com pages count toward herder's limit, so only those are accepted.
+ */
+export function parseHoldTabs(text) {
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return { ok: false, code: "HOLD_TABS_JSON" };
+  }
+  const valid = Array.isArray(value) && value.length <= TAB_LIMIT && value.every(validHold);
+  return valid ? { ok: true, tabs: value } : { ok: false, code: "HOLD_TABS_SHAPE" };
+}
+
+function validHold(hold) {
+  return hold !== null && typeof hold === "object" && !Array.isArray(hold)
+    && (hold.url === "https://chatgpt.com/" || conversationIdFromUrl(hold.url) !== null)
+    && typeof hold.owner === "string" && hold.owner.length > 0 && hold.owner.length <= 64
+    && Number.isInteger(hold.ttlMs) && hold.ttlMs > 0 && hold.ttlMs <= 60 * 60 * 1000;
+}
+
 /** CDP parameters for one key press: keyDown then keyUp. Shift is a modifier bit. */
 export function keyEventParams(key, code, modifiers = 0) {
   const named = KEY_CODES[key];
