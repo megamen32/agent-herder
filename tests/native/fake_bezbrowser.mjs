@@ -3,14 +3,17 @@
 // over CDP. Usage (herder appends --client-id itself):
 //   node fake_bezbrowser.mjs --cdp ws://127.0.0.1:PORT/devtools/browser/ID \
 //     --context BROWSER_CONTEXT_ID --browser-id fixture-browser \
-//     --account-id ACCOUNT --audit /abs/audit.jsonl [--hold N]
+//     --account-id ACCOUNT --audit /abs/audit.jsonl [--hold N] [--flag-dir DIR]
+// --flag-dir DIR is read on every call: a file `hide-tabs` unmounts every page
+// from the tab list, a file `busy` refuses every lease claim (scope held elsewhere).
 // Decisions live in fake_bezbrowser_core.mjs; this file only does I/O.
 import { randomUUID } from "node:crypto";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import {
   conversationIdFromUrl, historyRefetchScript,
-  admitCreate, auditRecord, claimTab, classifyTool, clearScript, commandGate, focusScript,
+  admitCreate, auditRecord, busyRefusal, claimTab, classifyTool, clearScript, commandGate, focusScript,
   initialState, keyEventParams, parseCall, releaseTab, syncTargets, tabIdFor, tabListing,
   themeScript, toolError, toolResult,
 } from "./fake_bezbrowser_core.mjs";
@@ -40,6 +43,7 @@ function parseArgv(argv) {
     accountId: options["account-id"],
     audit: options.audit,
     hold: Number(options.hold ?? 0),
+    flagDir: options["flag-dir"] ?? null,
   };
 }
 
@@ -114,9 +118,9 @@ async function main() {
   }, 500);
   refetch.unref();
 
-  const handleTab = async args => {
+  const handleTab = async (args, flags) => {
     if (args.action === "list") {
-      return toolResult(tabListing(state, { browserId: options.browserId, urls, now: Date.now() }));
+      return toolResult(tabListing(state, { browserId: options.browserId, urls, now: Date.now(), hidden: flags.hidden }));
     }
     if (args.action === "create") {
       const admit = admitCreate(state);
@@ -145,7 +149,9 @@ async function main() {
     return toolError("UNSUPPORTED_ACTION", String(args.action));
   };
 
-  const handleClaim = args => {
+  const handleClaim = (args, flags) => {
+    const refusal = busyRefusal(flags.busy);
+    if (!refusal.ok) return toolError(refusal.code, "scope held by another lease");
     const claim = claimTab(state, {
       tabId: args.tabId, owner: args.owner, requestedLeaseId: args.leaseId, newLeaseId: randomUUID(),
       now: Date.now(), ttlMs: args.ttlMs ?? DEFAULT_TTL_MS,
@@ -201,13 +207,14 @@ async function main() {
       return toolError("ROUTE_MISMATCH", "browser id does not match this fixture");
     }
     await refresh();
+    const flags = readFlags(options.flagDir);
     switch (kind) {
       case "status":
         return toolResult({ browsers: [{ browserId: options.browserId, userScripts: "unavailable" }] });
       case "tabs":
-        return handleTab(args);
+        return handleTab(args, flags);
       case "claim":
-        return handleClaim(args);
+        return handleClaim(args, flags);
       case "release":
         return handleRelease(args);
       case "cdp":
@@ -261,7 +268,7 @@ async function main() {
 
   // Hold tabs for another owner before serving, to exercise the tab limit.
   for (let i = 0; i < options.hold; i += 1) {
-    await handleTab({ action: "create", url: "about:blank", owner: "foreign-holder", ttlMs: 60 * 60 * 1000 });
+    await handleTab({ action: "create", url: "about:blank", owner: "foreign-holder", ttlMs: 60 * 60 * 1000 }, { hidden: false, busy: false });
   }
 
   let queue = Promise.resolve();
@@ -289,6 +296,12 @@ main().catch(error => {
   process.stderr.write(`fake bezbrowser failed: ${error.message}\n`);
   process.exit(1);
 });
+
+// Flags are edge reads: the pure core only sees the booleans.
+function readFlags(dir) {
+  const has = name => dir !== null && existsSync(join(dir, name));
+  return { hidden: has("hide-tabs"), busy: has("busy") };
+}
 
 function trace(path, event) {
   appendFileSync(path, JSON.stringify(event) + "\n", { mode: 0o600 });
