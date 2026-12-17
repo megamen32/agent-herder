@@ -13,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::Read;
+mod confirmation;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,11 +43,7 @@ fn result(value: Value, is_error: bool) -> Result<Value, GateError> {
 
 fn prompt_unknown(record: &Record) -> bool {
     record.result.as_ref().is_some_and(|result| {
-        result.get("isError").and_then(Value::as_bool) == Some(true)
-            && result
-                .pointer("/structuredContent/prompt/effect")
-                .and_then(Value::as_str)
-                == Some("unknown")
+        result["isError"] == true && result["structuredContent"]["prompt"]["effect"] == "unknown"
     })
 }
 /// A legacy aggregate sometimes omitted its child when the prompt ACK was
@@ -290,17 +287,15 @@ impl ScopedAuthority {
                 )?),
             ),
             CreatePromptOutcome::Conflict => return Err(GateError::IdempotencyConflict),
-            CreatePromptOutcome::DeliveryUnknownOrBlocked { session } => {
-                let s = session.0;
-                (
-                    "completed",
-                    Some(s.clone()),
-                    Some(delivery_task.to_owned()),
-                    Some(result(
-                        json!({"create":{"effect":"confirmed","session_ref":s},"prompt":Diagnostic::outcome_unknown(None)}),
-                        true,
-                    )?),
-                )
+            unknown @ (CreatePromptOutcome::DeliveryUnknownOrBlocked { .. } | CreatePromptOutcome::BindingQuestion { .. }) => {
+                let (s,question) = match unknown {
+                    CreatePromptOutcome::BindingQuestion { session,question } => (session.0,Some(question)),
+                    CreatePromptOutcome::DeliveryUnknownOrBlocked { session } => (session.0,None),
+                    _=>unreachable!(),
+                };
+                let mut body=json!({"create":{"effect":"confirmed","session_ref":s},"prompt":Diagnostic::outcome_unknown(None)});
+                if let Some(q)=question {body["human_request"]=q;}
+                ("completed",Some(s),Some(delivery_task.to_owned()),Some(result(body,true)?))
             }
             CreatePromptOutcome::DeliveryBrowserOutcomeUnknown {
                 session,
@@ -391,7 +386,7 @@ impl ScopedAuthority {
             instance: instance.clone(),
             session_ref: session,
             delivery_task: child,
-            result: body,
+            result: confirmation::explain(db, root_intent_id, &principal.id.0, &target, &payload_hash, body)?,
             root_intent_id: Some(root_intent_id.into()),
             queued_payload_bound: queue_process.is_some() || bound.as_ref() == Some(&payload_hash),
             payload_hash: Some(payload_hash),
@@ -539,6 +534,7 @@ impl ScopedAuthority {
                 ("create_queue_interrupted", "none")
             };
             let body = result(json!({"code":code,"effect":effect}), true)?;
+            let body = confirmation::present(body, &record.instance.instance_id)?;
             return Ok(Some(GetTaskResult::new(DetailedTask::new(
                 Task::new(id, TaskStatus::Completed, created, updated),
                 TaskPayload::Completed {
@@ -635,6 +631,7 @@ impl ScopedAuthority {
                     )?;
                 }
             }
+            visible = confirmation::present(visible, &record.instance.instance_id)?;
             if let Some(callback) = callback {
                 visible["structuredContent"]["callback"] = callback;
             }

@@ -16,7 +16,7 @@ impl WorkflowApplication {
                     .ok_or("DeepSeek instance is required in a multi-owner workflow")?;
                 (Arc::clone(fleet), instance)
             } else {
-                if !host.instance_ref.to_ascii_lowercase().contains("deepseek") {
+                if !crate::adapters::profiles::tool_instance(&host.instance_ref) {
                     return Err("local workflow owner is not a confirmed DeepSeek instance".into());
                 }
                 (Arc::clone(&host.create), host.instance_ref.clone())

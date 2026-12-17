@@ -181,3 +181,11 @@ fn legacy_read_stream_preserves_native_ids_filters_and_bytes() {
     assert_eq!(frames[6]["error"]["code"], -32601);
     assert_eq!(frames[7]["result"], json!([]));
 }
+#[test]
+fn watchdog_queue_needs_runtime_support() {
+    for enabled in [false, true] {
+        let p = Profile::new("port", &["getSession"]).unwrap().with_synthetic_queue(enabled);
+        let init = p.initialize_result();
+        assert_eq!(init["capabilities"]["nativeAutomaticContinuation"].as_str(), enabled.then_some("synthetic-queue-v1"));
+    }
+}

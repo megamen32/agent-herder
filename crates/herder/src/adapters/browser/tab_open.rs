@@ -1,13 +1,34 @@
 use super::{Config, page::call_mcp, port::Page, protocol::RpcError, tab_choice::{Intent, Scope, TabChoice, TabFact, resolve_tab, post_claim_matches}, tab_memory::TabMemory};
 use serde_json::{Value, json};
+use tokio::time::Duration;
 
 pub(super) async fn open(config: &Config, intent: Intent<'_>) -> Result<Page, RpcError> {
     let create = matches!(intent, Intent::Anchor | Intent::Fresh);
-    resolve(config, intent, create).await
+    resolve(config, intent, create, super::tab_capacity::WAIT, &[]).await
+}
+
+/// `held` lists tabs the caller keeps a page on: they are never evicted.
+pub(super) async fn open_holding(config: &Config, intent: Intent<'_>, held: &[u64]) -> Result<Page, RpcError> {
+    let create = matches!(intent, Intent::Anchor | Intent::Fresh);
+    resolve(config, intent, create, super::tab_capacity::WAIT, held).await
+}
+
+/// The same without polling a full profile, for retries inside one request.
+pub(super) async fn open_now(config: &Config, intent: Intent<'_>, held: &[u64]) -> Result<Page, RpcError> {
+    let create = matches!(intent, Intent::Anchor | Intent::Fresh);
+    resolve(config, intent, create, Duration::ZERO, held).await
 }
 
 pub(super) async fn existing_anchor(config: &Config) -> Result<Page, RpcError> {
-    resolve(config, Intent::Anchor, false).await
+    resolve(config, Intent::Anchor, false, super::tab_capacity::WAIT, &[]).await
+}
+
+pub(super) async fn list_tabs(config: &Config) -> Result<Value, RpcError> {
+    let mcp = config.bezbrowser.clone().ok_or(RpcError::Unavailable)?;
+    let browser = config.browser_id.as_deref().ok_or(RpcError::Unavailable)?;
+    let listing = call_mcp(mcp, "browser_tabs", json!({"action":"list", "browserId":browser})).await.map_err(|_| RpcError::Unavailable)?;
+    if listing["browserId"].as_str().is_some_and(|id| id != browser) { return Err(RpcError::Identity); }
+    Ok(listing)
 }
 
 pub(super) fn memory(config: &Config) -> Result<TabMemory, RpcError> {
@@ -32,7 +53,7 @@ fn choose(intent: &Intent<'_>, scope: &Scope<'_>, remembered: Option<u64>, facts
     if allow_create && matches!(intent, Intent::Anchor | Intent::Fresh) { TabChoice::Create } else { TabChoice::Reject }
 }
 
-async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool) -> Result<Page, RpcError> {
+async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool, wait: Duration, held: &[u64]) -> Result<Page, RpcError> {
     let mcp = config.bezbrowser.clone().ok_or(RpcError::Unavailable)?;
     let browser = config.browser_id.as_deref().ok_or(RpcError::Unavailable)?;
     let namespace = config.bezbrowser_namespace.as_deref().ok_or(RpcError::Unavailable)?;
@@ -40,28 +61,40 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool) -> Res
     let owner = "herder-chatgpt"; let route_key = format!("chatgpt:{}", super::drafts::DraftStore::target_binding("chatgpt", &config.scope, namespace, &config.identity.node_id, &config.identity.instance_id, &route));
     let memory = memory(config)?;
     let remembered = memory.remembered_tab(&route).map_err(|_| RpcError::Unavailable)?;
-    // Serialize the snapshot and create even across native processes sharing a profile.
-    let _guard = allow_create.then(|| create_guard(config, browser)).transpose()?;
-    let listing = call_mcp(mcp.clone(), "browser_tabs", json!({"action":"list", "browserId":browser})).await.map_err(|_| RpcError::Unavailable)?;
-    let labels = listing["routeLabelsVersion"].as_u64().is_some_and(|v| v >= 1);
-    if listing["browserId"].as_str().is_some_and(|id| id != browser) { return Err(RpcError::Identity); }
-    let tabs = listing["tabs"].as_array().ok_or(RpcError::Unavailable)?;
-    let leases = listing["leases"].as_array().ok_or(RpcError::Unavailable)?;
-    let parsed: Vec<_> = tabs.iter().filter_map(|tab| {
-        let id = tab["tabId"].as_u64().or_else(|| tab["id"].as_u64())?;
-        let raw = tab["url"].as_str()?;
-        let url = reqwest::Url::parse(raw).ok()?;
-        if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() { return None; }
-        Some((tab, id, url))
-    }).collect();
-    let origins: Vec<_> = parsed.iter().map(|(_, _, url)| url.origin().ascii_serialization()).collect();
-    let facts: Vec<_> = parsed.iter().zip(&origins).map(|((tab, id, url), origin)| TabFact {
-        id: *id, browser: tab["browserId"].as_str().unwrap_or(browser), origin, path: url.path(), owner: if labels { tab["routeKey"].as_str() } else { None },
-        leased: tab["leased"].as_bool().unwrap_or(false) || leases.iter().any(|lease| lease["tabId"].as_u64() == Some(*id)),
-    }).collect();
+    // Each snapshot and create is serialized across native processes sharing a
+    // profile. The guard is dropped while the profile is at capacity: failing
+    // open may evict or wait, and neither may hold the lock.
     let scope = Scope { browser, origin: config.provider.origin(), owner: &route_key };
-    let choice = choose(&intent, &scope, remembered, &facts, labels, allow_create);
-    if choice == TabChoice::Reject && !allow_create { return Err(RpcError::Unavailable); }
+    let mut rounds = 0u8;
+    let (_guard, labels, tabs, choice) = loop {
+        let guard = allow_create.then(|| create_guard(config, browser)).transpose()?;
+        let listing = list_tabs(config).await?;
+        let labels = listing["routeLabelsVersion"].as_u64().is_some_and(|v| v >= 1);
+        let tabs = listing["tabs"].as_array().cloned().ok_or(RpcError::Unavailable)?;
+        let leases = listing["leases"].as_array().ok_or(RpcError::Unavailable)?;
+        let parsed: Vec<_> = tabs.iter().filter_map(|tab| {
+            let id = tab["tabId"].as_u64().or_else(|| tab["id"].as_u64())?;
+            let raw = tab["url"].as_str()?;
+            let url = reqwest::Url::parse(raw).ok()?;
+            if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() { return None; }
+            Some((tab, id, url))
+        }).collect();
+        let origins: Vec<_> = parsed.iter().map(|(_, _, url)| url.origin().ascii_serialization()).collect();
+        let facts: Vec<_> = parsed.iter().zip(&origins).map(|((tab, id, url), origin)| TabFact {
+            id: *id, browser: tab["browserId"].as_str().unwrap_or(browser), origin, path: url.path(), owner: if labels { tab["routeKey"].as_str() } else { None },
+            leased: tab["leased"].as_bool().unwrap_or(false) || leases.iter().any(|lease| lease["tabId"].as_u64() == Some(*id)),
+        }).collect();
+        let choice = choose(&intent, &scope, remembered, &facts, labels, allow_create);
+        if choice == TabChoice::Reject && !allow_create { return Err(RpcError::Unavailable); }
+        if choice == TabChoice::Create && !below_limit(&tabs) {
+            rounds += 1;
+            if rounds > super::tab_capacity::LIMIT as u8 { return Err(RpcError::TabAsk); }
+            drop(guard);
+            super::tab_room::make_room(config, &memory, wait, held).await?;
+            continue;
+        }
+        break (guard, labels, tabs, choice);
+    };
     if !labels && let TabChoice::Exact(id) = choice {
         let mut page = Page::verified_bezbrowser(config, Some(&format!("bezbrowser-tab-{id}"))).await?;
         let valid = match intent {
@@ -75,7 +108,6 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool) -> Res
         page.connection().mark_reusable();
         return Ok(page);
     }
-    if choice == TabChoice::Create && !below_limit(tabs) { return Err(RpcError::Unavailable); }
     let target = match choice { TabChoice::Exact(id) | TabChoice::Claim(id) => Some(format!("bezbrowser-tab-{id}")), TabChoice::Create => None, TabChoice::Reject => return Err(RpcError::Identity) };
     let expected = match &choice { TabChoice::Exact(id) | TabChoice::Claim(id) => { let tab = tabs.iter().find(|tab| tab["tabId"].as_u64().or_else(|| tab["id"].as_u64()) == Some(*id)).ok_or(RpcError::Unavailable)?; Some(json!({"windowId":tab["windowId"].as_u64().ok_or(RpcError::Unavailable)?,"routeKey":route_key})) }, _ => None };
     let expected_window = expected.as_ref().and_then(|v| v["windowId"].as_u64());
@@ -125,7 +157,7 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool) -> Res
     Ok(page)
 }
 
-fn below_limit(tabs: &[Value]) -> bool {
+pub(super) fn below_limit(tabs: &[Value]) -> bool {
     tabs.iter().filter(|tab| tab["url"].as_str().and_then(|s| reqwest::Url::parse(s).ok()).is_none_or(|url| url.host_str() == Some("chatgpt.com"))).count() < 8
 }
 
@@ -195,6 +227,10 @@ mod tests {
             if claimed && self.fail_after_claim == Some("list") && tool == "browser_tabs" && args["action"] == "list" { return Err(ParentSinkError::unknown("fixture")); }
             Ok(match tool {
                 "browser_tabs" if args["action"] == "list" => {
+                    if self.fail_after_claim == Some("capacity") {
+                        let tabs: Vec<_> = (1..=8).map(|id| json!({"tabId":id,"windowId":7,"url":"https://chatgpt.com/c/other"})).collect();
+                        return Ok(json!({"browserId":"profile","tabs":tabs,"leases":[]}));
+                    }
                     let created = calls.iter().any(|(t, a)| t == "browser_tabs" && a["action"] == "create");
                     let key = calls.iter().find(|(t, _)| t == "browser_tab_label_set").map(|(_, a)| a["routeKey"].clone());
                     let mut result = json!({"browserId":"profile","tabs":if created { vec![json!({"tabId":9,"windowId":if claimed && self.fail_after_claim == Some("window") { 8 } else { 7 },"url":if claimed && self.fail_after_claim == Some("path") { "https://chatgpt.com/c/other" } else { "https://chatgpt.com/" },"routeKey":if self.invalidated || (claimed && self.fail_after_claim == Some("label")) { None } else { key }})] } else { vec![] },"leases":if self.busy && created { vec![json!({"tabId":9})] } else { vec![] }});
@@ -214,6 +250,29 @@ mod tests {
                 _ => panic!("unexpected call {tool}: {args}"),
             })
         }
+    }
+
+    #[tokio::test]
+    async fn full_profile_fails_open_by_probing_every_tab_then_asking() {
+        let home = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake { fail_after_claim: Some("capacity"), ..Fake::default() });
+        let config = Config {
+            provider: Provider::ChatGpt,
+            identity: CdpTargetIdentity {
+                node_id: "node".into(), instance_id: "instance".into(),
+                browser_context_id: "profile".into(), target_id: "bezbrowser-anchor".into(),
+            },
+            endpoint: "https://chatgpt.com".into(), scope: "a".repeat(64), origin_port: None,
+            extension: None, browser_id: Some("profile".into()), bezbrowser_namespace: Some("binding".into()),
+            bezbrowser_legacy_namespace: None, bezbrowser: Some(fake.clone()),
+            home: home.path().into(), cwd: home.path().into(),
+        };
+        let err = open_now(&config, Intent::Fresh, &[]).await.err().unwrap();
+        assert_eq!(err, RpcError::TabAsk);
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls.iter().filter(|(tool, _)| *tool == "browser_tab_claim").count(), 8, "every tab was probed under a lease");
+        assert!(calls.iter().filter(|(tool, _)| *tool == "browser_tab_release").count() >= 8, "every probe released its lease");
+        assert!(calls.iter().all(|(tool, args)| tool != "browser_tabs" || args["action"] == "list"), "nothing was created or closed");
     }
 
     #[tokio::test]

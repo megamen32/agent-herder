@@ -79,6 +79,10 @@ pub enum CreatePromptOutcome {
         reason: Option<&'static str>,
     },
     Conflict,
+    BindingQuestion {
+        session: SessionRef,
+        question: serde_json::Value,
+    },
     /// Create succeeded; delivery may have happened or may be blocked.
     DeliveryUnknownOrBlocked {
         session: SessionRef,
@@ -283,6 +287,7 @@ where
                     let _ = authority.record_attribution(
                         &session.0,
                         caller.as_ref(),
+                        explicit_parent.is_some(),
                         None,
                         callback_disabled,
                     );
@@ -461,8 +466,46 @@ where
             session: session.clone(),
         }))
     })();
+    let ask = |outcome: CreatePromptOutcome| {
+        use crate::application::human_request::{Scope, Store, binding_question};
+        let try_question = || {
+            let session = match &outcome {
+                CreatePromptOutcome::DeliveryBrowserOutcomeUnknown { session, .. }
+                | CreatePromptOutcome::DeliveryUnknownOrBlocked { session } => session,
+                _ => return None,
+            };
+            let (address, generation) = authority
+                .resolve_session(identity, &effective_grants, session, instance)
+                .ok()?;
+            let candidate = reader.chatgpt_binding(&address, &delivery_key, None)?;
+            if !crate::application::human_request::binding_needs_owner(&candidate) {
+                return None;
+            }
+            let scope = Scope {
+                principal: principal.id.0.clone(),
+                generation,
+                instance: instance.instance_id.clone(),
+                session_ref: session.0.clone(),
+                native_session_id: address.native_session_id,
+            };
+            let store = Store::open(&authority.db.with_extension("human-requests.sqlite")).ok()?;
+            let question = binding_question(&candidate, &delivery_key)?;
+            let record = store
+                .create(
+                    &scope,
+                    &format!("binding:{}", question.incident_ref.as_deref()?),
+                    &question,
+                )
+                .ok()?;
+            Some(CreatePromptOutcome::BindingQuestion {
+                session: session.clone(),
+                question: serde_json::json!({"request_id":record.request_id,"question":record.question.question,"status":record.status}),
+            })
+        };
+        try_question().unwrap_or(outcome)
+    };
     match previous {
-        Ok(Some(outcome)) => return Ok(outcome),
+        Ok(Some(outcome)) => return Ok(ask(outcome)),
         Err(_) => return Ok(CreatePromptOutcome::DeliveryUnknownOrBlocked { session }),
         Ok(None) => (),
     }
@@ -489,7 +532,7 @@ where
         },
     )
     .await;
-    Ok(match result {
+    Ok(ask(match result {
         Ok(DurableDispatch::Admitted(receipt)) => CreatePromptOutcome::Admitted {
             session,
             receipt,
@@ -522,5 +565,5 @@ where
         Ok(DurableDispatch::Unknown | DurableDispatch::NotClaimed) | Err(_) => {
             CreatePromptOutcome::DeliveryUnknownOrBlocked { session }
         }
-    })
+    }))
 }

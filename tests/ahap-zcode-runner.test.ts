@@ -312,6 +312,8 @@ it("advertises and routes only the complete controlled cold Queue seam", async (
     { jsonrpc: "2.0", id: 3, method: "sendMessage", params: { id: "cold-exact", options: { queue: true, message: "one wake", inputId: "process-wake:key" } } },
   ]);
   expect(replies[0].result.capabilities.nativeAutomaticContinuation).toBe("cold-queue-subscription-v1");
+  expect(replies[0].result.capabilities).toMatchObject({ quotaWait: true, quotaFallback: true });
+  expect(replies[0].result.capabilities.quotaOperator).toBeUndefined();
   expect(replies[0].result.capabilities.methods).toContain("getQueuedContinuationState");
   expect(replies[1].result.status).toBe("error");
   expect(replies[2].result.nativeInputMessageId).toBe("msg_cold_exact");

@@ -1,3 +1,4 @@
+use crate::domain::harness_caps::HarnessCaps;
 use serde_json::{Value, json};
 #[cfg(test)]
 mod tests;
@@ -22,25 +23,28 @@ pub struct DetailPlan {
     pub enrich: bool,
     pub children: bool,
 }
-pub fn detail_plan(provider: &str, quick: bool, browser: bool) -> DetailPlan {
+pub fn detail_plan(caps: &HarnessCaps, quick: bool, browser: bool) -> DetailPlan {
     let list = if browser {
         ListRead::None
     } else if quick {
-        match provider {
-            "minimax-code" => ListRead::None,
-            "zcode" => ListRead::Snapshot,
-            "codex" => ListRead::SnapshotOrNative,
-            _ => ListRead::List,
+        if caps.quick_no_list {
+            ListRead::None
+        } else if caps.quick_snapshot {
+            ListRead::Snapshot
+        } else if caps.quick_snapshot_or_native {
+            ListRead::SnapshotOrNative
+        } else {
+            ListRead::List
         }
-    } else if provider == "codex" {
+    } else if caps.full_list {
         ListRead::List
     } else {
         ListRead::None
     };
     DetailPlan {
         list,
-        direct_first: browser || !quick || provider == "zcode" || provider == "minimax-code",
-        models: !browser && (!quick || provider != "codex"),
+        direct_first: browser || !quick || caps.quick_direct_first,
+        models: !browser && (!quick || !caps.quick_skip_models),
         metrics: !quick && !browser,
         enrich: !quick && !browser,
         children: !quick,
@@ -147,6 +151,7 @@ pub fn child_keys(provider: &str, records: &[Value], native: &[Value], quick: bo
 }
 
 pub fn select_session<'a>(
+    caps: &HarnessCaps,
     provider: &str,
     id: &str,
     quick: bool,
@@ -160,23 +165,28 @@ pub fn select_session<'a>(
                 && (s["id"].as_str() == Some(id) || native_id(s) == id)
         })
     };
-    if browser || (quick && provider == "minimax-code") {
+    if browser || (quick && caps.quick_direct_only) {
         return direct;
     }
-    if quick && provider != "zcode" {
+    if quick && !caps.quick_direct_first {
         cached().or(direct)
     } else {
         direct.or_else(cached)
     }
 }
 
-pub fn lineage(provider: &str, session: &Value, record: Option<&Value>) -> Value {
+pub fn lineage(
+    caps: &HarnessCaps,
+    provider: &str,
+    session: &Value,
+    record: Option<&Value>,
+) -> Value {
     let parent = record
         .and_then(|r| r["parentKey"].as_str())
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(|| {
-            (provider == "codex")
+            caps.native_parent
                 .then(|| session["meta"]["parentThreadId"].as_str())
                 .flatten()
                 .filter(|id| *id != native_id(session))
@@ -212,8 +222,8 @@ type Read<'a> = Option<Result<&'a Vec<Value>, &'a str>>;
 
 #[allow(clippy::too_many_arguments)]
 pub fn history(
+    caps: &HarnessCaps,
     provider: &str,
-    harness: &str,
     id: &str,
     native_id: &str,
     mode: &str,
@@ -225,20 +235,18 @@ pub fn history(
     let mut warnings = Vec::new();
     if mode != "files" {
         match live {
-            Some(Ok(messages))
-                if !messages.is_empty() || matches!(provider, "opencode" | "chatgpt" | "zai") =>
-            {
-                let browser = matches!(provider, "chatgpt" | "zai");
+            Some(Ok(messages)) if !messages.is_empty() || caps.live_empty_valid => {
+                let browser = caps.live_cache;
                 return History {
                     messages: tail(messages, limit),
                     source: if browser {
                         "live-cache"
-                    } else if provider == "hermes" {
+                    } else if caps.observed_cli_output {
                         "observed-cli-output"
                     } else {
                         "acp-load"
                     },
-                    complete: provider == "opencode" && messages.is_empty(),
+                    complete: caps.live_empty_complete && messages.is_empty(),
                     warning: (browser && messages.is_empty())
                         .then(|| "История загружается в фоне; сохранённой копии пока нет.".into()),
                 };
@@ -247,19 +255,7 @@ pub fn history(
             _ => {}
         }
     }
-    if mode != "acp"
-        && !matches!(
-            harness,
-            "qoder"
-                | "hermes"
-                | "zcode"
-                | "fast-agent"
-                | "chatgpt"
-                | "zai"
-                | "browser-chat"
-                | "minimax-code"
-        )
-    {
+    if mode != "acp" && !caps.no_session_convert {
         match files {
             Some(Ok(messages)) if !messages.is_empty() => {
                 return History {

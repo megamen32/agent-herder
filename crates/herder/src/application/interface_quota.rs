@@ -19,6 +19,8 @@ pub struct BackendQuota {
     pub limit: Option<u64>,
     pub used_percent: Option<f64>,
     pub reset_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_seconds: Option<i64>,
     pub state: String,
     pub error_class: Option<String>,
 }
@@ -31,6 +33,7 @@ impl BackendQuota {
             limit: None,
             used_percent: None,
             reset_at: None,
+            age_seconds: None,
             state: "unknown".into(),
             error_class: Some(reason.into()),
         }
@@ -146,10 +149,7 @@ impl QuotaSource for PlanSource {
         b.error_class = v["error_class"].as_str().map(str::to_owned);
         b.used_percent = v["used_percent"].as_f64();
         b.reset_at = v["reset_at"].as_i64();
-        if b.state == "reported"
-            && v["limit_reached"] == true
-            && (self.kind != "codex" || v["allowed"] == false)
-        {
+        if v["call_count_exhausted"] == true {
             b.remaining = Some(0);
         }
         if b.state == "reported" && b.remaining.is_none() {
@@ -159,30 +159,7 @@ impl QuotaSource for PlanSource {
     }
 }
 
-pub fn adapter(provider: &str, base_url: Option<&str>) -> &'static str {
-    let host = base_url
-        .and_then(|s| reqwest::Url::parse(s).ok())
-        .and_then(|u| u.host_str().map(str::to_owned))
-        .unwrap_or_default();
-    if host.split('.').any(|p| p == "ocx" || p == "opencodex") {
-        return "ocx";
-    }
-    if host.split('.').any(|p| p == "omniroute") {
-        return "omniroute";
-    }
-    match provider.to_ascii_lowercase().as_str() {
-        "ocx" | "opencodex" => "ocx",
-        "omniroute" => "omniroute",
-        "openai" | "codex"
-            if base_url.is_none() || matches!(host.as_str(), "api.openai.com" | "chatgpt.com") =>
-        {
-            "codex"
-        }
-        "zai" | "glm" | "z-ai" => "glm",
-        "minimax" | "minimax-coding-plan" => "minimax",
-        _ => "unknown",
-    }
-}
+pub use crate::adapters::quota_providers::adapter;
 pub async fn snapshot(
     provider: &str,
     model: &str,
@@ -224,20 +201,19 @@ async fn read_snapshot(
     base_url: Option<String>,
     home: Option<PathBuf>,
 ) -> Value {
-    let kind = adapter(provider, base_url.as_deref());
+    let (kind, source) = crate::adapters::quota_providers::source(provider, base_url.as_deref());
     let model = model.to_owned();
     let result = bounded(move || async move {
-        Ok(match kind {
-            "ocx" | "omniroute" => {
-                RouterSource {
-                    router: kind,
-                    model,
-                }
-                .read()
-                .await
+        Ok(match source {
+            crate::adapters::quota_providers::Source::Router(router) => {
+                RouterSource { router, model }.read().await
             }
-            "unknown" => Pool::unknown("unrecognized_provider"),
-            _ => PlanSource { kind, home }.read().await,
+            crate::adapters::quota_providers::Source::Unknown => {
+                Pool::unknown("unrecognized_provider")
+            }
+            crate::adapters::quota_providers::Source::Plan(kind) => {
+                PlanSource { kind, home }.read().await
+            }
         })
     })
     .await;
@@ -259,6 +235,13 @@ async fn read_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn undeclared_provider_does_not_read_an_adapter() {
+        let value = read_snapshot("unknown-fixture", "model", None, None).await;
+        assert_eq!(value["state"], "unknown");
+        assert_eq!(value["error_class"], "unrecognized_provider");
+    }
     fn backend(n: Option<u64>) -> BackendQuota {
         let mut b = BackendQuota::unknown("fixture", "unknown");
         b.remaining = n;

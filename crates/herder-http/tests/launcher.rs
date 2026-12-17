@@ -70,8 +70,22 @@ fn scenario(mode: &str) {
     assert!(status.success(), "{mode} HTTP scenario failed");
 }
 #[test]
+fn shutdown_cuts_off_stalled_http_stream_before_systemd_deadline() {
+    scenario("drain")
+}
+#[test]
 fn none_loopback_create_deliver_and_panel() {
     scenario("none")
+}
+#[test]
+fn qdrant_readiness_uses_the_real_http_process() {
+    scenario("qdrant-readiness")
+}
+#[test]
+fn qdrant_private_gateway_canary() {
+    if std::env::var("HERDER_QDRANT_REAL_TEST").as_deref() == Ok("1") {
+        scenario("qdrant-real")
+    }
 }
 #[test]
 fn forward_auth_trusted_peer_and_owner() {

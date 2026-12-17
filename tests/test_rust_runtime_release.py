@@ -45,6 +45,7 @@ class RustRuntimeReleaseTests(unittest.TestCase):
         self.assertIn("rollout-rust-http.py", " ".join(command))
         self.assertIn("--previous-sha", command)
         self.assertNotIn("--lease-client", command)
+        self.assertNotIn("--trusted-owner-profile", command, "inherit the active profile set under lock")
 
     def test_rust_promote_carries_all_harness_owner_profiles(self):
         args = MODULE.parser().parse_args([

@@ -656,12 +656,10 @@ impl RecoveryControl for CodexControl {
                         && Some(*id) != after.root_turn_id.as_deref()))
         });
         if let Some(native_id) = native_id.filter(|_| turn["status"] == "inProgress") {
-            return Ok(Admission {
-                receipt: NativeReceipt {
-                    target: target.clone(),
-                    native_id: native_id.to_owned(),
-                },
-            });
+            return Ok(Admission::from(NativeReceipt {
+                target: target.clone(),
+                native_id: native_id.to_owned(),
+            }));
         }
         Err(SubmitError::OutcomeUnknown {
             receipt: None,

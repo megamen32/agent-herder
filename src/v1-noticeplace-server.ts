@@ -1,6 +1,6 @@
 import type { V1NativeSessionReadPort } from './automation/v1-noticeplace-ui-session.js';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { dispatchProjectLaunch, ProjectLaunchAttemptLog, type ProjectLaunchRunner } from './automation/project-launch-dispatch.js';
+import { attemptKeyOf, dispatchProjectLaunch, ProjectLaunchAttemptLog, type ProjectLaunchAttempt, type ProjectLaunchRunner } from './automation/project-launch-dispatch.js';
 import { AutomationLaunchPolicyStore } from './automation-launch-policy.js';
 import { hasNoticeplaceHealthBearer, NOTICEPLACE_HEALTH_AUTHORIZED, NOTICEPLACE_HEALTH_PURPOSE } from './automation/noticeplace-health-launch.js';
 import { incidentSessionPolicy } from './automation/incident-session-router.js';
@@ -48,6 +48,7 @@ export type V1NoticePlaceServerOptions = {
   /** Read-only compatibility adapter supplied by the session-read owner. */
   sessionRead?: NoticePlaceSessionReadPort;
   nativeSessionRead?: V1NativeSessionReadPort;
+  executionRead?: {read(input:{sessionRef:string;nativeSessionId:string;nativeInputMessageId:string;created:boolean}):Promise<Record<string,unknown>>};
   /** Exact scoped identity lookup; required for all consumer-facing session IDs. */
   identity: NoticePlaceSessionIdentityPort;
   /** Authenticated Rust facade tool port used only for exact-session resume. */
@@ -81,6 +82,20 @@ function textField(body: Record<string, unknown>, key: string, max = 32768): str
 
 function resumeMessage(value:unknown):string|undefined {
   return typeof value==='string'&&value.trim().length>0&&Buffer.byteLength(value)<=BODY_LIMIT&&!/[\u0000-\u0008\u000b\u000c\u000d-\u001f\u007f]/u.test(value)?value:undefined;
+}
+
+type NoticePlaceAdmissionState = 'not_started'|'admitting'|'admitted'|'unknown';
+type NoticePlaceExecutionState = 'running'|'succeeded'|'failed'|'unknown';
+
+/** Outcomes with authoritative proof that admission itself never began. */
+const PRE_ADMISSION_OUTCOMES: ReadonlySet<string> = new Set(['unavailable','quota_exhausted','pre_admission_rejected']);
+
+/** Pure: the durable attempt chain decides admission; idle or live session status never upgrades it. */
+function noticeplaceAdmissionState(attempts: ProjectLaunchAttempt[]): NoticePlaceAdmissionState {
+  if (attempts.some((attempt) => attempt.outcome === 'in_flight')) return 'admitting';
+  if (attempts.some((attempt) => attempt.outcome === 'accepted')) return 'admitted';
+  if (attempts.length > 0 && attempts.every((attempt) => PRE_ADMISSION_OUTCOMES.has(attempt.outcome))) return 'not_started';
+  return 'unknown';
 }
 
 function incidentIdentity(body: Record<string, unknown>, message: string): string | undefined {
@@ -207,6 +222,45 @@ export function createV1NoticePlaceServer(options: V1NoticePlaceServerOptions): 
         if (loaded.kind !== 'valid') return send(response,503,{error:'Launch policy unavailable',state:loaded.kind});
         response.setHeader('etag',loaded.etag);
         return send(response,200,loaded.policy);
+      }
+      if (request.method === 'GET' && path === LAUNCH_PATH) {
+        // Versioned read-only admission lookup. Same narrow bearer and the same
+        // durable key rule as POST: a project resolving elsewhere discloses nothing.
+        if (!hasNoticeplaceHealthBearer(request.headers.authorization)) return send(response,403,{error:'NoticePlace incident launch is not authorized'});
+        if (url.searchParams.getAll('project').length !== 1 || url.searchParams.getAll('operation_id').length !== 1) return send(response,400,{error:'project and operation_id must each occur once'});
+        const query: Record<string,unknown> = Object.fromEntries(url.searchParams);
+        const project = textField(query,'project',4096), operationId = textField(query,'operation_id',512);
+        if (!project || !operationId) return send(response,400,{error:'project and operation_id query parameters are required'});
+        const loaded = await options.policyStore.load();
+        if (loaded.kind !== 'valid') return send(response,503,{error:'Launch policy unavailable'});
+        const canonicalProjectKey = attemptKeyOf(loaded.policy,project);
+        let attempts: ProjectLaunchAttempt[];
+        try { attempts = await options.attempts.attempts(canonicalProjectKey,operationId,true); }
+        catch { return send(response,503,{error:'Durable admission log unavailable'}); }
+        // 404 only on authoritative absence; unknown state never authorizes a resend.
+        if (attempts.length === 0) return send(response,404,{schema_version:1,error:'no durable admission record for this project and operation'});
+        const owning = [...attempts].reverse().find((attempt) => typeof attempt.sessionId === 'string' && attempt.sessionId);
+        const coreRef = owning?.sessionId;
+        let nativeId: string | null = null;
+        if (coreRef) { try { nativeId = await options.identity.toNativeId(coreRef); } catch { nativeId = null; } }
+        const accepted=attempts.filter(attempt=>attempt.outcome==='accepted');
+        let execution:Record<string,unknown>={execution_state:'unknown' satisfies NoticePlaceExecutionState};
+        const exact=accepted.length===1?accepted[0]:undefined;
+        if(noticeplaceAdmissionState(attempts)==='admitted'&&exact?.sessionId&&exact.sessionId===coreRef&&nativeId&&exact.result?.nativeInputMessageId&&options.executionRead){
+          try{execution=await options.executionRead.read({sessionRef:exact.sessionId,nativeSessionId:nativeId,nativeInputMessageId:exact.result.nativeInputMessageId,created:exact.created===true});}catch{/* Unknown is not evidence of failure. */}
+        }
+        return send(response,200,{
+          schema_version:1,
+          canonical_project_key:canonicalProjectKey,
+          operation_id:operationId,
+          admission_state:noticeplaceAdmissionState(attempts),
+          ...(nativeId && owning ? {session:{harness:owning.harness,id:nativeId,core_session_ref:coreRef}} : coreRef ? {core_session_ref:coreRef} : {}),
+          ...execution,
+          source:'durable-attempt-log',
+          evidence:attempts.map((attempt) => ({harness:attempt.harness,outcome:attempt.outcome,inputId:attempt.inputId,at:attempt.at,
+            ...(attempt.atCompleted?{atCompleted:attempt.atCompleted}:{}),...(attempt.result?.delivery?{delivery:attempt.result.delivery}:{}),
+            ...(attempt.created===undefined?{}:{created:attempt.created})})),
+        });
       }
       if (request.method !== 'POST' || path !== LAUNCH_PATH) return send(response,404,{error:'not found'});
       if (!hasNoticeplaceHealthBearer(request.headers.authorization)) return send(response,403,{error:'NoticePlace incident launch is not authorized'});

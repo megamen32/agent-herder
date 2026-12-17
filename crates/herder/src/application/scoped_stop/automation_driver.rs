@@ -17,17 +17,10 @@ pub(crate) static RECONCILE: tokio::sync::Notify = tokio::sync::Notify::const_ne
 /// and never opens a writer. A stale positive is revalidated by the ordinary
 /// reconciliation gates; a stale negative only delays a later scan.
 pub(crate) fn has_rule_hint(authority: &super::ScopedAuthority, scope: &str) -> bool {
-    use std::{
-        fs::{self, OpenOptions},
-        os::unix::fs::{MetadataExt, OpenOptionsExt},
-    };
+    use std::{fs, os::unix::fs::MetadataExt};
+    use crate::store::authority::{store, AuthorityStore, Wait};
     fn read(authority: &super::ScopedAuthority, scope: &str) -> Option<bool> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&authority.db)
-            .ok()?;
-        let db = file.metadata().ok()?;
+        let db = fs::symlink_metadata(&authority.db).ok()?;
         let gate = fs::symlink_metadata(&authority.gate).ok()?;
         if !db.is_file()
             || db.nlink() != 1
@@ -40,12 +33,8 @@ pub(crate) fn has_rule_hint(authority: &super::ScopedAuthority, scope: &str) -> 
         {
             return None;
         }
-        let conn = rusqlite::Connection::open_with_flags(
-            &authority.db,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .ok()?;
-        conn.busy_timeout(Duration::ZERO).ok()?;
+        let conn = store(&authority.db).reader(&authority.db, Wait::Try).ok()?.into_lease();
+        conn.execute_batch("BEGIN").ok()?;
         crate::store::Writer::validate_scoped_schema(&conn).ok()?;
         let bound:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM humanstop_authority WHERE singleton=1 AND generation=?1 AND gate_device=?2 AND gate_inode=?3 AND database_device=?4 AND database_inode=?5)",
             rusqlite::params![authority.generation,i64::try_from(gate.dev()).ok()?,i64::try_from(gate.ino()).ok()?,i64::try_from(db.dev()).ok()?,i64::try_from(db.ino()).ok()?],|r|r.get(0)).ok()?;

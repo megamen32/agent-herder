@@ -1,24 +1,20 @@
-use super::super::throttle;
 #[cfg(test)]
 use super::super::NormalizedMessage;
+use super::super::throttle;
 use super::*;
 use ChatGptReadError::InvalidResponse;
 use std::fs::File;
+mod attachments;
+mod candidate;
+use candidate::{candidate, witness_intact};
 
 pub(super) enum Admission {
     Native(Option<File>),
     Return(Value),
 }
 
-pub(super) fn prepare(args: &mut Value, op: &str, scope: &str, bez: bool) {
-    args["op"] = json!(op);
-    args["scope"] = json!(scope);
-    match op {
-        "fill" => args["cdpInput"] = json!(true),
-        "click" if bez => args["cdpClick"] = json!(true),
-        _ => (),
-    }
-}
+mod request;
+pub(super) use request::{prepare, cache_miss};
 
 pub(super) fn validate(result: &Value, scope: &str) -> Result<(), ChatGptReadError> {
     match result["origin"].as_str() {
@@ -54,8 +50,13 @@ pub(super) fn blocked(
     result: &Value,
 ) -> Result<Option<Value>, ChatGptReadError> {
     let gated = gate.is_some();
-    let stored =
-        gate.is_none_or(|file| throttle::block(file, result["retryAfter"].as_str()).is_ok());
+    let delay = gate.map(|file| throttle::block(file, result["retryAfter"].as_str()));
+    if r["op"] == "read"
+        && let Some(Ok(ms)) = delay
+    {
+        return Err(ChatGptReadError::RateLimited(ms));
+    }
+    let stored = delay.is_none_or(|result| result.is_ok());
     if gated && stored && first(r) {
         return Ok(Some(pending(r)));
     }
@@ -96,11 +97,9 @@ fn turn(r: &Value, s: &Value) -> Option<Value> {
     let route = s["route"].as_str()?;
     let user = s["user"].as_str()?;
     let answer = s["answer"].as_str()?;
-    let text = s["text"].as_str()?;
     let body = s["body"].as_str()?;
     if ![route, user, answer].into_iter().all(native_id)
         || user == answer
-        || text.is_empty()
         || body.is_empty()
         || s["clicked"].as_u64()? == 0
         || s["scope"] != r["scope"]
@@ -117,6 +116,22 @@ fn turn(r: &Value, s: &Value) -> Option<Value> {
     {
         return None;
     }
+    // A reconciled send may have no prompt passage or synchronous renderedId.
+    // Display the visible answer only; never manufacture a receipt or a user row.
+    if r["op"] == "read"
+        && r["displayOnly"] == true
+        && r["gateDenied"] == true
+        && r["id"] == route
+        && s["busy"] == false
+        && body.len() <= 512 * 1024
+        && (s["renderedId"].is_null() || s["renderedId"] == user)
+        && (s["renderedId"].is_null() || s["text"].as_str().is_none_or(str::is_empty))
+    {
+        return Some(
+            json!({"id":route,"omitted":true,"messages":[{"id":answer,"role":"assistant","text":body}]}),
+        );
+    }
+    let text = s["text"].as_str().filter(|v| !v.is_empty())?;
     if first(r)
         && r["ticket"].as_str()? == s["ticket"]
         && r["before"].as_array()?.is_empty()
@@ -145,9 +160,12 @@ const DOM: &str = r#"(request,{surface}) => {
   const r = one(document,'main [data-response-body]');
   const a = one(r,'[data-dil-response][data-dil-message-id]');
   const passage = one(p,'[data-user-message-bubble] [data-thread-reading-passage]');
-  const snapshot = JSON.stringify({scope:w.scope,ticket:w.ticket,target:w.target,clicked:w.clicked,
+  const shown = [...(p?.querySelectorAll('[data-file-id],[data-attachment-id],[data-file-name],[data-filename]') ?? [])]
+    .filter(el=>!el.parentElement?.closest('[data-file-id],[data-attachment-id],[data-file-name],[data-filename]'))
+    .map(({dataset:d})=>({id:d.fileId??d.attachmentId,name:d.fileName??d.filename,mime_type:d.mimeType,size:Number(d.fileSize)}));
+  const snapshot = JSON.stringify({scope:w.scope,ticket:w.ticket,target:w.target,clicked:w.clicked,wanted:w.expected,shown,
     route:w.route,locals:w.locals,known:w.known?.has(w.route),expected:w.expected?.length,
-    interrupted:w.interrupted,outsideSend:w.outsideSend,renderedId:w.renderedId,href:location.href,
+    interrupted:w.interrupted,outsideSend:w.outsideSend,degraded:w.degraded,renderedId:w.renderedId,href:location.href,
     user:p?.dataset.acceptedPromptId,search:p?.dataset.chatgptSearchMessageIds,text:passage?.innerText,
     response:r?.dataset.responseBody,answer:a?.dataset.dilMessageId,body:a?.innerText,
     local:a?.closest('[data-response-annotation-conversation]')?.dataset.responseAnnotationConversation,
@@ -160,11 +178,45 @@ const DOM: &str = r#"(request,{surface}) => {
   return true;
 }"#;
 
-pub(super) async fn display_turn(reader: &mut ChatGptReader, r: &Value) -> Result<Value, ChatGptReadError> {
-    let observation = dom(reader, json!({"scope":r["scope"],"cachePolicy":r["cachePolicy"],"gateDenied":true})).await?;
+pub(super) async fn display_turn(
+    reader: &mut ChatGptReader,
+    r: &Value,
+) -> Result<Value, ChatGptReadError> {
+    let observation = dom(
+        reader,
+        json!({"scope":r["scope"],"cachePolicy":r["cachePolicy"],"gateDenied":true}),
+    )
+    .await?;
     let snapshot = serde_json::from_str(observation["snapshot"].as_str().ok_or(InvalidResponse)?)
         .map_err(|_| InvalidResponse)?;
     turn(r, &snapshot).ok_or(InvalidResponse)
+}
+
+impl ChatGptReader {
+    pub(crate) async fn binding_candidate(
+        &mut self,
+        ticket: &str,
+        text: &str,
+    ) -> Result<(Option<(String, String, bool)>, bool), ChatGptReadError> {
+        let observation = dom(
+            self,
+            json!({"scope":self.account_scope,"gateDenied":true,
+            "cachePolicy":super::super::passive::watchdog_cache_policy()}),
+        )
+        .await?;
+        let snapshot =
+            serde_json::from_str(observation["snapshot"].as_str().ok_or(InvalidResponse)?)
+                .map_err(|_| InvalidResponse)?;
+        Ok((
+            candidate(&snapshot, &self.account_scope, ticket, text),
+            witness_intact(
+                &snapshot,
+                &self.account_scope,
+                ticket,
+                observation["now"].as_u64(),
+            ),
+        ))
+    }
 }
 
 async fn dom(reader: &mut ChatGptReader, args: Value) -> Result<Value, ChatGptReadError> {
@@ -184,16 +236,24 @@ async fn dom(reader: &mut ChatGptReader, args: Value) -> Result<Value, ChatGptRe
 #[derive(Debug, PartialEq)]
 enum Action {
     Native,
-    GuardClick,
+    LocalOnly,
     Observe,
     Pending,
     Reject,
 }
 
 fn action(r: &Value, available: bool, cooldown: bool) -> Action {
+    if !available || cooldown {
+        if first(r) {
+            return Action::Observe;
+        }
+        if r["op"] == "baseline" && r.get("id") == Some(&Value::Null) && r["recovery"].is_null() {
+            return Action::LocalOnly;
+        }
+    }
     if !available || cooldown && r["op"] == "click" {
         return if r["op"] == "click" {
-            Action::GuardClick
+            Action::LocalOnly
         } else {
             Action::Reject
         };
@@ -219,11 +279,18 @@ enum Outcome {
 
 fn decide(r: &Value, s: &Value, cooldown: bool, now: u64) -> Outcome {
     if let Some(value) = turn(r, s) {
-        return if first(r) {
-            Outcome::Confirm(value)
-        } else {
-            Outcome::Return(value)
-        };
+        if !first(r) {
+            return Outcome::Return(value);
+        }
+        match s["clicked"]
+            .as_u64()
+            .and_then(|click| now.checked_sub(click))
+        {
+            None => return Outcome::Reject,
+            Some(0..=180_000) => return Outcome::Confirm(value),
+            // Older DOM evidence needs the provider timestamps from the native receipt.
+            Some(_) => (),
+        }
     }
     if r["op"] == "read"
         || s["locals"]
@@ -245,7 +312,15 @@ pub(super) async fn admit(
 ) -> Result<Admission, ChatGptReadError> {
     let op = r["op"].as_str().ok_or(InvalidResponse)?;
     let extension = reader.cdp.is_extension();
-    let gated = reader.cdp.is_bezbrowser() && throttle::needs_gate(op, !r["recovery"].is_null());
+    if reader.cdp.is_bezbrowser() && request::mounted_followup(r) {
+        return Ok(Admission::Native(None));
+    }
+    let cache_only = op == "read"
+        && (r["watchdogCacheOnly"] == true
+            || (reader.cdp.is_bezbrowser() && r["displayOnly"] == true));
+    let gated = !cache_only
+        && reader.cdp.is_bezbrowser()
+        && throttle::needs_gate(op, !r["recovery"].is_null());
     let admission = if gated {
         throttle::admission(&reader.cdp.identity().browser_context_id).await
     } else {
@@ -254,10 +329,16 @@ pub(super) async fn admit(
     let cooldown = gated && matches!(admission, Some(None));
     let next = action(r, admission.is_some(), cooldown);
     let gate = admission.flatten();
-    let policy = super::super::passive::cache_policy(op, r["displayOnly"] == true, cooldown);
+    let policy = if cache_only {
+        super::super::passive::watchdog_cache_policy()
+    } else {
+        super::super::passive::cache_policy(op, r["displayOnly"] == true, cooldown)
+    };
     if !policy.is_null() {
+        let local_only = gated && policy["localOnly"] == true;
         r["cachePolicy"] = policy;
-        r["gateDenied"] = json!(gated && gate.is_none());
+        let dom_only = r["op"] == "model";
+        r["gateDenied"] = json!(cache_only || local_only || dom_only || (gated && gate.is_none()));
         return Ok(Admission::Native(gate));
     }
     if extension {
@@ -265,7 +346,7 @@ pub(super) async fn admit(
     }
     match next {
         Action::Native => return Ok(Admission::Native(gate)),
-        Action::GuardClick => {
+        Action::LocalOnly => {
             r["gateDenied"] = json!(true);
             return Ok(Admission::Native(None));
         }
@@ -280,7 +361,7 @@ pub(super) async fn admit(
     match decide(
         r,
         &s,
-        cooldown,
+        cooldown || (gated && gate.is_none()),
         observation["now"].as_u64().ok_or(InvalidResponse)?,
     ) {
         Outcome::Confirm(value) => {
@@ -306,6 +387,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn first_send_keeps_local_checks_and_receipt_when_reads_are_paused() {
+        for (available, cooldown) in [(true, true), (false, false)] {
+            for (op, expected) in [
+                ("baseline", Action::LocalOnly),
+                ("receipt", Action::Observe),
+            ] {
+                assert_eq!(
+                    action(&json!({"op":op,"id":null}), available, cooldown),
+                    expected
+                );
+            }
+            for args in [
+                json!({"op":"baseline","id":"old"}),
+                json!({"op":"baseline","id":null,"recovery":{}}),
+            ] {
+                assert_eq!(action(&args, available, cooldown), Action::Reject);
+            }
+        }
+    }
+
+    #[test]
     fn admission_table() {
         for (op, bez, flag) in [
             ("click", true, "cdpClick"),
@@ -325,8 +427,8 @@ mod tests {
             ("read", true, false, Native),
             ("read", true, true, Observe),
             ("read", false, false, Reject),
-            ("click", false, false, GuardClick),
-            ("click", true, true, GuardClick),
+            ("click", false, false, LocalOnly),
+            ("click", true, true, LocalOnly),
             ("receipt", true, true, Pending),
             ("activity", true, true, Reject),
         ] {
@@ -357,6 +459,9 @@ mod tests {
     #[test]
     fn exact_first_receipt() {
         let (r, s) = fixture();
+        assert_eq!(decide(&r, &s, false, 180_002), Outcome::Native);
+        assert_eq!(decide(&r, &s, true, 180_002), Outcome::Return(pending(&r)));
+        assert_eq!(decide(&r, &s, false, 0), Outcome::Reject);
         assert_eq!(
             turn(&r, &s),
             Some(json!({"id":"chat","messageId":"prompt"}))
@@ -435,6 +540,40 @@ mod tests {
         assert_eq!(decide(&r, &s, true, 4001), Outcome::Return(pending(&r)));
         s["locals"] = json!([s["local"], "other"]);
         assert_eq!(decide(&r, &s, false, 4001), Outcome::Reject);
+    }
+
+    #[test]
+    fn mounted_answer_without_prompt_passage_is_display_only() {
+        let (_, mut s) = fixture();
+        s.as_object_mut().unwrap().remove("text");
+        s["degraded"] = json!(true);
+        let r = json!({"op":"read","id":"chat","scope":"a","displayOnly":true,"gateDenied":true});
+        let partial = turn(&r, &s).unwrap();
+        assert_eq!(
+            partial["messages"],
+            json!([{"id":"reply","role":"assistant","text":"world"}])
+        );
+        assert_eq!(partial["omitted"], true);
+        for delta in [
+            json!({"route":"other"}),
+            json!({"scope":"other"}),
+            json!({"renderedId":"other"}),
+            json!({"busy":true}),
+            json!({"response":"other"}),
+            json!({"outsideSend":true}),
+        ] {
+            let mut changed = s.clone();
+            changed
+                .as_object_mut()
+                .unwrap()
+                .extend(delta.as_object().unwrap().clone());
+            assert!(turn(&r, &changed).is_none());
+        }
+        for key in ["displayOnly", "gateDenied"] {
+            let mut strict = r.clone();
+            strict[key] = json!(false);
+            assert!(turn(&strict, &s).is_none());
+        }
     }
 
     #[test]

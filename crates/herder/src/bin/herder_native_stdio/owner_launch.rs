@@ -1,5 +1,5 @@
 //! Explicit single-principal local-owner composition. Never used by default.
-use super::{native_reader::NativeReader, owner_policy::OwnerPolicy, scoped_profile::OpenedOwner};
+use super::{native_reader::NativeReader, owner_enroll::profiles, owner_policy::OwnerPolicy, scoped_profile::OpenedOwner};
 use herder::store::Writer;
 use herder::{
     adapters::codex::{
@@ -244,6 +244,8 @@ impl BoundedFreshRootCreate for Control {
         self.create.create_root_bounded(k, s)
     }
 }
+#[path = "owner_launch/queued.rs"]
+mod queued;
 impl BoundedNativeHandoff for Control {
     fn preferred_delivery_mode(&self) -> Option<herder::domain::adapter::SendMode> {
         Some(herder::domain::adapter::SendMode::Start)
@@ -270,6 +272,10 @@ impl BoundedNativeHandoff for Control {
             let request_key = key.clone();
             let settings = payload.decided().cloned();
             let queued_plan = plan.clone();
+            let native_id = format!("queued:{}", random_id().map_err(|_| SubmitError::DefinitelyNotSent {
+                reason: "could not allocate queued delivery receipt".into(),
+            })?);
+            let ticket = native_id.clone();
             let database = self.database.clone();
             std::thread::Builder::new()
                 .name("codex-queued-delivery".into())
@@ -287,42 +293,15 @@ impl BoundedNativeHandoff for Control {
                     } else {
                         Err(SubmitError::DefinitelyNotSent { reason: "Codex queued delivery did not become idle".into() })
                     };
-                    if let Ok(writer) = Writer::open_file(&database) {
-                        let now = format!("{:?}", std::time::SystemTime::now());
-                        let _ = match result {
-                            Ok(admission) => {
-                                let receipt = serde_json::json!({"native_id": admission.receipt.native_id});
-                                Some(receipt).map(|receipt| {
-                                    let _ = writer.connection().execute(
-                                        "UPDATE intents SET state='admitted',native_receipt=json_set(native_receipt,'$.native_id',json_extract(?1,'$.native_id')),updated_at=?2 WHERE request_key=?3 AND native_receipt LIKE '%queued:%'",
-                                        rusqlite::params![receipt.to_string(), now, request_key.0],
-                                    );
-                                })
-                            }
-                            Err(SubmitError::DefinitelyNotSent { reason }) => {
-                                let _ = writer.connection().execute(
-                                    "UPDATE intents SET state='rejected',updated_at=?1 WHERE request_key=?2 AND native_receipt LIKE '%queued:%'",
-                                    rusqlite::params![now, request_key.0],
-                                );
-                                let _ = writer.connection().execute(
-                                    "UPDATE tasks SET result_json=?1,updated_at=?2 WHERE task_id=(SELECT task_id FROM intents WHERE request_key=?3 AND native_receipt LIKE '%queued:%' LIMIT 1)",
-                                    rusqlite::params![serde_json::json!({"outcome":"failed","reason":reason}).to_string(), now, request_key.0],
-                                );
-                                None
-                            }
-                            Err(_) => None,
-                        };
-                    }
+                    queued::finish(&database, &target, &request_key.0, &ticket, result);
                 })
                 .map_err(|error| SubmitError::DefinitelyNotSent {
                     reason: format!("failed to start queued Codex delivery: {error}"),
                 })?;
-            return Ok(Admission {
-                receipt: NativeReceipt {
-                    target: plan.target,
-                    native_id: format!("queued:{}", key.0),
-                },
-            });
+            return Ok(Admission::from(NativeReceipt {
+                target: plan.target,
+                native_id,
+            }));
         }
         self.create.native_control().submit_with_settings(
             plan,
@@ -362,7 +341,7 @@ impl BoundedSessionProbe for Control {
     }
 
     fn harness(&self) -> &str {
-        "codex"
+        profiles::THREAD_OWNER
     }
 
     fn probe_session(&self, native_session_id: &str) -> Result<SessionSnapshot, ()> {
@@ -437,103 +416,6 @@ pub(super) fn open_workflow_host(
         Some(native) => application.with_native_exec(native),
         None => application,
     }))
-}
-
-/// Native authorization comes from the same protected owner and runtime config
-/// used by process automations. A workflow cannot choose a separate process pool.
-pub(super) fn open_native_exec(
-    config: Option<herder::workflows::native_policy::NativeExecConfig>,
-    runtime: Option<&herder::application::process_bindings::ProcessRuntimeConfig>,
-    owner: &Arc<OwnerPolicy>,
-    authority: &Arc<ScopedAuthority>,
-    identity: &ConnectionIdentity,
-) -> io::Result<Option<Arc<herder::workflows::native_exec::NativeExec>>> {
-    let Some(config) = config.filter(|c| c.enabled) else {
-        return Ok(None);
-    };
-    let runtime = runtime.ok_or_else(|| {
-        io::Error::other("exec_not_authorized: shared process runtime is not configured")
-    })?;
-    herder::process::isolation::trusted_executable(&runtime.worker).map_err(|_| {
-        io::Error::other(
-            "exec_not_authorized: process worker is not a trusted unprivileged executable",
-        )
-    })?;
-    let path = std::env::var_os("HERDER_PROCESS_CONFIG")
-        .map(std::path::PathBuf::from)
-        .ok_or_else(|| {
-            io::Error::other("exec_not_authorized: missing trusted process configuration")
-        })?;
-    // The existing loader supplies the shared config. Native execution additionally
-    // requires its file and ancestors to satisfy the protected-profile boundary.
-    if path.canonicalize()? != path {
-        return Err(io::Error::other(
-            "exec_not_authorized: process config is not canonical",
-        ));
-    }
-    let uid = unsafe { libc::geteuid() };
-    for (index, ancestor) in path.ancestors().enumerate() {
-        let m = fs::symlink_metadata(ancestor)?;
-        if !trusted_config_ancestor(m.uid(), m.mode(), m.is_dir(), index, uid) {
-            return Err(io::Error::other(
-                "exec_not_authorized: untrusted process configuration path",
-            ));
-        }
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)?;
-    let metadata = file.metadata()?;
-    if !private_config_file(
-        metadata.is_file(),
-        metadata.nlink(),
-        metadata.mode(),
-        metadata.len(),
-    ) {
-        return Err(io::Error::other(
-            "exec_not_authorized: process configuration must be a private regular file",
-        ));
-    }
-    let parsed: herder::application::process_bindings::ProcessRuntimeConfig =
-        serde_json::from_reader(file).map_err(io::Error::other)?;
-    if serde_json::to_value(&parsed).map_err(io::Error::other)?
-        != serde_json::to_value(runtime).map_err(io::Error::other)?
-    {
-        return Err(io::Error::other(
-            "exec_not_authorized: process configuration changed during admission",
-        ));
-    }
-    let private = vec![
-        owner
-            .db
-            .parent()
-            .ok_or_else(|| io::Error::other("missing authority directory"))?
-            .to_path_buf(),
-        path,
-    ];
-    let authority = Arc::clone(authority);
-    let policy = herder::workflows::native_policy::NativeExecPolicy::new(
-        config,
-        &owner.principal.0,
-        &owner.instance.node.0,
-        &owner.instance.instance_id,
-        &owner.generation,
-        runtime,
-        private,
-    )
-    .map_err(io::Error::other)?
-    .with_authority_check(Arc::new(move || authority.read_snapshot().is_ok()));
-    let store = herder::process::ExecutionStore::open(&runtime.execution_root, &runtime.node_ref)?;
-    Ok(Some(Arc::new(
-        herder::workflows::native_exec::NativeExec::new(
-            store,
-            runtime.worker.clone(),
-            policy,
-            identity.clone(),
-            owner.instance.instance_id.clone(),
-        ),
-    )))
 }
 
 struct CodexWorkflowReader {
@@ -1112,7 +994,7 @@ impl ApplicationPort for OwnerApp {
                     let raw = json!({"lineage":super::owner_reads::export_lineage(identity,&self.policy,&canonical)?,"source":{"kind":"native-file","location":path,"format":"jsonl"},"complete":true,"timestampCoverage":"native","currentTask":thread["currentTask"],"lastActivityAt":thread["updatedAt"].as_i64().and_then(|s|s.checked_mul(1000))});
                     let mut result = super::transcript_archive::Archive {
                         workspace: &self.workspace,
-                        harness: "codex",
+                        harness: &self.policy.harness,
                         host: &self.instance.node.0,
                         id: &address.native_session_id,
                         session_ref: &canonical.0,
@@ -1145,7 +1027,7 @@ impl ApplicationPort for OwnerApp {
                             .unwrap_or_else(|| {
                                 (
                                     saved
-                                        .filter(|p| !matches!(p.as_str(), "openai" | "codex"))
+                                        .filter(|p| !profiles::BUILTIN_PROVIDERS.contains(&p.as_str()))
                                         .unwrap_or_default(),
                                     None,
                                 )
@@ -1409,11 +1291,11 @@ impl ApplicationPort for OwnerApp {
     }
 }
 
-fn trusted_config_ancestor(owner: u32, mode: u32, directory: bool, index: usize, uid: u32) -> bool {
+pub(super) fn trusted_config_ancestor(owner: u32, mode: u32, directory: bool, index: usize, uid: u32) -> bool {
     (owner == uid || owner == 0) && mode & 0o022 == 0 && (index == 0 || directory)
 }
 
-fn private_config_file(regular: bool, links: u64, mode: u32, bytes: u64) -> bool {
+pub(super) fn private_config_file(regular: bool, links: u64, mode: u32, bytes: u64) -> bool {
     regular && links == 1 && mode & 0o077 == 0 && bytes <= 65_536
 }
 
@@ -1657,7 +1539,7 @@ fn build_owner(
         existing_sessions: Vec::new(),
         principal,
         instance: instance.clone(),
-        harness: "codex".into(),
+        harness: profiles::THREAD_OWNER.into(),
         generation: opened.generation,
         db: opened.database,
         gate: opened.gate,
@@ -1668,8 +1550,8 @@ fn build_owner(
             .with_caller_session(opened.owner.caller_session.clone()),
     );
     let config = herder::application::process_bindings::ProcessRuntimeConfig::from_environment()?;
-    let native_exec = open_native_exec(
-        opened.owner.native_exec.clone(),
+    let native_exec = super::owner_exec::open(
+        (opened.owner.native_exec.clone(), opened.owner_host_exec.then_some(opened.owner.cwd.as_path())),
         config.as_ref(),
         &policy,
         &authority,
@@ -1717,7 +1599,7 @@ fn build_owner(
     let source = Arc::new(DependencySource::new(
         authority.clone(),
         instance.clone(),
-        "codex".into(),
+        profiles::THREAD_OWNER.into(),
         policy.principal.clone(),
         grants.clone(),
         policy.clone(),
@@ -1839,7 +1721,6 @@ fn build_owner(
         autopilot: autopilot.clone(),
         workflows: workflows.clone(),
     });
-    // The sandbox reads herder through this owner application under the owner identity.
     let _ = workflows.attach_reads(app.clone());
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
@@ -1850,6 +1731,7 @@ fn build_owner(
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
     Ok(super::owner_opencode::BoundOwner {
+        canonical_chat_owner: false,
         callback_mode: Some(catalog::DeliveryMode::Start),
         callback_control: Some(super::owner_opencode::CallbackCodex {
             control: control.create.share_native_control(),
@@ -1861,7 +1743,7 @@ fn build_owner(
         legacy_workflow_owner: opened.legacy_workflow_owner,
         autopilot,
         process,
-        harness: "codex".into(),
+        harness: profiles::THREAD_OWNER.into(),
         session_recovery,
         waits,
         source,
@@ -1884,7 +1766,7 @@ fn codex_process(
         .zip(owner.ahap_env.get("CODEX_HOME"))
         .zip(owner.ahap_env.get("AHAP_CODEX_CWD"));
     let (executable, code_home, cwd) = match binding {
-        Some(((executable, code_home), cwd)) if owner.kind == "codex" => {
+        Some(((executable, code_home), cwd)) if profiles::profile(&owner.kind).thread_binding => {
             (executable.into(), code_home.into(), cwd.into())
         }
         _ => (
@@ -1903,5 +1785,5 @@ fn codex_process(
 }
 
 pub(super) fn has_native_opencode_binding(owner: &super::scoped_profile::OwnerProfile) -> bool {
-    owner.kind == "opencode" && owner.ahap_script.is_none() && owner.ahap_base_url.is_some()
+    profiles::profile(&owner.kind).http_binding && owner.ahap_script.is_none() && owner.ahap_base_url.is_some()
 }

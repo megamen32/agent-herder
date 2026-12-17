@@ -4,13 +4,15 @@
 use Step::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use crate::domain::harness_caps::HarnessCaps;
 
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Call<'a> {
     pub provider: &'a str,
+    pub caps: &'a HarnessCaps,
     pub id: &'a str,
     pub human: bool,
     pub message: &'a str,
@@ -77,15 +79,15 @@ pub enum Step<'a> {
     Refuse(&'static str),
 }
 
-pub fn fenced(provider: &str) -> bool {
-    matches!(provider, "codex" | "zcode" | "opencode")
+pub fn fenced(caps: &HarnessCaps) -> bool {
+    caps.stop_fence
 }
 
 pub fn plan(c: Call, op: Op) -> Vec<Step> {
     use Op::*;
     let mut p = vec![];
     if matches!(op, Stop | Cancel | Terminate) {
-        if fenced(c.provider) {
+        if fenced(c.caps) {
             // Same evidence for both holds; a failed inspection still binds the bare key.
             p.extend([BlockLocal, ClearResume, Hold, InspectTurn, BindHold, Forget]);
         }
@@ -93,7 +95,7 @@ pub fn plan(c: Call, op: Op) -> Vec<Step> {
         if op != Stop {
             p.push(RequireCapability(op));
         }
-        p.push(if op == Stop && matches!(c.provider, "codex" | "zcode") { CheckIdle } else { Native(op) });
+        p.push(if op == Stop && c.caps.stop_check_idle { CheckIdle } else { Native(op) });
         return p;
     }
     if op == Archive {
@@ -124,12 +126,12 @@ pub fn plan(c: Call, op: Op) -> Vec<Step> {
             if let Some(at) = c.requested_at {
                 p.extend([Observe, CheckHistory(at)]);
             }
-        } else if matches!(c.provider, "codex" | "zcode") {
+        } else if c.caps.observe_held {
             p.extend([Observe, CheckHeld]);
         }
     }
     if c.human {
-        p.extend(release(c.provider, false, false));
+        p.extend(release(c.caps, false, false));
     } else if op != Send {
         p.push(CheckHeld);
     }
@@ -183,8 +185,8 @@ pub fn finish_control(op: Op, ok: bool) -> Vec<Step<'static>> {
     vec![Forget, if op == Op::Terminate { Deleted } else { Changed }]
 }
 
-pub fn release(provider: &str, prompt: bool, generated: bool) -> Vec<Step<'static>> {
-    if !fenced(provider) || (prompt && generated) {
+pub fn release(caps: &HarnessCaps, prompt: bool, generated: bool) -> Vec<Step<'static>> {
+    if !fenced(caps) || (prompt && generated) {
         return vec![];
     }
     if prompt { vec![Release] } else { vec![Lookup, Observe, Release] }
@@ -200,10 +202,10 @@ pub fn stale(requested_at: i64, stops: &[i64]) -> bool {
 }
 
 pub fn resume(c: Call, running: bool, loaded: bool, can_resume: bool) -> Vec<Step> {
-    if c.provider == "codex" && running && c.human && c.message.is_empty() {
+    if c.caps.adopt_running && running && c.human && c.message.is_empty() {
         return vec![Adopt, Changed];
     }
-    if c.provider == "zcode" && loaded {
+    if c.caps.resume_loaded && loaded {
         return continuation(c, Reload::Skipped);
     }
     if can_resume {
@@ -269,7 +271,7 @@ pub fn sent<'a>(c: Call<'a>, op: Op, session: bool, r: &'a Value) -> Vec<Step<'a
         });
     } else if op == Op::Send
         && !c.human
-        && c.provider == "codex"
+        && c.caps.retry_busy_writer
         && r["nonRetryable"] != true
         && error.is_some_and(|s| s.to_ascii_lowercase().contains("already has an active writer"))
     {
@@ -290,7 +292,7 @@ pub fn bound_answer<'a>(c: Call<'a>, key: &str, duplicate: bool, can_query: bool
 
 /// Duplicate bound answer: query native admission, never an external ledger or send.
 pub fn receipt<'a>(c: Call<'a>, key_or_result_ref: &str, can_query: bool) -> Step<'a> {
-    if !can_query || c.provider == "hermes" || c.id.is_empty() {
+    if !can_query || c.caps.external_receipts || c.id.is_empty() {
         return Ambiguous;
     }
     Query(c.id, resume_id(key_or_result_ref), c.expected_cwd)

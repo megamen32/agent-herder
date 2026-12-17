@@ -526,9 +526,7 @@ impl OpenCodeSessionControl {
         if !inbox_matches(&wire.data, sid, &id, &key.0, Some(message)) {
             return Err(unconfirmed());
         }
-        Ok(Admission {
-            receipt: native_receipt(target, id),
-        })
+        Ok(Admission::from(native_receipt(target, id)))
     }
 
     /// Recover an ACK from the exact projected message or the durable pending inbox.
@@ -931,7 +929,7 @@ fn pure_user(row: &Value) -> bool {
 
 // A delivered synthetic continuation is the input to its own failed turn.
 // Only our session-bound, deterministic queue metadata can substitute for a user.
-fn recovery_input(row: &Value, sid: &str) -> bool {
+pub(crate) fn recovery_input(row: &Value, sid: &str) -> bool {
     if pure_user(row) {
         return true;
     }
@@ -1016,10 +1014,10 @@ fn valid_model_component(value: &str) -> bool {
             .any(|ch| ch.is_whitespace() || ch.is_control())
 }
 
-fn recovery_id(sid: &str, key: &str) -> Option<String> {
+pub(crate) fn recovery_id(sid: &str, key: &str) -> Option<String> {
     let suffix = key
         .strip_prefix(KEY_PREFIX)
-        .or_else(|| key.strip_prefix(WAIT_WAKE_PREFIX))
+        .or_else(|| key.strip_prefix(WAIT_WAKE_PREFIX)).or_else(|| key.strip_prefix(crate::domain::auto_continue::KEY))
         .or_else(|| key.strip_prefix(CANONICAL_RESUME_PREFIX))?;
     if key.len() > MAX_REQUEST_KEY_BYTES || suffix.trim().is_empty() {
         return None;

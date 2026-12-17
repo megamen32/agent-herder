@@ -1,7 +1,9 @@
 use rusqlite::{Connection, Result, functions::FunctionFlags, params};
 use std::path::Path;
+use authority::AuthorityStore;
 
 pub mod intents;
+pub(crate) mod authority;
 pub mod lineage;
 mod session_bindings;
 
@@ -10,7 +12,7 @@ const SCHEMA: &str = include_str!("schema.sql");
 
 /// A fenced v1 SQLite writer.
 pub struct Writer {
-    connection: Connection,
+    connection: authority::Lease,
 }
 
 /// The reference schema for one store version: every expected object and the
@@ -260,42 +262,28 @@ impl Writer {
             WRITER_VERSION,
         )?;
         connection.execute_batch(&format!("BEGIN EXCLUSIVE;\n{SCHEMA}\nCOMMIT;"))?;
-        Ok(Self { connection })
+        Ok(Self { connection: connection.into() })
     }
 
     /// Open an existing supported database without creating or migrating it.
     pub fn open_file(path: &Path) -> Result<Self> {
-        let connection =
-            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if !matches!(version, 1..=5) {
-            return Err(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA),
-                Some(format!("unsupported store schema version {version}")),
-            ));
-        }
-        if version >= 2 {
-            Self::validate_schema(&connection, version)?;
-        }
-        let connection = Self::configure(connection, version)?;
-        Ok(Self { connection })
+        authority::store(path).writer(authority::Wait::bounded(std::time::Duration::from_secs(5)))?.open(path)
+    }
+
+    /// A native outcome already exists; queue the receipt without retrying delivery.
+    pub(crate) fn for_settlement(path: &Path) -> Result<Self> {
+        authority::store(path).writer(authority::Wait::Forever)?.open(path)
     }
 
     /// Open an existing supported database for reading only. A read snapshot
     /// never needs the exclusive write gate, so it stays available while one
     /// adapter is inside a native handoff.
     pub fn open_read_only(path: &Path) -> Result<Self> {
-        let connection =
-            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if !matches!(version, 1..=5) {
-            return Err(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA),
-                Some(format!("unsupported store schema version {version}")),
-            ));
-        }
-        let connection = Self::configure(connection, version)?;
-        Ok(Self { connection })
+        authority::store(path).reader(path,authority::Wait::bounded(std::time::Duration::from_secs(5)))
+    }
+
+    pub(crate) fn into_lease(self) -> authority::Lease {
+        self.connection
     }
 
     pub(crate) fn connection_mut(&mut self) -> &mut Connection {
@@ -309,7 +297,7 @@ impl Writer {
     pub fn temporary() -> Result<Self> {
         let connection = Self::configure(Connection::open_in_memory()?, WRITER_VERSION)?;
         connection.execute_batch(&format!("BEGIN EXCLUSIVE;\n{SCHEMA}\nCOMMIT;"))?;
-        Ok(Self { connection })
+        Ok(Self { connection: connection.into() })
     }
 
     /// Provision only an empty, isolated v3 store while holding its protected

@@ -69,9 +69,9 @@ fn valid_owner_model(model: &str) -> bool {
 }
 fn first_message_settings(
     settings: Option<crate::domain::turn_settings::TurnSettings>,
-    opencode_owner: bool,
+    model_at_create: bool,
 ) -> Option<crate::domain::turn_settings::TurnSettings> {
-    if !opencode_owner {
+    if !model_at_create {
         return settings;
     }
     settings.and_then(|mut settings| {
@@ -85,11 +85,11 @@ impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
         self
     }
     pub fn with_codex_owner(mut self, principal: String, restrict_cwd: bool) -> Self {
-        self.owner = Some((principal, restrict_cwd, "codex"));
+        self.owner = Some((principal, restrict_cwd, crate::adapters::ahap_dispatch::manifest::DEFAULT));
         self
     }
     pub fn with_opencode_owner(mut self, principal: String, restrict_cwd: bool) -> Self {
-        self.owner = Some((principal, restrict_cwd, "opencode"));
+        self.owner = Some((principal, restrict_cwd, crate::adapters::ahap_dispatch::manifest::CREATE_MODEL_OWNER));
         self
     }
     pub fn new(
@@ -376,8 +376,8 @@ where
                 output_schema: _,
             } = settings.clone();
             let settings = (settings != Default::default()).then_some(settings);
-            let opencode_owner = matches!(owner, Some((_, _, "opencode")));
-            let delivery_settings = first_message_settings(settings.clone(), opencode_owner);
+            let at_create = owner.is_some_and(|(_, _, id)| crate::adapters::ahap_dispatch::manifest::caps(id).model_at_create);
+            let delivery_settings = first_message_settings(settings.clone(), at_create);
             if model
                 .as_deref()
                 .is_some_and(|s| owner.is_none() || !valid_owner_model(s))
@@ -639,11 +639,9 @@ where
                     },
                     &options,
                     on_complete == Some(catalog::OnComplete::None),
-                    // A claude.ai sender keeps its explicit enrollment; any
-                    // other sender is the parent the scan will notify.
-                    sender
-                        .as_ref()
-                        .filter(|peer| !crate::application::claude_web_parent::is_claude_web(peer)),
+                    // Every sender is the parent; a claude.ai one keeps its
+                    // explicit enrollment and is not the creator the scan notifies.
+                    sender.as_ref(),
                 )) {
                     Ok(outcome) => outcome,
                     Err(error) if queued => {
@@ -665,25 +663,20 @@ where
                     recovered,
                 } = &outcome
                 {
-                    let callback_sender = if *recovered {
-                        authority
-                            .read_attribution(&identity, &principal_id, &session.0)
-                            .ok()
-                            .flatten()
-                            .filter(|record| !record.callback_disabled)
-                            .and_then(|record| record.parent_session)
-                    } else if on_complete != Some(catalog::OnComplete::None) {
-                        sender.clone()
-                    } else {
-                        None
-                    };
+                    let opted_out = on_complete == Some(catalog::OnComplete::None);
+                    let stored = (*recovered && !opted_out)
+                        .then(|| authority.read_attribution(&identity, &principal_id, &session.0).ok())
+                        .flatten()
+                        .flatten();
+                    let callback_sender =
+                        super::attribution::callback_target(opted_out, *recovered, sender.clone(), stored);
                     if let Some(sender) =
                         callback_sender.filter(crate::application::claude_web_parent::is_claude_web)
                     {
                         let callback = crate::application::claude_web_parent::CloudCompletion {
                             sender,
                             turn_id: receipt.native_id.clone(),
-                            name: None,
+                            name: None, not_before_ms: crate::application::claude_web_parent::limit_handoff::reset(&request_key),
                         };
                         let _ = authority.callback_store(|mut writer| {
                             callback.enroll(&mut writer, session, &now)

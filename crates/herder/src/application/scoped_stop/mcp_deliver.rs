@@ -313,9 +313,8 @@ impl<C: BoundedNativeHandoff> BoundedNativeHandoff for KeyBoundHandoff<'_, C> {
     ) -> Result<crate::domain::turn_settings::TurnSettings, SubmitError> {
         self.inner.current_turn_settings(address)
     }
-    fn codex_turn_settings(&self) -> bool {
-        self.inner.codex_turn_settings()
-    }
+    fn codex_turn_settings(&self) -> bool { self.inner.codex_turn_settings() }
+    fn model_switch(&self) -> bool { self.inner.model_switch() }
     fn preferred_delivery_mode(&self) -> Option<SendMode> {
         self.inner.preferred_delivery_mode()
     }
@@ -804,7 +803,7 @@ where
                     let _ = authority.record_first_delivery(&session.0, delivery_caller.as_ref());
                     if let Some(parent) = sender.as_ref().filter(|peer| crate::application::claude_web_parent::is_claude_web(peer)) {
                         let callback = crate::application::claude_web_parent::CloudCompletion {
-                            sender: parent.clone(), turn_id: receipt.native_id.clone(), name: None,
+                            sender: parent.clone(), turn_id: receipt.native_id.clone(), name: None, not_before_ms: None,
                         };
                         let _ = authority.callback_store(|mut writer| callback.enroll(&mut writer, &session, &now));
                     }

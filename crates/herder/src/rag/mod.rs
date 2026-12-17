@@ -81,25 +81,134 @@ pub struct Hit {
 
 pub struct VectorIndex {
     client: Client,
+    qdrant_client: Client,
     collection: String,
+    qdrant_token: Option<String>,
     embeddings: String,
     token: String,
 }
-impl VectorIndex {
-    pub fn configured() -> Option<Self> {
+struct QdrantConnection {
+    client: Client,
+    collection: String,
+    token: Option<String>,
+}
+impl QdrantConnection {
+    fn configured() -> Option<Self> {
         let base =
             env::var("AGENT_HERDER_QDRANT_URL").unwrap_or_else(|_| "http://127.0.0.1:6333".into());
+        let raw = match env::var_os("AGENT_HERDER_QDRANT_TOKEN_FILE") {
+            Some(path) => Some(fs::read_to_string(path).ok()?),
+            None => None,
+        };
+        let token = validated_qdrant_token(&base, raw)?;
+        let mut builder = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(180))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(path) = env::var_os("AGENT_HERDER_QDRANT_CA_FILE") {
+            builder = builder
+                .add_root_certificate(reqwest::Certificate::from_pem(&fs::read(path).ok()?).ok()?);
+        }
+        Some(Self {
+            client: builder.build().ok()?,
+            collection: format!("{}/collections/{COLLECTION}", base.trim_end_matches('/')),
+            token,
+        })
+    }
+}
+/// A bounded, model-free collection metadata read using the same Qdrant configuration as search.
+pub async fn qdrant_ready() -> bool {
+    let Some(connection) = QdrantConnection::configured() else {
+        return false;
+    };
+    let request = connection
+        .client
+        .get(&connection.collection)
+        .timeout(Duration::from_secs(10));
+    let request = match connection.token {
+        Some(token) => request.bearer_auth(token),
+        None => request,
+    };
+    readiness_status(
+        request
+            .send()
+            .await
+            .ok()
+            .map(|response| response.status().as_u16()),
+    )
+}
+fn readiness_status(status: Option<u16>) -> bool {
+    status.is_some_and(|code| (200..300).contains(&code))
+}
+fn validated_qdrant_token(base: &str, token: Option<String>) -> Option<Option<String>> {
+    let Some(token) = token else {
+        return Some(None);
+    };
+    let token = token.trim().to_owned();
+    let url = reqwest::Url::parse(base).ok()?;
+    if token.is_empty()
+        || (url.scheme() != "https"
+            && !(url.scheme() == "http" && url.host_str() == Some("127.0.0.1")))
+    {
+        return None;
+    }
+    Some(Some(token))
+}
+#[cfg(test)]
+mod qdrant_configuration_tests {
+    use super::{readiness_status, validated_qdrant_token};
+    #[test]
+    fn readiness_requires_a_successful_http_response() {
+        for (status, expected) in [
+            (None, false),
+            (Some(200), true),
+            (Some(204), true),
+            (Some(307), false),
+            (Some(401), false),
+            (Some(503), false),
+        ] {
+            assert_eq!(readiness_status(status), expected);
+        }
+    }
+    #[test]
+    fn credential_requires_secure_transport_or_loopback() {
+        for (url, token, accepted) in [
+            ("http://elsewhere", None, true),
+            ("https://elsewhere", Some("token"), true),
+            ("http://127.0.0.1:6333", Some("token"), true),
+            ("http://elsewhere", Some("token"), false),
+            ("https://elsewhere", Some("  "), false),
+        ] {
+            assert_eq!(
+                validated_qdrant_token(url, token.map(str::to_owned)).is_some(),
+                accepted
+            );
+        }
+    }
+}
+impl VectorIndex {
+    pub fn configured() -> Option<Self> {
+        let connection = QdrantConnection::configured()?;
         Some(Self {
             client: Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(180))
                 .build()
                 .ok()?,
-            collection: format!("{}/collections/{COLLECTION}", base.trim_end_matches('/')),
+            qdrant_client: connection.client,
+            collection: connection.collection,
+            qdrant_token: connection.token,
             embeddings: env::var("AGENT_HERDER_EMBEDDING_URL")
                 .unwrap_or_else(|_| "https://embeddings.bezrabotnyi.com/v1/embeddings".into()),
             token: token()?,
         })
+    }
+    fn qdrant(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.qdrant_token {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        }
     }
     async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>, String> {
         #[derive(Deserialize)]
@@ -139,20 +248,35 @@ impl VectorIndex {
         struct Reply {
             result: Vec<Hit>,
         }
-        self.client
-            .get(&self.collection)
+        let collection = self
+            .qdrant(self.qdrant_client.get(&self.collection))
             .send()
             .await
-            .and_then(|r| r.error_for_status())
             .map_err(|e| failure("Qdrant collection", e))?;
+        if !collection.status().is_success() {
+            return Err(format!(
+                "Qdrant collection: HTTP {}",
+                collection.status().as_u16()
+            ));
+        }
         let vector = self
             .embed(&[scrub(query)])
             .await?
             .pop()
             .ok_or("empty embedding")?;
-        let reply: Reply = self.client.post(format!("{}/points/search",self.collection))
+        let response = self.qdrant(self.qdrant_client.post(format!("{}/points/search",self.collection)))
             .json(&json!({"vector":vector,"filter":{"must":must},"with_payload":true,"limit":(limit*10).min(100)}))
-            .send().await.and_then(|r|r.error_for_status()).map_err(|e|failure("Qdrant search",e))?.json().await.map_err(|e|failure("Qdrant response",e))?;
+            .send().await.map_err(|e|failure("Qdrant search",e))?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "Qdrant search: HTTP {}",
+                response.status().as_u16()
+            ));
+        }
+        let reply: Reply = response
+            .json()
+            .await
+            .map_err(|e| failure("Qdrant response", e))?;
         Ok(reply.result)
     }
 }

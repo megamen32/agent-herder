@@ -263,18 +263,10 @@ pub fn decide_send(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestKey(pub String);
 
-/// A native receipt identifies the exact admission for subsequent readback.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NativeReceipt {
-    pub target: SessionAddress,
-    pub native_id: String,
-}
-
-/// Admission is not proof that the message is present in the native turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Admission {
-    pub receipt: NativeReceipt,
-}
+#[path = "adapter_admission.rs"]
+mod admission;
+pub use admission::{Admission, NativeReceipt};
+pub(crate) use admission::foreign_draft_warning;
 
 /// Reviewed browser failure context. It describes where observation stopped,
 /// never whether a native submission may be repeated.
@@ -332,8 +324,8 @@ impl BrowserSendDiagnostic {
     }
 
     pub(crate) fn belongs_to(self, harness: &str) -> bool {
-        matches!((harness, self.stage), ("zai", "userio_preclick"))
-            || harness == "chatgpt" && self.stage != "userio_preclick"
+        let caps = crate::adapters::ahap_dispatch::manifest::caps(harness);
+        if self.stage == "userio_preclick" { caps.preclick_diagnostics } else { caps.send_diagnostics }
     }
 }
 
@@ -366,8 +358,7 @@ pub struct ReadError(pub String);
 pub trait NativeSessionReader {
     async fn snapshot(&self, target: &SessionAddress) -> Result<SessionSnapshot, ReadError>;
     async fn reconcile(&self, receipt: &NativeReceipt) -> Result<Observation, ReadError>;
-    /// An already persisted recovery admission may have additional native evidence.
-    /// Lost ACKs and UNKNOWN intents use the ordinary reconciliation path.
+    fn chatgpt_binding(&self, _target:&SessionAddress, _input:&str, _confirm:Option<&str>) -> Option<serde_json::Value> { None }
     async fn reconcile_admitted_recovery(
         &self,
         receipt: &NativeReceipt,

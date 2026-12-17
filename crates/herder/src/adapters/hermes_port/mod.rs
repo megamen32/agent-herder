@@ -228,7 +228,7 @@ pub fn serve() -> io::Result<()> {
         }
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
-    let profile = Profile::new("hermes", &names).unwrap();
+    let profile = Profile::new("hermes", &names).unwrap().with_launcher_caps(&["externalReceipts", "noSessionConvert", "observedCliOutput", "quotaFallback"]);
     let mut job = Job::default();
     let handle = rt.handle().clone();
     rt.block_on(async move {

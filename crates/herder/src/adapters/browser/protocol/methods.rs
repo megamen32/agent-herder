@@ -52,11 +52,17 @@ pub(super) fn available(provider: Provider, bezbrowser: bool) -> &'static [&'sta
         "cancelTurn",
         "getMessageAttachment",
         "archiveSession",
+        "watchdogObserve",
+        "chatgptBinding",
+        "sessionHandoff",
+        "clickHandoff",
     ];
-    if bezbrowser && matches!(provider, Provider::ChatGpt | Provider::Zai) {
+    if bezbrowser && provider == Provider::ChatGpt {
         METHODS
+    } else if bezbrowser && provider == Provider::Zai {
+        &METHODS[..METHODS.len() - 4]
     } else {
-        &METHODS[..METHODS.len() - 1]
+        &METHODS[..METHODS.len() - 5]
     }
 }
 
@@ -70,6 +76,31 @@ fn archive_only_on_verified_transport_and_provider() {
                 bez && provider != Provider::DeepSeek
             );
             assert!(methods.contains(&"cancelTurn"));
+        }
+    }
+}
+
+#[test]
+fn watchdog_observation_is_only_advertised_on_chatgpt_bezbrowser() {
+    for provider in [Provider::ChatGpt, Provider::Zai, Provider::DeepSeek] {
+        for bez in [false, true] {
+            assert_eq!(available(provider, bez).contains(&"watchdogObserve"), bez && provider == Provider::ChatGpt);
+        }
+    }
+}
+
+#[test]
+fn handoff_methods_are_only_advertised_on_chatgpt_bezbrowser() {
+    for provider in [Provider::ChatGpt, Provider::Zai, Provider::DeepSeek] {
+        for bez in [false, true] {
+            let methods = available(provider, bez);
+            for method in ["sessionHandoff", "clickHandoff"] {
+                assert_eq!(
+                    methods.contains(&method),
+                    bez && provider == Provider::ChatGpt,
+                    "{method} {provider:?} bezbrowser={bez}"
+                );
+            }
         }
     }
 }
@@ -93,4 +124,22 @@ pub(super) fn limit(
             .map(|n| n.min(cap as u64) as usize)
             .ok_or(super::RpcError::Invalid),
     }
+}
+#[test]
+fn chatgpt_message_byte_limit() {
+    for (size, accepted) in [(12_000, true), (16_001, false)] {
+        let value = serde_json::json!({"message":"x".repeat(size),"inputId":"key"});
+        assert_eq!(super::send_options(super::Provider::ChatGpt, &value).is_ok(), accepted);
+    }
+}
+pub(super) fn read_error(reason: super::RpcError, id: &serde_json::Value) -> serde_json::Value {
+    use super::RpcError;
+    let (message, error, retry) = match reason {
+        RpcError::Identity => ("provider, account or target identity mismatch", "identity_mismatch", None),
+        RpcError::Missing => ("browser session not found", "not_found", None),
+        RpcError::RateLimited(ms) => ("provider rate limit", "rate_limited", ms),
+        _ => unreachable!(),
+    };
+    serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":message,
+        "data":{"error":error,"retry_after_ms":retry}}})
 }

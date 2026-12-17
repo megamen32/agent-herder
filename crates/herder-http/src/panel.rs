@@ -1,9 +1,9 @@
+#[cfg(test)]
+mod capacity_integration;
 mod chats;
 mod listing;
 #[cfg(test)]
 mod listing_integration;
-#[cfg(test)]
-mod capacity_integration;
 pub use listing::Source;
 mod events;
 mod rag;
@@ -75,9 +75,18 @@ impl Panel {
             .or_else(|| row.as_object())
             .cloned()
             .unwrap_or_default();
+        // A registered row the adapter no longer sees carries nulls (model,
+        // cwd, title); the panel reads absent fields, never null strings.
+        native.retain(|_, value| !value.is_null());
         native.insert("id".into(), json!(id));
         native.insert("harness".into(), json!(harness));
         native.insert("hostId".into(), json!(host));
+        if let Some(parent) = parent_key(row, harness) {
+            let meta = native.entry("meta").or_insert_with(|| json!({}));
+            if let Some(fields) = meta.as_object_mut() {
+                fields.insert("parentSessionKey".into(), json!(parent));
+            }
+        }
         if let Some(held) = row.pointer("/human_stop/held").and_then(Value::as_bool) {
             let meta = native.entry("meta").or_insert_with(|| json!({}));
             if let Some(fields) = meta.as_object_mut() {
@@ -142,6 +151,46 @@ fn matches_owner(
         && owner["node_ref"] == node
         && owner["native_session_id"] == id
         && owner["harness"] == harness
+}
+
+/// The panel key of the session that created or spawned this one: the
+/// recorded parent, else the native parent thread of the same harness.
+fn parent_key(row: &Value, harness: &str) -> Option<String> {
+    let recorded = &row["parentSession"];
+    if let (Some(h), Some(id)) = (recorded["harness"].as_str(), recorded["nativeSessionId"].as_str()) {
+        return Some(format!("{h}:{id}"));
+    }
+    row.pointer("/native/parentThreadId")
+        .or_else(|| row.get("parent"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("{harness}:{id}"))
+}
+
+#[test]
+fn parent_key_prefers_the_recorded_parent_then_the_native_thread() {
+    let cases = [
+        (json!({"parentSession":{"hostId":"claude-web","harness":"claude","nativeSessionId":"session_1"},"parent":"t"}), Some("claude:session_1")),
+        (json!({"native":{"parentThreadId":"t1"}}), Some("codex:t1")),
+        (json!({"parent":"t2"}), Some("codex:t2")),
+        (json!({"parent":""}), None),
+        (json!({}), None),
+    ];
+    for (row, expected) in cases {
+        assert_eq!(parent_key(&row, "codex").as_deref(), expected, "{row}");
+    }
+}
+
+#[test]
+fn source_row_drops_nulls_of_a_registered_only_row() {
+    let row = json!({"id":"chatgpt::c1","native":null,"model":null,"cwd":null,"title":null,"status":"unknown"});
+    let session = Panel::source_row(&row, "chatgpt", "h1").unwrap();
+    assert_eq!(session["title"], "chatgpt::c1");
+    assert_eq!(session["status"], "unknown");
+    assert_eq!(session["hostId"], "h1");
+    for key in ["model", "cwd", "native"] {
+        assert!(session.get(key).is_none(), "{key} should be absent: {session}");
+    }
 }
 
 #[test]
@@ -404,6 +453,24 @@ pub fn routes(
     } else {
         sessions
     };
+    let readiness = Router::new().route(
+        "/api/rag/qdrant-ready",
+        get(|| async {
+            if herder::rag::qdrant_ready().await {
+                (StatusCode::OK, Json(json!({"ready":true})))
+            } else {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"ready":false})),
+                )
+            }
+        }),
+    );
+    let readiness = if let Some(oauth) = workflow_sso.clone() {
+        readiness.route_layer(middleware::from_fn_with_state(oauth, workflow_owner))
+    } else {
+        readiness
+    };
     let workflows = workflows::routes();
     let workflows = if let Some(oauth) = workflow_sso {
         workflows.route_layer(middleware::from_fn_with_state(oauth, workflow_owner))
@@ -411,6 +478,7 @@ pub fn routes(
         workflows
     };
     Router::new()
+        .merge(readiness)
         .route(
             "/api/rag/settings",
             get(|| async { Json(herder::rag::settings_view()) }),

@@ -20,12 +20,16 @@ pub fn definition_graph(name: &str, revision: u64, source: &str) -> Value {
     let mut edges = Vec::new();
     for (index, (operation, offset)) in direct_workflow_calls(source).into_iter().enumerate() {
         let id = format!("operation-{index}");
-        nodes.push(json!({
+        let mut node = json!({
             "id":id,
             "kind":"operation",
             "operation":operation,
             "source_offset":offset,
-        }));
+        });
+        if let Some(label) = literal_argument(source, offset) {
+            node["label"] = json!(format!("{operation}: {label}"));
+        }
+        nodes.push(node);
         edges.push(json!({"from":"code","to":id,"kind":"contains"}));
     }
     json!({
@@ -129,6 +133,117 @@ pub(super) fn execution_graph_input(run: GraphInput<'_>) -> Value {
         "edges":edges,
         "inspection_only":true,
     })
+}
+
+const LABEL_LIMIT: usize = 80;
+
+type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+
+/// The first argument of the call at `offset` when it is a string literal,
+/// for example `phase("Review")` -> `Review`; template interpolations read as `…`.
+/// Escapes are decoded and whitespace collapsed; the source is never executed.
+pub(super) fn literal_argument(source: &str, offset: usize) -> Option<String> {
+    let rest = source.get(offset..)?;
+    let rest = rest[rest.find('(')? + 1..].trim_start();
+    let mut chars = rest.chars().peekable();
+    let quote = chars
+        .next()
+        .filter(|quote| matches!(quote, '"' | '\'' | '`'))?;
+    let mut label = String::new();
+    while let Some(character) = chars.next() {
+        match character {
+            '\\' => label.push(decode_escape(&mut chars)?),
+            '$' if quote == '`' && chars.peek() == Some(&'{') => {
+                chars.next();
+                skip_interpolation(&mut chars, 0)?;
+                label.push('…');
+            }
+            '\n' if quote != '`' => return None,
+            character if character == quote => {
+                let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+                return (!label.is_empty()).then(|| label.chars().take(LABEL_LIMIT).collect());
+            }
+            character => label.push(character),
+        }
+    }
+    None
+}
+
+/// Decodes one escape after `\`; unknown or invalid code points become U+FFFD.
+fn decode_escape(chars: &mut Chars<'_>) -> Option<char> {
+    let hex = |digits: String| {
+        u32::from_str_radix(&digits, 16)
+            .ok()
+            .and_then(char::from_u32)
+            .unwrap_or(char::REPLACEMENT_CHARACTER)
+    };
+    Some(match chars.next()? {
+        'n' | 'r' | 't' | 'v' | 'f' => ' ',
+        'x' => hex(chars.by_ref().take(2).collect()),
+        'u' if chars.peek() == Some(&'{') => {
+            chars.next();
+            hex(chars.by_ref().take_while(|digit| *digit != '}').collect())
+        }
+        'u' => {
+            let high: String = chars.by_ref().take(4).collect();
+            let high = u32::from_str_radix(&high, 16).unwrap_or(u32::MAX);
+            let mut ahead = chars.clone();
+            let low = (0xD800..0xDC00).contains(&high)
+                && ahead.next() == Some('\\')
+                && ahead.next() == Some('u');
+            let low = low
+                .then(|| u32::from_str_radix(&ahead.by_ref().take(4).collect::<String>(), 16).ok())
+                .flatten()
+                .filter(|low| (0xDC00..0xE000).contains(low));
+            match low {
+                Some(low) => {
+                    *chars = ahead;
+                    char::from_u32(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))
+                        .unwrap_or(char::REPLACEMENT_CHARACTER)
+                }
+                None => char::from_u32(high).unwrap_or(char::REPLACEMENT_CHARACTER),
+            }
+        }
+        other => other,
+    })
+}
+
+/// Nested template depth past which a label is dropped instead of recursing further.
+const NESTING_LIMIT: usize = 16;
+
+/// Skips a `${...}` body (opening brace consumed), ignoring braces inside nested strings.
+fn skip_interpolation(chars: &mut Chars<'_>, depth: usize) -> Option<()> {
+    if depth >= NESTING_LIMIT {
+        return None;
+    }
+    let mut braces = 1usize;
+    while let Some(character) = chars.next() {
+        match character {
+            '{' => braces += 1,
+            '}' if braces == 1 => return Some(()),
+            '}' => braces -= 1,
+            '"' | '\'' | '`' => skip_string(chars, character, depth)?,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn skip_string(chars: &mut Chars<'_>, quote: char, depth: usize) -> Option<()> {
+    while let Some(character) = chars.next() {
+        match character {
+            '\\' => {
+                chars.next()?;
+            }
+            '$' if quote == '`' && chars.peek() == Some(&'{') => {
+                chars.next();
+                skip_interpolation(chars, depth + 1)?;
+            }
+            character if character == quote => return Some(()),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn call_sequence(key: &str) -> u64 {

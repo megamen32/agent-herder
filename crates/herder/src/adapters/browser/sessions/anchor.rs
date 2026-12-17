@@ -6,6 +6,20 @@ fn missing_anchor(error: &ChatGptReadError) -> bool {
     matches!(error, ChatGptReadError::Cdp(CdpError::TabNotFound))
 }
 
+fn evict_before_open(reserved: usize) -> bool { reserved >= 3 }
+// The profile stayed full after evicting and waiting: herder's own unsent drafts go next.
+fn retry_open(error: RpcError, reserved: usize) -> bool { matches!(error, RpcError::Unavailable | RpcError::TabAsk) && reserved > 0 }
+
+#[test]
+fn reservation_eviction_decisions() {
+    for (count, expected) in [(0, false), (2, false), (3, true), (4, true)] {
+        assert_eq!(evict_before_open(count), expected);
+    }
+    for (error, count, expected) in [(RpcError::Unavailable, 0, false), (RpcError::Unavailable, 1, true), (RpcError::TabAsk, 0, false), (RpcError::TabAsk, 1, true), (RpcError::Identity, 2, false)] {
+        assert_eq!(retry_open(error, count), expected);
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum Outcome {
     Bind(String, String),
@@ -42,6 +56,23 @@ impl Slot {
 }
 
 impl Sessions {
+    async fn evict_reserved(&mut self, config: &Config) -> Result<(), RpcError> {
+        for key in self.reserved.keys() {
+            super::reservation::invalidate(config, key).map_err(|_| RpcError::Unavailable)?;
+        }
+        for (_, page) in self.reserved.drain() { page.close_created().await; }
+        Ok(())
+    }
+
+    /// Tabs this runner keeps a page on: the anchor, the writer and reserved drafts.
+    pub(super) fn held_tabs(&self) -> Vec<u64> {
+        std::iter::once(&self.anchor)
+            .chain(self.reserved.values())
+            .chain(self.writer.iter().map(|(_, page)| page))
+            .filter_map(|page| page.target().strip_prefix("bezbrowser-tab-").and_then(|id| id.parse().ok()))
+            .collect()
+    }
+
     pub(super) async fn reserve_draft(&mut self, config: &Config, title: &str) -> Result<Draft, RpcError> {
         if config.bezbrowser.is_none() || !matches!(self.anchor, Page::ChatGpt(_)) {
             return self.drafts.create(title).map_err(stored_error);
@@ -51,7 +82,21 @@ impl Sessions {
             self.anchor_slot = Slot::Reserved(draft.id.clone());
             return Ok(draft);
         }
-        let mut page = tab_open::open(config, Intent::Fresh).await?;
+        // A finished conversation's tab frees its slot and lease before a new one is opened.
+        self.release_finished_writer(config).await;
+        if evict_before_open(self.reserved.len()) { self.evict_reserved(config).await?; }
+        let mut page = match tab_open::open_holding(config, Intent::Fresh, &self.held_tabs()).await {
+            Ok(page) => page,
+            Err(error) if retry_open(error, self.reserved.len()) => {
+                self.evict_reserved(config).await?;
+                tab_open::open_now(config, Intent::Fresh, &self.held_tabs()).await?
+            }
+            // Our own reader lease can hide the only eligible completed tab.
+            Err(RpcError::TabAsk) if self.yield_completed_reader(config).await => {
+                tab_open::open_now(config, Intent::Fresh, &self.held_tabs()).await?
+            }
+            Err(error) => return Err(error),
+        };
         match super::reservation::reserve(config, &self.drafts, title, &mut page).await {
             Ok(draft) => {
                 self.reserved.insert(draft.id.clone(), page);
@@ -74,6 +119,7 @@ impl Sessions {
             Outcome::Bind(remote, message) => {
                 self.anchor_slot = Slot::Reader;
                 self.drafts.bind(key, &remote, &message, self.anchor.target()).map_err(|_| Unknown)?;
+                super::observed::record(config, &remote, super::BrowserActivity::Busy, super::observed::Kind::Sent);
                 Ok(message)
             }
             Outcome::Reset(error, discard) => {
@@ -101,7 +147,15 @@ impl Sessions {
         }
     }
 
-    pub(super) fn store(config: &Config) -> super::DraftStore {
+    pub(in crate::adapters::browser) fn cached_route(config: &Config, id: &str) -> Result<String, RpcError> {
+        match config.provider.parse_id(id)? {
+            super::SessionId::Remote(remote) => Ok(remote.to_owned()),
+            super::SessionId::Draft(key) => Self::store(config).get(&key)
+                .map_err(super::stored_error)?.remote_id.ok_or(RpcError::Missing),
+        }
+    }
+
+    pub(in crate::adapters::browser) fn store(config: &Config) -> super::DraftStore {
         use super::DraftStore;
         let identity = &config.identity;
         let drafts = DraftStore::new(

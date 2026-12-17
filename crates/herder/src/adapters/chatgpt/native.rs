@@ -1,4 +1,4 @@
-mod rendered;
+mod rendered; mod foreign_draft; mod model; mod model_step;
 use std::{collections::HashSet, hash::{BuildHasher, RandomState}, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -20,7 +20,7 @@ const COMPOSER: &str = concat!(
     "\nreturn useChatGptComposer;\n})()"
 );
 const CANCEL: &str = include_str!("cancel.js");
-const DOWNLOAD: &str = include_str!("download.js");
+const DOWNLOAD: &str = include_str!("download.js"); const HANDOFF: &str = concat!("(() => {\n", include_str!("handoff.js"), "\nreturn chatGptHandoff;\n})()");
 const ORIGIN: &str = "https://chatgpt.com";
 
 pub(super) use super::read_error::{check_id, native_id, regular_chat_url};
@@ -53,7 +53,8 @@ impl ChatGptReader {
         let operation = match op {
             "list" | "read" | "activity" | "recovery" => READ,
             "cancel" => CANCEL,
-            "download" => DOWNLOAD,
+            "foreignDraft" => foreign_draft::OPERATION,
+            "download" => DOWNLOAD, "handoff" | "clickHandoff" => HANDOFF, "model" => model::PICKER,
             _ => COMPOSER,
         };
         rendered::prepare(&mut args, op, &self.account_scope, self.cdp.is_bezbrowser());
@@ -69,9 +70,14 @@ impl ChatGptReader {
             .map_err(ChatGptReadError::Cdp)?;
         rendered::validate(&result, &self.account_scope)?;
         if result["error"] == "cache_miss" && args["cachePolicy"]["mounted"] == true {
-            return rendered::display_turn(self, &args).await;
+            return rendered::cache_miss(self, &args).await;
         }
-        if result["error"].is_null() && result["network"] == true && let Some(file) = gate {
+        if result["warning"] == "chatgpt_baseline_unavailable" {
+            eprintln!("warning: chatgpt_baseline_unavailable; first send using text and time receipt");
+            if result["status"] == 429 && let Some(file) = gate {
+                if super::throttle::block(file, result["retryAfter"].as_str()).is_err() { eprintln!("warning: could not persist ChatGPT cooldown"); }
+            }
+        } else if result["error"].is_null() && result["network"] == true && let Some(file) = gate {
             super::throttle::success(file).map_err(|_| ChatGptReadError::InvalidResponse)?;
         } else if result["error"] == "provider" && result["status"] == 429 {
             if let Some(value) = rendered::blocked(gate, &args, &result)? {
@@ -348,7 +354,7 @@ impl ChatGptReader {
         attachments: &[BrowserAttachment],
         recovery: Option<&RecoveryInput>,
         request_key: Option<&str>,
-        prior_home: Option<(String, i64)>,
+        prior_homes: Option<(Vec<String>, i64)>,
         arm_attempt: Option<&mut dyn FnMut(&[String], &str) -> Result<(), BrowserSubmitError>>,
     ) -> Result<(String, String), BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Refused, Unknown};
@@ -392,9 +398,9 @@ impl ChatGptReader {
         let ticket = RandomState::new().hash_one(()).to_string();
         let args =
             json!({"id": conversation_id, "text": text, "ticket": ticket, "recovery": recovery});
-        let mut baseline = args.clone();
-        if conversation_id.is_none() && let Some((prior, until)) = prior_home {
-            baseline["priorHome"] = Value::String(prior); baseline["clearBefore"] = until.into();
+        self.select_model(conversation_id).await; let mut baseline = args.clone();
+        if conversation_id.is_none() && let Some((priors, until)) = prior_homes {
+            baseline["priorHomes"] = json!(priors); baseline["clearBefore"] = until.into();
         }
         let value = self
             .native("baseline", baseline)
@@ -472,8 +478,16 @@ impl ChatGptReader {
         }
         // Every remaining operation is read-only, including after an
         // ambiguous acknowledgment. Never issue a second click.
+        self.confirm_submission(conversation_id, conversation_id, &ticket, text, &before).await
+    }
+
+    pub(crate) async fn confirm_submission(
+        &mut self, conversation_id: Option<&str>, candidate: Option<&str>, ticket: &str,
+        text: &str, before: &[String],
+    ) -> Result<(String, String), BrowserSubmitError> {
+        use BrowserSubmitError::Unknown;
         timeout(Duration::from_secs(30), async {
-            let mut observed = conversation_id.map(str::to_owned);
+            let mut observed = candidate.map(str::to_owned);
             for attempt in 0..20 {
                 if attempt != 0 {
                     sleep(Duration::from_millis(200 * attempt)).await;
@@ -571,15 +585,6 @@ mod tests {
         assert!(COMPOSER.contains("cdpInserted"));
         assert!(COMPOSER.contains("button.click()"));
         assert!(!COMPOSER.contains("AbortSignal.timeout(15000)"));
-    }
-
-    #[test]
-    fn uncertain_first_send_route_requires_a_new_complete_inventory_witness() {
-        assert!(COMPOSER.contains("request.op === 'witness'"));
-        assert!(COMPOSER.contains("witness.ticket !== request.ticket"));
-        assert!(COMPOSER.contains("witness.complete"));
-        assert!(COMPOSER.contains("witness.known.has(route)"));
-        assert!(COMPOSER.contains("location.pathname !== '/c/' + route"));
     }
 
     #[test]

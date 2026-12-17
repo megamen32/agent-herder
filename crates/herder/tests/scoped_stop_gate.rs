@@ -336,12 +336,10 @@ impl BoundedNativeHandoff for Control {
                 .recv()
                 .unwrap();
         }
-        Ok(Admission {
-            receipt: NativeReceipt {
-                target: p.target,
-                native_id: "turn-1".into(),
-            },
-        })
+        Ok(Admission::from(NativeReceipt {
+            target: p.target,
+            native_id: "turn-1".into(),
+        }))
     }
 }
 fn binding<'a>(a: &'a SessionAddress, id: &'a str, key: &'a str) -> ReceiptBinding<'a> {
@@ -2980,12 +2978,10 @@ async fn create_prompt_success_and_unknown_create_are_never_replayed() {
         ) -> Result<Admission, SubmitError> {
             assert_eq!(message, "prompt");
             self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(Admission {
-                receipt: NativeReceipt {
-                    target: plan.target,
-                    native_id: "turn-created".into(),
-                },
-            })
+            Ok(Admission::from(NativeReceipt {
+                target: plan.target,
+                native_id: "turn-created".into(),
+            }))
         }
     }
     for unknown in [false, true] {
@@ -3090,12 +3086,10 @@ async fn create_prompt_requires_trusted_grant_for_new_exact_session() {
             _: &RequestKey,
         ) -> Result<Admission, SubmitError> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(Admission {
-                receipt: NativeReceipt {
-                    target: plan.target,
-                    native_id: "turn".into(),
-                },
-            })
+            Ok(Admission::from(NativeReceipt {
+                target: plan.target,
+                native_id: "turn".into(),
+            }))
         }
     }
     let f = Fixture::new();
@@ -3676,12 +3670,10 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
                     receipt: None,
                     reason: "fixture lost".into(),
                 }),
-                _ => Ok(Admission {
-                    receipt: NativeReceipt {
-                        target: p.target,
-                        native_id: "turn".into(),
-                    },
-                }),
+                _ => Ok(Admission::from(NativeReceipt {
+                    target: p.target,
+                    native_id: "turn".into(),
+                })),
             }
         }
     }
@@ -3910,12 +3902,10 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                 "not_sent" => Err(SubmitError::DefinitelyNotSent {
                     reason: "missing_send_message".into(),
                 }),
-                _ => Ok(Admission {
-                    receipt: NativeReceipt {
-                        target: p.target,
-                        native_id: "turn".into(),
-                    },
-                }),
+                _ => Ok(Admission::from(NativeReceipt {
+                    target: p.target,
+                    native_id: "turn".into(),
+                })),
             }
         }
     }
@@ -4272,12 +4262,10 @@ async fn native_create_attribution_uses_authenticated_parent_session() {
             _: &str,
             _: &RequestKey,
         ) -> Result<Admission, SubmitError> {
-            Ok(Admission {
-                receipt: NativeReceipt {
-                    target: plan.target,
-                    native_id: "turn-1".into(),
-                },
-            })
+            Ok(Admission::from(NativeReceipt {
+                target: plan.target,
+                native_id: "turn-1".into(),
+            }))
         }
     }
     let f = Fixture::new();
@@ -4687,12 +4675,10 @@ async fn direct_delivery_task_uses_current_exact_policy_after_reopen() {
             _: &RequestKey,
         ) -> Result<Admission, SubmitError> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(Admission {
-                receipt: NativeReceipt {
-                    target: p.target,
-                    native_id: "turn-policy".into(),
-                },
-            })
+            Ok(Admission::from(NativeReceipt {
+                target: p.target,
+                native_id: "turn-policy".into(),
+            }))
         }
     }
     async fn exchange(server: ScopedTaskServer, requests: Vec<Value>) -> Vec<Value> {
@@ -5008,12 +4994,10 @@ async fn fresh_create_uses_explicit_trusted_queue_mode_and_never_replays() {
             assert_eq!(p.mode, SendMode::Queue);
             assert_eq!(p.expected_turn, None);
             self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(Admission {
-                receipt: NativeReceipt {
-                    target: p.target,
-                    native_id: "queue-receipt".into(),
-                },
-            })
+            Ok(Admission::from(NativeReceipt {
+                target: p.target,
+                native_id: "queue-receipt".into(),
+            }))
         }
     }
     let f = Fixture::new();
@@ -5109,12 +5093,10 @@ async fn direct_queue_delivery_requires_capability_and_deduplicates_across_activ
             assert_eq!(p.mode, SendMode::Queue);
             assert_eq!(p.expected_turn, None);
             self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(Admission {
-                receipt: NativeReceipt {
-                    target: p.target,
-                    native_id: "msg_ABC".into(),
-                },
-            })
+            Ok(Admission::from(NativeReceipt {
+                target: p.target,
+                native_id: "msg_ABC".into(),
+            }))
         }
     }
     let f = Fixture::new();
@@ -5219,12 +5201,10 @@ async fn current_delivery_keeps_the_exact_native_busy_turn() {
         ) -> Result<Admission, SubmitError> {
             assert_eq!(plan.mode, SendMode::Current);
             assert_eq!(plan.expected_turn.as_deref(), Some("native-turn"));
-            Ok(Admission {
-                receipt: NativeReceipt {
-                    target: plan.target,
-                    native_id: "receipt".into(),
-                },
-            })
+            Ok(Admission::from(NativeReceipt {
+                target: plan.target,
+                native_id: "receipt".into(),
+            }))
         }
     }
     let fixture = Fixture::new();

@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import select
+import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -511,7 +513,68 @@ def https_origin():
     }]
 
 
-{"none":serving,"forward-auth":forward,"oidc":oidc,"oauth-lock":oauth_lock,"https-origin":https_origin}[mode]()
+def qdrant_readiness():
+    requests = []
+    class Qdrant(BaseHTTPRequestHandler):
+        def log_message(self, *_): pass
+        def do_GET(self):
+            requests.append((self.path, self.headers.get("Authorization")))
+            self.send_response(200 if requests[-1][1] == "Bearer synthetic-private-credential" else 401)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"result":{"status":"green"},"status":"ok"}')
+    server = ThreadingHTTPServer(("127.0.0.1",0), Qdrant)
+    thread = threading.Thread(target=server.serve_forever,daemon=True); thread.start()
+    token = root / "qdrant-token"; token.write_text("synthetic-private-credential")
+    os.environ["AGENT_HERDER_QDRANT_URL"] = f"http://127.0.0.1:{server.server_port}"
+    os.environ["AGENT_HERDER_QDRANT_TOKEN_FILE"] = str(token)
+    try:
+        with launcher(None, sso=True) as base:
+            status, _, _ = http_call(base, "GET", "/api/rag/qdrant-ready")
+            assert status == 401 and not requests
+            owner = (("Cookie", "owner=fixture-private-sso"),)
+            status, _, body = http_call(base, "GET", "/api/rag/qdrant-ready", owner)
+            assert status == 200 and json.loads(body)["ready"] is True, (status,body)
+            token.write_text("synthetic-wrong-credential")
+            status, _, body = http_call(base, "GET", "/api/rag/qdrant-ready", owner)
+            assert status == 503 and json.loads(body)["ready"] is False, (status,body)
+            assert b"synthetic" not in body
+        assert requests == [("/collections/agent_herder_sessions_v1_kalm3840_v2", "Bearer synthetic-private-credential"), ("/collections/agent_herder_sessions_v1_kalm3840_v2", "Bearer synthetic-wrong-credential")], requests
+    finally:
+        server.shutdown(); server.server_close(); thread.join()
+
+def qdrant_real():
+    with launcher(None, sso=True) as base:
+        owner = (("Cookie", "owner=fixture-private-sso"),)
+        status, _, body = http_call(base, "GET", "/api/rag/qdrant-ready", owner)
+        assert status == 200 and json.loads(body)["ready"] is True, (status,body)
+
+def stalled_stream():
+    web = root / "web"
+    web.mkdir()
+    with (web / "index.html").open("wb") as f:
+        f.truncate(64 * 1024 * 1024)  # sparse, larger than both TCP buffers
+    args = [binary, "--listen", "127.0.0.1:0", "--trusted-owner-profile", str(profile), "--web-root", str(web)]
+    with subprocess.Popen(args, stderr=subprocess.PIPE, text=True) as child:
+        try:
+            assert select.select([child.stderr], [], [], 20)[0], "startup timeout"
+            addr = child.stderr.readline().strip().split("listening on ")[1]
+            with socket.socket() as client:
+                client.settimeout(5)
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                client.connect(("127.0.0.1", int(addr.split(":")[1])))
+                client.sendall(f"GET /index.html HTTP/1.1\r\nHost: {addr}\r\n\r\n".encode())
+                assert client.makefile("rb").readline().startswith(b"HTTP/1.1 200")
+                child.send_signal(signal.SIGINT)
+                _, log = child.communicate(timeout=28)
+                assert child.returncode == 0 and "HTTP deadline" in log and "response_bodies=1" in log, log
+                assert "hard deadline" not in log, log
+                record(log)
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+{"drain":stalled_stream,"none":serving,"forward-auth":forward,"oidc":oidc,"oauth-lock":oauth_lock,"https-origin":https_origin,"qdrant-readiness":qdrant_readiness,"qdrant-real":qdrant_real}[mode]()
 
 record("Checked response bodies and launcher stdout/stderr for fixture tokens and secret marker.")
 if artifact:

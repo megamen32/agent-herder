@@ -85,6 +85,75 @@ fn now() -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+// Registry::import has already checked the keys and canonical UTC timestamps.
+fn normalize_sessions(rows: Vec<Value>) -> Result<Vec<Value>, &'static str> {
+    let mut positions = std::collections::HashMap::new();
+    let mut groups: Vec<Vec<Value>> = Vec::new();
+    for row in rows {
+        let key = (row["harness"].clone(), row["sessionId"].clone());
+        let index = positions.entry(key).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[*index].push(row);
+    }
+    groups
+        .into_iter()
+        .map(|mut group| {
+            group.sort_by(|a, b| a["updatedAt"].as_str().cmp(&b["updatedAt"].as_str()));
+            let mut latest = group.pop().unwrap();
+            for older in group.into_iter().rev() {
+                if older == latest {
+                    continue;
+                }
+                // A stale active workspace can only be superseded by a confirmed,
+                // non-sending admission, never by another candidate for dispatch.
+                let alias = older["cwd"] != latest["cwd"]
+                    || older["workspaceIdentity"] != latest["workspaceIdentity"];
+                if older["deliveryPending"] == true
+                    || latest["deliveryPending"] == true
+                    || (alias
+                        && !(older["state"] == "active"
+                            && older["attempts"] == 0
+                            && older["activeInputId"].is_string()
+                            && older.get("acceptedAt").is_none()
+                            && latest["acceptedAt"].as_str() > older["updatedAt"].as_str()
+                            && latest["admissionPhase"] == "accepted_pending"))
+                {
+                    return Err("ambiguous session");
+                }
+                let newer = older["updatedAt"] != latest["updatedAt"];
+                let fields = latest.as_object_mut().ok_or("ambiguous session")?;
+                for (key, value) in older.as_object().ok_or("ambiguous session")? {
+                    match fields.get(key) {
+                        None => {
+                            fields.insert(key.clone(), value.clone());
+                        }
+                        Some(current) if current == value => (),
+                        Some(_)
+                            if newer
+                                && matches!(
+                                    key.as_str(),
+                                    "updatedAt"
+                                        | "startedAt"
+                                        | "generationId"
+                                        | "title"
+                                        | "model"
+                                        | "cwd"
+                                        | "workspaceIdentity"
+                                ) =>
+                        {
+                            ()
+                        }
+                        _ => return Err("ambiguous session"),
+                    }
+                }
+            }
+            Ok(latest)
+        })
+        .collect()
+}
+
 fn run(
     dir: &Path,
     action: &str,
@@ -94,16 +163,18 @@ fn run(
     let registry = registry_name(dir)?;
     let mut file: Value = serde_json::from_slice(&fs::read(dir.join(registry))?)?;
     let imported = Registry::import(file.clone())?.into_file();
+    if action != "shadow" && !crate::adapters::legacy_launcher::accepts_inventory(&file) {
+        return Err("TS launcher cannot read this inventory; preserve the current owner and reconcile first".into());
+    }
     if imported["sessions"] != file["sessions"] {
         return Err("normalize registry with TS before cutover".into());
     }
-    let rows = file["sessions"].as_array().ok_or("missing sessions")?;
+    let sessions = file["sessions"].as_array_mut().ok_or("missing sessions")?;
+    let original_len = sessions.len();
+    *sessions = normalize_sessions(std::mem::take(sessions))?;
+    let changed = sessions.len() != original_len;
     let mut log = vec![];
-    let mut seen = std::collections::HashSet::new();
-    for r in rows {
-        if !seen.insert((&r["harness"], &r["sessionId"])) {
-            return Err("ambiguous session".into());
-        }
+    for r in sessions.iter() {
         let plan = decision(owner, r);
         log.push(json!({"sessionId":r["sessionId"],"decision":plan}));
     }
@@ -115,6 +186,10 @@ fn run(
     }
     if action == "run" && owner != Some("rust") {
         return Err("Rust launcher disabled".into());
+    }
+    // Panel workers reopen the registry by path after the exclusive claim.
+    if changed && action == "run" {
+        persist(dir, registry, &file)?;
     }
     if let Some(port) = port {
         for (i, event) in log.iter_mut().enumerate() {
@@ -322,6 +397,95 @@ pub fn execute(args: &[String]) -> Result<Value, String> {
     let result = run(dir, action, port, owner).map_err(|e| e.to_string());
     fs::remove_dir(lock).map_err(|e| e.to_string())?;
     result
+}
+
+#[cfg(test)]
+mod dedup_tests {
+    use super::*;
+
+    #[test]
+    fn rollback_preserves_registry_when_ts_cannot_read_inventory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = json!({"version":1,"sessions":[],"inventory":[{
+            "harness":"claude","sessionId":"s","cwd":"/a","title":"Task","status":"idle",
+            "lastActivity":"2026-01-02T00:00:00Z","observedAt":"2026-01-02T00:00:00Z","transcriptTail":""
+        }]});
+        let path = dir.path().join("unfinished.json");
+        fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        for action in ["run", "rollback"] {
+            assert!(run(dir.path(), action, None, Some("ts")).unwrap_err().to_string().contains("TS launcher cannot read this inventory"));
+        }
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(), file);
+    }
+
+    #[test]
+    fn historical_workspace_aliases_keep_receipts_and_stop() {
+        for (h, cwd, workspace, expected) in [
+            ("opencode", "/repo/sub", "/repo/sub", "accepted"),
+            ("opencode", "/tree", "/tree", "accepted"),
+            ("zcode", "/repo", "remote:server:x:/repo", "stop"),
+        ] {
+            let mut old = json!({"harness":h,"sessionId":"s","cwd":"/repo","workspaceIdentity":"/repo",
+                "updatedAt":"2026-11-04T16:50:10.310Z","generationId":"old","state":"active",
+                "attempts":0,"activeInputId":"input","title":"old"});
+            if h == "zcode" {
+                old["activeTurnId"] = json!("turn");
+            }
+            let mut new = json!({"harness":h,"sessionId":"s","cwd":cwd,"workspaceIdentity":workspace,
+                "updatedAt":"2026-11-04T17:10:01.999Z","generationId":"new","state":"active",
+                "attempts":0,"acceptedAt":"2026-11-04T17:10:01.999Z","admissionPhase":"accepted_pending","title":"new"});
+            if h == "zcode" {
+                new["nonRetryableAdmission"] = json!(true);
+            }
+            for rows in [
+                vec![old.clone(), new.clone()],
+                vec![new.clone(), old.clone()],
+            ] {
+                let merged = normalize_sessions(rows).unwrap();
+                assert_eq!(merged.len(), 1);
+                assert_eq!(merged[0]["title"], "new");
+                assert_eq!(merged[0]["workspaceIdentity"], workspace);
+                assert_eq!(merged[0]["activeInputId"], "input");
+                assert_eq!(decision(Some("rust"), &merged[0]), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn duplicates_are_scoped_and_conflicts_fail_closed() {
+        let a = json!({"harness":"opencode","sessionId":"s","updatedAt":"a","activeInputId":"one",
+            "cwd":"/repo","state":"active","title":"first"});
+        let mut b = a.clone();
+        b["harness"] = json!("zcode");
+        assert_eq!(
+            normalize_sessions(vec![a.clone(), b.clone(), a.clone()]).unwrap(),
+            vec![a.clone(), b]
+        );
+        let mut newer = a.clone();
+        newer["updatedAt"] = json!("b");
+        newer.as_object_mut().unwrap().remove("title");
+        assert_eq!(
+            normalize_sessions(vec![a.clone(), newer]).unwrap()[0]["title"],
+            "first"
+        );
+        for (key, value) in [
+            ("activeInputId", json!("two")),
+            ("deliveryPending", json!(true)),
+            ("cwd", json!("/other")),
+            ("state", json!("exhausted")),
+            ("title", json!("tie")),
+        ] {
+            let mut other = a.clone();
+            if key != "title" {
+                other["updatedAt"] = json!("b");
+            }
+            other[key] = value;
+            assert_eq!(
+                normalize_sessions(vec![a.clone(), other]),
+                Err("ambiguous session")
+            );
+        }
+    }
 }
 
 #[cfg(test)]

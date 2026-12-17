@@ -49,12 +49,16 @@ jobs:
       - run: npm run build:core
       - name: Typecheck Agent Herder source and tests
         run: npx tsc --noEmit --pretty false
+      - name: Verify web UI controls, loading states, and message activity
+        run: npx vitest run --root . --config vitest.config.ts tests/web-ui-controls.test.ts tests/web-ui.test.ts tests/web-ui-message-activity.test.ts
       - name: Verify fleet creation, routing, and owner admission
         run: npx vitest run --root . --config vitest.config.ts tests/mcp-host-default.test.ts tests/fleet-session-consumer-integration.test.ts tests/fleet-node-harness-routing.test.ts tests/harness-mesh-fleet-api.test.ts tests/harness-mesh-fleet-direct.test.ts tests/project-model-gate-tools.test.ts tests/zai-cdp-driver.test.ts tests/zai-queue-delivery.test.ts tests/browser-chat-create.test.ts
       - name: Verify peer transport, owner authentication, and process generation
         run: npx vitest run --root . --config vitest.config.ts tests/harness-mesh-fleet-owner-http-transport.test.ts tests/harness-mesh-fleet-transport.test.ts tests/harness-mesh-fleet-node-generation.test.ts
       - name: Verify Rust-first cross-host fake OpenCode delivery
         run: npx vitest run --root . --config vitest.config.ts tests/harness-mesh-cross-host-opencode.test.ts tests/harness-mesh-exact-route.test.ts tests/harness-mesh-remote-notes.test.ts tests/remote-workspaces.test.ts
+      - name: Verify logs console model
+        run: npx vitest run --root . --config vitest.config.ts tests/web-ui-logs.test.ts
       - name: Verify portable native configuration and V1 release report gate
         run: |
           python3 -m unittest discover -s tests/native -p test_runner_config.py
@@ -65,7 +69,7 @@ jobs:
           npx vitest run --root . --config vitest.config.ts tests/installed-browser-smoke.test.ts tests/installed-browser-bindings.test.ts tests/installed-codex-proof.test.ts tests/installed-zcode-proof.test.ts tests/installed-owned-cleanup.test.ts tests/installed-native-worker.test.ts tests/ahap-zcode-model-pin.test.ts tests/session-sidebar.test.tsx tests/session-detail-identity.test.ts
           python3 -m unittest discover -s tests/native -p test_installed_smoke_helper.py
           python3 -m unittest discover -s tests/native -p test_installed_smoke_provision.py
-          node --test tests/native/ci-browser-fixture.test.mjs
+          node --test tests/native/ci-browser-fixture.test.mjs crates/herder/src/adapters/chatgpt/foreign-draft-policy.test.mjs crates/herder/src/adapters/chatgpt/handoff.test.mjs
 
   rust-core:
     # The deployed binary is herder-http; nothing else in this workflow built it,
@@ -101,8 +105,14 @@ jobs:
         env:
           AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
         run: cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core --lib
+      - name: Verify default Bash over the trusted native owner entrypoint
+        env:
+          AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
+        run: cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core --test workflow_native_mcp native_mcp_bash_defaults_to_service_user_without_exec_configuration
       - name: Verify durable receipt reconciliation against the scoped store
         run: cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core --test scoped_receipt_recovery
+      - name: Project release bridge integration tests
+        run: cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core --test project_release_bridge
       - name: Build the isolated owner bootstrap
         run: cargo build --locked --release --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml --target-dir target-rust-core
       - name: Verify the external MCP door on the built binary

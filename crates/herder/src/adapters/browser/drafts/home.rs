@@ -1,107 +1,77 @@
 use super::*;
 
-const ORDER: &str = "chatGptArmOrder";
-const PRIOR: &str = "chatGptPriorUnordered";
+const MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
-fn unordered(rows: &[(u64, Record)]) -> serde_json::Value {
-    let mut ids: Vec<_> = rows
-        .iter()
-        .filter(|(n, r)| *n == 0 && r.state == DraftState::Admitted)
-        .map(|(_, r)| {
-            (
-                &r.id,
-                r.chatgpt_attempt.as_ref().and_then(|a| a.ticket.as_ref()),
-            )
-        })
-        .collect();
-    ids.sort();
-    serde_json::json!(ids)
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct HomeText {
+    text: String,
+    at: i64,
 }
 
-fn attempts(dir: &Path, provider: Provider) -> io::Result<Vec<(u64, Record)>> {
-    let mut rows = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let name = entry?.file_name();
-        let Some(id) = name
-            .to_str()
-            .and_then(|s| s.strip_suffix(".json"))
-            .filter(|s| uuid(s))
-        else {
-            continue;
-        };
-        let record = read_record(dir, provider, &format!("draft:{id}"))?;
-        if record.chatgpt_attempt.is_some() {
-            let order = match record.extra.get(ORDER) {
-                Some(n) => n.as_u64().ok_or_else(invalid_record)?,
-                None => 0,
-            };
-            rows.push((order, record));
-        }
-    }
-    Ok(rows)
+fn remember(mut entries: Vec<HomeText>, text: String, now: i64) -> Vec<HomeText> {
+    entries.retain(|entry| entry.text != text && entry.at >= now.saturating_sub(MAX_AGE_MS));
+    entries.insert(0, HomeText { text, at: now });
+    let mut seen = std::collections::HashSet::new();
+    entries.retain(|entry| seen.insert(entry.text.clone()));
+    entries.truncate(16);
+    entries
 }
 
-// The account lock serializes arming. An incomplete scan disables cleanup, not sending.
+fn read_texts(dir: &Path) -> io::Result<Vec<HomeText>> {
+    serde_json::from_slice(&fs::read(dir.join("home-texts.json"))?).map_err(io::Error::other)
+}
+
+fn write_texts(dir: &Path, guard: &File, entries: &[HomeText]) -> io::Result<()> {
+    let bytes = serde_json::to_vec(entries).map_err(io::Error::other)?;
+    let temp = dir.join(format!(".{}.tmp", new_uuid()?));
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+    let result = (|| {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&temp, dir.join("home-texts.json"))?;
+        guard.sync_all()
+    })();
+    if result.is_err() { let _ = fs::remove_file(&temp); }
+    result
+}
+
 pub(super) fn save_transition(
-    dir: &Path,
-    guard: &File,
-    provider: Provider,
-    record: Record,
-    change: Transition<'_>,
+    dir: &Path, guard: &File, provider: Provider, record: Record, change: Transition<'_>,
 ) -> io::Result<()> {
-    let arming = matches!(change, Transition::ArmChatGpt(..));
-    let mut next = record.transition(provider, change)?;
-    if next.chatgpt_attempt.is_none() {
-        next.extra.remove(ORDER);
-        next.extra.remove(PRIOR);
+    let text = match &change { Transition::ArmChatGpt(_, attempt) => Some(attempt.text.clone()), _ => None };
+    let next = record.transition(provider, change)?;
+    if let Some(text) = text {
+        let entries = remember(read_texts(dir).unwrap_or_default(), text, Utc::now().timestamp_millis());
+        let _ = write_texts(dir, guard, &entries);
     }
-    if !arming {
-        return save(dir, guard, &next);
-    }
-    let order = attempts(dir, provider).ok().and_then(|rows| {
-        next.extra.insert(PRIOR.into(), unordered(&rows));
-        rows.into_iter()
-            .map(|(n, _)| n)
-            .max()
-            .unwrap_or(0)
-            .checked_add(1)
-    });
-    next.extra.insert(ORDER.into(), order.unwrap_or(0).into());
     save(dir, guard, &next)
-}
-
-fn confirmed_home_input(drafts: Vec<(u64, Draft)>, binding: &str) -> Option<String> {
-    let mut latest = None;
-    let mut seen = std::collections::BTreeSet::new();
-    for (order, draft) in drafts {
-        if draft.chatgpt_attempt.is_none() {
-            continue;
-        }
-        if draft.state != DraftState::Admitted || order == 0 || !seen.insert(order) {
-            return None;
-        }
-        if latest.as_ref().is_none_or(|(n, _)| order > *n) {
-            latest = Some((order, draft));
-        }
-    }
-    let (_, draft) = latest?;
-    let attempt = draft.chatgpt_attempt?;
-    (attempt.binding == binding
-        && draft.target_id.is_some()
-        && !attempt.target.is_empty()
-        && draft.first_message.is_some()
-        && draft.remote_id.is_some()
-        && !attempt.input.trim().is_empty()
-        && !attempt.text.trim().is_empty())
-    .then_some(attempt.text)
 }
 
 fn cutoff(now: i64, remaining: u128) -> Option<i64> {
     let budget = i64::try_from(remaining).ok()?.checked_sub(1000)?;
-    if budget <= 0 {
-        return None;
-    }
+    if budget <= 0 { return None; }
     now.checked_add(budget)
+}
+
+impl DraftStore {
+    pub(in crate::adapters::browser) fn home_texts(&self) -> Vec<String> {
+        let Ok((_, dir, guard)) = self.directory(false) else { return vec![]; };
+        if guard.lock_shared().is_err() { return vec![]; }
+        read_texts(&dir).unwrap_or_default().into_iter().map(|entry| entry.text).collect()
+    }
+
+    pub(in crate::adapters::browser) fn baseline_proof(&self, deadline: tokio::time::Instant) -> Option<(Vec<String>, i64)> {
+        let now = Utc::now().timestamp_millis();
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        Some((self.home_texts(), cutoff(now, remaining.as_millis())?))
+    }
+
+    pub(in crate::adapters::browser) fn home_lease(&self) -> io::Result<File> {
+        let (_, dir, _) = self.directory(false)?;
+        let lease = owned_directory(&dir.join(".home-send"), true, 0o077)?;
+        lease.try_lock().map_err(io::Error::from)?;
+        Ok(lease)
+    }
 }
 
 #[test]
@@ -111,262 +81,39 @@ fn cutoff_reserves_time_before_timeout() {
     }
 }
 
-impl DraftStore {
-    pub(in crate::adapters::browser) fn baseline_proof(
-        &self,
-        deadline: tokio::time::Instant,
-    ) -> Option<(String, i64)> {
-        let text = self.home_proof()?;
-        let now = Utc::now().timestamp_millis();
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        Some((text, cutoff(now, remaining.as_millis())?))
-    }
-
-    pub(in crate::adapters::browser) fn home_lease(&self) -> io::Result<File> {
-        let (_, dir, _) = self.directory(false)?;
-        let lease = owned_directory(&dir.join(".home-send"), true, 0o077)?;
-        lease.try_lock().map_err(io::Error::from)?;
-        Ok(lease)
-    }
-
-    pub(in crate::adapters::browser) fn home_proof(&self) -> Option<String> {
-        let (provider, dir, guard) = self.directory(false).ok()?;
-        guard.lock_shared().ok()?;
-        let rows = attempts(&dir, provider).ok()?;
-        history(
-            rows,
-            provider,
-            &self.target_binding,
-            self.legacy_target_binding.as_deref(),
-        )
-    }
-}
-
-fn history(
-    mut rows: Vec<(u64, Record)>,
-    provider: Provider,
-    binding: &str,
-    legacy: Option<&str>,
-) -> Option<String> {
-    let prior = unordered(&rows);
-    rows.retain(|(_, r)| {
-        r.chatgpt_attempt
-            .as_ref()
-            .is_some_and(|a| a.binding == binding || Some(a.binding.as_str()) == legacy)
-    });
-    // Only a later full scan proves that these exact receipts predate the new arm.
-    let latest = rows
-        .iter()
-        .filter(|(_, r)| {
-            r.chatgpt_attempt
-                .as_ref()
-                .is_some_and(|a| a.binding == binding)
-        })
-        .map(|(n, _)| *n)
-        .max()?;
-    let drafts = rows
-        .into_iter()
-        .filter(|(n, r)| *n != 0 || r.state != DraftState::Admitted)
-        .map(|(n, r)| {
-            let known =
-                n != latest || r.extra.get(PRIOR) == Some(&prior) || prior == serde_json::json!([]);
-            (
-                if known { n } else { 0 },
-                r.into_draft(provider, binding, legacy),
-            )
-        })
-        .collect();
-    confirmed_home_input(drafts, binding)
-}
-
 #[test]
-fn unresolved_attempt_blocks_older_proof() {
-    let confirmed = Draft {
-        id: "draft".into(),
-        title: String::new(),
-        state: DraftState::Admitted,
-        remote_id: Some("remote".into()),
-        target_id: Some("tab".into()),
-        first_message: Some("receipt".into()),
-        zai_attempt: None,
-        chatgpt_attempt: Some(ChatGptAttempt {
-            input: "input".into(),
-            text: "prior".into(),
-            ticket: None,
-            remote: None,
-            target: "tab".into(),
-            boundary: vec![],
-            binding: "profile".into(),
-        }),
-    };
-    let unknown = Draft {
-        state: DraftState::Uncertain,
-        ..confirmed.clone()
-    };
-    let make = |id: &str, binding: &str| {
-        let mut r = Record::pending(Provider::ChatGpt, "", id.into(), SystemTime::UNIX_EPOCH);
-        r.state = DraftState::Admitted;
-        r.target_id = Some("tab".into());
-        r.target_binding = Some(binding.into());
-        r.remote_id = Some("c0010000-0000-4000-8000-000000000001".into());
-        r.native_message_id = Some("message".into());
-        r.chatgpt_attempt = confirmed.chatgpt_attempt.clone();
-        r.chatgpt_attempt.as_mut().unwrap().binding = binding.into();
-        r
-    };
-    for (prior, late, expected) in [
-        (true, false, Some("prior")),
-        (false, false, None),
-        (true, true, None),
+fn remember_prunes_and_keeps_newest_first() {
+    let now = MAX_AGE_MS + 100;
+    for (entries, text, expected) in [
+        (vec![HomeText { text: "a".into(), at: now }, HomeText { text: "b".into(), at: now }], "b", vec!["b", "a"]),
+        (vec![HomeText { text: "old".into(), at: 99 }, HomeText { text: "edge".into(), at: 100 }], "new", vec!["new", "edge"]),
     ] {
-        let mut rows = vec![(0, make("old", "one"))];
-        let mut latest = make("latest", "one");
-        if prior {
-            latest.extra.insert(PRIOR.into(), unordered(&rows));
-        }
-        if late {
-            rows.push((0, make("late", "one")));
-        }
-        rows.extend([(2, latest), (3, make("foreign", "two"))]);
-        assert_eq!(
-            history(rows, Provider::ChatGpt, "one", None).as_deref(),
-            expected
-        );
+        assert_eq!(remember(entries, text.into(), now).into_iter().map(|e| e.text).collect::<Vec<_>>(), expected);
     }
-    assert_eq!(
-        confirmed_home_input(
-            vec![(0, unknown.clone()), (1, confirmed.clone())],
-            "profile"
-        ),
-        None
-    );
-    assert_eq!(
-        confirmed_home_input(vec![(1, confirmed.clone()), (2, unknown)], "profile"),
-        None
-    );
-    assert_eq!(
-        confirmed_home_input(vec![(1, confirmed.clone())], "foreign"),
-        None
-    );
-    assert_eq!(
-        confirmed_home_input(vec![(0, confirmed.clone())], "profile"),
-        None
-    );
-    assert_eq!(
-        confirmed_home_input(
-            vec![(1, confirmed.clone()), (1, confirmed.clone())],
-            "profile"
-        ),
-        None
-    );
-    assert_eq!(
-        confirmed_home_input(vec![(1, confirmed)], "profile").as_deref(),
-        Some("prior")
-    );
+    let entries = (0..20).map(|i| HomeText { text: i.to_string(), at: now }).collect();
+    let result = remember(entries, "new".into(), now);
+    assert_eq!(result.len(), 16);
+    assert_eq!(result[0].text, "new");
+    assert_eq!(result[15].text, "14");
 }
 
 #[test]
-fn home_proof_requires_confirmed_input_in_same_profile_after_restart() {
+fn unresolved_attempt_does_not_block_remembered_texts() {
     let root = env::temp_dir().join(new_uuid().unwrap());
-    let reopen = |context: &str| {
-        let mut store = DraftStore::new(
-            &root,
-            "chatgpt",
-            &"a".repeat(64),
-            "endpoint",
-            "node",
-            "instance",
-            context,
-        );
-        store.root = root.clone();
-        store
-    };
-    let store = reopen("one");
+    let mut store = DraftStore::new(&root, "chatgpt", &"a".repeat(64), "endpoint", "node", "instance", "one");
+    store.root = root.clone();
     let id = store.create("home").unwrap().id;
-    let lease = store.home_lease().unwrap();
-    assert!(reopen("one").home_lease().is_err());
-    drop(lease);
-    assert!(reopen("one").home_lease().is_ok());
     store.begin(&id).unwrap();
-    store
-        .arm_chatgpt(&id, "cancelled", "cancelled", "ticket0", "tab0", vec![])
-        .unwrap();
-    store.reset(&id).unwrap();
-    assert_eq!(store.home_proof(), None);
-    let (provider, dir, _guard) = store.directory(false).unwrap();
-    assert!(
-        !read_record(&dir, provider, &id)
-            .unwrap()
-            .extra
-            .contains_key(ORDER)
-    );
-    let other = store.create("second").unwrap().id;
-    store.begin(&other).unwrap();
-    store
-        .arm_chatgpt(&other, "other", "older", "ticket2", "tab2", vec![])
-        .unwrap();
-    store
-        .bind(
-            &other,
-            "c0010000-0000-4000-8000-000000000002",
-            "message2",
-            "tab2",
-        )
-        .unwrap();
-    store.begin(&id).unwrap();
-    store
-        .arm_chatgpt(&id, "input", "prior\n", "ticket", "tab", vec![])
-        .unwrap();
-    assert_eq!(reopen("one").home_proof(), None);
-    store
-        .bind(
-            &id,
-            "c0010000-0000-4000-8000-000000000001",
-            "message",
-            "tab",
-        )
-        .unwrap();
-    assert_eq!(store.home_proof().as_deref(), Some("prior\n"));
-    store.retarget(&id, "tab", "reopened").unwrap();
-    drop(store);
-    assert_eq!(reopen("two").home_proof(), None);
-    assert_eq!(reopen("one").home_proof().as_deref(), Some("prior\n"));
-    let store = reopen("one");
-    let fresh = store.create("fresh").unwrap().id;
-    store.begin(&fresh).unwrap();
-    let broken = store
-        .directory(false)
-        .unwrap()
-        .1
-        .join(format!("{}.json", new_uuid().unwrap()));
-    fs::write(&broken, b"{").unwrap();
-    store
-        .arm_chatgpt(&fresh, "fresh", "latest", "ticket3", "tab3", vec![])
-        .unwrap();
-    assert_eq!(store.home_proof(), None);
-    fs::remove_file(broken).unwrap();
-    store
-        .bind(
-            &fresh,
-            "c0010000-0000-4000-8000-000000000003",
-            "message3",
-            "tab3",
-        )
-        .unwrap();
-    assert_eq!(store.home_proof(), None);
-    let recovery = store.create("recovery").unwrap().id;
-    store.begin(&recovery).unwrap();
-    store
-        .arm_chatgpt(&recovery, "four", "recovered", "ticket4", "tab4", vec![])
-        .unwrap();
-    store
-        .bind(
-            &recovery,
-            "c0010000-0000-4000-8000-000000000004",
-            "message4",
-            "tab4",
-        )
-        .unwrap();
-    assert_eq!(store.home_proof().as_deref(), Some("recovered"));
+    store.arm_chatgpt(&id, "input", "prior", "ticket", "tab", vec![]).unwrap();
+    store.uncertain(&id).unwrap();
+    assert_eq!(store.home_texts(), vec!["prior"]);
+    assert_eq!(store.baseline_proof(tokio::time::Instant::now() + std::time::Duration::from_secs(10)).unwrap().0, vec!["prior"]);
+    let next = store.create("reset").unwrap().id;
+    store.begin(&next).unwrap();
+    store.arm_chatgpt(&next, "input", "reset text", "ticket", "tab", vec![]).unwrap();
+    store.reset(&next).unwrap();
+    assert_eq!(store.home_texts(), vec!["reset text", "prior"]);
+    let dir = store.directory(false).unwrap().1;
+    assert_eq!(fs::metadata(dir.join("home-texts.json")).unwrap().mode() & 0o777, 0o600);
     fs::remove_dir_all(root).unwrap();
 }

@@ -414,7 +414,7 @@ pub fn serve() -> io::Result<()> {
         jobs: HashMap::new(),
     };
     let result = stdio::serve(
-        &Profile::new("codex", CLI).unwrap(),
+        &super::profile(CLI),
         io::stdin().lock(),
         io::stdout().lock(),
         |c| edge.invoke(c),

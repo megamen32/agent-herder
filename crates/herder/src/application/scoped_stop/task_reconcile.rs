@@ -306,6 +306,9 @@ impl ScopedAuthority {
         if let Some(decision) = super::codex_settings::stored_decision(&tx, &snapshot.intent)? {
             body["settingsDecision"] = decision;
         }
+        if let Some(warning) = super::mcp_task::native_warning(snapshot.task_result.as_deref()) {
+            body["warning"] = warning;
+        }
         let result = CallToolResult::structured(body);
         let serialized = serde_json::to_string(&result).map_err(|_| GateError::Store)?;
         let changed = tx.execute(

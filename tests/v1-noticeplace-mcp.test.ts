@@ -22,7 +22,8 @@ describe('NoticePlace scoped Rust MCP port', () => {
 
     const response = await port.call('compat_task', { action: 'get', task_ref: 'create-operation:fixture' }) as Record<string, unknown>;
 
-    expect(endpoint?.href).toBe(NOTICEPLACE_HERDER_MCP_URL);
+    expect(endpoint?.href).toBe('https://mcp.bezrabotnyi.com/server/agent-herder/mcp');
+    expect(NOTICEPLACE_HERDER_MCP_URL).toBe('https://mcp.bezrabotnyi.com/server/agent-herder/mcp');
     expect(await auth?.()).toBe('protected-test-token');
     expect(response).toMatchObject({ taskId: 'create-operation:fixture', resultType: 'complete', status: 'completed' });
     expect((response.result as Record<string, unknown>).structuredContent).toMatchObject({ create: { session_ref: 'opaque-session' } });
@@ -35,6 +36,14 @@ describe('NoticePlace scoped Rust MCP port', () => {
     await Promise.all([port.call('session_list', {}), port.call('session_list', {})]);
     expect(client.connect).toHaveBeenCalledTimes(1);
     expect(client.callTool).toHaveBeenCalledTimes(2);
+  });
+
+  it('connects through the explicit endpoint, not only the built-in relay URL', async () => {
+    const client: NoticePlaceMcpClient = { connect: vi.fn(async () => undefined), callTool: vi.fn(async () => ({ structuredContent: { ok: true } })), close: vi.fn(async () => undefined) };
+    let endpoint: URL | undefined;
+    const port = new NoticePlaceMcpPort(async () => 'private', () => client, (url) => { endpoint = url; return {}; }, 'https://herder-direct.example/mcp');
+    await port.call('session_list', {});
+    expect(endpoint?.href).toBe('https://herder-direct.example/mcp');
   });
 });
 

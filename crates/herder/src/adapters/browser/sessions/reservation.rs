@@ -73,6 +73,11 @@ impl Sessions {
             page.release().await;
         }
         if let Some(remote) = remote {
+            if sending && let Some(page) = super::completed::reopen(config, &drafts, &remote).await? {
+                let mut sessions = Self::with_anchor(config, page)?;
+                sessions.anchor_slot = anchor::Slot::Reader;
+                return Ok(sessions);
+            }
             match tab_open::open(config, super::super::tab_choice::Intent::Conversation(&remote)).await {
                 Ok(page) => return Self::with_anchor(config, page),
                 Err(RpcError::Missing | RpcError::Unavailable) => (),
@@ -117,5 +122,20 @@ async fn restore(config: &Config, key: &str) -> Result<Page, RpcError> {
         page.release().await;
         return Err(error);
     }
+    Ok(page)
+}
+
+
+// Only invoke after a proven pre-click refusal of an existing draft; ordinary
+// missing/foreign reservations still cannot silently allocate a new writer.
+pub(super) async fn replace_for_refusal(config: &Config, key: &str) -> Result<Page, RpcError> {
+    let mut page=tab_open::open(config,super::super::tab_choice::Intent::Fresh).await?;
+    let bound=async {
+        let target=page.target().strip_prefix("bezbrowser-tab-").and_then(|s|s.parse().ok()).ok_or(RpcError::Identity)?;
+        if !marker(&mut page,key,true).await { return Err(RpcError::Unavailable); }
+        resume(&mut page,key).await?;
+        tab_open::memory(config)?.remember_tab(key,target).map_err(stored_error)
+    }.await;
+    if let Err(error)=bound { page.release().await; return Err(error); }
     Ok(page)
 }
