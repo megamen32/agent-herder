@@ -33,7 +33,11 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
     return result;
   }
   if (request.op !== 'read') fail('invalid');
-  const data = await conversation(id, 60, true);
+  let data;
+  try { data = await conversation(id, 60, true); }
+  catch (error) {
+    if (!request.watchdogCacheOnly || error.message !== 'cache_miss') throw error;
+  }
   const messages = [];
   const bytes = new TextEncoder();
   const budget = 512 * 1024;
@@ -43,7 +47,7 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
   // older entry would otherwise consume the budget before reaching them.
   const older = [];
   let count = 0, traversed = 0;
-  for (const m of newestFirst(data)) {
+  for (const m of data ? newestFirst(data) : []) {
     traversed++;
     const role = m?.author?.role;
     if (!publicMessage(m)) continue;
@@ -74,22 +78,24 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
     messages.push(item);
   }
   messages.sort((a, b) => b.order - a.order);
-  let watchdog_assistant;
+  let watchdog_nodes;
   if (request.watchdogCacheOnly) {
     if (!exact(id)) fail('identity');
-    const nodes = Array.from(document.querySelectorAll('main [data-message-author-role][data-message-id]'));
-    const role = node => node.getAttribute('data-message-author-role');
-    const index = nodes.findLastIndex(node => role(node) === 'user');
-    const input = nodes[index]?.getAttribute('data-message-id');
-    if (!validId(input) || messages.findLast(item => item.message.role === 'user')?.message.id !== input) fail('cache_miss');
-    const last = nodes.slice(index + 1).findLast(node => role(node) === 'assistant');
-    const text = last?.innerText?.trim() ?? '';
-    if (text.length > budget) fail('cache_miss');
-    watchdog_assistant = {input, text};
+    const nodes = Array.from(document.querySelectorAll('main [data-message-author-role], main [data-accepted-prompt-id], main [data-response-body]'));
+    watchdog_nodes = [];
+    let remaining = budget;
+    for (const node of nodes.slice(-32).reverse()) {
+      const role = node.getAttribute('data-message-author-role');
+      const response = !!node.matches?.('[data-response-body]');
+      const text = role === 'assistant' || response ? node.innerText?.trim() ?? '' : '';
+      remaining -= bytes.encode(text).length;
+      if (remaining < 0) break;
+      watchdog_nodes.unshift({role, response, text, accepted:node.getAttribute('data-accepted-prompt-id'),id:node.getAttribute('data-message-id')});
+    }
   }
   if (!await sameAccount()) fail('account');
   return {id, messages: messages.map(item => item.message), omitted: count === 180 || messages.length !== count || traversed === 1024,
-    contiguous_tail_start: contiguousTailStart(messages), ...(watchdog_assistant && {watchdog_assistant})};
+    contiguous_tail_start: contiguousTailStart(messages), ...(watchdog_nodes && {watchdog_nodes})};
 }
 return readChatGpt;
 })()
