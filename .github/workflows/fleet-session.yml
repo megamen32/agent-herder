@@ -107,6 +107,8 @@ jobs:
         run: cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core --lib
       - name: Verify durable receipt reconciliation against the scoped store
         run: cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core --test scoped_receipt_recovery
+      - name: Project release bridge integration tests
+        run: cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core --test project_release_bridge
       - name: Build the isolated owner bootstrap
         run: cargo build --locked --release --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml --target-dir target-rust-core
       - name: Verify the external MCP door on the built binary
