@@ -1,5 +1,5 @@
 //! Synchronize adapter-owned active sessions into the owner's normal route index.
-use super::{RegistrationRequest, ScopedAuthority, utc_now};
+use super::{RegistrationRequest, ScopedAuthority, digest, utc_now};
 use crate::{
     auth::identity::{ConnectionIdentity, Grant},
     domain::{
@@ -7,7 +7,6 @@ use crate::{
         address::InstanceRef,
     },
 };
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 /// Implemented by trusted per-instance composition, never from MCP metadata.
@@ -60,7 +59,11 @@ impl ScopedAuthority {
                 continue;
             }
             budget -= 1;
-            let key = format!("native-active-v1:{:x}", Sha256::digest(id.as_bytes()));
+            let Ok(hash) = digest(&id) else {
+                result.complete = false;
+                continue;
+            };
+            let key = format!("native-active-v1:{hash}");
             if self
                 .register_existing(
                     identity,
