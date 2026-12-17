@@ -49,6 +49,8 @@ jobs:
       - run: npm run build:core
       - name: Typecheck Agent Herder source and tests
         run: npx tsc --noEmit --pretty false
+      - name: Verify web UI controls, loading states, and message activity
+        run: npx vitest run --root . --config vitest.config.ts tests/web-ui-controls.test.ts tests/web-ui.test.ts tests/web-ui-message-activity.test.ts
       - name: Verify fleet creation, routing, and owner admission
         run: npx vitest run --root . --config vitest.config.ts tests/mcp-host-default.test.ts tests/fleet-session-consumer-integration.test.ts tests/fleet-node-harness-routing.test.ts tests/harness-mesh-fleet-api.test.ts tests/harness-mesh-fleet-direct.test.ts tests/project-model-gate-tools.test.ts tests/zai-cdp-driver.test.ts tests/zai-queue-delivery.test.ts tests/browser-chat-create.test.ts
       - name: Verify peer transport, owner authentication, and process generation
