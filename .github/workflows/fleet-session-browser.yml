@@ -1,6 +1,16 @@
 name: Fleet session browser fixtures
 
 on:
+  # The loopback chatgpt.com fixture (tests/native/browser_adapter_fixture.mjs)
+  # runs on every pull request that can change the browser path, so a break at
+  # the seams between herder, the page and the provider is caught before merge.
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'tests/native/**'
+      - 'integrations/chrome/**'
+      - 'acceptance/native/**'
+      - '.github/workflows/fleet-session-browser.yml'
   workflow_dispatch:
     inputs:
       installed_source_sha:
