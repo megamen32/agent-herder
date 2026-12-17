@@ -18,6 +18,9 @@ on:
       - 'vite.config.ts'
       - 'vitest.config.ts'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  schedule:
+    - cron: '47 2 * * *'
   workflow_dispatch:
     inputs:
       installed_source_sha:
@@ -28,12 +31,18 @@ on:
 permissions:
   contents: read
 
+# Fast tier (every PR): routing on ubuntu + arch-guard. Full tier (push to main,
+# nightly, manual, or a PR labelled `full-ci`): macOS, Rust core, native recovery.
+concurrency:
+  group: fleet-session-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   routing:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -72,6 +81,7 @@ jobs:
           node --test tests/native/ci-browser-fixture.test.mjs crates/herder/src/adapters/chatgpt/foreign-draft-policy.test.mjs crates/herder/src/adapters/chatgpt/handoff.test.mjs
 
   rust-core:
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
     # The deployed binary is herder-http; nothing else in this workflow built it,
     # so a broken release build reached the server. This job must stay green.
     name: Rust core builds and unit tests (herder-http, herder)
@@ -124,6 +134,7 @@ jobs:
             --report "$RUNNER_TEMP/mcp-external-blackbox.json"
 
   native-recovery:
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
     name: Native Codex and OpenCode recovery with a fake model
     runs-on: ubuntu-24.04
     timeout-minutes: 25
