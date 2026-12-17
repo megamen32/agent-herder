@@ -1,10 +1,10 @@
 # External Adapter Protocol (AHAP) — v0.1
 
-**Status:** draft
+**Status:** v0.1; support negotiated per instance.
 **Goal:** let any harness adapter of agent-herder be implemented in any
 language that can speak JSON-RPC 2.0 over stdio (Go, Rust, Python, C, …).
 
-The TS process (the agent-herder supervisor) stays lightweight: it owns
+In the legacy TS deployment the supervisor owns
 the registry, the event bus, the MCP/HTTP control plane, the autopilot
 loop and the human-request notice bridge. Heavy per-harness bridge code
 (talks to a native binary, parses 200 KB of native protocol state, etc.)
@@ -15,11 +15,12 @@ but the protocol is general: any language can implement it.
 
 ## Transport
 
-- One subprocess per adapter instance, spawned by the supervisor via
-  `spawnIsolatedWorkload` (existing helper) with `stdio: ["pipe", "pipe", "pipe"]`.
-- Newline-delimited JSON (ndjson), one JSON-RPC 2.0 message per line.
-- Bidirectional: requests flow in both directions. The supervisor calls
-  the adapter; the adapter emits notifications.
+- One subprocess per instance. Requests on stdin, responses and events on
+  stdout, diagnostics on stderr. No batches or reverse requests.
+- One UTF-8 JSON-RPC 2.0 object per LF-terminated line, at most 4 MiB including
+  LF. Echo the ID unchanged (string or integer; Rust sends unsigned integers).
+  Exactly one of `result` (including explicit null) and `error` is present.
+  Wrong IDs, malformed frames and EOF invalidate the connection.
 
 ## Message envelope
 
@@ -28,10 +29,10 @@ but the protocol is general: any language can implement it.
 {"jsonrpc":"2.0","id":"req_1","method":"listSessions","params":{"options":{}}}
 
 // Response (adapter -> supervisor)
-{"jsonrpc":"2.0","id":"req_1","result":{"sessions":[...]}}
+{"jsonrpc":"2.0","id":"req_1","result":[...]}
 
 // Error response
-{"jsonrpc":"2.0","id":"req_1","error":{"code":-32603,"message":"not implemented"}}
+{"jsonrpc":"2.0","id":"req_1","error":{"code":-32601,"message":"not implemented"}}
 
 // Notification (adapter -> supervisor, no id)
 {"jsonrpc":"2.0","method":"event","params":{"kind":"permission.requested","harness":"echo","data":{...}}}
@@ -53,40 +54,173 @@ but the protocol is general: any language can implement it.
    leaves a method `undefined`.
 4. Adapter may emit `event` notifications at any time; the supervisor
    forwards them as `HarnessEvent` into its bus.
-5. On supervisor shutdown, it sends `shutdown` and waits up to 5 s before
-   SIGTERM.
+5. Reply to `shutdown({})` with null, release listeners and exit. Also handle
+   EOF/termination: clients may close without a graceful shutdown RPC.
 
-## Methods (subset of HarnessAdapter)
+## Version and capabilities
 
-The full method list mirrors `HarnessAdapter` in `src/types/common.ts`.
-Each method that the adapter implements takes the same JSON shape as the
-TS interface. Methods the adapter does NOT implement simply never appear
-in `initialize.result.capabilities`, and the supervisor returns the same
-"not supported" error as for any in-process adapter that lacks them.
+`initialize` is the first and only handshake per connection. Require
+`ahapVersion:"0.1"` and the configured harness; reject mismatches with -32602,
+and out-of-order or duplicate handshakes with -32600. Acceptance selects that
+exact version independently of the MCP protocol date. Verify the returned
+harness. Never silently downgrade. New methods and optional metadata are
+additive; ignore unknown capabilities. Changing required fields, meanings,
+effects or closed enum values requires a new negotiated version.
 
-| Method | Direction | Notes |
-|---|---|---|
-| `initialize` | req | First call. Returns capabilities + harness + name. |
-| `init` | req | Optional. Called once after `initialize`. |
-| `listSessions` | req | Returns `AgentSession[]`. |
-| `listActiveSessions` | req | Optional. |
-| `getSession` | req | `(id) => AgentSession \| null`. |
-| `findNamedSessions` | req | Optional. |
-| `getSessionMessages` | req | `(id, limit?) => SessionMessageView[] \| null`. |
-| `sendMessage` | req | `(id, options) => SendMessageResult`. |
-| `sendActiveMessage` | req | Optional. |
-| `stopTurn` | req | Optional. `(id) => ControlResult`. |
-| `createSession` | req | Optional. |
-| `renameSession` | req | Optional. |
-| `setPermissions` | req | Optional. |
-| `respondPermission` | req | Optional. |
-| `getPermissionState` | req | Optional. |
-| `listModels` | req | Optional. |
-| `changeModel` | req | Optional. |
-| `subscribeEvents` | req | Bidirectional: the call itself is a notification
-   registration. Adapter starts emitting `event` notifications afterwards.
-   Unsubscribe happens on `shutdown`. |
-| `shutdown` | req | Clean exit. Adapter should `process.exit(0)`. |
+```json
+{"harness":"example","name":"Example","capabilities":{"methods":["init","getSession"],"controlCapabilities":{"resume":false}}}
+```
+
+`capabilities.methods` is required: an array of unique nonempty case-sensitive
+strings. It alone enables dispatch. `name` is optional for legacy peers.
+Other capability fields are optional:
+
+- `stopHook: {"ingressId":"example-v1"}` identifies the adapter's stop ingress for judge selectors. Omission disables stop-hook judging.
+- `singleTurn: true` declares single-turn operation. Omission means false. This flag alone does not enable automatic continuation.
+- `genUiHandoff: true` declares that a finished turn can end in a GenUI handoff button which the owner may click through `sessionHandoff` / `clickHandoff`. Omission means false.
+
+- `deliveryModes`: subset of `queue`, `sync`, `steer`, `start`.
+- `controlCapabilities`: partial boolean map of `stableInputIdRequired`,
+  `imageInput`, `fileInput`, `steer`, `cancelTurn`, `detach`, `resume`,
+  `terminate`, `recover`, `fork`, `modelSwitch`, `subagents`, `events`, `projects`.
+- `browserFeatures`: optional boolean `nativeConversationIds`, `queueAfterGeneration`,
+  `chatCreation`, `accountArchiveViaCdp`, `projects`. `nativeProtocol`,
+  `nativeStartAdmission`, `nativeAutomaticContinuation` are provider strings.
+
+MCP lists the union after `ahap_list_adapters`, then checks the selected
+`instance_id` for each call. That field is stripped before dispatch. Advertised
+`init` runs lazily before first use. Reconnect requires a fresh handshake.
+
+## Portable DTO schemas
+
+`herder_ahap_mcp --contract` prints the machine contract without config or
+driver startup. TS consumers can parse stdout as JSON; Rust consumers use
+`herder::adapters::ahap_contract::{contract_document, by_name}` or the public
+Serde DTOs in that module. `methods[name]` contains `tool`, `required`, `effect`,
+`retryable`, `params` and `result`. Validate each schema independently (local
+`$ref` resolves within that schema). `initialize` and `shutdown` have separate
+params/result schemas; `event`, `error` and `errorCodes` describe notifications
+and failures. These are wire values, not MCP text wrappers. The bridge publishes
+input schemas; drivers enforce validation, authorization and native restrictions.
+
+Omit absent optional inputs. Required nullable outputs must include their key.
+IDs are opaque nonempty strings. Limits are positive integers; use absolute
+workspace paths. `bytes_base64` is standard Base64 of raw bytes. Session
+metadata, event data, native tool inputs, opaque settings and error details may
+carry provider JSON. Internal signed delivery claims are not public send options.
+
+### ChatGPT browser owner extension
+
+The protected owner uses the optional `chatgptBinding` capability with the original
+draft `id` and `input`. When the page shows a verified candidate (this attempt's own
+ticket and click, the exact rendered input and its attachments, a fresh `/c/` route),
+the adapter binds it at once and returns `{bound:true,route,message}`: a chat herder
+just created never needs a question. When the page cannot be observed it returns
+`{digest:"unseen",text}` without fencing the attempt: receipt recovery binds it later,
+and no question is asked. An already pending question's `confirm` re-observes and
+binds the verified candidate. This operation never sends a chat message and is
+not a generic HarnessAdapter tool.
+
+## Methods (HarnessAdapter)
+
+`initialize({ahapVersion:"0.1",harness}) → {harness,name?,capabilities:{methods:string[],…}}`
+and `shutdown({}) → null` are mandatory connection messages, once per process,
+owned by the supervisor, not callable adapter tools. `init` runs once before use.
+Only advertise usable operations in `methods`. Required (R) means required by
+the TS interface; optional (O) includes extensions. A partial driver must omit
+unsupported methods, even required TS stubs, and reject them with -32601.
+Metadata properties are not RPCs. Parameter lists denote **objects**; omitted
+types are strings, `?` means optional on input, nullable on output. `id` is the
+exact native session ID (also for TS `sessionId`). Named DTOs refer to
+`src/types/common.ts` with the wire adaptations below. MCP callers must send
+`id` for `respondPermission`: only the Rust DTO accepts legacy `sessionId`;
+the bridge forwards keys unchanged. Never supply both. Proxies must never
+substitute session keys from other instances. Promises unwrap, void becomes null.
+AbortSignal and callbacks are local resources, never JSON. `read` is observational; `once`
+is a non-idempotent mutation: submit once, never replay on timeout, disconnect
+or unknown outcome. Preserve inputId for reconciliation, not automatic retry.
+`local` is idempotent registration or initialization per connection.
+`retryable` denotes read eligibility, not automatic retry. Never replay unknown
+methods, connection calls or drains. Use a stable caller-generated `options.inputId`
+for delivery (mandatory when advertised) and explicit `queue` where required.
+After uncertainty query admission by instance, session and input ID or inspect
+native history. `pending`, `unknown`, missing receipts and `not_found` do not
+authorize replay. For create, reconcile by name and workspace; for control,
+reread target state. A JSON-RPC ID is not a deduplication key.
+
+| Method | Params | Result | TS | Semantics |
+|---|---|---|---|---|
+| `init` | — | null | R | local |
+| `isReady` | — | boolean | O | read |
+| `getExecutionProfile` | — | string dictionary | O | read |
+| `readCompletionState` | id | CodexTurnState? | O | read |
+| `validateTurnModel` | model | null | O | read |
+| `listSessions` | options?:ListSessionsOptions | AgentSession[] | R | read |
+| `listActiveSessions` | — | AgentSession[] | O | read |
+| `getSessionSnapshotReceipt` | — | SessionSnapshotReceipt | O | read |
+| `findNamedSessions` | name, cwd | AgentSession[] | O | read |
+| `getSession` | id, options?:{includeMetrics?:boolean} | AgentSession? | R | read |
+| `getNativeWorkspaceDirectory` | id | {hostId,harness,sessionId,cwd}? | O | read |
+| `getParent` | id | AgentSession? | O | read |
+| `listChildren` | id | AgentSession[] | O | read |
+| `getCoordinationActiveTurnId` | id | string? | O | read |
+| `getCoordinationMessageAdmission` | id, inputId | MessageAdmissionResult | O | read |
+| `getMessageAdmission` | id, inputId, cwd? | MessageAdmissionResult | O | read |
+| `getPermissionState` | id | HarnessPermissionState? | O | read |
+| `getSessionSettings` | id | NativeSessionSettings | O | read |
+| `getServiceTier` | id | SessionServiceTierState | O | read |
+| `getTranscript` | id | string? | O | read |
+| `getRawTranscript` | id | {bytes_base64,complete:boolean,source,timestampCoverage,limitations?}? | O | read |
+| `getCodexHistoryPage` | id, limit:number, cursor? | CodexHistoryPage? | O | read |
+| `getSessionMessages` | id, limit?:number, recoverInputId? (Claude) | SessionMessageView[]? | O | read |
+| `getSessionMessagesPage` | id, limit?:number | SessionMessageHistoryPage? | O | read |
+| `getFirstUserMessage` | id | SessionMessageView? | O | read |
+| `getNativeMessageLinkage` | id | {latestUserId?,finalAssistantId?,finalAssistantNativeParentMessageId?}? | O | read |
+| `readModelCatalog` | forceRefresh?:boolean | ModelObservation | O | read |
+| `listModels` | — | string[] | O | read |
+| `invalidateHistory` | id | null | O | once |
+| `createSession` | options:CreateSessionOptions | AgentSession | O | once |
+| `renameSession` | id, options:{title} | SessionRenameOutcome | O | once |
+| `sendMessage` | id, options:SendMessageOptions | SendMessageResult | R | once |
+| `sendActiveMessage` | id, options:ActiveOptions | ControlResult | O | once |
+| `stopSession` | id, inputId? | ControlResult | R | once |
+| `cancelTurn` | id, inputId?, inputMessageId? (Claude) | ControlResult or ClaudeCancellation | O | once |
+| `stopTurn` | id | ControlResult (turn cancellation alias) | O | once |
+| `detach` | id | ControlResult | O | once |
+| `terminate` | id | ControlResult | O | once |
+| `archiveSession` | id | ControlResult | O | once |
+| `unarchiveSession` | id | ControlResult | O | once |
+| `compactSession` | id, options:CompactSessionOptions | ControlResult | O | once |
+| `recover` | id, message? | ControlResult | O | once |
+| `forkSession` | id, message? | ControlResult | O | once |
+| `resumeSession` | id | {ok:boolean,error?,notSubmitted?:boolean,nonRetryable?:boolean,admitted?:boolean,quotaBlock?} | O | once |
+| `respondPermission` | id, permissionId, response:allow/deny, remember?:boolean | {ok:boolean,error?} | R | once |
+| `setPermissions` | id, options:SetPermissionsOptions | {ok:boolean,error?} | R | once |
+| `setServiceTier` | id, tier:normal/fast | SessionServiceTierResult | O | once |
+| `changeModel` | id, model | ControlResult | O | once |
+| `setSessionPinned` | id, pinned:boolean | ControlResult | O | once |
+| `subscribeEvents` | — | null | O | local |
+| `pollEvents` | — | {events:HarnessEvent[],dropped:number} | O | once |
+| `listProjects` | — | project array | O | read |
+| `createSessionWithOptions` | options:CreateSessionOptions | AgentSession | O | once |
+| `getQueuedContinuationState` | id | AgentSession? | O | read |
+
+`pollEvents` is a pull extension for supervisors without a notification sink.
+Subscribe first, then drain the bounded connection queue; `dropped` counts
+lost events since the last drain. Re-subscribing does not add another listener.
+Direct clients use notifications instead. A poll-only supervisor sets
+`AHAP_EVENT_DELIVERY=poll`: queue events instead of writing unsolicited
+notifications. A polling adapter should advertise both methods. Queue bounds
+are provider-specific. The Rust client skips unsolicited events while awaiting
+replies; poll only if advertised. After drops or reconnect, refresh snapshots.
+Shutdown/EOF releases the listener. `sendActiveMessage` requires a stable
+`options.inputId` and a message; queue/start are not active-turn modes.
+The TS active-turn route accepts optional `queue:false`, `steer:true`,
+`activeTurnOnly:true`, model, task settings and `origin:"automation"` where
+supported. It rejects internal delivery claims, attachments and human bypass
+fields. OpenCode automation must use the existing synthetic queue instead.
+Claude SDK's legacy `cancelTurn` additionally requires `inputMessageId` (UUID)
+and returns `{sessionId,inputMessageId,cancelled}`; it is not `stopTurn`.
 
 ## Events (notifications)
 
@@ -103,15 +237,16 @@ listener (supervisor, permission-control notice-bridge, UI event bus).
 | `turn.completed` | A model turn finished. |
 | `turn.failed` | A model turn failed. |
 | `message.updated` | A message was appended or edited. |
-| `permission.requested` | The harness is asking the user to allow an
-   action. |
+| `permission.requested` | The harness is asking the user to allow an action. |
 | `permission.resolved` | A permission request was answered. |
 | `model.changed` | The chat's model was changed. |
 | `process.connected` | Adapter successfully connected to its backend. |
 | `process.disconnected` | Adapter lost its backend. |
 
-Every notification carries `params.harness`, `params.sessionId?`,
-`params.at?`, and an optional `params.data` object.
+Notifications carry `params: HarnessEvent` with required `kind` and `harness`,
+optional strings `sessionId`, `at`, `nativeType`, `messageId`, `permissionId`,
+optional `status: AgentStatus`, `completionState: CodexTurnState` and optional
+`data` object. There is no request id or acknowledgement.
 
 ## Error codes
 
@@ -123,6 +258,14 @@ Every notification carries `params.harness`, `params.sessionId?`,
 | `-32602` | Invalid params. |
 | `-32603` | Internal adapter error. |
 | `-32000` | Adapter-specific business error (see `error.data`). |
+| `-32001` | Result exceeds frame budget. Reduce read page size; a mutation may already have happened. |
+
+`error` has integer `code`, string `message` and optional JSON `data`.
+`data:{method:"sendMessage",outcome:"unknown",retryable:false}` requires
+reconciliation. A result with `ok:false` is an application receipt. Preserve
+`notSubmitted`, `nonRetryable`, `admission`, quota details and native IDs.
+Reject unsupported methods before effects; never switch providers after an
+ambiguous write.
 
 ## What moves out of the TS heap
 
@@ -168,7 +311,7 @@ claude; minimax-code keeps its dedicated Phase A port). It advertises only
 routed to it keeps control and delivery on its builtin adapter surface until
 the Go port implements them.
 
-## Runtime split semantics (how the supervisor wires an external adapter)
+## Legacy TypeScript split semantics (not the AHAP MCP bridge)
 
 Two wiring points apply the same split:
 

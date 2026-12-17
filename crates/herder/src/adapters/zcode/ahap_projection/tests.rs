@@ -1,0 +1,142 @@
+use super::*;
+
+#[test]
+fn zcode_launcher_caps_match_its_initialize_handshake() {
+    let caps = crate::domain::harness_caps::HarnessCaps::from_init(&profile().initialize_result()).unwrap();
+    assert!(caps.stop_fence && caps.stop_check_idle && caps.observe_held && caps.resume_loaded && caps.fleet_bypass);
+    assert!(caps.semantic_recovery && caps.quota_fallback && caps.inventory && caps.native_inventory && caps.reconcile_inventory);
+    assert!(!caps.adopt_running && !caps.retry_busy_writer && !caps.settle_completed);
+}
+
+#[test]
+fn turn_boundary_flags_and_failure_detail() {
+    let fields = json!({"started_at":10,"completed_at":20,"retryable":0,"cancelled_by_user":1,"model_error_type":"network_error","error_message":"lost"});
+    let pick = |at| {
+        summary(
+            Some(at),
+            |k| fields[k].as_i64(),
+            |k| fields[k].as_str().map(String::from),
+        )
+    };
+    assert!(pick(21).is_none());
+    assert_eq!(
+        pick(20).unwrap(),
+        json!({"startedAt":10,"completedAt":20,"retryable":false,"cancelledByUser":true,"modelErrorType":"network_error","errorMessage":"lost"})
+    );
+}
+
+#[test]
+fn stdio_observes_persisted_tasks_without_starting_a_workspace() {
+    let reference = serde_json::from_value(json!({"node":"local","instance_id":"test"})).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("create table tasks(task_id,workspace_path,title,task_status,model,created_at,updated_at,deleted,archived);
+        insert into tasks values('task','/repo','T','completed',null,1,2,0,0);
+        create table session(id,directory,time_updated);
+        insert into session values('task','/repo',3);
+        create table turn_usage(session_id,turn_id,started_at,completed_at,status);
+        insert into turn_usage values('task','old',1,20,'error'),('task','a',2,5,'error'),('task','b',2,5,'error'),('task','c',2,4,'error');
+        create table session_input(session_id,time_created);
+        create table message(session_id,data,sequence,time_updated);").unwrap();
+    assert_eq!(last_turn(&db, "task").unwrap().unwrap()["turnId"], "b");
+    assert_eq!(last_turn(&db, "missing").unwrap(), None);
+    db.execute("insert into session_input values('task',6)", [])
+        .unwrap();
+    assert_eq!(last_turn(&db, "task").unwrap(), None);
+    let observer = Observer {
+        instance: ZcodeInstance::new(reference, dir.path().into()).unwrap(),
+        tasks: path.clone(),
+        native: path,
+        window_ms: 300000,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let input=br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"harness":"zcode","ahapVersion":"0.1"}}
+{"jsonrpc":"2.0","id":2,"method":"init","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"listSessions","params":{"options":{"cwd":"/repo","limit":1}}}
+{"jsonrpc":"2.0","id":4,"method":"getSession","params":{"id":"task"}}
+{"jsonrpc":"2.0","id":5,"method":"listActiveSessions","params":{}}
+{"jsonrpc":"2.0","id":6,"method":"resumeQueueProcessing","params":{}}
+"#;
+    let mut out = vec![];
+    stdio::serve(
+        &Profile::new("zcode", METHODS).unwrap(),
+        &input[..],
+        &mut out,
+        |call| rt.block_on(observer.invoke(call, &|_| None)),
+    )
+    .unwrap();
+    let replies: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        replies[0]["result"]["capabilities"]["methods"],
+        json!(METHODS)
+    );
+    assert_eq!(replies[2]["result"][0]["status"], "stopped");
+    assert_eq!(replies[3]["result"]["id"], "task");
+    assert_eq!(replies[4]["result"], json!([]));
+    assert_eq!(replies[5]["error"]["code"], -32601);
+}
+use AgentStatus::*;
+
+#[test]
+fn persisted_activity_and_lifecycle() {
+    for (raw, task, native, mark, tail, want) in [
+        ("running", 1, 999000, None, 0, Running),
+        ("running", 940000, 0, None, 0, Running),
+        ("running", 700000, 0, None, 0, Idle),
+        ("running", 940000, 970000, Some((Idle, 980000)), 0, Idle),
+        ("running", 940000, 0, Some((Stopped, 990000)), 0, Stopped),
+        ("completed", 940000, 0, Some((Running, 995000)), 0, Running),
+        ("running", 1, 1, Some((Running, 700000)), 0, Idle),
+        ("running", 1, 1, Some((Running, 999999)), 0, Running),
+        ("running", 1, 999999, Some((Idle, 998998)), 0, Running),
+        ("waiting", 1, 0, Some((Running, 999999)), 999999, NeedsInput),
+        ("ERROR", 1, 0, None, 999999, Error),
+        ("completed", 999999, 999999, None, 999999, Stopped),
+        ("completed", 1, 0, None, 0, Stopped),
+        ("running", 1, 0, None, 999999, Running),
+    ] {
+        assert_eq!(status(raw, task, native, mark, tail, 1000000, 300000), want);
+    }
+    for raw in ["aborted", "cancelled", "canceled", "stopped"] {
+        assert_eq!(status(raw, 1, 0, None, 999999, 1000000, 300000), Idle);
+    }
+}
+
+#[test]
+fn projects_require_native_catalog_and_ids() {
+    for bad in [json!({}), json!({"projects":[{"id":" "}]})] {
+        assert!(projects(&bad).is_err());
+    }
+    assert_eq!(projects(&json!({"projects":[{"id":"p1","name":"Alpha","hostId":"local"},{"id":"p2","title":"Beta"},{"id":"p3","roots":[{"rootPath":"/repo"}]},{"id":"p4"}]})).unwrap(),json!([{"id":"p1","name":"Alpha"},{"id":"p2","name":"Beta"},{"id":"p3","name":"/repo"},{"id":"p4","name":"p4"}]));
+}
+
+#[test]
+fn existing_runtime_only() {
+    let row:AgentSession=serde_json::from_value(json!({"id":"task","hostId":"local","harness":"zcode","title":"T","cwd":"/repo","lastActivity":"2026-01-01T00:00:00Z","status":"running","needsPermission":false})).unwrap();
+    let mut obs = json!({"available":true,"sessionId":"task","observedAt":"2026-01-01T00:00:00Z","pendingRequestCount":0,"eventSeq":1,"stateRevision":9});
+    assert!(active(row.clone(), &obs).unwrap().is_none());
+    obs["activeTurnId"] = json!("new-turn");
+    let live = active(row.clone(), &obs).unwrap().unwrap();
+    assert_eq!(live.status, Running);
+    let meta = live.meta.unwrap();
+    assert_eq!(meta["activityExpiresAt"], "2026-01-01T00:00:15.000Z");
+    assert_eq!(meta["activeTurnId"], "new-turn");
+    obs["pendingRequestCount"] = json!(1);
+    let pending = active(row.clone(), &obs).unwrap().unwrap();
+    assert_eq!(
+        (pending.status, pending.needs_permission),
+        (NeedsInput, true)
+    );
+    obs["available"] = json!(false);
+    assert!(active(row.clone(), &obs).is_err());
+    obs["available"] = json!(true);
+    obs["sessionId"] = json!("foreign");
+    assert!(active(row, &obs).is_err());
+}

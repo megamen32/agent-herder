@@ -1,0 +1,318 @@
+//! Ownership belongs to the normal HTTP process; no second listener or runner.
+use crate::{fleet_api::Peer, preflight::Reader};
+use herder::{
+    adapters::external_registry::Backend,
+    application::adapter_lease::{Journal, Phase, Step, Store},
+    cli::launcher::{PanelLauncher, claim_panel},
+    local_owner::scoped_profile::OpenedOwner,
+};
+use serde_json::{Value, json};
+use std::{env, fs, io, path::PathBuf, time::Duration};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn rust_owner(enabled: bool, kind: &str, url: bool, native_codex: bool) -> bool {
+    enabled
+        && match kind {
+            "opencode" => url,
+            "codex" => native_codex,
+            _ => false,
+        }
+}
+
+struct Binding {
+    node: String,
+    instance: String,
+    kind: String,
+    store: Store,
+    journal: Journal,
+}
+
+fn orphaned_panel(phase: Phase, owner: Backend, pending: bool) -> bool {
+    phase == Phase::PanelActive && owner == Backend::Rust && !pending
+}
+
+#[derive(Default)]
+pub struct Ownership {
+    pub drain: crate::drain::Drain,
+    launcher: Option<PanelLauncher>,
+    bindings: Vec<Binding>,
+    activation: Option<PathBuf>,
+}
+
+impl Ownership {
+    pub fn enabled(&self) -> bool {
+        self.launcher.is_some()
+    }
+
+    pub fn claim(&mut self, profiles: &mut [OpenedOwner]) -> Result<()> {
+        let enabled = env::var("AGENT_HERDER_PRODUCTION_OWNER").as_deref() == Ok("rust");
+        if !enabled {
+            return Ok(());
+        }
+        let dir = PathBuf::from(
+            env::var_os("AGENT_HERDER_AUTOPILOT_STATE_DIR")
+                .ok_or("production requires an explicit autopilot state directory")?,
+        );
+        let mut candidates = vec![];
+        for opened in profiles.iter_mut() {
+            let p = &mut opened.owner;
+            if !rust_owner(
+                enabled,
+                &p.kind,
+                p.ahap_base_url.is_some(),
+                p.has_native_codex_binding(),
+            ) {
+                continue;
+            }
+            let recovery = if p.kind == "opencode" {
+                // Select the existing native HTTP binding instead of launching the TS script.
+                p.ahap_script = None;
+                &mut p.opencode_recovery
+            } else {
+                &mut p.codex_recovery
+            };
+            if let Some(profile) = recovery
+                && (!profile.valid_for(&p.kind)
+                    || profile.autopilot_state_dir != dir
+                    || profile.runner
+                        != herder::application::scoped_stop::session_recovery::RecoveryRunner::Mcp)
+            {
+                return Err(
+                    "incompatible recovery authority; drain the existing runner first".into(),
+                );
+            }
+            let store = Store::new(&dir, &p.node, &p.instance)?;
+            let journal = store.load()?;
+            if journal.pending.is_some()
+                || !(journal.phase == Phase::Stopped
+                    || journal.phase == Phase::Draining && journal.generation == 0
+                    || orphaned_panel(journal.phase, journal.owner, journal.pending.is_some()))
+            {
+                return Err("adapter generation requires reconciliation".into());
+            }
+            candidates.push(Binding {
+                node: p.node.clone(),
+                instance: p.instance.clone(),
+                kind: p.kind.clone(),
+                store,
+                journal,
+            });
+        }
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let configured = env::var("AGENT_HERDER_LAUNCHER_OWNER").ok();
+        let launcher = claim_panel(&dir, configured.as_deref())?;
+        let registry = &launcher.registry;
+        let activation = dir.join(format!(".panel-{}", uuid::Uuid::new_v4()));
+        let path = |key: &str, default: PathBuf| {
+            env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or(default)
+        };
+        let stops = path(
+            "AGENT_HERDER_HUMAN_STOP_STORE",
+            env::home_dir()
+                .ok_or("no home")?
+                .join(".local/state/agent-herder/human-stops.json"),
+        );
+        let requests = path(
+            "AGENT_HERDER_HUMAN_REQUEST_STORE",
+            dir.join("human-requests.json"),
+        );
+        let choices = path(
+            "AGENT_HERDER_AUTOPILOT_CHOICE_STORE",
+            dir.join("choices.json"),
+        );
+        for opened in profiles {
+            let p = &mut opened.owner;
+            if !candidates
+                .iter()
+                .any(|b| b.node == p.node && b.instance == p.instance && b.kind == p.kind)
+            {
+                continue;
+            }
+            let recovery = if p.kind == "opencode" {
+                &mut p.opencode_recovery
+            } else {
+                &mut p.codex_recovery
+            };
+            // Never widen an explicitly provisioned recovery scope.
+            if recovery.is_none() {
+                let profile: herder::application::scoped_stop::session_recovery::RecoveryProfile =
+                    serde_json::from_value(json!({"autopilot_state_dir":dir,"legacy_handoff":{
+                        "instance_wide":true,"activation_file":activation,"unfinished_sessions":registry,
+                        "human_stops":stops,"human_requests":requests,"choices":choices
+                    }}))?;
+                if !profile.valid_for(&p.kind) {
+                    return Err("invalid panel handoff".into());
+                }
+                *recovery = Some(profile);
+                self.activation = Some(activation.clone());
+            }
+        }
+        self.launcher = Some(launcher);
+        for mut b in candidates {
+            // Only this HTTP owner writes PanelBound. The directory lock held
+            // through runtime drop proves the former panel has exited; lifecycle
+            // compares the exact journal again under the adapter lock.
+            if orphaned_panel(
+                b.journal.phase,
+                b.journal.owner,
+                b.journal.pending.is_some(),
+            ) {
+                b.journal = b.store.lifecycle(&b.journal, || Ok(Step::PanelExited))?;
+                eprintln!(
+                    "herder-http: reconciled exited panel generation {}",
+                    b.journal.generation
+                );
+            }
+            if b.journal.phase == Phase::Draining {
+                b.journal = b.store.lifecycle(&b.journal, || Ok(Step::FreshReader))?;
+            }
+            b.journal = b.store.start(&b.journal, Backend::Rust, |_| Ok(()))?;
+            self.bindings.push(b);
+        }
+        Ok(())
+    }
+
+    pub async fn bind(&mut self, primary: &Peer, readers: &[Reader]) -> Result<Option<Value>> {
+        let Some(launcher) = &self.launcher else {
+            return Ok(None);
+        };
+        let mut adapters = vec![];
+        for b in &mut self.bindings {
+            let args = json!({"node_ref":b.node});
+            let discovery = async {
+                if readers.is_empty() {
+                    return primary.call("discover_instances", args).await;
+                }
+                let (_, _, _, server) = readers
+                    .iter()
+                    .find(|(host, id, kind, _)| {
+                        host == &b.node && id == &b.instance && kind == &b.kind
+                    })
+                    .ok_or("unbound profile")?;
+                let req = herder::mcp::catalog::dispatch("discover_instances", args)
+                    .map_err(|_| "invalid discovery")?;
+                let result = server.panel_call(req).await.ok_or("unavailable")?;
+                if result.is_error == Some(true) {
+                    return Err("discovery failed");
+                }
+                result.structured_content.ok_or("missing discovery")
+            };
+            let response = tokio::time::timeout(Duration::from_secs(15), discovery).await??;
+            if !verified(&response, &b.node, &b.instance, &b.kind) {
+                return Err("production adapter unavailable or mismatched".into());
+            }
+            b.journal = b.store.lifecycle(&b.journal, || Ok(Step::PanelBound))?;
+            adapters.push(json!({"node":b.node,"instance":b.instance,"harness":b.kind,"owner":"rust","generation":b.journal.generation}));
+        }
+        Ok(Some(
+            json!({"launcher":"rust","generation":launcher.generation,"adapters":adapters}),
+        ))
+    }
+
+    pub fn activate(&self) -> io::Result<()> {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        if let Some(path) = &self.activation {
+            let mut file = fs::File::options()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(path)?;
+            file.write_all(b"true")?;
+            file.sync_all()?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<()> {
+        if let Some(path) = self.activation
+            && path.try_exists()?
+        {
+            fs::remove_file(path)?;
+        }
+        for b in self.bindings {
+            b.store.lifecycle(&b.journal, || Ok(Step::PanelExited))?;
+        }
+        Ok(())
+    }
+}
+
+fn verified(v: &Value, node: &str, id: &str, kind: &str) -> bool {
+    let Some([row]) = v["instances"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    v["complete"] == true
+        && row["node_ref"] == node
+        && row["instance_ref"] == id
+        && row["harness"] == kind
+        && row.get("availability").is_none_or(|a| a == "available")
+}
+
+pub fn shutdown(enabled: bool) -> io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let term = enabled
+        .then(|| signal(SignalKind::terminate()))
+        .transpose()?;
+    Ok(async move {
+        if let Some(mut term) = term {
+            tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_bound_rust_panel_without_pending_work_can_be_retired() {
+        for (phase, owner, pending, expected) in [
+            (Phase::PanelActive, Backend::Rust, false, true),
+            (Phase::PanelActive, Backend::Ts, false, false),
+            (Phase::PanelActive, Backend::Rust, true, false),
+            (Phase::Starting, Backend::Rust, false, false),
+            (Phase::Active, Backend::Rust, false, false),
+        ] {
+            assert_eq!(orphaned_panel(phase, owner, pending), expected);
+        }
+    }
+
+    #[test]
+    fn reject_degraded_owner() {
+        let mut v = json!({"complete":true,"instances":[{"node_ref":"n","instance_ref":"i","harness":"opencode"}]});
+        assert!(verified(&v, "n", "i", "opencode"));
+        assert!(!verified(&v, "n", "other", "opencode"));
+        v["instances"][0]["availability"] = json!("unavailable");
+        assert!(!verified(&v, "n", "i", "opencode"));
+    }
+
+    #[test]
+    fn only_verified_bindings_switch() {
+        for (kind, script, url, native_codex, expected) in [
+            ("opencode", true, true, false, true),
+            ("opencode", false, true, false, true),
+            ("opencode", true, false, false, false),
+            ("codex", true, false, true, true),
+            ("codex", true, false, false, false),
+            ("claude", true, false, false, false),
+            ("chatgpt", false, true, false, false),
+            ("zai", true, true, false, false),
+            ("minimax-code", true, true, false, false),
+            ("zcode", true, true, false, false),
+        ] {
+            for enabled in [false, true] {
+                assert_eq!(
+                    rust_owner(enabled, kind, url, native_codex),
+                    enabled && expected,
+                    "{kind} script={script}"
+                );
+            }
+        }
+    }
+}

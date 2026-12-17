@@ -51,7 +51,7 @@ measures changes anywhere in the file. It is a proxy for changes to the rule.
 | 1 | autopilot/unfinished-session-launcher.ts 1844–1865, 710–712 | nextQuotaProbeMs and quotaBackoffMs. A skipped candidate with a distant reset makes the next candidate due immediately. Pilot. | 3 × 182 × 3 = 1638 |
 | 2 | web/server.ts 2254–2261 | journalQueryArgs. Cap 2001 lines at 2000 and omit an invalid since value. | 3 × 155 × 3 = 1395 |
 | 3 | autopilot/unfinished-session-launcher.ts 6199–6206 | quotaRetryDeadline. Convert a future reset in seconds to milliseconds. An elapsed reset uses the sampler interval from the fallback clock read. | 2 × 182 × 3 = 1092 |
-| 4 | web/server.ts 287–294 | scheduledTaskFlags. A paused cadence has no actions and cannot be overdue even after its deadline. | 3 × 155 × 2 = 930 |
+| 4 | web/server.ts 287–294 | scheduledTaskFlags. A cancelled wait has no actions and cannot be overdue even after its deadline. | 3 × 155 × 2 = 930 |
 | 5 | adapters/codex-app-server.ts 1875–1894 | classifyTurnOutcome. A completed turn with questions needs input. Preserve the distinct unknown-status and in-progress cases. | 3 × 95 × 3 = 855 |
 | 6 | adapters/zcode.ts 1492–1495 | officialMeshAdmission. A selected socket whose snapshot expires exactly now cannot admit. | 2 × 115 × 3 = 690 |
 | 7 | adapters/codex-app-server.ts 424–432 | nextObservationPoll. A sixth consecutive failure waits 30 seconds. Success resets the failure count. | 2 × 95 × 3 = 570 |

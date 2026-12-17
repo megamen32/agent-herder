@@ -1,9 +1,9 @@
 const shots = {
-  sessions: {src: 'assets/live-sessions.png', alt: "Agent Herder: Список рабочих сессий и история диалога с агентом.", caption: "Список рабочих сессий и история диалога с агентом. Снято в работающем Agent Herder 12.10.2026.", label: "Увеличить: Сессии и переписка"},
-  controls: {src: 'assets/live-controls.png', alt: "Agent Herder: Модель, рабочая папка, автопродолжение и настройки отправки для выбранной сессии.", caption: "Модель, рабочая папка, автопродолжение и настройки отправки для выбранной сессии. Снято в работающем Agent Herder 12.10.2026.", label: "Увеличить: Управление сессией"},
-  statistics: {src: 'assets/live-statistics.png', alt: "Agent Herder: Сводка по реальным сессиям: среды, модели и работа с файлами.", caption: "Сводка по реальным сессиям: среды, модели и работа с файлами. Снято в работающем Agent Herder 12.10.2026.", label: "Увеличить: Статистика"},
-  activity: {src: 'assets/live-activity.png', alt: "Agent Herder: Сессии по дням, активные интервалы и возвращения к проектам.", caption: "Сессии по дням, активные интервалы и возвращения к проектам. Снято в работающем Agent Herder 12.10.2026.", label: "Увеличить: Графики активности"},
-  tasks: {src: 'assets/live-tasks.png', alt: "Agent Herder: История длительных операций: результаты доставки, прогресс и сохранённый ввод.", caption: "История длительных операций: результаты доставки, прогресс и сохранённый ввод. Снято в работающем Agent Herder 12.10.2026.", label: "Увеличить: Фоновые задачи"}
+  sessions: {src: 'assets/live-sessions.png', alt: "BezHarness: Список рабочих сессий и история диалога с агентом.", caption: "Список рабочих сессий и история диалога с агентом. Снято в работающем BezHarness 12.10.2026.", label: "Увеличить: Сессии и переписка"},
+  controls: {src: 'assets/live-controls.png', alt: "BezHarness: Модель, рабочая папка, автопродолжение и настройки отправки для выбранной сессии.", caption: "Модель, рабочая папка, автопродолжение и настройки отправки для выбранной сессии. Снято в работающем BezHarness 12.10.2026.", label: "Увеличить: Управление сессией"},
+  statistics: {src: 'assets/live-statistics.png', alt: "BezHarness: Сводка по реальным сессиям: среды, модели и работа с файлами.", caption: "Сводка по реальным сессиям: среды, модели и работа с файлами. Снято в работающем BezHarness 12.10.2026.", label: "Увеличить: Статистика"},
+  activity: {src: 'assets/live-activity.png', alt: "BezHarness: Сессии по дням, активные интервалы и возвращения к проектам.", caption: "Сессии по дням, активные интервалы и возвращения к проектам. Снято в работающем BezHarness 12.10.2026.", label: "Увеличить: Графики активности"},
+  tasks: {src: 'assets/live-tasks.png', alt: "BezHarness: История длительных операций: результаты доставки, прогресс и сохранённый ввод.", caption: "История длительных операций: результаты доставки, прогресс и сохранённый ввод. Снято в работающем BezHarness 12.10.2026.", label: "Увеличить: Фоновые задачи"}
 };
 const tabs = [...document.querySelectorAll('[data-shot]')];
 const screenshot = document.getElementById('product-screenshot');
@@ -41,6 +41,6 @@ dialog.addEventListener('click', event => {if(event.target === dialog) {const bo
 document.getElementById('copy-install').addEventListener('click', async () => {
   const code = document.getElementById('install-code').textContent;
   const status = document.getElementById('copy-status');
-  try {await navigator.clipboard.writeText(code); status.textContent = 'Команды скопированы.';}
+  try {await navigator.clipboard.writeText(code); status.textContent = 'Команды скопированы.'; try {window.rybbit?.event('install_copy');} catch { /* Analytics must not change copy status. */ }}
   catch {status.textContent = 'Выделите и скопируйте команды вручную.'; const range=document.createRange(); range.selectNodeContents(document.getElementById('install-code')); const selection=getSelection(); selection.removeAllRanges(); selection.addRange(range);}
 });

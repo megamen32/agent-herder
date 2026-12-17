@@ -17,6 +17,16 @@ async function run(adapter: Partial<OpenCodeAdapter>, requests: unknown[], famil
 
 const initialize = { jsonrpc: "2.0", id: 1, method: "initialize", params: { harness: "opencode", ahapVersion: "0.1" } };
 
+it("advertises and returns the OpenCode model catalog", async () => {
+  const replies = await run({ async listModels() { return ["provider/model", "other/model"]; } }, [
+    initialize,
+    { jsonrpc: "2.0", id: 2, method: "listModels" },
+    { jsonrpc: "2.0", id: 3, method: "shutdown" },
+  ]);
+  expect(replies[0].result.capabilities.methods).toContain("listModels");
+  expect(replies[1].result).toEqual(["provider/model", "other/model"]);
+});
+
 it("rejects JSON primitives and arrays as invalid requests, then keeps serving", async () => {
   let adapterCalls = 0;
   const adapter = {

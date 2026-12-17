@@ -1,8 +1,7 @@
-use super::{Error, Panel, error};
+use super::{Error, Panel};
 use axum::{
     Json,
     extract::{Query, State},
-    http::StatusCode,
 };
 use serde_json::{Value, json};
 use std::{
@@ -237,26 +236,30 @@ pub(super) async fn list(
     State(panel): State<Panel>,
     Query(params): Query<Params>,
 ) -> Result<Json<Value>, Error> {
-    let listing = panel.call("session_list", json!({})).await?;
-    let source = listing["sessions"]
-        .as_array()
-        .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid sessions"))?;
-    let rows = source
-        .iter()
-        .map(|item| panel.row(item))
-        .collect::<Result<Vec<_>, _>>()?;
+    let listing = panel.listing().await;
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64;
-    let mut result = page(&rows, &params, &panel.host, now);
-    result["warming"] = json!(listing["warming"] == true);
-    result["partial"] = json!(
-        listing["complete"] != true
-            || listing["native_coverage_complete"] == false
-            || listing["partial"] == true
-    );
+    let mut result = page(&listing.rows, &params, &panel.host, now);
+    result["warming"] = json!(listing.warming);
+    result["partial"] = json!(!listing.degraded.is_empty());
+    result["degraded"] = json!(listing.degraded);
     Ok(Json(result))
+}
+
+pub(super) async fn rescan(
+    State(panel): State<Panel>,
+    axum::Extension(events): axum::Extension<super::events::Journal>,
+) -> Result<Json<Value>, Error> {
+    let listing = panel.call("session_list", json!({})).await?;
+    let available = listing["sessions"].is_array()
+        && listing["complete"] == true
+        && listing["native_coverage_complete"] != false;
+    events.changed("herder://sessions");
+    Ok(Json(
+        json!({"results":[{"harness":panel.harness,"status":if available {"ok"} else {"error"}}]}),
+    ))
 }
 
 #[cfg(test)]
@@ -309,18 +312,4 @@ mod tests {
         assert_eq!(result["total"], 2);
         assert_eq!(result["applied"]["project"], "");
     }
-}
-
-pub(super) async fn rescan(
-    State(panel): State<Panel>,
-    axum::Extension(events): axum::Extension<super::events::Journal>,
-) -> Result<Json<Value>, Error> {
-    let listing = panel.call("session_list", json!({})).await?;
-    let available = listing["sessions"].is_array()
-        && listing["complete"] == true
-        && listing["native_coverage_complete"] != false;
-    events.changed("herder://sessions");
-    Ok(Json(
-        json!({"results":[{"harness":panel.harness,"status":if available {"ok"} else {"error"}}]}),
-    ))
 }

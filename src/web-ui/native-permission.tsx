@@ -83,7 +83,7 @@ export function NativePermissionStrip({session,onRefresh}:{session:{id:string;ha
   const pending=permissionState&&typeof permissionState==='object'&&!Array.isArray(permissionState)
     ?(permissionState as {pendingRequests?:Array<{id?:string;unsupportedReason?:string}>}).pendingRequests?.find((request)=>request.id===permission?.id):undefined;
   const actionabilityText=checking?'Проверяю точный запрос…':actionability==='unsupported'
-    ?(pending?.unsupportedReason||'Эта среда не позволяет ответить на запрос через Herder.')
+    ?(pending?.unsupportedReason||'Эта среда не позволяет ответить на запрос через BezHarness.')
     :actionability==='stale'?'Нативный запрос больше не ожидает ответа или его точная сессия изменилась.'
       :actionability==='unavailable'?(readError||'Не удалось подтвердить точную нативную сессию.'):'Однократное разрешение выбранного запроса. Постоянные права не меняются.';
   const respond=async(response:NativePermissionResponse)=>{

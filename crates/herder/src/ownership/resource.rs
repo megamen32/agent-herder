@@ -239,13 +239,13 @@ fn ensure_unique_external_identity(
         validate_marker_identity(authority, &existing)?;
         if let Some(existing) = existing.descriptor
             && existing.resource_ref() != descriptor.resource_ref()
-                && existing.external_ref == descriptor.external_ref
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "external resource identity is already registered",
-                ));
-            }
+            && existing.external_ref == descriptor.external_ref
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "external resource identity is already registered",
+            ));
+        }
     }
     Ok(())
 }

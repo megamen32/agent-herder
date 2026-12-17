@@ -5,7 +5,11 @@ pub mod relay;
 pub const LEGACY_TOOL_REQUIRED: &str = "legacy_tool_required";
 
 pub fn is_unknown_tool_response(value: &serde_json::Value) -> bool {
-    if value.pointer("/error/code").and_then(serde_json::Value::as_i64) == Some(-32601) {
+    if value
+        .pointer("/error/code")
+        .and_then(serde_json::Value::as_i64)
+        == Some(-32601)
+    {
         return true;
     }
     [
@@ -20,8 +24,10 @@ pub fn is_unknown_tool_response(value: &serde_json::Value) -> bool {
     .filter_map(|value| value.and_then(serde_json::Value::as_str))
     .map(str::to_ascii_lowercase)
     .any(|value| {
-        matches!(value.as_str(), "unknown_tool" | "invalid_tool" | "invalid_tool_name")
-            || value.contains("unknown tool")
+        matches!(
+            value.as_str(),
+            "unknown_tool" | "invalid_tool" | "invalid_tool_name"
+        ) || value.contains("unknown tool")
             || value.contains("invalid tool name")
             || value.contains("tool not found")
     })
@@ -34,8 +40,12 @@ mod unknown_tool_tests {
 
     #[test]
     fn only_unknown_tool_errors_request_legacy_retry() {
-        assert!(is_unknown_tool_response(&json!({"error":{"message":"unknown tool"}})));
-        assert!(!is_unknown_tool_response(&json!({"result":{"structuredContent":{"code":"invalid_arguments"}}})));
+        assert!(is_unknown_tool_response(
+            &json!({"error":{"message":"unknown tool"}})
+        ));
+        assert!(!is_unknown_tool_response(
+            &json!({"result":{"structuredContent":{"code":"invalid_arguments"}}})
+        ));
     }
 }
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};

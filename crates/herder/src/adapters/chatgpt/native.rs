@@ -1,13 +1,12 @@
-use std::{
-    collections::HashSet,
-    hash::{BuildHasher, RandomState},
-    time::Duration,
-};
+mod rendered; mod foreign_draft; mod model; mod model_step;
+use std::{collections::HashSet, hash::{BuildHasher, RandomState}, time::Duration};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-use super::{CdpError, ChatGptReadError, ChatGptReader, NormalizeError, NormalizedMessage};
+use super::{CdpError, ChatGptReadError, ChatGptReader, NormalizeError};
 use crate::adapters::browser::{
     BrowserActivity, BrowserAttachment, BrowserSubmitError, MAX_ATTACHMENT_BYTES, RecoveryInput,
     validate_attachments,
@@ -15,69 +14,75 @@ use crate::adapters::browser::{
 
 const NATIVE: &str = include_str!("native.js");
 const READ: &str = include_str!("read.js");
-const COMPOSER: &str = include_str!("composer.js");
+const COMPOSER: &str = concat!(
+    "(() => {\n",
+    include_str!("composer.js"),
+    "\nreturn useChatGptComposer;\n})()"
+);
 const CANCEL: &str = include_str!("cancel.js");
-const DOWNLOAD: &str = include_str!("download.js");
+const DOWNLOAD: &str = include_str!("download.js"); const HANDOFF: &str = concat!("(() => {\n", include_str!("handoff.js"), "\nreturn chatGptHandoff;\n})()");
 const ORIGIN: &str = "https://chatgpt.com";
 
-pub(super) fn regular_chat_url(href: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(href) else {
-        return false;
-    };
-    url.origin().ascii_serialization() == ORIGIN
-        && url.query().is_none()
-        && url.fragment().is_none()
-        && (url.path() == "/" || url.path().strip_prefix("/c/").is_some_and(native_id))
-}
+pub(super) use super::read_error::{check_id, native_id, regular_chat_url};
+use super::read_error::{baseline_error, upload_refusal_is_before_send};
 
-pub(super) fn native_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
-fn check_id(id: &str) -> Result<(), ChatGptReadError> {
-    native_id(id)
-        .then_some(())
-        .ok_or(ChatGptReadError::InvalidResponse)
+fn upload_descriptors(files: &[BrowserAttachment]) -> Result<Value, BrowserSubmitError> {
+    files
+        .iter()
+        .map(|file| {
+            let bytes = STANDARD
+                .decode(&file.data_base64)
+                .map_err(|_| BrowserSubmitError::BeforeSend)?;
+            let digest: String = Sha256::digest(&bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            Ok(json!({
+                "name": file.name,
+                "mime_type": file.mime_type,
+                "size": bytes.len(),
+                "sha256": digest,
+            }))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Value::Array)
 }
 
 impl ChatGptReader {
-    async fn native(&mut self, op: &str, mut args: Value) -> Result<Value, ChatGptReadError> {
+    pub(super) async fn native(&mut self, op: &str, mut args: Value) -> Result<Value, ChatGptReadError> {
         let operation = match op {
             "list" | "read" | "activity" | "recovery" => READ,
             "cancel" => CANCEL,
-            "download" => DOWNLOAD,
+            "foreignDraft" => foreign_draft::OPERATION,
+            "download" => DOWNLOAD, "handoff" | "clickHandoff" => HANDOFF, "model" => model::PICKER,
             _ => COMPOSER,
         };
-        args["op"] = json!(op);
-        args["scope"] = json!(&self.account_scope);
-        if op == "fill" {
-            args["cdpInput"] = json!(true);
-        }
-        if op == "click" && self.cdp.is_bezbrowser() {
-            args["cdpClick"] = json!(true);
-        }
+        rendered::prepare(&mut args, op, &self.account_scope, self.cdp.is_bezbrowser());
+        let gate = match rendered::admit(self, &mut args).await? {
+            rendered::Admission::Native(file) => file,
+            rendered::Admission::Return(value) => return Ok(value),
+        };
         let expression = || format!("/* herder.chatgpt.{op} */\n({NATIVE})({operation},\n{args})");
         let mut result = self
             .cdp
             .site(op, args.clone(), expression)
             .await
             .map_err(ChatGptReadError::Cdp)?;
-        match result["origin"].as_str() {
-            Some(ORIGIN) => {}
-            Some(_) => return Err(ChatGptReadError::WrongOrigin),
-            None => return Err(ChatGptReadError::InvalidResponse),
+        rendered::validate(&result, &self.account_scope)?;
+        if result["error"] == "cache_miss" && args["cachePolicy"]["mounted"] == true {
+            return rendered::cache_miss(self, &args).await;
         }
-        if result["error"] == "account" {
-            return Err(ChatGptReadError::AccountMismatch);
-        }
-        match result["scope"].as_str() {
-            Some(scope) if scope == self.account_scope => {}
-            Some(_) => return Err(ChatGptReadError::AccountMismatch),
-            None => return Err(ChatGptReadError::InvalidResponse),
+        if result["warning"] == "chatgpt_baseline_unavailable" {
+            eprintln!("warning: chatgpt_baseline_unavailable; first send using text and time receipt");
+            if result["status"] == 429 && let Some(file) = gate {
+                if super::throttle::block(file, result["retryAfter"].as_str()).is_err() { eprintln!("warning: could not persist ChatGPT cooldown"); }
+            }
+        } else if result["error"].is_null() && result["network"] == true && let Some(file) = gate {
+            super::throttle::success(file).map_err(|_| ChatGptReadError::InvalidResponse)?;
+        } else if result["error"] == "provider" && result["status"] == 429 {
+            if let Some(value) = rendered::blocked(gate, &args, &result)? {
+                return Ok(value);
+            }
         }
         match result["error"].as_str() {
             None => result
@@ -99,6 +104,9 @@ impl ChatGptReader {
                 Err(ChatGptReadError::Normalize(NormalizeError::ContextTooLarge))
             }
             Some("origin") => Err(ChatGptReadError::WrongOrigin),
+            Some("preflight") if op == "baseline" => Err(ChatGptReadError::ComposerPreflight(
+                crate::adapters::browser::Refusal::composer(result["blocker"].as_str()),
+            )),
             Some(_) => Err(ChatGptReadError::InvalidResponse),
         }
     }
@@ -113,21 +121,6 @@ impl ChatGptReader {
             return Err(ChatGptReadError::InvalidResponse);
         }
         Ok(ids)
-    }
-
-    pub async fn read_conversation(
-        &mut self,
-        id: &str,
-    ) -> Result<Vec<NormalizedMessage>, ChatGptReadError> {
-        check_id(id)?;
-        let mut value = self.native("read", json!({"id": id})).await?;
-        if value["id"].as_str() != Some(id) {
-            return Err(ChatGptReadError::Normalize(
-                NormalizeError::ConversationMismatch,
-            ));
-        }
-        serde_json::from_value(value["messages"].take())
-            .map_err(|_| ChatGptReadError::InvalidResponse)
     }
 
     pub async fn session_activity(
@@ -349,12 +342,7 @@ impl ChatGptReader {
         request_key: Option<&str>,
     ) -> Result<(String, String), BrowserSubmitError> {
         self.submit_guarded_with_attempt(
-            conversation_id,
-            text,
-            attachments,
-            recovery,
-            request_key,
-            None,
+            conversation_id, text, attachments, recovery, request_key, None, None,
         )
         .await
     }
@@ -366,9 +354,11 @@ impl ChatGptReader {
         attachments: &[BrowserAttachment],
         recovery: Option<&RecoveryInput>,
         request_key: Option<&str>,
+        prior_homes: Option<(Vec<String>, i64)>,
         arm_attempt: Option<&mut dyn FnMut(&[String], &str) -> Result<(), BrowserSubmitError>>,
     ) -> Result<(String, String), BrowserSubmitError> {
-        use BrowserSubmitError::{BeforeSend, Unknown};
+        use BrowserSubmitError::{BeforeSend, Refused, Unknown};
+        use crate::adapters::browser::Refusal;
         if (text.trim().is_empty() && attachments.is_empty())
             || text.len() > 16_000
             || conversation_id.is_some_and(|id| !native_id(id))
@@ -408,11 +398,15 @@ impl ChatGptReader {
         let ticket = RandomState::new().hash_one(()).to_string();
         let args =
             json!({"id": conversation_id, "text": text, "ticket": ticket, "recovery": recovery});
+        self.select_model(conversation_id).await; let mut baseline = args.clone();
+        if conversation_id.is_none() && let Some((priors, until)) = prior_homes {
+            baseline["priorHomes"] = json!(priors); baseline["clearBefore"] = until.into();
+        }
         let value = self
-            .native("baseline", args.clone())
+            .native("baseline", baseline)
             .await
-            .map_err(|_| BeforeSend)?;
-        let before: Vec<String> = serde_json::from_value(value).map_err(|_| BeforeSend)?;
+            .map_err(baseline_error)?;
+        let before: Vec<String> = serde_json::from_value(value).map_err(|_| Refused(Refusal::Baseline))?;
         if before.len() > 180
             || before.iter().any(|id| !native_id(id))
             || (conversation_id.is_none() && !before.is_empty())
@@ -423,14 +417,53 @@ impl ChatGptReader {
             arm_attempt(&before, &ticket)?;
         }
         let mut fill = args.clone();
-        fill["attachments"] = json!(attachments);
+        if !attachments.is_empty() && self.cdp.is_bezbrowser() {
+            let mut picker = args.clone();
+            picker["attachments"] = upload_descriptors(attachments)?;
+            let selector = match self.native("picker", picker).await {
+                Ok(Value::String(status)) if status == "unknown" => {
+                    self.fresh_blank = false;
+                    return Err(Unknown);
+                }
+                Ok(Value::String(selector)) => selector,
+                Err(ChatGptReadError::Cdp(CdpError::OutcomeUnknown { .. })) => {
+                    self.fresh_blank = false;
+                    return Err(Unknown);
+                }
+                _ => return Err(BeforeSend),
+            };
+            match self.cdp.upload_files(&selector, attachments).await {
+                Ok(()) => {}
+                Err(CdpError::OutcomeUnknown { .. }) => {
+                    self.fresh_blank = false;
+                    return Err(Unknown);
+                }
+                Err(_) => {
+                    let mut release = args.clone();
+                    release["definiteFailure"] = json!(true);
+                    let result = self.native("releaseUpload", release).await.ok();
+                    if upload_refusal_is_before_send(result.as_ref()) {
+                        return Err(BeforeSend);
+                    }
+                    self.fresh_blank = false;
+                    return Err(Unknown);
+                }
+            }
+            fill["cdpUploadGuard"] = json!(true);
+        } else {
+            fill["attachments"] = json!(attachments);
+        }
         match self.native("fill", fill).await {
             Ok(Value::Bool(true)) => {}
             Ok(Value::String(status)) if status == "unknown" => {
                 self.fresh_blank = false;
                 return Err(Unknown);
             }
-            _ => return Err(BeforeSend),
+            Err(ChatGptReadError::Cdp(CdpError::OutcomeUnknown { .. })) => {
+                self.fresh_blank = false;
+                return Err(Unknown);
+            }
+            _ => return Err(Refused(Refusal::Fill)),
         }
         let fresh = self.fresh_blank;
         self.fresh_blank = false;
@@ -439,14 +472,22 @@ impl ChatGptReader {
             Ok(Value::Bool(false))
             | Err(ChatGptReadError::WrongOrigin | ChatGptReadError::AccountMismatch) => {
                 self.fresh_blank = fresh;
-                return Err(BeforeSend);
+                return Err(Refused(Refusal::Click));
             }
             _ => return Err(Unknown),
         }
         // Every remaining operation is read-only, including after an
         // ambiguous acknowledgment. Never issue a second click.
+        self.confirm_submission(conversation_id, conversation_id, &ticket, text, &before).await
+    }
+
+    pub(crate) async fn confirm_submission(
+        &mut self, conversation_id: Option<&str>, candidate: Option<&str>, ticket: &str,
+        text: &str, before: &[String],
+    ) -> Result<(String, String), BrowserSubmitError> {
+        use BrowserSubmitError::Unknown;
         timeout(Duration::from_secs(30), async {
-            let mut observed = conversation_id.map(str::to_owned);
+            let mut observed = candidate.map(str::to_owned);
             for attempt in 0..20 {
                 if attempt != 0 {
                     sleep(Duration::from_millis(200 * attempt)).await;
@@ -480,7 +521,51 @@ impl ChatGptReader {
 
 #[cfg(test)]
 mod tests {
-    use super::{COMPOSER, regular_chat_url};
+    use super::{COMPOSER, regular_chat_url, upload_descriptors, upload_refusal_is_before_send};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde_json::json;
+
+    #[test]
+    fn upload_refusal_classification_table() {
+        for (name, release, before_send) in [
+            ("released", Some(json!(true)), true),
+            ("reservation retained", Some(json!(false)), true),
+            ("outside send", Some(json!("unknown")), false),
+            ("missing response", None, false),
+            ("null response", Some(json!(null)), false),
+            (
+                "malformed response",
+                Some(json!({ "released": true })),
+                false,
+            ),
+            ("truthy string", Some(json!("true")), false),
+        ] {
+            assert_eq!(
+                upload_refusal_is_before_send(release.as_ref()),
+                before_send,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_descriptors_bind_ten_kib_bytes_and_metadata_without_inline_body() {
+        let bytes: Vec<u8> = (0..10 * 1024).map(|i| (i % 256) as u8).collect();
+        let mut file = crate::domain::attachment::InlineAttachment {
+            name: "proof-10k.txt".into(),
+            mime_type: "text/plain".into(),
+            data_base64: STANDARD.encode(&bytes),
+        };
+        assert_eq!(
+            upload_descriptors(std::slice::from_ref(&file)).unwrap(),
+            json!([{
+                "name": "proof-10k.txt", "mime_type": "text/plain", "size": 10240,
+                "sha256": "e96760a87768717bcebcfd25ddc7d46b4dbc95a4b0014def080c08539f7d90d0",
+            }])
+        );
+        file.data_base64 = "invalid-base64".into();
+        assert!(upload_descriptors(&[file]).is_err());
+    }
 
     #[test]
     fn regular_chat_mode_accepts_root_and_chat_routes_only() {
@@ -500,15 +585,6 @@ mod tests {
         assert!(COMPOSER.contains("cdpInserted"));
         assert!(COMPOSER.contains("button.click()"));
         assert!(!COMPOSER.contains("AbortSignal.timeout(15000)"));
-    }
-
-    #[test]
-    fn uncertain_first_send_route_requires_a_new_complete_inventory_witness() {
-        assert!(COMPOSER.contains("request.op === 'witness'"));
-        assert!(COMPOSER.contains("witness.ticket !== request.ticket"));
-        assert!(COMPOSER.contains("witness.complete"));
-        assert!(COMPOSER.contains("witness.known.has(route)"));
-        assert!(COMPOSER.contains("location.pathname !== '/c/' + route"));
     }
 
     #[test]

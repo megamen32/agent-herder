@@ -218,7 +218,11 @@ impl DeepSeekReader {
             self.open_conversation(id).await?;
         }
         for _ in 0..40 {
-            let value = self.cdp.evaluate(CHAT_SNAPSHOT).await.map_err(DeepSeekReadError::Cdp)?;
+            let value = self
+                .cdp
+                .evaluate(CHAT_SNAPSHOT)
+                .await
+                .map_err(DeepSeekReadError::Cdp)?;
             if value["origin"] != ORIGIN || value["path"] != format!("/a/chat/s/{id}") {
                 return Err(DeepSeekReadError::WrongOrigin);
             }
@@ -233,17 +237,30 @@ impl DeepSeekReader {
                 .iter()
                 .map(|row| {
                     Ok(Message {
-                        id: row["id"].as_str().ok_or(DeepSeekReadError::InvalidResponse)?.into(),
+                        id: row["id"]
+                            .as_str()
+                            .ok_or(DeepSeekReadError::InvalidResponse)?
+                            .into(),
                         role: match row["role"].as_str() {
                             Some("user") => Role::User,
                             Some("assistant") => Role::Assistant,
                             _ => return Err(DeepSeekReadError::InvalidResponse),
                         },
-                        text: row["text"].as_str().ok_or(DeepSeekReadError::InvalidResponse)?.into(),
+                        text: row["text"]
+                            .as_str()
+                            .ok_or(DeepSeekReadError::InvalidResponse)?
+                            .into(),
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            return Ok((messages, if value["busy"] == true { BrowserActivity::Busy } else { BrowserActivity::Idle }));
+            return Ok((
+                messages,
+                if value["busy"] == true {
+                    BrowserActivity::Busy
+                } else {
+                    BrowserActivity::Idle
+                },
+            ));
         }
         Err(DeepSeekReadError::InvalidResponse)
     }

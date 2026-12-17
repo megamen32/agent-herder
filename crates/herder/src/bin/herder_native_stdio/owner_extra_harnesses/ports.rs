@@ -9,8 +9,7 @@ pub mod fast_agent;
 pub mod hermes;
 #[path = "../../../adapters/minimax_code/mod.rs"]
 pub mod minimax_code;
-#[path = "../../../adapters/qoder/mod.rs"]
-pub mod qoder;
+pub use herder::adapters::qoder;
 #[path = "../../../adapters/acp/stdio.rs"]
 mod stdio;
 

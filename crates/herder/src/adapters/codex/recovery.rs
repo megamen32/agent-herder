@@ -656,12 +656,10 @@ impl RecoveryControl for CodexControl {
                         && Some(*id) != after.root_turn_id.as_deref()))
         });
         if let Some(native_id) = native_id.filter(|_| turn["status"] == "inProgress") {
-            return Ok(Admission {
-                receipt: NativeReceipt {
-                    target: target.clone(),
-                    native_id: native_id.to_owned(),
-                },
-            });
+            return Ok(Admission::from(NativeReceipt {
+                target: target.clone(),
+                native_id: native_id.to_owned(),
+            }));
         }
         Err(SubmitError::OutcomeUnknown {
             receipt: None,
@@ -1216,7 +1214,8 @@ fn prior_retry_input(
             || recovery_failure(prior).is_none()
             || prior["completedAt"]
                 .as_u64()
-                .zip(current["startedAt"].as_u64()).is_none_or(|(a, b)| a > b)
+                .zip(current["startedAt"].as_u64())
+                .is_none_or(|(a, b)| a > b)
         {
             return Ok(None);
         }
@@ -1381,7 +1380,8 @@ fn recovery_failure(turn: &Value) -> Option<RecoveryFailure> {
             if !absent_or_null(turn, "completedAt")
                 && turn["completedAt"]
                     .as_u64()
-                    .zip(turn["startedAt"].as_u64()).is_none_or(|(end, start)| end < start)
+                    .zip(turn["startedAt"].as_u64())
+                    .is_none_or(|(end, start)| end < start)
             {
                 return None;
             }

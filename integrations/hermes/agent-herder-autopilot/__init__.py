@@ -297,7 +297,7 @@ def _resume_cli_session(session_id: str, next_goal: str) -> bool:
 def register(ctx: Any) -> None:
     global _CTX
     _CTX = ctx
-    ctx.register_command("autopilot", handler=_command, description="Включить Agent Herder autopilot для текущей сессии.", args_hint="[on|status|off]")
+    ctx.register_command("autopilot", handler=_command, description="Включить BezHarness autopilot для текущей сессии.", args_hint="[on|status|off]")
     ctx.register_hook("on_session_start", _on_session_start)
     ctx.register_hook("pre_gateway_dispatch", _on_pre_gateway_dispatch)
     ctx.register_hook("pre_llm_call", _coordination_pre_llm)

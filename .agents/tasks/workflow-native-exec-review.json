@@ -1,0 +1,186 @@
+{
+  "version": 1,
+  "pr": "https://github.com/megamen32/agent-herder/pull/277",
+  "latestCandidate": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2",
+  "reviewStatus": "All 17 inline findings resolved by CodeRabbit after verified corrections",
+  "validationLog": "candidate-claim-final-gates-and-mcp.log",
+  "inlineFindings": [
+    {
+      "commentId": 4883837843,
+      "url": "https://github.com/megamen32/agent-herder/pull/277#discussion_r4883837843",
+      "topic": "Durable job publication",
+      "commit": "06053950",
+      "test": "native_job_publication_opens_directory_before_rename; review_unconfirmed_*; review_running_workflow_with_live_owner_is_never_reclaimed_by_ticks",
+      "verification": "RED on 581c2788; both initial and poll recovery tests GREEN on b0dc812a, in legacy and sequenced journal modes, with no owner restart and no repeated report",
+      "followupCommentId": 4884324726,
+      "reviewThreadResolved": true
+    },
+    {
+      "commentId": 4883837864,
+      "url": "https://github.com/megamen32/agent-herder/pull/277#discussion_r4883837864",
+      "topic": "Private sandbox environment",
+      "commit": "aca6f100",
+      "test": "review_native_isolation_private_env_reaches_only_the_guest",
+      "verification": "passed",
+      "reviewThreadResolved": true
+    },
+    {
+      "commentId": 4883837873,
+      "url": "https://github.com/megamen32/agent-herder/pull/277#discussion_r4883837873",
+      "topic": "Non-UTF8 process names",
+      "commit": "aca6f100",
+      "test": "review_proc_stat_accepts_non_utf8_comm_and_checks_identity_fields",
+      "verification": "passed",
+      "reviewThreadResolved": true
+    },
+    {
+      "commentId": 4883837880,
+      "url": "https://github.com/megamen32/agent-herder/pull/277#discussion_r4883837880",
+      "topic": "Namespace-init descendant lifetime",
+      "commit": "aca6f100",
+      "test": "review_native_isolated_completion_waits_for_background_effect",
+      "verification": "passed",
+      "reviewThreadResolved": true
+    },
+    {
+      "commentId": 4883837896,
+      "url": "https://github.com/megamen32/agent-herder/pull/277#discussion_r4883837896",
+      "topic": "Final deadline before exec",
+      "commit": "aca6f100",
+      "test": "review_native_isolated_helper_rejects_an_expired_deadline_before_the_guest_effect",
+      "verification": "passed on f5b6ea68",
+      "reviewThreadResolved": true
+    },
+    {
+      "commentId": 4883837910,
+      "url": "https://github.com/megamen32/agent-herder/pull/277#discussion_r4883837910",
+      "topic": "Causal native resume",
+      "commit": "aca6f100",
+      "test": "review_native_resume_preserves_caught_errors_that_selected_an_execution_key",
+      "verification": "passed",
+      "reviewThreadResolved": true
+    },
+    {
+      "commentId": 4883837929,
+      "url": "https://github.com/megamen32/agent-herder/pull/277#discussion_r4883837929",
+      "topic": "Owner-bound workflow completion evidence",
+      "commit": "13568942",
+      "test": "native_wait_evidence_is_owner_bound_and_never_a_result_read_bypass",
+      "verification": "passed",
+      "reviewThreadResolved": true
+    },
+    {
+      "commentId": 4883837947,
+      "url": "https://github.com/megamen32/agent-herder/pull/277#discussion_r4883837947",
+      "topic": "Queued admission recovery",
+      "commit": "aca6f100",
+      "test": "review_admitted_queued_workflow_recovers_before_first_claim",
+      "verification": "passed",
+      "reviewThreadResolved": true
+    },
+    {
+      "commentId": 4883837958,
+      "url": "https://github.com/megamen32/agent-herder/pull/277#discussion_r4883837958",
+      "topic": "Timer progress under resource pressure",
+      "commit": "aca6f100",
+      "test": "review_pending_timer_keeps_original_deadline_across_native_admission_replays; review_native_capacity_wait_does_not_starve_a_racing_timer",
+      "verification": "passed on f5b6ea68",
+      "reviewThreadResolved": true
+    },
+    {
+      "commentId": 4883837973,
+      "url": "https://github.com/megamen32/agent-herder/pull/277#discussion_r4883837973",
+      "topic": "Lost supervisor cancellation",
+      "commit": "aca6f100",
+      "test": "review_native_cancel_reconciles_proven_reboot_without_a_supervisor",
+      "verification": "passed",
+      "reviewThreadResolved": true
+    },
+    {
+      "commentId": 4883837986,
+      "url": "https://github.com/megamen32/agent-herder/pull/277#discussion_r4883837986",
+      "topic": "Unknown cancellation receipt blocks replay",
+      "commit": "13568942",
+      "test": "native_cancel_empty_tree_with_unknown_outcome_blocks_resume",
+      "verification": "passed",
+      "reviewThreadResolved": true
+    },
+    {
+      "commentId": 4883838008,
+      "url": "https://github.com/megamen32/agent-herder/pull/277#discussion_r4883838008",
+      "topic": "Pure policy decisions",
+      "commit": "13568942",
+      "test": "native_policy_pure_* and native_io_pure_user_and_byte_limits_use_observations",
+      "verification": "passed",
+      "reviewThreadResolved": true
+    },
+    {
+      "commentId": 4883838024,
+      "url": "https://github.com/megamen32/agent-herder/pull/277#discussion_r4883838024",
+      "topic": "Protected sandbox fixtures",
+      "commit": "aca6f100",
+      "test": "workflow_native_isolation target",
+      "verification": "six passed",
+      "reviewThreadResolved": true
+    },
+    {
+      "commentId": 4883846403,
+      "url": "https://github.com/megamen32/agent-herder/pull/277#discussion_r4883846403",
+      "topic": "Required sandbox FD capabilities",
+      "commit": "aca6f100",
+      "test": "review_native_isolation_probe_requires_fd_mount_capabilities",
+      "verification": "passed",
+      "reviewThreadResolved": true
+    },
+    {
+      "commentId": 4883846409,
+      "url": "https://github.com/megamen32/agent-herder/pull/277#discussion_r4883846409",
+      "topic": "Missing/corrupt authorization record fails closed",
+      "commit": "aca6f100",
+      "test": "review_cancel_registry_read_error_is_not_a_not_found_or_an_unchecked_retry",
+      "verification": "passed",
+      "reviewThreadResolved": true
+    },
+    {
+      "commentId": 4883922089,
+      "url": "https://github.com/megamen32/agent-herder/pull/277#discussion_r4883922089",
+      "topic": "Safe fixture retry predicate",
+      "commit": "06053950",
+      "test": "fixture_scope_retry_requires_no_effect_and_stable_wait_key",
+      "verification": "Pure retry table and actual two-account/restart test passed, including keyed session registration with authority_busy/effect:none",
+      "reviewThreadResolved": true
+    },
+    {
+      "commentId": 4883922110,
+      "url": "https://github.com/megamen32/agent-herder/pull/277#discussion_r4883922110",
+      "topic": "Admission retry documentation",
+      "commit": "f5b6ea68",
+      "test": "Documented original argument representation and original limits.cpu_ms",
+      "verification": "source verified",
+      "reviewThreadResolved": true
+    }
+  ],
+  "additionalCorrections": [
+    "Accepted mixed native/AI STOP survives changed policy generation and revoked fresh-launch authority (passed).",
+    "Generic workflow job aliases work with an unavailable AI adapter (real MCP RED then GREEN).",
+    "Active capacity index is part of the existing ExecutionStore and store.lock; no independent manager or scheduler (RED then GREEN).",
+    "Capture errors preserve cancellation/timeout cause and require output reconciliation (pure and runtime tests passed).",
+    "Terminal receipt recovery retries private-input cleanup (passed)."
+  ],
+  "remaining": [],
+  "resolvedFindings": 17,
+  "finalValidation": {
+    "sourceCommit": "b0dc812a4e714f7c71d4e489149f84f8a5e091e2",
+    "fullCargo": {
+      "passed": 1344,
+      "failed": 0,
+      "ignored": 40,
+      "exitCode": 0
+    },
+    "realGitExitCode": 0,
+    "realCargoExitCode": 0,
+    "allTargetClippyExitCode": 0,
+    "nativeBenchmarkExitCode": 0,
+    "log": "candidate-claim-final-gates-and-mcp.log"
+  }
+}

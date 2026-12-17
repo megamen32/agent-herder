@@ -29,6 +29,7 @@ fn input_error(
 ) -> CallToolResult {
     let diagnostic = crate::error::Diagnostic {
         code,
+        reason: None,
         field: Some(field),
         received: Some(issue),
         expected: Some(vec![expected]),
@@ -58,7 +59,6 @@ pub struct ScopedCreateApplication<C, I, G, R, D, P> {
     policy: Arc<P>,
     retain_until: String,
 }
-
 fn valid_owner_model(model: &str) -> bool {
     !model.is_empty()
         && model.len() <= 128
@@ -67,12 +67,11 @@ fn valid_owner_model(model: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
 }
-
 fn first_message_settings(
     settings: Option<crate::domain::turn_settings::TurnSettings>,
-    opencode_owner: bool,
+    model_at_create: bool,
 ) -> Option<crate::domain::turn_settings::TurnSettings> {
-    if !opencode_owner {
+    if !model_at_create {
         return settings;
     }
     settings.and_then(|mut settings| {
@@ -86,11 +85,11 @@ impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
         self
     }
     pub fn with_codex_owner(mut self, principal: String, restrict_cwd: bool) -> Self {
-        self.owner = Some((principal, restrict_cwd, "codex"));
+        self.owner = Some((principal, restrict_cwd, crate::adapters::ahap_dispatch::manifest::DEFAULT));
         self
     }
     pub fn with_opencode_owner(mut self, principal: String, restrict_cwd: bool) -> Self {
-        self.owner = Some((principal, restrict_cwd, "opencode"));
+        self.owner = Some((principal, restrict_cwd, crate::adapters::ahap_dispatch::manifest::CREATE_MODEL_OWNER));
         self
     }
     pub fn new(
@@ -169,12 +168,14 @@ where
                 instance_ref,
                 name,
                 title,
+                recover_only,
                 cwd,
                 model,
                 reasoning_effort,
                 service_tier,
             }) = &request
             {
+                let recover_only = *recover_only;
                 let invalid_target = instance_ref != &self.instance_ref
                     || self
                         .named_cwd
@@ -187,7 +188,9 @@ where
                         json!({"code":"invalid_named_target","effect":"none"}),
                     ));
                 }
-                if let Some(result) = Self::check_model(self.creator.as_ref(), model.as_deref()) {
+                if !recover_only
+                    && let Some(result) = Self::check_model(self.creator.as_ref(), model.as_deref())
+                {
                     return Some(result);
                 }
                 let Caller::Principal(principal) = identity.caller() else {
@@ -230,15 +233,17 @@ where
                         now: &now,
                         retain_until: &retain,
                     };
-                    authority.create_bound_root(
-                        &identity,
-                        &grants,
-                        creator.as_ref(),
-                        issuer.as_ref(),
-                        generations.as_ref(),
-                        &request.into_payload_request(),
-                        &options,
-                    )?;
+                    if !recover_only {
+                        authority.create_bound_root(
+                            &identity,
+                            &grants,
+                            creator.as_ref(),
+                            issuer.as_ref(),
+                            generations.as_ref(),
+                            &request.into_payload_request(),
+                            &options,
+                        )?;
+                    }
                     authority.recover_create_with_options(
                         &identity,
                         &grants,
@@ -257,6 +262,11 @@ where
                         json!({"state":"created","session_ref":session,"address":address,"launchCwd":cwd}),
                     ),
                     Ok(Ok(RecoveredCreate::DefinitelyNotSent { .. })) => {
+                        CallToolResult::structured_error(
+                            json!({"code":"create_not_sent","effect":"none"}),
+                        )
+                    }
+                    Ok(Ok(RecoveredCreate::Missing)) if recover_only => {
                         CallToolResult::structured_error(
                             json!({"code":"create_not_sent","effect":"none"}),
                         )
@@ -366,8 +376,8 @@ where
                 output_schema: _,
             } = settings.clone();
             let settings = (settings != Default::default()).then_some(settings);
-            let opencode_owner = matches!(owner, Some((_, _, "opencode")));
-            let delivery_settings = first_message_settings(settings.clone(), opencode_owner);
+            let at_create = owner.is_some_and(|(_, _, id)| crate::adapters::ahap_dispatch::manifest::caps(id).model_at_create);
+            let delivery_settings = first_message_settings(settings.clone(), at_create);
             if model
                 .as_deref()
                 .is_some_and(|s| owner.is_none() || !valid_owner_model(s))
@@ -570,6 +580,7 @@ where
                         return record(CreatePromptOutcome::CreateQueueFailed {
                             code: "clock_unavailable",
                             effect: "none",
+                            reason: None,
                         });
                     }
                     Err(_) => return Err(GateError::Unavailable),
@@ -601,6 +612,7 @@ where
                     return record(CreatePromptOutcome::CreateQueueFailed {
                         code,
                         effect: "none",
+                        reason: None,
                     });
                 }
                 let runtime = tokio::runtime::Builder::new_current_thread()
@@ -627,23 +639,21 @@ where
                     },
                     &options,
                     on_complete == Some(catalog::OnComplete::None),
-                    // A claude.ai sender keeps its explicit enrollment; any
-                    // other sender is the parent the scan will notify.
-                    sender
-                        .as_ref()
-                        .filter(|peer| !crate::application::claude_web_parent::is_claude_web(peer)),
+                    // Every sender is the parent; a claude.ai one keeps its
+                    // explicit enrollment and is not the creator the scan notifies.
+                    sender.as_ref(),
                 )) {
                     Ok(outcome) => outcome,
                     Err(error) if queued => {
-                        let (code, effect) = match error {
-                            GateError::InvalidAttachments(_) => ("invalid_attachments", "none"),
-                            GateError::SettingsUnsupported => ("turn_settings_unsupported", "none"),
-                            GateError::AttachmentsUnsupported => {
-                                ("attachments_unsupported", "none")
+                        let (code, effect, reason) = match error {
+                            GateError::InvalidAttachments(reason) => ("invalid_attachments", "none", Some(reason)),
+                            GateError::SettingsUnsupported => ("turn_settings_unsupported", "none", Some("turn_settings_unsupported")),
+                            GateError::AttachmentsUnsupported(reason) => {
+                                ("attachments_unsupported", "none", Some(reason))
                             }
-                            _ => ("create_outcome_unknown", "unknown"),
+                            _ => ("create_outcome_unknown", "unknown", None),
                         };
-                        return record(CreatePromptOutcome::CreateQueueFailed { code, effect });
+                        return record(CreatePromptOutcome::CreateQueueFailed { code, effect, reason });
                     }
                     Err(error) => return Err(error),
                 };
@@ -653,25 +663,20 @@ where
                     recovered,
                 } = &outcome
                 {
-                    let callback_sender = if *recovered {
-                        authority
-                            .read_attribution(&identity, &principal_id, &session.0)
-                            .ok()
-                            .flatten()
-                            .filter(|record| !record.callback_disabled)
-                            .and_then(|record| record.parent_session)
-                    } else if on_complete != Some(catalog::OnComplete::None) {
-                        sender.clone()
-                    } else {
-                        None
-                    };
+                    let opted_out = on_complete == Some(catalog::OnComplete::None);
+                    let stored = (*recovered && !opted_out)
+                        .then(|| authority.read_attribution(&identity, &principal_id, &session.0).ok())
+                        .flatten()
+                        .flatten();
+                    let callback_sender =
+                        super::attribution::callback_target(opted_out, *recovered, sender.clone(), stored);
                     if let Some(sender) =
                         callback_sender.filter(crate::application::claude_web_parent::is_claude_web)
                     {
                         let callback = crate::application::claude_web_parent::CloudCompletion {
                             sender,
                             turn_id: receipt.native_id.clone(),
-                            name: None,
+                            name: None, not_before_ms: crate::application::claude_web_parent::limit_handoff::reset(&request_key),
                         };
                         let _ = authority.callback_store(|mut writer| {
                             callback.enroll(&mut writer, session, &now)
@@ -712,9 +717,11 @@ where
                 Ok(Err(GateError::SettingsUnsupported)) => Some(CallToolResult::structured_error(
                     json!({"code":"turn_settings_unsupported","effect":"none"}),
                 )),
-                Ok(Err(GateError::AttachmentsUnsupported)) => Some(
-                    CallToolResult::structured_error(json!(Diagnostic::attachments_unsupported())),
-                ),
+                Ok(Err(GateError::AttachmentsUnsupported(reason))) => {
+                    Some(CallToolResult::structured_error(json!(
+                        Diagnostic::attachments_unsupported(reason)
+                    )))
+                }
                 Ok(Err(GateError::IdempotencyConflict)) => Some(CallToolResult::structured_error(
                     json!({"code":"idempotency_conflict","effect":"none","retry":"forbidden"}),
                 )),
@@ -728,12 +735,10 @@ where
         })
     }
 }
-
 #[cfg(test)]
 mod model_id_tests {
     use super::{first_message_settings, valid_owner_model};
     use crate::domain::turn_settings::TurnSettings;
-
     #[test]
     fn provider_qualified_model_ids_are_valid() {
         assert!(valid_owner_model("opencodex/gpt-5.6-sol"));
@@ -744,7 +749,6 @@ mod model_id_tests {
         assert!(!valid_owner_model("/gpt-5.6-sol"));
         assert!(!valid_owner_model("openai/gpt 5.6"));
     }
-
     #[test]
     fn opencode_model_is_a_create_option_not_a_first_message_setting() {
         let settings = TurnSettings {

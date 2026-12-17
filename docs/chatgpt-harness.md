@@ -1,11 +1,11 @@
 # ChatGPT harness
 
-The `chatgpt` harness turns ChatGPT chats into Agent Herder sessions. A
+The `chatgpt` harness turns ChatGPT chats into BezHarness sessions. A
 session is one chat in the one ChatGPT page the driver owns: the sidebar is
 the session list, a message is a chat message, and the model picker of the
 page is the model switch.
 
-The harness is available when a ChatGPT driver is configured. Agent Herder
+The harness is available when a ChatGPT driver is configured. BezHarness
 loads it through the same module seam the CDP chat capability uses:
 
 ```bash
@@ -35,18 +35,8 @@ session with the same name are the same thing.
 
 ## Scheduled messages
 
-`cadence_schedule` works for a ChatGPT chat exactly as it does for a Codex
-thread, and it keeps the same durable semantics: 15-minute wakes in the first
-hour, 30-minute wakes in the second, then the `:45` Europe/Moscow anchor
-hourly.
+Use the [workflow migration](cadence-scheduler.md) with the registered ChatGPT owner.
 
-```bash
-cadence_schedule({ sessionId: "<chat id>", requestId: "<stable id>", harness: "chatgpt" })
-```
-
-`harness` defaults to `codex`, so existing schedules are unchanged. The wake
-is delivered through the ordinary automation path of the owning harness, and
-HumanStop, the automation lever and the quota gates still apply.
 
 ## Boundaries
 
@@ -60,9 +50,27 @@ HumanStop, the automation lever and the quota gates still apply.
 - Model names come from the page. They change with the account and with the
   product, so `list_models` is the only trustworthy source.
 
+## Tab limit
+
+A ChatGPT profile holds at most 8 ChatGPT tabs. When `session_create` finds
+the profile full, the native adapter fails open instead of refusing:
+
+1. It closes its own oldest tab that is safe to lose: an empty or orphaned
+   home tab, or a conversation whose final answer Herder already read. An
+   expired lease does not protect a tab.
+2. If every remaining tab is leased or still answering, it polls for up to
+   60 seconds.
+3. Otherwise nothing was sent and the reply carries `human_request` with the
+   oldest blocking Herder tab, so the owner decides. After «Да» close
+   `oldest_tab` and call `session_create` again with a new `request_key`.
+
+Tabs the owner opened by hand are never closed. A finished conversation
+releases its cached reader lease, so it does not hold a slot after the
+session ended.
+
 ## Engineering checks
 
 ```sh
 npx tsc --noEmit --pretty false
-npx vitest run tests/chatgpt-adapter.test.ts tests/cadence-scheduler.test.ts tests/cadence-tools.test.ts
+npx vitest run tests/chatgpt-adapter.test.ts
 ```

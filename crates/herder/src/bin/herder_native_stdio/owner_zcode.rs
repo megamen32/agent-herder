@@ -274,7 +274,7 @@ pub(super) fn inventory(
     if !matches!(identity.caller(), Caller::Principal(p) if p.id == policy.principal) {
         return CallToolResult::structured_error(json!({"code":"unauthorized","effect":"none"}));
     }
-    if policy.harness != "zcode"
+    if !super::owner_enroll::profiles::profile(&policy.harness).task_index
         || policy.instance.node.0 != node
         || policy.instance.instance_id != instance
     {
@@ -329,7 +329,7 @@ pub(super) fn status(
     CallToolResult::structured(json!({
         "session_ref": session_ref,
         "id": session.native_session_id,
-        "harness": "zcode",
+        "harness": policy.harness,
         "cwd": session.cwd,
         "title": session.title,
         "status": session.status,
@@ -345,7 +345,7 @@ pub(super) struct NativeQueue {
 
 impl NativeQueue {
     pub(super) fn from_profile(profile: &OwnerProfile, instance: &InstanceRef) -> Option<Self> {
-        if profile.kind != "zcode"
+        if !super::owner_enroll::profiles::profile(&profile.kind).native_queue
             || profile.ahap_env.get("AHAP_ZCODE_TRANSPORT")?.as_str() != "official-server"
         {
             return None;
@@ -371,7 +371,7 @@ pub(super) async fn call(
     if target.session_id.trim().is_empty()
         || target.session_id.len() > 512
         || target.host_id != policy.instance.node.0
-        || policy.harness != "zcode"
+        || !super::owner_enroll::profiles::profile(&policy.harness).native_queue
     {
         return denied("owner_profile_mismatch");
     }

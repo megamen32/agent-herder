@@ -1,6 +1,6 @@
 # Supervised jobs and resource leases
 
-Agent Herder owns process supervision, resource claims and session continuation. A long operation uses the existing public **resource** and **automation** tools. The process worker is a companion executable in the same release. It renews claims without running an agent or calling a model.
+BezHarness owns process supervision, resource claims and session continuation. A long operation uses the existing public **resource** and **automation** tools. The process worker is a companion executable in the same release. It renews claims without running an agent or calling a model.
 
 ## Standard procedure for every harness
 
@@ -94,7 +94,7 @@ The session's harness location and the execution node are different concepts. A 
 
 A timer uses automation.create with rule.kind timer and a delay or absolute trigger. The native authority persists the due instant once. A session-completion rule captures exact registered dependencies and their current native turn identities; an idle projection is insufficient. These rules share the process wait's lifecycle, HumanStop fence, busy-session deferral and durable delivery path. See [canonical-waits-and-resume.md](canonical-waits-and-resume.md) for exact request examples and migration configuration.
 
-In canonical mode, resume_after and scheduled delivery are stateless compatibility facades. They create no timer loop or second writable registry. Direct resume compatibility resolves the same native authority and reads deliver.receipt before a new send. A principal-wide compatibility key reserves one exact session and payload in the existing resource authority. Reusing that key for another target conflicts, including after a lost ACK.
+In canonical mode, wait_register and scheduled delivery are stateless compatibility facades. They create no timer loop or second writable registry. Direct resume compatibility resolves the same native authority and reads deliver.receipt before a new send. A principal-wide compatibility key reserves one exact session and payload in the existing resource authority. Reusing that key for another target conflicts, including after a lost ACK.
 
 ## Remote owned execution
 

@@ -1,9 +1,7 @@
 //! Trusted Rust owner composition for one native OpenCode HTTP instance.
 //!
-//! The adapter ports remain asynchronous. The scoped application boundary is
-//! synchronous for bounded native admission, so this module creates one fresh
-//! runtime per bounded call and keeps all retry/no-replay decisions in the
-//! existing Rust application layer.
+#[path = "owner_native_opencode/inbox.rs"]
+mod inbox;
 
 use super::{
     owner_launch::open_workflow_host, owner_opencode::BoundOwner, owner_policy::OwnerPolicy,
@@ -14,7 +12,7 @@ use herder::{
         connection::{OpenCodeAuth, OpenCodeConnection},
         control::{InterruptOutcome, OpenCodeSessionControl, WAIT_WAKE_PREFIX},
         create::OpenCodeCreateControl,
-        read::{OpenCodeSessionMessages, OpenCodeSessionReader},
+        read::{OpenCodeMessage, OpenCodeSessionMessages, OpenCodeSessionReader},
     },
     application::{
         delivery_keys::DeliveryKeyRegistry,
@@ -70,6 +68,7 @@ use std::{
 
 #[derive(Clone)]
 struct NativeControl {
+    automation: bool,
     create: OpenCodeCreateControl,
     control: OpenCodeSessionControl,
 }
@@ -110,7 +109,7 @@ impl BoundedNativeHandoff for NativeControl {
     ) -> Result<Admission, herder::domain::adapter::SubmitError> {
         // Scoped delivery invokes this synchronous handoff inside its snapshot runtime.
         // The gate has already checked the durable wait or canonical key binding.
-        if key.0.starts_with(WAIT_WAKE_PREFIX) || DeliveryKeyRegistry::applies(&key.0) {
+        if key.0.starts_with(WAIT_WAKE_PREFIX) || (self.automation && key.0.starts_with(herder::domain::auto_continue::KEY)) || DeliveryKeyRegistry::applies(&key.0) {
             return thread_block_on(
                 self.control
                     .submit_automatic_continuation(plan, message, key),
@@ -198,6 +197,7 @@ impl BoundedSessionProbe for NativeControl {
             let reader = NativeReader {
                 reader: OpenCodeSessionReader::new(control.connection().clone()),
                 recovery: control,
+                index_owner: None,
             };
             reader.snapshot(&target).await
         })
@@ -302,9 +302,43 @@ impl BoundedNativeInterrupt for NativeControl {
 struct NativeReader {
     reader: OpenCodeSessionReader,
     recovery: OpenCodeSessionControl,
+    index_owner: Option<(ConnectionIdentity, Arc<OwnerPolicy>)>,
 }
 
 impl NativeReader {
+    fn observation_revision(
+        &self,
+        native_session_id: &str,
+    ) -> Option<(SessionRef, herder::search::messages::ObservationRevision)> {
+        let (identity, policy) = self.index_owner.as_ref()?;
+        let (session, _, _) = super::owner_reads::authorize_reference(
+            identity,
+            policy,
+            &policy.instance,
+            native_session_id,
+        )
+        .ok()?;
+        let revision = super::owner_reads::observation_revision(identity, policy, &session).ok()?;
+        Some((session, revision))
+    }
+
+    fn observe_messages(
+        &self,
+        stamp: Option<&(SessionRef, herder::search::messages::ObservationRevision)>,
+        messages: &[OpenCodeMessage],
+    ) {
+        let (Some((identity, policy)), Some((session, revision))) = (&self.index_owner, stamp)
+        else {
+            return;
+        };
+        let rows: Vec<_> = messages
+            .iter()
+            .filter_map(|message| serde_json::to_value(message).ok())
+            .collect();
+        let rows = herder::search::observation::message_observations(&rows);
+        super::owner_reads::observe_messages_at(identity, policy, session, &rows, false, revision);
+    }
+
     fn capability(name: &str, supported: Support) -> Capability {
         Capability {
             name: name.into(),
@@ -360,10 +394,8 @@ impl NativeSessionReader for NativeReader {
             self.recovery.reconcile_recovery_receipt(receipt).await?
         } else {
             let messages = self.messages(&receipt.target).await?;
-            messages
-                .messages
-                .iter()
-                .any(|message| message.id == receipt.native_id)
+            messages.messages.iter().any(|message| message.id == receipt.native_id)
+                || inbox::contains(&self.recovery, receipt).await?
         };
         Ok(if found {
             Observation::Confirmed {
@@ -382,7 +414,7 @@ impl NativeSessionReader for NativeReader {
         key: &RequestKey,
     ) -> Result<Option<NativeReceipt>, ReadError> {
         if !key.0.starts_with("opencode-recovery:")
-            && !key.0.starts_with(WAIT_WAKE_PREFIX)
+            && !key.0.starts_with(WAIT_WAKE_PREFIX) && !key.0.starts_with(herder::domain::auto_continue::KEY)
             && !DeliveryKeyRegistry::applies(&key.0)
         {
             return Ok(None);
@@ -409,6 +441,7 @@ impl herder::application::scoped_stop::wait_automation::NativeTurnReader for Nat
         &self,
         target: &SessionAddress,
     ) -> Result<Option<herder::application::scoped_stop::NativeTurn>, ReadError> {
+        let stamp = self.observation_revision(&target.native_session_id);
         let reader = self.reader.clone();
         let target = target.clone();
         let (session, messages) = thread_block_on(async move {
@@ -416,6 +449,7 @@ impl herder::application::scoped_stop::wait_automation::NativeTurnReader for Nat
             let messages = reader.workflow_turn_messages(&target).await?;
             Ok::<_, ReadError>((session, messages))
         })?;
+        self.observe_messages(stamp.as_ref(), &messages.messages);
         Ok(opencode_native_turn(
             &messages.messages,
             session.time.busy.is_some(),
@@ -428,6 +462,7 @@ impl herder::application::scoped_stop::wait_automation::NativeTurnReader for Nat
         target: &SessionAddress,
         turn_id: &str,
     ) -> Result<Option<herder::application::scoped_stop::NativeTurn>, ReadError> {
+        let stamp = self.observation_revision(&target.native_session_id);
         let reader = self.reader.clone();
         let target = target.clone();
         let enrolled_turn = turn_id.to_owned();
@@ -440,6 +475,7 @@ impl herder::application::scoped_stop::wait_automation::NativeTurnReader for Nat
                 .await?;
             Ok::<_, ReadError>((session, messages))
         })?;
+        self.observe_messages(stamp.as_ref(), &messages.messages);
         Ok(opencode_native_turn(
             &messages.messages,
             session.time.busy.is_some(),
@@ -522,7 +558,32 @@ fn opencode_failure(error: &serde_json::Value) -> String {
 struct MessageReader(Arc<Mutex<NativeReader>>);
 
 impl ScopedMessageReader for MessageReader {
-    fn read_message_snapshot(&mut self, target: &SessionAddress) -> Result<Option<Vec<serde_json::Value>>, ()> {
+    fn supports_native_pagination(&self) -> bool {
+        true
+    }
+    fn read_native_page(
+        &mut self,
+        target: &SessionAddress,
+        cursor: &str,
+    ) -> Result<Option<serde_json::Value>, ()> {
+        let reader = self.0.lock().map_err(|_| ())?.clone();
+        let target = target.clone();
+        let cursor = cursor.to_owned();
+        let messages = thread_block_on(async move {
+            reader
+                .reader
+                .get_session_messages_page(&target, &cursor)
+                .await
+        })
+        .map_err(|_| ())?;
+        Ok(Some(
+            json!({"messages":messages.messages,"next_cursor":messages.next}),
+        ))
+    }
+    fn read_message_snapshot(
+        &mut self,
+        target: &SessionAddress,
+    ) -> Result<Option<Vec<serde_json::Value>>, ()> {
         let reader = self.0.lock().map_err(|_| ())?.clone();
         let target = target.clone();
         let messages = thread_block_on(async move {
@@ -531,8 +592,13 @@ impl ScopedMessageReader for MessageReader {
                 return Err(ReadError("session changed during message snapshot".into()));
             }
             Ok(first)
-        }).map_err(|_| ())?;
-        messages.into_iter().map(|message| serde_json::to_value(message).map_err(|_| ())).collect::<Result<Vec<_>, _>>().map(Some)
+        })
+        .map_err(|_| ())?;
+        messages
+            .into_iter()
+            .map(|message| serde_json::to_value(message).map_err(|_| ()))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
     }
     fn read_messages(&mut self, target: &SessionAddress) -> Result<serde_json::Value, ()> {
         let reader = self.0.lock().map_err(|_| ())?.clone();
@@ -590,11 +656,12 @@ impl WorkflowCompletionReader for NativeReader {
             instance: self.reader.instance().clone(),
             native_session_id: native_session_id.into(),
         };
-        opencode_observation(
-            thread_block_on(self.reader.workflow_turn_messages(&target)),
-            turn_id,
-            last_message_id,
-        )
+        let stamp = self.observation_revision(native_session_id);
+        let messages = thread_block_on(self.reader.workflow_turn_messages(&target));
+        if let Ok(page) = &messages {
+            self.observe_messages(stamp.as_ref(), &page.messages);
+        }
+        opencode_observation(messages, turn_id, last_message_id)
     }
 }
 
@@ -843,6 +910,15 @@ impl OwnerApp {
                 return CallToolResult::structured_error(json!({"code":code,"effect":"none"}));
             }
         };
+        let callbacks = match super::owner_reads::read_store(&self.policy).and_then(|db| {
+            herder::application::completion::outbox_for_child(&db, &canonical.0)
+                .map_err(|_| "scope_unavailable")
+        }) {
+            Ok(callbacks) => callbacks,
+            Err(code) => {
+                return CallToolResult::structured_error(json!({"code":code,"effect":"none"}));
+            }
+        };
         let session = match self
             .reader
             .reader
@@ -897,6 +973,7 @@ impl OwnerApp {
             if after.time.updated != session.time.updated {
                 return CallToolResult::structured(json!({
                     "session_ref": canonical.0,
+                    "callbacks": callbacks,
                     "status": "running",
                     "complete": false,
                     "source": {"kind":"native-session-resource","bounded":true,"changedDuringRead":true}
@@ -915,6 +992,7 @@ impl OwnerApp {
             herder::application::interface_quota::snapshot(provider, model, None, None).await;
         CallToolResult::structured(json!({
             "session_ref": canonical.0,
+            "callbacks": callbacks,
             "status": status,
             "native_session_id": address.native_session_id,
             "lastActivityAt": session.time.updated as i64,
@@ -953,6 +1031,8 @@ impl OwnerApp {
         if *format == catalog::ExportFormat::Common {
             return Err("unsupported_format");
         }
+        let index_revision =
+            super::owner_reads::observation_revision(identity, &self.policy, &canonical).ok();
         let reader = OpenCodeSessionReader::new(self.interrupt.control.connection().clone());
         let (bytes, session) = reader
             .raw_transcript(&address)
@@ -978,6 +1058,9 @@ impl OwnerApp {
             session_ref: &canonical.0,
         }
         .save(&bytes, &raw, status, options)?;
+        if !options.observation_only && let Some(expected) = &index_revision {
+            super::owner_reads::observe_transcript_at(identity, &self.policy, &canonical, &bytes, true, expected);
+        }
         if options.observation_only {
             let (provider, model) = session
                 .model
@@ -1016,12 +1099,65 @@ impl ApplicationPort for OwnerApp {
             if let catalog::Request::Session(catalog::Session::Status { session_ref }) = &request {
                 return Some(self.status(identity, session_ref).await);
             }
+            if let catalog::Request::Session(catalog::Session::Messages {
+                session_ref,
+                cursor: Some(cursor),
+            }) = &request
+                && cursor == "last_assistant"
+            {
+                let (canonical, address, _) = match super::owner_reads::authorize_reference(
+                    identity,
+                    &self.policy,
+                    &self.instance,
+                    session_ref,
+                ) {
+                    Ok(value) => value,
+                    Err(code) => {
+                        return Some(rmcp::model::CallToolResult::structured_error(
+                            json!({"code":code,"effect":"none"}),
+                        ));
+                    }
+                };
+                return Some(
+                    match self.reader.reader.latest_assistant_message(&address).await {
+                        Ok(assistant) => {
+                            if !matches!(
+                                super::owner_reads::authorize_reference(identity, &self.policy, &self.instance, session_ref),
+                                Ok((ref current, ref target, _)) if current == &canonical && target == &address
+                            ) {
+                                return Some(rmcp::model::CallToolResult::structured_error(
+                                    json!({"code":"scope_unavailable","effect":"none"}),
+                                ));
+                            }
+                            let messages: Vec<_> = assistant.into_iter().map(|message| json!({
+                            "id":message.message_id,"role":"assistant","text":message.text,
+                            "time":message.time,"partial":message.partial,"truncated":message.truncated
+                        })).collect();
+                            rmcp::model::CallToolResult::structured(json!({
+                                "session_ref":canonical.0,
+                                "page":{"messages":messages,"next_cursor":null,"complete":true}
+                            }))
+                        }
+                        Err(_) => rmcp::model::CallToolResult::structured_error(
+                            json!({"code":"source_unavailable","effect":"none"}),
+                        ),
+                    },
+                );
+            }
             let mut request = request.into_owner_read();
+            if let Some(result) =
+                super::owner_reads::indexed_call(identity, &request, &self.policy, &self.instance)
+            {
+                return Some(result);
+            }
             if let catalog::Request::Session(catalog::Session::Messages { session_ref, .. }) =
                 &mut request
             {
                 match super::owner_reads::authorize_reference(
-                    identity, &self.policy, &self.instance, session_ref,
+                    identity,
+                    &self.policy,
+                    &self.instance,
+                    session_ref,
                 ) {
                     Ok((canonical, _, _)) => *session_ref = canonical.0,
                     Err(code) => {
@@ -1143,7 +1279,9 @@ impl ApplicationPort for OwnerApp {
                             .get_session(&address, "herder-search-metadata")
                             .await
                     })?;
-                    Ok(json!({"id":session.address.native_session_id,"title":session.title,"cwd":session.directory}))
+                    Ok(
+                        json!({"id":session.address.native_session_id,"title":session.title,"cwd":session.directory}),
+                    )
                 },
             ) {
                 return Some(result);
@@ -1287,12 +1425,9 @@ pub async fn build(
     let connection = OpenCodeConnection::open(instance.clone(), &profile, auth).await?;
     let automatic_continuation = connection.api().has_synthetic_queue;
     let control = Arc::new(NativeControl {
-        create: OpenCodeCreateControl::new(connection.clone()),
+        automation: false,
+        create: OpenCodeCreateControl::new(connection.clone()).with_profile_directory(profile.runtime_cwd.clone()),
         control: OpenCodeSessionControl::new(connection.clone()),
-    });
-    let reader = Arc::new(NativeReader {
-        reader: OpenCodeSessionReader::new(connection),
-        recovery: control.control.clone(),
     });
     let principal = PrincipalId(opened.owner.principal);
     let identity = ConnectionIdentity::new(
@@ -1318,29 +1453,36 @@ pub async fn build(
         db: opened.database,
         gate: opened.gate,
     });
+    let reader = Arc::new(NativeReader {
+        reader: OpenCodeSessionReader::new(connection),
+        recovery: control.control.clone(),
+        index_owner: Some((identity.clone(), policy.clone())),
+    });
     let authority = Arc::new(
         opened
             .authority
             .with_caller_session(opened.owner.caller_session.clone()),
     );
     let config = ProcessRuntimeConfig::from_environment()?;
-    let mut deliver = ScopedDeliverApplication::new(
-        authority.clone(),
-        instance.clone(),
-        grants.clone(),
-        reader.clone(),
-        control.clone(),
-        "9999-12-31T23:59:59Z".into(),
-    )
-    .map_err(|_| "invalid OpenCode delivery policy")?
-    .with_delivery_mode(SendMode::Queue)
-    .map_err(|_| "invalid OpenCode delivery mode")?
-    .with_policy(policy.clone())
-    .with_automatic_continuation(automatic_continuation && config.is_some());
-    if let Some(config) = config {
-        deliver = deliver.with_delivery_keys(Arc::new(DeliveryKeyRegistry::new(config.resources)?));
-    }
-    let deliver = Arc::new(deliver);
+    let native_exec = super::owner_exec::open(
+        (opened.owner.native_exec.clone(), opened.owner_host_exec.then_some(opened.owner.cwd.as_path())),
+        config.as_ref(),
+        &policy,
+        &authority,
+        &identity,
+    )?;
+    let keys = config.map(|c| DeliveryKeyRegistry::new(c.resources)).transpose()?.map(Arc::new);
+    let delivery = |port| -> Result<_, &'static str> {
+        let app = ScopedDeliverApplication::new(authority.clone(), instance.clone(), grants.clone(),
+            reader.clone(), port, "9999-12-31T23:59:59Z".into())
+            .map_err(|_| "invalid OpenCode delivery policy")?
+            .with_delivery_mode(SendMode::Queue).map_err(|_| "invalid OpenCode delivery mode")?
+            .with_policy(policy.clone())
+            .with_automatic_continuation(automatic_continuation && keys.is_some());
+        Ok(Arc::new(match &keys { Some(k) => app.with_delivery_keys(k.clone()), None => app }))
+    };
+    let deliver = delivery(control.clone())?;
+    let automatic = delivery(Arc::new(NativeControl { automation: true, ..(*control).clone() }))?;
     let create = Arc::new(
         ScopedCreateApplication::new(
             authority.clone(),
@@ -1378,12 +1520,12 @@ pub async fn build(
         WaitAutomationApplication::new(
             source.clone(),
             registry,
-            deliver.clone(),
+            automatic,
             catalog::DeliveryMode::Queue,
             reconciler.clone(),
             policy.clone(),
         )
-        .with_workflow_jobs(Some(workflow_jobs.clone()))
+        .with_workflow_jobs(Some(workflow_jobs.clone())).with_owner_watchdog(Arc::new(control.control.clone()))
         .with_automatic_continuation(automatic_continuation)
         .with_recovery_handoff(handoff, control.clone()),
     );
@@ -1413,6 +1555,7 @@ pub async fn build(
         reader.clone(),
         &instance.instance_id,
         &opened.owner.cwd,
+        native_exec,
     )?;
     workflows.start_tick();
     let app = Arc::new(OwnerApp {
@@ -1441,8 +1584,10 @@ pub async fn build(
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
     Ok(BoundOwner {
+        canonical_chat_owner: false,
         callback_mode: Some(catalog::DeliveryMode::Queue),
         callback_control: None,
+        callback_events: Some(control.control.connection().clone()),
         adapter_available: true,
         workflow_engine: true,
         legacy_workflow_owner: false,
@@ -1460,7 +1605,6 @@ pub async fn build(
         startup_reason: None,
     })
 }
-
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
     let registry = Arc::new(DependencyRegistry::new());
     let fallback = opened.clone();

@@ -1,113 +1,554 @@
 import * as React from "react";
 import "./logs-console.css";
 
-type LogsResponse = {
-  at: string;
-  unit: string;
-  lines: string[];
-  truncated: boolean;
-  since?: string;
-  error?: string;
+// Pure model of the logs console: turns raw journal rows into readable events,
+// infers levels (herder-http writes everything to stderr, so the journal marks
+// nearly all of it INFO), extracts components, fields and session references,
+// and filters/summarises them. No I/O here.
+
+export type LogLevel = "error" | "warn" | "info" | "debug";
+
+export const LOG_LEVELS: readonly LogLevel[] = ["error", "warn", "info", "debug"];
+
+export type LogRow = {
+  time: string;
+  last_time: string;
+  level: LogLevel;
+  priority: number;
+  pid: number | null;
+  target: string;
+  unit?: string;
+  message: string;
+  count: number;
+  cursor?: string;
 };
+
+export type LogField = readonly [key: string, value: string];
+
+export type LogEvent = {
+  id: string;
+  time: string;
+  lastTime: string;
+  level: LogLevel;
+  component: string;
+  text: string;
+  fields: LogField[];
+  sessions: string[];
+  template: string;
+  count: number;
+  raw: string;
+  pid: number | null;
+};
+
+export type ParsedMessage = { component: string; text: string; fields: LogField[] };
+
+const TEXT_KEYS = ["msg", "message", "event", "method", "reason", "error"];
+const LEVEL_KEYS = ["level", "severity", "lvl"];
+const COMPONENT_KEYS = ["component", "target", "module", "logger"];
+const SESSION_KEY = /(^|_)(session|thread|turn|owner|instance|child|parent|harness)(_id|_ref)?$/i;
+const SESSION_TEXT = /\b(?:session[:_][0-9a-zA-Z]{6,}|ses_[0-9A-Za-z]{6,}|chatgpt-[a-z0-9]+(?:-[a-z0-9]+)*)\b/g;
+const KEY_VALUE = /(^|\s)([A-Za-z_][\w.-]*)=("(?:[^"\\]|\\.)*"|\S+)/g;
+
+function fieldValue(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value === null || value === undefined) return "";
+  return typeof value === "object" ? JSON.stringify(value) : String(value);
+}
+
+function jsonObject(text: string): Record<string, unknown> | null {
+  if (!text.startsWith("{")) return null;
+  try {
+    const value: unknown = JSON.parse(text);
+    return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeComponent(prefix: string): string {
+  const trimmed = prefix.trim().replace(/^(?:herder-http|herder)[\s:]+(?=\S)/, "").replace(/^herder-http$/, "herder");
+  return trimmed.replace(/^herder_/, "").replace(/_/g, " ").toLowerCase();
+}
+
+function fromJson(object: Record<string, unknown>, prefix: string): ParsedMessage {
+  const key = COMPONENT_KEYS.find((name) => typeof object[name] === "string" && object[name]);
+  const component = normalizeComponent(prefix || (key ? String(object[key]) : ""));
+  const textParts = TEXT_KEYS.map((name) => fieldValue(object[name])).filter(Boolean);
+  const fields = Object.entries(object)
+    .filter(([name]) => prefix || name !== key)
+    .map(([name, value]) => [name, fieldValue(value)] as const);
+  return { component, text: textParts.join(" · "), fields };
+}
+
+export function parseKeyValues(text: string): { text: string; fields: LogField[] } {
+  const fields: LogField[] = [];
+  const rest = text.replace(KEY_VALUE, (_match, lead: string, key: string, value: string) => {
+    fields.push([key, value.startsWith('"') ? value.slice(1, -1).replace(/\\(.)/g, "$1") : value]);
+    return lead;
+  });
+  return { text: rest.replace(/\s{2,}/g, " ").trim(), fields };
+}
+
+const OUTCOME = /\s+((?:could not be|was not|not)\s+\w+|failed|failure|refused|unconfirmed|unavailable|denied|rejected|skipped|started|stopped|finished|done)$/i;
+
+/** "wait rule reconciliation failed" → component "wait rule reconciliation", outcome "failed". */
+export function splitOutcome(label: string): { component: string; outcome: string } {
+  const match = OUTCOME.exec(label);
+  return match && match.index > 0 ? { component: label.slice(0, match.index), outcome: match[1] } : { component: label, outcome: "" };
+}
+
+/** Splits `component: text key=value`, `prefix {json}` and bare JSON lines. */
+export function parseMessage(message: string): ParsedMessage {
+  const trimmed = message.trim();
+  const whole = jsonObject(trimmed);
+  if (whole) return fromJson(whole, "");
+  const prefixed = /^([A-Za-z][\w .-]{0,48}?)\s+(\{[\s\S]*\})$/.exec(trimmed);
+  const prefixedJson = prefixed ? jsonObject(prefixed[2]) : null;
+  if (prefixed && prefixedJson) return fromJson(prefixedJson, prefixed[1]);
+  const labelled = /^([A-Za-z][\w .-]{0,48}?):\s+([\s\S]*)$/.exec(trimmed);
+  if (labelled && /^(herder|herder-http)$/i.test(labelled[1])) return parseMessage(labelled[2]);
+  if (labelled && !/^(warning|error|warn)$/i.test(labelled[1])) {
+    const { component, outcome } = splitOutcome(labelled[1]);
+    const rest = parseKeyValues(labelled[2]);
+    return { component: normalizeComponent(component), text: [outcome, rest.text].filter(Boolean).join(": "), fields: rest.fields };
+  }
+  return { component: "", ...parseKeyValues(trimmed) };
+}
+
+function levelFromName(value: string): LogLevel | null {
+  const name = value.toLowerCase();
+  if (/^(err|error|fatal|panic|crit|critical|alert|emerg)/.test(name)) return "error";
+  if (/^warn/.test(name)) return "warn";
+  if (/^(debug|trace)/.test(name)) return "debug";
+  if (/^(info|notice)/.test(name)) return "info";
+  return null;
+}
+
+/**
+ * Journal priority wins when the process set one; for the default INFO
+ * (priority 6) the level comes from the message itself.
+ */
+export function inferLevel(row: Pick<LogRow, "level" | "priority">, parsed: ParsedMessage, message: string): LogLevel {
+  const declared = parsed.fields.find(([key]) => LEVEL_KEYS.includes(key.toLowerCase()));
+  const named = declared ? levelFromName(declared[1]) : null;
+  if (named) return named;
+  if (row.priority !== 6) return row.level;
+  const status = Number(parsed.fields.find(([key]) => key === "status")?.[1]);
+  if (status >= 500) return "error";
+  if (status >= 400) return "warn";
+  const head = message.trimStart().slice(0, 400);
+  if (/\b(panic(ked)?|fatal)\b/i.test(head)) return "error";
+  if (/^warn(ing)?\b/i.test(head)) return "warn";
+  const prose = `${parsed.component} ${parsed.text} ${parsed.fields.filter(([key]) => /reason|error|code|result/i.test(key)).map(([, value]) => value).join(" ")}`;
+  if (/(fail|error|refused|could not|cannot|unconfirmed|denied|rejected|timed? ?out)/i.test(prose)) return "warn";
+  return "info";
+}
+
+export function sessionRefs(parsed: ParsedMessage, message: string): string[] {
+  const fromFields = parsed.fields
+    .filter(([key, value]) => SESSION_KEY.test(key) && value && value.length <= 80 && !/\s/.test(value))
+    .map(([, value]) => value);
+  const fromText = message.match(SESSION_TEXT) ?? [];
+  return [...new Set([...fromFields, ...fromText])];
+}
+
+/** Message shape without numbers and ids: groups the same event across rows. */
+export function messageTemplate(parsed: ParsedMessage): string {
+  const text = parsed.text.replace(/[0-9a-f]{8,}/gi, "#").replace(/\d+/g, "#");
+  const keys = parsed.fields
+    .filter(([key]) => !/^(time|ts|timestamp|request_id|elapsed_ms|started_at_ms|request)$/i.test(key))
+    .map(([key, value]) => (TEXT_KEYS.includes(key) || key === "status" ? `${key}=${value}` : key));
+  return [parsed.component, text, ...keys].join("|");
+}
+
+export function toEvent(row: LogRow, index: number): LogEvent {
+  const parsed = parseMessage(row.message);
+  const component = parsed.component || normalizeComponent(row.target === row.unit ? "" : row.target) || "herder";
+  return {
+    id: row.cursor ?? `${row.time}#${index}#${row.message.length}`,
+    time: row.time,
+    lastTime: row.last_time || row.time,
+    level: inferLevel(row, parsed, row.message),
+    component,
+    text: parsed.text,
+    fields: parsed.fields,
+    sessions: sessionRefs(parsed, row.message),
+    template: messageTemplate({ ...parsed, component }),
+    count: Math.max(1, row.count || 1),
+    raw: row.message,
+    pid: row.pid,
+  };
+}
+
+/** Legacy servers return only flat text lines. */
+export function lineToRow(line: string): LogRow {
+  const match = /^(\S+T\S+)\s+(ERROR|WARN|INFO|DEBUG)\s+\S+\s+(.*)$/.exec(line);
+  const level = (match?.[2].toLowerCase() ?? "info") as LogLevel;
+  return { time: match?.[1] ?? "", last_time: "", level, priority: level === "info" ? 6 : 0, pid: null, target: "", message: match?.[3] ?? line, count: 1 };
+}
+
+export function responseRows(data: { rows?: LogRow[]; lines?: string[] }): LogRow[] {
+  if (Array.isArray(data.rows)) return data.rows;
+  return Array.isArray(data.lines) ? data.lines.map(lineToRow) : [];
+}
+
+/** Appends newly polled events, folding a repeat of the last one, and keeps at most `cap`. */
+export function mergeEvents(previous: LogEvent[], incoming: LogEvent[], cap: number): LogEvent[] {
+  if (incoming.length === 0) return previous;
+  const last = previous[previous.length - 1];
+  const [first, ...rest] = incoming;
+  const merged = last && last.raw === first.raw && last.level === first.level && last.component === first.component
+    ? [...previous.slice(0, -1), { ...last, count: last.count + first.count, lastTime: first.lastTime, id: first.id }, ...rest]
+    : [...previous, ...incoming];
+  return merged.length > cap ? merged.slice(merged.length - cap) : merged;
+}
+
+export type LogFilter = {
+  levels: ReadonlySet<LogLevel>;
+  component: string;
+  session: string;
+  template: string;
+  text: string;
+  muted: ReadonlySet<string>;
+};
+
+export function matchesFilter(event: LogEvent, filter: LogFilter, ignore: keyof LogFilter | "" = ""): boolean {
+  const needle = filter.text.trim().toLowerCase();
+  return (ignore === "levels" || filter.levels.has(event.level))
+    && (ignore === "component" || !filter.component || event.component === filter.component)
+    && (ignore === "session" || !filter.session || event.sessions.includes(filter.session))
+    && (!filter.template || event.template === filter.template)
+    && (filter.template !== "" || !filter.muted.has(event.template))
+    && (!needle || `${event.component}\n${event.raw}`.toLowerCase().includes(needle));
+}
+
+export function filterEvents(events: readonly LogEvent[], filter: LogFilter): LogEvent[] {
+  return events.filter((event) => matchesFilter(event, filter));
+}
+
+export type Facet = { value: string; count: number };
+
+function countBy(values: Iterable<[string, number]>): Facet[] {
+  const counts = new Map<string, number>();
+  for (const [value, count] of values) counts.set(value, (counts.get(value) ?? 0) + count);
+  return [...counts].map(([value, count]) => ({ value, count })).sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+}
+
+/** Counts per facet, each computed with every other filter applied. */
+export function logFacets(events: readonly LogEvent[], filter: LogFilter) {
+  const pick = (ignore: keyof LogFilter) => events.filter((event) => matchesFilter(event, filter, ignore));
+  return {
+    levels: Object.fromEntries(LOG_LEVELS.map((level) => [level, pick("levels").filter((e) => e.level === level).reduce((n, e) => n + e.count, 0)])) as Record<LogLevel, number>,
+    components: countBy(pick("component").map((e) => [e.component, e.count])),
+    sessions: countBy(pick("session").flatMap((e) => e.sessions.map((s) => [s, e.count] as [string, number]))),
+  };
+}
+
+export type LogPattern = { template: string; component: string; sample: string; level: LogLevel; count: number; lastTime: string; muted: boolean };
+
+const SEVERITY: Record<LogLevel, number> = { error: 3, warn: 2, info: 1, debug: 0 };
+
+/** Repeating messages grouped by shape, noisiest first. */
+export function summarizePatterns(events: readonly LogEvent[], muted: ReadonlySet<string>): LogPattern[] {
+  const groups = new Map<string, LogPattern>();
+  for (const event of events) {
+    const known = groups.get(event.template);
+    groups.set(event.template, known
+      ? { ...known, count: known.count + event.count, lastTime: event.lastTime, level: SEVERITY[event.level] > SEVERITY[known.level] ? event.level : known.level }
+      : { template: event.template, component: event.component, sample: event.text || event.raw, level: event.level, count: event.count, lastTime: event.lastTime, muted: muted.has(event.template) });
+  }
+  return [...groups.values()].sort((a, b) => b.count - a.count);
+}
+
+const HIDDEN_CHIP_KEYS = new Set([...TEXT_KEYS, ...LEVEL_KEYS, ...COMPONENT_KEYS, "time", "ts", "timestamp", "request_id", "started_at_ms"]);
+
+/** Fields worth showing inline; the rest stay in the expanded record. */
+export function chipFields(event: Pick<LogEvent, "fields">, max = 8): LogField[] {
+  return event.fields
+    .filter(([key]) => !HIDDEN_CHIP_KEYS.has(key))
+    .slice(0, max)
+    .map(([key, value]) => [key, value.length > 48 ? `${value.slice(0, 47)}…` : value] as const);
+}
+
+export function tailWindow<T>(items: readonly T[], limit: number): { visible: T[]; hidden: number } {
+  const start = Math.max(0, items.length - limit);
+  return { visible: items.slice(start), hidden: start };
+}
+
+/** Local wall-clock time; unparsable values keep their own HH:MM:SS. */
+export function formatLogTime(time: string, timeZone?: string): string {
+  const date = new Date(time);
+  if (!time || Number.isNaN(date.getTime())) return time.match(/(?:^|[T\s])(\d{2}:\d{2}:\d{2})/)?.[1] ?? (time || "—");
+  return date.toLocaleTimeString("ru-RU", { hour12: false, timeZone });
+}
+
+export function levelClass(level: string): string {
+  return (LOG_LEVELS as readonly string[]).includes(level) ? `log-level log-level-${level}` : "log-level";
+}
+
+export const LEVEL_LABELS: Record<LogLevel, string> = { error: "Ошибки", warn: "Предупреждения", info: "Инфо", debug: "Отладка" };
+
+// ---- view ----
+
+type LogsResponse = { at: string; truncated: boolean; cursor?: string | null; error?: string; rows?: LogRow[]; lines?: string[] };
+
+// If journald rejects the saved cursor, replace the window instead of polling
+// the same unusable cursor forever. Other HTTP and transport errors still surface.
+export async function readLogWindow(
+  request: (params: URLSearchParams) => Promise<Response>,
+  lines: number,
+  since: string,
+  after: string | null,
+  current: () => boolean = () => true,
+): Promise<{ data: LogsResponse; incremental: boolean }> {
+  const read = async (cursor: string | null) => {
+    const params = new URLSearchParams({ lines: String(lines), level: "debug" });
+    if (cursor) params.set("after", cursor);
+    else if (since) params.set("since", since);
+    const response = await request(params);
+    const data = (await response.json().catch(() => undefined)) as LogsResponse | undefined;
+    return { response, data };
+  };
+  let result = await read(after);
+  if (after && result.response.status === 503 && result.data?.error === "journal_unavailable" && current()) {
+    after = null;
+    result = await read(null);
+  }
+  const { response, data } = result;
+  if (!response.ok || !data) throw new Error(data?.error ?? `HTTP ${response.status}`);
+  if (data.error) throw new Error(data.error);
+  return { data, incremental: Boolean(after) && typeof data.cursor === "string" };
+}
 
 const SINCE_OPTIONS = [
   { value: "5 min ago", label: "5 минут" },
   { value: "15 min ago", label: "15 минут" },
   { value: "60 min ago", label: "час" },
+  { value: "6 hours ago", label: "6 часов" },
   { value: "", label: "вся лента" },
 ];
+const LINE_OPTIONS = [500, 1000, 2000];
+const KEEP_EVENTS = 10_000;
+const PAGE = 300;
+const POLL_MS = 4000;
+const MUTED_KEY = "herder.logs.muted";
 
-const LINE_OPTIONS = [200, 400, 1000, 2000];
-
-function lineClass(line: string): string {
-  const lower = line.toLowerCase();
-  if (lower.includes("429")) return "log-line log-line-429";
-  if (/fatal|unhandled|typeerror|referenceerror|\berror\b/.test(lower)) return "log-line log-line-error";
-  if (lower.includes("paused") || lower.includes("пауз")) return "log-line log-line-pause";
-  return "log-line";
+function readMuted(): Set<string> {
+  try {
+    const value: unknown = JSON.parse(window.localStorage.getItem(MUTED_KEY) ?? "[]");
+    return new Set(Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []);
+  } catch {
+    return new Set();
+  }
 }
 
+function toggle<T>(set: ReadonlySet<T>, value: T): Set<T> {
+  const next = new Set(set);
+  if (next.has(value)) next.delete(value); else next.add(value);
+  return next;
+}
+
+const LogEventRow = React.memo(function LogEventRow({ event, onSession, onMute, onPattern }: {
+  event: LogEvent; onSession: (session: string) => void; onMute: (template: string) => void; onPattern: (template: string) => void;
+}) {
+  return (
+    <details className={`log-row log-row-${event.level}`}>
+      <summary>
+        <time dateTime={event.time} title={event.time}>{formatLogTime(event.time)}</time>
+        <span className={levelClass(event.level)}>{event.level}</span>
+        <span className="log-component" title={event.component}>{event.component}</span>
+        <span className="log-message">
+          {event.text && <span className="log-text">{event.text}</span>}
+          {chipFields(event).map(([key, value]) => (
+            <span className="log-field" key={key}><span className="log-field-key">{key}</span>={value}</span>
+          ))}
+        </span>
+        <span className="log-count">{event.count > 1 ? `×${event.count}` : ""}</span>
+      </summary>
+      <div className="log-detail">
+        <pre className="log-raw">{event.raw}</pre>
+        {event.fields.length > 0 && (
+          <dl className="log-fields">{event.fields.map(([key, value]) => <React.Fragment key={key}><dt>{key}</dt><dd>{value}</dd></React.Fragment>)}</dl>
+        )}
+        <div className="log-detail-actions">
+          {event.sessions.map((session) => <button key={session} className="quiet-button" onClick={() => onSession(session)}>Только {session}</button>)}
+          <button className="quiet-button" onClick={() => onPattern(event.template)}>Только такие</button>
+          <button className="quiet-button" onClick={() => onMute(event.template)}>Скрыть такие</button>
+          <span className="log-detail-meta">{event.count > 1 && `${formatLogTime(event.time)}–${formatLogTime(event.lastTime)} · `}{event.pid != null && `PID ${event.pid}`}</span>
+        </div>
+      </div>
+    </details>
+  );
+});
+
 export function LogsConsole(): React.ReactElement {
-  const [lines, setLines] = React.useState<string[]>([]);
+  const [events, setEvents] = React.useState<LogEvent[]>([]);
   const [at, setAt] = React.useState("");
   const [error, setError] = React.useState("");
   const [loading, setLoading] = React.useState(false);
   const [paused, setPaused] = React.useState(false);
-  const [filter, setFilter] = React.useState("");
-  const [lineCount, setLineCount] = React.useState(400);
+  const [lineCount, setLineCount] = React.useState(1000);
   const [since, setSince] = React.useState("15 min ago");
+  const [view, setView] = React.useState<"feed" | "summary">("feed");
+  const [limit, setLimit] = React.useState(PAGE);
+  const [filter, setFilter] = React.useState<LogFilter>(() => ({ levels: new Set<LogLevel>(["error", "warn", "info"]), component: "", session: "", template: "", text: "", muted: readMuted() }));
+  const cursorRef = React.useRef<string | null>(null);
   const bodyRef = React.useRef<HTMLDivElement | null>(null);
   const stickRef = React.useRef(true);
+  const busyRef = React.useRef(false);
+  // Bumped on every reset: answers to older requests are dropped.
+  const generationRef = React.useRef(0);
 
-  const refresh = React.useCallback(async () => {
+  const fetchLogs = React.useCallback(async (reset: boolean) => {
+    if (busyRef.current && !reset) return;
+    const generation = reset ? ++generationRef.current : generationRef.current;
+    const current = () => generation === generationRef.current;
+    busyRef.current = true;
     setLoading(true);
     try {
-      const params = new URLSearchParams();
-      params.set("lines", String(lineCount));
-      if (since) params.set("since", since);
-      const res = await fetch(`/api/logs?${params.toString()}`, { cache: "no-store", signal: AbortSignal.timeout(10_000) });
-      const data = (await res.json().catch(() => undefined)) as LogsResponse | undefined;
-      if (!res.ok || !data) throw new Error(`HTTP ${res.status}`);
-      if (data.error) throw new Error(data.error);
-      setLines(data.lines);
+      const { data, incremental } = await readLogWindow(
+        (params) => fetch(`/api/logs?${params.toString()}`, { cache: "no-store", signal: AbortSignal.timeout(10_000) }),
+        lineCount, since, reset ? null : cursorRef.current, current,
+      );
+      if (!current()) return;
+      const incoming = responseRows(data).map(toEvent);
+      setEvents((previous) => (incremental ? mergeEvents(previous, incoming, KEEP_EVENTS) : incoming.slice(-KEEP_EVENTS)));
+      cursorRef.current = typeof data.cursor === "string" ? data.cursor : null;
       setAt(data.at);
       setError("");
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Логи недоступны.");
+      if (current()) setError(cause instanceof Error ? `Логи недоступны: ${cause.message}` : "Логи недоступны.");
     } finally {
-      setLoading(false);
+      if (current()) {
+        busyRef.current = false;
+        setLoading(false);
+      }
     }
   }, [lineCount, since]);
 
   React.useEffect(() => {
-    if (paused) return;
-    void refresh();
-    const id = window.setInterval(() => void refresh(), 4000);
-    return () => window.clearInterval(id);
-  }, [refresh, paused]);
+    cursorRef.current = null;
+    void fetchLogs(true);
+  }, [fetchLogs]);
 
   React.useEffect(() => {
-    if (stickRef.current && bodyRef.current) {
-      bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
-    }
-  }, [lines]);
+    if (paused) return;
+    const id = window.setInterval(() => { if (!document.hidden) void fetchLogs(false); }, POLL_MS);
+    return () => window.clearInterval(id);
+  }, [fetchLogs, paused]);
 
+  React.useEffect(() => {
+    try { window.localStorage.setItem(MUTED_KEY, JSON.stringify([...filter.muted])); } catch { /* storage is optional */ }
+  }, [filter.muted]);
+
+  const filtered = React.useMemo(() => filterEvents(events, filter), [events, filter]);
+  const facets = React.useMemo(() => logFacets(events, filter), [events, filter]);
+  const patterns = React.useMemo(() => (view === "summary" ? summarizePatterns(events.filter((e) => matchesFilter(e, { ...filter, template: "", muted: new Set() })), filter.muted) : []), [events, filter, view]);
+  const { visible, hidden } = tailWindow(filtered, limit);
+  const mutedCount = React.useMemo(() => events.filter((e) => filter.muted.has(e.template)).length, [events, filter.muted]);
+
+  React.useEffect(() => {
+    if (view === "feed" && stickRef.current && bodyRef.current) bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
+  }, [visible, view]);
+
+  const update = (patch: Partial<LogFilter>) => { setFilter((current) => ({ ...current, ...patch })); setLimit(PAGE); };
+  const onSession = React.useCallback((session: string) => update({ session }), []);
+  const onPattern = React.useCallback((template: string) => { update({ template }); setView("feed"); }, []);
+  const onMute = React.useCallback((template: string) => setFilter((current) => ({ ...current, muted: toggle(current.muted, template) })), []);
   const onScroll = () => {
     const el = bodyRef.current;
-    if (!el) return;
-    stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+    if (el) stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
   };
 
-  const filtered = React.useMemo(() => {
-    const needle = filter.trim().toLowerCase();
-    if (!needle) return lines;
-    return lines.filter((l) => l.toLowerCase().includes(needle));
-  }, [lines, filter]);
-
   return (
-    <section className="logs-console" aria-label="Логи Agent Herder">
+    <section className="logs-console" aria-label="Логи herder">
       <header className="logs-console-header">
         <div>
           <h1>Логи</h1>
-          <p>Журнал службы agent-herder. Обновление раз в 4 секунды.</p>
+          <p>Журнал службы agent-herder, дозагрузка раз в 4 секунды. Уровень определяется по тексту: служба пишет всё как INFO.</p>
         </div>
         <div className="logs-console-controls">
-          <label>Объём<select value={lineCount} onChange={(e) => setLineCount(Number(e.target.value))}>{LINE_OPTIONS.map((n) => <option key={n} value={n}>{n}</option>)}</select></label>
           <label>Период<select value={since} onChange={(e) => setSince(e.target.value)}>{SINCE_OPTIONS.map((o) => <option key={o.label} value={o.value}>{o.label}</option>)}</select></label>
-          <label>Поиск по строке<input type="text" placeholder="например: 429, chatgpt, paused" value={filter} onChange={(e) => setFilter(e.target.value)} /></label>
+          <label>Первая загрузка<select value={lineCount} onChange={(e) => setLineCount(Number(e.target.value))}>{LINE_OPTIONS.map((n) => <option key={n} value={n}>{n} строк</option>)}</select></label>
+          <label>Компонент<select value={filter.component} onChange={(e) => update({ component: e.target.value })}>
+            <option value="">все</option>
+            {facets.components.map((f) => <option key={f.value} value={f.value}>{f.value} ({f.count})</option>)}
+          </select></label>
+          <label>Сессия / владелец<select value={filter.session} onChange={(e) => update({ session: e.target.value })}>
+            <option value="">все</option>
+            {facets.sessions.slice(0, 200).map((f) => <option key={f.value} value={f.value}>{f.value} ({f.count})</option>)}
+          </select></label>
+          <label>Поиск<input type="search" placeholder="429, chatgpt, failed…" value={filter.text} onChange={(e) => update({ text: e.target.value })} /></label>
           <button className="quiet-button" aria-pressed={paused} onClick={() => setPaused((p) => !p)}>{paused ? "Продолжить" : "Пауза"}</button>
-          <button className="quiet-button" disabled={loading} onClick={() => void refresh()}>{loading ? "…" : "Обновить"}</button>
+          <button className="quiet-button" disabled={loading} onClick={() => void fetchLogs(false)}>{loading ? "…" : "Обновить"}</button>
         </div>
       </header>
-      {error && <div className="logs-console-error" role="alert">{error}</div>}
-      <div className="logs-console-body" ref={bodyRef} role="log" tabIndex={0} onScroll={onScroll}>
-        {filtered.map((line, i) => <div key={i} className={lineClass(line)}>{line || "\u00a0"}</div>)}
+      <div className="logs-console-bar">
+        <div className="log-level-chips" role="group" aria-label="Уровни">
+          {LOG_LEVELS.map((level) => (
+            <button key={level} className={`log-chip ${levelClass(level)}`} aria-pressed={filter.levels.has(level)} onClick={() => update({ levels: toggle(filter.levels, level) })}>
+              {LEVEL_LABELS[level]} <b>{facets.levels[level]}</b>
+            </button>
+          ))}
+        </div>
+        <div className="log-view-tabs" role="tablist">
+          <button role="tab" aria-selected={view === "feed"} onClick={() => setView("feed")}>Лента</button>
+          <button role="tab" aria-selected={view === "summary"} onClick={() => setView("summary")}>Сводка повторов</button>
+        </div>
+        {(filter.component || filter.session || filter.template) && (
+          <button className="quiet-button" onClick={() => update({ component: "", session: "", template: "" })}>Сбросить фильтры ✕</button>
+        )}
+        {mutedCount > 0 && <button className="quiet-button" onClick={() => setFilter((c) => ({ ...c, muted: new Set() }))}>Скрыто шумом: {mutedCount} · показать</button>}
       </div>
+      {error && <div className="logs-console-error" role="alert">{error}</div>}
+      {view === "feed" ? (
+        <div className="logs-console-body" ref={bodyRef} role="log" tabIndex={0} onScroll={onScroll}>
+          {hidden > 0 && <button className="quiet-button log-more" onClick={() => setLimit((n) => n + PAGE * 2)}>Показать ещё {Math.min(hidden, PAGE * 2)} ранних (скрыто {hidden})</button>}
+          {visible.length === 0 && !loading && <div className="log-empty">Нет записей под эти фильтры.</div>}
+          {visible.map((event) => <LogEventRow key={event.id} event={event} onSession={onSession} onMute={onMute} onPattern={onPattern} />)}
+        </div>
+      ) : (
+        <div className="logs-console-body logs-summary">
+          <table>
+            <thead><tr><th>Раз</th><th>Уровень</th><th>Компонент</th><th>Пример</th><th>Последний</th><th /></tr></thead>
+            <tbody>
+              {patterns.slice(0, 200).map((p) => (
+                <tr key={p.template} className={p.muted ? "log-pattern-muted" : undefined}>
+                  <td className="log-count">{p.count}</td>
+                  <td><span className={levelClass(p.level)}>{p.level}</span></td>
+                  <td className="log-component">{p.component}</td>
+                  <td className="log-pattern-sample" title={p.sample}>{p.sample}</td>
+                  <td>{formatLogTime(p.lastTime)}</td>
+                  <td className="log-pattern-actions">
+                    <button className="quiet-button" onClick={() => onPattern(p.template)}>Показать</button>
+                    <button className="quiet-button" onClick={() => onMute(p.template)}>{p.muted ? "Вернуть" : "Скрыть"}</button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
       <footer className="logs-console-footer">
-        <span>Строк: {filtered.length}{filter.trim() && ` из ${lines.length}`}</span>
-        <span>Обновлено: {at || "—"}</span>
+        <span>Показано {visible.length} из {filtered.length} (в памяти {events.length})</span>
+        <span>Обновлено: {at ? formatLogTime(at) : "—"}</span>
         <span>{paused ? "пауза" : "live"}</span>
       </footer>
     </section>
+  );
+}
+
+export const LOGS_PAGE_HREF = "/?page=logs";
+export const LOGS_NEW_TAB_LABEL = "Логи (откроются в новой вкладке)";
+
+// The old bookmark stays valid, but this document never mounts the chat workspace.
+export function LogsPage(): React.ReactElement {
+  return (
+    <main className="logs-page">
+      <nav className="logs-page-nav" aria-label="Навигация">
+        <a className="quiet-button" href="/">← Чаты</a>
+      </nav>
+      <LogsConsole />
+    </main>
   );
 }

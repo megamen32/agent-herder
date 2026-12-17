@@ -11,6 +11,13 @@ use rmcp::model::{CallToolResult, DetailedTask, GetTaskResult, Task, TaskPayload
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
+pub(super) fn native_warning(raw: Option<&str>) -> Option<Value> {
+    serde_json::from_str::<Value>(raw?)
+        .ok()?
+        .get("native_warning")
+        .cloned()
+}
+
 impl ScopedAuthority {
     /// Finalize and read a delivery task using the authoritative store. The
     /// terminal status/result are persisted together and never overwritten.
@@ -128,6 +135,10 @@ impl ScopedAuthority {
                         };
                         serde_json::to_value(Diagnostic {
                             code,
+                            reason: diagnostic
+                                .get("reason")
+                                .and_then(|v| v.as_str())
+                                .and_then(crate::error::safe_refusal_reason),
                             field,
                             received: None,
                             expected: Some(vec![expected]),
@@ -145,9 +156,13 @@ impl ScopedAuthority {
                 }
                 "confirmed" => {
                     match load_native_receipt(&tx, &binding).map_err(|_| GateError::Store)? {
-                        StoredReceipt::Found(receipt) => Some(CallToolResult::structured(
-                            json!({"outcome":"confirmed","native_receipt_id":receipt.native_id}),
-                        )),
+                        StoredReceipt::Found(receipt) => {
+                            let mut body = json!({"outcome":"confirmed","native_receipt_id":receipt.native_id});
+                            if let Some(warning) = native_warning(stored.as_deref()) {
+                                body["warning"] = warning;
+                            }
+                            Some(CallToolResult::structured(body))
+                        }
                         StoredReceipt::Unknown => Some(CallToolResult::structured_error(
                             serde_json::to_value(Diagnostic::outcome_unknown(None))
                                 .map_err(|_| GateError::Store)?,

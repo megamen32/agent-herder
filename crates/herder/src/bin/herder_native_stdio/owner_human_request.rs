@@ -79,7 +79,7 @@ async fn handle(
         generation,
         instance: policy.instance.instance_id.clone(),
         session_ref: session.0.clone(),
-        native_session_id: address.native_session_id,
+        native_session_id: address.native_session_id.clone(),
     };
     let path = policy.db.with_extension("human-requests.sqlite");
     let store = Store::open(&path)?;
@@ -91,6 +91,21 @@ async fn handle(
             incident_ref,
             ..
         } => {
+            if incident_ref
+                .as_deref()
+                .is_some_and(|s| s.starts_with("chatgpt-binding:"))
+                || request_key.starts_with("binding:")
+            {
+                return Err("reserved_binding_request");
+            }
+            // Serialize question creation with automated interrupts of this owner.
+            let authority = authority.clone();
+            let (_gate, _writer) = tokio::task::spawn_blocking(move || {
+                authority.lock_bounded(std::time::Duration::from_secs(5))
+            })
+            .await
+            .map_err(|_| "scope_unavailable")?
+            .map_err(|_| "scope_unavailable")?;
             let record = store.create(
                 &scope,
                 &request_key,
@@ -107,7 +122,11 @@ async fn handle(
             include_answer,
             ..
         } => {
-            let record = store.get(&scope, &request_id)?;
+            let record = if request_id == "pending" {
+                store.pending(&scope)?
+            } else {
+                store.get(&scope, &request_id)?
+            };
             let include = include_answer.unwrap_or(false);
             let mut result = view(record.clone(), include);
             if include {
@@ -153,6 +172,84 @@ async fn handle(
             );
         }
     };
+    let mut pending = store.get(&scope, &id)?;
+    if let Some(binding) = pending
+        .question
+        .incident_ref
+        .as_deref()
+        .and_then(|s| s.strip_prefix("chatgpt-binding:"))
+    {
+        if pending.receipt.is_some() {
+            return Ok(view(pending, false));
+        }
+        let (digest, input) = binding.split_once(':').ok_or("invalid_binding")?;
+        let workspace = authority
+            .session_workspace(identity, &grants, &session, &policy.instance)
+            .map_err(|_| "scope_unavailable")?
+            .workspace;
+        pending.resolution_ref.get_or_insert(reference.clone());
+        drop(store);
+        let answer = notice_answer(
+            &pending,
+            &policy.harness,
+            &scope.native_session_id,
+            workspace.as_ref().map(|w| w.path.as_str()),
+        )
+        .await?
+        .ok_or("answer_pending")?;
+        let yes = herder::application::human_request::binding_answer(&answer)?;
+        // Serialize the final stop check and binding with HumanStop, after Notice I/O.
+        let gate_authority = authority.clone();
+        let (_gate, _writer) = tokio::task::spawn_blocking(move || {
+            gate_authority.lock_bounded(std::time::Duration::from_secs(5))
+        })
+        .await
+        .map_err(|_| "scope_unavailable")?
+        .map_err(|_| "scope_unavailable")?;
+        let (current, generation) = authority
+            .resolve_session_read(identity, &grants, &session, &policy.instance)
+            .map_err(|_| "scope_unavailable")?;
+        if current != address || generation != scope.generation {
+            return Err("scope_changed");
+        }
+        let store = Store::open(&path)?;
+        if authority
+            .human_stop_held(identity, &grants, &session, &policy.instance)
+            .map_err(|_| "scope_unavailable")?
+        {
+            return Err("human_stop_held");
+        }
+        let record = store.admit(&scope, &id, &reference)?;
+        if record.receipt.is_some() {
+            return Ok(view(record,false));
+        }
+        if record.resolution_ref != pending.resolution_ref {
+            return Err("resolution_changed");
+        }
+        let receipt = if yes {
+            let Some(candidate) = adapter.chatgpt_binding(&address, input, Some(digest)) else {
+                return Ok(
+                    json!({"status":"input_required","request":view(record,false)["request"],"message":"Не вижу разговор. Откройте его в исходной вкладке и повторите проверку."}),
+                );
+            };
+            if candidate["bound"] != true {
+                let question =
+                    herder::application::human_request::binding_question(&candidate, input)
+                        .ok_or("invalid_candidate")?;
+                let next = store.supersede(
+                    &scope,
+                    &id,
+                    &format!("binding:{id}:{}", candidate["digest"]),
+                    &question,
+                )?;
+                return Ok(view(next, false));
+            }
+            candidate
+        } else {
+            json!({"bound":false})
+        };
+        return Ok(view(store.confirm(&scope, &id, &receipt)?, false));
+    }
     let record = store.admit(&scope, &id, &reference)?;
     if record.receipt.is_some() {
         return Ok(view(record, false));

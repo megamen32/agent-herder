@@ -1,4 +1,5 @@
 //! Exact, read-only native turn proofs routed through configured canonical owners.
+mod capture;
 use super::{ScopedAuthority, create_prompt::FreshSessionGrantPolicy};
 use crate::{
     application::{claude_web_parent::cloud_wait_session, target_gate::PinnedTargetGateGuard},
@@ -108,7 +109,7 @@ pub struct DependencySource {
     principal: PrincipalId,
     grants: Vec<Grant>,
     policy: Arc<dyn FreshSessionGrantPolicy + Send + Sync>,
-    reader: Arc<dyn NativeTurnReader>,
+    pub(super) reader: Arc<dyn NativeTurnReader>,
 }
 impl DependencySource {
     pub(super) fn check_automatic_continuation(&self) -> Option<ContinuationCheck<'_>> {
@@ -160,18 +161,20 @@ impl DependencySource {
             return Ok(None);
         }
         let rows = {
-            let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
+            let writer = self
+                .authority
+                .read_snapshot()
+                .map_err(|_| "scope_unavailable")?;
             let mut stmt=writer.connection().prepare("SELECT session_ref FROM session_bindings WHERE node_ref=?1 AND instance_id=?2 AND native_session_id=?3")
                 .map_err(|_|"store_unavailable")?;
 
-            stmt
-                .query_map(
-                    rusqlite::params![self.instance.node.0, self.instance.instance_id, native],
-                    |r| r.get::<_, String>(0),
-                )
-                .map_err(|_| "store_unavailable")?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|_| "store_unavailable")?
+            stmt.query_map(
+                rusqlite::params![self.instance.node.0, self.instance.instance_id, native],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(|_| "store_unavailable")?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| "store_unavailable")?
         };
         match rows.as_slice() {
             [] => Ok(None),
@@ -303,30 +306,6 @@ impl DependencySource {
             )
             .map_err(|_| "terminal_events_unavailable")
     }
-    pub(super) fn capture(
-        &self,
-        identity: &ConnectionIdentity,
-        session: &SessionRef,
-        write: bool,
-    ) -> Result<SessionProof> {
-        let grants = self.grants(identity, session, write)?;
-        let (address, generation) = self
-            .authority
-            .resolve_session_read(identity, &grants, session, &self.instance)
-            .map_err(|_| "session_unavailable")?;
-        let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
-        let proof = SessionProof {
-            session_ref: session.0.clone(),
-            owner: self.owner(&address),
-            authority_ref: self.authority_ref()?,
-            authority_generation: self.authority.generation.clone(),
-            scope_generation: generation,
-            stop_epochs: stop_epochs(writer.connection(), &session.0)?,
-            native_turn: None,
-        };
-        self.validate_locked(&proof, &writer)?;
-        Ok(proof)
-    }
     pub(super) fn capture_cloud(
         &self,
         identity: &ConnectionIdentity,
@@ -449,9 +428,10 @@ impl DependencyRegistry {
             let gate = source.gate_identity()?;
             let anchor = (&source.authority.db, &source.authority.generation);
             if let Some(existing) = gates.insert(gate, anchor)
-                && existing != anchor {
-                    return Err("ambiguous_authority_gate");
-                }
+                && existing != anchor
+            {
+                return Err("ambiguous_authority_gate");
+            }
         }
         self.sources
             .set(sources)

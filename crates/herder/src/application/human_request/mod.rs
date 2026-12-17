@@ -1,4 +1,5 @@
 //! Ordinary user and secret requests. Native permission decisions use their own dispatcher.
+pub mod escalation;
 mod resolution;
 mod store;
 pub use resolution::{
@@ -9,6 +10,92 @@ use serde_json::Value;
 pub use store::Store;
 
 pub type Result<T> = std::result::Result<T, &'static str>;
+
+pub fn binding_question(candidate: &Value, input: &str) -> Option<Question> {
+    let route = candidate["route"].as_str();
+    let text = candidate["text"].as_str()?;
+    let text = if text.is_empty() {
+        "[вложение без текста]"
+    } else {
+        text
+    };
+    let digest = candidate["digest"].as_str()?;
+    let preview: String = text.chars().take(850).collect();
+    let suffix = if preview == text { "" } else { "…" };
+    Some(Question {
+        kind: Kind::User,
+        incident_ref: Some(format!("chatgpt-binding:{digest}:{input}")),
+        question: match route {
+            Some(route) => format!(
+                "Привязать сообщение к https://chatgpt.com/c/{route}? Ответьте «Да» или «Нет». Текст сообщения: {preview}{suffix}"
+            ),
+            None => format!(
+                "Не вижу адрес чата. Откройте нужный разговор в исходной вкладке. Проверить его ещё раз? Ответьте «Да» или «Нет». Текст сообщения: {preview}{suffix}"
+            ),
+        },
+    })
+}
+
+/// An unverified destination needs permission when there is no candidate or
+/// the transport cannot recover a receipt. Never grant access by guessing.
+pub fn binding_needs_owner(candidate: &Value) -> bool {
+    use escalation::{Decision, Risk, policy};
+    if candidate["bound"] == true
+        || candidate["recovery"] == true
+        || !candidate["digest"].is_string()
+    {
+        return false;
+    }
+    let risk = if candidate["extension"] == true || !candidate["route"].is_string() {
+        Risk::Permission
+    } else {
+        Risk::Routine
+    };
+    policy(risk) == Decision::Ask
+}
+
+#[test]
+fn a_fresh_send_asks_only_about_an_unbound_visible_candidate() {
+    use serde_json::json;
+    assert!(!binding_needs_owner(
+        &json!({"bound":true,"route":"r","message":"m"})
+    ));
+    assert!(!binding_needs_owner(
+        &json!({"digest":"unseen","text":"t","recovery":true})
+    ));
+    assert!(binding_needs_owner(&json!({"digest":"unseen","text":"t"})));
+    assert!(!binding_needs_owner(&json!({})));
+    assert!(!binding_needs_owner(
+        &json!({"route":"r","text":"t","digest":"abc"})
+    ));
+    assert!(binding_needs_owner(
+        &json!({"route":"r","digest":"abc","extension":true})
+    ));
+}
+
+pub fn binding_answer(answer: &str) -> Result<bool> {
+    match answer.trim().to_lowercase().as_str() {
+        "да" | "yes" => Ok(true),
+        "нет" | "no" => Ok(false),
+        _ => Err("explicit_confirmation_required"),
+    }
+}
+
+#[test]
+fn binding_requires_an_explicit_answer() {
+    let missing = serde_json::json!({"text":"первое сообщение","digest":"unseen"});
+    let q = binding_question(&missing, "input").unwrap();
+    assert!(q.question.contains("первое сообщение") && !q.question.contains("https://"));
+    assert_eq!(binding_answer(" Да "), Ok(true));
+    assert_eq!(binding_answer("Нет"), Ok(false));
+    assert!(binding_answer("да, но другой чат").is_err());
+    let q = binding_question(
+        &serde_json::json!({"route":"abc","text":"💡".repeat(2000),"digest":"hash"}),
+        "key",
+    )
+    .unwrap();
+    assert!(q.question.contains("/c/abc") && q.question.len() < 4096);
+}
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,

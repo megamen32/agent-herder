@@ -1,7 +1,7 @@
 # ChatGPT wake and callback from an MCP chat
 
 This document states exactly what is and is not possible when the caller is a
-ChatGPT chat that reaches Agent Herder through MCP (ChatGPT -> GPTAdmin Hub ->
+ChatGPT chat that reaches BezHarness through MCP (ChatGPT -> BezHands Hub ->
 Herder).
 
 ## Verified transport facts (2026-10-31)
@@ -28,10 +28,10 @@ Herder).
 ## What this means
 
 - Automatic self-attribution (`session_identity()` without `sessionId`) and
-  automatic self-resume (`resume_after` without `owner`) are **not available
+  automatic self-resume (`wait_register` without `session_ref`) are **not available
   for ChatGPT callers**. They fail closed; they never guess a chat.
 - ChatGPT chats still receive Herder results over the channels that already
-  work: the GPTAdmin Hub session (this conversation) and the Herder
+  work: the BezHands Hub session (this conversation) and the BezHarness
   coordination board. A background result is delivered as a message, not as an
   automatic wake of the originating chat.
 
@@ -47,7 +47,7 @@ an explicit, opt-in, validated binding.
 | `chatgpt_wake_await` | Wait for one job to reach a terminal state and deliver the result **exactly once** to that binding. A second delivery of the same job is refused with `chatgpt_wake_delivery_already_done`. |
 
 The returned owner is passed **explicitly** to `session_identity` and
-`resume_after`:
+`session_resolve` before `wait_register`:
 
 ```jsonc
 // 1. register once (from a session that can prove the owner exists)
@@ -61,7 +61,8 @@ chatgpt_wake_binding_register({
 chatgpt_wake_binding_verify({ "bindingId": "release-1031", "secret": "..." })
 // -> { "owner": { "harness": "opencode", "sessionId": "ses_..." } }
 session_identity({ "sessionId": "ses_...", "harness": "opencode" })
-resume_after({ "owner": { "harness": "opencode", "sessionId": "ses_..." }, ... })
+session_resolve({ "harness": "opencode", "native_session_id": "ses_..." })
+wait_register({ "session_ref": "<resolved reference>", "request_key": "release-1031", "kind": {"kind":"timer", "delay_ms":60000}, "wake_message":"Check the release" })
 ```
 
 Cross-chat substitution is refused: a binding id resolves only to the owner
@@ -79,6 +80,6 @@ directory, `chatgpt-wake-bindings.json`), mode `0600`, containing digests only.
   the page-driven send path already exists as `send_message` for the owned
   page, and it needs no binding.
 - OpenAI MCP Events (`events/subscribe` with a verified callback URL) is the
-  documented push mechanism for Work/Cloud chats. The GPTAdmin Hub does not
+  documented push mechanism for Work/Cloud chats. The BezHands Hub does not
   expose `events/list`, `events/subscribe` and `events/unsubscribe` today, so
   this path is not available without extending that hub.

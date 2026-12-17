@@ -12,9 +12,20 @@ export class WorkflowStore {
   private file(name: string) { return join(this.root, name); }
   private async read<T>(name: string, fallback: T): Promise<T> { try { return JSON.parse(await readFile(this.file(name), "utf8")) as T; } catch { return fallback; } }
   private async save(name: string, value: unknown) { await mkdir(dirname(this.file(name)), { recursive: true }); await writeFile(this.file(name), JSON.stringify(value, null, 2)); }
-  async list() { return this.read<WorkflowRecord[]>("workflows.json", []); }
+  async list(): Promise<WorkflowRecord[]> {
+    let text: string;
+    try { text = await readFile(this.file("workflows.json"), "utf8"); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    }
+    const rows: unknown = JSON.parse(text);
+    if (!Array.isArray(rows)) throw new Error("Incompatible workflow store: expected legacy workflow records");
+    return rows;
+  }
   async get(name: string) { return (await this.list()).find(row => row.name === name); }
   async saveWorkflow(name: string, source: string): Promise<WorkflowRecord> {
+    await this.list();
     const checkFile = this.file(".workflow-check.ts");
     await mkdir(dirname(checkFile), { recursive: true });
     await writeFile(checkFile, `declare const args: unknown; declare const workflow: any; declare function agent(harness: string, model?: string): { ask<T>(prompt: string, options?: unknown): Promise<T> }; declare function sleep(ms: number): Promise<unknown>; declare function wait(condition: unknown): Promise<unknown>; declare function mcp(target: string, tool: string, args: unknown): Promise<unknown>; declare function deliver(request: unknown): Promise<unknown>; declare function callback(session: string, text: string): Promise<unknown>; declare function now(): Promise<unknown>; declare function log(...args: unknown[]): void; declare function phase(name: string): void; declare function retry<T>(attempts: number, fn: (attempt: number) => Promise<T>): Promise<T>; declare function fallback<T>(...fns: Array<() => Promise<T>>): Promise<T>;\n${source}`);

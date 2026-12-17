@@ -3,6 +3,18 @@
 #[cfg(unix)]
 mod drafts;
 mod extension;
+mod refusal;
+pub use refusal::Refusal;
+#[cfg(unix)]
+mod tab_capacity;
+mod tab_choice;
+#[cfg(unix)]
+#[path = "drafts/tab_memory.rs"]
+mod tab_memory;
+#[cfg(unix)]
+mod tab_open;
+#[cfg(unix)]
+mod tab_room;
 pub(crate) mod page;
 #[cfg(unix)]
 mod port;
@@ -24,6 +36,7 @@ pub const BROWSER_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserSubmitError {
     BeforeSend,
+    Refused(Refusal),
     Unknown,
 }
 
@@ -236,48 +249,46 @@ impl Config {
             browser_context_id,
             target_id,
             endpoint,
-        ) =
-            if let Some(listen) = env.get("AHAP_BROWSER_EXTENSION_LISTEN") {
-                let address = extension::listen_address(listen)
-                    .ok_or("invalid browser extension listener")?;
-                let token_file = std::path::Path::new(&env["AHAP_BROWSER_EXTENSION_TOKEN_FILE"]);
-                let link =
-                    extension::ExtensionLink::bind(address, token_file, provider.name()).await?;
-                (
-                    Some(link),
-                    None,
-                    None,
-                    None,
-                    None,
-                    "herder-extension".into(),
-                    "extension-anchor".into(),
-                    format!("extension://{listen}"),
-                )
-            } else if env.get("AHAP_BROWSER_TRANSPORT").map(String::as_str) == Some("bezbrowser") {
-                let path = std::path::Path::new(&env["AHAP_BEZBROWSER_CONFIG"]);
-                let binding = crate::application::browser_mcp::load(path)?;
-                (
-                    None,
-                    Some(binding.browser_id.clone()),
-                    Some(binding.namespace),
-                    Some(binding.legacy_namespace),
-                    Some(binding.mcp),
-                    binding.browser_id,
-                    "bezbrowser-anchor".into(),
-                    provider.origin().into(),
-                )
-            } else {
-                (
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    env["AHAP_BROWSER_CDP_CONTEXT_ID"].clone(),
-                    env["AHAP_BROWSER_CDP_TARGET_ID"].clone(),
-                    env["AHAP_BROWSER_CDP_WS_URL"].clone(),
-                )
-            };
+        ) = if let Some(listen) = env.get("AHAP_BROWSER_EXTENSION_LISTEN") {
+            let address =
+                extension::listen_address(listen).ok_or("invalid browser extension listener")?;
+            let token_file = std::path::Path::new(&env["AHAP_BROWSER_EXTENSION_TOKEN_FILE"]);
+            let link = extension::ExtensionLink::bind(address, token_file, provider.name()).await?;
+            (
+                Some(link),
+                None,
+                None,
+                None,
+                None,
+                "herder-extension".into(),
+                "extension-anchor".into(),
+                format!("extension://{listen}"),
+            )
+        } else if env.get("AHAP_BROWSER_TRANSPORT").map(String::as_str) == Some("bezbrowser") {
+            let path = std::path::Path::new(&env["AHAP_BEZBROWSER_CONFIG"]);
+            let binding = crate::application::browser_mcp::load(path)?;
+            (
+                None,
+                Some(binding.browser_id.clone()),
+                Some(binding.namespace),
+                Some(binding.legacy_namespace),
+                Some(binding.mcp),
+                binding.browser_id,
+                "bezbrowser-anchor".into(),
+                provider.origin().into(),
+            )
+        } else {
+            (
+                None,
+                None,
+                None,
+                None,
+                None,
+                env["AHAP_BROWSER_CDP_CONTEXT_ID"].clone(),
+                env["AHAP_BROWSER_CDP_TARGET_ID"].clone(),
+                env["AHAP_BROWSER_CDP_WS_URL"].clone(),
+            )
+        };
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())

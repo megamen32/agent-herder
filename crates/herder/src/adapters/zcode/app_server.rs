@@ -147,9 +147,7 @@ impl ZcodeAppServer {
             "workspaceIdentity": workspace,
             "workspaceKey": workspace,
         });
-        let value = self
-            .call("initialize", json!([workspace_ref]))
-            .await?;
+        let value = self.call("initialize", json!([workspace_ref])).await?;
         self.initialized_workspace = Some(workspace.to_owned());
         Ok(InitializeResult {
             available: value
@@ -341,6 +339,9 @@ fn decode_varint(data: &[u8], offset: &mut usize) -> Result<u64, String> {
     loop {
         let byte = *data.get(*offset).ok_or("truncated varint")?;
         *offset += 1;
+        if shift == 63 && byte > 1 {
+            return Err("varint overflow".into());
+        }
         value |= u64::from(byte & 0x7f)
             .checked_shl(shift)
             .ok_or("varint overflow")?;
@@ -351,5 +352,30 @@ fn decode_varint(data: &[u8], offset: &mut usize) -> Result<u64, String> {
         if shift >= 64 {
             return Err("varint overflow".into());
         }
+    }
+}
+
+#[cfg(test)]
+mod frame_varint_tests {
+    use super::decode_varint;
+
+    #[test]
+    fn rejects_values_larger_than_u64() {
+        let mut offset = 0;
+        assert!(
+            decode_varint(
+                &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02],
+                &mut offset
+            )
+            .is_err()
+        );
+        let mut offset = 0;
+        assert_eq!(
+            decode_varint(
+                &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01],
+                &mut offset
+            ),
+            Ok(u64::MAX)
+        );
     }
 }

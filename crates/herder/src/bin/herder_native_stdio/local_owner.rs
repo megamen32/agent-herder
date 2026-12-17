@@ -13,6 +13,8 @@ mod owner_coordination;
 pub mod owner_enroll;
 #[path = "owner_extra_harnesses.rs"]
 mod owner_extra_harnesses;
+#[path = "owner_exec.rs"]
+mod owner_exec;
 #[path = "owner_launch.rs"]
 pub mod owner_launch;
 #[path = "owner_multi.rs"]
@@ -38,12 +40,17 @@ pub mod scoped_profile;
 
 #[path = "owner_watch.rs"]
 mod owner_watch;
+#[path = "registry_cleanup.rs"]
+mod registry_cleanup;
+#[path = "chat_registry.rs"]
+mod chat_registry;
 
 #[path = "owner_callback_turns.rs"]
 mod owner_callback_turns;
 
 #[path = "owner_callbacks.rs"]
 mod owner_callbacks;
+mod outboxes;
 
 #[path = "transcript_archive.rs"]
 mod transcript_archive;
@@ -83,6 +90,7 @@ pub async fn server(
     automation_driver::start(vec![binding.driver_owner()])?;
     let bindings = Arc::new(vec![binding]);
     configure_callback_delivery(&bindings, message_prefix);
+    outboxes::start(Arc::downgrade(&bindings));
     owner_callbacks::start(Arc::downgrade(&bindings));
     Ok((bindings[0].server.clone(), bindings))
 }

@@ -263,7 +263,10 @@ fn valid_name(value: &str) -> bool {
 
 fn unfence(text: &str) -> Result<&str, ProtocolError> {
     let trimmed = text.trim();
-    let trimmed = trimmed.strip_prefix("json\nCopy\nDownload\n").unwrap_or(trimmed).trim();
+    let trimmed = trimmed
+        .strip_prefix("json\nCopy\nDownload\n")
+        .unwrap_or(trimmed)
+        .trim();
     if !trimmed.starts_with("```") {
         return (!trimmed.contains("```"))
             .then_some(trimmed)
@@ -283,7 +286,11 @@ mod tests {
     #[test]
     fn accepts_deepseek_code_block_ui_wrapper() {
         let loop_ = super::ToolLoop::new(&[], None, super::ToolLoopLimits::default()).unwrap();
-        let result = loop_.accept(&mut super::ToolLoopState::default(), "json\nCopy\nDownload\n{\"type\":\"final\",\"output\":{\"done\":true}}", "qa");
+        let result = loop_.accept(
+            &mut super::ToolLoopState::default(),
+            "json\nCopy\nDownload\n{\"type\":\"final\",\"output\":{\"done\":true}}",
+            "qa",
+        );
         assert!(matches!(result, Ok(super::ModelEnvelope::Final { .. })));
     }
     use super::*;

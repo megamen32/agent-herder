@@ -12,7 +12,7 @@ import type {
 } from "./types/index.js";
 
 type OpenCodePort = Pick<OpenCodeAdapter,
-  "init" | "createSession" | "sendMessage" | "getSession" | "getSessionMessages"> & Partial<Pick<OpenCodeAdapter, "archiveSession" | "resumeSession" | "recover">> & LegacyReadPort;
+  "init" | "createSession" | "sendMessage" | "getSession" | "getSessionMessages"> & Partial<Pick<OpenCodeAdapter, "archiveSession" | "resumeSession" | "recover" | "listModels">> & LegacyReadPort;
 
 type RpcId = string | number;
 type RpcRequest = { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: unknown };
@@ -78,10 +78,11 @@ export async function serveOpenCodeAhap(
       write({ jsonrpc: "2.0", id, result: {
         harness: "opencode",
         name: "OpenCode bounded adapter",
-        capabilities: {
+        capabilities: { quotaWait: true, quotaFallback: true, quotaOperator: true, quotaContinuationPrefix: "omniroute/",
           methods: [...new Set([
             ...METHODS,
             ...legacyReadMethods(adapter),
+            ...(typeof adapter.listModels === "function" ? ["listModels"] : []),
             ...(family === "v2" && typeof adapter.archiveSession === "function" ? ["archiveSession"] : []),
             ...(canResume ? ["resumeSession"] : []),
             ...(canRecover ? ["recover"] : []),
@@ -113,6 +114,10 @@ export async function serveOpenCodeAhap(
     try {
       let result: unknown;
       switch (request.method) {
+        case "listModels":
+          if (!adapter.listModels) throw new AhapReadError(-32601, "method not implemented");
+          result = await adapter.listModels();
+          break;
         case "init":
           await adapter.init();
           result = null;

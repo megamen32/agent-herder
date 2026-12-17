@@ -1,0 +1,47 @@
+# Full-path patterns; * matches any sequence including directory separators.
+*.lock
+*lock.json
+*lock.yaml
+*lock.yml
+vendor/*
+*/vendor/*
+generated/*
+*/generated/*
+*.generated.*
+*.gen.*
+*.md
+*.json
+*.snap
+*.snapshot
+*__snapshots__/*
+
+# Exact production data lines only. Remove entries with the corresponding data.
+# Default owner
+# data application/cadence.rs: "codex".into()
+# History transport mode, not adapter identity
+# data application/launcher_read.rs: if mode != "acp" && !caps.no_session_convert {
+# OAuth auth_mode protocol value
+# data application/scoped_stop/codex_cloud_provision.rs: if auth["auth_mode"] != "chatgpt" {
+# Cloud parent address
+# data application/scoped_stop/wait_automation.rs: owner.harness = "claude".into();
+# Quota report keys
+# data application/scoped_stop/watchlist.rs: for provider in ["glm", "minimax", "codex"] {
+# data application/scoped_stop/watchlist.rs: let codex = &report["quotas"]["codex"];
+# Adapter identity and defaults at the binary boundary
+# data bin/herder_ahap_opencode/events.rs: serde_json::from_value(json!({"harness":"opencode","kind":kind,"data":{"transport":"sse"}})).unwrap();
+# data bin/herder_ahap_opencode/events.rs: serde_json::from_value(json!({"kind":k,"harness":"opencode","nativeType":native,"sessionId":id,
+# data bin/herder_ahap_opencode/lifecycle.rs: let mut out = json!({"target":{"hostId":host,"harness":"opencode","sessionId":row["id"]},
+# data bin/herder_ahap_opencode/main.rs: .map(|p| OpenCodeAuth::new(env::var("OPENCODE_SERVER_USERNAME").unwrap_or_else(|_| "opencode".into()), p));
+# data bin/herder_ahap_opencode/main.rs: let mut out = json!({"id":s.address.native_session_id,"hostId":s.address.instance.node.0,"harness":"opencode","cwd":s.directory,"title":s.title.unwrap_or_default(),"status":status,"lastActivity":updated.to_rfc3339(),"needsPermission":s.needs_permission.unwrap_or(false),"meta":meta});
+# data bin/herder_ahap_opencode/main.rs: let profile = Profile::new("opencode", METHODS).map_err(|e| e.message)?.with_local_manifest().with_launcher_caps(&["liveEmptyValid", "liveEmptyComplete", "coldErrorRecovery", "stopFence", "operatorQuestion", "suppressNonpersonalNotice", "quotaFallback", "inventory", "nativeInventory"]);
+# data bin/herder_codex.rs: json!({"adapter":"rust-codex","harness":"codex","readOnly":false,"protocol":"app-server","capabilities":{"create":true,"deliver":true,"read":true,"interrupt":true,"files":true}}),
+# data bin/herder_native_stdio/claude_web_sessions.rs: "harness": "claude",
+# data bin/herder_native_stdio/owner_native_opencode.rs: "opencode"
+# data bin/herder_native_stdio/owner_native_opencode.rs: "opencode".into(),
+# data bin/herder_native_stdio/owner_native_opencode.rs: .unwrap_or_else(|| "opencode".into());
+# data bin/herder_native_stdio/owner_native_opencode.rs: harness: "opencode",
+# data bin/herder_native_stdio/owner_native_opencode.rs: harness: "opencode".into(),
+# data bin/herder_opencode.rs: json!({"adapter":"rust-opencode","harness":"opencode","readOnly":false,"protocol":"v2","routes":{"sessionList":api.has_session_list,"sessionCreate":api.has_session_create,"eventStream":api.has_event_stream,"interrupt":true}}),
+# data bin/herder_opencode_read.rs: json!({"adapter":"rust-opencode-read","harness":"opencode","readOnly":true,"protocol":"v2","routes":{"sessionList":api.has_session_list,"sessionCreate":false,"eventStream":false}}),
+# RAG default selection
+# data rag/mod.rs: "harnesses":state["options"].get("harnesses").cloned().unwrap_or(json!({"codex":true,"zcode":true,"opencode":true})),

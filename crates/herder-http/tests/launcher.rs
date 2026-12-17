@@ -53,7 +53,11 @@ fn scenario(mode: &str) {
     writer.migrate_search_v4(&pin).unwrap();
     drop(pin);
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    fs::copy(fixtures.join("adapter.py"), root.path().join("adapter.py")).unwrap();
+    fs::copy(
+        env!("CARGO_BIN_EXE_http-test-peer"),
+        root.path().join("peer"),
+    )
+    .unwrap();
     let status = Command::new("python3")
         .arg(fixtures.join("serving.py"))
         .arg(env!("CARGO_BIN_EXE_herder-http"))
@@ -66,8 +70,22 @@ fn scenario(mode: &str) {
     assert!(status.success(), "{mode} HTTP scenario failed");
 }
 #[test]
+fn shutdown_cuts_off_stalled_http_stream_before_systemd_deadline() {
+    scenario("drain")
+}
+#[test]
 fn none_loopback_create_deliver_and_panel() {
     scenario("none")
+}
+#[test]
+fn qdrant_readiness_uses_the_real_http_process() {
+    scenario("qdrant-readiness")
+}
+#[test]
+fn qdrant_private_gateway_canary() {
+    if std::env::var("HERDER_QDRANT_REAL_TEST").as_deref() == Ok("1") {
+        scenario("qdrant-real")
+    }
 }
 #[test]
 fn forward_auth_trusted_peer_and_owner() {

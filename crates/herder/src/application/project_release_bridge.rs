@@ -93,9 +93,9 @@ impl ReleaseOwner {
                 || process.boot_id.len() > 256
                 || process.boot_id.chars().any(char::is_control)
                 || process.start_ticks == 0)
-            {
-                return Err(invalid());
-            }
+        {
+            return Err(invalid());
+        }
         Ok(())
     }
 }
@@ -716,9 +716,11 @@ impl Bridge {
         if let Some(binding) =
             claim::read_execution_binding(&self.authority, &mapping.resource_ref, AUTH)
                 .map_err(unavailable)?
-            && binding.resolved_receipt.is_none() && !self.stale_binding_recoverable(mapping)? {
-                return Ok(true);
-            }
+            && binding.resolved_receipt.is_none()
+            && !self.stale_binding_recoverable(mapping)?
+        {
+            return Ok(true);
+        }
         self.execution_lock_held(mapping)
     }
 
@@ -883,7 +885,7 @@ impl Bridge {
         request.token = Some(token.clone());
         let id = token_claim_id(&token)?;
         let now = claim::now_seconds().map_err(unavailable)?;
-        let entry = Entry::new(owner.native_session_id.clone(), id, duration, now);
+        let entry = Entry::for_owner(owner, id, duration, now);
         let mut error = None;
         let response = lease_queue::apply_with(
             &lease_queue::directory(),

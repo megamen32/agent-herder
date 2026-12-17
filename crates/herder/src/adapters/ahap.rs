@@ -1,6 +1,11 @@
 //! Instance-bound AHAP v0.1 JSON-RPC over stdio.
 //! Mutations are never retried: a write, timeout or disconnect can leave an
 //! unknown outcome. Transport errors are not evidence of native non-admission.
+mod shutdown;
+mod read_failure;
+pub use read_failure::ReadFailure;
+use read_failure::safe_read;
+pub(crate) mod tab_limit;
 use crate::{domain::adapter::BrowserSendDiagnostic, error::browser_send_diagnostic};
 use serde_json::{Value, json};
 use std::{
@@ -10,15 +15,15 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Condvar, Mutex,
-        mpsc::{self, Receiver, RecvTimeoutError},
+        mpsc::{self, Receiver},
     },
     thread,
     time::{Duration, Instant},
 };
-
 const MAX_FRAME: u64 = 4 * 1024 * 1024;
 #[derive(Debug)]
 pub enum AhapError {
+    Read(ReadFailure),
     InvalidConfig,
     Unavailable,
     Unsupported,
@@ -26,8 +31,7 @@ pub enum AhapError {
     OutcomeUnknown,
     Remote,
     BrowserSendUnconfirmed(BrowserSendDiagnostic),
-    /// Exact Codex createSession quota guard receipt before native thread/start.
-    /// Carries no remote diagnostic text and grants no replay authority.
+    ChatGptTabLimit(String),
     CodexCreateQuotaNotSubmitted,
     CodexInvalidCreateOptions,
     Protocol,
@@ -60,6 +64,7 @@ struct State {
     next_id: u64,
     usable: bool,
     transport_closed: bool,
+    timeout_reaped: bool,
     init_pending: bool,
 }
 pub struct AhapClient {
@@ -83,9 +88,10 @@ impl Drop for StateLease<'_> {
         // Preserve the old mutex poisoning guarantee on an unexpected unwind:
         // the runner may already have observed an RPC whose outcome is unknown.
         if thread::panicking()
-            && let Some(state) = self.state.as_mut() {
-                state.poison();
-            }
+            && let Some(state) = self.state.as_mut()
+        {
+            state.poison();
+        }
         if let Ok(mut slot) = self.client.state.lock() {
             *slot = self.state.take();
             self.client.available.notify_one();
@@ -210,9 +216,13 @@ fn browser_send_unconfirmed(
     browser_send_diagnostic(data).filter(|d| d.belongs_to(harness))
 }
 
+fn should_restart(transport_closed: bool, timeout_reaped: bool, method: &str) -> bool {
+    (transport_closed || timeout_reaped) && safe_read(method)
+}
+
 fn protocol_failure(s: &mut State, method: &str) -> AhapError {
     s.poison();
-    if matches!(method, "initialize" | "init") {
+    if matches!(method, "initialize" | "init") || safe_read(method) {
         AhapError::Protocol
     } else {
         // A malformed reply never proves that a submitted mutation was absent.
@@ -255,9 +265,9 @@ fn rpc(
     }
     match ack_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ok(())) => (),
-        failure => {
-            s.transport_closed =
-                matches!(failure, Ok(Err(())) | Err(RecvTimeoutError::Disconnected));
+        Err(mpsc::RecvTimeoutError::Timeout) => return Err(s.rpc_timeout(method)),
+        _ => {
+            s.transport_closed = true;
             s.poison();
             return Err(AhapError::OutcomeUnknown);
         }
@@ -265,22 +275,17 @@ fn rpc(
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            s.poison();
-            return Err(AhapError::OutcomeUnknown);
+            return Err(s.rpc_timeout(method));
         }
         let frame = match s.rx.recv_timeout(remaining) {
             Ok(Ok(v)) => v,
             Ok(Err(FrameError::Protocol)) => return Err(protocol_failure(s, method)),
-            Ok(Err(FrameError::Io)) => {
+            Ok(Err(FrameError::Io)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 s.transport_closed = true;
                 s.poison();
                 return Err(AhapError::OutcomeUnknown);
             }
-            Err(error) => {
-                s.transport_closed = error == RecvTimeoutError::Disconnected;
-                s.poison();
-                return Err(AhapError::OutcomeUnknown);
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => return Err(s.rpc_timeout(method)),
         };
         if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
             return Err(protocol_failure(s, method));
@@ -312,9 +317,11 @@ fn rpc(
                 return Err(protocol_failure(s, method));
             }
             return Err(
-                if object.len() == 3
-                    && codex_create_quota_not_submitted(harness, method, &object["error"])
-                {
+                if safe_read(method) {
+                    AhapError::Read(ReadFailure::remote(&object["error"]))
+                } else if let Some(reason) = tab_limit::rejected(harness, method, object) {
+                    AhapError::ChatGptTabLimit(reason)
+                } else if object.len() == 3 && codex_create_quota_not_submitted(harness, method, &object["error"]) {
                     AhapError::CodexCreateQuotaNotSubmitted
                 } else if harness == "codex"
                     && method == "createSessionWithOptions"
@@ -412,6 +419,7 @@ impl AhapClient {
             next_id: 1,
             usable: true,
             transport_closed: false,
+            timeout_reaped: false,
             init_pending: false,
         };
         let init = rpc(
@@ -507,12 +515,16 @@ impl AhapClient {
             return Err(AhapError::Unsupported);
         }
         let deadline = Instant::now() + self.timeout;
-        let mut lease = self.checkout(deadline)?;
+        let mut lease = self.checkout(deadline).map_err(|e| match e {
+            AhapError::BeforeSend if safe_read(method) => AhapError::Read(ReadFailure::QueueTimeout),
+            e => e,
+        })?;
         let s = lease.state.as_mut().expect("checked out AHAP state");
         if !s.usable {
-            if !s.transport_closed || method != "getSessionMessages" {
+            if !should_restart(s.transport_closed, s.timeout_reaped, method) {
                 return Err(AhapError::Unavailable);
             }
+            s.timeout_reaped = false;
             let replacement = Self::open_bounded_startup(
                 self.config.clone(),
                 false,
@@ -563,6 +575,7 @@ mod tests {
     use std::{
         fs,
         os::unix::fs::PermissionsExt,
+        sync::mpsc::RecvTimeoutError,
         time::{SystemTime, UNIX_EPOCH},
     };
     struct Fixture(PathBuf);
@@ -621,6 +634,32 @@ for line in sys.stdin:
  else:v=[]
  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
 "##;
+    #[test]
+    fn session_list_recovers_after_runner_exit() {
+        let script = SCRIPT.replace(
+            "'getSessionMessages'",
+            "'getSessionMessages','listSessions'",
+        );
+        let script = format!("{script} if m=='listSessions': sys.exit(0)\n");
+        let (_fixture, client) = fixture(&script, Duration::from_secs(2));
+        assert!(client.call("listSessions", json!({})).is_ok());
+        let lease = client
+            .checkout(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(matches!(
+            lease
+                .state
+                .as_ref()
+                .unwrap()
+                .rx
+                .recv_timeout(Duration::from_secs(2)),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        drop(lease);
+        assert!(client.call("listSessions", json!({})).is_err());
+        assert_eq!(client.call("listSessions", json!({})).unwrap(), json!([]));
+    }
+
     #[test]
     fn history_read_recovers_after_idle_runner_exits() {
         let script = format!("{SCRIPT} if m=='getSessionMessages': sys.exit(0)\n");
@@ -919,21 +958,7 @@ for line in sys.stdin:
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
-    #[test]
-    fn timeout_never_replays_a_possibly_sent_mutation() {
-        let (f, c) = fixture(SCRIPT, Duration::from_millis(100));
-        assert!(matches!(
-            c.call("sendMessage", json!({"id":"ses","options":{"message":"x"}})),
-            Err(AhapError::OutcomeUnknown)
-        ));
-        assert!(matches!(
-            c.call("sendMessage", json!({})),
-            Err(AhapError::Unavailable)
-        ));
-        drop(c);
-        let trace = fs::read_to_string(f.0.join("trace")).unwrap();
-        assert_eq!(trace.lines().filter(|m| *m == "sendMessage").count(), 1);
-    }
+    mod timeout_recovery;
     #[test]
     fn blocked_stdin_is_bounded_and_never_retried() {
         let script = r##"#!/usr/bin/python3

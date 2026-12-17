@@ -1,0 +1,302 @@
+use super::super::{tab_memory::TabMemory, tab_open};
+use super::*;
+pub(in crate::adapters::browser) mod evict;
+mod observation;
+mod policy;
+
+fn final_answer(rows: &Value) -> Option<&str> {
+    let row = rows.as_array()?.last()?;
+    let meta = &row["_herder_index"];
+    let answer = row["id"].as_str()?;
+    (row["role"] == "assistant"
+        && valid_route(answer)
+        && meta["completionStatus"] == "finished_successfully"
+        && meta["endTurn"] == true
+        && (meta["phase"].is_null() || meta["phase"] == "final"))
+        .then_some(answer)
+}
+
+pub(super) fn invalidate(config: &Config, remote: &str) -> Result<(), RpcError> {
+    if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
+        tab_open::memory(config)?
+            .remember_tab(&format!("idle:{remote}:"), 0)
+            .map_err(stored_error)?;
+    }
+    Ok(())
+}
+
+/// Herder already read the final answer of this conversation.
+pub(super) fn finished(config: &Config, remote: &str) -> bool {
+    tab_open::memory(config)
+        .and_then(|memory| memory.snapshot().map_err(stored_error))
+        .is_ok_and(|entries| {
+            entries.keys().any(|key| {
+                key.starts_with(&format!("idle:{remote}:"))
+                    && key.rsplit_once(':').is_some_and(|(_, answer)| valid_route(answer))
+            })
+        })
+}
+
+impl Sessions {
+    // Do not request a second lease for a conversation held by this runner.
+    pub(in crate::adapters::browser) fn watchdog_reader(&mut self, config: &Config, remote: &str) -> Result<Option<&mut crate::adapters::chatgpt::ChatGptReader>, RpcError> {
+        let Some(target) = self.saved_target(config, remote)? else {return Ok(None)};
+        if let Some((route, Page::ChatGpt(reader))) = self.writer.as_mut()
+            && route == remote && reader.identity().target_id == target {
+            return Ok(Some(reader));
+        }
+        if let Page::ChatGpt(reader) = &mut self.anchor && reader.identity().target_id == target {
+            return Ok(Some(reader));
+        }
+        Ok(None)
+    }
+
+    /// Cache `page` as the writer, unless its conversation is already finished:
+    /// a finished conversation keeps no page, so its lease cannot outlive the session.
+    pub(super) async fn cache_writer(&mut self, config: &Config, id: &str, page: Page) {
+        if finished(config, id) {
+            page.release().await;
+        } else {
+            self.release_writer().await;
+            self.writer = Some((id.to_owned(), page));
+        }
+    }
+
+    /// A finished conversation must not keep its tab leased through the cached
+    /// writer: later reads attach, read and release instead of renewing it.
+    pub(in crate::adapters::browser) async fn release_finished_writer(&mut self, config: &Config) {
+        if self.writer.as_ref().is_some_and(|(route, _)| finished(config, route)) {
+            self.release_writer().await;
+        }
+    }
+
+    // At capacity our own reader lease can hide the only eligible completed tab.
+    pub(super) async fn yield_completed_reader(&mut self, config: &Config) -> bool {
+        if !matches!(self.anchor_slot, anchor::Slot::Reader) {
+            return false;
+        }
+        let Ok(entries) = tab_open::memory(config).and_then(|m| m.snapshot().map_err(stored_error))
+        else {
+            return false;
+        };
+        let Ok(drafts) = self.drafts.list() else {
+            return false;
+        };
+        let Some((tab, remote)) = policy::replacement(&entries, &drafts, self.anchor.target())
+        else {
+            return false;
+        };
+        let Ok(mut next) = Page::attach(config, &format!("bezbrowser-tab-{tab}")).await else {
+            return false;
+        };
+        if next.on_route(config.provider, remote).await != Ok(true) {
+            next.release().await;
+            return false;
+        }
+        std::mem::replace(&mut self.anchor, next).release().await;
+        true
+    }
+
+    pub(in crate::adapters::browser) async fn mounted_reader(config: &Config, id: &str) -> Result<Option<Self>, RpcError> {
+        let remote = match Self::cached_route(config, id) {
+            Ok(remote) => remote,
+            Err(RpcError::Missing) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(mut page) = mounted_page(config, &remote).await? else { return Ok(None) };
+        page.connection().mark_reusable();
+        Self::with_anchor(config, page).map(Some)
+    }
+
+    pub(super) async fn messages_for_remote(
+        &mut self,
+        config: &Config,
+        remote: &str,
+        session: &str,
+        limit: usize,
+    ) -> Result<Value, RpcError> {
+        let writing = writer_owns_route(
+            self.writer.as_ref().map(|(route, _)| route.as_str()),
+            remote,
+        );
+        let rows = if writing {
+            self.writer
+                .as_mut()
+                .ok_or(RpcError::Unavailable)?
+                .1
+                .messages(remote, session, limit)
+                .await?
+        } else if let Some(target) = self.saved_target(config, remote)?
+            && target != self.anchor.target()
+            // Chrome can restore the same conversation under a new tab id.
+            && !self.anchor.on_route(config.provider, remote).await?
+        {
+            // The page cache belongs to the mounted conversation, not the owner's anchor.
+            let mut page = mounted_page(config, remote).await?.ok_or(RpcError::Missing)?;
+            let result = page.messages(remote, session, limit).await;
+            page.release().await;
+            result?
+        } else {
+            self.anchor.messages(remote, session, limit).await?
+        };
+        if config.provider == Provider::ChatGpt
+            && config.bezbrowser.is_some()
+            && let Some(answer) = final_answer(&rows)
+            && let Ok(Some(target)) = self.saved_target(config, remote)
+            && let Ok(memory) = tab_open::memory(config)
+        {
+            let now = chrono::Utc::now().timestamp_millis() as u64;
+            let _ = memory.remember_tab(&format!("idle:{remote}:{answer}"), now);
+            match policy::release(
+                writing,
+                self.anchor.target() == target,
+                matches!(self.anchor_slot, anchor::Slot::Reader),
+                memory.remembered_tab("anchor").ok().flatten().is_some(),
+            ) {
+                policy::Release::Writer => {
+                    self.release_writer().await;
+                    self.drain_completed_hint().await;
+                }
+                policy::Release::Swap => {
+                    if let Ok(home) = tab_open::existing_anchor(config).await {
+                        let old = std::mem::replace(&mut self.anchor, home);
+                        old.release().await;
+                    }
+                }
+                policy::Release::Keep => (),
+            }
+        }
+        Ok(rows)
+    }
+}
+
+async fn mounted_page(config: &Config, remote: &str) -> Result<Option<Page>, RpcError> {
+    use crate::adapters::chatgpt::passive::{observe_cached, PassiveError};
+    observe_cached(
+        config.bezbrowser.clone().ok_or(RpcError::Unavailable)?,
+        config.identity.clone(),
+        config.browser_id.as_deref().ok_or(RpcError::Unavailable)?,
+        remote,
+        &config.scope,
+    ).await.map(|page| page.map(|reader| Page::ChatGpt(reader.into_reader())))
+        .map_err(|error| match error {
+            PassiveError::Transport => RpcError::Unavailable,
+            PassiveError::AccountChanged | PassiveError::Duplicate => RpcError::Identity,
+        })
+}
+
+// Only an explicit send may restore an evicted chat. History reads never open a tab.
+pub(super) async fn reopen(
+    config: &Config,
+    store: &DraftStore,
+    remote: &str,
+) -> Result<Option<Page>, RpcError> {
+    let memory = tab_open::memory(config)?;
+    let eviction = format!("evicted:{remote}");
+    let Some(tab) = memory.remembered_tab(&eviction).map_err(stored_error)? else {
+        return Ok(None);
+    };
+    let previous = format!("bezbrowser-tab-{tab}");
+    // A timed-out close may have left a leased tab alive. Do not open a second writer.
+    let listing = super::super::page::call_mcp(
+        config.bezbrowser.clone().ok_or(RpcError::Unavailable)?,
+        "browser_tabs",
+        json!({"action":"list","browserId":config.browser_id}),
+    )
+    .await
+    .map_err(|_| RpcError::Unavailable)?;
+    if !policy::absent(&listing, config.browser_id.as_deref(), tab, remote) {
+        return Err(RpcError::Unavailable);
+    }
+    let drafts = store.list().map_err(stored_error)?;
+    let Some(draft) = policy::binding(&drafts, remote, tab, None) else {
+        return Ok(None);
+    };
+    let mut page = tab_open::open(config, super::super::tab_choice::Intent::Fresh).await?;
+    let result = async {
+        let target = page
+            .target()
+            .strip_prefix("bezbrowser-tab-")
+            .and_then(|s| s.parse().ok())
+            .ok_or(RpcError::Identity)?;
+        page.open_conversation(remote).await?;
+        if !page.on_route(config.provider, remote).await? {
+            return Err(RpcError::Identity);
+        }
+        let mark = format!(
+            "(()=>{{sessionStorage.setItem('herder.reserved',{});return true}})()",
+            json!(draft.id)
+        );
+        if !page
+            .connection()
+            .evaluate(&mark)
+            .await
+            .is_ok_and(|v| v == true)
+        {
+            return Err(RpcError::Unavailable);
+        }
+        Ok(target)
+    }
+    .await;
+    let target = match result {
+        Ok(target) => target,
+        Err(error) => {
+            page.close_created().await;
+            return Err(error);
+        }
+    };
+    if let Err(error) = store.retarget(&draft.id, &previous, page.target()) {
+        // rename may already be visible when the directory sync fails.
+        let observed = store.get(&draft.id).ok().and_then(|d| d.target_id);
+        match policy::publication(observed.as_deref(), page.target()) {
+            policy::Publication::Published => (),
+            policy::Publication::Elsewhere => {
+                page.close_created().await;
+                return Err(stored_error(error));
+            }
+            policy::Publication::Unknown => {
+                page.release().await;
+                return Err(stored_error(error));
+            }
+        }
+    }
+    if memory.remember_tab(&draft.id, target).is_ok() {
+        let _ = memory.forget_tab(&eviction);
+    }
+    Ok(Some(page))
+}
+
+impl Sessions {
+    pub(super) async fn drain_completed_hint(&mut self) {
+        if let Some(hint) = self.answer_ready.as_mut()
+            && !hint.retired.is_empty()
+            && let Some(active) = hint.active.as_mut()
+        {
+            let _ = timeout_at(Instant::now() + CLEANUP_BUDGET, active.settle()).await;
+            self.consume_hint(false).await;
+        }
+        let _ = self
+            .wait_retired_releases(Instant::now() + CLEANUP_BUDGET)
+            .await;
+    }
+}
+
+#[test]
+fn only_final_read_answers_are_reusable() {
+    let mut rows = json!([{"role":"assistant","id":"answer","_herder_index":{"phase":"final","completionStatus":"finished_successfully","endTurn":true}}]);
+    assert_eq!(final_answer(&rows), Some("answer"));
+    for (field, value) in [
+        ("phase", json!("commentary")),
+        ("endTurn", json!(false)),
+        ("completionStatus", json!("in_progress")),
+    ] {
+        let mut partial = rows.clone();
+        partial[0]["_herder_index"][field] = value;
+        assert_eq!(final_answer(&partial), None);
+    }
+    rows.as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","id":"next"}));
+    assert_eq!(final_answer(&rows), None);
+}
+

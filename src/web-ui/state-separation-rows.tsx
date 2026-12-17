@@ -85,7 +85,7 @@ export function prohibitionsRowText(enabled: boolean | undefined, known: boolean
 /** The runtime of the hooks, as the owner reads it. */
 export function hooksRuntimeRowText(enabled: boolean | undefined, known: boolean): string {
   if (!known) return "состояние неизвестно";
-  return enabled === true ? "хуки Agent Herder выполняются" : "хуки Agent Herder выключены";
+  return enabled === true ? "хуки BezHarness выполняются" : "хуки BezHarness выключены";
 }
 
 /** The quota guard of Codex, as the owner reads it. */
@@ -195,7 +195,7 @@ export function stateSeparationRows(input: {
   return [
     { label: "Остановка сессии", value: sessionStopText(input.held, input.heldFailed) },
     { label: "Запреты хуков", value: prohibitionsRowText(input.prohibitionsEnabled, input.hooksKnown) },
-    { label: "Хуки Agent Herder", value: hooksRuntimeRowText(input.hooksEnabled, input.hooksKnown) },
+    { label: "Хуки BezHarness", value: hooksRuntimeRowText(input.hooksEnabled, input.hooksKnown) },
     { label: "Квотный гард", value: quotaGuardRowText(input.quota, input.quotaFailed) },
     {
       label: "Аварийная пауза уведомлений",

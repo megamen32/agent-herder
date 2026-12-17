@@ -8,6 +8,7 @@ use std::{
 struct ProcStat {
     start_ticks: u64,
     state: char,
+    parent_pid: u32,
 }
 fn boot_id() -> io::Result<String> {
     let v = fs::read_to_string("/proc/sys/kernel/random/boot_id")?
@@ -22,11 +23,14 @@ fn proc_stat(pid: u32) -> io::Result<ProcStat> {
     if pid == 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"));
     }
-    let raw = fs::read_to_string(format!("/proc/{pid}/stat"))?;
-    let tail = raw
-        .rsplit_once(") ")
-        .ok_or_else(|| io::Error::other("invalid proc stat"))?
-        .1;
+    parse_proc_stat(&fs::read(format!("/proc/{pid}/stat"))?)
+}
+fn parse_proc_stat(raw: &[u8]) -> io::Result<ProcStat> {
+    // comm is arbitrary kernel bytes, including ')' and invalid UTF-8. Only
+    // the fields after its final delimiter form the ASCII identity snapshot.
+    let end = raw.windows(2).rposition(|pair| pair == b") ")
+        .ok_or_else(|| io::Error::other("invalid proc stat"))?;
+    let tail = std::str::from_utf8(&raw[end + 2..]).map_err(io::Error::other)?;
     let fields: Vec<&str> = tail.split_whitespace().collect();
     let state = fields
         .first()
@@ -37,7 +41,34 @@ fn proc_stat(pid: u32) -> io::Result<ProcStat> {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|v| *v > 0)
         .ok_or_else(|| io::Error::other("missing process birth identity"))?;
-    Ok(ProcStat { state, start_ticks })
+    let parent_pid = fields
+        .get(1)
+        .and_then(|v| v.parse::<u32>().ok())
+        .ok_or_else(|| io::Error::other("missing process parent identity"))?;
+    Ok(ProcStat {
+        state,
+        start_ticks,
+        parent_pid,
+    })
+}
+
+#[cfg(test)]
+mod proc_stat_tests {
+    use super::*;
+
+    #[test]
+    fn review_proc_stat_accepts_non_utf8_comm_and_checks_identity_fields() {
+        for comm in [b"normal".as_slice(), b"bad\xff) embedded (name"] {
+            let mut raw = b"7 (".to_vec();
+            raw.extend_from_slice(comm);
+            raw.extend_from_slice(b") S 42 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 123\n");
+            let stat = parse_proc_stat(&raw).expect("comm is arbitrary kernel bytes");
+            assert_eq!((stat.state, stat.parent_pid, stat.start_ticks), ('S', 42, 123));
+        }
+        for raw in [b"7 invalid".as_slice(), b"7 (name) S invalid", b"7 (name) S 42"] {
+            assert!(parse_proc_stat(raw).is_err());
+        }
+    }
 }
 pub fn capture_process(pid: u32, node_ref: &str) -> io::Result<ProcessIdentity> {
     let boot = boot_id()?;
@@ -75,36 +106,117 @@ pub(crate) fn initialize_supervision(_scope: Option<&super::ProcessTreeScope>) -
     }
 }
 fn direct_children(pid: u32) -> io::Result<Vec<u32>> {
-    let raw = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))?;
+    let raw = match fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return children_from_proc_scan(pid);
+        }
+        Err(error) => return Err(error),
+    };
     raw.split_whitespace()
         .map(|v| v.parse::<u32>().map_err(io::Error::other))
         .collect()
 }
+
+/// Some Linux execution environments expose proc stat but omit task/children.
+/// Enumeration is only used to find candidates: pidfds still pin every signal,
+/// and subreaper ECHILD remains the decisive proof that the tree has stopped.
+fn children_from_proc_scan(pid: u32) -> io::Result<Vec<u32>> {
+    let parent = proc_stat(pid)?;
+    let mut children = Vec::new();
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(child) = entry
+            .file_name()
+            .to_str()
+            .and_then(|value| value.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        match proc_stat(child) {
+            Ok(stat) if stat.parent_pid == pid => children.push(child),
+            Ok(_) => (),
+            // Unknown candidate processes are not proof of our tree's state.
+            // Permission-denied candidates may belong to another UID under hidepid.
+            // The owned subreaper's ECHILD remains the final tree-empty proof.
+            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => (),
+            Err(error) => return Err(error),
+        }
+    }
+    let current = proc_stat(pid)?;
+    if current.start_ticks != parent.start_ticks || matches!(current.state, 'Z' | 'X' | 'x') {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "enumerated process identity disappeared",
+        ));
+    }
+    children.sort_unstable();
+    Ok(children)
+}
 pub(crate) fn descendants(worker_pid: u32, node_ref: &str) -> io::Result<Vec<ProcessIdentity>> {
-    let mut pending = vec![worker_pid];
+    let mut pending = vec![capture_process(worker_pid, node_ref)?];
     let mut seen = BTreeSet::from([worker_pid]);
     let mut result = Vec::new();
     while let Some(parent) = pending.pop() {
-        let children = match direct_children(parent) {
+        // A queued PID may have exited and been reused since it was captured.
+        // Never traverse a new process that happens to have the same number.
+        match capture_process(parent.pid, node_ref) {
+            Ok(actual) if actual == parent => (),
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && parent.pid != worker_pid => {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+        let children = match direct_children(parent.pid) {
             Ok(v) => v,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && parent != worker_pid => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && parent.pid != worker_pid => continue,
             Err(e) => return Err(e),
         };
         for pid in children {
-            if !seen.insert(pid) {
+            if seen.contains(&pid) {
                 continue;
             }
-            match capture_process(pid, node_ref) {
-                Ok(identity) => {
-                    result.push(identity);
-                    pending.push(pid);
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e),
+            let child = match proc_stat(pid) {
+                Ok(stat) => stat,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let current_parent = match capture_process(parent.pid, node_ref) {
+                Ok(identity) => identity,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if let Some(identity) = child_from_snapshot(&parent, &current_parent, pid, &child) {
+                seen.insert(pid);
+                result.push(identity.clone());
+                pending.push(identity);
             }
         }
     }
     Ok(result)
+}
+
+/// PPID and child birth must come from the same kernel snapshot, bracketed by
+/// exact parent-generation checks. Final signalling separately pins a pidfd.
+fn child_from_snapshot(
+    expected_parent: &ProcessIdentity,
+    current_parent: &ProcessIdentity,
+    child_pid: u32,
+    child: &ProcStat,
+) -> Option<ProcessIdentity> {
+    if expected_parent != current_parent
+        || child.parent_pid != expected_parent.pid
+        || matches!(child.state, 'Z' | 'X' | 'x')
+    {
+        return None;
+    }
+    Some(ProcessIdentity {
+        node_ref: expected_parent.node_ref.clone(),
+        boot_id: expected_parent.boot_id.clone(),
+        pid: child_pid,
+        start_ticks: child.start_ticks,
+    })
 }
 /// Linux pidfds close the PID-reuse race between identity validation and signal.
 fn signal_identity(expected: &ProcessIdentity, signal: i32) -> io::Result<()> {
@@ -258,4 +370,51 @@ pub(crate) fn completion_evidence() -> &'static str {
 }
 pub(crate) fn empty_scope_evidence() -> &'static str {
     "owned_cgroup_empty"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_reuse_snapshot_rejects_replaced_parent_and_foreign_child() {
+        let parent = ProcessIdentity {
+            node_ref: "node".into(),
+            boot_id: "boot".into(),
+            pid: 40,
+            start_ticks: 100,
+        };
+        let child = ProcStat {
+            parent_pid: 40,
+            start_ticks: 200,
+            state: 'S',
+        };
+        let mut reused = parent.clone();
+        reused.start_ticks += 1;
+        assert!(child_from_snapshot(&parent, &reused, 41, &child).is_none());
+        let foreign = ProcStat {
+            parent_pid: 99,
+            ..child
+        };
+        assert!(child_from_snapshot(&parent, &parent, 41, &foreign).is_none());
+        let accepted = child_from_snapshot(&parent, &parent, 41, &child).unwrap();
+        assert_eq!((accepted.pid, accepted.start_ticks), (41, 200));
+    }
+
+    #[test]
+    fn proc_scan_fallback_finds_only_direct_children_and_refuses_a_gone_parent() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        let observed = children_from_proc_scan(std::process::id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(observed.unwrap().contains(&child_pid));
+        assert_eq!(
+            children_from_proc_scan(child_pid).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
 }

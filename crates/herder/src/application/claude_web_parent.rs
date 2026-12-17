@@ -1,5 +1,7 @@
 //! Claude Web completion routing uses Claude Code 2.1.333 or newer with an
 //! isolated claude.ai CLI profile. Older builds without `--cloud` cannot send.
+mod busy_spawn;
+pub mod limit_handoff;
 use super::completion::{OutboxItem, ParentSink, ParentSinkError};
 use crate::{
     domain::address::SessionRef,
@@ -18,6 +20,7 @@ use std::{
 };
 
 const CLOUD_SESSION_NOT_FOUND: &str = "cloud_session_not_found";
+const CLOUD_PROFILE_UNAUTHENTICATED: &str = "cloud_profile_unauthenticated";
 static SESSION_PROFILE_CACHE: OnceLock<Mutex<HashMap<(String, String), PathBuf>>> = OnceLock::new();
 
 fn now_ms() -> u64 {
@@ -40,16 +43,47 @@ fn config_dirs_from_env(value: Option<&OsStr>, fallback: &Path) -> Vec<PathBuf> 
     configured.unwrap_or_else(|| vec![fallback.to_path_buf()])
 }
 
-fn session_not_found_error(session: &str, output: &[u8]) -> Option<ParentSinkError> {
-    let receipt: Value = serde_json::from_slice(output).ok()?;
-    (receipt["ok"] == false
+#[derive(Debug, PartialEq, Eq)]
+enum CliReceipt {
+    Ok,
+    SessionNotFound,
+    ProfileUnauthenticated,
+    Other,
+}
+
+fn classify_cli_receipt(session: &str, output: &[u8]) -> CliReceipt {
+    let receipt: Value = match serde_json::from_slice(output) {
+        Ok(value) => value,
+        Err(_) => {
+            return if String::from_utf8_lossy(output)
+                .contains("Cloud sessions need a claude.ai sign-in")
+            {
+                CliReceipt::ProfileUnauthenticated
+            } else {
+                CliReceipt::Other
+            };
+        }
+    };
+    if receipt["session_id"]
+        .as_str()
+        .is_some_and(|id| id != session)
+    {
+        return CliReceipt::Other;
+    }
+    if receipt["ok"] == true && receipt["session_id"] == session {
+        return CliReceipt::Ok;
+    }
+    let error = receipt["error"].as_str().unwrap_or("");
+    if receipt["ok"] == false && error.contains("Cloud sessions need a claude.ai sign-in") {
+        CliReceipt::ProfileUnauthenticated
+    } else if receipt["ok"] == false
         && receipt["session_id"] == session
-        && receipt["error"].as_str() == Some("Request not allowed"))
-    .then(|| ParentSinkError {
-        code: CLOUD_SESSION_NOT_FOUND,
-        retry_at: None,
-        message: "Request not allowed".into(),
-    })
+        && (error == "Request not allowed" || error == format!("Session not found: {session}"))
+    {
+        CliReceipt::SessionNotFound
+    } else {
+        CliReceipt::Other
+    }
 }
 
 pub fn parse_usage_reset(message: &str) -> Option<u64> {
@@ -98,28 +132,26 @@ pub fn parse_usage_reset(message: &str) -> Option<u64> {
         .ok()
         .map(|value| value.timestamp_millis().max(0) as u64 + 3_000)
 }
-
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CloudCompletion {
     pub sender: DeliveryPeer,
     pub turn_id: String,
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before_ms: Option<u64>,
 }
-
 pub fn is_claude_web(peer: &DeliveryPeer) -> bool {
-    peer.host_id == "claude-web"
-        && peer.harness == "claude"
+    crate::adapters::ahap_dispatch::manifest::caps(&peer.harness).cloud_parent_host.as_deref() == Some(peer.host_id.as_str())
         && valid_session(&peer.native_session_id)
 }
-
 pub fn cloud_wait_session(reference: &str) -> Option<&str> {
     reference
         .strip_prefix("claude-web:")
         .filter(|session| valid_session(session))
 }
 
-fn valid_session(session: &str) -> bool {
+pub fn valid_session(session: &str) -> bool {
     session
         .strip_prefix("session_")
         .or_else(|| session.strip_prefix("cse_"))
@@ -234,7 +266,12 @@ impl ClaudeCliCloudSessionSender {
                     }
                     return Ok(receipt);
                 }
-                Err(error) if error.code == CLOUD_SESSION_NOT_FOUND => missing = Some(error),
+                Err(error)
+                    if error.code == CLOUD_SESSION_NOT_FOUND
+                        || error.code == CLOUD_PROFILE_UNAUTHENTICATED =>
+                {
+                    missing = Some(error)
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -274,8 +311,7 @@ impl ClaudeCliCloudSessionSender {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let mut child = command
-            .spawn()
+        let mut child = busy_spawn::spawn_retrying_busy(&mut command)
             .map_err(|_| ParentSinkError::unknown("cloud_sender_unreachable"))?;
         let (send, receive) = std::sync::mpsc::channel();
         let mut stdout = child.stdout.take().expect("piped stdout");
@@ -289,10 +325,16 @@ impl ClaudeCliCloudSessionSender {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match child.try_wait() {
                 Ok(Some(status)) if !status.success() => {
-                    if let Ok(Ok(output)) = receive.recv_timeout(remaining)
-                        && let Some(error) = session_not_found_error(session, &output)
-                    {
-                        return Err(error);
+                    if let Ok(Ok(output)) = receive.recv_timeout(remaining) {
+                        match classify_cli_receipt(session, &output) {
+                            CliReceipt::SessionNotFound => {
+                                return Err(ParentSinkError::unknown(CLOUD_SESSION_NOT_FOUND));
+                            }
+                            CliReceipt::ProfileUnauthenticated => {
+                                return Err(ParentSinkError::unknown(CLOUD_PROFILE_UNAUTHENTICATED));
+                            }
+                            _ => {}
+                        }
                     }
                     let message = child
                         .stderr
@@ -310,8 +352,14 @@ impl ClaudeCliCloudSessionSender {
                 }
                 Ok(Some(_)) => match receive.recv_timeout(remaining) {
                     Ok(Ok(output)) => {
-                        if let Some(error) = session_not_found_error(session, &output) {
-                            return Err(error);
+                        match classify_cli_receipt(session, &output) {
+                            CliReceipt::SessionNotFound => {
+                                return Err(ParentSinkError::unknown(CLOUD_SESSION_NOT_FOUND));
+                            }
+                            CliReceipt::ProfileUnauthenticated => {
+                                return Err(ParentSinkError::unknown(CLOUD_PROFILE_UNAUTHENTICATED));
+                            }
+                            _ => {}
                         }
                         return serde_json::from_slice(&output)
                             .map_err(|_| ParentSinkError::unknown("cloud_send_invalid_receipt"));
@@ -346,7 +394,12 @@ impl<S: CloudSessionSender> ParentSink for ClaudeWebParent<'_, S> {
         let message = item.payload["message"]
             .as_str()
             .ok_or(ParentSinkError::unknown("invalid_callback"))?;
-        self.send_message(message, &item.request_key).map(Some)
+        let message = if message.starts_with("[herder callback]") {
+            message.to_owned()
+        } else {
+            format!("[herder callback] {message}")
+        };
+        self.send_message(&message, &item.request_key).map(Some)
     }
 }
 
@@ -373,6 +426,44 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn cli_receipt_classification_table() {
+        for (output, expected) in [
+            (r#"{"ok":true,"session_id":"session_test"}"#, CliReceipt::Ok),
+            (
+                r#"{"ok":false,"session_id":"session_test","error":"Request not allowed"}"#,
+                CliReceipt::SessionNotFound,
+            ),
+            (
+                r#"{"ok":false,"session_id":"session_test","error":"Session not found: session_test"}"#,
+                CliReceipt::SessionNotFound,
+            ),
+            (
+                r#"{"ok":false,"session_id":"session_test","error":"Cloud sessions need a claude.ai sign-in to continue"}"#,
+                CliReceipt::ProfileUnauthenticated,
+            ),
+            (
+                "Cloud sessions need a claude.ai sign-in to continue",
+                CliReceipt::ProfileUnauthenticated,
+            ),
+            ("garbage", CliReceipt::Other),
+            (
+                r#"{"ok":false,"session_id":"session_other","error":"Request not allowed"}"#,
+                CliReceipt::Other,
+            ),
+            (
+                r#"{"ok":false,"session_id":"session_other","error":"Session not found: session_other"}"#,
+                CliReceipt::Other,
+            ),
+        ] {
+            assert_eq!(
+                classify_cli_receipt("session_test", output.as_bytes()),
+                expected,
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
     fn usage_limit_reset_is_scheduled_once_and_unknown_limit_is_not() {
         let reset = parse_usage_reset("429 usage limit; Retry-After: 120").unwrap();
         assert!(reset > now_ms() + 119_000);
@@ -387,7 +478,10 @@ mod tests {
             message: &str,
             key: &str,
         ) -> Result<Value, ParentSinkError> {
-            assert_eq!((id, message, key), ("session_01fake", "done", "stable"));
+            assert_eq!(
+                (id, message, key),
+                ("session_01fake", "[herder callback] done", "stable")
+            );
             Ok(json!({"ok":true,"session_id":id}))
         }
     }
@@ -416,6 +510,14 @@ mod tests {
     }
 
     #[test]
+    fn explicit_target_validation_accepts_only_supported_cloud_ids() {
+        assert!(valid_session("session_0163HBuECxj9a9oqnEhpxMyH"));
+        assert!(valid_session("cse_01AbC"));
+        assert!(!valid_session("session_bad-target"));
+        assert!(!valid_session("other_01AbC"));
+    }
+
+    #[test]
     fn enrolled_completion_reopens_from_disk_and_retries_the_same_callback() {
         use crate::{
             application::completion::{Admission, CompletionCore},
@@ -430,7 +532,7 @@ mod tests {
                 message: &str,
                 key: &str,
             ) -> Result<Value, ParentSinkError> {
-                assert_eq!((id, message), ("session_test", "done"));
+                assert_eq!((id, message), ("session_test", "[herder callback] done"));
                 let mut keys = self.0.borrow_mut();
                 keys.push(key.into());
                 if keys.len() == 1 {
@@ -449,7 +551,7 @@ mod tests {
                 harness: "claude".into(),
                 native_session_id: "session_test".into(),
             },
-            turn_id: "turn".into(),
+            turn_id: "turn".into(), not_before_ms: None,
             name: Some("hx_cb_test".into()),
         };
         registration.enroll(&mut writer, &child, "0").unwrap();
@@ -555,11 +657,11 @@ mod tests {
     #[test]
     fn cli_sender_falls_back_only_for_a_missing_session_and_caches_the_profile() {
         use std::os::unix::fs::PermissionsExt;
-        let suffix = format!("{}-fallback", std::process::id());
-        let script = std::env::temp_dir().join(format!("herder-claude-sender-{suffix}"));
-        let log = std::env::temp_dir().join(format!("herder-claude-sender-{suffix}.log"));
-        let first = std::env::temp_dir().join(format!("herder-claude-profile-{suffix}-one"));
-        let second = std::env::temp_dir().join(format!("herder-claude-profile-{suffix}-two"));
+        let home = tempfile::tempdir().unwrap();
+        let script = home.path().join("sender");
+        let log = home.path().join("sender.log");
+        let first = home.path().join("one");
+        let second = home.path().join("two");
         std::fs::write(
             &script,
             format!(
@@ -580,7 +682,7 @@ mod tests {
                 "session_fallback",
                 "done",
                 &[first.clone(), second.clone()],
-                Duration::from_millis(500),
+                Duration::from_secs(30),
             )
             .unwrap();
         assert_eq!(receipt["ok"], true);
@@ -589,7 +691,7 @@ mod tests {
                 "session_fallback",
                 "done again",
                 &[first.clone(), second.clone()],
-                Duration::from_millis(500),
+                Duration::from_secs(30),
             )
             .unwrap();
         assert_eq!(

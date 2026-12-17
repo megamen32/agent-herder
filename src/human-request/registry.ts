@@ -137,7 +137,7 @@ export interface HumanRequestRecord {
   receipt?: string;
   /** False fences ambiguous/admitted failures even if their reason looks retryable. */
   resumeRetryable?: boolean;
-  /** Durable resume_after wait that continues this request; an admitted answer invalidates it. */
+  /** Durable wait that continues this request; an admitted answer invalidates it. */
   resumeWaitId?: string;
   /** Atomic answer-or-timeout winner; written once under the durable file lock. */
   resumeWaitWinner?: "answer" | "timeout";
@@ -620,7 +620,7 @@ export class HumanRequestRegistry {
   }
 
   /**
-   * Bind this request to the durable resume_after wait that continues it.
+   * Bind this request to the durable wait that continues it.
    * One request owns one wait; a repeated identical bind is idempotent.
    */
   async bindResumeWait(requestId: string, waitId: string): Promise<HumanRequestRecord> {

@@ -1,0 +1,542 @@
+//! Connection ownership for registered owner databases. Provisioning and migration
+//! tools which have not started an owner continue to use independent connections.
+use super::Writer;
+use rusqlite::{Connection, Error, OpenFlags, Result};
+use std::{
+    collections::{HashMap, VecDeque},
+    ops::{Deref, DerefMut},
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+
+const READERS: usize = 16;
+const SLOW: Duration = Duration::from_millis(250);
+const BUSY: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy)]
+pub(crate) enum Wait {
+    Try,
+    Until(Instant),
+    Forever,
+}
+impl Wait {
+    pub(crate) fn bounded(duration: Duration) -> Self {
+        Self::Until(Instant::now() + duration)
+    }
+}
+
+/// Admission precedes the cross-process gate. No queued request holds a DB lock.
+pub(crate) trait AuthorityStore {
+    type Read;
+    type Write;
+    type Error;
+    fn reader(&self, path: &Path, wait: Wait) -> std::result::Result<Self::Read, Self::Error>;
+    fn writer(&self, wait: Wait) -> std::result::Result<Self::Write, Self::Error>;
+    #[cfg(test)]
+    fn stats(&self) -> Option<Stats>;
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct Stats {
+    pub reader_opens: u64,
+    pub writer_opens: u64,
+    pub reuses: u64,
+    pub waits: u64,
+    pub timeouts: u64,
+    pub writer_try_busy: u64,
+}
+
+#[derive(Default)]
+struct Lane {
+    active: usize,
+    idle: Vec<Connection>,
+    queue: VecDeque<u64>,
+    next: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Role {
+    Reader,
+    Writer,
+}
+impl Role {
+    fn limit(self) -> usize {
+        match self {
+            Self::Reader => READERS,
+            Self::Writer => 1,
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    readers: Lane,
+    writer: Lane,
+    stats: Stats,
+}
+impl State {
+    fn lane(&mut self, role: Role) -> &mut Lane {
+        match role {
+            Role::Reader => &mut self.readers,
+            Role::Writer => &mut self.writer,
+        }
+    }
+}
+
+type Identity = (u64, u64);
+#[cfg(unix)]
+fn identity(path: &Path) -> Option<Identity> {
+    use std::os::unix::fs::MetadataExt;
+    let m = path.symlink_metadata().ok()?;
+    (m.is_file() && m.nlink() == 1).then_some((m.dev(), m.ino()))
+}
+#[cfg(not(unix))]
+fn identity(_: &Path) -> Option<Identity> {
+    None
+}
+
+struct Pool {
+    file: Identity,
+    state: Mutex<State>,
+    ready: Condvar,
+}
+static POOLS: LazyLock<Mutex<HashMap<PathBuf, Arc<Pool>>>> = LazyLock::new(Default::default);
+
+pub(crate) fn register(path: &Path, file: Identity) -> Result<()> {
+    if identity(path) != Some(file) {
+        return Err(Error::InvalidPath(path.into()));
+    }
+    let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
+    if pools.get(path).is_none_or(|p| p.file != file) {
+        pools.insert(
+            path.into(),
+            Arc::new(Pool {
+                file,
+                state: Default::default(),
+                ready: Condvar::new(),
+            }),
+        );
+    }
+    Ok(())
+}
+
+struct Sqlite(Option<Arc<Pool>>);
+pub(crate) fn store(
+    path: &Path,
+) -> impl AuthorityStore<Read = Writer, Write = Reservation, Error = Error> + use<> {
+    Sqlite(
+        POOLS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .cloned(),
+    )
+}
+
+fn busy() -> Error {
+    Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None)
+}
+
+#[derive(Debug, PartialEq)]
+enum Admission {
+    Take,
+    Reject,
+    Expire,
+    Enqueue,
+    Park,
+}
+
+fn budget(wait: Wait, now: Instant) -> Option<Duration> {
+    match wait {
+        Wait::Try => Some(Duration::ZERO),
+        Wait::Forever => Some(BUSY),
+        Wait::Until(end) => end
+            .checked_duration_since(now)
+            .filter(|d| !d.is_zero())
+            .map(|d| d.min(BUSY)),
+    }
+}
+
+fn admission(
+    wait: Wait,
+    now: Instant,
+    available: bool,
+    first: Option<u64>,
+    ticket: Option<u64>,
+) -> Admission {
+    if budget(wait, now).is_none() {
+        Admission::Expire
+    } else if available && first == ticket {
+        Admission::Take
+    } else if matches!(wait, Wait::Try) {
+        Admission::Reject
+    } else if ticket.is_none() {
+        Admission::Enqueue
+    } else {
+        Admission::Park
+    }
+}
+
+#[test]
+fn admission_preserves_the_original_budget_and_queue_order() {
+    use Admission::*;
+    let now = Instant::now();
+    let end = Wait::Until(now);
+    for (wait, free, first, own, expected) in [
+        (Wait::Try, true, None, None, Take),
+        (Wait::Try, false, None, None, Reject),
+        (Wait::Try, true, Some(1), None, Reject),
+        (Wait::Forever, false, None, None, Enqueue),
+        (Wait::Forever, true, Some(1), Some(2), Park),
+        (Wait::Forever, true, Some(1), Some(1), Take),
+        (end, true, Some(1), Some(1), Expire),
+        (end, true, None, None, Expire),
+    ] {
+        assert_eq!(admission(wait, now, free, first, own), expected);
+    }
+    let remaining = Duration::from_millis(100);
+    assert_eq!(budget(Wait::Until(now + remaining), now), Some(remaining));
+}
+
+impl Sqlite {
+    fn reserve(&self, role: Role, wait: Wait) -> Result<Reservation> {
+        let start = Instant::now();
+        let Some(pool) = &self.0 else {
+            return Ok(Reservation {
+                wait,
+                pool: None,
+                role,
+                start,
+            });
+        };
+        let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ticket = None;
+        loop {
+            let lane = state.lane(role);
+            match admission(
+                wait,
+                Instant::now(),
+                lane.active < role.limit(),
+                lane.queue.front().copied(),
+                ticket,
+            ) {
+                Admission::Take => {
+                    if ticket.is_some() {
+                        lane.queue.pop_front();
+                    }
+                    lane.active += 1;
+                    pool.ready.notify_all();
+                    break;
+                }
+                Admission::Reject => {
+                    if role == Role::Writer {
+                        state.stats.writer_try_busy += 1;
+                        let count = state.stats.writer_try_busy;
+                        if count.is_power_of_two() || count.is_multiple_of(1024) {
+                            drop(state);
+                            report_refusal(count);
+                        }
+                    }
+                    return Err(busy());
+                }
+                Admission::Expire => {
+                    lane.queue.retain(|t| Some(*t) != ticket);
+                    state.stats.timeouts += 1;
+                    pool.ready.notify_all();
+                    slow("queue_timeout", role, start);
+                    return Err(busy());
+                }
+                Admission::Enqueue => {
+                    lane.next = lane.next.wrapping_add(1);
+                    ticket = Some(lane.next);
+                    lane.queue.push_back(lane.next);
+                    state.stats.waits += 1;
+                    #[cfg(test)]
+                    pool.ready.notify_all();
+                }
+                Admission::Park => {}
+            }
+            state = match wait {
+                Wait::Until(deadline) => {
+                    pool.ready
+                        .wait_timeout(state, deadline.saturating_duration_since(Instant::now()))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                _ => pool.ready.wait(state).unwrap_or_else(|e| e.into_inner()),
+            };
+        }
+        drop(state);
+        slow("queue_wait", role, start);
+        Ok(Reservation {
+            wait,
+            pool: Some(pool.clone()),
+            role,
+            start: Instant::now(),
+        })
+    }
+}
+
+impl AuthorityStore for Sqlite {
+    type Read = Writer;
+    type Write = Reservation;
+    type Error = Error;
+    fn reader(&self, path: &Path, wait: Wait) -> Result<Writer> {
+        self.reserve(Role::Reader, wait)?.open(path)
+    }
+    fn writer(&self, wait: Wait) -> Result<Reservation> {
+        self.reserve(Role::Writer, wait)
+    }
+    #[cfg(test)]
+    fn stats(&self) -> Option<Stats> {
+        Some(self.0.as_ref()?.state.lock().ok()?.stats)
+    }
+}
+
+pub(crate) struct Reservation {
+    wait: Wait,
+    pool: Option<Arc<Pool>>,
+    role: Role,
+    start: Instant,
+}
+impl Reservation {
+    pub(crate) fn open(self, path: &Path) -> Result<Writer> {
+        let remaining = || budget(self.wait, Instant::now()).ok_or_else(busy);
+        remaining()?;
+        let read = self.role == Role::Reader;
+        let cached = if let Some(pool) = &self.pool {
+            if identity(path) != Some(pool.file) {
+                return Err(Error::InvalidPath(path.into()));
+            }
+            let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            let db = state.lane(self.role).idle.pop();
+            if db.is_some() {
+                state.stats.reuses += 1;
+            } else if read {
+                state.stats.reader_opens += 1;
+            } else {
+                state.stats.writer_opens += 1;
+            }
+            let s = state.stats;
+            if (s.reader_opens + s.writer_opens + s.reuses).is_multiple_of(1024) {
+                drop(state);
+                eprintln!(
+                    "authority operation=pool reader_opens={} writer_opens={} reuses={} waits={} timeouts={} writer_try_busy={}",
+                    s.reader_opens,
+                    s.writer_opens,
+                    s.reuses,
+                    s.waits,
+                    s.timeouts,
+                    s.writer_try_busy
+                );
+            }
+            db
+        } else {
+            None
+        };
+        let db = match cached {
+            Some(db) => db,
+            None => {
+                let db = Connection::open_with_flags(
+                    path,
+                    if read {
+                        OpenFlags::SQLITE_OPEN_READ_ONLY
+                    } else {
+                        OpenFlags::SQLITE_OPEN_READ_WRITE
+                    },
+                )?;
+                if self.pool.is_some() && !read {
+                    observe_transactions(&db);
+                }
+                db
+            }
+        };
+        db.busy_timeout(remaining()?)?;
+        let version: i32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if !matches!(version, 1..=5) {
+            return Err(Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA),
+                Some(format!("unsupported store schema version {version}")),
+            ));
+        }
+        if !read && version >= 2 {
+            db.busy_timeout(remaining()?)?;
+            Writer::validate_schema(&db, version)?;
+        }
+        remaining()?;
+        let db = Writer::configure(db, version)?;
+        db.busy_timeout(remaining()?)?;
+        if self
+            .pool
+            .as_ref()
+            .is_some_and(|p| identity(path) != Some(p.file))
+        {
+            return Err(Error::InvalidPath(path.into()));
+        }
+        Ok(Writer {
+            connection: Lease {
+                db: Some(db),
+                permit: Some(self),
+            },
+        })
+    }
+}
+
+// A stalled log sink must not block a nonblocking writer request.
+fn report_refusal(count: u64) {
+    use std::{
+        io::Write,
+        sync::{OnceLock, mpsc},
+    };
+    static LOG: OnceLock<mpsc::SyncSender<u64>> = OnceLock::new();
+    let sender = LOG.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let _ = std::thread::Builder::new()
+            .name("writer-log".into())
+            .spawn(move || {
+                for n in rx {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "authority operation=writer_refused writer_try_busy={n}"
+                    );
+                }
+            });
+        tx
+    });
+    let _ = sender.try_send(count);
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(pool) = &self.pool {
+            slow("checkout", self.role, self.start);
+            pool.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lane(self.role)
+                .active -= 1;
+            pool.ready.notify_all();
+        }
+    }
+}
+
+pub(crate) struct Lease {
+    db: Option<Connection>,
+    permit: Option<Reservation>,
+}
+impl From<Connection> for Lease {
+    fn from(db: Connection) -> Self {
+        Self {
+            db: Some(db),
+            permit: None,
+        }
+    }
+}
+impl Deref for Lease {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.db.as_ref().expect("live lease")
+    }
+}
+impl DerefMut for Lease {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.db.as_mut().expect("live lease")
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let Some(permit) = &self.permit else { return };
+        let Some(pool) = &permit.pool else { return };
+        let Some(db) = self.db.take() else { return };
+        if !db.is_autocommit() && db.execute_batch("ROLLBACK").is_err() {
+            return;
+        }
+        if std::thread::panicking() || !db.is_autocommit() {
+            return;
+        }
+        pool.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lane(permit.role)
+            .idle
+            .push(db);
+    }
+}
+
+fn slow(operation: &str, role: Role, start: Instant) {
+    let elapsed = start.elapsed();
+    if elapsed >= SLOW {
+        eprintln!(
+            "authority operation={operation} role={role:?} elapsed_ms={}",
+            elapsed.as_millis()
+        );
+    }
+}
+
+// Measure the dirty interval separately from the gate/lease (which may span native IO).
+fn observe_transactions(db: &Connection) {
+    let start = Arc::new(Mutex::new(None::<Instant>));
+    let first = start.clone();
+    db.update_hook(Some(
+        move |_: rusqlite::hooks::Action, _: &str, _: &str, _: i64| {
+            first
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(Instant::now);
+        },
+    ));
+    let commit = start.clone();
+    db.commit_hook(Some(move || {
+        if let Some(t) = commit.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            slow("transaction_commit", Role::Writer, t);
+        }
+        false
+    }));
+    db.rollback_hook(Some(move || {
+        if let Some(t) = start.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            slow("transaction_rollback", Role::Writer, t);
+        }
+    }));
+}
+
+#[test]
+fn one_writer_queues_in_order_and_timeout_removes_its_ticket() {
+    let pool = Arc::new(Pool {
+        file: (0, 0),
+        state: Default::default(),
+        ready: Condvar::new(),
+    });
+    let store = Sqlite(Some(pool.clone()));
+    let first = store.writer(Wait::Try).unwrap();
+    assert!(
+        store
+            .writer(Wait::bounded(Duration::from_millis(1)))
+            .is_err()
+    );
+    assert!(store.reserve(Role::Reader, Wait::Try).is_ok());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for id in 1..=2 {
+            let tx = tx.clone();
+            let store = &store;
+            scope.spawn(move || {
+                let _permit = store.writer(Wait::bounded(BUSY)).unwrap();
+                tx.send(id).unwrap();
+            });
+            let (s, _) = pool
+                .ready
+                .wait_timeout_while(pool.state.lock().unwrap(), BUSY, |s| {
+                    s.writer.queue.len() < id
+                })
+                .unwrap();
+            assert_eq!(s.writer.queue.len(), id);
+        }
+        assert!(store.writer(Wait::Try).is_err());
+        drop(first);
+        assert_eq!(rx.recv_timeout(BUSY).unwrap(), 1);
+        assert_eq!(rx.recv_timeout(BUSY).unwrap(), 2);
+    });
+    assert_eq!(store.stats().unwrap().timeouts, 1);
+    assert_eq!(store.stats().unwrap().writer_try_busy, 1);
+}

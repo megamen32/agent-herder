@@ -1,6 +1,6 @@
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 
-export const NOTICEPLACE_HERDER_MCP_URL = 'https://mcp.bezrabotnyi.com/server/shell-roomhacker-server-100-agentherder/mcp';
+export const NOTICEPLACE_HERDER_MCP_URL = 'https://mcp.bezrabotnyi.com/server/agent-herder/mcp';
 
 export type NoticePlaceMcpClient = {
   connect(transport: unknown): Promise<void>;
@@ -18,6 +18,7 @@ export class NoticePlaceMcpPort {
     private readonly clientFactory: () => NoticePlaceMcpClient = () => new Client({ name: 'agent-herder-noticeplace-v1', version: '1' }) as unknown as NoticePlaceMcpClient,
     private readonly transportFactory: NoticePlaceMcpTransportFactory = (url, tokenProvider) =>
       new StreamableHTTPClientTransport(url, { authProvider: { token: tokenProvider } }),
+    private readonly endpoint: string = NOTICEPLACE_HERDER_MCP_URL,
   ) {}
 
   private async connected(): Promise<NoticePlaceMcpClient> {
@@ -26,7 +27,7 @@ export class NoticePlaceMcpPort {
       this.connecting = (async () => {
         const client = this.clientFactory();
         try {
-          await client.connect(this.transportFactory(new URL(NOTICEPLACE_HERDER_MCP_URL), this.tokenProvider));
+          await client.connect(this.transportFactory(new URL(this.endpoint), this.tokenProvider));
           this.client = client;
           return client;
         } catch (error) {

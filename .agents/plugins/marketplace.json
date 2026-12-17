@@ -1,7 +1,7 @@
 {
   "name": "agent-herder-local",
   "interface": {
-    "displayName": "Agent Herder Local"
+    "displayName": "BezHarness Local"
   },
   "plugins": [
     {

@@ -15,6 +15,11 @@ pub(super) enum Page {
     Zai(ZaiReader),
 }
 
+#[test]
+fn cold_account_limit_still_uses_the_not_submitted_refusal() {
+    assert_eq!(RpcError::from(ChatGptReadError::ProviderStatus(429)), RpcError::Unavailable);
+}
+
 impl From<ChatGptReadError> for RpcError {
     fn from(value: ChatGptReadError) -> Self {
         match value {
@@ -52,12 +57,13 @@ impl Page {
                 PageConnection::anchor(link.clone(), config.identity.clone()),
                 false,
             )),
+            None if config.bezbrowser.is_some() && matches!(config.provider, Provider::ChatGpt) => super::tab_open::open(config, super::tab_choice::Intent::Anchor).await,
             None if config.bezbrowser.is_some() => Self::verified_bezbrowser(config, None).await,
             None => Self::attach(config, &config.identity.target_id).await,
         }
     }
 
-    fn from_extension(config: &Config, transport: PageConnection, created: bool) -> Self {
+    pub(super) fn from_extension(config: &Config, transport: PageConnection, created: bool) -> Self {
         let scope = &config.scope;
         match config.provider {
             Provider::ChatGpt => {
@@ -70,7 +76,10 @@ impl Page {
         }
     }
 
-    async fn verified_bezbrowser(config: &Config, target: Option<&str>) -> Result<Self, RpcError> {
+    pub(super) async fn verified_bezbrowser(config: &Config, target: Option<&str>) -> Result<Self, RpcError> {
+        Self::verified_bezbrowser_owner(config, target, None, None).await
+    }
+    pub(super) async fn verified_bezbrowser_owner(config: &Config, target: Option<&str>, owner: Option<&str>, expected: Option<Value>) -> Result<Self, RpcError> {
         let mcp = config.bezbrowser.clone().ok_or(RpcError::Unavailable)?;
         let browser_id = config.browser_id.clone().ok_or(RpcError::Unavailable)?;
         let connection = PageConnection::claim_bezbrowser(
@@ -79,12 +88,13 @@ impl Page {
             config.identity.clone(),
             target,
             config.provider.origin(),
+            owner, expected,
         )
         .await
-        .map_err(|_| RpcError::Unavailable)?;
-        let mut page = Self::from_extension(config, connection, target.is_none());
+        .map_err(|error| if matches!(error, crate::adapters::cdp::CdpError::InvalidIdentity) { RpcError::Missing } else { RpcError::Unavailable })?;
+        let created = connection.owns_target(); let mut page = Self::from_extension(config, connection, created);
         if let Err(error) = page.verify_scope(config).await {
-            if target.is_some() {
+            if !created {
                 page.release().await;
             } else {
                 page.close_created().await;
@@ -136,6 +146,9 @@ impl Page {
     }
 
     pub(super) async fn create(config: &Config) -> Result<Self, RpcError> {
+        if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
+            return Err(RpcError::Unavailable);
+        }
         if let Some(link) = &config.extension {
             return Self::verified_extension(config, link, None).await;
         }
@@ -183,6 +196,12 @@ impl Page {
         })
     }
 
+    pub(super) fn set_model(&mut self, model: Option<&str>) {
+        if let Self::ChatGpt(page) = self {
+            page.model = model.map(str::to_owned);
+        }
+    }
+
     pub(super) fn target(&self) -> &str {
         match self {
             Self::ChatGpt(page) => &page.identity().target_id,
@@ -191,7 +210,17 @@ impl Page {
         }
     }
 
-    fn connection(&mut self) -> &mut PageConnection {
+    pub(super) fn owned_hint_lease(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Option<crate::application::browser_chat_parent::Lease> {
+        match self {
+            Self::ChatGpt(page) => page.connection_mut().owned_hint_lease(now),
+            _ => None,
+        }
+    }
+
+    pub(super) fn connection(&mut self) -> &mut PageConnection {
         match self {
             Self::ChatGpt(page) => page.connection_mut(),
             Self::DeepSeek(page) => page.connection_mut(),
@@ -317,6 +346,17 @@ impl Page {
         }
     }
 
+    /// Read-only: the GenUI handoff button of the last assistant turn, if any.
+    pub(super) async fn handoff(
+        &mut self,
+        id: &str,
+    ) -> Result<Option<crate::adapters::chatgpt::Handoff>, RpcError> {
+        match self {
+            Self::ChatGpt(page) => Ok(page.pending_handoff(id).await?),
+            _ => Ok(None),
+        }
+    }
+
     pub(super) async fn activity(&mut self, id: &str) -> Result<BrowserActivity, RpcError> {
         match self {
             Self::ChatGpt(page) => Ok(page.session_activity(id).await?),
@@ -364,7 +404,11 @@ impl Page {
     ) -> Result<Value, RpcError> {
         let rows = match self {
             Self::ChatGpt(page) => {
-                let rows = page.read_conversation(remote).await?;
+                let rows = page.read_conversation(remote).await.map_err(|error| match error {
+                    ChatGptReadError::ProviderStatus(429) => RpcError::RateLimited(None),
+                    ChatGptReadError::RateLimited(ms) => RpcError::RateLimited(Some(ms)),
+                    other => RpcError::from(other),
+                })?;
                 let skip = rows.len().saturating_sub(limit);
                 rows.into_iter()
                     .skip(skip)
@@ -373,7 +417,11 @@ impl Page {
                             ChatGptRole::User => "user",
                             ChatGptRole::Assistant => "assistant",
                         };
+                        let evidence = json!({"phase":m.phase,"completionStatus":m.completion_status,"endTurn":m.end_turn});
                         let mut row = message(session, m.id, role, m.text, m.model, m.attachments);
+                        // The AHAP presentation boundary strips this field or
+                        // moves it to the explicitly requested internal sidecar.
+                        row["_herder_index"] = evidence;
                         if let Some(t) = m.create_time.and_then(|s| {
                             chrono::DateTime::from_timestamp_millis((s * 1000.0) as i64)
                         }) {
@@ -460,6 +508,7 @@ impl Page {
         text: &str,
         files: &[BrowserAttachment],
         input: &str,
+        prior_home: Option<(Vec<String>, i64)>,
         arm_attempt: F,
     ) -> Result<(String, String), BrowserSubmitError>
     where
@@ -474,6 +523,7 @@ impl Page {
                     files,
                     None,
                     Some(input),
+                    prior_home,
                     Some(&mut arm_attempt),
                 )
                 .await

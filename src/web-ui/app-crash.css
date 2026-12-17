@@ -1,0 +1,5 @@
+.app-crash { box-sizing: border-box; height: 100%; overflow: auto; max-width: 640px; margin: 0 auto; padding: 10vh var(--space-4, 16px) 24px; color: var(--text); }
+.app-crash h1 { font-size: 20px; margin: 0 0 12px; }
+.app-crash p { color: var(--text-2, var(--text)); line-height: 1.5; }
+.app-crash-message { max-height: 40vh; overflow: auto; white-space: pre-wrap; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-m, 8px); background: var(--surface-2); color: var(--muted); font-size: 12px; }
+.app-crash-actions { display: flex; gap: 8px; margin-top: 16px; }

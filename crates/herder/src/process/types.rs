@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,9 +13,90 @@ pub struct StartRequest {
     pub deadline_unix_ms: Option<u64>,
     #[serde(default = "default_stop_grace")]
     pub stop_grace_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch: Option<super::scratch::ScratchRequest>,
+    /// Explicit native-workflow inputs. Omission preserves old request hashes.
+    /// These private execution inputs must never be copied into public diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io: Option<ProcessIoOptions>,
 }
 pub fn default_stop_grace() -> u64 {
     2_000
+}
+
+#[cfg(test)]
+mod scratch_compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_start_payload_bytes_and_hash_inputs_do_not_change() {
+        let legacy = r#"{"mode":"start","request":{"principal_ref":"alice","session_ref":"session","request_key":"key","argv":["/bin/true"],"cwd":"/owned/work","deadline_unix_ms":null,"stop_grace_ms":2000}}"#;
+        let request: ExecutionRequest = serde_json::from_str(legacy).unwrap();
+        assert_eq!(serde_json::to_string(&request).unwrap(), legacy);
+        let public = r#"{"mode":"start","argv":["/bin/true"],"cwd":"/owned/work","deadline_unix_ms":null,"stop_grace_ms":2000}"#;
+        let builder: crate::mcp::catalog::ProcessExecution = serde_json::from_str(public).unwrap();
+        assert_eq!(serde_json::to_string(&builder).unwrap(), public);
+    }
+
+    #[test]
+    fn optional_scratch_changes_identity_and_is_rejected_for_attach_and_remote() {
+        let plain = serde_json::json!({"mode":"start","argv":["/bin/true"],"cwd":"/owned/work","deadline_unix_ms":null,"stop_grace_ms":2000});
+        let mut enrolled = plain.clone();
+        enrolled["scratch"] = serde_json::json!({"policy_ref":"owned","peak_bytes":1024});
+        let typed: crate::mcp::catalog::ProcessExecution =
+            serde_json::from_value(enrolled).unwrap();
+        assert_ne!(serde_json::to_value(typed).unwrap(), plain);
+        for value in [
+            serde_json::json!({"mode":"attach","pid":1,"scratch":{"policy_ref":"owned","peak_bytes":1}}),
+            serde_json::json!({"mode":"remote_start","executor_ref":"remote","argv":["/bin/true"],"cwd":"/owned/work","deadline_unix_ms":1,"scratch":{"policy_ref":"owned","peak_bytes":1}}),
+        ] {
+            assert!(
+                serde_json::from_value::<crate::mcp::catalog::ProcessExecution>(value).is_err()
+            );
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessIoOptions {
+    pub stdin: String,
+    pub env: BTreeMap<String, String>,
+    pub max_output_bytes: u64,
+    pub expected_uid: u32,
+    pub expected_gid: u32,
+    pub isolation: Option<super::isolation::ProcessIsolation>,
+    pub spec_hash: String,
+    /// Filled by ExecutionStore; stdin and env move to a private input artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_hash: Option<String>,
+}
+
+/// Admission counts use the same persistent execution store as process automations.
+#[derive(Debug, Clone, Copy)]
+pub struct ExecutionLimits {
+    pub per_scope: usize,
+    pub per_principal: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessIoStats {
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+    pub stored_stdout_bytes: u64,
+    pub stored_stderr_bytes: u64,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub stats: ProcessIoStats,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +197,8 @@ pub enum CompletionReason {
     LaunchFailed,
     LeaseLost,
     ObservationLost,
+    StorageDenied,
+    StoragePressure,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,6 +221,8 @@ pub struct CompletionReceipt {
     pub stdout_path: PathBuf,
     pub stderr_path: PathBuf,
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_result: Option<ProcessIoStats>,
 }
 impl CompletionReceipt {
     pub fn succeeded(&self) -> bool {
@@ -174,6 +259,8 @@ pub struct ExecutionRecord {
     pub finalization_pending: bool,
     pub finalization_error: Option<String>,
     pub observation_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_progress: Option<ProcessIoStats>,
 }
 impl ExecutionRecord {
     /// Controller identity and execution identity are distinct for remote work.
@@ -201,6 +288,8 @@ pub struct ExecutionSnapshot {
     pub observation: ExecutionObservation,
     pub confirmed_live: bool,
     pub worker_lock_held: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch: Option<super::scratch::ScratchStatus>,
 }
 
 /// This operation never stops an admitted worker or an attached external process.
