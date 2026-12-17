@@ -1,17 +1,15 @@
 //! Account telemetry from the same three read-only endpoints as the TypeScript quota lens.
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, redirect::Policy};
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// One provider read must not stall the whole lens. Measured from this host:
 /// the TLS handshake to chatgpt.com alone takes 0.4-1.8 s and the usage
 /// response arrives in 1.5-3.4 s, so a shorter budget drops healthy reads.
-const READ_BUDGET: Duration = Duration::from_millis(4000);
+pub(crate) const READ_BUDGET: Duration = Duration::from_millis(4000);
 
 pub fn adapter(provider: &str, base_url: Option<&str>) -> &'static str {
     let host = base_url
@@ -246,28 +244,7 @@ pub(crate) fn credential_file(path: &std::path::Path) -> Option<Vec<u8>> {
     file.take(128 * 1024 + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() <= 128 * 1024).then_some(bytes)
 }
-fn codex_credentials(home: Option<&std::path::Path>) -> Option<(String, Option<String>)> {
-    let path = home
-        .map(|p| p.join("auth.json"))
-        .or_else(|| setting("QUOTA_LENS_CODEX_AUTH").map(PathBuf::from))
-        .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".codex/auth.json")))?;
-    let data: Value = serde_json::from_slice(&credential_file(&path)?).ok()?;
-    let token = data.pointer("/tokens/access_token")?.as_str()?.to_owned();
-    let account = data
-        .pointer("/tokens/account_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            let decoded = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
-            let claims: Value = serde_json::from_slice(&decoded).ok()?;
-            claims["https://api.openai.com/auth"]["chatgpt_account_id"]
-                .as_str()
-                .map(str::to_owned)
-        });
-    Some((token, account))
-}
-async fn fetch(
+pub(crate) async fn fetch(
     client: &Client,
     provider: &str,
     endpoint: &str,
@@ -327,48 +304,45 @@ fn unparsed(provider: &str, status: u16) -> Value {
         unknown(provider)
     }
 }
+pub(crate) fn client() -> Option<Client> {
+    // Measured: the TLS handshake alone costs 0.4-1.8 s and the usage response
+    // arrives within 3.4 s, so 900 ms cut off a healthy provider read.
+    Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_millis(3500))
+        .user_agent("agent-herder-quota-lens/1.0")
+        .build()
+        .ok()
+}
+
+pub(crate) fn endpoint(provider: &str) -> Option<&'static str> {
+    match provider {
+        "glm" => Some("https://api.z.ai/api/monitor/usage/quota/limit"),
+        "minimax" => Some("https://www.minimax.io/v1/token_plan/remains"),
+        "codex" => Some("https://chatgpt.com/backend-api/wham/usage"),
+        _ => None,
+    }
+}
+
 pub async fn read_provider(provider: &str, home: Option<&std::path::Path>) -> Value {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64;
-    // Measured: the TLS handshake alone costs 0.4-1.8 s and the usage response
-    // arrives within 3.4 s, so 900 ms cut off a healthy provider read.
-    let Ok(client) = Client::builder()
-        .redirect(Policy::none())
-        .timeout(Duration::from_millis(3500))
-        .user_agent("agent-herder-quota-lens/1.0")
-        .build()
-    else {
+    let Some(client) = client() else {
         return unavailable(provider, "adapter_error");
     };
-    let (endpoint, credentials) = match provider {
-        "glm" => (
-            "https://api.z.ai/api/monitor/usage/quota/limit",
-            ["ANTHROPIC_AUTH_TOKEN", "ZAI_API_KEY", "GLM_API_KEY"]
-                .into_iter()
-                .find_map(setting)
-                .or_else(|| {
-                    String::from_utf8(credential_file(std::path::Path::new(&setting(
-                        "AGENT_HERDER_GLM_TOKEN_FILE",
-                    )?))?)
-                    .ok()
-                })
-                .filter(|t| !t.trim().is_empty())
-                .or_else(|| super::opencode_auth::read("glm", credential_file))
-                .map(|t| (t, None)),
-        ),
-        "minimax" => (
-            "https://www.minimax.io/v1/token_plan/remains",
-            setting("MINIMAX_API_KEY")
-                .or_else(|| super::opencode_auth::read("minimax", credential_file))
-                .map(|t| (t, None)),
-        ),
-        "codex" => (
-            "https://chatgpt.com/backend-api/wham/usage",
-            codex_credentials(home),
-        ),
+    let credentials = match provider {
+        "glm" => crate::application::plan_credentials::herder_glm_key().map(|t| (t, None)),
+        "minimax" => setting("MINIMAX_API_KEY")
+            .or_else(|| super::opencode_auth::read("minimax", credential_file))
+            .map(|t| (t, None)),
+        "codex" => crate::application::plan_credentials::codex_cli_entry(home)
+            .map(|e| (e.token.unwrap_or_default(), e.account)),
         _ => return unavailable(provider, "unsupported_provider"),
+    };
+    let Some(endpoint) = endpoint(provider) else {
+        return unavailable(provider, "unsupported_provider");
     };
     let mut result = fetch(&client, provider, endpoint, credentials, now).await;
     result["call_count_exhausted"] = json!(exhausted(provider, &result));
@@ -400,7 +374,16 @@ async fn read_uncached() -> Value {
         .as_millis() as i64;
     // Every reader runs in parallel under its own bounded budget, so a slow or
     // unreachable provider answers with a named reason instead of stalling.
+    // GLM and Codex read every account the local stores hold; MiniMax stays a
+    // single-key reading.
     let one = |provider: &'static str| async move {
+        bounded_with(READ_BUDGET, move || async move {
+            Ok(super::plan_pool::read(provider, None).await)
+        })
+        .await
+        .unwrap_or_else(|reason| unavailable(provider, reason))
+    };
+    let minimax_one = |provider: &'static str| async move {
         bounded_with(READ_BUDGET, move || async move {
             Ok(read_provider(provider, None).await)
         })
@@ -437,7 +420,7 @@ async fn read_uncached() -> Value {
     };
     let ((glm, glm_pool), (minimax, minimax_pool), codex, opencodex, (or_direct, or_pool, or_live)) = tokio::join!(
         async { tokio::join!(one("glm"), pool("glm")) },
-        async { tokio::join!(one("minimax"), pool("minimax")) },
+        async { tokio::join!(minimax_one("minimax"), pool("minimax")) },
         one("codex"),
         ocx(),
         async {
