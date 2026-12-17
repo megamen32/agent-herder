@@ -83,13 +83,21 @@ export function commandGate(state, { tabId, leaseId, now }) {
   return { ok: true, targetId: tab.targetId };
 }
 
-/** The tab listing herder reads: `tabs` and `leases` with numeric tab ids. */
-export function tabListing(state, { browserId, urls, now }) {
+/**
+ * The tab listing herder reads: `tabs` and `leases` with numeric tab ids.
+ * `hidden` models a window where no page is mounted: the tabs vanish from the
+ * list while the leases the browser still holds stay visible.
+ */
+export function tabListing(state, { browserId, urls, now, hidden = false }) {
   const tabs = [];
   const leases = [];
   for (const [id, tab] of Object.entries(state.tabs)) {
     const tabId = Number(id);
     const lease = liveLease(tab.lease, now);
+    if (hidden) {
+      if (lease) leases.push({ tabId, owner: lease.owner, leaseId: lease.leaseId });
+      continue;
+    }
     tabs.push({
       tabId,
       browserId,
@@ -100,6 +108,14 @@ export function tabListing(state, { browserId, urls, now }) {
     if (lease) leases.push({ tabId, owner: lease.owner, leaseId: lease.leaseId });
   }
   return { browserId, tabs, leases };
+}
+
+/**
+ * A claim while another tenant holds the scope is refused, as bezbrowser does
+ * for a busy profile. `busy` is decided by the shell from a flag file.
+ */
+export function busyRefusal(busy) {
+  return busy ? { ok: false, code: "TAB_LEASED" } : { ok: true };
 }
 
 export function toolResult(payload) {
