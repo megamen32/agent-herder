@@ -142,6 +142,7 @@ pub mod domain {
     pub mod stall_watchdog;
     pub mod transcript;
     pub mod turn_settings;
+    pub mod unobserved;
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
