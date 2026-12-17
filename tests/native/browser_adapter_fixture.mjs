@@ -32,7 +32,7 @@ const seedIds = [
 ];
 const accountName = "local-" + harness + "-fixture";
 let account = accountName;
-const chats = new Map();
+const chats = new Map(), chatCreated = new Map();
 const sends = [];
 const files = new Map();
 const uploads = [];
@@ -76,8 +76,8 @@ function zaiRunStatus(id) {
 
 function inventory() {
   return [...chats.keys()].map((id, i) => ({
-    id, title: "Fixture " + (i + 1), create_time: 1700000000 + i,
-    update_time: 1700000000 + i, updated_at: 1700000000 + i,
+    id, title: "Fixture " + (i + 1), create_time: chatCreated.get(id) ?? 1700000000 + i,
+    update_time: chatCreated.get(id) ?? 1700000000 + i, updated_at: chatCreated.get(id) ?? 1700000000 + i,
     ...(harness === "chatgpt" ? { async_status: active.has(id) ? 1 : 0 }
       : { last_run: { status: zaiRunStatus(id) } }),
   }));
@@ -328,21 +328,21 @@ async function serve(request, response) {
       const id = addressed ?? randomUUID();
       if (addressed && !chats.has(id)) return json({ error: "unknown conversation" }, 404);
       if (active.has(id)) return json({ error: "chat is generating" }, 409);
-      const turn = sends.length + 1;
+      const turn = sends.length + 1, now = Date.now() / 1000; // real clock: first-send receipts must be within minutes of the click
       const attached = selected.map(key => files.get(key).meta);
       if (!text.trim() && (harness === "zai" || !attached.length)) return json({ error: "empty submit" }, 400);
       const replyFiles = !addressed && attached.length
         ? replyOriginals.map(f => storeFile(f.name, f.mime_type, Buffer.from(f.data_base64, "base64"))) : [];
       const rows = [
-        { id: randomUUID(), role: "user", text, files: attached },
-        { id: randomUUID(), role: "assistant", text: replyMode === "--echo" ? "Fixture received " + text : "Fixture answer " + turn, files: replyFiles },
+        { id: randomUUID(), role: "user", text, files: attached, time: now },
+        { id: randomUUID(), role: "assistant", text: replyMode === "--echo" ? "Fixture received " + text : "Fixture answer " + turn, files: replyFiles, time: now + 0.001 },
       ];
       if (failNext) {
         Object.assign(rows[1], {httpStatus: 429, time: Date.now() / 1000, text: "Fixture provider returned HTTP 429"});
         failNext = false;
       }
       sends.push({ id, addressed, account, rows });
-      if (!addressed) chats.set(id, []);
+      if (!addressed) { chats.set(id, []); chatCreated.set(id, now); }
       chats.get(id).push(...rows);
       if (holdNext) active.set(id, rows[0].id);
       holdNext = false;
