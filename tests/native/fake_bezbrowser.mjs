@@ -3,7 +3,8 @@
 // over CDP. Usage (herder appends --client-id itself):
 //   node fake_bezbrowser.mjs --cdp ws://127.0.0.1:PORT/devtools/browser/ID \
 //     --context BROWSER_CONTEXT_ID --browser-id fixture-browser \
-//     --account-id ACCOUNT --audit /abs/audit.jsonl [--hold N]
+//     --account-id ACCOUNT --audit /abs/audit.jsonl [--hold N] [--hold-tabs JSON]
+// --hold-tabs opens chatgpt.com tabs before serving, as [{url, owner, ttlMs}].
 // Decisions live in fake_bezbrowser_core.mjs; this file only does I/O.
 import { randomUUID } from "node:crypto";
 import { appendFileSync } from "node:fs";
@@ -11,8 +12,8 @@ import { createInterface } from "node:readline";
 import {
   conversationIdFromUrl, historyRefetchScript,
   admitCreate, auditRecord, claimTab, classifyTool, clearScript, commandGate, focusScript,
-  initialState, keyEventParams, parseCall, releaseTab, syncTargets, tabIdFor, tabListing,
-  themeScript, toolError, toolResult,
+  initialState, keyEventParams, openTabCount, parseCall, parseHoldTabs, releaseTab, syncTargets,
+  tabIdFor, tabListing, themeScript, toolError, toolResult,
 } from "./fake_bezbrowser_core.mjs";
 
 const DEFAULT_TTL_MS = 5 * 60 * 1000;
@@ -40,6 +41,7 @@ function parseArgv(argv) {
     accountId: options["account-id"],
     audit: options.audit,
     hold: Number(options.hold ?? 0),
+    holdTabs: options["hold-tabs"] ?? "[]",
   };
 }
 
@@ -73,6 +75,8 @@ function connect(url) {
 async function main() {
   const options = parseArgv(process.argv.slice(2));
   auditPath = options.audit;
+  const holds = parseHoldTabs(options.holdTabs);
+  if (!holds.ok) throw new Error(holds.code);
   const cdp = connect(options.cdpUrl);
   await cdp.opened;
   const sessions = new Map();
@@ -249,10 +253,12 @@ async function main() {
       const result = await callTool(parsed.name, parsed.args).catch(error =>
         toolError("FAKE_INTERNAL", error.message));
       const tabId = parsed.args.tabId ?? result.structuredContent?.tab?.tabId;
-      appendFileSync(options.audit, JSON.stringify(auditRecord(parsed.name, { ...parsed.args, tabId }, {
+      // `open` is the profile's tab count after the call, the number herder's limit is about.
+      const record = auditRecord(parsed.name, { ...parsed.args, tabId }, {
         ok: !result.isError, code: result.isError ? result.structuredContent.error.code : null,
         value: JSON.stringify(result.structuredContent?.result?.value ?? result.structuredContent?.error ?? null).slice(0, 120),
-      })) + "\n", { mode: 0o600 });
+      });
+      appendFileSync(options.audit, JSON.stringify({ ...record, open: openTabCount(state) }) + "\n", { mode: 0o600 });
       return reply({ jsonrpc: "2.0", id: message.id, result });
     }
     if (message.method === "ping") return reply({ jsonrpc: "2.0", id: message.id, result: {} });
@@ -262,6 +268,9 @@ async function main() {
   // Hold tabs for another owner before serving, to exercise the tab limit.
   for (let i = 0; i < options.hold; i += 1) {
     await handleTab({ action: "create", url: "about:blank", owner: "foreign-holder", ttlMs: 60 * 60 * 1000 });
+  }
+  for (const hold of holds.tabs) {
+    await handleTab({ action: "create", url: hold.url, owner: hold.owner, ttlMs: hold.ttlMs });
   }
 
   let queue = Promise.resolve();
