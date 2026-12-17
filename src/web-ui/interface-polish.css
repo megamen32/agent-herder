@@ -157,7 +157,6 @@
 @media (min-width: 1181px) { .oc-app:not(.no-inspector) { grid-template-columns: var(--navigation-rail-width, 132px) 296px minmax(0,1fr) 320px; } }
 @media (min-width: 901px) and (max-width: 1180px) {
  .oc-app { grid-template-columns: var(--navigation-rail-width, 132px) 296px minmax(0,1fr); }
- .inspector-pane { position: fixed; inset: 0 0 0 auto; width: min(400px,100%); z-index: 45; background: var(--surface-1); box-shadow: -20px 0 60px rgb(0 0 0 / 25%); }
 }
 .inspector-pane .inspector-title { white-space: normal; overflow-wrap: anywhere; }
 .inspector-pane .autopilot-control small { font-size: 12px; line-height: 1.5; }
@@ -266,16 +265,6 @@
 .sessions-active-filter { border: 0; background: transparent; color: var(--muted); font-size: var(--text-xs); text-align: left; cursor: pointer; }
 .sessions-active-filter:hover { color: var(--text); text-decoration: underline; }
 
-/* Инспектор-шторка: на узких экранах он перекрывает чат, поэтому чат под ним
-   не должен ловить клики, а на телефоне шапка остаётся поверх шторки. */
-@media (min-width: 901px) and (max-width: 1180px) {
-  .oc-app:not(.no-inspector) .chat-pane { pointer-events: none; }
-}
-@media (max-width: 900px) {
-  .inspector-pane { padding-top: 8px; }
-  .oc-app:not(.no-inspector) .chat-header { position: relative; z-index: 46; background: var(--surface-1); }
-}
-
 /* Текст инспектора не обрезается по правому краю. */
 .inspector-pane, .inspector-pane * { min-width: 0; }
 .inspector-pane p, .inspector-pane small, .inspector-pane dd, .inspector-pane label, .inspector-pane select { overflow-wrap: anywhere; }
@@ -311,13 +300,6 @@
 .inspector-pane > * { flex: 0 0 auto; }
 .inspector-heading { order: -2; }
 .inspector-facts { order: -1; }
-
-/* Шторка инспектора на узком экране: под ней — затемнение, чтобы было видно,
-   что чат позади, и чтобы шторку можно было закрыть щелчком по фону. */
-.inspector-scrim { display: none; }
-@media (min-width: 901px) and (max-width: 1180px) {
-  .inspector-scrim { display: block; position: fixed; inset: 0; z-index: 44; background: rgb(0 0 0 / 35%); }
-}
 
 /* Keep chat controls on one compact line, including on narrow screens. */
 .chat-header-chat { min-height: 30px; height: 30px; padding: 0 8px; gap: 6px; }
