@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{io, path::Path};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 const MAX_FRAME: usize = 4 * 1024 * 1024;
-mod methods; mod model; mod watchdog;
+mod methods; mod model; mod watchdog; mod retry;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RpcError {
@@ -130,7 +130,7 @@ struct Runner {
 }
 
 impl Runner {
-    async fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+    async fn dispatch_once(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
         let config = &self.config;
         if method == "initialize" {
             if self.initialized

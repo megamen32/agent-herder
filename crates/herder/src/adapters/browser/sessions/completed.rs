@@ -86,6 +86,8 @@ impl Sessions {
                 .await?
         } else if let Some(target) = self.saved_target(config, remote)?
             && target != self.anchor.target()
+            // Chrome can restore the same conversation under a new tab id.
+            && !self.anchor.on_route(config.provider, remote).await?
         {
             // The page cache belongs to the mounted conversation, not the owner's anchor.
             let reader = crate::adapters::chatgpt::passive::observe_cached(
