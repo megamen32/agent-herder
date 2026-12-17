@@ -89,6 +89,16 @@ jobs:
           /usr/bin/python3 -uB tests/native/bezbrowser_smoke.py \
             --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
             --output "$RUNNER_TEMP/browser-recovery-bezbrowser"
+      - name: Tab-limit scenarios that pass (full profile is asked, never hangs)
+        shell: bash
+        run: |
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/index.mjs"
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/herder-playwright-browsers"
+          # ask_wait holds the create for the 60 s wait; about a minute of fixture time.
+          /usr/bin/python3 -uB tests/native/bezbrowser_tabs_smoke.py \
+            --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
+            --phase ask_manual --phase ask_wait \
+            --output "$RUNNER_TEMP/browser-tabs-ask"
       - name: Keep fixture receipts for diagnosis
         if: always()
         uses: actions/upload-artifact@v4
@@ -97,6 +107,7 @@ jobs:
           path: |
             ${{ runner.temp }}/browser-delivery-*
             ${{ runner.temp }}/browser-recovery-*
+            ${{ runner.temp }}/browser-tabs-*
           if-no-files-found: ignore
           retention-days: 7
 
