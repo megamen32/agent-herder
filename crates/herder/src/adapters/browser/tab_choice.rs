@@ -1,6 +1,5 @@
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Intent<'a> {
-    Pinned(u64),
     Anchor,
     Conversation(&'a str),
     Fresh,
@@ -48,13 +47,6 @@ pub(super) fn resolve_tab(
         return TabChoice::Create;
     }
     let matches_scope = |tab: &&TabFact<'_>| tab.browser == scope.browser && tab.origin == scope.origin;
-    if let Intent::Pinned(id) = intent {
-        return if tabs.iter().filter(matches_scope).any(|tab| tab.id == *id && !tab.leased && tab.owner == Some(scope.owner)) {
-            TabChoice::Exact(*id)
-        } else {
-            TabChoice::Reject
-        };
-    }
     let route_matches = |tab: &&TabFact<'_>| match intent {
         Intent::Anchor => tab.path == "/",
         Intent::Conversation(remote) => tab.path.strip_prefix("/c/") == Some(*remote),
@@ -83,9 +75,6 @@ mod tests {
     fn resolver_table() {
         let scope = Scope { browser: "profile", origin: "https://chatgpt.com", owner: "route" };
         let tabs = [fact(9)];
-        assert_eq!(resolve_tab(&Intent::Pinned(8), &scope, None, &tabs), TabChoice::Reject);
-        assert_eq!(resolve_tab(&Intent::Pinned(9), &scope, None, &tabs), TabChoice::Exact(9));
-        assert_eq!(resolve_tab(&Intent::Pinned(1), &scope, None, &[TabFact { owner: Some("foreign"), ..fact(1) }]), TabChoice::Reject);
         assert_eq!(resolve_tab(&Intent::Fresh, &scope, None, &tabs), TabChoice::Create);
         assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, Some(9), &tabs), TabChoice::Claim(9));
         assert_eq!(resolve_tab(&Intent::Conversation("a"), &scope, None, &tabs), TabChoice::Claim(9));
