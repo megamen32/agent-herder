@@ -27,9 +27,10 @@ pub(super) fn step(
     intent: &str,
     observed: Status,
     enabled: bool,
+    busy: u32,
 ) -> Result<Step> {
     let actionable = enabled && s.auto.fresh && s.pending.is_none();
-    match unobserved::decide(s.failures, observed, actionable, s.auto.continued, turn.max) {
+    match unobserved::decide(unobserved::skips(s.failures, busy), observed, actionable, s.auto.continued, turn.max) {
         Decision::Wait => Ok(Step::Retry),
         Decision::Continue => {
             warn("snapshot_unobserved_continue");

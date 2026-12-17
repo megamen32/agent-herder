@@ -33,7 +33,7 @@ pub(super) struct Watchdog {
     handoff: std::sync::Mutex<String>,
     idle_stall: idle::Schedule,
     idle_handoff: idle::Schedule,
-    empty_ticks: std::sync::atomic::AtomicUsize,
+    empty_ticks: std::sync::atomic::AtomicUsize, gate_busy: tick::GateBusy,
     failures: std::sync::Mutex<tick::FailureLog>,
     auto: auto_continue::Config,
 }
@@ -98,7 +98,7 @@ impl WaitAutomationApplication {
                 handoff: Default::default(),
                 idle_stall: Default::default(),
                 idle_handoff: Default::default(),
-                empty_ticks: Default::default(),
+                empty_ticks: Default::default(), gate_busy: Default::default(),
                 failures: Default::default(),
                 auto: Default::default(),
             });
@@ -133,7 +133,7 @@ impl WaitAutomationApplication {
                 handoff: Default::default(),
                 idle_stall: Default::default(),
                 idle_handoff: Default::default(),
-                empty_ticks: Default::default(),
+                empty_ticks: Default::default(), gate_busy: Default::default(),
                 failures: Default::default(),
                 auto: Default::default(),
             });
@@ -320,7 +320,7 @@ impl WaitAutomationApplication {
         let mut again = None;
         let input_order;
         let input = {
-            let (_gate, writer) = self.authority.lock().map_err(gate_failure)?;
+            let ((_gate, writer), _) = w.gate_busy.gated(|wait| self.authority.lock_bounded(wait))?;
             self.source.validate_locked(&proof, &writer)?;
             enabled = w.enabled(self.source.harness(), writer.connection(), &session.0)?;
             if questions.has_outstanding(&human)?
@@ -423,7 +423,7 @@ impl WaitAutomationApplication {
             .await
             .map_err(|_| "observation_failed")?;
         let key = 'decided: {
-            let (_gate, writer) = self.authority.lock().map_err(gate_failure)?;
+            let ((_gate, writer), busy) = w.gate_busy.gated(|wait| self.authority.lock_bounded(wait))?;
             let held = match self.source.validate_locked(&proof, &writer) {
                 Ok(()) => false,
                 Err("human_stop_active") => true,
@@ -497,7 +497,7 @@ impl WaitAutomationApplication {
                 )
             });
             let Some(value) = value else {
-                match fail_open::step(&turn, &writer, &mut s, &input.0, observed, enabled)? {
+                match fail_open::step(&turn, &writer, &mut s, &input.0, observed, enabled, busy)? {
                     fail_open::Step::Deliver(key) => break 'decided key,
                     fail_open::Step::Saved => return Ok(()),
                     fail_open::Step::Retry => {}
