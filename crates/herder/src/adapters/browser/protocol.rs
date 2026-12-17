@@ -18,7 +18,7 @@ pub(super) enum RpcError {
     Missing,
     RateLimited(Option<u64>),
     Unavailable,
-    TabLimit,
+    TabLimit([u32; 8]),
     TooLarge,
     Parse,
 }
@@ -31,7 +31,7 @@ impl RpcError {
             Self::Invalid => (-32602, "invalid browser adapter parameters"),
             Self::Identity | Self::Missing | Self::RateLimited(_) => return methods::read_error(self, id),
             Self::Unavailable => (-32000, "scoped browser operation unavailable"),
-            Self::TabLimit => return json!({"jsonrpc":"2.0","id":id,"error":crate::adapters::ahap::tab_limit::error()}),
+            Self::TabLimit(ids) => return json!({"jsonrpc":"2.0","id":id,"error":crate::adapters::ahap::tab_limit::error(&ids[..ids.partition_point(|id| *id != 0)])}),
             Self::TooLarge => (-32001, "AHAP frame exceeds 4 MiB"),
         };
         json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
@@ -165,7 +165,7 @@ impl Runner {
             return Ok(Value::Null);
         }
         if !self.ready { return Err(RpcError::Protocol); }
-        if method == "watchdogObserve" { return watchdog::observe(config, params).await; }
+        if method == "watchdogObserve" { return watchdog::observe(config, params, self.sessions.as_mut()).await; }
         if method == "listSessions" {
                 let options = params.get("options");
                 if options.is_some_and(|v| !v.is_object()) {
@@ -411,11 +411,8 @@ pub(super) async fn serve(
             let result = runner.dispatch(method, params).await;
             let shutdown = method == "shutdown" && result.is_ok();
             let response = match result {
-                Ok(value) => {
-                    let mut frame = json!({"jsonrpc":"2.0","id":id});
-                    frame["result"] = value;
-                    frame
-                }
+                Ok(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
+                Err(RpcError::TabLimit(_)) if !crate::adapters::ahap::tab_limit::hints(method, params) => RpcError::TabLimit([0;8]).frame(id),
                 Err(error) => error.frame(id),
             };
             write_response(&mut output, id, response).await?;

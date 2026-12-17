@@ -244,6 +244,8 @@ impl BoundedFreshRootCreate for Control {
         self.create.create_root_bounded(k, s)
     }
 }
+#[path = "owner_launch/queued.rs"]
+mod queued;
 impl BoundedNativeHandoff for Control {
     fn preferred_delivery_mode(&self) -> Option<herder::domain::adapter::SendMode> {
         Some(herder::domain::adapter::SendMode::Start)
@@ -270,6 +272,10 @@ impl BoundedNativeHandoff for Control {
             let request_key = key.clone();
             let settings = payload.decided().cloned();
             let queued_plan = plan.clone();
+            let native_id = format!("queued:{}", random_id().map_err(|_| SubmitError::DefinitelyNotSent {
+                reason: "could not allocate queued delivery receipt".into(),
+            })?);
+            let ticket = native_id.clone();
             let database = self.database.clone();
             std::thread::Builder::new()
                 .name("codex-queued-delivery".into())
@@ -287,39 +293,14 @@ impl BoundedNativeHandoff for Control {
                     } else {
                         Err(SubmitError::DefinitelyNotSent { reason: "Codex queued delivery did not become idle".into() })
                     };
-                    if let Ok(writer) = Writer::open_file(&database) {
-                        let now = format!("{:?}", std::time::SystemTime::now());
-                        let _ = match result {
-                            Ok(admission) => {
-                                let receipt = serde_json::json!({"native_id": admission.receipt.native_id});
-                                Some(receipt).map(|receipt| {
-                                    let _ = writer.connection().execute(
-                                        "UPDATE intents SET state='admitted',native_receipt=json_set(native_receipt,'$.native_id',json_extract(?1,'$.native_id')),updated_at=?2 WHERE request_key=?3 AND native_receipt LIKE '%queued:%'",
-                                        rusqlite::params![receipt.to_string(), now, request_key.0],
-                                    );
-                                })
-                            }
-                            Err(SubmitError::DefinitelyNotSent { reason }) => {
-                                let _ = writer.connection().execute(
-                                    "UPDATE intents SET state='rejected',updated_at=?1 WHERE request_key=?2 AND native_receipt LIKE '%queued:%'",
-                                    rusqlite::params![now, request_key.0],
-                                );
-                                let _ = writer.connection().execute(
-                                    "UPDATE tasks SET result_json=?1,updated_at=?2 WHERE task_id=(SELECT task_id FROM intents WHERE request_key=?3 AND native_receipt LIKE '%queued:%' LIMIT 1)",
-                                    rusqlite::params![serde_json::json!({"outcome":"failed","reason":reason}).to_string(), now, request_key.0],
-                                );
-                                None
-                            }
-                            Err(_) => None,
-                        };
-                    }
+                    queued::finish(&database, &target, &request_key.0, &ticket, result);
                 })
                 .map_err(|error| SubmitError::DefinitelyNotSent {
                     reason: format!("failed to start queued Codex delivery: {error}"),
                 })?;
             return Ok(Admission::from(NativeReceipt {
                 target: plan.target,
-                native_id: format!("queued:{}", key.0),
+                native_id,
             }));
         }
         self.create.native_control().submit_with_settings(

@@ -333,7 +333,7 @@ impl ChatGptReader {
     ) -> Result<ConversationSnapshot, ChatGptReadError> {
         self.snapshot_mode(id, display_only, false).await.map(|(snapshot, _)| snapshot)
     }
-    async fn snapshot_mode(
+    pub(crate) async fn snapshot_mode(
         &mut self,
         id: &str,
         display_only: bool,
@@ -355,7 +355,7 @@ impl ChatGptReader {
         let contiguous_tail_start = value["contiguous_tail_start"].as_str().map(str::to_owned);
         let messages = serde_json::from_value(value["messages"].take())
             .map_err(|_| ChatGptReadError::InvalidResponse)?;
-        let live = value["watchdog_assistant"]["input"].as_str().zip(value["watchdog_assistant"]["text"].as_str()).map(|(input,text)|(input.to_owned(),text.to_owned()));
+        let live = mounted::turn(&value["watchdog_nodes"]);
         if cache_only && live.is_none() {
             return Err(ChatGptReadError::InvalidResponse);
         }
@@ -387,7 +387,9 @@ pub fn snapshot_complete(
         None => false,
     }
 }
+mod mounted;
 impl PassiveReader {
+    pub(crate) fn reader_mut(&mut self) -> &mut ChatGptReader { &mut self.reader }
     pub(crate) fn into_reader(self) -> ChatGptReader {
         self.reader
     }

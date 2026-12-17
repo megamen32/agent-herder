@@ -26,6 +26,19 @@ pub(super) fn invalidate(config: &Config, remote: &str) -> Result<(), RpcError> 
 }
 
 impl Sessions {
+    // Do not request a second lease for a conversation held by this runner.
+    pub(in crate::adapters::browser) fn watchdog_reader(&mut self, config: &Config, remote: &str) -> Result<Option<&mut crate::adapters::chatgpt::ChatGptReader>, RpcError> {
+        let Some(target) = self.saved_target(config, remote)? else {return Ok(None)};
+        if let Some((route, Page::ChatGpt(reader))) = self.writer.as_mut()
+            && route == remote && reader.identity().target_id == target {
+            return Ok(Some(reader));
+        }
+        if let Page::ChatGpt(reader) = &mut self.anchor && reader.identity().target_id == target {
+            return Ok(Some(reader));
+        }
+        Ok(None)
+    }
+
     // At capacity our own reader lease can hide the only eligible completed tab.
     pub(super) async fn yield_completed_reader(&mut self, config: &Config) -> bool {
         if !matches!(self.anchor_slot, anchor::Slot::Reader) {
@@ -212,7 +225,29 @@ pub(in crate::adapters::browser) async fn make_room(
         let _ = memory.forget_tab(&idle);
         return Ok(());
     }
-    Err(RpcError::TabLimit)
+    Err(RpcError::TabLimit(leased_idle(&entries, tabs, browser, &drafts)))
+}
+
+// Historical evidence for the operator only; never authorizes a close or lease transfer.
+fn leased_idle(entries: &BTreeMap<String, u64>, tabs: &[TabFact<'_>], browser: &str, drafts: &[Draft]) -> [u32; 8] {
+    let mut ids = [0; 8];
+    let mut next = 0;
+    for tab in tabs {
+        let Some(remote) = tab.path.strip_prefix("/c/") else { continue };
+        let Ok(id) = u32::try_from(tab.id) else { continue };
+        if tab.browser != browser || tab.origin != "https://chatgpt.com" || !tab.leased
+            || tab.owner.is_some() || entries.get("anchor") == Some(&tab.id) || ids.contains(&id)
+            || !valid_route(remote) || policy::binding(drafts, remote, tab.id, Some(entries)).is_none() {
+            continue;
+        }
+        let prefix = format!("idle:{remote}:");
+        if entries.keys().any(|key| key.strip_prefix(&prefix).is_some_and(valid_route)) {
+            ids[next] = id;
+            next += 1;
+            if next == ids.len() { break; }
+        }
+    }
+    ids
 }
 
 // Only an explicit send may restore an evicted chat. History reads never open a tab.

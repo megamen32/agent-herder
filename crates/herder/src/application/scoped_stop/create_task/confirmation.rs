@@ -15,18 +15,43 @@ pub(super) fn explain(
     else {
         return Ok(reply);
     };
-    let full: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM intents i JOIN tasks t USING(task_id)
-        WHERE i.intent_id=?1 AND i.principal=?2 AND i.target=?3 AND i.payload_hash=?4 AND i.state='rejected'
-        AND json_extract(t.result_json,'$.reason')=?5)", rusqlite::params![intent,principal,target,hash,crate::adapters::ahap::tab_limit::REASON], |row| row.get(0)).map_err(|_| GateError::Store)?;
-    if !full {
-        return Ok(reply);
+    let reason: Option<String> = db.query_row("SELECT (SELECT CAST(json_extract(t.result_json,'$.reason') AS TEXT) FROM intents i JOIN tasks t USING(task_id)
+        WHERE i.intent_id=?1 AND i.principal=?2 AND i.target=?3 AND i.payload_hash=?4 AND i.state='rejected')", rusqlite::params![intent,principal,target,hash], |row| row.get(0)).map_err(|_| GateError::Store)?;
+    match explain_limit(reason.as_deref(), body) {
+        Some(body) => result(body, true).map(Some),
+        None => Ok(reply),
     }
+}
+
+fn explain_limit(reason: Option<&str>, body: &Value) -> Option<Value> {
+    let ids = reason.and_then(crate::adapters::ahap::tab_limit::candidates)?;
     let mut body = body.clone();
     body["reason"] = json!("chatgpt_tab_limit");
-    body["fix"] = json!(
-        "Освободите место для новой вкладки ChatGPT в этом профиле. Черновик не создан, запрос не отправлен."
+    body["fix"] = if ids.is_empty() {
+        json!("Лимит вкладок ChatGPT. Черновик не создан, запрос не отправлен.")
+    } else {
+        json!(
+            "Черновик не создан. На момент отказа вкладки из списка были арендованы. Дождитесь освобождения и повторите создание: Herder заново проверит завершение и владение."
+        )
+    };
+    body["leased_idle_candidates"] = json!(ids);
+    Some(body)
+}
+
+#[test]
+fn only_capacity_reasons_supply_hints() {
+    let body = json!({"code":"create_not_sent"});
+    let reason = crate::adapters::ahap::tab_limit::REASON;
+    assert_eq!(
+        explain_limit(Some(reason), &body).unwrap()["leased_idle_candidates"],
+        json!([])
     );
-    result(body, true).map(Some)
+    let detail = format!("{reason}; leased=[7,8]");
+    assert_eq!(
+        explain_limit(Some(&detail), &body).unwrap()["leased_idle_candidates"],
+        json!([7, 8])
+    );
+    assert!(explain_limit(Some("other"), &body).is_none());
 }
 
 #[test]
@@ -52,6 +77,28 @@ fn only_exact_tab_refusal_explains_a_full_profile() {
         assert_eq!(body["prompt"]["effect"], "none");
         assert_eq!(body["code"], "create_not_sent");
     }
+    db.execute(
+        "UPDATE tasks SET result_json=?1",
+        [
+            json!({"reason":"ChatGPT tab limit reached before draft creation; leased=[7,8]"})
+                .to_string(),
+        ],
+    )
+    .unwrap();
+    let reply = explain(
+        &db,
+        "i",
+        "p",
+        "owner",
+        "hash",
+        Some(result(json!({"code":"create_not_sent"}), true).unwrap()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        reply["structuredContent"]["leased_idle_candidates"],
+        json!([7, 8])
+    );
 }
 
 pub(super) fn present(visible: Value, owner: &str) -> Result<Value, GateError> {

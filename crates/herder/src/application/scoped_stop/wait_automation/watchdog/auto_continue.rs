@@ -385,7 +385,7 @@ pub(super) fn retry(turn: &Turn, writer: &Writer, s: &mut State) -> Result<Optio
     Ok(Some(key))
 }
 
-/// Apply the pure plan to a finished answer. `Ok(None)`: saved, nothing to deliver.
+/// The caller persists the decision before delivering any continuation.
 pub(super) fn admit(
     turn: &Turn,
     writer: &Writer,
@@ -394,7 +394,7 @@ pub(super) fn admit(
     answer: &str,
     held: bool,
     idle_only: bool,
-) -> Result<Option<String>> {
+) -> Option<String> {
     let (plan, history) = policy::plan(
         Observation {
             status: Status::Idle,
@@ -434,8 +434,7 @@ pub(super) fn admit(
     {
         warn("continuation_parent_handoff");
     }
-    save(writer, &turn.scope, &turn.session, s, turn.now)?;
-    Ok((plan == Plan::Continue).then_some(key))
+    (plan == Plan::Continue).then_some(key)
 }
 
 /// Why the run is ready for its parent: the plan for a finished answer, or the
@@ -501,18 +500,40 @@ fn record_readiness(
         return;
     }
     let scope = json!(["stall-readiness", session]).to_string();
-    let value = json!({"plan": plan, "detail": detail, "name": record.created_by_label});
+    let value = json!({"plan": plan, "detail": detail, "name": record.created_by_label}).to_string();
+    if writer.get_setting(&scope, event).ok().flatten().as_ref() == Some(&value) {
+        return;
+    }
     // Only the newest run keeps a record; an older one is settled history.
-    let _ = connection.execute(
+    let Ok(tx) = connection.unchecked_transaction() else { return };
+    if tx.execute(
         "DELETE FROM settings WHERE scope=?1 AND setting_key<>?2",
         rusqlite::params![scope, event],
-    );
-    let _ = connection.execute(
+    ).is_err() { return; }
+    if tx.execute(
         "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
          VALUES(?1,?2,?3,1,?4) ON CONFLICT(scope,setting_key) DO UPDATE SET
          value_json=excluded.value_json,revision=revision+1,updated_at=excluded.updated_at",
-        rusqlite::params![scope, event, value.to_string(), now.to_string()],
-    );
+        rusqlite::params![scope, event, value, now.to_string()],
+    ).is_ok() {
+        let _ = tx.commit();
+    }
+}
+
+/// A finished turn settled from the protected history after the live page
+/// probe missed three times: the same read the parent notifier trusts.
+pub(super) fn settled_from_history(
+    reader: &dyn NativeTurnReader,
+    address: &SessionAddress,
+    input: &str,
+) -> Option<Value> {
+    let turn = reader.observed_turn(address, input).ok()?;
+    let turn = turn.filter(|turn| turn.turn_id == input && turn.status.terminal())?;
+    Some(json!({
+        "status": "idle",
+        "input": turn.turn_id,
+        "assistant": turn.last_assistant.unwrap_or_default(),
+    }))
 }
 
 #[cfg(test)]
@@ -534,6 +555,8 @@ mod tests {
             created_by_label: None,
         }
     }
+
+    mod readiness;
 
     #[test]
     fn a_parent_attribution_continues_and_a_muted_or_root_session_does_not() {

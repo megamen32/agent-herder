@@ -1,5 +1,6 @@
 use super::*;
 mod advance;
+mod sample;
 mod auto_continue;
 mod pending;
 use crate::application::{
@@ -14,6 +15,7 @@ use crate::domain::auto_continue::{delay, retry_due};
 use crate::domain::stall_watchdog::{Action, Config, History, Snapshot, Status, Strategy, decide};
 
 mod handoff;
+mod idle;
 mod targets;
 mod tick;
 mod unknown_sends;
@@ -26,6 +28,8 @@ pub(super) struct Watchdog {
     targets: Targets,
     cursors: std::sync::Mutex<[String; 2]>,
     handoff: std::sync::Mutex<String>,
+    idle_stall: idle::Schedule,
+    idle_handoff: idle::Schedule,
     empty_ticks: std::sync::atomic::AtomicUsize,
     failures: std::sync::Mutex<tick::FailureLog>,
     auto: auto_continue::Config,
@@ -38,7 +42,7 @@ fn gate_failure(error: GateError) -> &'static str {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct State {
     at: u64,
     hash: Option<String>,
@@ -52,6 +56,8 @@ struct State {
     pending: Option<String>,
     #[serde(default)]
     interrupted_sample: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unbound: Option<(u64, String)>,
     #[serde(default)]
     auto: crate::domain::auto_continue::History,
 }
@@ -104,6 +110,8 @@ impl WaitAutomationApplication {
                 targets: Targets::Explicit(Vec::new()),
                 cursors: Default::default(),
                 handoff: Default::default(),
+                idle_stall: Default::default(),
+                idle_handoff: Default::default(),
                 empty_ticks: Default::default(),
                 failures: Default::default(),
                 auto: Default::default(),
@@ -137,6 +145,8 @@ impl WaitAutomationApplication {
                 targets,
                 cursors: Default::default(),
                 handoff: Default::default(),
+                idle_stall: Default::default(),
+                idle_handoff: Default::default(),
                 empty_ticks: Default::default(),
                 failures: Default::default(),
                 auto: Default::default(),
@@ -224,6 +234,7 @@ impl WaitAutomationApplication {
             let (id, pending) = row.map_err(|_| "store_unavailable")?;
             queues[usize::from(!pending)].push(id);
         }
+        w.idle_stall.filter(&mut queues[1], Utc::now().timestamp() as u64);
         let mut cursors = w.cursors.lock().map_err(|_| "scope_unavailable")?;
         let mut targets = Vec::new();
         for (queue, cursor) in queues.into_iter().zip(cursors.iter_mut()) {
@@ -277,12 +288,12 @@ impl WaitAutomationApplication {
         };
         // A row saved while the session was blocked names no input yet.
         let order = s.auto.order;
-        if now < s.due {
+        if now < s.due || (s.pending.is_none() && w.idle_stall.waiting(&session.0, now)) {
             return Ok(());
         }
         let proof = match self
             .source
-            .capture_with_gate_error(id, &session, true, gate_failure)
+            .capture_watch(id, &session)
         {
             Err("human_stop_active") => return Ok(()),
             result => result?,
@@ -303,8 +314,14 @@ impl WaitAutomationApplication {
             native_session_id: address.native_session_id.clone(),
         };
         let questions = Store::open(&self.authority.db.with_extension("human-requests.sqlite"))?;
-        let save =
-            |writer: &Writer, s: &State| auto_continue::save(writer, &scope, &session.0, s, now);
+        let previous = s.clone();
+        let save = |writer: &Writer, s: &State| {
+            if idle::passive_stall(&previous, s) {
+                w.idle_stall.defer(&session.0, s.due);
+                return Ok(());
+            }
+            auto_continue::save(writer, &scope, &session.0, s, now)
+        };
         let turn = Turn {
             scope: scope.clone(),
             session: session.0.clone(),
@@ -475,19 +492,28 @@ impl WaitAutomationApplication {
                 StoredReceipt::Found(r) => w.control.input_message_id(&r.native_id),
                 _ => None,
             };
-            let Some(value) = observation.filter(|v| {
-                expected.is_some()
-                    && v["input"].as_str() == expected.as_deref()
-                    && matches!(v["status"].as_str(), Some("running" | "idle"))
-            }) else {
+            let reason = sample::classify(observation.as_ref(), expected.as_deref());
+            if reason != sample::Reason::Bound && !idle_only {
+                let recorded = sample::unbound(&mut s, observation.as_ref(), now);
+                eprintln!("{}", sample::diagnostic(&session.0, reason, recorded));
+            }
+            let value = observation.filter(|_| reason == sample::Reason::Bound).or_else(|| {
                 if idle_only && s.failures == 0 {
                     eprintln!("stall watchdog: latest input receipt not confirmed; retrying observation");
                 }
                 s.failures = (s.failures + 1).min(10);
-                s.due = retry_due(enabled, now, interval, s.failures);
+                if s.failures < 3 { return None; }
+                auto_continue::settled_from_history(
+                    self.source.reader.as_ref(), &observed_address, expected.as_deref()?,
+                )
+            });
+            let Some(value) = value else {
+                s.due = sample::retry(&s, enabled, now, interval);
                 s.interrupted_sample = true;
                 return save(&writer, &s);
             };
+            s.unbound = None;
+            s.failures = 0;
             if value["status"] == "running" {
                 s.auto.fresh = true;
                 if let Selection::Track(due) = selection {
@@ -512,7 +538,7 @@ impl WaitAutomationApplication {
             // A finished turn that did not report completion continues at once.
             let continuation =
                 if retry.is_none() && value["status"] == "idle" && enabled && s.pending.is_none() {
-                    match auto_continue::admit(
+                    let decision = auto_continue::admit(
                         &turn,
                         &writer,
                         &mut s,
@@ -520,7 +546,9 @@ impl WaitAutomationApplication {
                         value["assistant"].as_str().unwrap_or_default(),
                         held,
                         idle_only,
-                    )? {
+                    );
+                    save(&writer, &s)?;
+                    match decision {
                         Some(key) => Some(key),
                         None => return Ok(()),
                     }

@@ -7,6 +7,8 @@ use super::{
 mod retry;
 #[path = "owner_callbacks/readiness.rs"]
 mod readiness;
+#[path = "owner_callbacks/startup.rs"]
+mod startup;
 use retry::{CallbackStamp, busy_stamp, callback_stamp, unchanged};
 use herder::{
     application::{
@@ -1053,23 +1055,7 @@ async fn watch_opencode_events(
 }
 
 pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
-    let cloud_bindings = bindings.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let Some(owners) = cloud_bindings.upgrade() else {
-                break;
-            };
-            // A restart can pick a different primary if an adapter is offline.
-            let mut authorities = std::collections::HashSet::new();
-            for owner in owners
-                .iter()
-                .filter(|owner| authorities.insert(&owner.policy.db))
-            {
-                owner.server.poll_codex_cloud().await;
-            }
-        }
-    });
+    startup::start(&bindings);
     let lease_bindings = bindings.clone();
     let lease_runtime = tokio::runtime::Handle::current();
     tokio::spawn(async move {
