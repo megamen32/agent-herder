@@ -10,15 +10,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { buffer as readBytes, json as readJson } from "node:stream/consumers";
-import { build as buildExtension } from "../../integrations/chrome/agent-herder/build.mjs";
+import { build as buildExtension } from "../../integrations/chrome/agent-herder/build.mjs"; import { initialPickerState, modelPickerHtml } from "./fixture_model_picker.mjs";
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright-core");
 const [harness, originPort, evidenceDir, ...options] = process.argv.slice(2);
-let useExtension = false;
+let useExtension = false, modelPicker = false;
 let replyMode;
 for (let i = 0; i < options.length; i++) {
   if (options[i] === "--echo") replyMode = options[i];
-  else if (options[i] === "--extension") useExtension = true;
+  else if (options[i] === "--extension") useExtension = true; else if (options[i] === "--model-picker") modelPicker = true;
   else throw Error("unknown fixture option: " + options[i]);
 }
 const origin = { chatgpt: "https://chatgpt.com", zai: "https://chat.z.ai" }[harness];
@@ -97,7 +97,7 @@ function chatgptConversation(id, rows) {
     mapping[row.id] = { id: row.id, parent, children: [], message: {
       id: row.id, author: { role: row.role }, create_time: row.time ?? 1700000000 + i,
       content: { content_type: images.length ? "multimodal_text" : "text", parts: [...images, row.text] },
-      metadata: { attachments: attached.map(({ id, name, mime_type, size }) => ({ id, name, mime_type, size })) },
+      metadata: { attachments: attached.map(({ id, name, mime_type, size }) => ({ id, name, mime_type, size })), ...(row.model ? { model_slug: row.model } : {}) },
       status: row.httpStatus === 429 ? "failed" : running ? "in_progress" : "finished_successfully",
       end_turn: !running && row.httpStatus !== 429, recipient: "all",
     } };
@@ -229,7 +229,7 @@ function installPage(harness, initialRows, activeInput, supersede) {
     event.preventDefault();
     if (submit.disabled || activeInput) return;
     const result = await post("/__fixture/send", {
-      id: chatId(), text: composer.value ?? composer.innerText, files: uploaded.slice(),
+      id: chatId(), text: composer.value ?? composer.innerText, files: uploaded.slice(), model: document.querySelector("[data-model-slug]")?.dataset.modelSlug ?? null,
     });
     history.replaceState({}, "", "/c/" + result.id);
     if ("value" in composer) composer.value = ""; else composer.textContent = "";
@@ -268,8 +268,8 @@ function renderPage(id) {
     .replaceAll("<", "\\u003c");
   const picker = harness === "chatgpt" ? '<input id="upload-files" type="file" multiple hidden>'
     : '<input type="file" multiple hidden>';
-  return `<!doctype html><meta charset="utf-8"><title>Local browser fixture</title>
-    <nav id="chat-group-tab-zai-web"></nav><main></main>
+  return `<!doctype html>${harness === "chatgpt" && modelPicker ? `<html data-theme-account-id="${account}" data-theme-user-id="fixture-user">` : ""}<meta charset="utf-8"><title>Local browser fixture</title>
+    <nav id="chat-group-tab-zai-web"></nav><main></main>${harness === "chatgpt" && modelPicker ? modelPickerHtml(initialPickerState()) : ""}
     ${harness === "zai" ? picker : ""}<form>${composer}${harness === "chatgpt" ? picker : ""}
     <div class="attachments${harness === "zai" ? " _upload-files-scope" : ""}"></div>
     <button id="send-message-button" data-testid="send-button" aria-label="Send message" type="submit">Send</button>${stop}</form>
@@ -324,7 +324,7 @@ async function serve(request, response) {
     }
     if (method === "POST" && path === "/__fixture/send") {
       count("submit");
-      const { id: addressed, text, files: selected } = await readJson(request);
+      const { id: addressed, text, files: selected, model } = await readJson(request);
       const id = addressed ?? randomUUID();
       if (addressed && !chats.has(id)) return json({ error: "unknown conversation" }, 404);
       if (active.has(id)) return json({ error: "chat is generating" }, 409);
@@ -335,13 +335,13 @@ async function serve(request, response) {
         ? replyOriginals.map(f => storeFile(f.name, f.mime_type, Buffer.from(f.data_base64, "base64"))) : [];
       const rows = [
         { id: randomUUID(), role: "user", text, files: attached, time: now },
-        { id: randomUUID(), role: "assistant", text: replyMode === "--echo" ? "Fixture received " + text : "Fixture answer " + turn, files: replyFiles, time: now + 0.001 },
+        { id: randomUUID(), role: "assistant", text: replyMode === "--echo" ? "Fixture received " + text : "Fixture answer " + turn, files: replyFiles, time: now + 0.001, model },
       ];
       if (failNext) {
         Object.assign(rows[1], {httpStatus: 429, time: Date.now() / 1000, text: "Fixture provider returned HTTP 429"});
         failNext = false;
       }
-      sends.push({ id, addressed, account, rows });
+      sends.push({ id, addressed, account, rows, model });
       if (!addressed) { chats.set(id, []); chatCreated.set(id, now); }
       chats.get(id).push(...rows);
       if (holdNext) active.set(id, rows[0].id);
