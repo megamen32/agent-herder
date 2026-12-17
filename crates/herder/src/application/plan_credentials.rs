@@ -256,18 +256,6 @@ pub async fn opencodex_entries() -> Vec<Entry> {
     .unwrap_or_default()
 }
 
-/// All quota credentials herder can reach for a provider, primary key first.
-pub async fn collect(provider: &str, home: Option<&std::path::Path>) -> Vec<Credential> {
-    match provider {
-        "glm" => collect_glm(herder_glm_key(), omniroute_entries("glm").await),
-        "codex" => {
-            let (omni, ocx) = tokio::join!(omniroute_entries("codex"), opencodex_entries());
-            with_chatgpt_accounts(collect_codex(codex_cli_entry(home), omni, ocx))
-        }
-        _ => Vec::new(),
-    }
-}
-
 #[cfg(test)]
 #[path = "plan_credentials_tests.rs"]
 mod tests;

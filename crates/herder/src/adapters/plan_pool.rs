@@ -177,8 +177,27 @@ async fn read_one(provider: &'static str, cred: Credential, endpoint: &'static s
 /// The provider row with every store account read live. Fail open: a store
 /// that answers nothing leaves today's single-key row unchanged.
 pub async fn read(provider: &'static str, home: Option<&std::path::Path>) -> Value {
-    let creds = plan_credentials::collect(provider, home).await;
     let mut primary = read_provider(provider, home).await;
+    // Adapter identity dispatch stays at the adapter edge; plan_credentials
+    // only assembles what the stores answered.
+    let creds = match provider {
+        "glm" => plan_credentials::collect_glm(
+            plan_credentials::herder_glm_key(),
+            plan_credentials::omniroute_entries("glm").await,
+        ),
+        "codex" => {
+            let (omni, ocx) = tokio::join!(
+                plan_credentials::omniroute_entries("codex"),
+                plan_credentials::opencodex_entries(),
+            );
+            plan_credentials::with_chatgpt_accounts(plan_credentials::collect_codex(
+                plan_credentials::codex_cli_entry(home),
+                omni,
+                ocx,
+            ))
+        }
+        _ => Vec::new(),
+    };
     let extras: Vec<Credential> = creds.iter().filter(|c| !c.primary).cloned().collect();
     let mut rows: Vec<Value> = Vec::new();
     if let Some(cred) = creds.iter().find(|c| c.primary) {
