@@ -2246,7 +2246,7 @@ pub enum Declaration {
     },
 }
 actions!(Resource {
-    Acquire { resource_ref: ResourceRef, holder: String, ttl: Option<u64> },
+    Acquire { resource_ref: ResourceRef, holder: String, ttl: Option<u64>, purpose: Option<String>, harness: Option<String>, host: Option<String>, pid: Option<u32> },
     Heartbeat { resource_ref: ResourceRef, holder: String },
     LeaseRelease { resource_ref: ResourceRef, holder: String },
     Status { resource_ref: ResourceRef },

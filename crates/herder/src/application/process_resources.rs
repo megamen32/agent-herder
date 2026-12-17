@@ -317,14 +317,26 @@ impl ApplicationPort for ProcessResourceApplication {
                     resource_ref,
                     holder,
                     ttl,
+                    purpose,
+                    harness,
+                    host,
+                    pid,
                 } => Some((
                     resource_ref,
-                    Operation::Acquire(lease_queue::Entry::new(
-                        holder.clone(),
-                        format!("q-{}-{}", std::process::id(), now.as_nanos()),
-                        ttl.unwrap_or(300),
-                        now.as_secs(),
-                    )),
+                    Operation::Acquire(
+                        lease_queue::Entry::new(
+                            holder.clone(),
+                            format!("q-{}-{}", std::process::id(), now.as_nanos()),
+                            ttl.unwrap_or(300),
+                            now.as_secs(),
+                        )
+                        .with_info(lease_queue::HolderInfo {
+                            purpose: purpose.clone(),
+                            harness: harness.clone(),
+                            host: host.clone(),
+                            pid: *pid,
+                        }),
+                    ),
                 )),
                 Resource::Status { resource_ref } => Some((resource_ref, Operation::Status)),
                 Resource::Cancel {

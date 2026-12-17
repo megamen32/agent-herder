@@ -10,6 +10,49 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Who is behind a lease: free-text goal plus where the process lives. All
+/// fields are advisory; a holder that supplies none is still a valid holder.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HolderInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+}
+impl HolderInfo {
+    pub fn is_empty(&self) -> bool {
+        self.purpose.is_none() && self.harness.is_none() && self.host.is_none() && self.pid.is_none()
+    }
+}
+/// Pure orphan decision: a holder is dead only when its pid lives on this host
+/// and no such process exists. Anything unknown counts as alive (TTL decides).
+pub fn is_orphan(info: Option<&HolderInfo>, local_host: &str, pid_alive: bool) -> bool {
+    match info {
+        Some(HolderInfo { host: Some(host), pid: Some(_), .. }) => host == local_host && !pid_alive,
+        _ => false,
+    }
+}
+fn local_host() -> String {
+    fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|s| s.trim().to_owned())
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_default()
+}
+fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else { return true };
+    // SAFETY: signal 0 only probes for existence.
+    unsafe { libc::kill(pid, 0) == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+}
+fn entry_orphaned(e: &Entry) -> bool {
+    let host = local_host();
+    let alive = e.info.as_ref().and_then(|i| i.pid).is_none_or(pid_alive);
+    is_orphan(e.info.as_ref(), &host, alive)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub queue_id: String,
@@ -24,8 +67,14 @@ pub struct Entry {
     attempts: u8,
     #[serde(default)]
     retry_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info: Option<HolderInfo>,
 }
 impl Entry {
+    pub fn with_info(mut self, info: HolderInfo) -> Self {
+        self.info = Some(info).filter(|i| !i.is_empty());
+        self
+    }
     pub fn new(session: String, id: String, ttl: u64, now: u64) -> Self {
         Self {
             queue_id: id,
@@ -36,6 +85,7 @@ impl Entry {
             granted_at: None,
             attempts: 0,
             retry_at: None,
+            info: None,
         }
     }
     fn expiry(&self) -> u64 {
@@ -47,7 +97,8 @@ impl Entry {
     fn view(&self, position: usize, now: u64) -> Value {
         json!({"session_id": self.session_id, "queue_id": self.queue_id, "position": position,
             "ahead": position, "ttl": self.ttl, "expires_at": self.expiry(), "heartbeat_at": self.heartbeat_at,
-            "notification_pending": self.retry_at.is_some() && self.attempts < 3, "notification_attempts":self.attempts, "age_seconds": now.saturating_sub(self.granted_at.unwrap_or(self.enqueued_at))})
+            "notification_pending": self.retry_at.is_some() && self.attempts < 3, "notification_attempts":self.attempts, "age_seconds": now.saturating_sub(self.granted_at.unwrap_or(self.enqueued_at)),
+            "holder_info": self.info})
     }
 }
 
@@ -57,6 +108,22 @@ struct Queue {
     waiting: VecDeque<Entry>,
 }
 impl Queue {
+    /// Fail open for dead holders: drop entries whose process is gone instead
+    /// of waiting out the TTL. Returns what was dropped, for the response.
+    fn reap(&mut self, orphaned: &dyn Fn(&Entry) -> bool, now: u64) -> Vec<Value> {
+        let mut reaped = Vec::new();
+        if self.holder.as_ref().is_some_and(orphaned) {
+            reaped.extend(self.holder.take().map(|e| e.view(0, now)));
+        }
+        self.waiting.retain(|e| {
+            let dead = orphaned(e);
+            if dead {
+                reaped.push(e.view(1, now));
+            }
+            !dead
+        });
+        reaped
+    }
     fn advance(&mut self, now: u64) {
         self.holder = self.holder.take().filter(|e| e.expiry() > now);
         let mut ids = HashSet::new();
@@ -101,7 +168,9 @@ impl Queue {
                     self.holder = Some(entry);
                     result
                 } else {
-                    let result = disposition(&entry, self.waiting.len() + 1, now);
+                    let mut result = disposition(&entry, self.waiting.len() + 1, now);
+                    // A refused caller must see who it is waiting for.
+                    result["held_by"] = json!(self.holder.as_ref().map(|e| e.view(0, now)));
                     self.waiting.push_back(entry);
                     result
                 }
@@ -332,7 +401,11 @@ fn apply_importing(
         if !lease.try_exists()? {
             state.holder = legacy;
         }
+        let reaped = state.reap(&entry_orphaned, now);
         let mut result = state.run(op, now);
+        if !reaped.is_empty() {
+            result["reaped_orphans"] = json!(reaped);
+        }
         if !decide(&mut result) {
             return Ok(result);
         }
@@ -400,6 +473,35 @@ mod tests {
     use super::*;
     fn acquire(id: &str, ttl: u64, now: u64) -> Operation {
         Operation::Acquire(Entry::new(id.into(), format!("q-{id}"), ttl, now))
+    }
+    fn info(host: &str, pid: u32) -> HolderInfo {
+        HolderInfo { purpose: Some("deploy".into()), harness: Some("opencode".into()), host: Some(host.into()), pid: Some(pid) }
+    }
+    #[test]
+    fn orphan_decision_is_pure_and_fails_open() {
+        let i = info("h", 7);
+        assert!(is_orphan(Some(&i), "h", false));
+        assert!(!is_orphan(Some(&i), "h", true));
+        assert!(!is_orphan(Some(&i), "other", false), "remote holder is never reaped");
+        assert!(!is_orphan(None, "h", false));
+        assert!(!is_orphan(Some(&HolderInfo { pid: Some(7), ..Default::default() }), "h", false));
+    }
+    #[test]
+    fn status_shows_who_holds_and_reap_frees_dead_holder() {
+        let mut q = Queue::default();
+        let a = Entry::new("a".into(), "q-a".into(), 600, 1).with_info(info("h", 1));
+        q.run(Operation::Acquire(a), 1);
+        q.run(acquire("b", 600, 2), 2);
+        let st = q.run(Operation::Status, 3);
+        assert_eq!(st["holder"]["holder_info"]["purpose"], "deploy");
+        assert_eq!(st["holder"]["holder_info"]["harness"], "opencode");
+        let queued = q.run(acquire("c", 600, 2), 2);
+        assert_eq!(queued["held_by"]["holder_info"]["harness"], "opencode");
+        let reaped = q.reap(&|e| e.session_id == "a", 4);
+        assert_eq!(reaped.len(), 1);
+        assert_eq!(reaped[0]["holder_info"]["pid"], 1);
+        let st = q.run(Operation::Status, 5);
+        assert_eq!(st["holder"]["session_id"], "b");
     }
     #[test]
     fn fifo_release_retries_and_cancel() {

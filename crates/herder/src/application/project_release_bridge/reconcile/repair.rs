@@ -595,6 +595,7 @@ fn repair_with(
         fence: Some(request.proof.fence),
         deployment_target: Some(request.proof.deployment_target.clone()),
         ttl_seconds: None,
+        purpose: None,
         cleanup: false,
     };
     let mapping = bridge.mapping(&proof_request)?.clone();
