@@ -2,6 +2,17 @@
 //! safety net: a page that is not what herder's records say is kept.
 use super::*;
 use crate::adapters::browser::tab_capacity::Slot;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+
+/// One line per close decision, beside the draft store: a vetoed eviction is
+/// otherwise invisible (the runner's stderr goes nowhere).
+fn note(config: &Config, message: &str) {
+    let path = config.home.join("tab-capacity.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path) {
+        let _ = writeln!(file, "{} {message}", chrono::Utc::now().to_rfc3339());
+    }
+}
 
 /// Nothing generating and no files attached.
 fn settled(v: &Value) -> bool {
@@ -64,20 +75,29 @@ pub(in crate::adapters::browser) async fn one(
     };
     let remote = slot.remote().map(str::to_owned);
     let expected = remote.as_deref().and_then(|remote| expected_answer(memory, remote));
-    let verdict = async {
+    let probe: Result<(bool, Value), RpcError> = async {
         let v = page.connection().evaluate(super::observation::READ).await.map_err(|_| RpcError::Unavailable)?;
         let Some(remote) = remote.as_deref() else {
-            return Ok::<bool, RpcError>(home(&v));
+            return Ok((home(&v), v));
         };
         if !conversation_page(&v, remote) {
-            return Ok(false);
+            return Ok((false, v));
         }
         let last = page.messages(remote, "tab-capacity", 1).await.ok().and_then(|rows| super::final_answer(&rows).map(str::to_owned));
-        Ok(answered(expected.as_deref(), last.as_deref().map(Some)))
+        Ok((answered(expected.as_deref(), last.as_deref().map(Some)), v))
     }
-    .await
-    .unwrap_or(false);
+    .await;
+    let (verdict, v) = match probe {
+        Ok(pair) => pair,
+        Err(error) => {
+            note(config, &format!("probe {target} failed: {error:?}"));
+            (false, Value::Null)
+        }
+    };
     if !verdict {
+        let (id, used, href, marker, busy, editors, files, expected_read) =
+            (slot.id, &slot.used, v["href"].as_str().unwrap_or("?"), v["marker"].is_string(), v["busy"].as_bool(), v["editors"].as_array(), v["files"].as_i64(), expected.is_some());
+        note(config, &format!("kept {id} ({used:?}) remote={remote:?} href={href:?} marker={marker} busy={busy:?} editors={editors:?} files={files:?} expected_read={expected_read}"));
         page.release().await;
         return Ok(false);
     }
@@ -86,6 +106,7 @@ pub(in crate::adapters::browser) async fn one(
             .remember_tab(&format!("evicted:{remote}"), slot.id)
             .map_err(stored_error)?;
     }
+    note(config, &format!("close {target} ({:?})", slot.used));
     let closed = page.connection().close_idle(slot.id).await;
     page.release().await;
     closed.map_err(|_| RpcError::Unavailable)?;
