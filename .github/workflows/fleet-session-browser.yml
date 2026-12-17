@@ -35,6 +35,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Fetch browser-chat-kit next to the checkout (build.mjs reads ../browser-chat-kit)
+        run: git clone --depth 1 https://github.com/megamen32/browser-chat-kit "$GITHUB_WORKSPACE/../browser-chat-kit"
       - name: Install the Linux fixture tools and pinned harness binaries
         shell: bash
         run: |
