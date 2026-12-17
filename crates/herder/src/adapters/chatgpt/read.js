@@ -78,6 +78,38 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
     messages.push(item);
   }
   messages.sort((a, b) => b.order - a.order);
+  // The mounted query can stop at the first turn. Only extend display history
+  // after its last known prompt; DOM rows cannot prove cursor continuity.
+  if (request.displayOnly && request.gateDenied && request.cachePolicy?.mounted && exact(id)) {
+    const nodes = Array.from(document.querySelectorAll('main [data-accepted-prompt-id], main [data-response-body]'));
+    const last = messages.findLast(item => item.message.role === 'user')?.message.id;
+    const anchor = last && nodes.findLastIndex(n => n.getAttribute('data-accepted-prompt-id') === last);
+    const known = new Set(messages.map(item => item.message.id));
+    let prompt;
+    const extra = [];
+    for (const n of anchor >= 0 ? nodes.slice(anchor + 1) : []) {
+      const input = n.getAttribute('data-accepted-prompt-id');
+      const text = n.innerText?.trim();
+      if (input) {
+        if (prompt || !text || !validId(input) || known.has(input)) break;
+        prompt = {id:input, role:'user', text, attachments:[]};
+        known.add(input);
+      } else if (prompt && n.matches('[data-response-body]') && n.closest('[data-final-response]')) {
+        const answer = n.querySelector('[data-dil-message-id]')?.getAttribute('data-dil-message-id');
+        if (!text || !validId(answer) || known.has(answer)) break;
+        const pair = [prompt, {id:answer, role:'assistant', text, attachments:[]}];
+        used += bytes.encode(JSON.stringify(pair)).length + 1;
+        if (used > budget) break;
+        extra.push(...pair);
+        known.add(answer);
+        prompt = null;
+      }
+    }
+    if (extra.length) {
+      if (!exact(id) || !await sameAccount()) fail('account');
+      return {id, messages:messages.map(item=>item.message).concat(extra), omitted:true, contiguous_tail_start:null};
+    }
+  }
   let watchdog_nodes;
   if (request.watchdogCacheOnly) {
     if (!exact(id)) fail('identity');

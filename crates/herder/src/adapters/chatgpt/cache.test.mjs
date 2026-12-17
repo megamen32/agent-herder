@@ -66,6 +66,19 @@ test('passive snapshots and sidebar work offline, reject stale or unrelated data
   assert.equal((await run('read')).value?.messages[0]?.id,'m');
   const node = (role,id,innerText) => ({getAttribute:key=>key==='data-message-id'?id:key==='data-message-author-role'?role:null,innerText});
   const user=node('user','m','hello'), answer=node('assistant','live','streamed answer');
+  const promptNode=(id,innerText)=>({innerText,getAttribute:k=>k==='data-accepted-prompt-id'?id:null});
+  const finalNode={innerText:'PONG',getAttribute:()=>null,matches:()=>true,
+    closest:()=>({}),querySelector:()=>({getAttribute:()=> 'new-answer'})};
+  const display=()=>native(read,{op:'read',id:'abc',displayOnly:true,gateDenied:true,
+    cachePolicy:{mounted:true,maxAge:30000},scope:createHash('sha256').update('fixture').digest('hex')});
+  context.document.querySelectorAll=()=>[promptNode('m','hello'),promptNode('next','ping'),finalNode];
+  const live=(await display()).value;
+  assert.equal(live.messages.map(m=>m.text).join(','),'hello,ping,PONG');
+  assert.equal(live.omitted,true);
+  assert.equal(live.contiguous_tail_start,null);
+  context.document.querySelectorAll=()=>[promptNode('unrelated','other'),finalNode];
+  assert.equal((await display()).value.messages.length,1);
+  context.document.querySelectorAll=()=>[user,answer];
   const watchdogRead = () => native(read,{op:'read',id:'abc',watchdogCacheOnly:true,gateDenied:true,cachePolicy:{maxAge:30000,reuse:15000,localOnly:true,mounted:true,sidebar:false},scope:createHash('sha256').update('fixture').digest('hex')});
   assert.equal((await watchdogRead()).value?.messages[0]?.id,'m');
   assert.equal((await watchdogRead()).value?.watchdog_nodes.at(-1).text,'streamed answer');
