@@ -324,7 +324,7 @@ fn replace<'a>(path: &Path, entries: impl Iterator<Item = &'a Entry>) -> io::Res
     fs::rename(tmp, path)
 }
 pub fn apply(dir: &Path, resource: &str, op: Operation, now: u64) -> Value {
-    apply_with(dir, resource, op, now, |_| true)
+    apply_importing(dir, resource, op, now, None, |_| true, false)
 }
 // The legacy bridge materializes its existing proof while holding the same
 // scheduling lock. A rejected proof or busy canonical claim cannot publish a grant.
