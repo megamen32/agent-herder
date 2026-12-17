@@ -66,3 +66,7 @@ doc_lazy_continuation = "allow"
 cloned_ref_to_slice_refs = "allow"
 match_like_matches_macro = "allow"
 ptr_arg = "allow"
+
+# Keep test binaries under the 256 MiB evidence-pin limit of the release bridge tests.
+[profile.dev]
+debug = "line-tables-only"
