@@ -394,7 +394,7 @@ describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project
     if(mode==='rejected')await complete({...base,outcome:'pre_admission_rejected',delivery:'not_attempted',error:'quota exhausted before admission',result:{ok:false,created:false,harness:'opencode',name:'noticeplace-incident',cwd:'/workspace/infra',inputId,delivery:'not_attempted',failureCode:'quota_exhausted',nonRetryable:true,error:'quota exhausted before admission'}});
   }
 
-  it('keeps unlinked and simulated compacted histories unknown through GET and restart',async()=>{
+  it('correlates the only prompt across its tool-call loop and keeps multi-input and compacted histories unknown through GET and restart',async()=>{
     const user={id:'native-receipt-1',role:'user',text:'synthetic input',created:1};
     const assistant=(id:string,phase:string)=>({id,role:'assistant',text:'synthetic reply',created:2,completed:3,partial:false,phase});
     let messages:unknown[]=[user,assistant('assistant-tool','tool-calls'),assistant('assistant-stop','stop')];
@@ -416,20 +416,20 @@ describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project
     await seed('accepted-receipt');
     const original=await readFile(join(root,'attempts.json'),'utf8');
     const first=await listen();
-    const assertUnknown=async(url:string)=>{
+    const assertExecution=async(url:string,state:'succeeded'|'unknown')=>{
       const response=await get(url);
       expect(response.status).toBe(200);
       const body=await response.json();
-      expect(body).toMatchObject({admission_state:'admitted',execution_state:'unknown',execution_evidence:{source:'rust-session-messages',revision:expect.any(String)}});
-      expect(body).not.toHaveProperty('result');
+      expect(body).toMatchObject({admission_state:'admitted',execution_state:state,execution_evidence:{source:'rust-session-messages',revision:expect.any(String)},...(state==='succeeded'?{result:{text:'synthetic reply'},execution_evidence:{user_message_id:'native-receipt-1',assistant_message_id:'assistant-stop'}}:{})});
+      if(state==='unknown')expect(body).not.toHaveProperty('result');
     };
-    await assertUnknown(first.url);
+    await assertExecution(first.url,'succeeded');
     messages=[{id:'other-user',role:'user',text:'other input',created:1},{id:'another-user',role:'user',text:'another input',created:2},assistant('misleading-stop','stop')];
-    await assertUnknown(first.url);
+    await assertExecution(first.url,'unknown');
     await new Promise<void>(resolve=>first.server.close(()=>resolve()));
     messages=[assistant('compacted-stop','stop')]; // Simulates missing input after compaction, not native compaction itself.
     const restarted=await listen();
-    await assertUnknown(restarted.url);
+    await assertExecution(restarted.url,'unknown');
     expect(await readFile(join(root,'attempts.json'),'utf8')).toBe(original);
     expect(reads).toEqual(['session_list','session_messages','session_list','session_messages','session_list','session_messages']);
     expect(wireCalls).toEqual([]);
