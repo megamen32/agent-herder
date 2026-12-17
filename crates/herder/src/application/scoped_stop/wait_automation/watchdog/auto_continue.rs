@@ -385,14 +385,9 @@ pub(super) fn retry(turn: &Turn, writer: &Writer, s: &mut State) -> Result<Optio
     Ok(Some(key))
 }
 
-/// The key of the continuation for this turn and intent, shared by every path that sends one.
 pub(super) fn continuation_key(turn: &Turn, intent: &str) -> String {
-    format!(
-        "{KEY}{}",
-        hex(&Sha256::digest(
-            json!([turn.scope, turn.session, intent, turn.revision]).to_string()
-        ))
-    )
+    let id = json!([turn.scope, turn.session, intent, turn.revision]);
+    format!("{KEY}{}", hex(&Sha256::digest(id.to_string())))
 }
 
 /// The caller persists the decision before delivering any continuation.

@@ -4,6 +4,8 @@ mod sample;
 mod auto_continue;
 mod fail_open;
 mod pending;
+mod store;
+use store::{rejected, undelivered_ack};
 use crate::application::{
     human_request::{Scope, Store, escalation::warn},
     reconcile::{ReceiptBinding, StoredReceipt, load_native_receipt},
@@ -61,23 +63,6 @@ struct State {
     unbound: Option<(u64, String)>,
     #[serde(default)]
     auto: crate::domain::auto_continue::History,
-}
-
-fn rejected(writer: &Writer, principal: &str, session: &str, key: &str) -> Result<bool> {
-    writer.connection().query_row("SELECT EXISTS(SELECT 1 FROM intents WHERE principal=?1 AND target=?2 AND request_key=?3 AND state='rejected')",rusqlite::params![principal,session,key],|r|r.get(0)).map_err(|_|"store_unavailable")
-}
-fn undelivered_ack(writer: &Writer, principal: &str, session: &str, key: &str) -> Result<bool> {
-    let c = writer.connection();
-    let attempted:bool=c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM intents WHERE principal=?1 AND target=?2 AND request_key=?3)",
-        rusqlite::params![principal,session,key],|r|r.get(0)
-    ).map_err(|_|"store_unavailable")?;
-    if attempted {
-        return Ok(false);
-    }
-    crate::application::scoped_stop::mcp_stop::stall::cancelled(c, principal, session, key)
-        .map(|blocked| !blocked)
-        .map_err(|_| "store_unavailable")
 }
 
 impl AutomationTick for WaitAutomationApplication {
