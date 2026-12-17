@@ -138,17 +138,22 @@ impl Fixture {
         }
     }
     fn start(&self) -> Mcp {
+        self.start_with_process_config(true)
+    }
+    fn start_with_process_config(&self, installed: bool) -> Mcp {
         let binary = std::env::var_os("HERDER_NATIVE_EXEC_BASELINE_BINARY")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_herder_native_stdio")));
         let mut command = Command::new(binary);
+        command.env_clear();
+        if installed {
+            command.env("HERDER_PROCESS_CONFIG", &self.runtime);
+        }
         command
-            .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", self.root.path())
             .env("TMPDIR", self.root.path())
             .env("HERDER_LEASE_DIR", self.root.path().join("leases"))
-            .env("HERDER_PROCESS_CONFIG", &self.runtime)
             .env(
                 "AGENT_HERDER_TYPESCRIPT_MODULE",
                 std::env::var_os("AGENT_HERDER_TYPESCRIPT_MODULE").expect("installed TypeScript"),
@@ -550,4 +555,27 @@ fn native_mcp_measure_trivial_command() {
             "measurementNotes":"Command is /usr/bin/true. The guest budget counter records wall elapsed guest replay time, not OS CPU time. metadataJournalJsonBytes measures only serialized metadata.journal, excluding remaining job state/results and process-store inputs, records, receipts and logs. Herder CPU excludes detached workers and compiler children; Herder RSS is its lifetime high-water mark, not total tree memory. Workflow wall includes 500ms status polling and the existing scheduler. Fixture-derived model/service counts describe unavailable Herder host integrations, not measured calls or packets."
         })
     );
+}
+
+#[test]
+fn native_mcp_bash_defaults_to_service_user_without_exec_configuration() {
+    let f = Fixture::new();
+    let mut profile: Value = serde_json::from_slice(&fs::read(&f.profile).unwrap()).unwrap();
+    profile["owner"].as_object_mut().unwrap().remove("native_exec");
+    fs::write(&f.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+    let mut client = f.start_with_process_config(false);
+    client.save("service-bash", r#"export default async function main() {
+        return await exec({argv:["/bin/bash","-c","id -u; id -g; id -G; pwd"], timeoutMs:5000});
+    }"#);
+    let id = client.run("service-bash", json!({}));
+    let done = client.until(&id, |value| value["state"] == "completed");
+    assert_eq!(done["result"]["exitCode"], 0);
+    let [uid, gid, groups, cwd] = done["result"]["stdout"].as_str().unwrap()
+        .lines().collect::<Vec<_>>().try_into().unwrap();
+    assert_eq!(uid.parse::<u32>().unwrap(), unsafe { libc::geteuid() });
+    assert_eq!(gid.parse::<u32>().unwrap(), unsafe { libc::getegid() });
+    let process_groups = Command::new("/usr/bin/id").arg("-G").output().unwrap();
+    assert_eq!(groups, std::str::from_utf8(&process_groups.stdout).unwrap().trim());
+    assert_eq!(Path::new(cwd), f.work);
+    f.assert_no_sessions();
 }

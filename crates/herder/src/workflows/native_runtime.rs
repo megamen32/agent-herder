@@ -45,6 +45,7 @@ pub struct NativeExec {
     pub(super) policy: NativeExecPolicy,
     pub(super) identity: ConnectionIdentity,
     pub(super) instance_ref: String,
+    backend: crate::process::WorkerBackend,
 }
 impl NativeExec {
     pub fn new(
@@ -60,7 +61,13 @@ impl NativeExec {
             policy,
             identity,
             instance_ref,
+            backend: crate::process::WorkerBackend::Auto,
         }
+    }
+    /// Inherit the service process's Linux credentials and service restrictions.
+    pub fn with_service_worker(mut self) -> Self {
+        self.backend = crate::process::WorkerBackend::Direct;
+        self
     }
     pub fn identity(&self) -> &ConnectionIdentity {
         &self.identity
@@ -238,7 +245,7 @@ impl NativeExec {
         {
             snapshot = match self
                 .store
-                .launch_prepared(&descriptor.execution_id, &self.worker_binary)
+                .launch_prepared_with_backend(&descriptor.execution_id, &self.worker_binary, self.backend)
             {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
