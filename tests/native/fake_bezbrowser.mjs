@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import {
+  conversationIdFromUrl, historyRefetchScript,
   admitCreate, auditRecord, claimTab, classifyTool, clearScript, commandGate, focusScript,
   initialState, keyEventParams, parseCall, releaseTab, syncTargets, tabIdFor, tabListing,
   themeScript, toolError, toolResult,
@@ -102,6 +103,16 @@ async function main() {
     urls = Object.fromEntries(pages.map(p => [p.targetId, p.url]));
     state = syncTargets(state, pages.map(p => p.targetId));
   };
+
+  // The real page keeps re-fetching its history; the cache-only read needs that GET.
+  const refetch = setInterval(() => {
+    for (const [targetId, sessionId] of sessions) {
+      const id = conversationIdFromUrl(urls[targetId]);
+      if (!id) continue;
+      cdp.send("Runtime.evaluate", { expression: historyRefetchScript(id), awaitPromise: true }, sessionId).catch(() => {});
+    }
+  }, 500);
+  refetch.unref();
 
   const handleTab = async args => {
     if (args.action === "list") {

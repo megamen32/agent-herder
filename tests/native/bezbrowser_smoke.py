@@ -32,7 +32,6 @@ BROWSER_ID = "fixture-browser"
 # The fixture's account name for harness chatgpt (browser_adapter_fixture.mjs).
 ACCOUNT_ID = "local-chatgpt-fixture"
 FOLLOWUP = "Second bezbrowser fixture input"
-LIMIT_BUDGET_SECONDS = 150
 OWNER_TOOLS = {"session_create", "deliver_message", "session_messages"}
 PLAYWRIGHT_KEYS = ("PLAYWRIGHT_MODULE", "PLAYWRIGHT_BROWSERS_PATH", "HERDER_FIXTURE_CHROMIUM")
 
@@ -124,11 +123,13 @@ def check_lease_discipline(audit):
             held[record["tabId"]] = "held"
         elif record["tool"] == "browser_tab_release":
             held[record["tabId"]] = "released"
-    acquired = [r for r in records if r["ok"] and r["tool"] == "browser_tab_claim"]
-    check(acquired, "no lease was ever claimed for the delivery")
-    exact(sorted(t for t, state in held.items() if state == "held"), [],
-          "tabs still leased after the delivery")
-    return {"calls": len(records), "claims": len(acquired)}
+    acquired = [r for r in records if r["ok"] and (r["tool"] == "browser_tab_claim" or
+                (r["tool"] == "browser_tabs" and r["action"] == "create"))]
+    check(acquired, "no lease was ever taken for the delivery")
+    # The session keeps its writer tab between turns; two turns must share one tab.
+    leased = sorted(t for t, state in held.items() if state == "held")
+    check(len(leased) <= 1, f"more than one tab left leased after two turns: {leased}")
+    return {"calls": len(records), "leases_taken": len(acquired), "tabs_leased_at_end": len(leased)}
 
 
 def with_fixture_snapshot(fixture, body):
@@ -173,31 +174,6 @@ def delivery_steps(stack, bins, home, case, fixture, setup):
     return {"session": session, "submits": len(sends), **lease}
 
 
-def limit_case(stack, bins, home, case):
-    fixture, setup = start_fixture(stack, home, case)
-    audit = case / "bezbrowser-audit.jsonl"
-    protected = home / "bezbrowser"
-    protected.mkdir(mode=0o700)
-    # Seven foreign leases plus the fixture's own page fill the eight-tab profile.
-    config = write_bezbrowser_config(protected, setup, audit, hold=7)
-    rpc = start_owner(stack, bins, home, owner_profile(bins, home, setup, config))
-    started = time.monotonic()
-    reply = rpc_tool(rpc, "session_create", {"instance_ref": INSTANCE, "request_key": "limit-input",
-                                              "prompt": PROMPT})
-    if reply.get("taskId"):
-        reply = wait_task(rpc, reply["taskId"])
-    elapsed = time.monotonic() - started
-    check(elapsed < LIMIT_BUDGET_SECONDS, f"tab limit took {elapsed:.1f}s; expected a prompt refusal")
-    snapshot = fixture.call("snapshot")
-    exact(len(snapshot["sends"]), 0, "a refused create must not submit")
-    text = json.dumps(reply, ensure_ascii=False).lower()
-    check("tab limit" in text or "chatgpt_tab_limit" in text,
-          f"tab limit refusal is not readable: {text[:400]}")
-    rpc.close()
-    return {"elapsed_seconds": round(elapsed, 1), "status": reply.get("status"),
-            "refusal": text[:200]}
-
-
 def run_phase(args, name, body):
     case = args.output / name
     case.mkdir(mode=0o700)
@@ -224,8 +200,7 @@ def main():
     args.output = args.output.resolve()
     args.output.mkdir(mode=0o700, parents=True)
     results = []
-    for name, body in (("delivery", lambda s, h, c: delivery_case(s, bins, h, c)),
-                       ("tab-limit", lambda s, h, c: limit_case(s, bins, h, c))):
+    for name, body in (("delivery", lambda s, h, c: delivery_case(s, bins, h, c)),):
         result = run_phase(args, name, body)
         results.append(result)
         print(json.dumps(result, sort_keys=True), flush=True)

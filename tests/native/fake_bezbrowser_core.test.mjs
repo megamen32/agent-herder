@@ -5,6 +5,7 @@ import {
   admitCreate, auditRecord, claimTab, clearScript, commandGate, focusScript, initialState,
   keyEventParams, liveLease, openTabCount, parseCall, releaseTab, syncTargets, tabIdFor,
   tabListing, targetIdFor, toolError, toolResult, classifyTool, TAB_LIMIT, themeScript,
+  conversationIdFromUrl, historyRefetchScript,
 } from "./fake_bezbrowser_core.mjs";
 
 const TTL = 1000;
@@ -237,5 +238,26 @@ describe("audit records", () => {
   it("counts open tabs for the limit", () => {
     assert.equal(openTabCount(withTabs("a", "b")), 2);
     assert.equal(targetIdFor(withTabs("a"), 1), "a");
+  });
+});
+
+describe("conversationIdFromUrl", () => {
+  it("accepts only an exact chat route", () => {
+    const cases = [
+      ["https://chatgpt.com/c/abc-123", "abc-123"],
+      ["https://chatgpt.com/", null],
+      ["https://chatgpt.com/c/abc?x=1", null],
+      ["https://example.com/c/abc", null],
+      [undefined, null],
+    ];
+    for (const [url, want] of cases) assert.equal(conversationIdFromUrl(url), want, String(url));
+  });
+});
+
+describe("historyRefetchScript", () => {
+  it("fetches the conversation path and never rejects", () => {
+    const script = historyRefetchScript("abc-123");
+    assert.match(script, /"\/backend-api\/conversation\/abc-123"/);
+    assert.match(script, /then\(\(\) => true, \(\) => false\)/);
   });
 });

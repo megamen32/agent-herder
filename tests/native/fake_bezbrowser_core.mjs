@@ -204,3 +204,16 @@ function withLease(state, tabId, lease) {
   const tab = state.tabs[tabId];
   return { ...state, tabs: { ...state.tabs, [tabId]: { ...tab, lease } } };
 }
+
+/// The conversation a chat tab shows, from its URL. Anything else is not a chat.
+export function conversationIdFromUrl(url) {
+  const match = /^https:\/\/chatgpt\.com\/c\/([\w-]{1,128})$/.exec(String(url ?? ""));
+  return match ? match[1] : null;
+}
+
+/// What the real page does on its own: it re-fetches its conversation history while it
+/// is mounted. The herder read observes this GET through the page's own fetch.
+export function historyRefetchScript(conversationId) {
+  const path = "/backend-api/conversation/" + encodeURIComponent(conversationId);
+  return `fetch(${JSON.stringify(path)}, {credentials: "same-origin"}).then(r => r.text()).then(() => true, () => false)`;
+}
