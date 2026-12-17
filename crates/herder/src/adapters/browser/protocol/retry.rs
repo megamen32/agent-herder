@@ -1,9 +1,11 @@
-use super::{Provider, RpcError, Runner, Value};
+use super::{Provider, RpcError, Runner, Sessions, Value, session_id};
+
+fn ordinary_read(method: &str, params: &Value) -> bool {
+    matches!(method, "getSession" | "getSessionMessages") && params.get("recoverInputId").is_none()
+}
 
 fn delay_ms(attempt: usize, method: &str, params: &Value, error: RpcError) -> Option<u64> {
-    if method != "getSessionMessages"
-        || params.get("recoverInputId").is_some()
-        || !matches!(error, RpcError::Missing | RpcError::Unavailable)
+    if !ordinary_read(method, params) || !matches!(error, RpcError::Missing | RpcError::Unavailable)
     {
         return None;
     }
@@ -16,24 +18,58 @@ impl Runner {
         method: &str,
         params: &Value,
     ) -> Result<Value, RpcError> {
+        if self.config.provider != Provider::ChatGpt
+            || self.config.bezbrowser.is_none()
+            || !self.ready
+            || !ordinary_read(method, params)
+        {
+            return self.dispatch_once(method, params).await;
+        }
         let mut attempt = 0;
         loop {
-            let error = match self.dispatch_once(method, params).await {
-                Err(error)
-                    if self.config.provider == Provider::ChatGpt
-                        && self.config.bezbrowser.is_some() =>
-                {
-                    error
+            let mut result = self.dispatch_once(method, params).await;
+            if self.sessions.is_none()
+                && matches!(
+                    result,
+                    Err(RpcError::Missing | RpcError::Unavailable) | Ok(Value::Null)
+                )
+            {
+                // A restored tab can have a new id and no route label. Never retain a passive lease for writes.
+                match Sessions::mounted_reader(&self.config, session_id(params)?).await {
+                    Ok(Some(reader)) => {
+                        self.sessions = Some(reader);
+                        result = self.dispatch_once(method, params).await;
+                        if let Some(reader) = self.sessions.take() {
+                            reader.close().await;
+                        }
+                    }
+                    Ok(None) => (),
+                    Err(error) => result = Err(error),
                 }
-                result => return result,
+            }
+            let error = match result {
+                Err(error) => error,
+                Ok(Value::Null) => RpcError::Missing,
+                Ok(value) => return Ok(value),
             };
             let Some(ms) = delay_ms(attempt, method, params, error) else {
-                return Err(error);
+                return result;
             };
             attempt += 1;
             tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
         }
     }
+}
+
+#[test]
+fn cold_reader_is_never_a_writer_or_receipt_probe() {
+    assert!(ordinary_read("getSession", &Value::Null));
+    assert!(ordinary_read("getSessionMessages", &Value::Null));
+    assert!(!ordinary_read("sendMessage", &Value::Null));
+    assert!(!ordinary_read(
+        "getSessionMessages",
+        &serde_json::json!({"recoverInputId":"a"})
+    ));
 }
 
 #[test]
