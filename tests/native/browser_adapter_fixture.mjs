@@ -32,8 +32,7 @@ const seedIds = [
 ];
 const accountName = "local-" + harness + "-fixture";
 let account = accountName;
-const chats = new Map();
-const chatCreated = new Map();
+const chats = new Map(), chatCreated = new Map();
 const sends = [];
 const files = new Map();
 const uploads = [];
@@ -329,14 +328,11 @@ async function serve(request, response) {
       const id = addressed ?? randomUUID();
       if (addressed && !chats.has(id)) return json({ error: "unknown conversation" }, 404);
       if (active.has(id)) return json({ error: "chat is generating" }, 409);
-      const turn = sends.length + 1;
+      const turn = sends.length + 1, now = Date.now() / 1000; // real clock: first-send receipts must be within minutes of the click
       const attached = selected.map(key => files.get(key).meta);
       if (!text.trim() && (harness === "zai" || !attached.length)) return json({ error: "empty submit" }, 400);
       const replyFiles = !addressed && attached.length
         ? replyOriginals.map(f => storeFile(f.name, f.mime_type, Buffer.from(f.data_base64, "base64"))) : [];
-      // Rows and new chats carry the real clock: the adapter rejects a first-send
-      // receipt whose timestamps are not within minutes of the click.
-      const now = Date.now() / 1000;
       const rows = [
         { id: randomUUID(), role: "user", text, files: attached, time: now },
         { id: randomUUID(), role: "assistant", text: replyMode === "--echo" ? "Fixture received " + text : "Fixture answer " + turn, files: replyFiles, time: now + 0.001 },
