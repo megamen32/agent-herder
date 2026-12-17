@@ -105,6 +105,9 @@ enum Case {
     Progress,
     /// Every delivery fails before any intent exists.
     GivesUp,
+    /// Another holder keeps the write gate busy for the first checks: the watchdog queues
+    /// behind it with a growing wait instead of giving up each tick, and still continues.
+    Starved,
 }
 
 async fn run(case: Case) {
@@ -250,9 +253,24 @@ async fn run(case: Case) {
     tick().tick(&identity()).await;
     *page.status.lock().unwrap() = "idle";
     due();
-    tick().tick(&identity()).await;
+    if case == Case::Starved {
+        // One watchdog, three checks while another holder keeps the gate for 900 ms: the
+        // waits (150, 300, 600 ms) add up to more than the hold only when they grow.
+        let (gate, writer) = o.store.authority().lock_bounded(Duration::ZERO).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(900));
+            drop((gate, writer));
+        });
+        let watchdog = tick();
+        for _ in 0..3 {
+            watchdog.tick(&identity()).await;
+        }
+        holder.join().unwrap();
+    } else {
+        tick().tick(&identity()).await;
+    }
     let continuations = match case {
-        Case::Continue | Case::Stalled | Case::Limit | Case::LostAck | Case::Progress => 1,
+        Case::Continue | Case::Stalled | Case::Limit | Case::LostAck | Case::Progress | Case::Starved => 1,
         Case::CloudParent => 1,
         _ => 0,
     };
@@ -479,6 +497,11 @@ async fn run(case: Case) {
 async fn auto_continue_sends_continue_until_the_turn_reports_completion() {
     run(Case::Continue).await;
     run(Case::Stalled).await;
+}
+
+#[tokio::test]
+async fn auto_continue_queues_behind_a_busy_gate_instead_of_missing_every_check() {
+    run(Case::Starved).await;
 }
 
 #[tokio::test]

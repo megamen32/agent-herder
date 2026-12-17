@@ -33,6 +33,15 @@ pub fn decide(skips: u32, status: Status, actionable: bool, continued: u32, max:
     }
 }
 
+/// Checks in a row that could not read a snapshot: those that did reach the
+/// page and found none, plus those that never got the write gate at all.
+pub fn skips(unavailable: u32, busy: u32) -> u32 {
+    unavailable.saturating_add(busy).min(CAP)
+}
+
+/// Keeps the sum within the caller's own failure cap.
+const CAP: u32 = 10;
+
 /// The activity an observation reports; anything else cannot be trusted as finished.
 pub fn observed(raw: Option<&str>) -> Status {
     match raw {
@@ -96,5 +105,15 @@ mod tests {
         ] {
             assert_eq!(observed(raw), expected, "{raw:?}");
         }
+    }
+
+    #[test]
+    fn skips_add_gate_misses_and_stay_capped() {
+        for (unavailable, busy, expected) in [(0, 0, 0), (1, 2, 3), (2, 0, 2), (0, 3, 3), (9, 9, 10), (u32::MAX, u32::MAX, 10)] {
+            assert_eq!(skips(unavailable, busy), expected, "{unavailable}+{busy}");
+        }
+        // A gate starved for LIMIT ticks counts as an unavailable snapshot on its own.
+        assert_eq!(decide(skips(0, LIMIT), Status::Idle, true, 0, 20), Decision::Continue);
+        assert_eq!(decide(skips(1, LIMIT - 2), Status::Idle, true, 0, 20), Decision::Wait);
     }
 }
