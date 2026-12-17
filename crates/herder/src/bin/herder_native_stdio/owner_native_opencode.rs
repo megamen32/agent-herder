@@ -1,9 +1,7 @@
 //! Trusted Rust owner composition for one native OpenCode HTTP instance.
 //!
-//! The adapter ports remain asynchronous. The scoped application boundary is
-//! synchronous for bounded native admission, so this module creates one fresh
-//! runtime per bounded call and keeps all retry/no-replay decisions in the
-//! existing Rust application layer.
+#[path = "owner_native_opencode/inbox.rs"]
+mod inbox;
 
 #[path = "owner_native_opencode/inventory.rs"]
 mod inventory;
@@ -374,10 +372,8 @@ impl NativeSessionReader for NativeReader {
             self.recovery.reconcile_recovery_receipt(receipt).await?
         } else {
             let messages = self.messages(&receipt.target).await?;
-            messages
-                .messages
-                .iter()
-                .any(|message| message.id == receipt.native_id)
+            messages.messages.iter().any(|message| message.id == receipt.native_id)
+                || inbox::contains(&self.recovery, receipt).await?
         };
         Ok(if found {
             Observation::Confirmed {
