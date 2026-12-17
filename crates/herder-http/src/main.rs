@@ -292,7 +292,7 @@ mod caller_profile_tests {
     }
 
     #[test]
-    fn owner_request_limit_defaults_to_node_capacity_and_rejects_invalid_values() {
+    fn owner_request_limit_defaults_and_clamps_invalid_values() {
         use serde_json::json;
         let mut profile = json!({"kind":"codex","node":"local","principal":"owner","instance":"codex",
             "executable":"/fixture/runner","code_home":"/fixture","cwd":"/fixture"});
@@ -309,9 +309,21 @@ mod caller_profile_tests {
                 .request_limit,
             2
         );
-        for invalid in [json!(0), json!(9), json!("4"), json!(-1), json!(null)] {
-            profile["request_limit"] = invalid;
-            assert!(serde_json::from_value::<OwnerProfile>(profile.clone()).is_err());
+        for (value, expected) in [
+            (json!(0), 8),
+            (json!(9), 9),
+            (json!(999), 64),
+            (json!("4"), 8),
+            (json!(-1), 8),
+            (json!(null), 8),
+        ] {
+            profile["request_limit"] = value;
+            assert_eq!(
+                serde_json::from_value::<OwnerProfile>(profile.clone())
+                    .unwrap()
+                    .request_limit,
+                expected
+            );
         }
     }
 
