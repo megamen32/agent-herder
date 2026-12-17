@@ -13,16 +13,8 @@ pub(super) enum Admission {
     Return(Value),
 }
 
-pub(super) fn prepare(args: &mut Value, op: &str, scope: &str, bez: bool) {
-    args["op"] = json!(op);
-    args["scope"] = json!(scope);
-    match op {
-        "baseline" if bez => args["observeBytes"] = json!(super::super::passive::OBSERVE_BYTES),
-        "fill" => args["cdpInput"] = json!(true),
-        "click" if bez => args["cdpClick"] = json!(true),
-        _ => (),
-    }
-}
+mod request;
+pub(super) use request::{prepare, cache_miss};
 
 pub(super) fn validate(result: &Value, scope: &str) -> Result<(), ChatGptReadError> {
     match result["origin"].as_str() {
@@ -320,6 +312,9 @@ pub(super) async fn admit(
 ) -> Result<Admission, ChatGptReadError> {
     let op = r["op"].as_str().ok_or(InvalidResponse)?;
     let extension = reader.cdp.is_extension();
+    if reader.cdp.is_bezbrowser() && request::mounted_followup(r) {
+        return Ok(Admission::Native(None));
+    }
     let cache_only = op == "read"
         && (r["watchdogCacheOnly"] == true
             || (reader.cdp.is_bezbrowser() && r["displayOnly"] == true));

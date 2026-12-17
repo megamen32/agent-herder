@@ -24,6 +24,9 @@ pub(super) fn explain(
 }
 
 fn explain_limit(reason: Option<&str>, body: &Value) -> Option<Value> {
+    if let Some(details) = reason.and_then(crate::adapters::ahap::tab_limit::ask_details) {
+        return Some(tab_limit_ask(&details));
+    }
     let ids = reason.and_then(crate::adapters::ahap::tab_limit::candidates)?;
     let mut body = body.clone();
     body["reason"] = json!("chatgpt_tab_limit");
@@ -52,6 +55,67 @@ fn only_capacity_reasons_supply_hints() {
         json!([7, 8])
     );
     assert!(explain_limit(Some("other"), &body).is_none());
+}
+
+/// Fail open at the tab cap: nothing was sent and the owner decides.
+fn tab_limit_ask(details: &Value) -> Value {
+    let oldest = &details["oldest"];
+    let field = |key: &str| oldest[key].as_str().unwrap_or_default();
+    let (open, limit, waited, manual) = (
+        details["open"].as_u64().unwrap_or_default(),
+        details["limit"].as_u64().unwrap_or_default(),
+        details["waited_seconds"].as_u64().unwrap_or_default(),
+        details["manual_tabs"].as_u64().unwrap_or_default(),
+    );
+    let question = if oldest.is_null() {
+        format!("Лимит вкладок ChatGPT: занято {open} из {limit}, herder-вкладок для освобождения нет. Закрыть одну из ваших вкладок в этом профиле ({manual}) и повторить создание? Ответьте «Да» или «Нет».")
+    } else {
+        format!("Лимит вкладок ChatGPT: занято {open} из {limit}, свободной herder-вкладки нет (ждали {waited} с). Закрыть самую старую herder-вкладку «{}» (https://chatgpt.com{}), чтобы создать новый чат? Ответьте «Да» или «Нет».", field("title"), field("route"))
+    };
+    json!({
+        "code": "chatgpt_tab_limit",
+        "create": {"effect": "none"},
+        "prompt": {"effect": "none"},
+        "human_request": {
+            // shortcut: an advisory request, not a stored one: a create that never
+            // happened has no session scope for the request store; "Да" is carried
+            // out by the caller and retried with a new key.
+            "request_id": format!("chatgpt-tab-limit:{}", oldest["tab_id"]),
+            "question": question,
+            "status": "pending",
+            "oldest_tab": oldest,
+            "manual_tabs": manual,
+            "blockers": details["blockers"],
+            "on_yes": "Закройте вкладку oldest_tab (bezbrowser: browser_tabs action=close по tab_id) и вызовите session_create с новым request_key.",
+            "on_no": "Освободите вкладку вручную или дождитесь окончания активных разговоров, затем повторите session_create с новым request_key.",
+        },
+    })
+}
+
+#[test]
+fn table_tab_limit_asks_the_owner_instead_of_refusing() {
+    let blocker = json!({"tab_id": 7, "title": "Ревью PR", "route": "/c/abc", "state": "leased"});
+    for (details, expected) in [
+        (json!({"limit": 8, "open": 8, "waited_seconds": 60, "manual_tabs": 1, "oldest": blocker, "blockers": [blocker]}),
+         "Закрыть самую старую herder-вкладку «Ревью PR» (https://chatgpt.com/c/abc)"),
+        (json!({"limit": 8, "open": 8, "waited_seconds": 60, "manual_tabs": 3, "oldest": null, "blockers": []}),
+         "Закрыть одну из ваших вкладок в этом профиле (3)"),
+    ] {
+        let reason = format!("ChatGPT tab limit reached before draft creation; ask={details}");
+        let ask = explain_limit(Some(&reason), &json!({"code": "create_not_sent", "leased_idle_candidates": [1]})).unwrap();
+        assert_eq!(ask["code"], "chatgpt_tab_limit");
+        assert_eq!(ask["create"]["effect"], "none");
+        assert!(ask.get("leased_idle_candidates").is_none());
+        let request = &ask["human_request"];
+        assert_eq!(request["status"], "pending");
+        assert_eq!(request["oldest_tab"], details["oldest"]);
+        assert_eq!(request["manual_tabs"], details["manual_tabs"]);
+        assert!(request["request_id"].as_str().unwrap().starts_with("chatgpt-tab-limit:"));
+        let question = request["question"].as_str().unwrap();
+        assert!(question.contains("Лимит вкладок ChatGPT") && question.contains("занято 8 из 8") && question.contains("Ответьте «Да» или «Нет»."), "{question}");
+        assert!(question.contains(expected), "{question}");
+        assert!(request["on_yes"].as_str().unwrap().contains("новым request_key"));
+    }
 }
 
 #[test]

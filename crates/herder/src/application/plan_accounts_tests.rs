@@ -293,6 +293,19 @@ fn merge_prefers_a_reporting_plan_api_then_the_router_pool() {
 }
 
 #[test]
+fn merge_keeps_live_account_rows_on_a_reporting_snapshot_pool() {
+    let pool_ok = json!({"provider":"glm","state":"reported","source":"omniroute","accounts":[{"backend_id":"omni-1"}]});
+    let direct_live = json!({"provider":"glm","state":"unknown","error_class":"auth",
+        "accounts":[{"backend_id":"key-1","state":"unknown","error_class":"auth"}]});
+    let v = merge(direct_live, Some(pool_ok));
+    assert_eq!(v["state"], "reported");
+    assert_eq!(v["plan_api_error"], "auth");
+    // The snapshot rows describe the same keys; the live rows are fresher.
+    assert_eq!(v["accounts"][0]["backend_id"], "key-1");
+    assert_eq!(v["accounts"][0]["error_class"], "auth");
+}
+
+#[test]
 fn load_reads_only_active_accounts_of_the_provider() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(

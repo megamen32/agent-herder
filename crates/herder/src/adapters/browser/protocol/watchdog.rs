@@ -19,11 +19,12 @@ pub(super) async fn observe(
     let browser = config.browser_id.as_deref().ok_or(RpcError::Unavailable)?;
     let display = params["statusOnly"] == true;
     let session = session_id(params)?;
-    if !display
-        && let Some(sessions) = sessions
-        && let Some(reader) = sessions.watchdog_reader(config, id)?
-    {
-        return Ok(sample(reader, id, session).await);
+    // A finished conversation is sampled through a short lease, never through the cached writer.
+    if let Some(sessions) = sessions {
+        sessions.release_finished_writer(config).await;
+        if !display && let Some(reader) = sessions.watchdog_reader(config, id)? {
+            return Ok(sample(reader, id, session).await);
+        }
     }
     let reader = crate::adapters::chatgpt::passive::observe_cached(
         mcp,

@@ -71,8 +71,8 @@ body { font-size: 15px; -webkit-font-smoothing: antialiased; }
 :focus-visible { outline-color: var(--accent); }
 
 /* ---------- 1. Левый рельс ---------- */
-.oc-app { grid-template-columns: 60px 296px minmax(0, 1fr) 264px; }
-.oc-app.no-inspector { grid-template-columns: 60px 296px minmax(0, 1fr); }
+.oc-app { grid-template-columns: var(--navigation-rail-width, 132px) 296px minmax(0, 1fr) 264px; }
+.oc-app.no-inspector { grid-template-columns: var(--navigation-rail-width, 132px) 296px minmax(0, 1fr); }
 /* ---------- Рейка: вертикальная иерархия, активный раздел виден, аккаунт внизу ---------- */
 .codex-navigation {
   background: var(--surface-1);
@@ -396,8 +396,7 @@ body { font-size: 15px; -webkit-font-smoothing: antialiased; }
 
 /* ---------- 8. Мобильный ---------- */
 @media (min-width: 901px) and (max-width: 1180px) {
-  .oc-app, .oc-app.no-inspector { grid-template-columns: 56px 264px minmax(0, 1fr); }
-  .inspector-pane { display: flex; flex-direction: column; position: fixed; inset: 0 0 0 auto; z-index: 45; width: 320px; box-shadow: -12px 0 28px var(--shadow-menu); }
+  .oc-app, .oc-app.no-inspector { grid-template-columns: var(--navigation-rail-width, 132px) 264px minmax(0, 1fr); }
 }
 @media (max-width: 900px) {
   .codex-navigation { display: none; }

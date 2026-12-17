@@ -1490,11 +1490,10 @@ export function ProjectsSettings({ onOpenLaunchSettings }: { onOpenLaunchSetting
     </div>;
   };
 
-  return <section className="projects-page" aria-label="Проекты">
+  return <section className="projects-page" aria-labelledby="project-routes-title">
     <header className="projects-heading">
       <div>
-        <span className="eyebrow">AGENT HERDER · ПРОЕКТЫ</span>
-        <h1>Проекты</h1>
+        <h2 id="project-routes-title">Маршруты запуска</h2>
         <p>Здесь задаётся маршрут каждого проекта: в какой среде BezHarness запустит работу, какая модель у этой среды и по каким идентификаторам приходят карточки. Страница меняет только маршруты проектов в политике запуска BezHarness.</p>
       </div>
       {onOpenLaunchSettings && <button type="button" className="quiet-button projects-heading-action" aria-label="Открыть общие настройки запуска" onClick={onOpenLaunchSettings}>Общие настройки запуска</button>}

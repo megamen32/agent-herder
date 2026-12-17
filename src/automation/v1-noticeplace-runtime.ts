@@ -39,18 +39,17 @@ export function classifyNoticePlaceExecution(snapshot:{sessionRef:string;nativeS
   const rows=snapshot.messages.map(object),users=rows.filter(row=>row.id===receipt);
   if(users.length!==1||users[0]!.role!=='user')return unknown;
   const linked=rows.filter(row=>row.role==='assistant'&&row.parent_id===receipt);
-  // Dedicated-session correlation: only when the durable admission proves this
-  // operation CREATED the session, a complete history of exactly one user (the
-  // receipt) and exactly one assistant links them by cardinality, never by
-  // order. Every other shape stays unknown.
+  // Created-session correlation: opencode 2.5.1 emits no assistant parentID and splits
+  // one turn into tool-call steps plus the terminal record, so the single prompt links
+  // to the LAST record when it is the only one carrying an outcome; else unknown.
   const linkedProven=linked.length===1;
   let assistant:Record<string,unknown>|undefined=linkedProven?linked[0]:undefined;
   if(!linkedProven&&created===true
     &&rows.every(row=>typeof row.id==='string'&&row.id)
     &&rows.every(row=>row.role==='user'||row.role==='assistant')){
     const assistants=rows.filter(row=>row.role==='assistant');
-    const userRows=rows.filter(row=>row.role==='user');
-    if(assistants.length===1&&userRows.length===1)assistant=assistants[0]!;
+    const terminal=assistants.filter(row=>row.phase==='stop'||row.terminal_failure!==undefined);
+    if(rows.filter(row=>row.role==='user').length===1&&terminal.length===1&&terminal[0]===assistants[assistants.length-1])assistant=terminal[0]!;
   }
   if(!assistant)return unknown;
   if(typeof assistant.id!=='string'||!assistant.id||rows.filter(row=>row.id===assistant.id).length!==1)return unknown;
