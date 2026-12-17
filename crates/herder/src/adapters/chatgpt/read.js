@@ -78,23 +78,24 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
     messages.push(item);
   }
   messages.sort((a, b) => b.order - a.order);
-  let watchdog_assistant;
+  let watchdog_nodes;
   if (request.watchdogCacheOnly) {
     if (!exact(id)) fail('identity');
     const nodes = Array.from(document.querySelectorAll('main [data-message-author-role], main [data-accepted-prompt-id], main [data-response-body]'));
-    const role = node => node.getAttribute('data-message-author-role');
-    const index = nodes.findLastIndex(node => role(node) === 'user' || node.getAttribute('data-accepted-prompt-id'));
-    if (index < 0) fail('cache_miss');
-    const prompt = nodes[index];
-    const input = prompt.getAttribute('data-accepted-prompt-id') || prompt.getAttribute('data-message-id');
-    const last = nodes.slice(index + 1).findLast(node => role(node) === 'assistant' || node.matches?.('[data-response-body]'));
-    const text = last?.innerText?.trim() ?? '';
-    if (text.length > budget) fail('cache_miss');
-    watchdog_assistant = {input:validId(input) ? input : '', text};
+    watchdog_nodes = [];
+    let remaining = budget;
+    for (const node of nodes.slice(-32).reverse()) {
+      const role = node.getAttribute('data-message-author-role');
+      const response = !!node.matches?.('[data-response-body]');
+      const text = role === 'assistant' || response ? node.innerText?.trim() ?? '' : '';
+      remaining -= bytes.encode(text).length;
+      if (remaining < 0) break;
+      watchdog_nodes.unshift({role, response, text, accepted:node.getAttribute('data-accepted-prompt-id'),id:node.getAttribute('data-message-id')});
+    }
   }
   if (!await sameAccount()) fail('account');
   return {id, messages: messages.map(item => item.message), omitted: count === 180 || messages.length !== count || traversed === 1024,
-    contiguous_tail_start: contiguousTailStart(messages), ...(watchdog_assistant && {watchdog_assistant})};
+    contiguous_tail_start: contiguousTailStart(messages), ...(watchdog_nodes && {watchdog_nodes})};
 }
 return readChatGpt;
 })()

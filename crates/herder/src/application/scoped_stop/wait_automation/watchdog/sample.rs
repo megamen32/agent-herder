@@ -2,31 +2,47 @@ use super::{Digest, Sha256, State, hex};
 use serde_json::Value;
 
 // Keep the sample for diagnosis, never use it as proof for an interrupt.
-pub(super) fn unbound(s: &mut State, v: Option<&Value>, now: u64, interval: u64) -> bool {
+pub(super) fn unbound(s: &mut State, v: Option<&Value>, now: u64) -> bool {
     let Some(v) = v.filter(|v| v["status"] == "running" && s.pending.is_none()) else {
         return false;
     };
     let Some(text) = v["assistant"].as_str() else {
         return false;
     };
-    s.hash = Some(hex(&Sha256::digest(text.as_bytes())));
-    s.at = now;
-    s.unbound_at = Some(now);
+    s.unbound = Some((now, hex(&Sha256::digest(text.as_bytes()))));
     s.interrupted_sample = true;
-    s.failures = 0;
-    s.due = now.saturating_add(interval);
     true
+}
+
+pub(super) fn retry(s: &State, enabled: bool, now: u64, interval: u64) -> u64 {
+    let due = super::retry_due(enabled, now, interval, s.failures);
+    if s.unbound.as_ref().is_some_and(|(at, _)| *at == now) {
+        due.min(now.saturating_add(interval))
+    } else {
+        due
+    }
 }
 
 #[test]
 fn unbound_never_authorizes_a_stop() {
     use super::{Action, advance};
-    let mut s = State::default();
+    let mut s = advance(State::default(), 1, Some("old"), 60, 60).0;
+    s.attempts = 3;
+    s.escalated = true;
+    s.failures = 2;
     let v = serde_json::json!({"status":"running","assistant":""});
-    assert!(unbound(&mut s, Some(&v), 10, 60));
-    assert_eq!(s.unbound_at, Some(10));
-    assert!(s.hash.is_some());
-    assert_eq!(advance(s, 70, Some(""), 60, 60).1, Action::TakeSnapshot);
+    assert!(unbound(&mut s, Some(&v), 10));
+    assert_eq!(s.unbound.as_ref().unwrap().0, 10);
+    assert_eq!(s.failures, 2);
+    assert_eq!(retry(&s, false, 10, 60), 70);
+    assert_eq!(
+        retry(&s, true, 10, 1800),
+        super::retry_due(true, 10, 1800, 2)
+    );
+    let (unchanged, action) = advance(s.clone(), 70, Some("old"), 60, 60);
+    assert_eq!(action, Action::TakeSnapshot);
+    assert!(unchanged.escalated && unchanged.attempts == 3);
+    assert_eq!(advance(s, 70, Some(""), 60, 60).0.attempts, 0);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

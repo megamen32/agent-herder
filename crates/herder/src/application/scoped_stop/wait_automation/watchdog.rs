@@ -57,7 +57,7 @@ struct State {
     #[serde(default)]
     interrupted_sample: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    unbound_at: Option<u64>,
+    unbound: Option<(u64, String)>,
     #[serde(default)]
     auto: crate::domain::auto_continue::History,
 }
@@ -494,9 +494,8 @@ impl WaitAutomationApplication {
             };
             let reason = sample::classify(observation.as_ref(), expected.as_deref());
             if reason != sample::Reason::Bound && !idle_only {
-                let recorded = sample::unbound(&mut s, observation.as_ref(), now, interval);
+                let recorded = sample::unbound(&mut s, observation.as_ref(), now);
                 eprintln!("{}", sample::diagnostic(&session.0, reason, recorded));
-                if recorded { return save(&writer, &s); }
             }
             let value = observation.filter(|_| reason == sample::Reason::Bound).or_else(|| {
                 if idle_only && s.failures == 0 {
@@ -509,11 +508,11 @@ impl WaitAutomationApplication {
                 )
             });
             let Some(value) = value else {
-                s.due = retry_due(enabled, now, interval, s.failures);
+                s.due = sample::retry(&s, enabled, now, interval);
                 s.interrupted_sample = true;
                 return save(&writer, &s);
             };
-            s.unbound_at = None;
+            s.unbound = None;
             s.failures = 0;
             if value["status"] == "running" {
                 s.auto.fresh = true;

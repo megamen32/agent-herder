@@ -73,20 +73,55 @@ async fn sample(
     id: &str,
     session: &str,
 ) -> Value {
-    use crate::adapters::browser::BrowserActivity;
     let before = reader.session_activity(id).await;
     let snapshot = reader.snapshot_mode(id, false, true).await;
     let after = reader.session_activity(id).await;
+    response(
+        session,
+        before.ok(),
+        after.ok(),
+        snapshot.ok().and_then(|(_, turn)| turn),
+    )
+}
+
+use crate::adapters::browser::BrowserActivity;
+fn response(
+    session: &str,
+    before: Option<BrowserActivity>,
+    after: Option<BrowserActivity>,
+    snapshot: Option<(String, String)>,
+) -> Value {
     let status = match (before, after) {
-        (Ok(BrowserActivity::Busy), Ok(BrowserActivity::Busy)) => "running",
-        (Ok(BrowserActivity::Idle), Ok(BrowserActivity::Idle)) => "idle",
+        (Some(BrowserActivity::Busy), Some(BrowserActivity::Busy)) => "running",
+        (Some(BrowserActivity::Idle), Some(BrowserActivity::Idle)) => "idle",
         _ => "unknown",
     };
     match snapshot {
-        Ok((_, Some((input, text)))) => {
-            json!({"id":session,"status":status,"input":input,"assistant":text})
+        Some((input, text)) => {
+            json!({"id":session,"status":status,"input":(!input.is_empty()).then_some(input),"assistant":text})
         }
         _ => json!({"id":session,"status":status,"cacheMiss":"snapshot"}),
+    }
+}
+
+#[test]
+fn status_requires_two_consistent_reads() {
+    use BrowserActivity::*;
+    let statuses = [Some(Busy), Some(Idle), Some(Unknown), None];
+    for (i, before) in statuses.into_iter().enumerate() {
+        for (j, after) in statuses.into_iter().enumerate() {
+            let result = response("chat", before, after, Some((String::new(), String::new())));
+            assert_eq!(
+                result["status"],
+                [
+                    ["running", "unknown", "unknown", "unknown"],
+                    ["unknown", "idle", "unknown", "unknown"],
+                    ["unknown"; 4],
+                    ["unknown"; 4]
+                ][i][j]
+            );
+            assert!(result["input"].is_null());
+        }
     }
 }
 
