@@ -64,7 +64,7 @@ test('passive snapshots and sidebar work offline, reject stale or unrelated data
   const native = await load('native.js'), read = await load('read.js');
   const run = (op,id='abc')=>native(read,{op,id,limit:10,gateDenied:true,cachePolicy:{maxAge:30000,reuse:15000,sidebar:true},scope:createHash('sha256').update('fixture').digest('hex')});
   assert.equal((await run('read')).value?.messages[0]?.id,'m');
-  const node = (role,id,innerText) => ({getAttribute:key=>key==='data-message-id'?id:role,innerText});
+  const node = (role,id,innerText) => ({getAttribute:key=>key==='data-message-id'?id:key==='data-message-author-role'?role:null,innerText});
   const user=node('user','m','hello'), answer=node('assistant','live','streamed answer');
   const watchdogRead = () => native(read,{op:'read',id:'abc',watchdogCacheOnly:true,gateDenied:true,cachePolicy:{maxAge:30000,reuse:15000,localOnly:true,mounted:true,sidebar:false},scope:createHash('sha256').update('fixture').digest('hex')});
   assert.equal((await watchdogRead()).value?.messages[0]?.id,'m');
@@ -80,7 +80,14 @@ test('passive snapshots and sidebar work offline, reject stale or unrelated data
   context.document.querySelectorAll = () => [answer,user];
   assert.deepEqual(JSON.parse(JSON.stringify((await watchdogRead()).value.watchdog_assistant)),{input:'m',text:''});
   context.document.querySelectorAll = () => [node('user','other','later'),answer];
-  assert.equal((await watchdogRead()).error,'cache_miss');
+  assert.equal((await watchdogRead()).value?.watchdog_assistant?.input,'other');
+  client.getQueryCache = () => ({getAll:()=>[]});
+  context.document.querySelectorAll = () => [user];
+  assert.deepEqual(JSON.parse(JSON.stringify((await watchdogRead()).value?.watchdog_assistant ?? null)),{input:'m',text:''});
+  const prompt = {getAttribute:k=>k==='data-accepted-prompt-id'?'m':null};
+  const response = {getAttribute:()=>null,matches:()=>true,innerText:'answer'};
+  context.document.querySelectorAll = () => [prompt,response];
+  assert.equal((await watchdogRead()).value?.watchdog_assistant?.text,'answer');
   context.document.querySelectorAll = () => [];
   assert.equal((await watchdogRead()).error,'cache_miss');
   dataset.themeAccountId = 'other';

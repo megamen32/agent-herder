@@ -333,7 +333,7 @@ impl ChatGptReader {
     ) -> Result<ConversationSnapshot, ChatGptReadError> {
         self.snapshot_mode(id, display_only, false).await.map(|(snapshot, _)| snapshot)
     }
-    async fn snapshot_mode(
+    pub(crate) async fn snapshot_mode(
         &mut self,
         id: &str,
         display_only: bool,
@@ -388,6 +388,7 @@ pub fn snapshot_complete(
     }
 }
 impl PassiveReader {
+    pub(crate) fn reader_mut(&mut self) -> &mut ChatGptReader { &mut self.reader }
     pub(crate) fn into_reader(self) -> ChatGptReader {
         self.reader
     }

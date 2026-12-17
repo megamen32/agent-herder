@@ -1,5 +1,6 @@
 use super::*;
 mod advance;
+mod sample;
 mod auto_continue;
 mod pending;
 use crate::application::{
@@ -55,6 +56,8 @@ struct State {
     pending: Option<String>,
     #[serde(default)]
     interrupted_sample: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unbound_at: Option<u64>,
     #[serde(default)]
     auto: crate::domain::auto_continue::History,
 }
@@ -489,12 +492,14 @@ impl WaitAutomationApplication {
                 StoredReceipt::Found(r) => w.control.input_message_id(&r.native_id),
                 _ => None,
             };
+            let reason = sample::classify(observation.as_ref(),expected.as_deref());
+            if reason != sample::Reason::Bound && self.source.harness() == "chatgpt" {
+                let recorded = sample::unbound(&mut s, observation.as_ref(), now, interval);
+                eprintln!("{}", sample::diagnostic(&session.0, reason, recorded));
+                if recorded { return save(&writer,&s); }
+            }
             let value = observation
-                .filter(|v| {
-                    expected.is_some()
-                        && v["input"].as_str() == expected.as_deref()
-                        && matches!(v["status"].as_str(), Some("running" | "idle"))
-                })
+                .filter(|_| reason == sample::Reason::Bound)
                 .or_else(|| {
                     if idle_only && s.failures == 0 {
                         eprintln!("stall watchdog: latest input receipt not confirmed; retrying observation");
@@ -518,6 +523,7 @@ impl WaitAutomationApplication {
                 s.interrupted_sample = true;
                 return save(&writer, &s);
             };
+            s.unbound_at = None;
             s.failures = 0;
             if value["status"] == "running" {
                 s.auto.fresh = true;
