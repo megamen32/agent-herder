@@ -1,6 +1,5 @@
 //! Strict v1 tool catalog and typed input dispatch. No operation is executed here.
 use crate::domain::attachment::InlineAttachment;
-use crate::domain::lease_holder::HolderInfo;
 use crate::domain::resource::{Attachment, ResourceKind, ResourceRef, ResourceScope};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -2247,7 +2246,7 @@ pub enum Declaration {
     },
 }
 actions!(Resource {
-    Acquire { resource_ref: ResourceRef, holder: String, ttl: Option<u64>, info: Option<HolderInfo> },
+    Acquire { resource_ref: ResourceRef, holder: String, ttl: Option<u64>, info: Option<crate::domain::lease_holder::HolderInfo> },
     Heartbeat { resource_ref: ResourceRef, holder: String },
     LeaseRelease { resource_ref: ResourceRef, holder: String },
     Status { resource_ref: ResourceRef },
