@@ -66,6 +66,17 @@ impl Sessions {
         true
     }
 
+    pub(in crate::adapters::browser) async fn mounted_reader(config: &Config, id: &str) -> Result<Option<Self>, RpcError> {
+        let remote = match Self::cached_route(config, id) {
+            Ok(remote) => remote,
+            Err(RpcError::Missing) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(mut page) = mounted_page(config, &remote).await? else { return Ok(None) };
+        page.connection().mark_reusable();
+        Self::with_anchor(config, page).map(Some)
+    }
+
     pub(super) async fn messages_for_remote(
         &mut self,
         config: &Config,
@@ -86,19 +97,11 @@ impl Sessions {
                 .await?
         } else if let Some(target) = self.saved_target(config, remote)?
             && target != self.anchor.target()
+            // Chrome can restore the same conversation under a new tab id.
+            && !self.anchor.on_route(config.provider, remote).await?
         {
             // The page cache belongs to the mounted conversation, not the owner's anchor.
-            let reader = crate::adapters::chatgpt::passive::observe_cached(
-                config.bezbrowser.clone().ok_or(RpcError::Unavailable)?,
-                config.identity.clone(),
-                config.browser_id.as_deref().ok_or(RpcError::Unavailable)?,
-                remote,
-                &config.scope,
-            )
-            .await
-            .map_err(|_| RpcError::Unavailable)?
-            .ok_or(RpcError::Missing)?;
-            let mut page = Page::ChatGpt(reader.into_reader());
+            let mut page = mounted_page(config, remote).await?.ok_or(RpcError::Missing)?;
             let result = page.messages(remote, session, limit).await;
             page.release().await;
             result?
@@ -134,6 +137,21 @@ impl Sessions {
         }
         Ok(rows)
     }
+}
+
+async fn mounted_page(config: &Config, remote: &str) -> Result<Option<Page>, RpcError> {
+    use crate::adapters::chatgpt::passive::{observe_cached, PassiveError};
+    observe_cached(
+        config.bezbrowser.clone().ok_or(RpcError::Unavailable)?,
+        config.identity.clone(),
+        config.browser_id.as_deref().ok_or(RpcError::Unavailable)?,
+        remote,
+        &config.scope,
+    ).await.map(|page| page.map(|reader| Page::ChatGpt(reader.into_reader())))
+        .map_err(|error| match error {
+            PassiveError::Transport => RpcError::Unavailable,
+            PassiveError::AccountChanged | PassiveError::Duplicate => RpcError::Identity,
+        })
 }
 
 #[derive(Debug, PartialEq)]
