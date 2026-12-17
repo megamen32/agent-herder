@@ -69,11 +69,8 @@ impl ChatGptReader {
             .await
             .map_err(ChatGptReadError::Cdp)?;
         rendered::validate(&result, &self.account_scope)?;
-        if result["error"] == "cache_miss" && args["cachePolicy"]["mounted"] == true && op == "receipt" {
-            return Ok(json!({"id":args["id"],"messageId":null}));
-        }
-        if op == "read" && result["error"] == "cache_miss" && args["cachePolicy"]["mounted"] == true {
-            return rendered::display_turn(self, &args).await;
+        if result["error"] == "cache_miss" && args["cachePolicy"]["mounted"] == true {
+            return rendered::cache_miss(self, &args).await;
         }
         if result["warning"] == "chatgpt_baseline_unavailable" {
             eprintln!("warning: chatgpt_baseline_unavailable; first send using text and time receipt");
