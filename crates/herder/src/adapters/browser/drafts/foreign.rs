@@ -281,7 +281,16 @@ fn durable_foreign_copy_is_private_and_survives_a_new_store() {
         "context",
     );
     reopened.root = home.path().join("browser-drafts");
-    let _lease = reopened.home_lease().unwrap();
+    // A sibling test may fork a child that briefly inherits the released
+    // flock until it execs, so tolerate a short WouldBlock.
+    let _lease = (0..100)
+        .find_map(|_| {
+            reopened.home_lease().ok().or_else(|| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                None
+            })
+        })
+        .expect("home lease is released after drop");
     let copy = reopened.load_foreign(&key).unwrap().unwrap();
     assert_eq!(copy.text, saved.text);
     assert!(copy.matches_prompt("prompt"));
