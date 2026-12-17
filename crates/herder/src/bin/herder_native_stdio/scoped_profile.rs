@@ -48,6 +48,8 @@ pub struct OwnerProfile {
     #[serde(default = "default_owner_request_limit", deserialize_with = "owner_request_limit")]
     pub request_limit: usize,
     #[serde(default)]
+    pub session_list_node_slots: Option<serde_json::Value>,
+    #[serde(default)]
     pub fleet_peers: Vec<FleetPeerProfile>,
     /// Explicitly allow metadata inventory of this profile by its owning principal.
     #[serde(default)]
@@ -99,13 +101,8 @@ fn default_owner_request_limit() -> usize {
 fn owner_request_limit<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<usize, D::Error> {
-    let value = usize::deserialize(deserializer)?;
-    if !(1..=herder::mcp::transport::MAX_OWNER_REQUEST_LIMIT).contains(&value) {
-        return Err(serde::de::Error::custom(
-            "owner request_limit must be between 1 and 8",
-        ));
-    }
-    Ok(value)
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(herder::mcp::limits::resolve_limit(Some(&value.to_string()), default_owner_request_limit(), 1, herder::mcp::transport::MAX_OWNER_REQUEST_LIMIT))
 }
 use super::owner_enroll::profiles::{profile as adapter, Reader, THREAD_OWNER};
 impl OwnerProfile {
@@ -152,7 +149,7 @@ fn allowed_adapter_env(kind: &str, name: &str) -> bool {
                 | "AHAP_ZCODE_TRANSPORT"
                 | "AHAP_ZCODE_CREATE_MODEL"
         ),
-        p if p.browser => matches!(
+        p if p.browser => herder::adapters::browser::is_owner_env(name) || matches!(
             name,
             "AHAP_BROWSER_TRANSPORT"
                 | "AHAP_BEZBROWSER_CONFIG"
@@ -662,7 +659,7 @@ pub fn open_http_owner(path: &Path) -> Result<OpenedOwner, Box<dyn std::error::E
 
 fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
     let (authority, profile) = open_profile(path)?;
-    let mut owner = profile.owner.ok_or_else(invalid)?;
+    let mut owner = profile.owner.ok_or_else(invalid)?; owner.request_limit = herder::mcp::limits::resolve_limit(std::env::var("HERDER_OWNER_REQUEST_LIMIT").ok().as_deref(), owner.request_limit, 1, herder::mcp::transport::MAX_OWNER_REQUEST_LIMIT);
     // Local Codex supplies this process-scoped identity to its stdio children.
     // A shared server uses an explicit trusted profile instead.
     if stdio
@@ -1012,6 +1009,7 @@ mod enrollment_tests {
             adapter_backend: None,
             native_exec: None,
             request_limit: default_owner_request_limit(),
+            session_list_node_slots: None,
             fleet_peers: Vec::new(),
             codex_metadata_inventory: false,
             fresh_remote_codex_authority: false,

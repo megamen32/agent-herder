@@ -1110,6 +1110,7 @@ async fn build_bindings(
     let message_prefix = profiles
         .iter()
         .find_map(|profile| profile.owner.callback_message_prefix.clone());
+    let list_config: std::collections::HashMap<_, _> = profiles.iter().filter_map(|p| p.owner.session_list_node_slots.clone().map(|v| (canonical_host_id(&p.owner.node).to_owned(), v))).collect();
     // Independent owner handshakes share wall-clock startup time. Keep the
     // MCP runtime free to drive async native owners while AHAP waits on pipes.
     let runtime = tokio::runtime::Handle::current();
@@ -1154,8 +1155,7 @@ async fn build_bindings(
     // Join every startup before propagating a static configuration failure.
     let results = futures_util::future::join_all(pending).await;
     let mut bindings = Vec::with_capacity(results.len());
-    let mut nodes = std::collections::HashMap::new();
-    let mut node_lists = std::collections::HashMap::new();
+    let (mut nodes, mut node_lists) = (std::collections::HashMap::new(), std::collections::HashMap::new());
     for result in results {
         let mut binding = result??;
         let slots = nodes
@@ -1164,7 +1164,7 @@ async fn build_bindings(
         binding.server.set_node_slots(slots.clone());
         let list_slots = node_lists
             .entry(canonical_host_id(&binding.instance.node.0).to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(4)));
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(herder::application::scoped_stop::mcp_task_server::node_list_slots::configured_node_list_slots(list_config.get(canonical_host_id(&binding.instance.node.0))))));
         binding.server.set_node_list_slots(list_slots.clone());
         bindings.push(binding);
     }

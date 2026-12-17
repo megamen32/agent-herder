@@ -25,7 +25,7 @@ impl ChatGptReader {
     /// Selects the target model before a send, one picker step per page call,
     /// as `model_step` decides. Fail open: any failure keeps the page choice.
     pub(super) async fn select_model(&mut self, id: Option<&str>) {
-        let owner = std::env::var("AGENT_HERDER_CHATGPT_MODEL").ok();
+        let owner = std::env::var(crate::adapters::browser::CHATGPT_MODEL_ENV).ok();
         let Some(wanted) = target_model(self.model.as_deref(), owner.as_deref()) else { return };
         let (mut request, mut progress) = (Value::Null, Progress::default());
         for _ in 0..MAX_STEPS {

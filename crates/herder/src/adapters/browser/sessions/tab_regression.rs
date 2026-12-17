@@ -107,7 +107,7 @@ async fn full_profile_fails_open_by_evicting_the_oldest_read_tab_or_asking() {
                     return Ok(json!({"result":{"value":{"origin":"https://chatgpt.com","path":"/c/c0010000-0000-4000-8000-000000000006","href":"https://chatgpt.com/c/c0010000-0000-4000-8000-000000000006"}}}));
                 }
                 if expr.contains("data-chatgpt-selection-message-id") {
-                    return Ok(json!({"result":{"value":{"marker":self.1,"href":"https://chatgpt.com/c/c0010000-0000-4000-8000-000000000007","role":"assistant","id":self.3,"editors":[0],"files":0,"busy":self.0.1.load(Ordering::SeqCst),"user":false}}}));
+                    return Ok(json!({"result":{"value":{"marker":self.1,"href":"https://chatgpt.com/c/c0010000-0000-4000-8000-000000000007","role":"assistant","id":self.3,"editors":[0],"files":0,"stop":[self.0.1.load(Ordering::SeqCst)],"user":false}}}));
                 }
                 if expr.starts_with("/* herder.chatgpt.read */") {
                     let id = format!("c0010000-0000-4000-8000-{:012}", args["tabId"].as_u64().unwrap_or_default());

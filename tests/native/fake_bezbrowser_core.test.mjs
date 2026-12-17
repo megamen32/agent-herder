@@ -5,7 +5,7 @@ import {
   admitCreate, auditRecord, claimTab, clearScript, commandGate, focusScript, initialState,
   keyEventParams, liveLease, openTabCount, parseCall, releaseTab, syncTargets, tabIdFor,
   tabListing, targetIdFor, toolError, toolResult, classifyTool, TAB_LIMIT, themeScript,
-  conversationIdFromUrl, historyRefetchScript, parseHoldTabs,
+  conversationIdFromUrl, historyRefetchScript, parseHoldTabs, busyRefusal,
 } from "./fake_bezbrowser_core.mjs";
 
 const TTL = 1000;
@@ -284,4 +284,24 @@ describe("parseHoldTabs", () => {
       assert.deepEqual(parseHoldTabs(text), want);
     });
   }
+});
+
+describe("hidden tab listing (no mounted page)", () => {
+  it("drops every tab from the list but keeps live leases visible", () => {
+    const state = claimTab(withTabs("a", "b"), {
+      tabId: 2, owner: "herder-chatgpt", newLeaseId: "L1", now: 0, ttlMs: TTL,
+    }).state;
+    const hidden = tabListing(state, { browserId: "fixture", urls: { b: "https://chatgpt.com/c/x" }, now: 10, hidden: true });
+    assert.deepEqual(hidden.tabs, []);
+    assert.deepEqual(hidden.leases, [{ tabId: 2, owner: "herder-chatgpt", leaseId: "L1" }]);
+    const shown = tabListing(state, { browserId: "fixture", urls: { b: "https://chatgpt.com/c/x" }, now: 10 });
+    assert.equal(shown.tabs.length, 2);
+  });
+});
+
+describe("busyRefusal (scope held by another tenant)", () => {
+  it("refuses every claim only while the scope is busy", () => {
+    assert.deepEqual(busyRefusal(true), { ok: false, code: "TAB_LEASED" });
+    assert.deepEqual(busyRefusal(false), { ok: true });
+  });
 });

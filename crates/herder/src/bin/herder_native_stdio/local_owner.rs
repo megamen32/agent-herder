@@ -48,9 +48,9 @@ mod chat_registry;
 #[path = "owner_callback_turns.rs"]
 mod owner_callback_turns;
 
+mod outboxes;
 #[path = "owner_callbacks.rs"]
 mod owner_callbacks;
-mod outboxes;
 
 #[path = "transcript_archive.rs"]
 mod transcript_archive;
@@ -68,6 +68,7 @@ pub async fn server(
 ) -> Result<(ScopedTaskServer, impl Send + Sync), Box<dyn std::error::Error>> {
     let registry = Arc::new(DependencyRegistry::new());
     let message_prefix = opened.owner.callback_message_prefix.clone();
+    let list_slots = herder::application::scoped_stop::mcp_task_server::node_list_slots::configured_node_list_slots(opened.owner.session_list_node_slots.as_ref());
     let fallback = opened.clone();
     let result = if opened.owner.is_extra_harness() {
         owner_unavailable::build(opened, registry.clone())
@@ -78,7 +79,7 @@ pub async fn server(
     } else {
         owner_launch::build_with_registry(opened, registry.clone())
     };
-    let binding = match result {
+    let mut binding = match result {
         Ok(binding) => binding,
         Err(error) => {
             let reason = error.to_string();
@@ -86,6 +87,12 @@ pub async fn server(
             owner_unavailable::build_with_reason(fallback, registry.clone(), reason)?
         }
     };
+    binding
+        .server
+        .set_node_slots(Arc::new(tokio::sync::Semaphore::new(8)));
+    binding
+        .server
+        .set_node_list_slots(Arc::new(tokio::sync::Semaphore::new(list_slots)));
     registry.configure(vec![binding.source.clone()])?;
     automation_driver::start(vec![binding.driver_owner()])?;
     let bindings = Arc::new(vec![binding]);

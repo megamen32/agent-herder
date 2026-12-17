@@ -57,7 +57,7 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool, wait: 
     let mcp = config.bezbrowser.clone().ok_or(RpcError::Unavailable)?;
     let browser = config.browser_id.as_deref().ok_or(RpcError::Unavailable)?;
     let namespace = config.bezbrowser_namespace.as_deref().ok_or(RpcError::Unavailable)?;
-    let route = match intent { Intent::Anchor => "anchor".to_owned(), Intent::Conversation(id) => format!("conversation/{id}"), Intent::Fresh => "fresh".to_owned(), Intent::Pinned(id) => format!("pinned/{id}") };
+    let route = match intent { Intent::Anchor => "anchor".to_owned(), Intent::Conversation(id) => format!("conversation/{id}"), Intent::Fresh => "fresh".to_owned() };
     let owner = "herder-chatgpt"; let route_key = format!("chatgpt:{}", super::drafts::DraftStore::target_binding("chatgpt", &config.scope, namespace, &config.identity.node_id, &config.identity.instance_id, &route));
     let memory = memory(config)?;
     let remembered = memory.remembered_tab(&route).map_err(|_| RpcError::Unavailable)?;
@@ -150,7 +150,7 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool, wait: 
     }.await;
     if let Err(error) = label_result { if created { page.close_created().await; } else { page.release().await; } return Err(error); }
     page.connection().mark_reusable();
-    if !matches!(intent, Intent::Fresh | Intent::Pinned(_)) {
+    if !matches!(intent, Intent::Fresh) {
         let id = page.target().strip_prefix("bezbrowser-tab-").and_then(|v| v.parse().ok()).ok_or(RpcError::Unavailable)?;
         if memory.remember_tab(&route, id).is_err() { page.release().await; return Err(RpcError::Unavailable); }
     }

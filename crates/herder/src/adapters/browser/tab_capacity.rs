@@ -18,6 +18,8 @@ pub(super) enum Lease {
     Free,
     /// The holder's five-minute lease ran out: the tab counts as unowned.
     Expired,
+    /// Live, and held only by herder's own lease: herder may release it.
+    Herder,
     Live,
 }
 
@@ -48,6 +50,8 @@ pub(super) struct Slot {
     pub herder: bool,
     /// When herder last read the final answer; zero when it never did.
     pub read_at: u64,
+    /// The lease herder itself holds on the tab, when `lease` is `Herder`.
+    pub lease_id: Option<String>,
 }
 
 impl Slot {
@@ -68,8 +72,15 @@ fn rank(used: Use) -> u8 {
     }
 }
 
+/// Anchors and reserved drafts never go. A live lease blocks a tab unless it is
+/// herder's own on a finished conversation: that lease is released before the close.
 fn evictable(slot: &Slot) -> bool {
-    slot.lease != Lease::Live && !matches!(slot.used, Use::Anchor | Use::Reserved)
+    !matches!(slot.used, Use::Anchor | Use::Reserved)
+        && match slot.lease {
+            Lease::Free | Lease::Expired => true,
+            Lease::Herder => slot.used == Use::Read && slot.lease_id.is_some(),
+            Lease::Live => false,
+        }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,13 +110,25 @@ pub(super) fn eviction_plan(
         None
             if waited_ms < budget_ms
                 && slots.iter().any(|slot| {
-                    slot.used == Use::Unread || (slot.herder && slot.lease == Lease::Live)
+                    slot.used == Use::Unread || (slot.herder && matches!(slot.lease, Lease::Live | Lease::Herder))
                 }) =>
         {
             Plan::Wait
         }
         None => Plan::Ask,
     }
+}
+
+/// The lease id of herder's own live lease on a tab, when every live lease there is herder's.
+fn herder_lease_id(tab: &Value, held: &[&Value], now_ms: u64) -> Option<String> {
+    let live: Vec<&&Value> = held
+        .iter()
+        .filter(|lease| lease["expiresAt"].as_u64().is_some_and(|at| at > now_ms))
+        .collect();
+    let owned = !live.is_empty()
+        && live.iter().all(|lease| lease["owner"].as_str() == Some(HERDER_OWNER))
+        && tab["owner"].as_str().is_none_or(|owner| owner == HERDER_OWNER);
+    owned.then(|| live[0]["leaseId"].as_str().map(str::to_owned)).flatten()
 }
 
 fn tracks(memory: &BTreeMap<String, u64>, tab: u64) -> bool {
@@ -144,10 +167,12 @@ pub(super) fn slots(
                 leases.iter().filter(|lease| lease["tabId"].as_u64() == Some(id)).collect();
             let live = tab["leased"].as_bool() == Some(true)
                 || held.iter().any(|lease| lease["expiresAt"].as_u64().is_some_and(|at| at > now_ms));
-            let lease = match (live, held.is_empty()) {
-                (true, _) => Lease::Live,
-                (false, false) => Lease::Expired,
-                (false, true) => Lease::Free,
+            let own_lease = herder_lease_id(tab, &held, now_ms);
+            let lease = match (live, held.is_empty(), own_lease.is_some()) {
+                (true, _, true) => Lease::Herder,
+                (true, _, false) => Lease::Live,
+                (false, false, _) => Lease::Expired,
+                (false, true, _) => Lease::Free,
             };
             let marked = tab["routeKey"].as_str().is_some_and(|key| key.starts_with("chatgpt:"))
                 || tab["owner"].as_str() == Some(HERDER_OWNER)
@@ -166,6 +191,7 @@ pub(super) fn slots(
                 lease,
                 herder: clean && (marked || tracks(memory, id)),
                 read_at: 0,
+                lease_id: own_lease,
             };
             let remote = slot.remote();
             let read = remote.and_then(|remote| {
@@ -203,13 +229,13 @@ fn state(slot: &Slot) -> &'static str {
     match (slot.used, slot.lease) {
         (Use::Anchor, _) => "anchor",
         (Use::Reserved, _) => "reserved",
-        (Use::Read, Lease::Live) => "leased",
+        (Use::Read, Lease::Live | Lease::Herder) => "leased",
         (Use::Read, _) => "read",
-        (Use::Unread, Lease::Live) => "answering_leased",
+        (Use::Unread, Lease::Live | Lease::Herder) => "answering_leased",
         (Use::Unread, _) => "unread",
-        (Use::Home, Lease::Live) => "home_leased",
+        (Use::Home, Lease::Live | Lease::Herder) => "home_leased",
         (Use::Home, _) => "home",
-        (Use::Foreign, Lease::Live) => "manual_leased",
+        (Use::Foreign, Lease::Live | Lease::Herder) => "manual_leased",
         (Use::Foreign, _) => "manual",
     }
 }
@@ -260,7 +286,7 @@ mod tests {
         json!({"browserId": B, "tabs": tabs, "leases": leases})
     }
     fn lease(id: u64, owner: &str, expires_at: u64) -> Value {
-        json!({"tabId": id, "owner": owner, "expiresAt": expires_at, "ttlMs": 300_000})
+        json!({"tabId": id, "owner": owner, "expiresAt": expires_at, "ttlMs": 300_000, "leaseId": format!("lease-{id}")})
     }
     fn draft(id: &str, remote: Option<&str>) -> Draft {
         Draft {
@@ -275,7 +301,8 @@ mod tests {
         }
     }
     fn slot(id: u64, route: &str, used: Use, lease: Lease, herder: bool, read_at: u64) -> Slot {
-        Slot { id, title: format!("tab {id}"), route: route.into(), used, lease, herder, read_at }
+        let lease_id = (lease == Lease::Herder).then(|| format!("lease-{id}"));
+        Slot { id, title: format!("tab {id}"), route: route.into(), used, lease, herder, read_at, lease_id }
     }
     fn none() -> HashSet<u64> {
         HashSet::new()
@@ -405,6 +432,56 @@ mod tests {
         ] {
             let tabs = full(&tabs);
             assert_eq!(eviction_plan(&tabs, 1, 60_000, &skipped), expected, "{tabs:?}");
+        }
+    }
+
+    #[test]
+    fn table_herder_lease_is_ours_only_when_every_live_lease_is_herders_with_an_id() {
+        let one_tab = |leases: Vec<Value>, mut tab: Value| {
+            tab["url"] = json!(format!("https://chatgpt.com/c/{REMOTE}"));
+            tab["tabId"] = json!(3);
+            listing(vec![tab], leases)
+        };
+        let herder = json!({"tabId": 3, "owner": "herder-chatgpt", "expiresAt": NOW + 1, "leaseId": "mine"});
+        let foreign = json!({"tabId": 3, "owner": "someone", "expiresAt": NOW + 1, "leaseId": "theirs"});
+        let no_id = json!({"tabId": 3, "owner": "herder-chatgpt", "expiresAt": NOW + 1});
+        let stale = json!({"tabId": 3, "owner": "herder-chatgpt", "expiresAt": NOW - 1, "leaseId": "old"});
+        let leased = json!({"leased": true, "owner": "herder-chatgpt"});
+        for (leases, tab, lease, lease_id) in [
+            (vec![herder.clone()], leased.clone(), Lease::Herder, Some("mine")),
+            (vec![herder.clone(), foreign.clone()], leased.clone(), Lease::Live, None),
+            (vec![foreign.clone()], json!({"leased": true, "owner": "someone"}), Lease::Live, None),
+            (vec![no_id.clone()], leased.clone(), Lease::Live, None),
+            (vec![stale.clone()], json!({}), Lease::Expired, None),
+            (vec![], leased.clone(), Lease::Live, None),
+            (vec![herder.clone()], json!({"owner": "someone"}), Lease::Live, None),
+            (vec![], json!({}), Lease::Free, None),
+        ] {
+            let got = slots(&one_tab(leases.clone(), tab.clone()), &BTreeMap::new(), &[], B, NOW);
+            assert_eq!((got[0].lease, got[0].lease_id.as_deref()), (lease, lease_id), "{leases:?} {tab}");
+        }
+    }
+
+    #[test]
+    fn table_plan_closes_finished_herder_leases_and_never_active_or_manual_ones() {
+        let finished = slot(3, "/c/read", Use::Read, Lease::Herder, true, 10);
+        let answering = slot(4, "/c/unread", Use::Unread, Lease::Herder, true, 0);
+        let manual = slot(5, "/c/manual", Use::Foreign, Lease::Herder, false, 0);
+        let home = slot(6, "/", Use::Home, Lease::Herder, true, 0);
+        let mut no_id = slot(7, "/c/read", Use::Read, Lease::Herder, true, 10);
+        no_id.lease_id = None;
+        for (tabs, skipped, budget, expected) in [
+            (vec![&finished], none(), 0, Plan::Evict(3)),
+            (vec![&finished, &answering], none(), 0, Plan::Evict(3)),
+            (vec![&answering], none(), 0, Plan::Ask),
+            (vec![&answering], none(), 60_000, Plan::Wait),
+            (vec![&manual], none(), 60_000, Plan::Ask),
+            (vec![&home], none(), 60_000, Plan::Wait),
+            (vec![&no_id], none(), 0, Plan::Ask),
+            (vec![&finished], [3].into(), 0, Plan::Ask),
+        ] {
+            let tabs = full(&tabs);
+            assert_eq!(eviction_plan(&tabs, 1, budget, &skipped), expected, "{tabs:?}");
         }
     }
 

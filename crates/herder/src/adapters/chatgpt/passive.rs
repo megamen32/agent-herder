@@ -158,9 +158,10 @@ mod tests {
 }
 // Read-only discovery of an existing ChatGPT page. No creation or navigation.
 use super::{ChatGptReadError, ChatGptReader};
-use crate::adapters::browser::page::PageConnection;
+use crate::adapters::browser::page::{BEZBROWSER_OWNER, PageConnection};
 use crate::adapters::cdp::CdpTargetIdentity;
 use crate::application::browser_chat_parent::BrowserMcp;
+use lease::{Borrowing, borrow_for};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -387,6 +388,7 @@ pub fn snapshot_complete(
         None => false,
     }
 }
+mod lease;
 mod mounted;
 impl PassiveReader {
     pub(crate) fn reader_mut(&mut self) -> &mut ChatGptReader { &mut self.reader }
@@ -456,7 +458,7 @@ async fn observe_mode(
 ) -> Result<Option<PassiveReader>, PassiveError> {
     let browser = browser_id.to_owned();
     let transport = mcp.clone();
-    let tabs = tokio::task::spawn_blocking(move || {
+    let listing = tokio::task::spawn_blocking(move || {
         transport.call(
             "browser_tabs",
             json!({"action":"list", "browserId":browser}),
@@ -465,10 +467,10 @@ async fn observe_mode(
     .await
     .map_err(|_| PassiveError::Transport)?
     .map_err(|_| PassiveError::Transport)?;
-    let tabs = tabs
+    let tabs = listing
         .as_array()
-        .or_else(|| tabs["tabs"].as_array())
-        .or_else(|| tabs["items"].as_array())
+        .or_else(|| listing["tabs"].as_array())
+        .or_else(|| listing["items"].as_array())
         .ok_or(PassiveError::Transport)?;
     let targets: Vec<_> = tabs
         .iter()
@@ -490,6 +492,15 @@ async fn observe_mode(
     let target = select_target(&targets, &request).map_err(|_| PassiveError::Duplicate)?;
     let Some(target) = target else {
         return Ok(None);
+    };
+    // The session writer holds the tab under the same owner: borrow its lease instead of a refused claim.
+    let borrowed = target
+        .strip_prefix("bezbrowser-tab-")
+        .and_then(|tab| tab.parse::<u64>().ok())
+        .and_then(|tab| borrow_for(&listing, tab, BEZBROWSER_OWNER));
+    let mcp: Arc<dyn BrowserMcp + Send + Sync> = match borrowed {
+        Some(borrowed) => Arc::new(Borrowing { inner: mcp, borrowed }),
+        None => mcp,
     };
     let connection = PageConnection::claim_bezbrowser(
         mcp,

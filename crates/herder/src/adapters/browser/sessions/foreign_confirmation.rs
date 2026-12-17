@@ -80,6 +80,38 @@ fn parse_env(text: &str) -> HashMap<String, String> {
         .collect()
 }
 
+// A bearer token may cross the network only in HTTPS. Preserve the existing
+// local Notice relay over HTTP, but do not route that request via a proxy.
+fn transport_allowed(endpoint: &Url) -> bool {
+    match endpoint.scheme() {
+        "https" => endpoint.host_str().is_some(),
+        "http" => endpoint.host_str().is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }),
+        _ => false,
+    }
+}
+
+#[test]
+fn confirmation_transport_table() {
+    for (text, expected) in [
+        ("https://notice.example/v1/human-requests", true),
+        ("http://notice.example/v1/human-requests", false),
+        ("http://192.168.1.2/v1/human-requests", false),
+        ("http://127.0.0.1:8080/v1/human-requests", true),
+        ("http://[::1]:8080/v1/human-requests", true),
+        ("http://localhost:8080/v1/human-requests", true),
+        ("http://localhost.example/v1/human-requests", false),
+        ("ftp://localhost/v1/human-requests", false),
+    ] {
+        assert_eq!(transport_allowed(&Url::parse(text).unwrap()), expected);
+    }
+}
+
 struct Producer {
     endpoint: Url,
     token: String,
@@ -127,7 +159,7 @@ impl Producer {
             .path()
             .trim_end_matches('/')
             .ends_with("/v1/human-requests")
-            || !matches!(endpoint.scheme(), "http" | "https")
+            || !transport_allowed(&endpoint)
             || endpoint.query().is_some()
             || endpoint.fragment().is_some()
             || !endpoint.username().is_empty()
@@ -181,11 +213,15 @@ pub(super) async fn ask(
     if producer.actors.is_empty() {
         body.as_object_mut().unwrap().remove("allowed_actors");
     }
-    let Ok(client) = Client::builder()
+    let builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(8))
-        .build()
-    else {
+        .timeout(Duration::from_secs(8));
+    let builder = if producer.endpoint.scheme() == "http" {
+        builder.no_proxy()
+    } else {
+        builder
+    };
+    let Ok(client) = builder.build() else {
         return Answer::Pending;
     };
     let mut result_url = producer.endpoint.clone();

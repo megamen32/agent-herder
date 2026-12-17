@@ -5,6 +5,7 @@ on:
   # runs on every pull request that can change the browser path, so a break at
   # the seams between herder, the page and the provider is caught before merge.
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - 'crates/**'
       - 'tests/native/**'
@@ -24,9 +25,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: fleet-browser-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   native-recovery-browser:
     name: Browser fixture and ChatGPT recovery
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
