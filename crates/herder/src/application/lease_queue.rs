@@ -57,7 +57,9 @@ impl Entry {
             purpose: None,
             harness: Some(owner.harness.clone()),
             host: Some(owner.host_id.clone()),
-            pid: owner.process.as_ref().map(|p| p.pid),
+            // No pid: the canonical release claim outlives the process, so a
+            // dead pid must not drop this entry from the queue on its own.
+            pid: None,
         })
     }
     pub fn with_info(mut self, info: HolderInfo) -> Self {
@@ -149,7 +151,11 @@ impl Queue {
                     .enumerate()
                     .find(|(_, e)| e.session_id == entry.session_id)
                 {
-                    return disposition(e, pos, now);
+                    let mut result = disposition(e, pos, now);
+                    if pos > 0 {
+                        result["held_by"] = json!(self.holder.as_ref().map(|h| h.view(0, now)));
+                    }
+                    return result;
                 }
                 if self.holder.is_none() {
                     entry.granted_at = Some(now);
@@ -380,6 +386,13 @@ fn apply_importing(
                 }
             }
         }
+        // A caller that waited for the lock must judge TTLs by the time it got it.
+        let now = if wait_for_lock {
+            let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            now.max(wall.map_or(0, |d| d.as_secs()))
+        } else {
+            now
+        };
         let lease = dir.join(format!("{name}.lease"));
         let queue = dir.join(format!("{name}.queue"));
         let mut holders = read(&lease, &mut warnings)?;
@@ -494,6 +507,8 @@ mod tests {
         assert_eq!(st["holder"]["holder_info"]["harness"], "opencode");
         let queued = q.run(acquire("c", 600, 2), 2);
         assert_eq!(queued["held_by"]["holder_info"]["harness"], "opencode");
+        let again = q.run(acquire("c", 600, 3), 3);
+        assert_eq!(again["held_by"]["holder_info"]["harness"], "opencode");
         let reaped = q.reap(&|e| e.session_id == "a", 4);
         assert_eq!(reaped.len(), 1);
         assert_eq!(reaped[0]["holder_info"]["pid"], 1);
@@ -595,13 +610,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let barrier = std::sync::Barrier::new(8);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let results = std::thread::scope(|scope| {
             let threads: Vec<_> = (0..8)
                 .map(|i| {
                     let barrier = &barrier;
                     scope.spawn(move || {
                         barrier.wait();
-                        apply_importing(dir, "rollout", acquire(&i.to_string(), 100, 0), 0, None, |_| true, true)
+                        apply_importing(dir, "rollout", acquire(&i.to_string(), 100, now), now, None, |_| true, true)
                     })
                 })
                 .collect();
