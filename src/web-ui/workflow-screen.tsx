@@ -462,13 +462,23 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
     if (selectedExecution?.inspectionErrors) void inspectExecution(selectedExecution);
   };
 
+  const canLeaveDraft = () => {
+    const dirty = creating
+      ? draftName.trim() !== "" || draftSource !== NEW_WORKFLOW_SOURCE
+      : definition !== undefined && draftSource !== definition.source;
+    return !dirty || window.confirm("В коде workflow есть несохранённые изменения. Отбросить их?");
+  };
+
   if (loading) return <div className="workflow-page-state" role="status"><span className="workflow-loading-dot" />Загружаю рабочие процессы…</div>;
   if (error) return <div className="workflow-page-state workflow-page-error" role="alert"><strong>Не удалось открыть рабочие процессы</strong><span>{error}</span><button type="button" className="quiet-button" onClick={() => void load()}>Повторить</button></div>;
   return <WorkflowWorkspace overview={overview} definition={definition} selectedExecution={selectedExecution} draftName={draftName} draftSource={draftSource} creating={creating} busy={busy} operationError={operationError}
-    onSelectDefinition={(name) => { setOperationError(""); void openDefinition(name).catch((cause) => setOperationError(cause instanceof Error ? cause.message : "Не удалось открыть workflow")); }}
+    onSelectDefinition={(name) => {
+      if (!name || name === definition?.name || !canLeaveDraft()) return;
+      void operate(() => openDefinition(name));
+    }}
     onReloadDefinition={() => { if (definition) void operate(() => openDefinition(definition.name, true)); }}
     onDraftNameChange={setDraftName} onDraftSourceChange={setDraftSource}
-    onCreate={() => { selectionVersion.current += 1; setCreating(true); setDefinition(undefined); setDraftName(""); setDraftSource(NEW_WORKFLOW_SOURCE); setOperationError(""); }}
+    onCreate={() => { if (!canLeaveDraft()) return; selectionVersion.current += 1; setCreating(true); setDefinition(undefined); setDraftName(""); setDraftSource(NEW_WORKFLOW_SOURCE); setOperationError(""); }}
     onSave={() => void save()} onRetryInspection={retryInspection} onDelete={remove} onRun={run}
     onToggleAutomation={(automation) => changeAutomation(automation, "toggle")}
     onEnableAutomationSchedule={(automation) => changeAutomation(automation, "enableSchedule")}
