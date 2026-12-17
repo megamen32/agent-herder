@@ -12,6 +12,11 @@ use herder::{
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if herder::process::worker_cli::is_local_worker_invocation() {
+        herder::process::worker_cli::worker_main();
+        return Ok(());
+    }
     let mut args = env::args_os().skip(1);
     match args.next() {
         None => transport::serve_stdio().await,
@@ -42,6 +47,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let path = args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput,
                     "--trusted-owner-profile requires a path"))?;
                 profiles.push(scoped_profile::open_owner(std::path::Path::new(&path))?);
+            }
+            for profile in &mut profiles {
+                profile.enable_service_account_exec();
             }
             if profiles.len() == 1 {
                 owner_launch::serve(profiles.remove(0)).await
