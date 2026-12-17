@@ -35,3 +35,7 @@ impl Serialize for OpenCodeMessage {
 #[cfg(test)]
 #[path = "terminal_failure_tests.rs"]
 mod terminal_failure_tests;
+
+#[cfg(test)]
+#[path = "live_payload_contract_tests.rs"]
+mod live_payload_contract_tests;
