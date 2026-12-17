@@ -51,6 +51,7 @@ fn filter_warning(value: &Value, depth: usize) -> Option<Value> {
             code,
             "chatgpt_foreign_draft_restore_failed"
                 | "chatgpt_foreign_draft_restore_pending"
+                | "chatgpt_foreign_draft_restore_unverified"
                 | "chatgpt_foreign_draft_save_failed"
                 | "chatgpt_foreign_draft_clear_failed"
                 | "chatgpt_foreign_draft_attachments_discarded"
@@ -78,6 +79,13 @@ fn correlated_warning_table() {
             "i",
             "s",
             "chatgpt_foreign_draft_restore_failed",
+            true,
+        ),
+        (
+            "chatgpt",
+            "i",
+            "s",
+            "chatgpt_foreign_draft_restore_unverified",
             true,
         ),
         ("chatgpt", "i", "s", "unreviewed", false),
