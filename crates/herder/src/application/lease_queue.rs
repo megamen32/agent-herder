@@ -328,6 +328,7 @@ pub fn apply(dir: &Path, resource: &str, op: Operation, now: u64) -> Value {
 }
 // The legacy bridge materializes its existing proof while holding the same
 // scheduling lock. A rejected proof or busy canonical claim cannot publish a grant.
+// Bridge acquisitions wait for the lock: a contended fence counter must not fail open.
 pub(super) fn apply_with(
     dir: &Path,
     resource: &str,
@@ -335,7 +336,7 @@ pub(super) fn apply_with(
     now: u64,
     decide: impl FnOnce(&mut Value) -> bool,
 ) -> Value {
-    apply_importing(dir, resource, op, now, None, decide, false)
+    apply_importing(dir, resource, op, now, None, decide, true)
 }
 
 pub(super) fn open_lock(dir: &Path, resource: &str) -> io::Result<fs::File> {
