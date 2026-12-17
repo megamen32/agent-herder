@@ -2,6 +2,7 @@ use super::*;
 mod advance;
 mod sample;
 mod auto_continue;
+mod fail_open;
 mod pending;
 use crate::application::{
     human_request::{Scope, Store, escalation::warn},
@@ -436,7 +437,7 @@ impl WaitAutomationApplication {
         let observation = tokio::task::spawn_blocking(move || control.watchdog_observe(&address))
             .await
             .map_err(|_| "observation_failed")?;
-        let key = {
+        let key = 'decided: {
             let (_gate, writer) = self.authority.lock().map_err(gate_failure)?;
             let held = match self.source.validate_locked(&proof, &writer) {
                 Ok(()) => false,
@@ -497,6 +498,9 @@ impl WaitAutomationApplication {
                 let recorded = sample::unbound(&mut s, observation.as_ref(), now);
                 eprintln!("{}", sample::diagnostic(&session.0, reason, recorded));
             }
+            let observed = crate::domain::unobserved::observed(
+                observation.as_ref().and_then(|v| v["status"].as_str()),
+            );
             let value = observation.filter(|_| reason == sample::Reason::Bound).or_else(|| {
                 if idle_only && s.failures == 0 {
                     eprintln!("stall watchdog: latest input receipt not confirmed; retrying observation");
@@ -508,6 +512,11 @@ impl WaitAutomationApplication {
                 )
             });
             let Some(value) = value else {
+                match fail_open::step(&turn, &writer, &mut s, &input.0, observed, enabled)? {
+                    fail_open::Step::Deliver(key) => break 'decided key,
+                    fail_open::Step::Saved => return Ok(()),
+                    fail_open::Step::Retry => {}
+                }
                 s.due = sample::retry(&s, enabled, now, interval);
                 s.interrupted_sample = true;
                 return save(&writer, &s);

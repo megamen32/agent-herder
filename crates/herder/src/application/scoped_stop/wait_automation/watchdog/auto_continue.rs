@@ -385,6 +385,16 @@ pub(super) fn retry(turn: &Turn, writer: &Writer, s: &mut State) -> Result<Optio
     Ok(Some(key))
 }
 
+/// The key of the continuation for this turn and intent, shared by every path that sends one.
+pub(super) fn continuation_key(turn: &Turn, intent: &str) -> String {
+    format!(
+        "{KEY}{}",
+        hex(&Sha256::digest(
+            json!([turn.scope, turn.session, intent, turn.revision]).to_string()
+        ))
+    )
+}
+
 /// The caller persists the decision before delivering any continuation.
 pub(super) fn admit(
     turn: &Turn,
@@ -417,12 +427,7 @@ pub(super) fn admit(
     s.due = turn
         .now
         .saturating_add(policy::delay(true, plan == Plan::Continue, turn.interval));
-    let key = format!(
-        "{KEY}{}",
-        hex(&Sha256::digest(
-            json!([turn.scope, turn.session, intent, turn.revision]).to_string()
-        ))
-    );
+    let key = continuation_key(turn, intent);
     // Only a real delivery may enter receipt recovery.
     if plan == Plan::Continue {
         s.pending = Some(key.clone());
@@ -440,7 +445,7 @@ pub(super) fn admit(
 /// Why the run is ready for its parent: the plan for a finished answer, or the
 /// watchdog handing an unresolved continuation back to its parent.
 #[derive(Clone, Copy)]
-enum Readiness<'a> {
+pub(super) enum Readiness<'a> {
     Planned(Plan, &'a str),
     GaveUp(&'a str),
 }
@@ -475,7 +480,7 @@ fn readiness_callback(readiness: Readiness<'_>) -> Option<(&'static str, String)
 /// The run reached readiness: the parent hears one callback, not one per turn.
 /// The record is a request for the callback scan, which renders and sends it.
 /// Best effort: without a readable parent attribution nothing is recorded.
-fn record_readiness(
+pub(super) fn record_readiness(
     writer: &Writer,
     session: &str,
     event: &str,
