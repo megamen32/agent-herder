@@ -1,5 +1,9 @@
 #![cfg(target_os = "linux")]
 #![allow(dead_code)]
+// scoped_profile.rs reaches adapter profiles through the binary's owner_enroll re-export.
+mod owner_enroll {
+    pub use herder::adapters::profiles;
+}
 #[path = "../src/bin/herder_native_stdio/scoped_profile.rs"]
 mod scoped_profile;
 use herder::{application::target_gate::acquire_pinned, store::Writer};
