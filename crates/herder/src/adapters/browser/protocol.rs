@@ -165,7 +165,7 @@ impl Runner {
             return Ok(Value::Null);
         }
         if !self.ready { return Err(RpcError::Protocol); }
-        if method == "watchdogObserve" { return watchdog::observe(config, params).await; }
+        if method == "watchdogObserve" { return watchdog::observe(config, params, self.sessions.as_mut()).await; }
         if method == "listSessions" {
                 let options = params.get("options");
                 if options.is_some_and(|v| !v.is_object()) {

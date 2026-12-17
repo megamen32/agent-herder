@@ -5,7 +5,11 @@ fn watchdog_id(id: &str) -> Option<&str> {
     (!id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')).then_some(id)
 }
 
-pub(super) async fn observe(config: &Config, params: &Value) -> Result<Value, RpcError> {
+pub(super) async fn observe(
+    config: &Config,
+    params: &Value,
+    sessions: Option<&mut super::Sessions>,
+) -> Result<Value, RpcError> {
     if config.provider != super::Provider::ChatGpt {
         return Err(RpcError::Unsupported);
     }
@@ -14,6 +18,13 @@ pub(super) async fn observe(config: &Config, params: &Value) -> Result<Value, Rp
     let mcp = config.bezbrowser.clone().ok_or(RpcError::Unsupported)?;
     let browser = config.browser_id.as_deref().ok_or(RpcError::Unavailable)?;
     let display = params["statusOnly"] == true;
+    let session = session_id(params)?;
+    if !display
+        && let Some(sessions) = sessions
+        && let Some(reader) = sessions.watchdog_reader(config, id)?
+    {
+        return Ok(sample(reader, id, session).await);
+    }
     let reader = crate::adapters::chatgpt::passive::observe_cached(
         mcp,
         config.identity.clone(),
@@ -21,29 +32,29 @@ pub(super) async fn observe(config: &Config, params: &Value) -> Result<Value, Rp
         id,
         &config.scope,
     )
-    .await
-    .map_err(|_| RpcError::Unavailable)?;
-    let Some(mut reader) = reader else {
-        return if display {
-            Ok(json!({"id":session_id(params)?,"status":"unknown","cacheMiss":"no_mounted_tab"}))
-        } else {
-            Err(RpcError::Missing)
-        };
+    .await;
+    let reader = match reader {
+        Ok(reader) => reader,
+        Err(_) if !display => {
+            return Ok(json!({"id":session,"status":"unknown","cacheMiss":"read_failed"}));
+        }
+        Err(_) => return Err(RpcError::Unavailable),
     };
+    let Some(mut reader) = reader else {
+        return Ok(json!({"id":session,"status":"unknown","cacheMiss":"no_mounted_tab"}));
+    };
+    if !display {
+        let result = sample(reader.reader_mut(), id, session).await;
+        reader.close().await;
+        return Ok(result);
+    }
     // Text and activity are separate page reads: a settled status is trusted
     // only when it held on both sides of the text read.
     let before = reader.read_cached_activity().await;
-    let snapshot = if display {
-        reader.cached_preview().await.map(|text| (None, text))
-    } else {
-        reader
-            .read_cached_conversation()
-            .await
-            .map(|(input, text)| (Some(input), Some(text)))
-    };
+    let snapshot = reader.cached_preview().await;
     let after = reader.read_cached_activity().await;
     reader.close().await;
-    let (input, assistant) = snapshot.map_err(|_| RpcError::Unavailable)?;
+    let assistant = snapshot.map_err(|_| RpcError::Unavailable)?;
     let activity = match (before, after) {
         (Ok(before), Ok(after)) if before == after => Ok(before),
         (Err(error), _) | (_, Err(error)) => Err(error),
@@ -54,7 +65,64 @@ pub(super) async fn observe(config: &Config, params: &Value) -> Result<Value, Rp
         crate::adapters::browser::BrowserActivity::Idle => "idle",
         crate::adapters::browser::BrowserActivity::Unknown => "unknown",
     };
-    Ok(json!({"id":session_id(params)?,"status":status,"input":input,"assistant":assistant}))
+    Ok(json!({"id":session,"status":status,"input":null,"assistant":assistant}))
+}
+
+async fn sample(
+    reader: &mut crate::adapters::chatgpt::ChatGptReader,
+    id: &str,
+    session: &str,
+) -> Value {
+    let before = reader.session_activity(id).await;
+    let snapshot = reader.snapshot_mode(id, false, true).await;
+    let after = reader.session_activity(id).await;
+    response(
+        session,
+        before.ok(),
+        after.ok(),
+        snapshot.ok().and_then(|(_, turn)| turn),
+    )
+}
+
+use crate::adapters::browser::BrowserActivity;
+fn response(
+    session: &str,
+    before: Option<BrowserActivity>,
+    after: Option<BrowserActivity>,
+    snapshot: Option<(String, String)>,
+) -> Value {
+    let status = match (before, after) {
+        (Some(BrowserActivity::Busy), Some(BrowserActivity::Busy)) => "running",
+        (Some(BrowserActivity::Idle), Some(BrowserActivity::Idle)) => "idle",
+        _ => "unknown",
+    };
+    match snapshot {
+        Some((input, text)) => {
+            json!({"id":session,"status":status,"input":(!input.is_empty()).then_some(input),"assistant":text})
+        }
+        _ => json!({"id":session,"status":status,"cacheMiss":"snapshot"}),
+    }
+}
+
+#[test]
+fn status_requires_two_consistent_reads() {
+    use BrowserActivity::*;
+    let statuses = [Some(Busy), Some(Idle), Some(Unknown), None];
+    for (i, before) in statuses.into_iter().enumerate() {
+        for (j, after) in statuses.into_iter().enumerate() {
+            let result = response("chat", before, after, Some((String::new(), String::new())));
+            assert_eq!(
+                result["status"],
+                [
+                    ["running", "unknown", "unknown", "unknown"],
+                    ["unknown", "idle", "unknown", "unknown"],
+                    ["unknown"; 4],
+                    ["unknown"; 4]
+                ][i][j]
+            );
+            assert!(result["input"].is_null());
+        }
+    }
 }
 
 #[test]
@@ -108,11 +176,20 @@ async fn display_keeps_cached_activity_without_relaxing_watchdog_evidence() {
     config.browser_id = Some("fixture".into());
     for (mounted, status) in [(false, "unknown"), (true, "idle")] {
         config.bezbrowser = Some(std::sync::Arc::new(Offline(mounted)));
-        let value = observe(&config, &json!({"id":ID,"statusOnly":true}))
+        let value = observe(&config, &json!({"id":ID,"statusOnly":true}), None)
             .await
             .unwrap();
         assert_eq!(value["status"], status);
         assert!(value["assistant"].is_null());
-        assert!(observe(&config, &json!({"id":ID})).await.is_err());
+        let missed = observe(&config, &json!({"id":ID}), None).await.unwrap();
+        assert_eq!(
+            missed["cacheMiss"],
+            if mounted {
+                "snapshot"
+            } else {
+                "no_mounted_tab"
+            }
+        );
+        assert!(missed["assistant"].is_null());
     }
 }

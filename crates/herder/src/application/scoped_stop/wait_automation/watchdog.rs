@@ -1,5 +1,6 @@
 use super::*;
 mod advance;
+mod sample;
 mod auto_continue;
 mod pending;
 use crate::application::{
@@ -55,6 +56,8 @@ struct State {
     pending: Option<String>,
     #[serde(default)]
     interrupted_sample: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unbound: Option<(u64, String)>,
     #[serde(default)]
     auto: crate::domain::auto_continue::History,
 }
@@ -489,35 +492,27 @@ impl WaitAutomationApplication {
                 StoredReceipt::Found(r) => w.control.input_message_id(&r.native_id),
                 _ => None,
             };
-            let value = observation
-                .filter(|v| {
-                    expected.is_some()
-                        && v["input"].as_str() == expected.as_deref()
-                        && matches!(v["status"].as_str(), Some("running" | "idle"))
-                })
-                .or_else(|| {
-                    if idle_only && s.failures == 0 {
-                        eprintln!("stall watchdog: latest input receipt not confirmed; retrying observation");
-                    }
-                    s.failures = (s.failures + 1).min(10);
-                    // The live page probe flaps on a busy browser; after three
-                    // misses settle the turn from the protected history read.
-                    (s.failures >= 3)
-                        .then_some(expected.as_deref())
-                        .flatten()
-                        .and_then(|input| {
-                            auto_continue::settled_from_history(
-                                self.source.reader.as_ref(),
-                                &observed_address,
-                                input,
-                            )
-                        })
-                });
+            let reason = sample::classify(observation.as_ref(), expected.as_deref());
+            if reason != sample::Reason::Bound && !idle_only {
+                let recorded = sample::unbound(&mut s, observation.as_ref(), now);
+                eprintln!("{}", sample::diagnostic(&session.0, reason, recorded));
+            }
+            let value = observation.filter(|_| reason == sample::Reason::Bound).or_else(|| {
+                if idle_only && s.failures == 0 {
+                    eprintln!("stall watchdog: latest input receipt not confirmed; retrying observation");
+                }
+                s.failures = (s.failures + 1).min(10);
+                if s.failures < 3 { return None; }
+                auto_continue::settled_from_history(
+                    self.source.reader.as_ref(), &observed_address, expected.as_deref()?,
+                )
+            });
             let Some(value) = value else {
-                s.due = retry_due(enabled, now, interval, s.failures);
+                s.due = sample::retry(&s, enabled, now, interval);
                 s.interrupted_sample = true;
                 return save(&writer, &s);
             };
+            s.unbound = None;
             s.failures = 0;
             if value["status"] == "running" {
                 s.auto.fresh = true;

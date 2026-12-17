@@ -26,6 +26,19 @@ pub(super) fn invalidate(config: &Config, remote: &str) -> Result<(), RpcError> 
 }
 
 impl Sessions {
+    // Do not request a second lease for a conversation held by this runner.
+    pub(in crate::adapters::browser) fn watchdog_reader(&mut self, config: &Config, remote: &str) -> Result<Option<&mut crate::adapters::chatgpt::ChatGptReader>, RpcError> {
+        let Some(target) = self.saved_target(config, remote)? else {return Ok(None)};
+        if let Some((route, Page::ChatGpt(reader))) = self.writer.as_mut()
+            && route == remote && reader.identity().target_id == target {
+            return Ok(Some(reader));
+        }
+        if let Page::ChatGpt(reader) = &mut self.anchor && reader.identity().target_id == target {
+            return Ok(Some(reader));
+        }
+        Ok(None)
+    }
+
     // At capacity our own reader lease can hide the only eligible completed tab.
     pub(super) async fn yield_completed_reader(&mut self, config: &Config) -> bool {
         if !matches!(self.anchor_slot, anchor::Slot::Reader) {
