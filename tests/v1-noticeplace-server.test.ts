@@ -375,7 +375,7 @@ describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project
   const lookupKey='/workspace/infra';
   const get=(url:string,project='infra-service',operationId=input.operation_id)=>fetch(`${url}/api/automation/project-launch?project=${encodeURIComponent(project)}&operation_id=${encodeURIComponent(operationId)}`,{headers:{authorization:`Bearer ${token}`}});
   /** Seed the durable attempt log exactly as dispatchProjectLaunch records attempts. */
-  async function seed(mode:'in_flight'|'accepted'|'unknown'|'succeeded'|'failed'|'rejected',operationId=input.operation_id):Promise<void>{
+  async function seed(mode:'in_flight'|'accepted'|'resumed'|'unknown'|'succeeded'|'failed'|'rejected',operationId=input.operation_id):Promise<void>{
     const log=new ProjectLaunchAttemptLog(join(root,'attempts.json'));
     const inputId=attemptInputId(operationId,'opencode');
     const reserved=await log.reserve(lookupKey,operationId,{harness:'opencode',inputId,reason:'lookup seed'});
@@ -384,7 +384,8 @@ describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project
     const base={harness:'opencode' as const,outcome:'accepted' as const,reason:'lookup seed completed',at:reserved.record.at,atCompleted,inputId,mode:'queue' as const,model:NOTICEPLACE_V1_MODEL};
     const receipt=(delivery:string,extra:Record<string,unknown>):Record<string,unknown>=>({ok:extra.ok??true,created:true,harness:'opencode',name:'noticeplace-incident',cwd:'/workspace/infra',sessionId:coreRef,inputId,delivery,...extra});
     const complete=(attempt:Record<string,unknown>)=>log.complete(lookupKey,operationId,inputId,attempt as never);
-    if(mode==='accepted')await complete({...base,sessionId:coreRef,delivery:'accepted',result:receipt('accepted',{})});
+    if(mode==='accepted')await complete({...base,sessionId:coreRef,created:true,delivery:'accepted',result:receipt('accepted',{})});
+    if(mode==='resumed')await complete({...base,sessionId:coreRef,created:false,delivery:'accepted',result:receipt('accepted',{created:false,nativeInputMessageId:'native-receipt-1'})});
     if(mode==='unknown')await complete({...base,outcome:'admission_unknown',sessionId:coreRef,delivery:'admission_unknown',error:'receipt remains unknown',result:receipt('admission_unknown',{ok:false,admissionUnknown:true,pending:true,nonRetryable:true,error:'receipt remains unknown'})});
     if(mode==='succeeded')await complete({...base,sessionId:coreRef,delivery:'completed',result:receipt('completed',{turnId:'turn-1',native_receipt_id:'exec-receipt-1'})});
     if(mode==='failed')await complete({...base,sessionId:coreRef,delivery:'accepted_failed',error:'native turn failed after admission',result:receipt('accepted_failed',{ok:false,error:'native turn failed after admission'})});
@@ -399,12 +400,20 @@ describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project
     const before=await readFile(join(root,'attempts.json'),'utf8');
     const restarted=await listen();
     expect(await (await get(restarted.url)).json()).toMatchObject({schema_version:1,execution_state:'succeeded',result:{text:'done'}});
-    expect(read).toHaveBeenCalledWith({sessionRef:coreRef,nativeSessionId:nativeId,nativeInputMessageId:'native-receipt-1'});
+    expect(read).toHaveBeenCalledWith({sessionRef:coreRef,nativeSessionId:nativeId,nativeInputMessageId:'native-receipt-1',created:true});
     expect(await readFile(join(root,'attempts.json'),'utf8')).toBe(before);
     await get(restarted.url,'infra-service','missing');
     await get(restarted.url,'/workspace/other-project',input.operation_id);
     await fetch(`${restarted.url}/api/automation/project-launch?project=infra-service&operation_id=${input.operation_id}`,{headers:{authorization:'Bearer invalid'}});
     expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('threads the durable created flag fail-closed so a resumed session cannot correlate by cardinality',async()=>{
+    const read=vi.fn(async(_input:{sessionRef:string;nativeSessionId:string;nativeInputMessageId:string;created:boolean})=>({execution_state:'unknown'})); executionRead={read};
+    const {url}=await listen();
+    await seed('resumed');
+    expect(await (await get(url)).json()).toMatchObject({execution_state:'unknown'});
+    expect(read).toHaveBeenCalledWith({sessionRef:coreRef,nativeSessionId:nativeId,nativeInputMessageId:'native-receipt-1',created:false});
   });
 
   it('passes each operation’s own receipt when they share one session',async()=>{

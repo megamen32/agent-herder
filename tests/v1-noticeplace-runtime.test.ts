@@ -33,6 +33,40 @@ describe('exact operation execution evidence', () => {
   });
 });
 
+describe('dedicated-session correlation (operation-created session cardinality)', () => {
+  const loneUser={id:'u1',role:'user',text:'request'};
+  const loneAssistant={id:'a1',role:'assistant',created:1,completed:2,partial:false,phase:'stop',text:'done'};
+  const snap=(messages:unknown[],status='idle',complete=true)=>({sessionRef:'s1',nativeSessionId:'n1',revision:'rev',status,messages,complete});
+  it('links the single terminal assistant to the single receipt without order when the operation created the session',()=>{
+    expect(classifyNoticePlaceExecution(snap([loneUser,loneAssistant]),'u1',true)).toMatchObject({execution_state:'succeeded',result:{text:'done'},execution_evidence:{user_message_id:'u1',assistant_message_id:'a1',revision:'rev',source:'rust-session-messages'}});
+  });
+  it('never correlates without the durable created flag',()=>{
+    expect(classifyNoticePlaceExecution(snap([loneUser,loneAssistant]),'u1')).toMatchObject({execution_state:'unknown'});
+    expect(classifyNoticePlaceExecution(snap([loneUser,loneAssistant]),'u1',false)).toMatchObject({execution_state:'unknown'});
+  });
+  it('reports the bounded terminal failure through cardinality and hides private details',()=>{
+    const failed=classifyNoticePlaceExecution(snap([loneUser,{...loneAssistant,phase:undefined,terminal_failure:{cause:'provider',httpStatus:503,secret:'never'}}]),'u1',true);
+    expect(failed).toMatchObject({execution_state:'failed',error:{cause:'provider',httpStatus:503}});
+    expect(JSON.stringify(failed)).not.toContain('never');
+  });
+  it('never grants running through cardinality',()=>{
+    const ongoing={...loneAssistant,completed:null,phase:'tool-calls'};
+    expect(classifyNoticePlaceExecution(snap([loneUser,ongoing],'running'),'u1',true)).toMatchObject({execution_state:'unknown'});
+  });
+  it.each([
+    [[loneUser,loneAssistant,{id:'a2',role:'assistant',parent_id:'u1',created:3,completed:4,phase:'stop',text:'other'}]],
+    [[loneUser,{id:'u2',role:'user',text:'later'},loneAssistant]],
+    [[loneUser,loneAssistant,{id:'x',role:'idle'}]],
+    [[loneUser,loneAssistant,{role:'user'}]],
+    [[loneUser,loneAssistant,{id:'',role:'user'}]],
+  ])('stays unknown on extra, conflicting, malformed or unlinked evidence (%#)',(history)=>{
+    expect(classifyNoticePlaceExecution(snap(history as unknown[]),'u1',true)).toMatchObject({execution_state:'unknown'});
+  });
+  it('stays unknown on an incomplete page even with the created flag',()=>{
+    expect(classifyNoticePlaceExecution(snap([loneUser,loneAssistant],'idle',false),'u1',true)).toMatchObject({execution_state:'unknown'});
+  });
+});
+
 const row = {
   session_ref: 'opaque-rust-ref', address: { native_session_id: 'native-session' },
   native: { id: 'native-session', harness: 'opencode', cwd: '/srv/noticeplace', status: 'idle', lastActivity: '2026-11-08T10:00:00Z', model: 'minimax-coding-plan/MiniMax-M3.1-Flash' },
@@ -84,6 +118,15 @@ describe('NoticePlace runtime Rust snapshot contract', () => {
   it('fails closed when the authoritative HumanStop row is absent or malformed', () => {
     expect(() => noticePlaceSnapshot({ ...row, human_stop: undefined }, messages)).toThrow('rust_authoritative_snapshot_contract_unavailable');
     expect(() => noticePlaceSnapshot({ ...row, human_stop: { held: 'false' } }, messages)).toThrow('rust_authoritative_snapshot_contract_unavailable');
+  });
+
+  it('keeps identity, cwd, status and stop contract strict but tolerates a null or absent session model', () => {
+    expect(noticePlaceSnapshot({ ...row, native: { ...row.native, model: null } }, messages)).toMatchObject({ model: null });
+    const { model: _absent, ...nativeWithoutModel } = row.native;
+    expect(noticePlaceSnapshot({ ...row, native: nativeWithoutModel }, messages)).toMatchObject({ model: undefined });
+    expect(() => noticePlaceSnapshot({ ...row, native: { ...row.native, cwd: undefined } }, messages)).toThrow('rust_authoritative_snapshot_contract_unavailable');
+    expect(() => noticePlaceSnapshot({ ...row, native: { ...row.native, status: 7 } }, messages)).toThrow('rust_authoritative_snapshot_contract_unavailable');
+    expect(() => noticePlaceSnapshot({ ...row, address: { ...row.address, native_session_id: undefined } }, messages)).toThrow('rust_authoritative_snapshot_contract_unavailable');
   });
 
   it('uses the exact read-only Rust history and rejects incomplete pages',async()=>{

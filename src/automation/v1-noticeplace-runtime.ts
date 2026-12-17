@@ -33,14 +33,26 @@ type Config = {
 function object(value:unknown):Record<string,unknown>{return value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:{};}
 function canonical(value:unknown):unknown{return Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.entries(value as Record<string,unknown>).sort(([a],[b])=>a.localeCompare(b)).map(([key,item])=>[key,canonical(item)])):value;}
 
-export function classifyNoticePlaceExecution(snapshot:{sessionRef:string;nativeSessionId:string;revision:string;status:string;messages:unknown[];complete:boolean},receipt:string){
+export function classifyNoticePlaceExecution(snapshot:{sessionRef:string;nativeSessionId:string;revision:string;status:string;messages:unknown[];complete:boolean},receipt:string,created=false){
   const unknown={execution_state:'unknown' as const,execution_evidence:{revision:snapshot.revision,source:'rust-session-messages'}};
   if(!receipt||!snapshot.complete)return unknown;
   const rows=snapshot.messages.map(object),users=rows.filter(row=>row.id===receipt);
   if(users.length!==1||users[0]!.role!=='user')return unknown;
   const linked=rows.filter(row=>row.role==='assistant'&&row.parent_id===receipt);
-  if(linked.length!==1)return unknown;
-  const assistant=linked[0]!;
+  // Dedicated-session correlation: only when the durable admission proves this
+  // operation CREATED the session, a complete history of exactly one user (the
+  // receipt) and exactly one assistant links them by cardinality, never by
+  // order. Every other shape stays unknown.
+  const linkedProven=linked.length===1;
+  let assistant:Record<string,unknown>|undefined=linkedProven?linked[0]:undefined;
+  if(!linkedProven&&created===true
+    &&rows.every(row=>typeof row.id==='string'&&row.id)
+    &&rows.every(row=>row.role==='user'||row.role==='assistant')){
+    const assistants=rows.filter(row=>row.role==='assistant');
+    const userRows=rows.filter(row=>row.role==='user');
+    if(assistants.length===1&&userRows.length===1)assistant=assistants[0]!;
+  }
+  if(!assistant)return unknown;
   if(typeof assistant.id!=='string'||!assistant.id||rows.filter(row=>row.id===assistant.id).length!==1)return unknown;
   const execution_evidence={user_message_id:receipt,assistant_message_id:assistant.id,revision:snapshot.revision,source:'rust-session-messages'};
   const completed=typeof assistant.created==='number'&&typeof assistant.completed==='number'&&assistant.completed>=assistant.created&&assistant.partial===false;
@@ -50,7 +62,7 @@ export function classifyNoticePlaceExecution(snapshot:{sessionRef:string;nativeS
     return {execution_state:'failed' as const,error:{cause:failure.cause,httpStatus:failure.httpStatus},execution_evidence};
   }
   if(completed&&assistant.phase==='stop'&&typeof assistant.text==='string')return {execution_state:'succeeded' as const,result:{text:assistant.text.slice(0,32768)},execution_evidence};
-  if(typeof assistant.created==='number'&&assistant.completed==null&&assistant.phase!=='stop'&&assistant.terminal_failure===undefined&&snapshot.status==='running')return {execution_state:'running' as const,execution_evidence};
+  if(linkedProven&&typeof assistant.created==='number'&&assistant.completed==null&&assistant.phase!=='stop'&&assistant.terminal_failure===undefined&&snapshot.status==='running')return {execution_state:'running' as const,execution_evidence};
   return unknown;
 }
 
@@ -59,7 +71,7 @@ export function noticePlaceSnapshot(rowValue:unknown,messagesValue:unknown){
   const row=object(rowValue),native=object(row.native),address=object(row.address),hold=object(row.human_stop);
   const page=object(object(messagesValue).page),messages=page.messages;
   if(typeof row.session_ref!=='string'||typeof address.native_session_id!=='string'||typeof native.cwd!=='string'
-    ||typeof native.status!=='string'||typeof native.model!=='string'||typeof hold.held!=='boolean'||!Array.isArray(messages))
+    ||typeof native.status!=='string'||typeof hold.held!=='boolean'||!Array.isArray(messages))
     throw new Error('rust_authoritative_snapshot_contract_unavailable');
   const rows=messages as Array<Record<string,unknown>>;
   let terminal:Record<string,unknown>|undefined;
@@ -274,6 +286,6 @@ export async function createNoticePlaceRuntime(config:Config) {
       return {enabled:loaded.state.policy.enabled,harnesses:loaded.state.policy.harnesses};
     },
   });
-  const executionRead={async read(input:{sessionRef:string;nativeSessionId:string;nativeInputMessageId:string}){const snapshot=await rust.snapshot(input.sessionRef,true);if(snapshot.nativeSessionId!==input.nativeSessionId||snapshot.cwd!==instance.cwd)throw new Error('exact_rust_session_unavailable');return classifyNoticePlaceExecution(snapshot,input.nativeInputMessageId);}};
+  const executionRead={async read(input:{sessionRef:string;nativeSessionId:string;nativeInputMessageId:string;created:boolean}){const snapshot=await rust.snapshot(input.sessionRef,true);if(snapshot.nativeSessionId!==input.nativeSessionId||snapshot.cwd!==instance.cwd)throw new Error('exact_rust_session_unavailable');return classifyNoticePlaceExecution(snapshot,input.nativeInputMessageId,input.created);}};
   return {uiRead,nativeSessionRead,executionRead,policyStore,attempts,runner,ownerState:createExistingNoticePlaceOwnerStateProvider(),autopilot,sessionRead,identity:createNoticePlaceSessionIdentity(listSessions,instance.cwd),resume:{...port,deliveryMode:instance.deliveryMode}};
 }

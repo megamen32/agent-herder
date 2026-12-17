@@ -48,7 +48,7 @@ export type V1NoticePlaceServerOptions = {
   /** Read-only compatibility adapter supplied by the session-read owner. */
   sessionRead?: NoticePlaceSessionReadPort;
   nativeSessionRead?: V1NativeSessionReadPort;
-  executionRead?: {read(input:{sessionRef:string;nativeSessionId:string;nativeInputMessageId:string}):Promise<Record<string,unknown>>};
+  executionRead?: {read(input:{sessionRef:string;nativeSessionId:string;nativeInputMessageId:string;created:boolean}):Promise<Record<string,unknown>>};
   /** Exact scoped identity lookup; required for all consumer-facing session IDs. */
   identity: NoticePlaceSessionIdentityPort;
   /** Authenticated Rust facade tool port used only for exact-session resume. */
@@ -247,7 +247,7 @@ export function createV1NoticePlaceServer(options: V1NoticePlaceServerOptions): 
         let execution:Record<string,unknown>={execution_state:'unknown' satisfies NoticePlaceExecutionState};
         const exact=accepted.length===1?accepted[0]:undefined;
         if(noticeplaceAdmissionState(attempts)==='admitted'&&exact?.sessionId&&exact.sessionId===coreRef&&nativeId&&exact.result?.nativeInputMessageId&&options.executionRead){
-          try{execution=await options.executionRead.read({sessionRef:exact.sessionId,nativeSessionId:nativeId,nativeInputMessageId:exact.result.nativeInputMessageId});}catch{/* Unknown is not evidence of failure. */}
+          try{execution=await options.executionRead.read({sessionRef:exact.sessionId,nativeSessionId:nativeId,nativeInputMessageId:exact.result.nativeInputMessageId,created:exact.created===true});}catch{/* Unknown is not evidence of failure. */}
         }
         return send(response,200,{
           schema_version:1,

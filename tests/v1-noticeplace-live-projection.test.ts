@@ -4,7 +4,10 @@ import { classifyNoticePlaceExecution, noticePlaceSnapshot } from '../src/automa
 // Exact live evidence for operation np-qa-terminal-proof-20261217-f2339568-03,
 // captured read-only on 2026-12-17 from the production OpenCode v2.5.1 server
 // (127.0.0.1:4095), projected by the deployed central Rust pass-through
-// (proof: crates/herder/src/adapters/opencode/read/live_payload_scratch_tests.rs).
+// (proof: crates/herder/src/adapters/opencode/read/live_payload_contract_tests.rs).
+// The live payloads carry no session model and no assistant parentID; the
+// classifier may only correlate through the dedicated-session cardinality
+// invariant with the durable attempt's created flag (fail closed otherwise).
 const LIVE_SESSION_ROW = {
   id: 'ses_d7e975706ffetqpb6G4f6umJiO',
   title: 'Terminal lookup QA',
@@ -29,14 +32,25 @@ const LIVE_MESSAGES = {
 const RECEIPT = 'msg_28168a995001C1dJQGYJ2i8j8h';
 
 describe('deployed classifier against exact live native evidence', () => {
-  it('cannot classify at all: noticePlaceSnapshot rejects the live row without native.model (degrades to unknown)', () => {
-    // The deployed executionRead catches this throw and degrades silently to bare unknown,
-    // which is exactly the observed GET response: admitted, execution_state unknown, no execution_evidence.
-    expect(() => noticePlaceSnapshot(LIVE_SESSION_ROW, LIVE_MESSAGES))
-      .toThrow(/rust_authoritative_snapshot_contract_unavailable/);
+  it('keeps the snapshot authoritative with an absent session model (identity, cwd, status and stop stay strict)', () => {
+    const snapshot = noticePlaceSnapshot(LIVE_SESSION_ROW, LIVE_MESSAGES);
+    expect(snapshot).toMatchObject({ nativeSessionId: 'ses_d7e975706ffetqpb6G4f6umJiO', cwd: '/home/roomhacker/agents-projects/agent-herder', status: 'idle', humanStopHeld: false });
+    expect(snapshot.model).toBeUndefined();
   });
 
-  it('returns succeeded when the two fields are supplied (Lead in-memory hypothesis reproduced)', () => {
+  it('classifies the preserved real operation succeeded with NP_TERMINAL_PROOF_OK through dedicated-session cardinality', () => {
+    const snapshot = noticePlaceSnapshot(LIVE_SESSION_ROW, LIVE_MESSAGES);
+    const verdict = classifyNoticePlaceExecution(snapshot, RECEIPT, true);
+    expect(verdict).toMatchObject({ execution_state: 'succeeded', result: { text: 'NP_TERMINAL_PROOF_OK' }, execution_evidence: { user_message_id: RECEIPT, assistant_message_id: 'msg_28168a9e2001d4lmdlK4q9jfos', source: 'rust-session-messages' } });
+  });
+
+  it('stays UNKNOWN for the same live evidence without the durable created flag', () => {
+    const snapshot = noticePlaceSnapshot(LIVE_SESSION_ROW, LIVE_MESSAGES);
+    expect(classifyNoticePlaceExecution(snapshot, RECEIPT).execution_state).toBe('unknown');
+    expect(classifyNoticePlaceExecution(snapshot, RECEIPT, false).execution_state).toBe('unknown');
+  });
+
+  it('still succeeds on the explicit parent_id path when the payload carries the linkage', () => {
     const supplied = {
       ...LIVE_SESSION_ROW,
       native: { ...LIVE_SESSION_ROW.native, model: 'minimax-coding-plan/MiniMax-M3.1-Flash' },
@@ -50,20 +64,14 @@ describe('deployed classifier against exact live native evidence', () => {
     };
     const snapshot = noticePlaceSnapshot(supplied, suppliedMessages);
     const verdict = classifyNoticePlaceExecution(snapshot, RECEIPT);
-    expect(verdict.execution_state).toBe('succeeded');
-    expect((verdict as { result?: { text?: string } }).result?.text).toContain('NP_TERMINAL_PROOF_OK');
-    expect((verdict as { execution_evidence?: Record<string, unknown> }).execution_evidence).toEqual({
-      user_message_id: RECEIPT,
-      assistant_message_id: 'msg_28168a9e2001d4lmdlK4q9jfos',
-      revision: snapshot.revision,
-      source: 'rust-session-messages',
-    });
+    expect(verdict).toMatchObject({ execution_state: 'succeeded', result: { text: 'NP_TERMINAL_PROOF_OK' }, execution_evidence: { user_message_id: RECEIPT, assistant_message_id: 'msg_28168a9e2001d4lmdlK4q9jfos', source: 'rust-session-messages' } });
   });
 
-  it('never infers success from completion or order alone (linkage required even with model)', () => {
-    const noModel = { ...LIVE_SESSION_ROW, native: { ...LIVE_SESSION_ROW.native, model: 'minimax-coding-plan/MiniMax-M3.1-Flash' } };
-    // Model present but linkage absent: UNKNOWN, not succeeded.
-    expect(classifyNoticePlaceExecution(noticePlaceSnapshot(noModel, LIVE_MESSAGES), RECEIPT).execution_state).toBe('unknown');
-    expect(() => noticePlaceSnapshot({ ...LIVE_SESSION_ROW, native: { ...LIVE_SESSION_ROW.native, model: null } }, LIVE_MESSAGES)).toThrow(/rust_authoritative_snapshot_contract_unavailable/);
+  it('never infers success from completion or order alone (linkage or cardinality required)', () => {
+    const snapshot = noticePlaceSnapshot({ ...LIVE_SESSION_ROW, native: { ...LIVE_SESSION_ROW.native, model: 'minimax-coding-plan/MiniMax-M3.1-Flash' } }, LIVE_MESSAGES);
+    expect(classifyNoticePlaceExecution(snapshot, RECEIPT).execution_state).toBe('unknown');
+    const conflicting = { ...LIVE_MESSAGES, page: { ...LIVE_MESSAGES.page, messages: [...LIVE_MESSAGES.page.messages, { id: 'msg_extra', parent_id: null, role: 'assistant', text: 'other', created: 2, completed: 3, partial: false, phase: 'stop' }] } };
+    expect(classifyNoticePlaceExecution(noticePlaceSnapshot(LIVE_SESSION_ROW, conflicting), RECEIPT, true).execution_state).toBe('unknown');
+    expect(() => noticePlaceSnapshot({ ...LIVE_SESSION_ROW, native: { ...LIVE_SESSION_ROW.native, status: 7 } }, LIVE_MESSAGES)).toThrow(/rust_authoritative_snapshot_contract_unavailable/);
   });
 });
