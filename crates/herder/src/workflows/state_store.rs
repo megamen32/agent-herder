@@ -1,21 +1,7 @@
 use super::*;
 use super::state::StateWritePlan;
 
-pub(super) fn apply_write_plan(file: &mut WorkflowFile, plan: StateWritePlan) -> (WorkflowStateView, bool) {
-    match plan {
-        StateWritePlan::Replay(view) => (view, false),
-        StateWritePlan::Write { index, entry, identity, receipt } => {
-            let view = entry.view();
-            file.state_revisions.insert(identity, entry.revision);
-            if let Some(index) = index { file.state[index] = entry; } else { file.state.push(entry); }
-            if let Some((receipt, fingerprint)) = receipt {
-                file.state_receipt_fingerprints.insert(receipt.clone(), fingerprint);
-                file.state_receipts.insert(receipt, view.clone());
-            }
-            (view, true)
-        }
-    }
-}
+pub(super) use workflows_core::state_write::apply_write_plan;
 
 impl WorkflowRepository {
     pub(super) fn apply_state_write(file: &mut WorkflowFile, workflow: &str, key: &str, value: Value, secret: bool, metadata: Option<Value>, expected_revision: Option<u64>, last_writer_run: Option<&str>, writer_key: &str, definition_revision: Option<u64>, record_receipt: bool) -> io::Result<(WorkflowStateView, bool)> {
