@@ -323,6 +323,23 @@ def validate_launch_selection(runtime: dict | None, launch: dict) -> None:
         require(launch["profiles"] == [p["path"] for p in runtime["owner_profiles"]], "launch_profiles_mismatch")
 
 
+RUNNER_PROFILE = re.compile(r"(.*/profile-chatgpt-[a-z0-9]+-srv)-[0-9a-f]{64}\.json")
+
+
+def only_runner_profile_swap(previous: list[str], selected: list[str]) -> bool:
+    """Pure: the lists differ only in content-addressed ChatGPT runner profiles of the same instance."""
+    if len(previous) != len(selected):
+        return False
+    for old, new in zip(previous, selected):
+        if old == new:
+            continue
+        a, b = RUNNER_PROFILE.fullmatch(old), RUNNER_PROFILE.fullmatch(new)
+        if not (a and b and a[1] == b[1]):
+            return False
+    return True
+
+
 def preserve_launch_settings(previous: dict, selected: dict) -> None:
-    for key in ("port", "profiles", "auth_config", "web_root", "public_origin"):
+    for key in ("port", "auth_config", "web_root", "public_origin"):
         require(previous[key] == selected[key], "public_configuration_changed")
+    require(only_runner_profile_swap(previous["profiles"], selected["profiles"]), "public_configuration_changed")
