@@ -48,38 +48,67 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # TS/Node checks run on PRs only when the diff touches TS/JS or package manifests;
+      # always on main/nightly/manual and on full-ci PRs. Pure function of the changed-file list.
+      - name: Detect TS/Node changes
+        id: ts
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ] || [ "${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}" = "true" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if git diff --name-only "origin/${{ github.base_ref }}...HEAD" | grep -Eq '\.(ts|tsx|mts|cts|mjs|cjs)$|(^|/)package(-lock)?\.json$|(^|/)tsconfig[^/]*\.json$|^vite\.config\.ts$|^vitest\.config\.ts$|^\.github/workflows/fleet-session\.yml$'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "No TS/Node changes in the diff: skipping tsc and vitest"
+          fi
       - uses: actions/setup-node@v4
+        if: steps.ts.outputs.run == 'true'
         with:
           node-version: '22'
           cache: npm
       # The lockfile pins a public Git dependency using an SSH URL; hosted
       # runners have no SSH identity, so fetch that public dependency over HTTPS.
       - run: git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+        if: steps.ts.outputs.run == 'true'
       - run: npm ci
+        if: steps.ts.outputs.run == 'true'
       - run: npm run build:core
+        if: steps.ts.outputs.run == 'true'
       - name: Typecheck Agent Herder source and tests
+        if: steps.ts.outputs.run == 'true'
         run: npx tsc --noEmit --pretty false
       - name: Verify web UI controls, loading states, and message activity
+        if: steps.ts.outputs.run == 'true'
         run: npx vitest run --root . --config vitest.config.ts tests/web-ui-controls.test.ts tests/web-ui.test.ts tests/web-ui-message-activity.test.ts
       - name: Verify fleet creation, routing, and owner admission
+        if: steps.ts.outputs.run == 'true'
         run: npx vitest run --root . --config vitest.config.ts tests/mcp-host-default.test.ts tests/fleet-session-consumer-integration.test.ts tests/fleet-node-harness-routing.test.ts tests/harness-mesh-fleet-api.test.ts tests/harness-mesh-fleet-direct.test.ts tests/project-model-gate-tools.test.ts tests/zai-cdp-driver.test.ts tests/zai-queue-delivery.test.ts tests/browser-chat-create.test.ts
       - name: Verify peer transport, owner authentication, and process generation
+        if: steps.ts.outputs.run == 'true'
         run: npx vitest run --root . --config vitest.config.ts tests/harness-mesh-fleet-owner-http-transport.test.ts tests/harness-mesh-fleet-transport.test.ts tests/harness-mesh-fleet-node-generation.test.ts
       - name: Verify Rust-first cross-host fake OpenCode delivery
+        if: steps.ts.outputs.run == 'true'
         run: npx vitest run --root . --config vitest.config.ts tests/harness-mesh-cross-host-opencode.test.ts tests/harness-mesh-exact-route.test.ts tests/harness-mesh-remote-notes.test.ts tests/remote-workspaces.test.ts
       - name: Verify logs console model
+        if: steps.ts.outputs.run == 'true'
         run: npx vitest run --root . --config vitest.config.ts tests/web-ui-logs.test.ts
       - name: Verify portable native configuration and V1 release report gate
         run: |
           python3 -m unittest discover -s tests/native -p test_runner_config.py
           python3 -m unittest discover -s tests/native -p test_candidate_release_gate.py
 
-      - name: Verify installed browser collector, helper and rendered identity
+      - name: Verify installed browser collector, helper and rendered identity (TS)
+        if: steps.ts.outputs.run == 'true'
         run: |
           npx vitest run --root . --config vitest.config.ts tests/installed-browser-smoke.test.ts tests/installed-browser-bindings.test.ts tests/installed-codex-proof.test.ts tests/installed-zcode-proof.test.ts tests/installed-owned-cleanup.test.ts tests/installed-native-worker.test.ts tests/ahap-zcode-model-pin.test.ts tests/session-sidebar.test.tsx tests/session-detail-identity.test.ts
+          node --test tests/native/ci-browser-fixture.test.mjs crates/herder/src/adapters/chatgpt/foreign-draft-policy.test.mjs crates/herder/src/adapters/chatgpt/handoff.test.mjs
+      - name: Verify installed browser helper (Python)
+        run: |
           python3 -m unittest discover -s tests/native -p test_installed_smoke_helper.py
           python3 -m unittest discover -s tests/native -p test_installed_smoke_provision.py
-          node --test tests/native/ci-browser-fixture.test.mjs crates/herder/src/adapters/chatgpt/foreign-draft-policy.test.mjs crates/herder/src/adapters/chatgpt/handoff.test.mjs
 
   rust-core:
     if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
