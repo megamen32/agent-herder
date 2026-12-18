@@ -236,7 +236,10 @@ mod tests {
         for harness in ["codex", "claude", "opencode", "minimax-code", "fast-agent", "acp"] {
             assert_eq!(desired(None, harness), Backend::Rust, "{harness}");
         }
-        for harness in ["zcode", "chatgpt", "zai", "hermes", "qoder"] {
+        for harness in ["zcode", "hermes", "qoder"] {
+            assert_eq!(desired(None, harness), Backend::Rust, "{harness}");
+        }
+        for harness in ["chatgpt", "zai"] {
             assert_eq!(desired(None, harness), Backend::Ts, "{harness}");
         }
         assert_eq!(desired(Some(Backend::Ts), "codex"), Backend::Ts);
