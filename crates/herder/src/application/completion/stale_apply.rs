@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, time::Duration};
 pub const STORE_VALUE_LIMIT: usize = 65_536;
 /// Error classes. They name the failure and never carry store text.
 const ERROR_VALUE_EMPTY: &str = "value_empty";
-const ERROR_VALUE_TOO_LARGE: &str = "value_too_large";
+pub(super) const ERROR_VALUE_TOO_LARGE: &str = "value_too_large";
 const ERROR_STORE: &str = "store_error";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +104,16 @@ pub struct ApplyTally {
     pub error_classes: BTreeMap<&'static str, usize>,
 }
 
+/// Pure: the value to write for a planned close, or the class that refuses it.
+pub fn writable_value<'a>(
+    value: &'a Result<String, &'static str>,
+) -> Result<&'a str, &'static str> {
+    match value {
+        Ok(text) => refusal(text).map_or(Ok(text.as_str()), Err),
+        Err(class) => Err(*class),
+    }
+}
+
 /// Pure fold of per-row outcomes into counts.
 pub fn tally(outcomes: impl IntoIterator<Item = CloseOutcome>) -> ApplyTally {
     outcomes
@@ -149,14 +159,15 @@ fn close_one(
     let mut current = close;
     let mut attempt = 1;
     loop {
-        if let Some(class) = refusal(&current.value) {
-            return CloseOutcome::Error(class);
-        }
+        let value = match writable_value(&current.value) {
+            Ok(value) => value,
+            Err(class) => return CloseOutcome::Error(class),
+        };
         let result = match writer.compare_and_set_setting(
             SCOPE,
             &current.key,
             current.revision,
-            &current.value,
+            value,
             &now_ms.to_string(),
         ) {
             Ok(true) => CasResult::Applied,
@@ -319,6 +330,18 @@ mod tests {
             reread_verdict(Some(&row(7, None, false)), NOW, &policy),
             Reread::Stale(close) if close.reason == StaleReason::NoCreatedAt
         ));
+    }
+
+    #[test]
+    fn writable_value_table() {
+        let over = "a".repeat(STORE_VALUE_LIMIT + 1);
+        assert_eq!(writable_value(&Ok("{}".into())), Ok("{}"));
+        assert_eq!(writable_value(&Ok(String::new())), Err("value_empty"));
+        assert_eq!(writable_value(&Ok(over)), Err("value_too_large"));
+        assert_eq!(
+            writable_value(&Err("value_too_large")),
+            Err("value_too_large")
+        );
     }
 
     #[test]

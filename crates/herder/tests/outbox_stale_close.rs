@@ -1,7 +1,8 @@
 //! Closing stale callback outbox rows on a real tempdir database: a dry run
 //! writes nothing, `apply` closes exactly the stale rows, a row bumped by a
 //! concurrent writer between plan and apply is still closed on its new revision,
-//! and a rerun is a no-op.
+//! a row whose attempt log pushes its closed form over 64 KiB is closed after
+//! the log is truncated, and a rerun is a no-op.
 use herder::{
     application::completion::{
         ApplyPolicy, StalePolicy, apply_plan, plan_stale, read_rows, stale_report,
@@ -29,6 +30,29 @@ fn seed(
         })
         .into_iter()
         .collect();
+    seed_with_log(writer, key, created_at, attempts, attempt_log, finished);
+}
+
+/// A transient-error row with 477 attempts. The stored row is just under 64 KiB,
+/// and adding the closed receipt pushes it over the store limit. The first entry
+/// carries extra padding so the total lands in that window.
+fn oversized_log() -> Vec<Value> {
+    (1..=477_u64)
+        .map(|attempt| {
+            let padding = if attempt == 1 { 57 + 420 } else { 57 };
+            json!({"attempt": attempt, "started_at": 1, "finished_at": 2, "outcome": "retrying", "error": "e".repeat(padding)})
+        })
+        .collect()
+}
+
+fn seed_with_log(
+    writer: &mut Writer,
+    key: &str,
+    created_at: Option<u64>,
+    attempts: u64,
+    attempt_log: Vec<Value>,
+    finished: bool,
+) {
     let record = json!({
         "item": {
             "child": "child",
@@ -96,13 +120,24 @@ fn dry_run_then_apply_closes_only_stale_rows_and_rerun_is_a_noop() {
         Some("cloud_send_failed"),
         false,
     );
+    seed_with_log(
+        &mut writer,
+        "oversized-log",
+        Some(NOW - 4 * DAY),
+        477,
+        oversized_log(),
+        false,
+    );
+    let stored_raw = writer.get_setting(SCOPE, "oversized-log").unwrap().unwrap();
+    // Stored within the store limit, closed form (about 120 bytes larger) over it.
+    assert!(stored_raw.len() <= 65_536 && stored_raw.len() > 65_400);
     let policy = StalePolicy::default();
     let apply_policy = ApplyPolicy {
         max_attempts: 5,
         backoff: Duration::ZERO,
     };
 
-    // Dry run: the plan names four rows and nothing is written.
+    // Dry run: the plan names five rows and nothing is written.
     let rows = read_rows(&writer).unwrap();
     let plan = plan_stale(&rows, NOW, &policy);
     let dry = stale_report(&plan, None);
@@ -113,11 +148,11 @@ fn dry_run_then_apply_closes_only_stale_rows_and_rerun_is_a_noop() {
             dry["kept"].as_u64(),
             dry["stale"].as_u64()
         ),
-        (Some(6), Some(2), Some(4))
+        (Some(7), Some(2), Some(5))
     );
     assert_eq!(dry["closed"], 0);
     let before = read_rows(&writer).unwrap();
-    assert_eq!(plan_stale(&before, NOW, &policy).closes.len(), 4);
+    assert_eq!(plan_stale(&before, NOW, &policy).closes.len(), 5);
 
     // A concurrent writer bumps the revision of a planned row once, between plan and apply.
     let raced_revision = rows
@@ -137,12 +172,19 @@ fn dry_run_then_apply_closes_only_stale_rows_and_rerun_is_a_noop() {
     );
 
     // Apply: the raced row loses its first compare-and-set, is re-read and closed
-    // on the new revision. All four stale rows become finished with a stale receipt.
+    // on the new revision. All five stale rows become finished with a stale receipt.
     let applied = apply_plan(&mut writer, &plan, NOW, &policy, &apply_policy);
-    assert_eq!(applied.closed, 4);
+    assert_eq!(applied.closed, 5);
     assert_eq!(applied.skipped_changed, 0);
     assert_eq!(applied.conflict_exhausted, 0);
     assert_eq!(applied.errors, 0);
+    let oversized: Value =
+        serde_json::from_str(&writer.get_setting(SCOPE, "oversized-log").unwrap().unwrap())
+            .unwrap();
+    assert_eq!(oversized["finished"], true);
+    assert_eq!(oversized["receipt"]["reason"], "stale");
+    assert_eq!(oversized["attempt_log"].as_array().map(Vec::len), Some(20));
+    assert_eq!(oversized["attempt_log_truncated"], 457);
     let raced: Value =
         serde_json::from_str(&writer.get_setting(SCOPE, "raced").unwrap().unwrap()).unwrap();
     assert_eq!(raced["finished"], true);
