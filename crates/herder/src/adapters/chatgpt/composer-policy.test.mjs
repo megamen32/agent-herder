@@ -4,9 +4,7 @@ import {readFile} from 'node:fs/promises';
 import {test} from 'node:test';
 import {runInNewContext} from 'node:vm';
 
-const picker = await readFile(new URL('model-picker.js', import.meta.url), 'utf8');
-const source = picker + '\n' + await readFile(new URL('composer.js', import.meta.url), 'utf8');
-const models = runInNewContext(picker + '\nuseChatGptModelPicker', Object.create(null));
+const source = await readFile(new URL('composer.js', import.meta.url), 'utf8');
 test('cleanup requires every observed guard and exact nonblank text', () => {
   const state = {editor: true, form: true, clean: true, settled: true, focused: true, selected: true, account: true};
   assert.equal(composer.allowClear(state, ' prior', ' prior'), true);
@@ -109,25 +107,6 @@ test('a missing mode switch sends as is; a present one must say Chat', () => {
     ['Work inside a conversation', true, 'work', false, 'refuse'],
     ['unreadable switch', true, null, true, 'refuse'],
   ]) assert.equal(composer.chatModeDecision({present, mode, pin}), expected, name);
-});
-test('model labels match by words, ignoring case and the GPT- prefix', () => {
-  for (const [current, wanted, expected] of [
-    ['6.2 Sol Instant', '6.2 Sol Instant', true], ['6.2 Sol Instant', 'Instant', true],
-    ['Instant', '6.2 Sol Instant', false], ['6.3 Astra Лёгкий', '6.2 Sol Instant', false],
-    ['GPT-6.3 Astra', '6.3 astra', true], ['Выбрать модель', 'Instant', false], ['', 'Instant', false],
-    ['6.2 Sol Instant', '', false],
-  ]) assert.equal(models.modelLabelMatches(current, wanted), expected, `${current} / ${wanted}`);
-});
-test('the radio is the most specific visible model inside the label; the rest is the power level', () => {
-  const r = (text, visible = true) => ({text, visible});
-  const radios = [r('По умолчанию'), r('GPT-6.3 Astra'), r('GPT-6.2 Sol'), r('GPT-6 Luna'), r('GPT-6.1 Terra', false)];
-  assert.equal(models.modelRadioFor(radios, '6.2 Sol Instant')?.text, 'GPT-6.2 Sol');
-  assert.equal(models.modelRadioFor(radios, '6.3 Astra Лёгкий')?.text, 'GPT-6.3 Astra');
-  assert.equal(models.modelRadioFor(radios, '6.1 Terra'), null);
-  assert.equal(models.modelRadioFor(radios, 'Instant'), null);
-  assert.equal(models.modelEffort('6.2 Sol Instant', 'GPT-6.2 Sol'), 'instant');
-  assert.equal(models.modelEffort('Instant', ''), 'instant');
-  assert.equal(models.modelEffort('6.3 Astra', 'GPT-6.3 Astra'), null);
 });
 test('a composer without the mode switch proceeds without waiting', async () => {
   const form = {querySelector: () => null};

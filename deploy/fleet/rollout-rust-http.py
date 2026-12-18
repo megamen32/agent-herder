@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "deploy/fleet"))
 import fcntl
 import main_guard
 import http_process_pair as pair
+import browser_runner_rollout as runners
 CHECK = runpy.run_path(str(Path(__file__).with_name("check-rust-http.py")))
 release_state, require_unchanged = CHECK["release_state"], CHECK["require_unchanged"]
 
@@ -323,17 +324,7 @@ def restoration_snapshot(catalog: Path, unit: str, previous: str, sha: str,
     return config, command, port, origin
 
 
-def validate_same_revision(args: argparse.Namespace) -> None:
-    hashes = (args.expected_config_sha256, args.expected_dropin_sha256,
-              args.expected_link_sha256, args.expected_binary_sha256)
-    if (args.rollback or args.sha != args.previous_sha
-            or not re.fullmatch(r"[a-f0-9]{40}", args.sha)
-            or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", args.operation_id or "")
-            or not all(re.fullmatch(r"[a-f0-9]{64}", h or "") for h in hashes)
-            or not re.fullmatch(r"[a-fA-F0-9]{32}", args.expected_invocation or "")):
-        raise ValueError("same_revision_guard_invalid")
-    if os.environ.get(main_guard.EMERGENCY_ENV):
-        raise ValueError("same_revision_emergency_forbidden")
+validate_same_revision = CHECK["validate_same_revision"]
 
 
 def bytes_digest(value: bytes) -> str:
@@ -518,6 +509,17 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         old_release, old_manifest = candidate(catalog, args.previous_sha)
         old_runtime = pair.manifest_pair(old_manifest, str(old_release))
     paired_transition = runtime is not None or old_runtime is not None
+    backup = catalog / "rollback" / f"{args.previous_sha}-before-{args.sha[:8]}"
+    expected_runners = None
+    if getattr(args, 'chatgpt_runner', None):
+        if paired_transition or args.rollback or not old_release or not old_dropin:
+            raise ValueError('runner switch requires an unpaired HTTP promotion; paired profiles need rebuilt pins')
+        old_binary = old_release / 'herder-http'
+        generation = active_generation(args.unit, old_binary)
+        if not generation:
+            raise ValueError('previous HTTP generation unavailable')
+        args.owner_profiles, expected_runners = runners.prepare(
+            args, pair.parse_launch(old_dropin, str(old_binary)), backup, generation[0], digest, write_atomic)
     error = enrollment_transition_error(old_runtime, runtime, restoring=args.rollback)
     if error:
         raise ValueError(error)
@@ -544,8 +546,10 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         auth_config = args.auth_config
         if auth_config is not None and not auth_config.is_absolute():
             raise ValueError("rust_auth_config_invalid")
+        active = pair.parse_launch(old_dropin, current['binary'])['profiles'] if old_release and old_dropin else None
+        profiles = runners.select_profiles(args.owner_profiles, active, paired_transition, DEFAULT_OWNER_PROFILES)
         command = render_service_command(
-            binary, port, args.owner_profiles or DEFAULT_OWNER_PROFILES, args.web_root, public_origin,
+            binary, port, profiles, args.web_root, public_origin,
             auth_config, runtime,
         )
         launch_endpoint(command, binary, runtime)
@@ -558,18 +562,7 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
             "binarySha256": manifest["binary_sha256"], "unit": args.unit, "port": port,
         }, sort_keys=True) + "\n").encode()
     state["dropin"].parent.mkdir(parents=True, exist_ok=True)
-    backup = catalog / "rollback" / f"{args.previous_sha}-before-{args.sha[:8]}"
-    backup.mkdir(parents=True, exist_ok=True, mode=0o700)
-    for name, value in {
-        "node-config.json": old_config, "zzzz-rust-runtime.conf": old_dropin,
-        "current-target": (old_link + "\n").encode() if old_link is not None else None,
-    }.items():
-        path = backup / name
-        if path.exists():
-            if value is None or path.read_bytes() != value:
-                raise ValueError("rollback_backup_conflict")
-        elif value is not None:
-            write_atomic(path, value)
+    CHECK["backup_release"](backup, previous, write_atomic)
     # One last CAS check before the unit is touched.
     old_port = (current.get("port", port) if current.get("runtime") == "rust-http"
                 else current.get("webPort", 18789))
@@ -623,6 +616,9 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
                           "binary_sha256": manifest["binary_sha256"], "backup": str(backup)}
                 if runtime is not None:
                     result["process_runtime"] = runtime
+                if expected_runners:
+                    result['runners'] = runners.verify(runners.children(generation[0], digest), expected_runners)
+                    pair.require(active_generation(args.unit, binary) == generation, 'HTTP changed during runner check')
                 (catalog / "ci-receipts").mkdir(exist_ok=True)
                 write_atomic(catalog / "ci-receipts" / f"{args.sha}.rust.json",
                              (json.dumps(result, indent=2, sort_keys=True) + "\n").encode())
@@ -696,7 +692,7 @@ def main() -> int:
     parser.add_argument("--expected-binary-sha256")
     parser.add_argument("--expected-invocation")
     parser.add_argument("--apply", action="store_true")
-    args = parser.parse_args()
+    args = runners.runner_options(parser)
     if args.restart_cmd is None:
         args.restart_cmd = f"systemctl --user restart {args.unit}"
     if shlex.split(args.restart_cmd) != ["systemctl", "--user", "restart", args.unit]:

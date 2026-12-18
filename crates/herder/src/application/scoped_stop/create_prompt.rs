@@ -287,6 +287,7 @@ where
                     let _ = authority.record_attribution(
                         &session.0,
                         caller.as_ref(),
+                        explicit_parent.is_some(),
                         None,
                         callback_disabled,
                     );

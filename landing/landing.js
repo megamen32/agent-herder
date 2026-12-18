@@ -41,6 +41,6 @@ dialog.addEventListener('click', event => {if(event.target === dialog) {const bo
 document.getElementById('copy-install').addEventListener('click', async () => {
   const code = document.getElementById('install-code').textContent;
   const status = document.getElementById('copy-status');
-  try {await navigator.clipboard.writeText(code); status.textContent = 'Команды скопированы.';}
+  try {await navigator.clipboard.writeText(code); status.textContent = 'Команды скопированы.'; try {window.rybbit?.event('install_copy');} catch { /* Analytics must not change copy status. */ }}
   catch {status.textContent = 'Выделите и скопируйте команды вручную.'; const range=document.createRange(); range.selectNodeContents(document.getElementById('install-code')); const selection=getSelection(); selection.removeAllRanges(); selection.addRange(range);}
 });

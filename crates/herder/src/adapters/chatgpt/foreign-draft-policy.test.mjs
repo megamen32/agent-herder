@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
 
-const [picker, composer, source] = await Promise.all(['model-picker.js','composer.js','foreign-draft.js']
+const [composer, source] = await Promise.all(['composer.js','foreign-draft.js']
   .map(file => readFile(new URL(file, import.meta.url), 'utf8')));
 const {foreignDraftPlan, readableForeignDraft} = vm.runInNewContext(
-  picker + '\n' + composer + '\n' + source + '\n;({foreignDraftPlan,readableForeignDraft})', {TextEncoder, TextDecoder});
+  composer + '\n' + source + '\n;({foreignDraftPlan,readableForeignDraft})', {TextEncoder, TextDecoder});
 
 test('foreign draft decisions ask or warn rather than fail closed', () => {
   const base = {available:true, clean:true, settled:true, readable:true, text:'ёж\n—',

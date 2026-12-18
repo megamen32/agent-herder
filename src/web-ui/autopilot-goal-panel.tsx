@@ -16,12 +16,18 @@ export function goalEvaluationIsCurrent(goal: Pick<GoalSnapshot, "controlEpoch">
   return evaluation !== undefined && (evaluation.controlEpoch === undefined || evaluation.controlEpoch === goal.controlEpoch);
 }
 
-export function AutopilotGoalPanel({ session, request, supported, onChanged }: { session: Session; request: Request; supported: boolean; onChanged?: (session: Session) => void }) {
+export function parseComposerGoal(text: string): string | null {
+  const match = /^\/goal(?:\s+([\s\S]*))?$/u.exec(text.trim());
+  return match ? (match[1] ?? "") : null;
+}
+
+export function AutopilotGoalPanel({ session, request, supported, onChanged, openRequest }: { session: Session; request: Request; supported: boolean; onChanged?: (session: Session) => void; openRequest?: { seed: string } }) {
   const identity = `${session.harness}\0${session.id}\0${session.cwd ?? ""}`;
   const identityRef = React.useRef(identity);
   identityRef.current = identity;
   const [state, setState] = React.useState<GoalState>();
   const [draft, setDraft] = React.useState("");
+  const [expanded, setExpanded] = React.useState(false);
   const [refDraft, setRefDraft] = React.useState("");
   const [loading, setLoading] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
@@ -87,6 +93,12 @@ export function AutopilotGoalPanel({ session, request, supported, onChanged }: {
     void load();
   }, [identity, load, supported]);
 
+  React.useEffect(() => {
+    if (!openRequest) return;
+    if (openRequest.seed) setDraft(openRequest.seed);
+    setExpanded(true);
+  }, [openRequest]);
+
   const goal = state?.goal;
   React.useEffect(() => {
     if (!supported || !goal?.armed || goal.completed) return;
@@ -115,6 +127,7 @@ export function AutopilotGoalPanel({ session, request, supported, onChanged }: {
       if (!result.available) { setError("Управление целью недоступно для этой сессии."); return; }
       if (inputId && attemptRef.current?.inputId === inputId) attemptRef.current = undefined;
       setState(result);
+      if (action === "arm" || action === "stop") setExpanded(false);
       if (action === "arm" || action === "amend") { setDraft(""); setRefDraft(""); }
       onChanged?.({ ...session });
     } catch (cause) {
@@ -128,27 +141,53 @@ export function AutopilotGoalPanel({ session, request, supported, onChanged }: {
   const status = !goal ? "Цель ещё не сохранена" : goal.completed ? "Завершён по проверке" : goal.stopped ? "Остановлен" : goal.evaluation && !evaluationCurrent && goal.armed ? "Проверяю цель" : evaluationCurrent && goal.evaluation?.lastDecision === "blocked" ? "Не удалось продолжить" : !goal.armed ? "Выключен" : goal.inputCursor !== goal.processedInputCursor ? "Ожидает обработки уточнения" : "В работе";
   const refInput = refsFor(draft);
   const existingRefs = [...new Map((goal?.primaryEvents.flatMap(event => event.refs ?? []) ?? []).map(ref => [ref.uri, ref])).values()];
-  return <section className="autopilot-control autopilot-goal-panel" aria-label="Полная цель автопилота">
-    <div className="autopilot-goal-heading"><span><span className="eyebrow">ЦЕЛЬ АВТОПИЛОТА</span><strong>{status}</strong><small>Сохранение цели задаёт поручение автопилоту; само по себе оно не означает выполнения.</small></span>{supported && <button type="button" className="quiet-button" disabled={loading || saving} onClick={() => void load()}>{loading ? "Обновляю…" : "Обновить"}</button>}</div>
-    {!supported ? <p role="status">Для удалённой сессии управление целью пока недоступно. Локальное состояние не подменяет удалённую цель.</p> : <>
+  const goalTitle = goal?.primaryEvents[0]?.text || "Цель сессии";
+  const settable = state?.available === true && !saving && !loading && refInput.invalid.length === 0;
+  if ((!goal || goal.stopped) && !expanded) return null;
+  return <section className="composer-goal" aria-label="Цель автопилота">
+    <div className="composer-goal-row">
+      {goal ? <button type="button" className="composer-goal-summary" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
+        <span className="composer-goal-kicker">Цель · {status}</span>
+        <span className="composer-goal-preview">{goalTitle}</span>
+        <span aria-hidden="true">{expanded ? "▴" : "▾"}</span>
+      </button> : <strong className="composer-goal-kicker">Новая цель</strong>}
+      {!goal ? <button type="button" className="composer-goal-close" aria-label="Закрыть черновик цели" disabled={saving} onClick={() => {setExpanded(false); setDraft(""); setRefDraft("");}}>×</button>
+        : goal.armed && !goal.completed && !goal.stopped ? <button type="button" className="composer-goal-close" aria-label="Снять активную цель" title="Остановить цель, не сессию" disabled={saving} onClick={() => {
+          if (window.confirm("Остановить выполнение цели? Сама сессия останется открытой.")) {
+            setExpanded(true);
+            void mutate("stop");
+          }
+        }}>×</button> : expanded ? <button type="button" className="composer-goal-close" aria-label="Свернуть цель" onClick={() => setExpanded(false)}>×</button> : null}
+    </div>
+    {expanded && <div className="composer-goal-body">
       {loading && !state && <p role="status">Загружаю цель…</p>}
-      {state?.judge && <small>Судья: {state.judge.model} · настроенный OpenAI совместимый маршрут</small>}
-      {goal && <><h4>Исходное поручение и уточнения</h4><ol>{goal.primaryEvents.map((event) => <li key={event.eventId}><p>{event.text}</p></li>)}</ol><h4>Требования</h4>{goal.requirements.length ? <ul>{goal.requirements.map((item) => {
-        const reqStatus = evaluationCurrent ? goal.evaluation?.requirementsStatus.find(value => value.id === item.id) : undefined;
-        return <li key={item.id}>{item.text}{reqStatus && <small> — {reqStatus.status === "fulfilled" ? "подтверждено" : reqStatus.status === "blocked" ? "заблокировано" : "открыто"}</small>}</li>;
-      })}</ul> : <small>Требования пока не выделены.</small>}</>}
-      {evaluationCurrent && goal?.evaluation?.lastReason && <p role="status">{goal.evaluation.lastDecision === "blocked" ? "Причина остановки:" : "Последняя проверка:"} {goal.evaluation.lastReason}</p>}
-      {!goal && <label>Полный текст цели<textarea value={draft} onChange={(event) => setDraft(event.target.value)} rows={5} placeholder="Введите исходное поручение целиком" disabled={saving} /></label>}
-      {goal?.armed && !goal.completed && <label>Уточнение цели<textarea value={draft} onChange={(event) => setDraft(event.target.value)} rows={3} placeholder="Добавьте уточнение, не удаляя исходное поручение" disabled={saving} /></label>}
-      {(!goal || (goal.armed && !goal.completed)) && <label>Файлы результата для проверки (по одному пути на строку)<textarea value={refDraft} onChange={(event) => setRefDraft(event.target.value)} rows={2} placeholder="gamma.md или subdir/result.md" disabled={saving} /></label>}
-      {(existingRefs.length > 0 || refInput.refs.length > 0) && <small>Файлы для проверки: {[...existingRefs.map(ref => ref.uri), ...refInput.refs.map(ref => ref.uri)].join(", ")}</small>}
-      {refInput.invalid.length > 0 && <small role="alert">Некорректные пути к файлам: {refInput.invalid.join(", ")}. Укажите имя или путь внутри проекта, абсолютный путь внутри проекта либо file:// URI.</small>}
-      <div className="inspector-actions">
-        {!goal && <button className="primary-button" disabled={saving || loading || !draft.trim() || refInput.invalid.length > 0} onClick={() => void mutate("arm")}>{saving ? "Сохраняю…" : "Сохранить цель и включить"}</button>}
-        {goal?.armed && !goal.completed && <><button className="quiet-button" disabled={saving || loading || !draft.trim() || refInput.invalid.length > 0} onClick={() => void mutate("amend")}>{saving ? "Сохраняю…" : "Добавить уточнение"}</button><button className="stop-button" disabled={saving || loading} onClick={() => void mutate("stop")}>Остановить цель</button></>}
-        {goal?.stopped && !goal.completed && <button className="quiet-button" disabled={saving || loading} onClick={() => void mutate("resume")}>Возобновить цель</button>}
+      {goal && <div className="composer-goal-text">{goalTitle}</div>}
+      {goal && (goal.primaryEvents.length > 1 || goal.requirements.length > 0) && <details>
+        <summary>Уточнения и требования</summary>
+        {goal.primaryEvents.length > 1 && <ol>{goal.primaryEvents.slice(1).map(event => <li key={event.eventId}>{event.text}</li>)}</ol>}
+        {goal.requirements.length > 0 && <ul>{goal.requirements.map(item => {
+          const checked = evaluationCurrent ? goal.evaluation?.requirementsStatus.find(value => value.id === item.id) : undefined;
+          return <li key={item.id}>{item.text}{checked && <small>{checked.status === "fulfilled" ? " · подтверждено" : checked.status === "blocked" ? " · заблокировано" : " · открыто"}</small>}</li>;
+        })}</ul>}
+      </details>}
+      {evaluationCurrent && goal?.evaluation?.lastReason && <p role="status">{goal.evaluation.lastReason}</p>}
+      {!goal ? <textarea aria-label="Текст цели" autoFocus rows={2} placeholder="Что должно быть сделано?" value={draft} onChange={event => setDraft(event.target.value)} disabled={saving} />
+        : goal.armed && !goal.completed && !goal.stopped && <textarea aria-label="Уточнение цели" rows={2} placeholder="Уточнить цель" value={draft} onChange={event => setDraft(event.target.value)} disabled={saving} />}
+      {(!goal || (goal.armed && !goal.completed && !goal.stopped) || existingRefs.length > 0) && <details>
+        <summary>Дополнительно</summary>
+        {(!goal || (goal.armed && !goal.completed && !goal.stopped)) && <label>Файлы для проверки (необязательно)
+          <textarea value={refDraft} onChange={event => setRefDraft(event.target.value)} rows={2} placeholder="report.md, по одному пути на строку" disabled={saving} />
+        </label>}
+        {existingRefs.length > 0 && <small>Прикреплено: {existingRefs.map(ref => ref.uri).join(", ")}</small>}
+      </details>}
+      {refInput.invalid.length > 0 && <small role="alert">Проверьте пути внутри проекта: {refInput.invalid.join(", ")}</small>}
+      <div className="composer-goal-actions">
+        {!goal && <button type="button" className="primary-button" disabled={!settable || !draft.trim()} onClick={() => void mutate("arm")}>{saving ? "Сохраняю…" : "Поставить цель"}</button>}
+        {goal?.armed && !goal.completed && !goal.stopped && <button type="button" className="quiet-button" disabled={!settable || !draft.trim()} onClick={() => void mutate("amend")}>Добавить уточнение</button>}
+        {goal?.stopped && !goal.completed && <button type="button" className="quiet-button" disabled={!settable} onClick={() => void mutate("resume")}>Возобновить цель</button>}
+        {error && !goal && <button type="button" className="quiet-button" disabled={loading || saving} onClick={() => void load()}>Повторить</button>}
       </div>
-      {error && <p role="alert" className="permission-mode-error">{error}</p>}
-    </>}
+    </div>}
+    {error && expanded && <p role="alert" className="composer-goal-error">{error}</p>}
   </section>;
 }

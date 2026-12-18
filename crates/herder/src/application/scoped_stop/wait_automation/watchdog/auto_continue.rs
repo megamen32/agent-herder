@@ -7,7 +7,30 @@ use crate::domain::auto_continue::{
 };
 use crate::domain::stall_watchdog::Status;
 
-pub(super) const KEY: &str = "auto-continue:";
+pub(super) use policy::KEY;
+
+pub(super) fn observe_order(
+    history: policy::History,
+    previous: i64,
+    current: i64,
+    initial: Option<i64>,
+) -> policy::History {
+    // Stop and blocked ticks can leave a persisted row without an observed order.
+    policy::History {
+        fresh: policy::fresh_since(history.fresh, previous, current, initial),
+        order: previous.max(current),
+        ..history
+    }
+}
+
+#[test]
+fn watchdog_saved_empty_history_keeps_startup_boundary() {
+    for (previous, current, fresh) in [(0, 11, true), (0, 10, false), (11, 11, false)] {
+        let history = observe_order(policy::History::default(), previous, current, Some(10));
+        assert_eq!((history.fresh, history.order), (fresh, current));
+    }
+}
+
 type Input = (String, String, String, Option<String>);
 
 #[derive(Clone, Copy)]
@@ -27,7 +50,6 @@ impl Default for Config {
 /// The fences of one stall check, kept for the decisions made under its lock.
 #[derive(Clone)]
 pub(super) struct Turn {
-    pub human: Scope,
     pub scope: String,
     pub session: String,
     pub revision: u64,
@@ -36,13 +58,7 @@ pub(super) struct Turn {
     pub max: u32,
 }
 
-pub(super) fn save(
-    writer: &Writer,
-    scope: &str,
-    session: &str,
-    s: &State,
-    now: u64,
-) -> Result<()> {
+pub(super) fn save(writer: &Writer, scope: &str, session: &str, s: &State, now: u64) -> Result<()> {
     let raw = serde_json::to_string(s).map_err(|_| "invalid_stall_state")?;
     writer
         .connection()
@@ -56,24 +72,42 @@ pub(super) fn save(
     Ok(())
 }
 
-/// Only a session with a session parent to notify continues on its own by default.
-/// A claude.ai parent qualifies too: it reads the callback in its thread, and the
-/// watchdog continues the run between callbacks.
-fn notify_parent(record: &AttributionRecord) -> bool {
+/// Only a session with a parent to notify continues on its own by default. A
+/// claude.ai parent qualifies too: its sender is not an attributed session but a
+/// `cloud-completion` enrollment, and it reads the callback in its thread while
+/// the watchdog continues the run between callbacks.
+fn notify_parent(record: &AttributionRecord, cloud_parent: bool) -> bool {
     !record.callback_disabled
-        && [&record.created_by_session, &record.parent_session]
-            .into_iter()
-            .flatten()
-            .next()
-            .is_some()
+        && (cloud_parent
+            || [&record.created_by_session, &record.parent_session]
+                .into_iter()
+                .flatten()
+                .next()
+                .is_some())
+}
+
+/// Whether a claude.ai parent enrolled a callback for this session.
+fn cloud_parent(c: &rusqlite::Connection, session: &str) -> Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE scope=?1)",
+        rusqlite::params![json!(["cloud-completion", session]).to_string()],
+        |r| r.get(0),
+    )
+    .map_err(|_| "store_unavailable")
 }
 
 impl Watchdog {
-    /// A single-turn adapter only, and by default only a session created with
+    /// Only a capable adapter, and by default only a session created with
     /// `on_complete=notify_parent` for a parent session.
-    pub(super) fn enabled(&self, harness: &str, c: &rusqlite::Connection, session: &str) -> Result<bool> {
+    pub(super) fn enabled(
+        &self,
+        harness: &str,
+        c: &rusqlite::Connection,
+        session: &str,
+    ) -> Result<bool> {
         use crate::adapters::ahap_dispatch::manifest;
-        if !manifest::caps(harness).single_turn {
+        let caps = manifest::caps(harness);
+        if !(caps.single_turn || caps.idle_continuation) {
             return Ok(false);
         }
         let raw: Option<String> = c
@@ -84,8 +118,14 @@ impl Watchdog {
             )
             .optional()
             .map_err(|_| "store_unavailable")?;
-        let record = raw.as_deref().and_then(|raw| serde_json::from_str::<AttributionRecord>(raw).ok());
-        Ok(policy::enabled(self.auto.mode, record.as_ref().map(notify_parent)))
+        let record = raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<AttributionRecord>(raw).ok());
+        let cloud = cloud_parent(c, session)?;
+        Ok(policy::enabled(
+            self.auto.mode,
+            record.as_ref().map(|record| notify_parent(record, cloud)),
+        ))
     }
 }
 
@@ -102,15 +142,14 @@ pub(super) enum Reconciled {
 
 pub(super) fn reconcile(
     turn: &Turn,
-    questions: &Store,
     writer: &Writer,
     principal: &str,
     address: &SessionAddress,
     input: &Input,
     s: &mut State,
 ) -> Result<Reconciled> {
-    use policy::Pending::*;
     use Reconciled::*;
+    use policy::Pending::*;
     let key = s.pending.clone().unwrap_or_default();
     let delivery: Option<(String, String)> = writer
         .connection()
@@ -161,23 +200,43 @@ pub(super) fn reconcile(
             return Ok(Redeliver);
         }
         Wait => s.due = turn.now.saturating_add(policy::POLL),
-        // Nobody else reconciles this key: a handoff that does not finish is brought to a person.
+        // The parent can reconcile this handoff without resending the input.
         HandingOff => {
             s.auto.waits = s.auto.waits.saturating_add(1);
             if policy::waited_out(s.auto.waits) {
-                ask(questions, &turn.human, &key, NOT_CONFIRMED)?;
+                if !s.auto.asked {
+                    warn("handoff_unconfirmed");
+                }
+                record_readiness(
+                    writer,
+                    &turn.session,
+                    &key,
+                    turn.now,
+                    Readiness::GaveUp(NOT_CONFIRMED),
+                );
                 s.auto.asked = true;
-                s.due = turn.now.saturating_add(policy::delay(true, false, turn.interval));
+                s.due = turn
+                    .now
+                    .saturating_add(policy::delay(true, false, turn.interval));
             } else {
                 s.due = turn.now.saturating_add(policy::POLL);
             }
         }
         Ask => {
             if !s.auto.asked {
-                ask(questions, &turn.human, &key, NOT_CONFIRMED)?;
+                warn("continuation_unconfirmed");
+                record_readiness(
+                    writer,
+                    &turn.session,
+                    &key,
+                    turn.now,
+                    Readiness::GaveUp(NOT_CONFIRMED),
+                );
             }
             s.auto.asked = true;
-            s.due = turn.now.saturating_add(policy::delay(true, false, turn.interval));
+            s.due = turn
+                .now
+                .saturating_add(policy::delay(true, false, turn.interval));
         }
     }
     save(writer, &turn.scope, &turn.session, s, turn.now)?;
@@ -287,16 +346,7 @@ impl WaitAutomationApplication {
             )?
             .is_empty(),
         ) {
-            ask(
-                &questions,
-                human,
-                key,
-                if automatic {
-                    "«Продолжай» не доставлено в ChatGPT. Как продолжить работу?"
-                } else {
-                    "ChatGPT остановлен, но продолжение отклонено. Как продолжить работу?"
-                },
-            )?;
+            warn("continuation_rejected");
         } else if response.is_none_or(|r| r.is_error == Some(true)) {
             return Err("continuation_not_confirmed");
         }
@@ -304,21 +354,25 @@ impl WaitAutomationApplication {
     }
 }
 /// Send again a delivery that never left, under the same key. The pause grows
-/// with every attempt, and a person decides once it would cover the stall interval.
+/// with every attempt, then the parent receives the outcome.
 /// `Ok(None)`: saved, nothing to deliver.
-pub(super) fn retry(
-    turn: &Turn,
-    questions: &Store,
-    writer: &Writer,
-    s: &mut State,
-) -> Result<Option<String>> {
+pub(super) fn retry(turn: &Turn, writer: &Writer, s: &mut State) -> Result<Option<String>> {
     let key = s.pending.clone().unwrap_or_default();
     if policy::gave_up(s.auto.attempts, turn.interval) {
         if !s.auto.asked {
-            ask(questions, &turn.human, &key, NOT_DELIVERED)?;
+            warn("continuation_retry_limit");
+            record_readiness(
+                writer,
+                &turn.session,
+                &key,
+                turn.now,
+                Readiness::GaveUp(NOT_DELIVERED),
+            );
         }
         s.auto.asked = true;
-        s.due = turn.now.saturating_add(policy::delay(true, false, turn.interval));
+        s.due = turn
+            .now
+            .saturating_add(policy::delay(true, false, turn.interval));
         save(writer, &turn.scope, &turn.session, s, turn.now)?;
         return Ok(None);
     }
@@ -331,16 +385,21 @@ pub(super) fn retry(
     Ok(Some(key))
 }
 
-/// Apply the pure plan to a finished answer. `Ok(None)`: saved, nothing to deliver.
+pub(super) fn continuation_key(turn: &Turn, intent: &str) -> String {
+    let id = json!([turn.scope, turn.session, intent, turn.revision]);
+    format!("{KEY}{}", hex(&Sha256::digest(id.to_string())))
+}
+
+/// The caller persists the decision before delivering any continuation.
 pub(super) fn admit(
     turn: &Turn,
-    questions: &Store,
     writer: &Writer,
     s: &mut State,
     intent: &str,
     answer: &str,
     held: bool,
-) -> Result<Option<String>> {
+    idle_only: bool,
+) -> Option<String> {
     let (plan, history) = policy::plan(
         Observation {
             status: Status::Idle,
@@ -352,51 +411,79 @@ pub(super) fn admit(
         &s.auto,
         turn.max,
     );
-    if matches!(plan, Plan::Stop | Plan::Ask(_)) {
-        notify_run_readiness(writer, &turn.session, intent, turn.now, plan, answer);
-    }
+    record_readiness(
+        writer,
+        &turn.session,
+        intent,
+        turn.now,
+        finished_readiness(plan, answer, idle_only),
+    );
     let asked = std::mem::replace(&mut s.auto, history).asked;
     s.due = turn
         .now
         .saturating_add(policy::delay(true, plan == Plan::Continue, turn.interval));
-    let key = format!(
-        "{KEY}{}",
-        hex(&Sha256::digest(
-            json!([turn.scope, turn.session, intent, turn.revision]).to_string()
-        ))
-    );
-    // The key stays pending after a question so that the person's resume resets the history.
-    if matches!(plan, Plan::Continue | Plan::Ask(_)) {
-        s.pending = Some(key.clone());
-    }
-    s.auto.waits = 0;
+    let key = continuation_key(turn, intent);
+    // Only a real delivery may enter receipt recovery.
     if plan == Plan::Continue {
+        s.pending = Some(key.clone());
         s.auto.attempts = 1;
     }
-    if let Plan::Ask(reason) = plan
+    s.auto.waits = 0;
+    if let Plan::Ask(_) = plan
         && !asked
     {
-        ask(questions, &turn.human, &key, &policy::question(reason, answer))?;
+        warn("continuation_parent_handoff");
     }
-    save(writer, &turn.scope, &turn.session, s, turn.now)?;
-    Ok((plan == Plan::Continue).then_some(key))
+    (plan == Plan::Continue).then_some(key)
+}
+
+/// Why the run is ready for its parent: the plan for a finished answer, or the
+/// watchdog handing an unresolved continuation back to its parent.
+#[derive(Clone, Copy)]
+pub(super) enum Readiness<'a> {
+    Planned(Plan, &'a str),
+    GaveUp(&'a str),
+}
+
+fn finished_readiness(plan: Plan, answer: &str, idle_only: bool) -> Readiness<'_> {
+    // Verified idle is terminal on this port. Settle the callback, not the policy history.
+    if idle_only && plan == Plan::Wait {
+        let detail = if answer.trim().is_empty() {
+            "completed without an assistant response"
+        } else {
+            answer
+        };
+        Readiness::Planned(Plan::Stop, detail)
+    } else {
+        Readiness::Planned(plan, answer)
+    }
+}
+
+/// The callback a readiness asks for: its plan and the text the parent reads.
+/// `None` while the run goes on by itself.
+fn readiness_callback(readiness: Readiness<'_>) -> Option<(&'static str, String)> {
+    match readiness {
+        Readiness::Planned(Plan::Continue | Plan::Wait, _) => None,
+        Readiness::Planned(Plan::Stop, answer) => Some(("stop", answer.trim().to_owned())),
+        Readiness::Planned(Plan::Ask(reason), answer) => {
+            Some(("ask", policy::question(reason, answer)))
+        }
+        Readiness::GaveUp(question) => Some(("ask", question.to_owned())),
+    }
 }
 
 /// The run reached readiness: the parent hears one callback, not one per turn.
 /// The record is a request for the callback scan, which renders and sends it.
 /// Best effort: without a readable parent attribution nothing is recorded.
-fn notify_run_readiness(
+pub(super) fn record_readiness(
     writer: &Writer,
     session: &str,
-    intent: &str,
+    event: &str,
     now: u64,
-    plan: Plan,
-    answer: &str,
+    readiness: Readiness<'_>,
 ) {
-    let (plan, detail) = match plan {
-        Plan::Continue | Plan::Wait => return,
-        Plan::Stop => ("stop", answer.trim().to_owned()),
-        Plan::Ask(reason) => ("ask", policy::question(reason, answer)),
+    let Some((plan, detail)) = readiness_callback(readiness) else {
+        return;
     };
     let connection = writer.connection();
     let Ok(raw) = connection.query_row(
@@ -409,25 +496,44 @@ fn notify_run_readiness(
     let Ok(record) = serde_json::from_str::<AttributionRecord>(&raw) else {
         return;
     };
-    if record.callback_disabled {
-        return;
-    }
-    if record.created_by_session.is_none() && record.parent_session.is_none() {
+    if !notify_parent(&record, cloud_parent(connection, session).unwrap_or(false)) {
         return;
     }
     let scope = json!(["stall-readiness", session]).to_string();
-    let value = json!({"plan": plan, "detail": detail, "name": record.created_by_label});
+    let value = json!({"plan": plan, "detail": detail, "name": record.created_by_label}).to_string();
+    if writer.get_setting(&scope, event).ok().flatten().as_ref() == Some(&value) {
+        return;
+    }
     // Only the newest run keeps a record; an older one is settled history.
-    let _ = connection.execute(
+    let Ok(tx) = connection.unchecked_transaction() else { return };
+    if tx.execute(
         "DELETE FROM settings WHERE scope=?1 AND setting_key<>?2",
-        rusqlite::params![scope, intent],
-    );
-    let _ = connection.execute(
+        rusqlite::params![scope, event],
+    ).is_err() { return; }
+    if tx.execute(
         "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
          VALUES(?1,?2,?3,1,?4) ON CONFLICT(scope,setting_key) DO UPDATE SET
          value_json=excluded.value_json,revision=revision+1,updated_at=excluded.updated_at",
-        rusqlite::params![scope, intent, value.to_string(), now.to_string()],
-    );
+        rusqlite::params![scope, event, value, now.to_string()],
+    ).is_ok() {
+        let _ = tx.commit();
+    }
+}
+
+/// A finished turn settled from the protected history after the live page
+/// probe missed three times: the same read the parent notifier trusts.
+pub(super) fn settled_from_history(
+    reader: &dyn NativeTurnReader,
+    address: &SessionAddress,
+    input: &str,
+) -> Option<Value> {
+    let turn = reader.observed_turn(address, input).ok()?;
+    let turn = turn.filter(|turn| turn.turn_id == input && turn.status.terminal())?;
+    Some(json!({
+        "status": "idle",
+        "input": turn.turn_id,
+        "assistant": turn.last_assistant.unwrap_or_default(),
+    }))
 }
 
 #[cfg(test)]
@@ -450,6 +556,8 @@ mod tests {
         }
     }
 
+    mod readiness;
+
     #[test]
     fn a_parent_attribution_continues_and_a_muted_or_root_session_does_not() {
         let agent = record(Some(("codex", "node")), false);
@@ -468,7 +576,41 @@ mod tests {
             (&muted_chat, false),
             (&misplaced, true),
         ] {
-            assert_eq!(notify_parent(record), notify, "{record:?}");
+            assert_eq!(notify_parent(record, false), notify, "{record:?}");
+        }
+    }
+
+    #[test]
+    fn a_claude_web_enrollment_is_a_parent_unless_callbacks_are_off() {
+        // session_create from a claude.ai thread attributes no session parent;
+        // the thread is only the sender of its cloud-completion enrollment.
+        assert!(notify_parent(&record(None, false), true));
+        assert!(!notify_parent(&record(None, true), true));
+        assert!(!notify_parent(&record(None, false), false));
+    }
+
+    #[test]
+    fn a_finished_answer_or_a_watchdog_that_gave_up_asks_for_one_callback() {
+        for (readiness, expected) in [
+            (Readiness::Planned(Plan::Continue, "x"), None),
+            (Readiness::Planned(Plan::Wait, "x"), None),
+            (
+                Readiness::Planned(Plan::Stop, " done \n"),
+                Some(("stop", "done".to_owned())),
+            ),
+            (
+                Readiness::GaveUp(NOT_DELIVERED),
+                Some(("ask", NOT_DELIVERED.to_owned())),
+            ),
+            (
+                Readiness::GaveUp(NOT_CONFIRMED),
+                Some(("ask", NOT_CONFIRMED.to_owned())),
+            ),
+        ] {
+            assert_eq!(readiness_callback(readiness), expected);
         }
     }
 }
+
+#[cfg(test)]
+mod terminal_tests;

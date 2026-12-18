@@ -165,7 +165,7 @@ struct OwnerIsolation {
 }
 
 pub const DEFAULT_OWNER_REQUEST_LIMIT: usize = 8;
-pub const MAX_OWNER_REQUEST_LIMIT: usize = 8;
+pub const MAX_OWNER_REQUEST_LIMIT: usize = super::limits::MAX_CONFIGURED_LIMIT;
 
 #[derive(Clone)]
 pub(crate) struct CreateAdmission {
@@ -194,6 +194,7 @@ pub(crate) struct ActiveRequest {
 }
 
 mod active_request;
+mod read_failure;
 
 tokio::task_local! {
     pub(crate) static QUEUED_CREATE: CreateAdmission;
@@ -598,23 +599,17 @@ impl NativeServer {
             });
         }
         let read = request.access == catalog::Access::Read;
-        if read
-            && isolation
-                .retry_after
-                .lock()
-                .unwrap()
-                .is_some_and(|t| std::time::Instant::now() < t)
-        {
-            return Some(CallToolResult::structured_error(
-                json!({"code":"owner_read_cooling_down","effect":"none"}),
-            ));
+        let failure = |code, delay| read_failure::reply(self.owner_label.as_deref(), code, delay);
+        if read && let Some(delay) = isolation.retry_after.lock().unwrap()
+            .and_then(|until| until.checked_duration_since(std::time::Instant::now())) {
+            return Some(failure("owner_read_cooling_down", delay));
         }
         let started = tokio::time::Instant::now();
         let list_permit = if matches!(&request.request, catalog::Request::Sessions(catalog::Sessions::List { panel_snapshot: true, .. })) {
             if let Some(slots) = &self.node_list_slots {
                 match tokio::time::timeout_at(started + isolation.read_timeout, slots.clone().acquire_owned()).await {
                     Ok(Ok(permit)) => Some(permit),
-                    _ => return Some(CallToolResult::structured_error(json!({"code":"owner_queue_timeout","effect":"none"}))),
+                    _ => return Some(failure("owner_queue_timeout", Duration::from_millis(250))),
                 }
             } else { None }
         } else { None };
@@ -709,9 +704,7 @@ impl NativeServer {
                 if method.is_some() && !matches!(&request.request, catalog::Request::Stop(_)) =>
             {
                 let Ok(_waiting) = isolation.waiters.clone().try_acquire_owned() else {
-                    return Some(CallToolResult::structured_error(
-                        json!({"code":"owner_queue_full","effect":"none"}),
-                    ));
+                    return Some(failure("owner_queue_full", Duration::from_millis(250)));
                 };
                 let Ok(permits) = tokio::time::timeout_at(
                     started + isolation.read_timeout,
@@ -719,9 +712,7 @@ impl NativeServer {
                 )
                 .await
                 else {
-                    return Some(CallToolResult::structured_error(
-                        json!({"code":"owner_queue_timeout","effect":"none"}),
-                    ));
+                    return Some(failure("owner_queue_timeout", Duration::from_millis(250)));
                 };
                 permits
             }
@@ -770,9 +761,7 @@ impl NativeServer {
                 Err(_) => {
                     *isolation.retry_after.lock().unwrap() =
                         Some(std::time::Instant::now() + isolation.read_timeout);
-                    return Some(CallToolResult::structured_error(
-                        json!({"code":"owner_read_timeout","effect":"none","message":"Owner read exceeded its response deadline"}),
-                    ));
+                    return Some(failure("owner_read_timeout", isolation.read_timeout));
                 }
             }
         } else {
@@ -1179,20 +1168,19 @@ mod wire_tests {
         let read = || catalog::dispatch("discover_projects", json!({})).unwrap();
         let started = std::time::Instant::now();
         let result = server.call_application(&app, read()).await.unwrap();
-        assert_eq!(
-            result.structured_content.unwrap()["code"],
-            "owner_read_timeout"
-        );
+        let failure = result.structured_content.unwrap();
+        assert_eq!(failure["code"], "owner_read_timeout");
+        assert_eq!(failure["stage"], "owner");
+        assert_eq!(failure["retry_after_ms"], 20);
         assert!(started.elapsed() < Duration::from_millis(150));
         assert_eq!(
             server.isolation.as_ref().unwrap().slots.available_permits(),
             3
         );
         let result = server.call_application(&app, read()).await.unwrap();
-        assert_eq!(
-            result.structured_content.unwrap()["code"],
-            "owner_read_cooling_down"
-        );
+        let failure = result.structured_content.unwrap();
+        assert_eq!(failure["code"], "owner_read_cooling_down");
+        assert!((1..=20).contains(&failure["retry_after_ms"].as_u64().unwrap()));
         assert_eq!(concrete.calls.load(Ordering::SeqCst), 1);
 
         tokio::time::sleep(Duration::from_millis(220)).await;

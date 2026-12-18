@@ -58,19 +58,24 @@ fn only_a_clean_candidate_binds_without_a_question() {
     }
 }
 
-/// A page that failed to read leaves the attempt to receipt recovery where that
-/// transport can recover an unbound draft. A page that reads but shows no
-/// candidate (foreign navigation, lost witness) cannot be recovered: ask.
-fn unseen_needs_question(extension: bool, read_failed: bool) -> bool {
-    extension || !read_failed
+/// A failed page read, or a readable page whose own send witness is intact but
+/// shows no candidate yet, is left to receipt recovery where that transport can
+/// recover an unbound draft. A foreign navigation or a lost witness cannot be
+/// recovered: ask the owner.
+fn unseen_needs_question(receipt_recovery: bool, recoverable: bool, pending: bool) -> bool {
+    !receipt_recovery || !recoverable || pending
 }
 
 #[test]
-fn only_a_recoverable_read_failure_skips_the_question() {
-    assert!(!unseen_needs_question(false, true));
-    assert!(unseen_needs_question(false, false));
-    assert!(unseen_needs_question(true, true));
-    assert!(unseen_needs_question(true, false));
+fn only_a_recoverable_unseen_page_skips_the_question() {
+    assert!(!unseen_needs_question(true, true, false));
+    assert!(unseen_needs_question(true, false, false));
+    // Only bezbrowser's receipt reader asks for recoverInputId; the extension
+    // and direct CDP read plain history and would never bind the attempt.
+    assert!(unseen_needs_question(false, true, false));
+    assert!(unseen_needs_question(false, false, false));
+    // A stored question has dropped the ticket, so recovery could not bind.
+    assert!(unseen_needs_question(true, true, true));
 }
 
 impl Sessions {
@@ -121,12 +126,18 @@ impl Sessions {
                     result.map_err(|_| RpcError::Unavailable)
                 }
                 .await;
-                let read_failed = observed.is_err();
+                let recoverable = observed.as_ref().map_or(true, |(_, intact)| *intact);
+                let pending = self.drafts.approval_pending(&key).map_err(stored_error)?;
                 match observed {
-                    Ok(Some(candidate)) => candidate,
+                    Ok((Some(candidate), _)) => candidate,
                     // A transiently unreadable page is not a reason to stop: where
                     // receipt recovery can bind an unbound draft, leave it unfenced.
-                    _ if !unseen_needs_question(config.extension.is_some(), read_failed) => {
+                    _ if !unseen_needs_question(
+                        config.extension.is_none() && config.bezbrowser.is_some(),
+                        recoverable,
+                        pending,
+                    ) =>
+                    {
                         return Ok(json!({"digest":"unseen","text":a.text,"recovery":true}));
                     }
                     _ => {
@@ -163,6 +174,12 @@ impl Sessions {
         {
             return Ok(bound);
         }
+        // Keep the original ticket available to recovery. An uncertain route
+        // must never silently become a confirmed destination.
+        if config.extension.is_none() && !pending && confirm.is_none() {
+            crate::application::human_request::escalation::warn("binding_receipt_recovery");
+            return Ok(json!({"digest":digest,"recovery":true}));
+        }
         // A failed question replacement can leave a different digest on disk.
         // Reconcile it with this observation before applying the scoped answer.
         if draft.state == DraftState::Uncertain {
@@ -170,7 +187,7 @@ impl Sessions {
                 .require_approval(&key, ticket, &digest)
                 .map_err(stored_error)?;
         }
-        let ask = json!({"route":route,"text":a.text,"digest":digest});
+        let ask = json!({"route":route,"text":a.text,"digest":digest,"extension":config.extension.is_some()});
         // Past this point the question is recorded, so only the owner's answer binds.
         match plan(draft.state, confirm, Some(&digest), false) {
             Plan::Bind => (),

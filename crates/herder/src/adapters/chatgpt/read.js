@@ -33,7 +33,11 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
     return result;
   }
   if (request.op !== 'read') fail('invalid');
-  const data = await conversation(id, 60, true);
+  let data;
+  try { data = await conversation(id, 60, true); }
+  catch (error) {
+    if (!request.watchdogCacheOnly || error.message !== 'cache_miss') throw error;
+  }
   const messages = [];
   const bytes = new TextEncoder();
   const budget = 512 * 1024;
@@ -43,7 +47,7 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
   // older entry would otherwise consume the budget before reaching them.
   const older = [];
   let count = 0, traversed = 0;
-  for (const m of newestFirst(data)) {
+  for (const m of data ? newestFirst(data) : []) {
     traversed++;
     const role = m?.author?.role;
     if (!publicMessage(m)) continue;
@@ -74,22 +78,56 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
     messages.push(item);
   }
   messages.sort((a, b) => b.order - a.order);
-  let watchdog_assistant;
+  // The mounted query can stop at the first turn. Only extend display history
+  // after its last known prompt; DOM rows cannot prove cursor continuity.
+  if (request.displayOnly && request.gateDenied && request.cachePolicy?.mounted && exact(id)) {
+    const nodes = Array.from(document.querySelectorAll('main [data-accepted-prompt-id], main [data-response-body]'));
+    const last = messages.findLast(item => item.message.role === 'user')?.message.id;
+    const anchor = last && nodes.findLastIndex(n => n.getAttribute('data-accepted-prompt-id') === last);
+    const known = new Set(messages.map(item => item.message.id));
+    let prompt;
+    const extra = [];
+    for (const n of anchor >= 0 ? nodes.slice(anchor + 1) : []) {
+      const input = n.getAttribute('data-accepted-prompt-id');
+      const text = n.innerText?.trim();
+      if (input) {
+        if (prompt || !text || !validId(input) || known.has(input)) break;
+        prompt = {id:input, role:'user', text, attachments:[]};
+        known.add(input);
+      } else if (prompt && n.matches('[data-response-body]') && n.closest('[data-final-response]')) {
+        const answer = n.querySelector('[data-dil-message-id]')?.getAttribute('data-dil-message-id');
+        if (!text || !validId(answer) || known.has(answer)) break;
+        const pair = [prompt, {id:answer, role:'assistant', text, attachments:[]}];
+        used += bytes.encode(JSON.stringify(pair)).length + 1;
+        if (used > budget) break;
+        extra.push(...pair);
+        known.add(answer);
+        prompt = null;
+      }
+    }
+    if (extra.length) {
+      if (!exact(id) || !await sameAccount()) fail('account');
+      return {id, messages:messages.map(item=>item.message).concat(extra), omitted:true, contiguous_tail_start:null};
+    }
+  }
+  let watchdog_nodes;
   if (request.watchdogCacheOnly) {
     if (!exact(id)) fail('identity');
-    const nodes = Array.from(document.querySelectorAll('main [data-message-author-role][data-message-id]'));
-    const role = node => node.getAttribute('data-message-author-role');
-    const index = nodes.findLastIndex(node => role(node) === 'user');
-    const input = nodes[index]?.getAttribute('data-message-id');
-    if (!validId(input) || messages.findLast(item => item.message.role === 'user')?.message.id !== input) fail('cache_miss');
-    const last = nodes.slice(index + 1).findLast(node => role(node) === 'assistant');
-    const text = last?.innerText?.trim() ?? '';
-    if (text.length > budget) fail('cache_miss');
-    watchdog_assistant = {input, text};
+    const nodes = Array.from(document.querySelectorAll('main [data-message-author-role], main [data-accepted-prompt-id], main [data-response-body]'));
+    watchdog_nodes = [];
+    let remaining = budget;
+    for (const node of nodes.slice(-32).reverse()) {
+      const role = node.getAttribute('data-message-author-role');
+      const response = !!node.matches?.('[data-response-body]');
+      const text = role === 'assistant' || response ? node.innerText?.trim() ?? '' : '';
+      remaining -= bytes.encode(text).length;
+      if (remaining < 0) break;
+      watchdog_nodes.unshift({role, response, text, accepted:node.getAttribute('data-accepted-prompt-id'),id:node.getAttribute('data-message-id')});
+    }
   }
   if (!await sameAccount()) fail('account');
   return {id, messages: messages.map(item => item.message), omitted: count === 180 || messages.length !== count || traversed === 1024,
-    contiguous_tail_start: contiguousTailStart(messages), ...(watchdog_assistant && {watchdog_assistant})};
+    contiguous_tail_start: contiguousTailStart(messages), ...(watchdog_nodes && {watchdog_nodes})};
 }
 return readChatGpt;
 })()

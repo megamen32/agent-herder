@@ -1373,7 +1373,7 @@ pub fn codex_ask_observation(
     }
 }
 
-fn normalize_workflow_args(args: Value) -> Value {
+pub(crate) fn normalize_workflow_args(args: Value) -> Value {
     match args {
         Value::String(raw) => serde_json::from_str::<Value>(&raw)
             .ok()
@@ -1901,8 +1901,8 @@ impl WorkflowApplication {
         &self, name: String, source: String, args: Value, cpu_limit: Option<u64>,
         manual_key: Option<String>, cron: Option<&CronOccurrence>, leader: Option<Value>,
     ) -> Result<JobRecord, &'static str> {
+        let (args, manual_key) = crate::application::claude_web_parent::limit_handoff::ingress(&name, args, manual_key)?;
         if manual_key.as_ref().is_some_and(|key| key.is_empty() || key.len() > 200) { return Err("workflow_request_key_invalid"); }
-        // Keep retries compatible with runs admitted before string arguments were normalized.
         let args_key = format!(
             "{}{}{}",
             digest(args.to_string().as_bytes()),
@@ -2031,7 +2031,7 @@ impl WorkflowApplication {
         if !created {
             if manual_key.is_some() && job.metadata.as_ref().is_none_or(|existing| {
                 let requested = existing.get("requested_cpu_limit_ms").unwrap_or(&existing["cpu_limit_ms"]);
-                existing["args"] != metadata["args"] || requested != &metadata["requested_cpu_limit_ms"] || existing["leader"] != metadata["leader"]
+                !crate::application::claude_web_parent::limit_handoff::same_input(&name, &existing["args"], &metadata["args"]) || requested != &metadata["requested_cpu_limit_ms"] || existing["leader"] != metadata["leader"]
             }) {
                 return Err("workflow_request_key_conflict");
             }

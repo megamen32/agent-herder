@@ -1,6 +1,18 @@
 name: Fleet session browser fixtures
 
 on:
+  # The loopback chatgpt.com fixture (tests/native/browser_adapter_fixture.mjs)
+  # runs on every pull request that can change the browser path, so a break at
+  # the seams between herder, the page and the provider is caught before merge.
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - 'crates/**'
+      - 'tests/native/**'
+      - 'integrations/chrome/**'
+      - 'deploy/fleet/owner-bootstrap/**'
+      - 'acceptance/native/**'
+      - '.github/workflows/fleet-session-browser.yml'
   workflow_dispatch:
     inputs:
       installed_source_sha:
@@ -13,9 +25,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: fleet-browser-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   native-recovery-browser:
     name: Browser fixture and ChatGPT recovery
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -25,6 +42,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Fetch browser-chat-kit next to the checkout (build.mjs reads ../browser-chat-kit)
+        run: |
+          # Pinned revision: bump it deliberately when the kit changes.
+          kit="$GITHUB_WORKSPACE/../browser-chat-kit"
+          git init -q "$kit"
+          git -C "$kit" fetch --depth 1 https://github.com/megamen32/browser-chat-kit b4badbd2732245504333921ea745564d08af5c8a
+          git -C "$kit" checkout -q FETCH_HEAD
       - name: Install the Linux fixture tools and pinned harness binaries
         shell: bash
         run: |
@@ -59,7 +83,49 @@ jobs:
               --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" --extension --recovery "$scenario" \
               --output "$RUNNER_TEMP/browser-recovery-$scenario"
           done
-
+      - name: Unit-test the fake ChatGPT model picker (pure state, no I/O)
+        run: node --test tests/native/fixture_model_picker.test.mjs
+      - name: Verify ChatGPT model selection through the fake picker
+        shell: bash
+        run: |
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/index.mjs"
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/herder-playwright-browsers"
+          /usr/bin/python3 -uB tests/native/model_picker_smoke.py \
+            --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
+            --output "$RUNNER_TEMP/browser-model-picker"
+      - name: Unit-test the fake bezbrowser decisions (pure core, no I/O)
+        run: node --test tests/native/fake_bezbrowser_core.test.mjs
+      - name: Two turns through the fake bezbrowser (the server transport)
+        shell: bash
+        run: |
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/index.mjs"
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/herder-playwright-browsers"
+          # herder's create guard keeps its lock in /run/user/<uid>, not XDG_RUNTIME_DIR.
+          sudo install -d -m 700 -o "$(id -u)" "/run/user/$(id -u)"
+          /usr/bin/python3 -uB tests/native/bezbrowser_smoke.py \
+            --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
+            --output "$RUNNER_TEMP/browser-recovery-bezbrowser"
+      - name: Tab-limit scenarios that pass (full profile is asked, never hangs)
+        shell: bash
+        run: |
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/index.mjs"
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/herder-playwright-browsers"
+          # ask_wait holds the create for the 60 s wait; about a minute of fixture time.
+          /usr/bin/python3 -uB tests/native/bezbrowser_tabs_smoke.py \
+            --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
+            --phase ask_manual --phase ask_wait \
+            --output "$RUNNER_TEMP/browser-tabs-ask"
+      - name: Keep fixture receipts for diagnosis
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-fixture-receipts
+          path: |
+            ${{ runner.temp }}/browser-delivery-*
+            ${{ runner.temp }}/browser-recovery-*
+            ${{ runner.temp }}/browser-tabs-*
+          if-no-files-found: ignore
+          retention-days: 7
 
   installed-browser:
     name: Installed Vibe functional smoke

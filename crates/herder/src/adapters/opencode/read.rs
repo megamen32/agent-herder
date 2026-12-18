@@ -12,6 +12,7 @@ use crate::{
 };
 
 use super::connection::{OpenCodeConnection, OpenCodeConnectionError};
+mod message_serialize;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OpenCodeSessionTime {
@@ -218,7 +219,7 @@ impl PartTimeWire {
 }
 
 /// One native OpenCode message projected without inventing turn links.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OpenCodeMessage {
     pub id: String,
     pub parent_id: Option<String>,
@@ -227,13 +228,9 @@ pub struct OpenCodeMessage {
     pub created: f64,
     pub completed: Option<f64>,
     pub partial: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub phase: Option<&'static str>,
-    #[serde(skip)]
     pub running_tool: bool,
-    #[serde(skip)]
     pub activity: f64,
-    #[serde(skip)]
     pub error: Option<serde_json::Value>,
 }
 

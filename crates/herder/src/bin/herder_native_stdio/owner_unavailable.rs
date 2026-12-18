@@ -281,8 +281,8 @@ pub(super) fn build_with_reason(
             .authority
             .with_caller_session(opened.owner.caller_session.clone()),
     );
-    let native_exec = super::owner_launch::open_native_exec(
-        opened.owner.native_exec.clone(),
+    let native_exec = super::owner_exec::open(
+        (opened.owner.native_exec.clone(), opened.owner_host_exec.then_some(opened.owner.cwd.as_path())),
         runtime.as_ref(),
         &policy,
         &authority,
@@ -339,6 +339,7 @@ pub(super) fn build_with_reason(
         .with_owner_label(instance.instance_id.clone())
         .with_create_policy(policy.clone());
     Ok(BoundOwner {
+        canonical_chat_owner: false,
         workflow_engine,
         legacy_workflow_owner: false,
         callback_mode: None,

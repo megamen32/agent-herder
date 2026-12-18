@@ -30,6 +30,7 @@ pub struct AdapterProfile {
     pub enroll: bool,
     pub callback_inputs: bool,
     pub observe_messages: bool,
+    pub cached_status: bool,
     pub rollout: bool,
     pub indexed_search: bool,
     pub jobs: bool,
@@ -100,6 +101,7 @@ pub fn profile(name: &str) -> AdapterProfile {
             enroll: name == ENROLL_OWNER,
             callback_inputs: name == ENROLL_OWNER,
             observe_messages: name == ENROLL_OWNER,
+            cached_status: name == ENROLL_OWNER,
             reference: true,
             ..P::default()
         },

@@ -11,6 +11,27 @@ pub(crate) struct ListRead<'a> {
 }
 
 impl ScopedAuthority {
+    #[cfg(test)]
+    pub(crate) fn pool_stats(&self) -> Option<crate::store::authority::Stats> {
+        use crate::store::authority::AuthorityStore;
+        crate::store::authority::store(&self.db).stats()
+    }
+
+    /// Once at owner startup, before background scans compete with readers.
+    pub(crate) fn enable_wal(&self) -> Result<(), GateError> {
+        let (_guard, writer) = self.lock_bounded(std::time::Duration::from_secs(5))?;
+        let file = std::fs::symlink_metadata(&self.db).map_err(|_| GateError::Unavailable)?;
+        let mode = writer
+            .connection()
+            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0));
+        crate::store::authority::register(&self.db, (file.dev(), file.ino()))
+            .map_err(|_| GateError::Unavailable)?;
+        if !mode.is_ok_and(|value| value.eq_ignore_ascii_case("wal")) {
+            return Err(GateError::Store);
+        }
+        Ok(())
+    }
+
     pub(crate) fn list_read(&self) -> Result<ListRead<'_>, GateError> {
         let writer = self.read_snapshot()?;
         writer
@@ -25,6 +46,11 @@ impl ScopedAuthority {
 }
 
 impl ListRead<'_> {
+    // A pending SQLite commit can block a second reader behind our own snapshot.
+    pub(crate) fn connection(&self) -> &rusqlite::Connection {
+        self.writer.connection()
+    }
+
     pub(crate) fn resolve(
         &self,
         identity: &ConnectionIdentity,

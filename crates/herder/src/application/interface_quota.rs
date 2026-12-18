@@ -19,6 +19,8 @@ pub struct BackendQuota {
     pub limit: Option<u64>,
     pub used_percent: Option<f64>,
     pub reset_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_seconds: Option<i64>,
     pub state: String,
     pub error_class: Option<String>,
 }
@@ -31,6 +33,7 @@ impl BackendQuota {
             limit: None,
             used_percent: None,
             reset_at: None,
+            age_seconds: None,
             state: "unknown".into(),
             error_class: Some(reason.into()),
         }

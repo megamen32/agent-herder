@@ -680,7 +680,7 @@ impl ScopedAuthority {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests { #[path = "read_only_tests.rs"] mod read_only_tests;
     use super::*;
     use crate::{
         application::{

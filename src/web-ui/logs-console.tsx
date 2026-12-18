@@ -292,6 +292,34 @@ export const LEVEL_LABELS: Record<LogLevel, string> = { error: "Ошибки", w
 
 type LogsResponse = { at: string; truncated: boolean; cursor?: string | null; error?: string; rows?: LogRow[]; lines?: string[] };
 
+// If journald rejects the saved cursor, replace the window instead of polling
+// the same unusable cursor forever. Other HTTP and transport errors still surface.
+export async function readLogWindow(
+  request: (params: URLSearchParams) => Promise<Response>,
+  lines: number,
+  since: string,
+  after: string | null,
+  current: () => boolean = () => true,
+): Promise<{ data: LogsResponse; incremental: boolean }> {
+  const read = async (cursor: string | null) => {
+    const params = new URLSearchParams({ lines: String(lines), level: "debug" });
+    if (cursor) params.set("after", cursor);
+    else if (since) params.set("since", since);
+    const response = await request(params);
+    const data = (await response.json().catch(() => undefined)) as LogsResponse | undefined;
+    return { response, data };
+  };
+  let result = await read(after);
+  if (after && result.response.status === 503 && result.data?.error === "journal_unavailable" && current()) {
+    after = null;
+    result = await read(null);
+  }
+  const { response, data } = result;
+  if (!response.ok || !data) throw new Error(data?.error ?? `HTTP ${response.status}`);
+  if (data.error) throw new Error(data.error);
+  return { data, incremental: Boolean(after) && typeof data.cursor === "string" };
+}
+
 const SINCE_OPTIONS = [
   { value: "5 min ago", label: "5 минут" },
   { value: "15 min ago", label: "15 минут" },
@@ -378,17 +406,12 @@ export function LogsConsole(): React.ReactElement {
     busyRef.current = true;
     setLoading(true);
     try {
-      const params = new URLSearchParams({ lines: String(lineCount), level: "debug" });
-      const after = reset ? null : cursorRef.current;
-      if (after) params.set("after", after); else if (since) params.set("since", since);
-      const res = await fetch(`/api/logs?${params.toString()}`, { cache: "no-store", signal: AbortSignal.timeout(10_000) });
-      const data = (await res.json().catch(() => undefined)) as LogsResponse | undefined;
-      if (!res.ok || !data) throw new Error(`HTTP ${res.status}`);
-      if (data.error) throw new Error(data.error);
+      const { data, incremental } = await readLogWindow(
+        (params) => fetch(`/api/logs?${params.toString()}`, { cache: "no-store", signal: AbortSignal.timeout(10_000) }),
+        lineCount, since, reset ? null : cursorRef.current, current,
+      );
       if (!current()) return;
       const incoming = responseRows(data).map(toEvent);
-      // Servers without cursors resend the whole window: replace instead of append.
-      const incremental = Boolean(after) && typeof data.cursor === "string";
       setEvents((previous) => (incremental ? mergeEvents(previous, incoming, KEEP_EVENTS) : incoming.slice(-KEEP_EVENTS)));
       cursorRef.current = typeof data.cursor === "string" ? data.cursor : null;
       setAt(data.at);
@@ -512,5 +535,20 @@ export function LogsConsole(): React.ReactElement {
         <span>{paused ? "пауза" : "live"}</span>
       </footer>
     </section>
+  );
+}
+
+export const LOGS_PAGE_HREF = "/?page=logs";
+export const LOGS_NEW_TAB_LABEL = "Логи (откроются в новой вкладке)";
+
+// The old bookmark stays valid, but this document never mounts the chat workspace.
+export function LogsPage(): React.ReactElement {
+  return (
+    <main className="logs-page">
+      <nav className="logs-page-nav" aria-label="Навигация">
+        <a className="quiet-button" href="/">← Чаты</a>
+      </nav>
+      <LogsConsole />
+    </main>
   );
 }

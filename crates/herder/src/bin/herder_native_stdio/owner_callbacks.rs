@@ -7,6 +7,8 @@ use super::{
 mod retry;
 #[path = "owner_callbacks/readiness.rs"]
 mod readiness;
+#[path = "owner_callbacks/startup.rs"]
+mod startup;
 use retry::{CallbackStamp, busy_stamp, callback_stamp, unchanged};
 use herder::{
     application::{
@@ -186,7 +188,7 @@ fn tracked_children(binding: &BoundOwner) -> Result<Vec<TrackedChild>, &'static 
             row.map_err(|_| "callback_store_unavailable")?;
         let (parent, completion) = if explicit {
             let Ok(mut callback) = serde_json::from_str::<CloudCompletion>(&raw) else { continue };
-            if !is_claude_web(&callback.sender) { continue; }
+            if !is_claude_web(&callback.sender) || !readiness::ready(callback.not_before_ms, now()) { continue; }
             if profiles::profile(&binding.harness).callback_inputs {
                 use herder::adapters::ahap_opencode::chatgpt_callback::chatgpt_callback_input;
                 let Some(input) = chatgpt_callback_input(&callback.turn_id) else { continue };
@@ -1053,23 +1055,7 @@ async fn watch_opencode_events(
 }
 
 pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
-    let cloud_bindings = bindings.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let Some(owners) = cloud_bindings.upgrade() else {
-                break;
-            };
-            // A restart can pick a different primary if an adapter is offline.
-            let mut authorities = std::collections::HashSet::new();
-            for owner in owners
-                .iter()
-                .filter(|owner| authorities.insert(&owner.policy.db))
-            {
-                owner.server.poll_codex_cloud().await;
-            }
-        }
-    });
+    startup::start(&bindings);
     let lease_bindings = bindings.clone();
     let lease_runtime = tokio::runtime::Handle::current();
     tokio::spawn(async move {
@@ -1463,7 +1449,7 @@ mod tests {
         row.completion = Some(CloudCompletion {
             sender: parent,
             turn_id: "turn".into(),
-            name: None,
+            name: None, not_before_ms: None,
         });
         let explicit = key(&row);
         let seen = HashMap::from([(base.clone(), CallbackStamp::settled(7))]);

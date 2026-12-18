@@ -294,7 +294,6 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
       editor && clean(form), editor && unsettled(target, editor));
     if (blocker) fail('preflight', blocker);
     if (!await ensureChatMode(target === null)) fail('preflight', 'mode_unavailable');
-    await useChatGptModelPicker(request.model, {visible, pause});
     if (recovery && !await recoveryMatches()) fail('preflight', 'recovery_changed');
     const users = id === null ? [] : await userTail(id);
     const before = id === null ? await firstInventory(inventory) : null;

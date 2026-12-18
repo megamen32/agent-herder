@@ -1017,7 +1017,7 @@ fn valid_model_component(value: &str) -> bool {
 pub(crate) fn recovery_id(sid: &str, key: &str) -> Option<String> {
     let suffix = key
         .strip_prefix(KEY_PREFIX)
-        .or_else(|| key.strip_prefix(WAIT_WAKE_PREFIX))
+        .or_else(|| key.strip_prefix(WAIT_WAKE_PREFIX)).or_else(|| key.strip_prefix(crate::domain::auto_continue::KEY))
         .or_else(|| key.strip_prefix(CANONICAL_RESUME_PREFIX))?;
     if key.len() > MAX_REQUEST_KEY_BYTES || suffix.trim().is_empty() {
         return None;

@@ -31,7 +31,7 @@
 .header-actions .icon-button { width: 36px; height: 36px; display: grid; place-items: center; }
 .header-actions svg { width: 20px; height: 20px; }
 .composer-create-machine { display: flex; justify-content: space-between; gap: 12px; align-items: center; color: var(--muted); font-size: 12px; }
-.fleet-overlay { position: fixed; inset: 0 0 0 356px; z-index: 70; padding: 24px; background: rgb(12 13 18 / 58%); backdrop-filter: blur(6px); display: grid; place-items: center; }
+.fleet-overlay { position: fixed; inset: 0 0 0 calc(var(--navigation-rail-width, 132px) + 296px); z-index: 70; padding: 24px; background: rgb(12 13 18 / 58%); backdrop-filter: blur(6px); display: grid; place-items: center; }
 .fleet-overlay-panel { position: relative; width: min(980px,100%); max-height: calc(100dvh - 48px); min-width: 0; overflow: auto; border-radius: 20px; border: 1px solid var(--border); background: var(--surface-1); }
 .fleet-overlay-close { position: sticky; top: 12px; float: right; z-index: 2; margin: 12px 18px 0; padding: 8px 12px; background: var(--surface-2); }
 
@@ -154,10 +154,9 @@
 .codex-navigation button, .codex-navigation a { width: 52px; height: 58px; display: flex; flex-direction: column; align-items: center; gap: 5px; justify-content: center; }
 .codex-navigation .nav-label { font-size: 9.5px; line-height: 12px; font-weight: 400; white-space: nowrap; }
 .settings-dialog-body .session-settings-link > button { border: 1px solid var(--border); border-radius: 9px; padding: 10px 14px; background: var(--surface-hover); color: var(--text); }
-@media (min-width: 1181px) { .oc-app:not(.no-inspector) { grid-template-columns: 60px 296px minmax(0,1fr) 320px; } }
+@media (min-width: 1181px) { .oc-app:not(.no-inspector) { grid-template-columns: var(--navigation-rail-width, 132px) 296px minmax(0,1fr) 320px; } }
 @media (min-width: 901px) and (max-width: 1180px) {
- .oc-app { grid-template-columns: 60px 296px minmax(0,1fr); }
- .inspector-pane { position: fixed; inset: 0 0 0 auto; width: min(400px,100%); z-index: 45; background: var(--surface-1); box-shadow: -20px 0 60px rgb(0 0 0 / 25%); }
+ .oc-app { grid-template-columns: var(--navigation-rail-width, 132px) 296px minmax(0,1fr); }
 }
 .inspector-pane .inspector-title { white-space: normal; overflow-wrap: anywhere; }
 .inspector-pane .autopilot-control small { font-size: 12px; line-height: 1.5; }
@@ -216,14 +215,14 @@
 
 /* The list of chats can go away: the chat takes the whole width. */
 @media (min-width: 901px) {
-  .oc-app.no-sessions { grid-template-columns: 60px 0 minmax(0, 1fr); }
+  .oc-app.no-sessions { grid-template-columns: var(--navigation-rail-width, 132px) 0 minmax(0, 1fr); }
   /* Колонка остаётся на месте: скрытая панель не сдвигает чат и инспектор
      на соседние колонки сетки, а просто занимает ноль ширины. */
   .oc-app.no-sessions .sessions-pane { overflow: hidden; min-width: 0; padding: 0; border-right: 0; }
 }
 @media (min-width: 1181px) {
-  .oc-app.no-sessions:not(.no-inspector) { grid-template-columns: 60px 0 minmax(0, 1fr) 320px; }
-  .oc-app.no-sessions.no-inspector { grid-template-columns: 60px 0 minmax(0, 1fr); }
+  .oc-app.no-sessions:not(.no-inspector) { grid-template-columns: var(--navigation-rail-width, 132px) 0 minmax(0, 1fr) 320px; }
+  .oc-app.no-sessions.no-inspector { grid-template-columns: var(--navigation-rail-width, 132px) 0 minmax(0, 1fr); }
 }
 @media (max-width: 900px) {
   .chat-list-toggle { display: none; }
@@ -266,16 +265,6 @@
 .sessions-active-filter { border: 0; background: transparent; color: var(--muted); font-size: var(--text-xs); text-align: left; cursor: pointer; }
 .sessions-active-filter:hover { color: var(--text); text-decoration: underline; }
 
-/* Инспектор-шторка: на узких экранах он перекрывает чат, поэтому чат под ним
-   не должен ловить клики, а на телефоне шапка остаётся поверх шторки. */
-@media (min-width: 901px) and (max-width: 1180px) {
-  .oc-app:not(.no-inspector) .chat-pane { pointer-events: none; }
-}
-@media (max-width: 900px) {
-  .inspector-pane { padding-top: 8px; }
-  .oc-app:not(.no-inspector) .chat-header { position: relative; z-index: 46; background: var(--surface-1); }
-}
-
 /* Текст инспектора не обрезается по правому краю. */
 .inspector-pane, .inspector-pane * { min-width: 0; }
 .inspector-pane p, .inspector-pane small, .inspector-pane dd, .inspector-pane label, .inspector-pane select { overflow-wrap: anywhere; }
@@ -311,13 +300,6 @@
 .inspector-pane > * { flex: 0 0 auto; }
 .inspector-heading { order: -2; }
 .inspector-facts { order: -1; }
-
-/* Шторка инспектора на узком экране: под ней — затемнение, чтобы было видно,
-   что чат позади, и чтобы шторку можно было закрыть щелчком по фону. */
-.inspector-scrim { display: none; }
-@media (min-width: 901px) and (max-width: 1180px) {
-  .inspector-scrim { display: block; position: fixed; inset: 0; z-index: 44; background: rgb(0 0 0 / 35%); }
-}
 
 /* Keep chat controls on one compact line, including on narrow screens. */
 .chat-header-chat { min-height: 30px; height: 30px; padding: 0 8px; gap: 6px; }

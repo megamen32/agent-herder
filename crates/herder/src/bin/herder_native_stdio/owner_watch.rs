@@ -113,6 +113,14 @@ pub(super) async fn call(
     request: CallToolRequestParams,
     ctx: RequestContext<RoleServer>,
 ) -> CallToolResponse {
+    let tool_name = request.name.to_string();
+    let requested_list = request
+        .arguments
+        .as_ref()
+        .and_then(|args| args.get("list"))
+        .and_then(Value::as_str)
+        .unwrap_or("default")
+        .to_owned();
     let result = async {
         let tool = request.name.to_string();
         let args = Value::Object(request.arguments.unwrap_or_default());
@@ -215,10 +223,14 @@ pub(super) async fn call(
                         (pin, data)
                     }
                 });
-            let (observations, plans) = tokio::join!(
+            let (mut observations, plans) = tokio::join!(
                 futures_util::future::join_all(observations),
                 herder::application::model_quotas::read()
             );
+            let policy = super::registry_cleanup::Policy::load();
+            for (_, snapshot) in &mut observations {
+                policy.mark(snapshot, now);
+            }
             let mut status = herder::application::scoped_stop::watchlist::with_plan_summary(
                 report(list, observations, minutes, now),
                 &plans,
@@ -226,6 +238,16 @@ pub(super) async fn call(
             if total > herder::application::scoped_stop::watchlist::PIN_LIMIT {
                 status["scope"] =
                     json!({"complete":false,"count":total,"limitations":["status row limit"]});
+            }
+            let warnings = source_warnings(
+                bindings
+                    .iter()
+                    .filter(|b| !b.adapter_available)
+                    .map(|b| b.instance.instance_id.as_str()),
+            );
+            if !warnings.is_empty() {
+                status["warnings"] = json!(warnings);
+                status["scope"]["complete"] = json!(false);
             }
             Ok(status)
         } else {
@@ -235,9 +257,32 @@ pub(super) async fn call(
     .await;
     match result {
         Ok(v) => CallToolResult::structured(v),
-        Err(code) => CallToolResult::structured_error(json!({"code":code,"effect":"none"})),
+        Err(code) => match unavailable_status(&tool_name, &requested_list, code) {
+            Some(value) => CallToolResult::structured(value),
+            None => CallToolResult::structured_error(json!({"code":code,"effect":"none"})),
+        },
     }
     .into()
+}
+
+fn unavailable_status(tool: &str, list: &str, code: &str) -> Option<Value> {
+    (tool == "watch_status" && code == "watch_store_unavailable").then(|| {
+        json!({
+            "list": list, "pins": [], "attention": [], "counts": {}, "interfaces": [],
+            "summary": "Watch store unavailable; results may be incomplete.",
+            "scope": {"count": 0, "complete": false, "limitations": ["watch store unavailable"]},
+            "warnings": ["watch store unavailable"]
+        })
+    })
+}
+
+fn source_warnings<'a>(sources: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    sources
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|id| format!("{id} unavailable"))
+        .collect()
 }
 
 fn owned_attribution_rows(
@@ -274,4 +319,28 @@ fn owned_attribution_rows(
         }
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod fail_open_tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_sources_warn_once() {
+        assert_eq!(
+            source_warnings(["b", "a", "b"]),
+            ["a unavailable", "b unavailable"]
+        );
+        assert!(source_warnings([]).is_empty());
+    }
+
+    #[test]
+    fn only_status_store_failures_return_an_incomplete_report() {
+        let fallback =
+            unavailable_status("watch_status", "default", "watch_store_unavailable").unwrap();
+        assert_eq!(fallback["pins"], json!([]));
+        assert_eq!(fallback["scope"]["complete"], false);
+        assert!(unavailable_status("watch_pin", "default", "watch_store_unavailable").is_none());
+        assert!(unavailable_status("watch_status", "default", "unauthorized").is_none());
+    }
 }
