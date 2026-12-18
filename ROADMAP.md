@@ -140,3 +140,12 @@
 
 ## Разбиение файлов: остаток смешанной логики (scoped_profile)
 - **`bin/herder_native_stdio/scoped_profile/launch.rs` (`open_bound_owner`, `open_profile`):** чтение окружения (`CODEX_THREAD_ID`, `HERDER_OWNER_REQUEST_LIMIT`) и файлов (профиль, SQLite) смешаны с решениями о допуске и привязке владельца. Перенесено без переписывания (369 строк); вынести решения в чистые функции с таблицей тестов отдельным PR, поведение не менять.
+
+# Остатки ревью PR #493 (квоты по аккаунтам; 2026-12-18)
+
+- [ ] Аккаунт с `credits_exhausted`/`insufficient_balance` не должен попадать в `best_backend_id` и в сводку, но его свежие процентные окна сохранять; `insufficient_balance` не затирать значением `auth` при недоступном live-чтении.
+- [ ] `best_backend_id`: исключать аккаунт, если исчерпано ЛЮБОЕ его окно, а не только выбираемое.
+- [ ] Таймаут второго endpoint (`/credits`) не должен отбрасывать уже полученный ответ `/key`.
+- [ ] `router_quota.rs`: брать `now` после live-запроса (свежесть кэша и сброс окна).
+- [ ] `docs/rust-quota.md`: уточнить гарантию частичной инвентаризации OpenCodex (`inventory_too_large` без `inventory_partial`).
+- [ ] OpenCodex остаётся `stale` из-за `hub_relay_credential_unavailable` (herder не получает relay-доступ); неактуально, пока лимиты opencodex недоступны.
