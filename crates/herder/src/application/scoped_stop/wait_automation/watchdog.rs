@@ -1,6 +1,7 @@
 use super::*;
 mod advance;
 mod anchor;
+mod settle;
 mod sample;
 mod auto_continue;
 mod fail_open;

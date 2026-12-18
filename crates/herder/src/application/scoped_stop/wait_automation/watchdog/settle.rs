@@ -1,0 +1,70 @@
+//! An auto-continue send whose outcome stayed unknown blocks every later send to its
+//! session: the store refuses to prepare or claim a new one while an unknown intent exists
+//! (`scope_unsettled`), and a send that never gets a receipt never leaves that state. The
+//! next continuation then fails as `delivery_blocked` until its attempts run out. Once such a
+//! send is old enough, the watchdog lets it go with a warning and goes on, as it does for any
+//! other continuation it cannot prove (`Pending::Unproven`).
+use rusqlite::{Connection, params};
+
+/// How long an unknown continuation is given to be reconciled: the settling window of the
+/// watchdog, `SETTLE_CHECKS` checks one `POLL` apart.
+pub(super) const AGE_SECS: u64 = crate::domain::auto_continue::SETTLE_CHECKS as u64 * crate::domain::auto_continue::POLL;
+
+/// The store's second-precision UTC time before which an intent counts as old, or `None`
+/// when the clock is not representable.
+pub(super) fn cutoff(now_secs: u64) -> Option<String> {
+    let secs = i64::try_from(now_secs.saturating_sub(AGE_SECS)).ok()?;
+    Some(chrono::DateTime::from_timestamp(secs, 0)?.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
+/// Settles the unknown auto-continue intents of one session that are old enough, and the
+/// dispatch phases that keep them in flight. They end as `rejected`, the state a send takes
+/// when no receipt will ever confirm it. Returns how many were settled.
+pub(super) fn stale_unknown(c: &Connection, principal: &str, session: &str, prefix: &str, now_secs: u64) -> rusqlite::Result<usize> {
+    let Some(before) = cutoff(now_secs) else { return Ok(0) };
+    let like = format!("{prefix}%");
+    let stale = "principal=?1 AND target=?2 AND request_key LIKE ?3 AND state='unknown' AND native_receipt IS NULL AND updated_at<?4";
+    c.execute(
+        &format!("UPDATE humanstop_dispatches SET phase='finished', updated_at=?5 WHERE phase IN ('claimed','handing_off') AND intent_id IN (SELECT intent_id FROM intents WHERE {stale})"),
+        params![principal, session, like, before, before],
+    )?;
+    c.execute(&format!("UPDATE intents SET state='rejected', updated_at=?5 WHERE {stale}"), params![principal, session, like, before, before])
+}
+
+#[test]
+fn an_intent_counts_as_old_after_the_settling_window() {
+    for (now, expected) in [(1_797_573_000, Some("2026-12-18T05:48:00Z")), (30, Some("1970-01-01T00:00:00Z")), (u64::MAX, None)] {
+        assert_eq!(cutoff(now).as_deref(), expected, "{now}");
+    }
+}
+
+#[test]
+fn only_old_unknown_continuations_of_the_session_are_settled() {
+    let c = Connection::open_in_memory().unwrap();
+    c.execute_batch(
+        "CREATE TABLE intents(intent_id, principal, target, request_key, state, native_receipt, updated_at);
+         CREATE TABLE humanstop_dispatches(intent_id, phase, updated_at);
+         INSERT INTO intents VALUES ('old','p','s','auto-continue:a','unknown',NULL,'2026-12-18T05:40:00Z');
+         INSERT INTO intents VALUES ('fresh','p','s','auto-continue:b','unknown',NULL,'2026-12-18T05:49:00Z');
+         INSERT INTO intents VALUES ('receipt','p','s','auto-continue:c','unknown','r','2026-12-18T05:40:00Z');
+         INSERT INTO intents VALUES ('other','p','t','auto-continue:d','unknown',NULL,'2026-12-18T05:40:00Z');
+         INSERT INTO intents VALUES ('plain','p','s','create-prompt:e','unknown',NULL,'2026-12-18T05:40:00Z');
+         INSERT INTO humanstop_dispatches VALUES ('old','handing_off','2026-12-18T05:40:00Z');
+         INSERT INTO humanstop_dispatches VALUES ('fresh','handing_off','2026-12-18T05:49:00Z');",
+    )
+    .unwrap();
+    assert_eq!(stale_unknown(&c, "p", "s", "auto-continue:", 1_797_573_000).unwrap(), 1);
+    let states: Vec<(String, String)> = c
+        .prepare("SELECT intent_id, state FROM intents ORDER BY intent_id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let want = [("fresh", "unknown"), ("old", "rejected"), ("other", "unknown"), ("plain", "unknown"), ("receipt", "unknown")];
+    assert_eq!(states, want.map(|(a, b)| (a.to_owned(), b.to_owned())));
+    let phase: String = c.query_row("SELECT phase FROM humanstop_dispatches WHERE intent_id='old'", [], |r| r.get(0)).unwrap();
+    assert_eq!(phase, "finished");
+    let phase: String = c.query_row("SELECT phase FROM humanstop_dispatches WHERE intent_id='fresh'", [], |r| r.get(0)).unwrap();
+    assert_eq!(phase, "handing_off");
+}
