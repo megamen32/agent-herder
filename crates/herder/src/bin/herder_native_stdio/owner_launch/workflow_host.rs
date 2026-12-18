@@ -30,7 +30,10 @@ pub(crate) fn open_workflow_host(
             reads: std::sync::OnceLock::new(),
         });
     // Registers the minute autopilot cron only when its flag is on; otherwise nothing is written.
-    application.register_autopilot_discovery()?;
+    // A broken settings document is reported here and never stops the owner from starting.
+    if let Some(warning) = application.register_autopilot_discovery_at_startup() {
+        eprintln!("{warning}");
+    }
     Ok(Arc::new(match native_exec {
         Some(native) => application.with_native_exec(native),
         None => application,

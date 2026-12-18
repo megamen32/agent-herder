@@ -179,7 +179,10 @@ runtime-настроек (`harness-runtime-settings.json`, тот же, что �
   предупреждением. Предупреждения возвращаются в результате тика.
 - Cron `autopilot-discovery` (`* * * * *`) регистрируется при старте владельца только при
   `autopilot.enabled` (`register`). При выключенной настройке ничего не пишется и задание каждую минуту
-  не создаётся. Тело — TypeScript-заглушка с одним вызовом `autopilot()`, это native-вид `autopilot.tick`
+  не создаётся. Регистрация вызывается из `open_workflow_host` при старте обоих владельцев
+  (`register_autopilot_discovery_at_startup`). Перечитки настройки в рантайме для регистрации нет:
+  включение `autopilot.enabled` вступает в силу после перезапуска владельца. Нечитаемый документ
+  настроек пишет предупреждение в stderr и не мешает запуску владельца. Тело — TypeScript-заглушка с одним вызовом `autopilot()`, это native-вид `autopilot.tick`
   (`dispatch_decide` External, `app_immediate` -> `tick_edge::run_native`). Настройка проверяется первой.
 - `run_native`: аккаунты из секции; bezbrowser из `AHAP_BEZBROWSER_CONFIG`.
   Один `cron::tick` (обнаружение только открытых вкладок, 429 -> backoff), затем на каждый найденный

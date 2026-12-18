@@ -40,11 +40,43 @@ pub(super) fn register(repository: &WorkflowRepository, enabled: bool) -> io::Re
     Ok(true)
 }
 
+/// Pure: the startup message for a failed registration. An unreadable settings document keeps
+/// autopilot off and must not stop the owner from starting, so the failure is only reported.
+pub(super) fn startup_warning(result: &io::Result<bool>) -> Option<String> {
+    result.as_ref().err().map(|error| format!("autopilot discovery not registered: {error}"))
+}
+
 impl WorkflowApplication {
     /// Registers the minute cron only when the `autopilot.enabled` setting is on.
     pub fn register_autopilot_discovery(&self) -> io::Result<bool> {
         let settings = settings::load().map_err(io::Error::other)?;
         register(&self.workflows, settings.enabled)
+    }
+
+    /// Owner startup entry point: runs the registration and returns the warning to print, if any.
+    /// Called once per owner start; a change to `autopilot.enabled` takes effect on restart.
+    pub fn register_autopilot_discovery_at_startup(&self) -> Option<String> {
+        startup_warning(&self.register_autopilot_discovery())
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn startup_registration_table() {
+        // (result, expected warning present)
+        let cases: Vec<(io::Result<bool>, bool)> = vec![
+            (Ok(true), false),
+            (Ok(false), false),
+            (Err(io::Error::other("corrupt document")), true),
+        ];
+        for (result, warns) in cases {
+            assert_eq!(startup_warning(&result).is_some(), warns, "{result:?}");
+        }
+        let message = startup_warning(&Err(io::Error::other("corrupt document"))).unwrap();
+        assert!(message.contains("corrupt document"));
     }
 }
 
