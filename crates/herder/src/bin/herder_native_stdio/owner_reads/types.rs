@@ -1,0 +1,33 @@
+use super::*;
+
+pub(in super::super) const CORPUS_LIMIT: usize = 256;
+pub(in super::super) const PAGE_SIZE: usize = 50;
+pub(in super::super) const REFRESH_LIMIT: usize = 4;
+pub(in super::super) const SEARCH_TEXT_LIMIT: usize = 1024 * 1024;
+pub(in super::super) type ReadResult<T> = Result<T, &'static str>;
+pub(in super::super) struct SearchFailurePolicy {
+    pub(in super::super) retry_literal: bool,
+    pub(in super::super) code: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum IndexEnrichment {
+    Applied,
+    RevisionConflict,
+    Unavailable,
+}
+
+pub(in super::super) struct Corpus {
+    pub(in super::super) sessions: Vec<(SessionRef, SessionAddress)>,
+    pub(in super::super) truncated: bool,
+}
+/// The native Codex list answers every registered row: a thread read costs a
+/// few milliseconds, so its bound is the registry, not a fixed page.
+pub(in super::super) const CODEX_CORPUS_LIMIT: usize = 2048;
+
+pub(in super::super) struct SearchSnapshot {
+    pub(in super::super) id: String,
+    pub(in super::super) content: String,
+    pub(in super::super) opaque_content: String,
+    pub(in super::super) truncated: bool,
+}
