@@ -316,9 +316,9 @@ async fn request(
 }
 pub async fn serve(path: &Path, production: bool) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    if production && std::env::var("AGENT_HERDER_PRODUCTION_OWNER").as_deref() != Ok("rust") {
+    if production && std::env::var("AGENT_HERDER_PRODUCTION_OWNER").is_ok_and(|v| v != "rust") {
         return Err(Error::other(
-            "production profile requires AGENT_HERDER_PRODUCTION_OWNER=rust",
+            "production profile requires AGENT_HERDER_PRODUCTION_OWNER=rust or unset",
         ));
     }
     let profile = std::fs::File::open(path)?;
@@ -372,7 +372,7 @@ pub async fn serve(path: &Path, production: bool) -> io::Result<()> {
         stop: Some(tx),
     };
     let access = owner.p.state.join("profile-access.json");
-    if let Err(e) = owner.switch(owner.p.adapter_backend.unwrap_or(Backend::Ts)) {
+    if let Err(e) = owner.switch(owner.p.adapter_backend.unwrap_or_else(|| Backend::default_for(&owner.p.harness))) {
         if production {
             std::fs::remove_file(&access)?;
         }

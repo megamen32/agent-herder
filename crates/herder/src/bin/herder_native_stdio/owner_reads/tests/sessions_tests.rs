@@ -1,0 +1,326 @@
+use super::*;
+
+    #[test]
+    fn sessions_list_parent_filter_selects_the_senders_children_only() {
+        let f = Fixture::new();
+        f.own();
+        f.create("alice", "nested", &f.policy.instance, "native-nested");
+        // The same durable shape `record_attribution` writes: a child created by
+        // a sender identified by its native session ID.
+        let attribution = |session: &str, sender: Option<&str>| {
+            let scope = json!(["attribution", session]).to_string();
+            let record = AttributionRecord {
+                callback_disabled: false,
+                created_by_session: sender.map(|native| DeliveryPeer {
+                    host_id: "node".into(),
+                    harness: "opencode".into(),
+                    native_session_id: native.into(),
+                }),
+                parent_session: None,
+                first_delivered_by_session: None,
+                created_by_label: None,
+            };
+            let db = Connection::open(&f.policy.db).unwrap();
+            db.create_scalar_function(
+                "herder_writer_version",
+                0,
+                FunctionFlags::SQLITE_UTF8,
+                |_| Ok(3),
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
+                 VALUES(?1,'created_by',?2,1,'now')",
+                params![scope, serde_json::to_string(&record).unwrap()],
+            )
+            .unwrap();
+        };
+        attribution("nested", Some("lead-native"));
+        let request = |parent: Option<&str>| {
+            catalog::Request::Sessions(catalog::Sessions::List {
+                project_ref: None,
+                node_ref: None,
+                instance_ref: None,
+                cursor: None,
+                scope: None,
+                archived: None,
+                parent: parent.map(str::to_owned),
+                limit: None,
+                status: None, panel_snapshot: false,
+            })
+        };
+        let native = |method: &str, _: Value| {
+            assert_eq!(method, "listSessions");
+            Ok(json!([
+                {"id":"native-owned","cwd":"/repo"},
+                {"id":"native-nested","cwd":"/repo/sub"}
+            ]))
+        };
+        let all = payload(f.invoke(request(None), native));
+        assert_eq!(all["sessions"].as_array().unwrap().len(), 2, "{all}");
+        let children = payload(f.invoke(request(Some("lead-native")), native));
+        let sessions = children["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1, "{children}");
+        assert_eq!(sessions[0]["session_ref"], "nested");
+        assert_eq!(children["complete"], true);
+        let none = payload(f.invoke(request(Some("unknown-lead")), native));
+        assert_eq!(none["sessions"].as_array().unwrap().len(), 0, "{none}");
+        assert_eq!(none["complete"], true);
+    }
+
+    #[test]
+    fn mine_limits_native_observation_to_exact_granted_caller_candidates() {
+        let f = Fixture::new();
+        f.create("alice", "mine", &f.policy.instance, "native-mine");
+        f.create("alice", "other", &f.policy.instance, "native-other");
+        f.create(
+            "alice",
+            "unattributed",
+            &f.policy.instance,
+            "native-unattributed",
+        );
+        f.create("bob", "foreign", &f.policy.instance, "native-foreign");
+        let caller = DeliveryPeer {
+            host_id: "node".into(),
+            harness: "opencode".into(),
+            native_session_id: "caller".into(),
+        };
+        let db = Connection::open(&f.policy.db).unwrap();
+        db.create_scalar_function(
+            "herder_writer_version",
+            0,
+            FunctionFlags::SQLITE_UTF8,
+            |_| Ok(3),
+        )
+        .unwrap();
+        for (reference, creator) in [
+            ("mine", "caller"),
+            ("other", "alternate"),
+            ("foreign", "caller"),
+        ] {
+            let record = AttributionRecord {
+                created_by_session: Some(DeliveryPeer {
+                    native_session_id: creator.into(),
+                    harness: "openchamber".into(),
+                    ..caller.clone()
+                }),
+                ..Default::default()
+            };
+            db.execute(
+                "INSERT INTO settings VALUES (?1,'created_by',?2,1,'now')",
+                params![
+                    json!(["attribution", reference]).to_string(),
+                    serde_json::to_string(&record).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+        let rows = registered_listing(
+            &identity("alice"),
+            Some(&caller),
+            &f.policy,
+            &f.policy.instance,
+            None,
+            None,
+            None,
+            None,
+            Some("mine"),
+            None,
+            CODEX_CORPUS_LIMIT,
+            |corpus| {
+                assert_eq!(corpus.sessions.len(), 1);
+                let (reference, _) = &corpus.sessions[0];
+                assert_eq!(reference.0, "mine");
+                Ok(BTreeMap::new())
+            },
+        )
+        .unwrap();
+        assert_eq!(rows["sessions"][0]["session_ref"], "mine");
+
+        let alternate = DeliveryPeer {
+            native_session_id: "alternate".into(),
+            ..caller.clone()
+        };
+        let capped = registered_listing(
+            &identity("alice"),
+            Some(&alternate),
+            &f.policy,
+            &f.policy.instance,
+            None,
+            None,
+            None,
+            None,
+            Some("mine"),
+            None,
+            1,
+            |corpus| {
+                assert!(corpus.sessions.is_empty());
+                Ok(BTreeMap::new())
+            },
+        )
+        .unwrap();
+        assert_eq!(capped["sessions"], json!([]));
+        assert_eq!(capped["complete"], false);
+
+        db.execute(
+            "UPDATE settings SET value_json='{}invalid', revision=revision+1 WHERE scope=?1",
+            [json!(["attribution", "other"]).to_string()],
+        )
+        .unwrap();
+        let invalid = registered_listing(
+            &identity("alice"),
+            Some(&caller),
+            &f.policy,
+            &f.policy.instance,
+            None,
+            None,
+            None,
+            None,
+            Some("mine"),
+            None,
+            CODEX_CORPUS_LIMIT,
+            |_| Ok(BTreeMap::new()),
+        );
+        assert_eq!(invalid.unwrap_err(), "invalid_attribution_store");
+    }
+
+    #[test]
+    #[ignore = "large registered corpus; run explicitly to compare against the owner read deadline"]
+    fn large_scoped_listing_resolves_receipts_within_owner_read_deadline() {
+        let mut f = Fixture::new();
+        f.policy.harness = "codex".into();
+        for i in 0..1_002 {
+            let reference = format!("child-{i:04}");
+            f.create(
+                "alice",
+                &reference,
+                &f.policy.instance,
+                &format!("native-{reference}"),
+            );
+        }
+        f.create("bob", "foreign-child", &f.policy.instance, "foreign-native");
+        let db = Connection::open(&f.policy.db).unwrap();
+        db.create_scalar_function(
+            "herder_writer_version",
+            0,
+            FunctionFlags::SQLITE_UTF8,
+            |_| Ok(3),
+        )
+        .unwrap();
+        let peer = |id: &str| DeliveryPeer {
+            host_id: "node".into(),
+            harness: "opencode".into(),
+            native_session_id: id.into(),
+        };
+        for (reference, caller) in [
+            ("child-0001", "parent-a"),
+            ("child-1001", "parent-b"),
+            ("foreign-child", "parent-a"),
+        ] {
+            let record = AttributionRecord {
+                created_by_session: Some(peer(caller)),
+                ..Default::default()
+            };
+            db.execute(
+                "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
+                 VALUES(?1,'created_by',?2,1,'now')",
+                params![
+                    json!(["attribution", reference]).to_string(),
+                    serde_json::to_string(&record).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        let mut elapsed = Vec::new();
+        for (caller, expected) in [("parent-a", "child-0001"), ("parent-b", "child-1001")] {
+            let caller_id = identity("alice").with_caller_session(Some(peer(caller)));
+            let start = std::time::Instant::now();
+            let rows = registered_listing(
+                &caller_id,
+                caller_id.caller_session(),
+                &f.policy,
+                &f.policy.instance,
+                None,
+                None,
+                None,
+                None,
+                Some("mine"),
+                None,
+                CODEX_CORPUS_LIMIT,
+                |corpus| {
+                    assert_eq!(corpus.sessions.len(), 1);
+                    let (reference, _) = &corpus.sessions[0];
+                    assert_eq!(reference.0, expected);
+                    Ok(corpus
+                        .sessions
+                        .iter()
+                        .map(|(_, address)| {
+                            (
+                                address.native_session_id.clone(),
+                                json!({"id":address.native_session_id,"cwd":"/repo"}),
+                            )
+                        })
+                        .collect())
+                },
+            )
+            .unwrap();
+            let duration = start.elapsed();
+            println!("{caller}: {:.3}s", duration.as_secs_f64());
+            elapsed.push(duration);
+            let sessions = rows["sessions"].as_array().unwrap();
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0]["session_ref"], expected);
+        }
+        assert!(
+            elapsed.iter().all(|d| d.as_secs() < 20),
+            "exceeds owner read deadline: {elapsed:?}"
+        );
+    }
+    #[test]
+    fn context_requires_verified_self_and_only_claims_proven_root_lineage() {
+        let f = Fixture::new();
+        f.own();
+        let request = catalog::Request::Session(catalog::Session::Context { session_ref: None });
+        assert_eq!(
+            payload(f.invoke(request.clone(), never))["code"],
+            "self_binding_required"
+        );
+        let who = ConnectionIdentity::new(
+            identity("alice").caller().clone(),
+            Some(VerifiedSelfBinding {
+                principal: PrincipalId("alice".into()),
+                session: SessionRef("owned".into()),
+            }),
+        );
+        let result = payload(
+            handle(
+                &who,
+                None,
+                &request,
+                &f.policy,
+                &f.policy.instance,
+                &f.root,
+                &never,
+            )
+            .unwrap(),
+        );
+        assert_eq!(result["session_ref"], "owned");
+        assert_eq!(result["lineage"]["parent_ref"], Value::Null);
+    }
+    #[test]
+    fn messages_resolve_authorized_session_link() {
+        let f = Fixture::new();
+        f.own();
+        let request = catalog::Request::Session(catalog::Session::Messages {
+            session_ref: "https://agent.bezrabotnyi.com/#/session/opencode%3Anative-owned".into(),
+            cursor: None,
+        });
+        let result = payload(f.invoke(request, |method, params| {
+            assert_eq!(method, "getSessionMessages");
+            assert_eq!(params["id"], "native-owned");
+            Ok(json!([]))
+        }));
+        assert_eq!(result["session_ref"], "owned");
+    }

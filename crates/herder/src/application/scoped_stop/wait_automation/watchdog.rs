@@ -507,7 +507,7 @@ impl WaitAutomationApplication {
                 return save(&writer, &s);
             };
             s.unbound = None;
-            s.failures = 0;
+            s.failures = 0; s.auto.blind_since = 0;
             if value["status"] == "running" {
                 s.auto.fresh = true;
                 if let Selection::Track(due) = selection {

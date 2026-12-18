@@ -17,12 +17,17 @@ struct Browser {
     interrupts: AtomicUsize,
     /// The page probe reports an input the watchdog cannot correlate.
     flap: AtomicBool,
+    /// The page gives no snapshot at all.
+    blind: AtomicBool,
 }
 impl BrowserInputInterrupt for Browser {
     fn watchdog_supported(&self) -> bool {
         true
     }
     fn watchdog_observe(&self, _: &SessionAddress) -> Option<Value> {
+        if self.blind.load(Ordering::SeqCst) {
+            return None;
+        }
         let key = self.native.last_key.lock().unwrap().clone()?;
         let input = if self.flap.load(Ordering::SeqCst) {
             "flap".to_owned()
@@ -111,6 +116,9 @@ enum Case {
     /// The turn starts and finishes between two checks: the watchdog never sees it run, but
     /// the input is newer than anything it knew at its start.
     Missed,
+    /// No snapshot at all: the watchdog waits for a long enough run, then continues once with
+    /// a warning instead of asking a person.
+    Blind,
 }
 
 async fn run(case: Case) {
@@ -170,7 +178,7 @@ async fn run(case: Case) {
     }
     let o = Arc::new(o);
     let page = Arc::new(Page {
-        status: Mutex::new(if matches!(case, Case::Resting | Case::Missed) {
+        status: Mutex::new(if matches!(case, Case::Resting | Case::Missed | Case::Blind) {
             "idle"
         } else {
             "running"
@@ -188,6 +196,7 @@ async fn run(case: Case) {
         native: o.native.clone(),
         interrupts: AtomicUsize::new(0),
         flap: AtomicBool::new(case == Case::Flaps),
+        blind: AtomicBool::new(case == Case::Blind),
     });
     let recording = Arc::new(Recording {
         inner: initial.clone(),
@@ -252,7 +261,7 @@ async fn run(case: Case) {
             )
             .unwrap();
     }
-    if case == Case::Missed {
+    if matches!(case, Case::Missed | Case::Blind) {
         let watchdog = tick();
         initial
             .call(
@@ -269,6 +278,25 @@ async fn run(case: Case) {
                 }),
             )
             .await;
+        if case == Case::Blind {
+            // Six checks in a row without a snapshot, but only seconds into the run: wait.
+            for _ in 0..6 {
+                due();
+                watchdog.tick(&identity()).await;
+            }
+            assert!(sent().is_empty(), "too soon after the run began");
+            // The run has now lasted long enough: one continuation, not a question.
+            o.store.change("UPDATE settings SET value_json=json_set(value_json,'$.auto.blind_since',1) WHERE setting_key='session-auto' AND scope LIKE '%\"stall\"%'");
+            due();
+            watchdog.tick(&identity()).await;
+            assert_eq!(sent().len(), 1, "{case:?}");
+            assert_eq!(sent()[0].1, "продолжай");
+            assert!(requests().is_empty(), "no question to a person");
+            due();
+            watchdog.tick(&identity()).await;
+            assert_eq!(sent().len(), 1, "one blind continuation per run");
+            return;
+        }
         watchdog.tick(&identity()).await;
         assert_eq!(sent().len(), 1, "{case:?}");
         assert_eq!(sent()[0].1, "продолжай");
@@ -402,7 +430,7 @@ async fn run(case: Case) {
             // The stored digest is the digest of the known answer, computed once for "шаг один".
             assert_eq!(
                 auto,
-                &serde_json::json!({"continued": 2, "stalled": 1, "answer": "265c8a947c3ed925b187d0e20663d495a57f7c5121d95f32e2a4f38459d81e71", "asked": false, "fresh": true, "attempts": 1, "waits": 0, "order": auto["order"]})
+                &serde_json::json!({"continued": 2, "stalled": 1, "answer": "265c8a947c3ed925b187d0e20663d495a57f7c5121d95f32e2a4f38459d81e71", "asked": false, "fresh": true, "attempts": 1, "waits": 0, "order": auto["order"], "blind_since": 0})
             );
         }
         // A new answer each time is progress: the fourth still continues and nobody is asked.
@@ -532,6 +560,11 @@ async fn auto_continue_queues_behind_a_busy_gate_instead_of_missing_every_check(
 #[tokio::test]
 async fn auto_continue_continues_a_turn_that_finished_between_two_checks() {
     run(Case::Missed).await;
+}
+
+#[tokio::test]
+async fn auto_continue_continues_once_after_a_long_run_without_a_snapshot() {
+    run(Case::Blind).await;
 }
 
 #[tokio::test]

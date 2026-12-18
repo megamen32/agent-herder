@@ -39,13 +39,26 @@ pub struct Ownership {
     activation: Option<PathBuf>,
 }
 
+/// Rust owns production by default. An explicit value other than `rust`
+/// (for example `ts`) opts out; without a configured autopilot state
+/// directory there is nothing to claim, so it stays off instead of failing.
+pub fn owner_enabled(flag: Option<&str>, state_dir_configured: bool) -> bool {
+    match flag {
+        Some(f) => f == "rust",
+        None => state_dir_configured,
+    }
+}
+
 impl Ownership {
     pub fn enabled(&self) -> bool {
         self.launcher.is_some()
     }
 
     pub fn claim(&mut self, profiles: &mut [OpenedOwner]) -> Result<()> {
-        let enabled = env::var("AGENT_HERDER_PRODUCTION_OWNER").as_deref() == Ok("rust");
+        let enabled = owner_enabled(
+            env::var("AGENT_HERDER_PRODUCTION_OWNER").ok().as_deref(),
+            env::var_os("AGENT_HERDER_AUTOPILOT_STATE_DIR").is_some(),
+        );
         if !enabled {
             return Ok(());
         }
@@ -314,5 +327,19 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod owner_default_tests {
+    use super::owner_enabled;
+
+    #[test]
+    fn rust_is_default_when_state_dir_is_configured() {
+        assert!(owner_enabled(None, true));
+        assert!(!owner_enabled(None, false));
+        assert!(owner_enabled(Some("rust"), false));
+        assert!(!owner_enabled(Some("ts"), true));
+        assert!(!owner_enabled(Some(""), true));
     }
 }

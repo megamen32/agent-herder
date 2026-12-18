@@ -30,13 +30,18 @@ pub(super) fn step(
     busy: u32,
 ) -> Result<Step> {
     let actionable = enabled && s.auto.fresh && s.pending.is_none();
-    match unobserved::decide(unobserved::skips(s.failures, busy), observed, actionable, s.auto.continued, turn.max) {
+    if s.auto.blind_since == 0 {
+        s.auto.blind_since = turn.now;
+    }
+    let blind = unobserved::blind_secs(s.auto.blind_since, turn.now);
+    match unobserved::decide(unobserved::skips(s.failures, busy), observed, actionable, blind, s.auto.continued, turn.max) {
         Decision::Wait => Ok(Step::Retry),
         Decision::Continue => {
             warn("snapshot_unobserved_continue");
             let key = continuation_key(turn, intent);
             // Debounce: the next blind continuation needs the full run of skips again.
             s.failures = 0;
+            s.auto.blind_since = 0;
             s.auto.continued = s.auto.continued.saturating_add(1);
             s.auto.attempts = 1;
             s.auto.waits = 0;
