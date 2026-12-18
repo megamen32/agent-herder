@@ -34,7 +34,7 @@ impl Sessions {
         if config.provider == Provider::ChatGpt
             && matches!(result, Ok(_) | Err(BrowserSubmitError::Unknown))
         {
-            self.finish_foreign(config, key, text, &result).await;
+            self.finish_foreign(config, key, &result).await;
         }
         self.foreign_copy = None;
         result
@@ -67,6 +67,7 @@ impl Sessions {
             }
         };
         let fresh = owned.as_mut().unwrap_or(&mut self.anchor);
+        fresh.set_model(self.model.as_deref());
         let target = fresh.target().to_owned();
         // Set only after the attempt is durably armed; a later read error must
         // never be mistaken for "nothing could have been sent".
@@ -112,6 +113,7 @@ impl Sessions {
                 armed.get(),
                 &submitted,
                 &mut self.foreign_copy,
+                &mut self.foreign_warning,
             )
             .await
         } else {
@@ -163,6 +165,7 @@ impl Sessions {
                 self.drafts
                     .bind(key, &remote, &message, fresh.target())
                     .map_err(|_| Unknown)?;
+                observed::record(config, &remote, BrowserActivity::Busy, observed::Kind::Sent);
                 self.release_writer().await;
                 if config.provider == Provider::ChatGpt && config.bezbrowser.is_none() {
                     // The sending tab keeps the sent text as the home draft in
@@ -179,10 +182,7 @@ impl Sessions {
                         Ok(None) if self.foreign_copy.is_none() => {
                             clear_home_draft(config, text, cleanup).await
                         }
-                        _ => {
-                            self.finish_foreign(config, key, text, &Ok(message.clone()))
-                                .await
-                        }
+                        _ => self.finish_foreign(config, key, &Ok(message.clone())).await,
                     }
                     // Reopen the chat in a fresh tab that loads the cleaned
                     // state, so Stop and the next send find it at once.

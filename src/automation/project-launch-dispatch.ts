@@ -741,8 +741,26 @@ export class ProjectLaunchAttemptLog {
   }
 
   /** Attempts recorded for one project operation, in attempt order. */
-  async attempts(project: string, operationId: string): Promise<ProjectLaunchAttempt[]> {
-    return this.serial(async () => (await this.read()).projects[project]?.[operationId] ?? []);
+  async attempts(project: string, operationId: string, strict = false): Promise<ProjectLaunchAttempt[]> {
+    return this.serial(async () => {
+      const projects = (await this.read(strict)).projects;
+      if (!strict) return projects[project]?.[operationId] ?? [];
+      if (!Object.hasOwn(projects, project)) return [];
+      const operations = projects[project];
+      if (!operations || typeof operations !== 'object' || Array.isArray(operations)) throw new Error('Invalid attempt log');
+      if (!Object.hasOwn(operations, operationId)) return [];
+      const rows = operations[operationId];
+      if (!Array.isArray(rows) || !rows.length || rows.some(row =>
+        !row || typeof row.harness !== 'string' || !row.harness || row.inputId !== attemptInputId(operationId, row.harness) ||
+        !['in_flight','accepted','human_hold','admission_unknown','unavailable','quota_exhausted','pre_admission_rejected'].includes(row.outcome) ||
+        typeof row.at !== 'string' || typeof row.reason !== 'string' ||
+        [row.atCompleted,row.sessionId,row.result?.delivery,row.result?.nativeInputMessageId].some(v => v !== undefined && typeof v !== 'string') ||
+        (row.created !== undefined && typeof row.created !== 'boolean') ||
+        (row.result !== undefined && (!row.result || row.result.harness !== row.harness || row.result.sessionId !== row.sessionId ||
+          (row.result.inputId !== undefined && row.result.inputId !== row.inputId)))
+      )) throw new Error('Invalid attempt log');
+      return rows;
+    });
   }
 
   /**
@@ -783,10 +801,13 @@ export class ProjectLaunchAttemptLog {
     }));
   }
 
-  private async read(): Promise<AttemptFile> {
+  private async read(strict = false): Promise<AttemptFile> {
     try {
       const parsed = JSON.parse(await readFile(this.path, "utf8")) as AttemptFile;
-      if (parsed.version !== 1 || !parsed.projects || typeof parsed.projects !== "object") return { version: 1, projects: {} };
+      if (parsed.version !== 1 || !parsed.projects || typeof parsed.projects !== "object" || Array.isArray(parsed.projects)) {
+        if (strict) throw new Error('Invalid attempt log');
+        return { version: 1, projects: {} };
+      }
       return parsed;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, projects: {} };

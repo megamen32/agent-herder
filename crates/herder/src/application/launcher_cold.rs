@@ -2,6 +2,7 @@
 //! evidence and the latest locked receipt for this exact input after each await.
 use super::launcher_identity::{Admission, continuation_input, reboot_input};
 use super::launcher_turn::Marker;
+use crate::domain::harness_caps::HarnessCaps;
 
 #[cfg(test)]
 mod tests;
@@ -35,7 +36,7 @@ pub struct Listing<'a> {
 }
 
 /// Apply in descending activity order. Count even failed native reads.
-pub fn candidate(scan: Scan, row: Listing<'_>, reads: usize, now: i64) -> bool {
+pub fn candidate(caps: &HarnessCaps, scan: Scan, row: Listing<'_>, reads: usize, now: i64) -> bool {
     let s = row.source;
     if !row.allowed
         || s.session.trim().is_empty()
@@ -48,17 +49,20 @@ pub fn candidate(scan: Scan, row: Listing<'_>, reads: usize, now: i64) -> bool {
         .unchanged_since
         .is_some_and(|t| now.saturating_sub(t) < FRESH);
     match scan {
-        Scan::Zcode => s.provider == "zcode" && row.status != "running",
+        Scan::Zcode => caps.cold_transport_recovery && row.status != "running",
         Scan::OpenCode => {
-            s.provider == "opencode"
+            caps.cold_error_recovery
                 && row.status == "error"
                 && reads < 16
                 && !cached
                 && (now.saturating_sub(DAY)..=now).contains(&row.activity)
         }
         Scan::Interrupted | Scan::Capacity => {
-            s.provider == "codex"
-                && reads < 32
+            (if scan == Scan::Interrupted {
+                caps.cold_interrupted_recovery
+            } else {
+                caps.cold_capacity_recovery
+            }) && reads < 32
                 && (now.saturating_sub(2 * DAY)..=now).contains(&row.activity)
                 && if scan == Scan::Interrupted {
                     row.status != "running"
@@ -127,13 +131,14 @@ pub struct Native<'a> {
 
 /// `now` is sampled *after* reading the latest turn, including slow reads.
 pub fn discover<'a>(
+    caps: &HarnessCaps,
     scan: Scan,
     listed: Listing<'a>,
     n: Native<'a>,
     now: i64,
 ) -> Option<Boundary<'a>> {
     let b = n.boundary;
-    if !candidate(scan, listed, 0, now)
+    if !candidate(caps, scan, listed, 0, now)
         || !n.eligible
         || listed.source != b.source
         || b.turn.trim().is_empty()
@@ -179,7 +184,7 @@ pub fn discover<'a>(
         ) => {
             failed
                 && (message || b.input == Input::TurnOnly)
-                && provider == "codex"
+                && provider == b.source.provider
                 && classification == "model_capacity"
                 && code == "serverOverloaded"
                 && !model.trim().is_empty()
@@ -275,7 +280,7 @@ pub enum Step<'a> {
 
 /// Return one operation. Persist UNKNOWN before dispatch; only a proven
 /// non-submission permits the busy-writer fallback. Never retry a lost reply.
-pub fn next<'a>(a: &Attempt<'a>) -> Step<'a> {
+pub fn next<'a>(caps: &HarnessCaps, a: &Attempt<'a>) -> Step<'a> {
     if let Some(receipt) = a.receipt {
         match receipt {
             Admission::Unknown => return Step::Reconcile,
@@ -312,7 +317,7 @@ pub fn next<'a>(a: &Attempt<'a>) -> Step<'a> {
         return Step::Hold;
     }
     if a.receipt == Some(Admission::NotSubmitted) {
-        if !a.busy_writer || b.source.provider != "codex" {
+        if !a.busy_writer || !caps.cold_busy_queue {
             return Step::Hold;
         }
         return match a.queued_continuation {
@@ -322,7 +327,7 @@ pub fn next<'a>(a: &Attempt<'a>) -> Step<'a> {
         };
     }
     if let Some((m, generation)) = a.reboot
-        && (b.source.provider != "codex"
+        && (!caps.cold_interrupted_recovery
             || m.generation != generation
             || m.turn != b.turn
             || b.input != Input::Message(&m.message)
@@ -338,8 +343,8 @@ pub fn next<'a>(a: &Attempt<'a>) -> Step<'a> {
         Resume::Archived if a.can_restore => Step::Unarchive,
         Resume::Restored => Step::ResumeRestored,
         Resume::Ready => Step::Send {
-            input_id: match (b.source.provider, b.input) {
-                ("codex", Input::Continuation { root, activity }) => {
+            input_id: match (caps.cold_interrupted_recovery, b.input) {
+                (true, Input::Continuation { root, activity }) => {
                     Some(continuation_input(b.source.session, b.turn, root, activity))
                 }
                 _ => a.reboot.map(|(m, _)| m.input.clone()),

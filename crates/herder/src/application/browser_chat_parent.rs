@@ -326,7 +326,7 @@ fn pick_ambiguous(candidates: &[u64]) -> Option<u64> {
     candidates.iter().copied().min()
 }
 
-fn existing_lease_id<'a>(tabs: &'a Value, tab_id: u64, owner: &str) -> Option<&'a str> {
+pub(crate) fn existing_lease_id<'a>(tabs: &'a Value, tab_id: u64, owner: &str) -> Option<&'a str> {
     tabs["leases"].as_array()?.iter().find(|lease| {
         lease["tabId"].as_u64() == Some(tab_id) && lease["owner"].as_str() == Some(owner)
     })?["leaseId"]

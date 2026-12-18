@@ -222,7 +222,7 @@ async fn web_interrupt_posts_once_to_the_selected_session() {
         assert_eq!(&body, b"{}");
         stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").unwrap();
     });
-    let profile = Profile::new("claude", &["init", "cancelTurn"]).unwrap();
+    let profile = Profile::new("claude", &["init", "cancelTurn"]).unwrap().with_local_manifest().with_launcher_caps(&["quotaFallback"]);
     let input = br#"{"jsonrpc":"2.0","id":1,"method":"cancelTurn","params":{"id":"session_ABC"}}"#;
     let (_, Ok(Action::Invoke(call))) = profile.dispatch(Phase::Ready, input) else { panic!() };
     let client = Client::builder().no_proxy().build().unwrap();

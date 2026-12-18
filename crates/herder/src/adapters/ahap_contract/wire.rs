@@ -50,7 +50,9 @@ dto!(Capabilities { #[serde(deserialize_with="method_names")]
     methods:Vec<String>, #[serde(flatten)] extra:Object;
     delivery_modes:Vec<DeliveryMode>, control_capabilities:ControlCapabilities,
     native_protocol:String, native_start_admission:String, native_automatic_continuation:String,
-    browser_features:BrowserFeatures, stop_hook:StopHook, single_turn:bool });
+    browser_features:BrowserFeatures, stop_hook:StopHook, single_turn:bool,
+    quota_wait:bool, quota_fallback:bool, quota_operator:bool, quota_retry429:bool,
+    quota_continuation_prefix:String });
 dto!(StopHook { ingress_id:String; });
 dto!(ControlCapabilities { #[serde(flatten)] extra:Object; stable_input_id_required:bool,
     image_input:bool,file_input:bool,steer:bool,cancel_turn:bool,detach:bool,resume:bool,

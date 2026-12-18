@@ -23,7 +23,9 @@ sys.path.insert(0, str(ROOT / "deploy/fleet"))
 import fcntl
 import main_guard
 import http_process_pair as pair
+import browser_runner_rollout as runners
 CHECK = runpy.run_path(str(Path(__file__).with_name("check-rust-http.py")))
+release_state, require_unchanged = CHECK["release_state"], CHECK["require_unchanged"]
 
 DEFAULT_PUBLIC_ORIGIN = "https://agent.bezrabotnyi.com"
 DEFAULT_OWNER_PROFILES = [
@@ -185,70 +187,41 @@ def verify_process_selection(manifest: dict, release: Path, generation: tuple[in
     return CHECK["check_process_runtime"](manifest, release)
 
 
-def unit_may_be_stopped(status: dict[str, str], cgroup_v2: bool) -> bool:
-    """Decide from observed fields; stopping and post-stop proof stay in the adapter."""
-    return (
-        cgroup_v2
-        and status.get("LoadState") == "loaded"
-        and status.get("TriggeredBy") == ""
-        and (
-            bool(status.get("ControlGroup", ""))
-            or (status.get("ActiveState"), status.get("MainPID"))
-            in {("inactive", "0"), ("failed", "0")}
-        )
-    )
+unit_status = CHECK["unit_status"]
+unit_may_be_stopped = CHECK["unit_may_be_stopped"]
+unit_is_stopped = CHECK["unit_is_stopped"]
+StopDecision = CHECK["StopDecision"]
+request_stop_decision = CHECK["request_stop_decision"]
 
 
-def unit_status(unit: str) -> dict[str, str]:
-    result = subprocess.run(
-        ["systemctl", "--user", "show", unit, "-p", "LoadState", "-p", "ActiveState",
-         "-p", "MainPID", "-p", "ControlGroup", "-p", "TriggeredBy", "-p", "InvocationID"],
-        capture_output=True, text=True, check=True, timeout=10,
-    )
-    return dict(line.split("=", 1) for line in result.stdout.splitlines())
-
-
-def unit_is_stopped(status: dict[str, str], cgroup_v2: bool) -> bool:
-    return (unit_may_be_stopped(status, cgroup_v2)
-            and (status.get("ActiveState"), status.get("MainPID")) == ("inactive", "0"))
-
-
-def confirm_unit_stopped(unit: str, previous_group: str, cgroup_root: Path = Path("/sys/fs/cgroup")) -> None:
+def confirm_unit_stopped(unit: str, previous_group: str, cgroup_root: Path = Path("/sys/fs/cgroup"), *,
+                         ports: tuple[int, ...] = ()) -> None:
     after = unit_status(unit)
-    if not unit_is_stopped(after, (cgroup_root / "cgroup.controllers").is_file()):
-        raise ValueError("unit_not_stoppable")
-    for name in {previous_group, after.get("ControlGroup", "")} - {""}:
-        path = cgroup_root / name.lstrip("/") / "cgroup.events"
-        try:
-            events = path.read_text().splitlines()
-        except FileNotFoundError:
-            # A removed cgroup cannot contain descendants.
-            if path.parent.exists():
-                raise ValueError("unit_not_stoppable")
-        else:
-            if "populated 0" not in events:
-                raise ValueError("unit_not_stoppable")
+    groups = {previous_group, after.get("ControlGroup", "")} - {""}
+    if not unit_is_stopped(after, (cgroup_root / "cgroup.controllers").is_file(), bool(groups and ports)):
+        raise ValueError(f"unit_not_stoppable: {after}")
+    CHECK["confirm_quiescence"](groups, cgroup_root, ports)
 
 
 def quiesce_unit(unit: str, cgroup_root: Path = Path("/sys/fs/cgroup"), *,
+                 ports: tuple[int, ...] = (),
                  on_stop: Callable[[str], None] | None = None) -> None:
     before = unit_status(unit)
     group = before.get("ControlGroup", "")
     if not unit_may_be_stopped(before, (cgroup_root / "cgroup.controllers").is_file()):
-        raise ValueError("unit_not_stoppable")
+        raise ValueError(f"unit_not_stoppable: {before}")
     if on_stop is not None:
         on_stop(group)
     subprocess.run(["systemctl", "--user", "stop", unit], check=True)
-    confirm_unit_stopped(unit, group, cgroup_root)
+    confirm_unit_stopped(unit, group, cgroup_root, ports=ports)
+
 
 def rollback_quiescence_action(quiesced: bool, stop_attempted: bool, candidate_started: bool) -> str:
     if candidate_started:
         return "stop_candidate"
     if quiesced:
         return "restore"
-    if stop_attempted:
-        return "confirm_previous_stop"
-    return "unchanged"
+    return "confirm_previous_stop" if stop_attempted else "unchanged"
 
 
 def canonical_origin(value: str) -> str:
@@ -351,17 +324,7 @@ def restoration_snapshot(catalog: Path, unit: str, previous: str, sha: str,
     return config, command, port, origin
 
 
-def validate_same_revision(args: argparse.Namespace) -> None:
-    hashes = (args.expected_config_sha256, args.expected_dropin_sha256,
-              args.expected_link_sha256, args.expected_binary_sha256)
-    if (args.rollback or args.sha != args.previous_sha
-            or not re.fullmatch(r"[a-f0-9]{40}", args.sha)
-            or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", args.operation_id or "")
-            or not all(re.fullmatch(r"[a-f0-9]{64}", h or "") for h in hashes)
-            or not re.fullmatch(r"[a-fA-F0-9]{32}", args.expected_invocation or "")):
-        raise ValueError("same_revision_guard_invalid")
-    if os.environ.get(main_guard.EMERGENCY_ENV):
-        raise ValueError("same_revision_emergency_forbidden")
+validate_same_revision = CHECK["validate_same_revision"]
 
 
 def bytes_digest(value: bytes) -> str:
@@ -530,7 +493,8 @@ def same_revision(args: argparse.Namespace) -> dict[str, object]:
 def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
     catalog = args.fleet_dir.expanduser().resolve(strict=True)
     state = paths(catalog, args.unit)
-    old_config = state["config"].read_bytes()
+    previous = release_state(state)
+    old_config, old_dropin, old_link = previous
     current = json.loads(old_config)
     if (not re.fullmatch(r"[a-f0-9]{40}", args.previous_sha)
             or current.get("sourceSha") != args.previous_sha):
@@ -540,15 +504,22 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
     release, manifest = candidate(catalog, args.sha)
     binary = release / "herder-http"
     runtime = pair.manifest_pair(manifest, str(release))
-    old_dropin = state["dropin"].read_bytes() if state["dropin"].exists() else None
-    old_link = os.readlink(state["current"]) if state["current"].is_symlink() else None
-    if old_link is None and state["current"].exists():
-        raise ValueError("rust_current_link_invalid")
     old_runtime, old_release = None, None
     if current.get("runtime") == "rust-http":
         old_release, old_manifest = candidate(catalog, args.previous_sha)
         old_runtime = pair.manifest_pair(old_manifest, str(old_release))
     paired_transition = runtime is not None or old_runtime is not None
+    backup = catalog / "rollback" / f"{args.previous_sha}-before-{args.sha[:8]}"
+    expected_runners = None
+    if getattr(args, 'chatgpt_runner', None):
+        if paired_transition or args.rollback or not old_release or not old_dropin:
+            raise ValueError('runner switch requires an unpaired HTTP promotion; paired profiles need rebuilt pins')
+        old_binary = old_release / 'herder-http'
+        generation = active_generation(args.unit, old_binary)
+        if not generation:
+            raise ValueError('previous HTTP generation unavailable')
+        args.owner_profiles, expected_runners = runners.prepare(
+            args, pair.parse_launch(old_dropin, str(old_binary)), backup, generation[0], digest, write_atomic)
     error = enrollment_transition_error(old_runtime, runtime, restoring=args.rollback)
     if error:
         raise ValueError(error)
@@ -575,8 +546,10 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         auth_config = args.auth_config
         if auth_config is not None and not auth_config.is_absolute():
             raise ValueError("rust_auth_config_invalid")
+        active = pair.parse_launch(old_dropin, current['binary'])['profiles'] if old_release and old_dropin else None
+        profiles = runners.select_profiles(args.owner_profiles, active, paired_transition, DEFAULT_OWNER_PROFILES)
         command = render_service_command(
-            binary, port, args.owner_profiles or DEFAULT_OWNER_PROFILES, args.web_root, public_origin,
+            binary, port, profiles, args.web_root, public_origin,
             auth_config, runtime,
         )
         launch_endpoint(command, binary, runtime)
@@ -589,21 +562,17 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
             "binarySha256": manifest["binary_sha256"], "unit": args.unit, "port": port,
         }, sort_keys=True) + "\n").encode()
     state["dropin"].parent.mkdir(parents=True, exist_ok=True)
-    backup = catalog / "rollback" / f"{args.previous_sha}-before-{args.sha[:8]}"
-    backup.mkdir(parents=True, exist_ok=True, mode=0o700)
-    for name, value in {
-        "node-config.json": old_config, "zzzz-rust-runtime.conf": old_dropin,
-        "current-target": (old_link + "\n").encode() if old_link is not None else None,
-    }.items():
-        path = backup / name
-        if path.exists():
-            if value is None or path.read_bytes() != value:
-                raise ValueError("rollback_backup_conflict")
-        elif value is not None:
-            write_atomic(path, value)
+    CHECK["backup_release"](backup, previous, write_atomic)
     # One last CAS check before the unit is touched.
-    if state["config"].read_bytes() != old_config:
-        raise ValueError("current_release_changed")
+    old_port = (current.get("port", port) if current.get("runtime") == "rust-http"
+                else current.get("webPort", 18789))
+    if old_dropin and current.get("runtime") == "rust-http":
+        if not isinstance(current.get("binary"), str):
+            raise ValueError("rust_launch_snapshot_invalid")
+        old_port, _ = launch_endpoint(old_dropin, Path(current["binary"]), old_runtime)
+    if not pair.port_ready(old_port, True) or not pair.port_ready(port, True):
+        raise ValueError("unit_port_invalid")
+    require_unchanged(state, previous)
     candidate_started = False
     stop_attempted = False
     quiesced = False
@@ -612,7 +581,15 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         nonlocal stop_attempted, previous_group
         stop_attempted, previous_group = True, group
     try:
-        quiesce_unit(args.unit, on_stop=record_stop)
+        try:
+            quiesce_unit(args.unit, on_stop=record_stop, ports=(port,))
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            if stop_attempted:
+                raise
+            request_stop_decision(args.unit, port, error, "продолжить выкат после остановки")
+            require_unchanged(state, previous)
+            quiesce_unit(args.unit, on_stop=record_stop, ports=(port,))
+        require_unchanged(state, previous)
         quiesced = True
         write_atomic(state["dropin"], command, 0o600)
         write_atomic(state["config"], config)
@@ -639,29 +616,43 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
                           "binary_sha256": manifest["binary_sha256"], "backup": str(backup)}
                 if runtime is not None:
                     result["process_runtime"] = runtime
+                if expected_runners:
+                    result['runners'] = runners.verify(runners.children(generation[0], digest), expected_runners)
+                    pair.require(active_generation(args.unit, binary) == generation, 'HTTP changed during runner check')
                 (catalog / "ci-receipts").mkdir(exist_ok=True)
                 write_atomic(catalog / "ci-receipts" / f"{args.sha}.rust.json",
                              (json.dumps(result, indent=2, sort_keys=True) + "\n").encode())
                 return result
             time.sleep(.5)
         raise ValueError("rust_runtime_readback_timeout")
-    except Exception:
+    except StopDecision:
+        raise
+    except Exception as failure:
         recovery = rollback_quiescence_action(quiesced, stop_attempted, candidate_started)
         if recovery == "unchanged":
             raise
-        if json.loads(state["config"].read_text()).get("sourceSha") not in (args.previous_sha, args.sha):
-            raise RuntimeError("release_cleanup_revision_changed")
-        observed_dropin = state["dropin"].read_bytes() if state["dropin"].exists() else None
-        observed_link = os.readlink(state["current"]) if state["current"].is_symlink() else None
-        if (state["config"].read_bytes() not in (old_config, config)
-                or observed_dropin not in (old_dropin, command)
-                or observed_link not in (old_link, str(release))
-                or (observed_link is None and state["current"].exists())):
+        observed = release_state(state)
+        if not pair.recoverable(recovery, observed, previous, (config, command, str(release))):
             raise RuntimeError("rust_rollback_state_changed")
-        if recovery == "stop_candidate":
-            quiesce_unit(args.unit)
-        elif recovery == "confirm_previous_stop":
-            confirm_unit_stopped(args.unit, previous_group)
+        def approve_restore(error):
+            request_stop_decision(args.unit, old_port, error, "восстановить предыдущий релиз")
+            require_unchanged(state, observed)
+
+        if not quiesced:
+            approve_restore(failure)
+        try:
+            if recovery == "stop_candidate":
+                stop_attempted = False
+                quiesce_unit(args.unit, ports=(old_port,), on_stop=record_stop)
+            else:
+                confirm_unit_stopped(args.unit, previous_group, ports=(old_port,))
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            approve_restore(error)
+            if recovery == "stop_candidate" and not stop_attempted:
+                quiesce_unit(args.unit, ports=(old_port,), on_stop=record_stop)
+            else:
+                confirm_unit_stopped(args.unit, previous_group, ports=(old_port,))
+        require_unchanged(state, observed)
         if old_dropin is None:
             state["dropin"].unlink(missing_ok=True)
         else:
@@ -701,7 +692,7 @@ def main() -> int:
     parser.add_argument("--expected-binary-sha256")
     parser.add_argument("--expected-invocation")
     parser.add_argument("--apply", action="store_true")
-    args = parser.parse_args()
+    args = runners.runner_options(parser)
     if args.restart_cmd is None:
         args.restart_cmd = f"systemctl --user restart {args.unit}"
     if shlex.split(args.restart_cmd) != ["systemctl", "--user", "restart", args.unit]:
@@ -743,6 +734,9 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
+    except StopDecision as decision:
+        print(json.dumps({"state": decision.args[1], "reason": decision.args[0]}))
+        raise SystemExit(3 if decision.args[1] == "input_required" else 4)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(json.dumps({"state": "failed", "error": str(error)}))
         raise SystemExit(1)

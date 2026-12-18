@@ -397,7 +397,7 @@ impl MultiOwner {
             let host = args.get("hostId").and_then(Value::as_str);
             let mut selected = None;
             for binding in self.bindings.iter() {
-                if queue && binding.harness != "zcode" {
+                if queue && !super::owner_enroll::profiles::profile(&binding.harness).native_queue {
                     continue;
                 }
                 if host.is_some_and(|h| {
@@ -715,7 +715,6 @@ impl MultiOwner {
         if herder::mcp::catalog::COORDINATION_TOOLS.contains(&route_name) {
             return self.primary().server.call_tool(request, ctx).await;
         }
-        // Only these read operations may fan out. Mutations never probe adapters.
         let action = route_action.as_deref().unwrap_or("");
         if route_name == "session" && action == "context" {
             // A shared account can invoke this core from several conversations.
@@ -797,33 +796,32 @@ impl MultiOwner {
             .bindings
             .iter()
             .filter(|binding| {
+                let caps = super::owner_enroll::profiles::profile(&binding.harness);
                 node.is_none_or(|node| node == binding.instance.node.0)
-                    && (!indexed
-                        || matches!(binding.harness.as_str(), "codex" | "zcode" | "opencode"))
+                    && (!indexed || caps.indexed_search)
             })
             .map(|binding| {
                 let call = binding.server.call_tool(source_request.clone(), ctx.clone());
                 async move { (binding, call.await) }
             });
         let mut failed_sources = Vec::new();
-        for (binding, result) in futures_util::future::join_all(reads).await {
-            let CallToolResponse::Complete(result) = result? else {
-                return Err(unavailable());
+        'owners: for (binding, result) in futures_util::future::join_all(reads).await {
+            let result = match result {
+                Ok(CallToolResponse::Complete(result)) => result,
+                _ if field == "sessions" => {
+                    complete = false;
+                    if let Some(source) = owner_fleet::unavailable_source(binding, Some(&json!({"code":"source_unavailable"}))) {
+                        failed_sources.push(source);
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+                _ => return Err(unavailable()),
             };
             if result.is_error == Some(true) {
-                let code = result
-                    .structured_content
-                    .as_ref()
-                    .and_then(|error| error.get("code"))
-                    .and_then(Value::as_str);
-                // One unreachable or busy instance must not discard the other
-                // instances' verified data. Its failure stays visible.
-                if owner_fleet::optional_read_error(code) {
+                if let Some(source) = owner_fleet::unavailable_source(binding, result.structured_content.as_ref()) {
                     complete = false;
-                    failed_sources.push(owner_fleet::unavailable_source(
-                        binding,
-                        code.unwrap_or("source_unavailable"),
-                    ));
+                    failed_sources.push(source);
                     continue;
                 }
                 return Ok(result.into());
@@ -848,6 +846,11 @@ impl MultiOwner {
                         return Err(unavailable());
                     };
                     if result.is_error == Some(true) {
+                        if let Some(source) = owner_fleet::unavailable_source(binding, result.structured_content.as_ref()) {
+                            complete = false;
+                            failed_sources.push(source);
+                            continue 'owners;
+                        }
                         return Ok(result.into());
                     }
                     let Some(next) = result.structured_content else {
@@ -864,6 +867,7 @@ impl MultiOwner {
                     data["complete"] = next["complete"].clone();
                 }
             }
+            super::registry_cleanup::maintain(binding, &mut data, &ctx, field, &args).await;
             let Some(items) = data.get(field).and_then(Value::as_array) else {
                 return Err(unavailable());
             };
@@ -881,17 +885,13 @@ impl MultiOwner {
                 };
             total_hits += data.get("total_hits").and_then(Value::as_u64).unwrap_or(0);
             has_more |= data.get("has_more") == Some(&Value::Bool(true));
-            // The rows already sit in the merged `field` array; repeating them
-            // per source doubled every fan-out answer.
             if let Some(object) = data.as_object_mut() {
                 object.remove(field);
                 object.insert(format!("{field}_count"), json!(item_count));
             }
             sources.push(json!({"instance_ref":binding.instance.instance_id,"result":data}));
         }
-        // Every source failed: report the concrete reason instead of an empty
-        // result that would look like an empty fleet.
-        if sources.is_empty() && !failed_sources.is_empty() {
+        if field != "sessions" && sources.is_empty() && !failed_sources.is_empty() {
             return Ok(CallToolResult::structured_error(json!({
                 "code":"fleet_read_unavailable","effect":"none","sources":failed_sources,
                 "message":"No configured instance returned a verified read result.",
@@ -899,35 +899,21 @@ impl MultiOwner {
             .into());
         }
         sources.extend(failed_sources);
+        super::chat_registry::project(&self.bindings, field, &args, &mut rows, &mut sources);
         if paged_search {
             let mut scope = args.clone();
             let cursor = scope.remove("cursor");
-            let snapshot = URL_SAFE_NO_PAD.encode(Sha256::digest(
-                json!([&self.primary().policy.principal.0, scope, &rows, &sources])
-                    .to_string()
-                    .as_bytes(),
-            ));
+            let snapshot = URL_SAFE_NO_PAD.encode(Sha256::digest(json!([&self.primary().policy.principal.0, scope, &rows, owner_fleet::snapshot_sources(&sources)]).to_string().as_bytes()));
             let offset = if let Some(cursor) = cursor.filter(|v| !v.is_null()) {
-                let Some(cursor) = cursor.as_str().filter(|s| s.len() <= 4096) else {
+                let Some(offset) = owner_fleet::offset(&cursor, &snapshot, rows.len()) else {
                     return Ok(denied("invalid_cursor"));
                 };
-                let Ok(bytes) = URL_SAFE_NO_PAD.decode(cursor) else {
-                    return Ok(denied("invalid_cursor"));
-                };
-                let Ok((saved, offset)) = serde_json::from_slice::<(String, usize)>(&bytes) else {
-                    return Ok(denied("invalid_cursor"));
-                };
-                if saved != snapshot || offset == 0 || offset >= rows.len() || offset % 50 != 0 {
-                    return Ok(denied("invalid_cursor"));
-                }
                 offset
             } else {
                 0
             };
-            let total = rows.len();
-            let end = offset.saturating_add(50).min(total);
-            let next =
-                (end < total).then(|| URL_SAFE_NO_PAD.encode(json!([snapshot, end]).to_string()));
+            let (total, end) = (rows.len(), offset.saturating_add(50).min(rows.len()));
+            let next = (end < total).then(|| URL_SAFE_NO_PAD.encode(json!([snapshot, end]).to_string()));
             let mut result = json!({"total_hits":total,
                 "coverage":if complete {"complete"} else {"partial"},"complete":complete && next.is_none(),
                 "has_more":next.is_some(),"next_cursor":next,"scope":"configured_owner_instances","sources":sources});
@@ -1035,8 +1021,10 @@ impl ServerHandler for MultiOwner {
         if route_name == "sessions"
             && let Some(mut args) = request.arguments.clone()
             && route_action.as_deref() == Some("list")
-            && (args.contains_key("limit") || args.contains_key("status"))
+            && (args.contains_key("limit") || args.contains_key("status") || args.get("parent").is_some_and(Value::is_string))
         {
+            // A parent asking for its children, on any route, also hears what each one is doing now.
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
             let shape = ListShape {
                 limit: args
                     .remove("limit")
@@ -1045,6 +1033,7 @@ impl ServerHandler for MultiOwner {
                 status: args
                     .remove("status")
                     .and_then(|v| v.as_str().map(str::to_owned)),
+                children_now: args.get("parent").is_some_and(Value::is_string).then_some(now),
             };
             let mut inner = request;
             inner.arguments = Some(args);
@@ -1121,6 +1110,7 @@ async fn build_bindings(
     let message_prefix = profiles
         .iter()
         .find_map(|profile| profile.owner.callback_message_prefix.clone());
+    let list_config: std::collections::HashMap<_, _> = profiles.iter().filter_map(|p| p.owner.session_list_node_slots.clone().map(|v| (canonical_host_id(&p.owner.node).to_owned(), v))).collect();
     // Independent owner handshakes share wall-clock startup time. Keep the
     // MCP runtime free to drive async native owners while AHAP waits on pipes.
     let runtime = tokio::runtime::Handle::current();
@@ -1165,8 +1155,7 @@ async fn build_bindings(
     // Join every startup before propagating a static configuration failure.
     let results = futures_util::future::join_all(pending).await;
     let mut bindings = Vec::with_capacity(results.len());
-    let mut nodes = std::collections::HashMap::new();
-    let mut node_lists = std::collections::HashMap::new();
+    let (mut nodes, mut node_lists) = (std::collections::HashMap::new(), std::collections::HashMap::new());
     for result in results {
         let mut binding = result??;
         let slots = nodes
@@ -1175,7 +1164,7 @@ async fn build_bindings(
         binding.server.set_node_slots(slots.clone());
         let list_slots = node_lists
             .entry(canonical_host_id(&binding.instance.node.0).to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(4)));
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(herder::application::scoped_stop::mcp_task_server::node_list_slots::configured_node_list_slots(list_config.get(canonical_host_id(&binding.instance.node.0))))));
         binding.server.set_node_list_slots(list_slots.clone());
         bindings.push(binding);
     }
@@ -1237,7 +1226,7 @@ pub(super) async fn serve_bindings(
 fn serves_listing(tool: &str, workflow_engine: bool, harness: &str) -> bool {
     match tool {
         "workflow" | "workflow_block" => workflow_engine,
-        "job_list" => workflow_engine || harness == "zcode",
+        "job_list" => workflow_engine || super::owner_enroll::profiles::profile(harness).jobs,
         _ => false,
     }
 }
@@ -1330,6 +1319,7 @@ mod tests {
 struct ListShape {
     limit: Option<usize>,
     status: Option<String>,
+    children_now: Option<u64>,
 }
 
 impl ListShape {
@@ -1355,7 +1345,9 @@ impl ListShape {
             rows.truncate(limit);
         }
         let shown = rows.len();
+        let children = self.children_now.map(|now| herder::application::session_children::annotate(rows, now, herder::application::session_children::STALLED_AFTER_MS));
         value["matched"] = json!(matched);
+        if let Some(children) = children { value["children"] = children; }
         if shown < matched {
             value["omitted"] = json!(matched - shown);
         }
@@ -1386,15 +1378,13 @@ mod list_shape_tests {
             {"id":"c","status":"idle","lastActivity":3000},
             {"id":"d","status":"idle"},
         ]});
-        let shape = ListShape {
-            limit: Some(2),
-            status: Some("idle".into()),
-        };
+        let shape = ListShape { limit: Some(2), status: Some("idle".into()), children_now: Some(4000) };
         let CallToolResponse::Complete(out) = shape.apply(CallToolResult::structured(rows).into())
         else {
             panic!("complete expected");
         };
         let value = out.structured_content.unwrap();
+        assert_eq!(value["children"]["text"], "2 children: done 2", "{value}");
         let ids: Vec<_> = value["sessions"]
             .as_array()
             .unwrap()

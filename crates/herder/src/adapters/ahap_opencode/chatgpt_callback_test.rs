@@ -1,6 +1,6 @@
 #[test]
 fn only_explicit_chatgpt_capacity_refusal_proves_non_submission() {
-    assert!(matches!(transport_failure(AhapError::ChatGptTabLimit),
+    assert!(matches!(transport_failure(AhapError::ChatGptTabLimit(crate::adapters::ahap::tab_limit::REASON.into())),
         SubmitError::DefinitelyNotSent {reason} if reason.contains("tab limit")));
     for error in [AhapError::Remote, AhapError::OutcomeUnknown] {
         assert!(matches!(transport_failure(error), SubmitError::OutcomeUnknown {..}));

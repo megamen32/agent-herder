@@ -38,6 +38,8 @@ fn profile(methods: &[&str]) -> Profile<'static> {
     Profile::new("codex", methods)
         .expect("known AHAP methods")
         .with_stop_hook("codex-stop-hook-v1")
+        .with_local_manifest().with_launcher_caps(&["stopFence", "stopCheckIdle", "observeHeld", "adoptRunning", "retryBusyWriter", "semanticRecovery", "inventory", "nativeInventory", "reconcileInventory", "settleCompleted", "quickSnapshotOrNative", "fullList", "quickSkipModels", "nativeParent", "coldCapacityRecovery", "coldInterruptedRecovery", "coldBusyQueue"])
+        .with_quota_retry_429()
 }
 
 impl super::control::CodexControl {

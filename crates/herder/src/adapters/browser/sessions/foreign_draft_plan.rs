@@ -12,11 +12,12 @@ pub(super) fn restoration_allowed(result: &Result<String, BrowserSubmitError>) -
 pub(super) enum ForeignDraftPlan {
     Save(String),
     Ask(Question, Option<String>),
-    ProceedWithWarning(String),
+    RefuseSaveFailed,
     Empty,
 }
 
 pub(super) fn foreign_draft_plan(value: &Value, durable: Option<bool>) -> ForeignDraftPlan {
+    use crate::application::human_request::escalation::{Decision, Risk, policy};
     let text = value["text"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -24,12 +25,19 @@ pub(super) fn foreign_draft_plan(value: &Value, durable: Option<bool>) -> Foreig
     if value["status"] == "empty" {
         return ForeignDraftPlan::Empty;
     }
-    if value["reason"] == "attachments" || value["status"] == "attachments" {
-        return ForeignDraftPlan::Ask(Question::Attachments, text);
-    }
-    match (value["status"].as_str(), text, durable) {
-        (Some("save"), Some(text), Some(false)) => ForeignDraftPlan::ProceedWithWarning(text),
-        (Some("save"), Some(text), _) => ForeignDraftPlan::Save(text),
+    let attachments = value["reason"] == "attachments" || value["status"] == "attachments";
+    let risk = if !attachments && value["status"] == "save" && text.is_some() {
+        Risk::Routine
+    } else {
+        Risk::DataLoss
+    };
+    match (policy(risk), text, durable) {
+        // Once a captured text cannot be durably saved, clearing it would
+        // risk irreversible loss. An earlier attachment consent is not
+        // consent to lose the captured text as well.
+        (_, Some(_), Some(false)) => ForeignDraftPlan::RefuseSaveFailed,
+        (Decision::WarnAndContinue, Some(text), _) => ForeignDraftPlan::Save(text),
+        (_, text, _) if attachments => ForeignDraftPlan::Ask(Question::Attachments, text),
         (_, text, _) => ForeignDraftPlan::Ask(Question::Unreadable, text),
     }
 }
@@ -75,7 +83,17 @@ fn restoration_policy_table() {
         (
             json!({"status":"save","text":"ёж"}),
             Some(false),
-            ProceedWithWarning("ёж".into()),
+            RefuseSaveFailed,
+        ),
+        (
+            json!({"status":"ask","reason":"attachments","text":"ёж"}),
+            Some(false),
+            RefuseSaveFailed,
+        ),
+        (
+            json!({"status":"save","text":"ёж"}),
+            Some(true),
+            Save("ёж".into()),
         ),
         (json!({"status":"empty"}), None, Empty),
         (
@@ -96,6 +114,25 @@ fn restoration_policy_table() {
         (Value::Null, None, Ask(Question::Unreadable, None)),
     ] {
         assert_eq!(foreign_draft_plan(&value, durable), expected);
+    }
+}
+
+pub(in crate::adapters::browser) fn receipt_input_matches(
+    attempt_input: Option<&str>,
+    requested: &str,
+) -> bool {
+    attempt_input == Some(requested) && !requested.is_empty()
+}
+
+#[test]
+fn receipt_input_matches_table() {
+    for (attempt, input, expected) in [
+        (Some("input"), "input", true),
+        (Some("other"), "input", false),
+        (None, "input", false),
+        (Some(""), "", false),
+    ] {
+        assert_eq!(receipt_input_matches(attempt, input), expected);
     }
 }
 

@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import select
+import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -547,7 +549,32 @@ def qdrant_real():
         status, _, body = http_call(base, "GET", "/api/rag/qdrant-ready", owner)
         assert status == 200 and json.loads(body)["ready"] is True, (status,body)
 
-{"none":serving,"forward-auth":forward,"oidc":oidc,"oauth-lock":oauth_lock,"https-origin":https_origin,"qdrant-readiness":qdrant_readiness,"qdrant-real":qdrant_real}[mode]()
+def stalled_stream():
+    web = root / "web"
+    web.mkdir()
+    with (web / "index.html").open("wb") as f:
+        f.truncate(64 * 1024 * 1024)  # sparse, larger than both TCP buffers
+    args = [binary, "--listen", "127.0.0.1:0", "--trusted-owner-profile", str(profile), "--web-root", str(web)]
+    with subprocess.Popen(args, stderr=subprocess.PIPE, text=True) as child:
+        try:
+            assert select.select([child.stderr], [], [], 20)[0], "startup timeout"
+            addr = child.stderr.readline().strip().split("listening on ")[1]
+            with socket.socket() as client:
+                client.settimeout(5)
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                client.connect(("127.0.0.1", int(addr.split(":")[1])))
+                client.sendall(f"GET /index.html HTTP/1.1\r\nHost: {addr}\r\n\r\n".encode())
+                assert client.makefile("rb").readline().startswith(b"HTTP/1.1 200")
+                child.send_signal(signal.SIGINT)
+                _, log = child.communicate(timeout=28)
+                assert child.returncode == 0 and "HTTP deadline" in log and "response_bodies=1" in log, log
+                assert "hard deadline" not in log, log
+                record(log)
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+{"drain":stalled_stream,"none":serving,"forward-auth":forward,"oidc":oidc,"oauth-lock":oauth_lock,"https-origin":https_origin,"qdrant-readiness":qdrant_readiness,"qdrant-real":qdrant_real}[mode]()
 
 record("Checked response bodies and launcher stdout/stderr for fixture tokens and secret marker.")
 if artifact:

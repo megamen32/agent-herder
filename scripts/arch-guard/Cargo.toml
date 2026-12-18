@@ -2,3 +2,7 @@
 name = "arch-guard"
 version = "0.1.0"
 edition = "2021"
+
+[dependencies]
+proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
+syn = { version = "2", features = ["full", "visit"] }

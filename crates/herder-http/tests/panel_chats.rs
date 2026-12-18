@@ -140,11 +140,14 @@ async fn panel(production: bool) {
         .trim()
         .strip_prefix("herder-http: listening on ")
         .unwrap_or_else(|| panic!("fixture startup: {line}"));
-    let response = reqwest::Client::new().get(format!(
-        "http://{addr}/api/fleet/chats?search=target&limit=1"
-    )).header("Cookie", "owner=test").send()
-    .await
-    .unwrap();
+    let response = reqwest::Client::new()
+        .get(format!(
+            "http://{addr}/api/fleet/chats?search=target&limit=1"
+        ))
+        .header("Cookie", "owner=test")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.status(), 200);
     let page: Value = response.json().await.unwrap();
     assert_eq!(page["sessions"], json!([]));
@@ -183,6 +186,25 @@ async fn panel(production: bool) {
         let response=reqwest::Client::new().post(format!("http://{addr}/mcp")).header("accept","application/json, text/event-stream").json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})).send().await.unwrap();
         assert_eq!(response.status(), 200);
         assert!(response.text().await.unwrap().contains("serverInfo"));
+        // A forced process exit leaves PanelActive on disk, but releases the
+        // launcher lock. Only the next exclusive owner can retire that generation.
+        server.0.kill().unwrap();
+        server.0.wait().unwrap();
+        assert_eq!(store.load().unwrap(), j);
+        server = Server(cmd.spawn().unwrap());
+        let mut restarted = BufReader::new(server.0.stderr.take().unwrap()).lines();
+        assert!(
+            restarted
+                .by_ref()
+                .map(Result::unwrap)
+                .any(|s| s.starts_with("herder-http: listening on "))
+        );
+        let next = store.load().unwrap();
+        assert_eq!(next.generation, j.generation + 1);
+        assert_eq!(
+            next.phase,
+            herder::application::adapter_lease::Phase::PanelActive
+        );
         assert!(
             Command::new("kill")
                 .args(["-TERM", &server.0.id().to_string()])

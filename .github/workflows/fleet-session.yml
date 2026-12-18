@@ -2,6 +2,7 @@ name: Fleet session routing
 
 on:
   push:
+    branches: [main]
     paths:
       - 'src/**'
       - 'crates/**'
@@ -18,6 +19,9 @@ on:
       - 'vite.config.ts'
       - 'vitest.config.ts'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  schedule:
+    - cron: '47 2 * * *'
   workflow_dispatch:
     inputs:
       installed_source_sha:
@@ -28,12 +32,18 @@ on:
 permissions:
   contents: read
 
+# Fast tier (every PR): routing on ubuntu + arch-guard + cargo check/unit tests of affected crates. Full tier (push to main,
+# nightly, manual, or a PR labelled `full-ci`): macOS, Rust core, native recovery.
+concurrency:
+  group: fleet-session-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   routing:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -49,6 +59,8 @@ jobs:
       - run: npm run build:core
       - name: Typecheck Agent Herder source and tests
         run: npx tsc --noEmit --pretty false
+      - name: Verify web UI controls, loading states, and message activity
+        run: npx vitest run --root . --config vitest.config.ts tests/web-ui-controls.test.ts tests/web-ui.test.ts tests/web-ui-message-activity.test.ts
       - name: Verify fleet creation, routing, and owner admission
         run: npx vitest run --root . --config vitest.config.ts tests/mcp-host-default.test.ts tests/fleet-session-consumer-integration.test.ts tests/fleet-node-harness-routing.test.ts tests/harness-mesh-fleet-api.test.ts tests/harness-mesh-fleet-direct.test.ts tests/project-model-gate-tools.test.ts tests/zai-cdp-driver.test.ts tests/zai-queue-delivery.test.ts tests/browser-chat-create.test.ts
       - name: Verify peer transport, owner authentication, and process generation
@@ -67,9 +79,10 @@ jobs:
           npx vitest run --root . --config vitest.config.ts tests/installed-browser-smoke.test.ts tests/installed-browser-bindings.test.ts tests/installed-codex-proof.test.ts tests/installed-zcode-proof.test.ts tests/installed-owned-cleanup.test.ts tests/installed-native-worker.test.ts tests/ahap-zcode-model-pin.test.ts tests/session-sidebar.test.tsx tests/session-detail-identity.test.ts
           python3 -m unittest discover -s tests/native -p test_installed_smoke_helper.py
           python3 -m unittest discover -s tests/native -p test_installed_smoke_provision.py
-          node --test tests/native/ci-browser-fixture.test.mjs crates/herder/src/adapters/chatgpt/foreign-draft-policy.test.mjs
+          node --test tests/native/ci-browser-fixture.test.mjs crates/herder/src/adapters/chatgpt/foreign-draft-policy.test.mjs crates/herder/src/adapters/chatgpt/handoff.test.mjs
 
   rust-core:
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
     # The deployed binary is herder-http; nothing else in this workflow built it,
     # so a broken release build reached the server. This job must stay green.
     name: Rust core builds and unit tests (herder-http, herder)
@@ -103,8 +116,14 @@ jobs:
         env:
           AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
         run: cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core --lib
+      - name: Verify default Bash over the trusted native owner entrypoint
+        env:
+          AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
+        run: cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core --test workflow_native_mcp native_mcp_bash_defaults_to_service_user_without_exec_configuration
       - name: Verify durable receipt reconciliation against the scoped store
         run: cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core --test scoped_receipt_recovery
+      - name: Project release bridge integration tests
+        run: cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core --test project_release_bridge
       - name: Build the isolated owner bootstrap
         run: cargo build --locked --release --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml --target-dir target-rust-core
       - name: Verify the external MCP door on the built binary
@@ -115,7 +134,57 @@ jobs:
             --bootstrap target-rust-core/release/ahap-owner-bootstrap \
             --report "$RUNNER_TEMP/mcp-external-blackbox.json"
 
+  rust-fast:
+    # Fast tier for PRs: debug check + unit tests only for crates the diff touches
+    # and the crates that depend on them (scripts/affected-crates.py).
+    name: Rust affected crates (fast)
+    if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Affected crates
+        id: affected
+        run: |
+          python3 -m unittest tests/native/test_affected_crates.py
+          crates=$(python3 scripts/affected-crates.py "origin/${{ github.base_ref }}" | tr '\n' ' ')
+          echo "crates=$crates" >> "$GITHUB_OUTPUT"
+          echo "affected: ${crates:-none}"
+      - uses: actions/setup-node@v4
+        if: steps.affected.outputs.crates != ''
+        with:
+          node-version: '22'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.affected.outputs.crates != ''
+        with:
+          workspaces: |
+            crates/herder
+            crates/herder-http
+            crates/herder-compat
+            crates/cd-updater-core
+            crates/codex-rollout-page
+          shared-key: rust-fast
+      - name: TypeScript for the workflow compiler tests
+        if: steps.affected.outputs.crates != ''
+        run: npm install --prefix "$RUNNER_TEMP/ts" --no-save --no-audit --no-fund typescript@5.9.3
+      - name: cargo check and unit tests (debug)
+        if: steps.affected.outputs.crates != ''
+        env:
+          AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
+        run: |
+          for c in ${{ steps.affected.outputs.crates }}; do
+            echo "::group::$c"
+            m="crates/$c/Cargo.toml"
+            cargo check --locked --manifest-path "$m" --all-targets
+            cargo test --locked --manifest-path "$m" --lib --bins
+            echo "::endgroup::"
+          done
+
   native-recovery:
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
     name: Native Codex and OpenCode recovery with a fake model
     runs-on: ubuntu-24.04
     timeout-minutes: 25

@@ -1,69 +1,65 @@
 use serde_json::Value;
 
+/// Facts about the page: `stop` holds one entry per busy marker, `true` when that
+/// marker is visible. A hidden stop button left in a finished chat's DOM is not busy.
 pub(super) const READ: &str = r#"(() => {
+ const visible = e => e.checkVisibility ? e.checkVisibility({checkVisibilityCSS:true}) : e.getClientRects().length > 0;
  const last = [...document.querySelectorAll('[data-message-id],[data-user-message-bubble],[data-chatgpt-selection-conversation-id][data-chatgpt-selection-message-id]')].at(-1);
  return {href:location.href, marker:sessionStorage.getItem('herder.reserved'),
    user:last?.hasAttribute('data-user-message-bubble'), role:last?.dataset.messageAuthorRole, id:last?.dataset.messageId,
    conversation:last?.dataset.chatgptSelectionConversationId, selection:last?.dataset.chatgptSelectionMessageId,
    editors:[...document.querySelectorAll('[contenteditable=true],textarea')].map(e=>(e.value||e.textContent||'').length),
    files:[...document.querySelectorAll('input[type=file]')].reduce((n,e)=>n+e.files.length,0),
-   busy:!!document.querySelector('[data-testid=stop-button],[data-testid=stop-generating-button],.result-streaming,[data-testid*=attachment-preview],[data-testid*=remove-file],[aria-label="Stop generating"],[aria-label="Остановить генерацию"]')};
+   stop:[...document.querySelectorAll('[data-testid=stop-button],[data-testid=stop-generating-button],.result-streaming,[data-testid*=attachment-preview],[data-testid*=remove-file],[aria-label="Stop generating"],[aria-label="Остановить генерацию"]')].map(visible)}
 })()"#;
 
-pub(super) fn eligible(v: &Value, draft: &str, remote: &str, answer: &str) -> bool {
-    let classic = v["role"] == "assistant" && v["id"] == answer;
-    let selection = v["conversation"] == remote && v["selection"] == answer;
-    let last = match (
-        v.get("role").is_some() || v.get("id").is_some(),
-        v.get("conversation").is_some() || v.get("selection").is_some(),
-    ) {
-        (true, true) => classic && selection,
-        (true, false) => classic,
-        (false, true) => selection,
-        _ => false,
-    };
-    last && v["user"] == false
-        && v["marker"] == draft
-        && v["href"] == format!("https://chatgpt.com/c/{remote}")
-        && v["files"] == 0
-        && v["busy"] == false
-        && v["editors"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty() && a.iter().all(|n| *n == 0))
+/// Busy when a visible busy marker is on the page. A probe without the marker
+/// list is unknown, and unknown counts as busy so that nothing is closed on a guess.
+pub(super) fn busy(probe: &Value) -> bool {
+    match probe["stop"].as_array() {
+        None => true,
+        Some(marks) => marks.iter().any(|mark| mark.as_bool() == Some(true)),
+    }
 }
 
-#[test]
-fn exact_answer_in_either_dom_and_no_later_edits() {
+#[cfg(test)]
+mod tests {
+    use super::*;
     use serde_json::json;
-    let base = json!({"marker":"draft:one","href":"https://chatgpt.com/c/chat","user":false,"files":0,"busy":false,"editors":[0]});
-    for (change, want) in [
-        (json!({"role":"assistant","id":"last"}), true),
-        (json!({"conversation":"chat","selection":"last"}), true),
-        (json!({"conversation":"other","selection":"last"}), false),
-        (json!({"conversation":"chat","selection":"next"}), false),
-        (
-            json!({"conversation":"chat","selection":"last","role":"user"}),
-            false,
-        ),
-        (json!({}), false),
-    ] {
-        let mut v = base.clone();
-        v.as_object_mut()
-            .unwrap()
-            .extend(change.as_object().unwrap().clone());
-        assert_eq!(eligible(&v, "draft:one", "chat", "last"), want);
-        for (key, value) in [
-            ("user", json!(true)),
-            ("marker", json!("other")),
-            ("href", json!("other")),
-            ("busy", json!(true)),
-            ("files", json!(1)),
-            ("editors", json!([0, 2])),
-            ("editors", json!([])),
+
+    #[test]
+    fn table_busy_counts_only_visible_markers() {
+        for (probe, expected) in [
+            (json!({"stop": []}), false),
+            (json!({"stop": [false]}), false),
+            (json!({"stop": [false, false]}), false),
+            (json!({"stop": [true]}), true),
+            (json!({"stop": [false, true]}), true),
+            (json!({"stop": [true, false]}), true),
+            (json!({"busy": false}), true),
+            (json!({"stop": null}), true),
+            (json!(null), true),
         ] {
-            let mut edited = v.clone();
-            edited[key] = value;
-            assert!(!eligible(&edited, "draft:one", "chat", "last"));
+            assert_eq!(busy(&probe), expected, "{probe}");
+        }
+    }
+
+    #[test]
+    fn page_probe_reads_only_the_marked_state() {
+        // The busy selector must stay closed: #449 shipped it truncated, which made
+        // every probe a SyntaxError and silently vetoed every eviction.
+        for selector in ["[aria-label=\"Stop generating\"]", "[aria-label=\"Остановить генерацию\"]"] {
+            assert!(READ.contains(selector), "{selector}");
+        }
+        // Balance: the object brace must close on the busy line before `})()`.
+        let (opens, closes) = (READ.matches('{').count(), READ.matches('}').count());
+        assert_eq!((opens, closes), (3, 3), "the probe object is unbalanced");
+        // The probe must stay free of keys, requests and writes: it only reads what a close decision needs.
+        for (needle, wanted) in [("sessionStorage.getItem", true), ("fetch(", false), ("setItem", false), ("localStorage", false)] {
+            assert_eq!(READ.contains(needle), wanted, "{needle}");
+        }
+        for field in ["href", "marker", "editors", "files", "stop", "checkVisibility"] {
+            assert!(READ.contains(field), "{field}");
         }
     }
 }

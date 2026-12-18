@@ -28,12 +28,13 @@ impl From<NativeReceipt> for Admission {
 /// Only a correlated ChatGPT runner can return these draft warnings. Do not
 /// accept arbitrary adapter metadata into the protected task result.
 pub(crate) fn foreign_draft_warning(
+    enabled: bool,
     harness: &str,
     input: &str,
     session: &str,
     result: &Value,
 ) -> Option<Value> {
-    if harness != "chatgpt"
+    if !enabled
         || result["harness"] != harness
         || result["inputId"] != input
         || result["sessionId"] != session
@@ -50,6 +51,7 @@ fn filter_warning(value: &Value, depth: usize) -> Option<Value> {
             code,
             "chatgpt_foreign_draft_restore_failed"
                 | "chatgpt_foreign_draft_restore_pending"
+                | "chatgpt_foreign_draft_restore_unverified"
                 | "chatgpt_foreign_draft_save_failed"
                 | "chatgpt_foreign_draft_clear_failed"
                 | "chatgpt_foreign_draft_attachments_discarded"
@@ -79,6 +81,13 @@ fn correlated_warning_table() {
             "chatgpt_foreign_draft_restore_failed",
             true,
         ),
+        (
+            "chatgpt",
+            "i",
+            "s",
+            "chatgpt_foreign_draft_restore_unverified",
+            true,
+        ),
         ("chatgpt", "i", "s", "unreviewed", false),
         (
             "zai",
@@ -104,7 +113,8 @@ fn correlated_warning_table() {
     ] {
         let mut value = base.clone();
         value["warning"]["code"] = code.into();
-        let warning = foreign_draft_warning(harness, input, session, &value);
+        assert!(foreign_draft_warning(false, harness, input, session, &value).is_none());
+        let warning = foreign_draft_warning(true, harness, input, session, &value);
         assert_eq!(warning.is_some(), expected);
         if let Some(warning) = warning {
             assert_eq!(warning["text"], "ёж");

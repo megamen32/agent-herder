@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn watchdog_synthetic_queue_has_no_prompt_fallback() {
+    let opts = json!({"origin":"automation","message":"продолжай","queue":true,"inputId":"auto-continue:k"});
+    assert!(control::prompt(opts.clone()).is_err());
+    assert!(control::automatic(&opts).is_ok());
+    for field in ["steer", "start", "activeTurnOnly"] {
+        let mut bad = opts.clone();
+        bad[field] = json!(true);
+        assert!(control::automatic(&bad).is_err());
+    }
+    let row = json!({"type":"synthetic","id":"msg_a","sessionID":"ses_x","metadata":{
+        "agentHerderInputId":"auto-continue:k","agentHerderSessionId":"ses_x","agentHerderContinuation":"synthetic-queue-v1"}});
+    assert!(message(&row).unwrap().is_null());
+}
+
+#[test]
 fn admission_requires_proof_and_positive_evidence_wins() {
     for status in [0, 200, 429, 503] {
         let r = control::admission("ses_a", "queue", None, status, &Value::Null);
@@ -70,9 +85,15 @@ fn export_keeps_every_row_and_session_metadata() {
         model: None,
         directory: "/x".into(),
     };
-    let v = session(s).unwrap();
+    let v = session(s.clone()).unwrap();
     assert_eq!(v["meta"]["parentID"], "ses_root");
     assert_eq!(v["status"], "running");
+    for (outcome, blocked) in [("failed", true), ("interrupted", true), ("succeeded", false)] {
+        let mut idle = s.clone();
+        idle.time.idle = Some(3.);
+        idle.outcome = Some(outcome.into());
+        assert_eq!(session(idle).unwrap()["meta"]["continuationBlocked"] == true, blocked);
+    }
 }
 
 #[test]

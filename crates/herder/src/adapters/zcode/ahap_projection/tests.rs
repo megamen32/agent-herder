@@ -1,6 +1,14 @@
 use super::*;
 
 #[test]
+fn zcode_launcher_caps_match_its_initialize_handshake() {
+    let caps = crate::domain::harness_caps::HarnessCaps::from_init(&profile().initialize_result()).unwrap();
+    assert!(caps.stop_fence && caps.stop_check_idle && caps.observe_held && caps.resume_loaded && caps.fleet_bypass);
+    assert!(caps.semantic_recovery && caps.quota_fallback && caps.inventory && caps.native_inventory && caps.reconcile_inventory);
+    assert!(!caps.adopt_running && !caps.retry_busy_writer && !caps.settle_completed);
+}
+
+#[test]
 fn turn_boundary_flags_and_failure_detail() {
     let fields = json!({"started_at":10,"completed_at":20,"retryable":0,"cancelled_by_user":1,"model_error_type":"network_error","error_message":"lost"});
     let pick = |at| {

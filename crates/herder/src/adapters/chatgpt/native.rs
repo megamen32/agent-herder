@@ -1,4 +1,4 @@
-mod rendered; mod foreign_draft;
+mod rendered; mod foreign_draft; mod model; mod model_step;
 use std::{collections::HashSet, hash::{BuildHasher, RandomState}, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -20,7 +20,7 @@ const COMPOSER: &str = concat!(
     "\nreturn useChatGptComposer;\n})()"
 );
 const CANCEL: &str = include_str!("cancel.js");
-const DOWNLOAD: &str = include_str!("download.js");
+const DOWNLOAD: &str = include_str!("download.js"); const HANDOFF: &str = concat!("(() => {\n", include_str!("handoff.js"), "\nreturn chatGptHandoff;\n})()");
 const ORIGIN: &str = "https://chatgpt.com";
 
 pub(super) use super::read_error::{check_id, native_id, regular_chat_url};
@@ -54,7 +54,7 @@ impl ChatGptReader {
             "list" | "read" | "activity" | "recovery" => READ,
             "cancel" => CANCEL,
             "foreignDraft" => foreign_draft::OPERATION,
-            "download" => DOWNLOAD,
+            "download" => DOWNLOAD, "handoff" | "clickHandoff" => HANDOFF, "model" => model::PICKER,
             _ => COMPOSER,
         };
         rendered::prepare(&mut args, op, &self.account_scope, self.cdp.is_bezbrowser());
@@ -70,7 +70,7 @@ impl ChatGptReader {
             .map_err(ChatGptReadError::Cdp)?;
         rendered::validate(&result, &self.account_scope)?;
         if result["error"] == "cache_miss" && args["cachePolicy"]["mounted"] == true {
-            return rendered::display_turn(self, &args).await;
+            return rendered::cache_miss(self, &args).await;
         }
         if result["warning"] == "chatgpt_baseline_unavailable" {
             eprintln!("warning: chatgpt_baseline_unavailable; first send using text and time receipt");
@@ -398,7 +398,7 @@ impl ChatGptReader {
         let ticket = RandomState::new().hash_one(()).to_string();
         let args =
             json!({"id": conversation_id, "text": text, "ticket": ticket, "recovery": recovery});
-        let mut baseline = args.clone();
+        self.select_model(conversation_id).await; let mut baseline = args.clone();
         if conversation_id.is_none() && let Some((priors, until)) = prior_homes {
             baseline["priorHomes"] = json!(priors); baseline["clearBefore"] = until.into();
         }

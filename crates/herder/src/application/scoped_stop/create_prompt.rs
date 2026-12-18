@@ -287,6 +287,7 @@ where
                     let _ = authority.record_attribution(
                         &session.0,
                         caller.as_ref(),
+                        explicit_parent.is_some(),
                         None,
                         callback_disabled,
                     );
@@ -477,6 +478,9 @@ where
                 .resolve_session(identity, &effective_grants, session, instance)
                 .ok()?;
             let candidate = reader.chatgpt_binding(&address, &delivery_key, None)?;
+            if !crate::application::human_request::binding_needs_owner(&candidate) {
+                return None;
+            }
             let scope = Scope {
                 principal: principal.id.0.clone(),
                 generation,

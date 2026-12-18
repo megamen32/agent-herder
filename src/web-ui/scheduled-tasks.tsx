@@ -96,14 +96,14 @@ export function ScheduledTasksPanel() {
     }
   };
 
-  return <section className="scheduled-tasks-panel" aria-label="Запланированные задачи">
+  return <section className="scheduled-tasks-panel" aria-labelledby="scheduled-tasks-title">
     <div className="scheduled-tasks-heading">
-      <div><span className="eyebrow">РАСПИСАНИЯ</span><h3>Запланированные задачи</h3><p>Здесь видны одноразовые wake из того же backend, который их выполняет.</p></div>
-      <button className="quiet-button" disabled={loading} onClick={() => void load()}>{loading ? "Читаю…" : "Обновить"}</button>
+      <div><h3 id="scheduled-tasks-title">По расписанию</h3><p>Одноразовые действия с заданным временем запуска.</p></div>
+      <button className="quiet-button" disabled={loading} onClick={() => void load()} aria-label="Обновить расписание">{loading ? "Читаю…" : "Обновить"}</button>
     </div>
     {error && <div className="scheduled-tasks-error" role="alert">{error}</div>}
     {errors?.map((item) => <div className="scheduled-tasks-warning" key={item.source}>Источник {item.source} недоступен: {item.error}</div>)}
-    {loading && tasks.length === 0 && <div className="scheduled-tasks-empty">Загружаю durable расписания…</div>}
+    {loading && tasks.length === 0 && <div className="scheduled-tasks-empty">Загружаю расписание…</div>}
     {!loading && tasks.length === 0 && !errors?.length && <div className="scheduled-tasks-empty">Запланированных задач нет.</div>}
     <div className="scheduled-tasks-list">
       {tasks.map((task) => {

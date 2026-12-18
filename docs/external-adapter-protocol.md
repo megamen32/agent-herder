@@ -77,6 +77,7 @@ Other capability fields are optional:
 
 - `stopHook: {"ingressId":"example-v1"}` identifies the adapter's stop ingress for judge selectors. Omission disables stop-hook judging.
 - `singleTurn: true` declares single-turn operation. Omission means false. This flag alone does not enable automatic continuation.
+- `genUiHandoff: true` declares that a finished turn can end in a GenUI handoff button which the owner may click through `sessionHandoff` / `clickHandoff`. Omission means false.
 
 - `deliveryModes`: subset of `queue`, `sync`, `steer`, `start`.
 - `controlCapabilities`: partial boolean map of `stableInputIdRequired`,
@@ -111,9 +112,13 @@ carry provider JSON. Internal signed delivery claims are not public send options
 ### ChatGPT browser owner extension
 
 The protected owner uses the optional `chatgptBinding` capability with the original
-draft `id` and `input`. It returns a candidate route, text and digest. Only after
-verifying the human answer does the owner send `confirm` with that digest. A changed
-candidate requires a new question. This operation never sends a chat message and is
+draft `id` and `input`. When the page shows a verified candidate (this attempt's own
+ticket and click, the exact rendered input and its attachments, a fresh `/c/` route),
+the adapter binds it at once and returns `{bound:true,route,message}`: a chat herder
+just created never needs a question. When the page cannot be observed it returns
+`{digest:"unseen",text}` without fencing the attempt: receipt recovery binds it later,
+and no question is asked. An already pending question's `confirm` re-observes and
+binds the verified candidate. This operation never sends a chat message and is
 not a generic HarnessAdapter tool.
 
 ## Methods (HarnessAdapter)

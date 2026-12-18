@@ -157,18 +157,17 @@ test('new chats pin regular Chat mode before the first send', async t => {
   assert.equal(await page.locator('[data-testid="mode-selector"]').innerText(), 'Chat');
 });
 
-test('new chats wait for a delayed mode control before the first send', async t => {
+test('new chats do not wait for a missing mode control', async t => {
   const {page, call} = await fixture(t);
-  await page.evaluate(() => {
-    document.querySelector('[data-testid="mode-selector"]').remove();
-    setTimeout(() => {
-      const mode = document.createElement('button');
-      mode.dataset.testid = 'mode-selector';
-      mode.textContent = 'Chat';
-      document.body.prepend(mode);
-    }, 50);
-  });
+  await page.evaluate(() => document.querySelector('[data-testid="mode-selector"]').remove());
   assert.deepEqual((await call('baseline')).value, []);
+});
+
+test('a conversation without a mode control sends without waiting', async t => {
+  const {page, call} = await fixture(t, 'old');
+  await page.evaluate(() => document.querySelector('[data-testid="mode-selector"]').remove());
+  assert.deepEqual((await call('baseline')).value, ['old-user']); assert.equal((await call('fill')).value, true);
+  assert.equal((await call('click')).value, true); assert.equal(await page.evaluate(() => clicks), 1);
 });
 
 test('bezbrowser submit clicks the provider control after CDP input', async t => {

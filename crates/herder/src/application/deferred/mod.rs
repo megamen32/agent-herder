@@ -179,7 +179,7 @@ fn available(state: State, now: u64) -> bool {
 }
 
 pub fn busy_writer(harness: &str, error: &str) -> bool {
-    harness == "codex"
+    crate::adapters::ahap_dispatch::manifest::caps(harness).exclusive_writer
         && error
             .to_ascii_lowercase()
             .contains("already has an active writer")

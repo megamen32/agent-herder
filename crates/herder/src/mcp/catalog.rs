@@ -196,7 +196,7 @@ pub const FLAT: &[Flat] = &[
         name: "session_list",
         tool: "sessions",
         action: Some("list"),
-        description: "List registered sessions for an owner instance.",
+        description: "List registered sessions. Your children: pass parent = your own native session ID (a claude.ai thread: its session_… ID); each row then carries activity (state, ageSeconds, doing) and the result a children summary of the returned page (follow next_cursor for more).",
         read_only: true,
     },
     Flat {
@@ -2246,7 +2246,7 @@ pub enum Declaration {
     },
 }
 actions!(Resource {
-    Acquire { resource_ref: ResourceRef, holder: String, ttl: Option<u64> },
+    Acquire { resource_ref: ResourceRef, holder: String, ttl: Option<u64>, info: Option<crate::domain::lease_holder::HolderInfo> },
     Heartbeat { resource_ref: ResourceRef, holder: String },
     LeaseRelease { resource_ref: ResourceRef, holder: String },
     Status { resource_ref: ResourceRef },

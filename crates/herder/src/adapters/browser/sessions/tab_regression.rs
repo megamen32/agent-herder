@@ -1,6 +1,6 @@
 use super::*;
 use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
-use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 
 const REMOTE: &str = "c0010000-0000-4000-8000-000000000001";
 
@@ -51,7 +51,7 @@ async fn cold_send_uses_bound_conversation_without_home_or_new_tab() {
     let browser = Arc::new(Conversation(AtomicUsize::new(0), format!("chatgpt:{route}")));
     config.bezbrowser = Some(browser.clone());
     let mut labelled = Sessions::for_request(&config, REMOTE, true).await.unwrap();
-    assert_eq!(labelled.send(&config, REMOTE, "by-route", "hello", &[], None).await.unwrap(), "receipt");
+    assert_eq!(labelled.send(&config, REMOTE, "by-route", "hello", &[], None, None).await.unwrap(), "receipt");
     labelled.close().await;
     let store = Sessions::store(&config);
     let draft = store.create("fixture").unwrap();
@@ -59,7 +59,7 @@ async fn cold_send_uses_bound_conversation_without_home_or_new_tab() {
     store.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-404").unwrap();
     let id = config.provider.public_draft(&draft);
     let mut sessions = Sessions::for_request(&config, &id, true).await.unwrap();
-    assert_eq!(sessions.send(&config, &id, "followup", "hello", &[], None).await.unwrap(), "receipt");
+    assert_eq!(sessions.send(&config, &id, "followup", "hello", &[], None, None).await.unwrap(), "receipt");
     sessions.close().await;
     assert!(Sessions::for_request(&config, "another", true).await.is_err());
     assert_eq!(browser.0.load(Ordering::SeqCst), 2);
@@ -97,16 +97,26 @@ impl BrowserMcp for Browser {
 }
 
 #[tokio::test]
-async fn full_profile_closes_only_oldest_read_owned_answer_before_create() {
-    struct Full(Arc<Browser>,String);
+async fn full_profile_fails_open_by_evicting_the_oldest_read_tab_or_asking() {
+    struct Full(Arc<Browser>,String,AtomicBool,&'static str);
     impl BrowserMcp for Full {
         fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
-            if args["params"]["expression"].as_str().is_some_and(|s|s.contains("data-chatgpt-selection-message-id")) {
-                return Ok(json!({"result":{"value":{"marker":self.1,"href":"https://chatgpt.com/c/c0010000-0000-4000-8000-000000000007","role":"assistant","id":"answer","editors":[0],"files":0,"busy":self.0.1.load(Ordering::SeqCst),"user":false}}}));
+            if tool == "browser_tab_release" && args["tabId"] == 7 { self.2.store(false,Ordering::SeqCst); }
+            if let Some(expr) = args["params"]["expression"].as_str() {
+                if expr.contains("location.pathname") && args["tabId"] == 6 {
+                    return Ok(json!({"result":{"value":{"origin":"https://chatgpt.com","path":"/c/c0010000-0000-4000-8000-000000000006","href":"https://chatgpt.com/c/c0010000-0000-4000-8000-000000000006"}}}));
+                }
+                if expr.contains("data-chatgpt-selection-message-id") {
+                    return Ok(json!({"result":{"value":{"marker":self.1,"href":"https://chatgpt.com/c/c0010000-0000-4000-8000-000000000007","role":"assistant","id":self.3,"editors":[0],"files":0,"stop":[self.0.1.load(Ordering::SeqCst)],"user":false}}}));
+                }
+                if expr.starts_with("/* herder.chatgpt.read */") {
+                    let id = format!("c0010000-0000-4000-8000-{:012}", args["tabId"].as_u64().unwrap_or_default());
+                    return Ok(json!({"result":{"value":{"origin":"https://chatgpt.com","scope":"a".repeat(64),"value":{"id":id,"messages":[{"id":self.3,"role":"assistant","text":"done","create_time":null,"model":null,"completionStatus":"finished_successfully","endTurn":true}]}}}}));
+                }
             }
             if tool == "browser_tabs" && args["action"] == "list" {
                 let tabs: Vec<_> = (1..=8).filter(|id| *id != 7 || self.0.3.load(Ordering::SeqCst)==0)
-                    .map(|id| json!({"tabId":id,"windowId":1,"url":format!("https://chatgpt.com/c/c0010000-0000-4000-8000-00000000000{id}")})).collect();
+                    .map(|id| json!({"tabId":id,"leased":id==7 && self.2.load(Ordering::SeqCst),"windowId":1,"url":format!("https://chatgpt.com/c/c0010000-0000-4000-8000-00000000000{id}")})).collect();
                 return Ok(json!({"tabs":tabs,"leases":[]}));
             }
             if tool == "browser_tabs" && args["action"] == "close" {assert_eq!(args["tabId"],7);}
@@ -119,23 +129,71 @@ async fn full_profile_closes_only_oldest_read_owned_answer_before_create() {
     let mut config=config(home.path(),browser.clone());
     let store=Sessions::store(&config);
     let memory=super::super::tab_open::memory(&config).unwrap();
+    let mut drafts=Vec::new();
     for (id,read_at) in [(6,30),(7,10)] {
         let draft=store.create("fixture").unwrap();
         store.begin(&draft.id).unwrap();
         let remote=format!("c0010000-0000-4000-8000-00000000000{id}");
-        config.bezbrowser=Some(Arc::new(Full(browser.clone(),draft.id.clone())));
         store.bind(&draft.id,&remote,"input",&format!("bezbrowser-tab-{id}")).unwrap();
         memory.remember_tab(&draft.id,id).unwrap();
         memory.remember_tab(&format!("idle:{remote}:answer"),read_at).unwrap();
+        drafts.push(draft);
     }
+    let install=|config: &mut Config, marker: &str, leased: bool, answer: &'static str| {
+        config.bezbrowser=Some(Arc::new(Full(browser.clone(),marker.to_owned(),AtomicBool::new(leased),answer)));
+    };
+    // A generating page, a conversation that continued after herder's read and a leased tab are all left alone: herder asks instead of refusing.
     browser.1.store(true,Ordering::SeqCst);
-    assert!(matches!(super::super::tab_open::open(&config,super::super::tab_choice::Intent::Fresh).await,Err(RpcError::TabLimit)));
-    assert_eq!(browser.3.load(Ordering::SeqCst),0);
+    install(&mut config,"",false,"answer");
+    assert!(matches!(super::super::tab_open::open_now(&config,super::super::tab_choice::Intent::Fresh,&[]).await,Err(RpcError::TabAsk)));
     browser.1.store(false,Ordering::SeqCst);
-    let page=super::super::tab_open::open(&config,super::super::tab_choice::Intent::Fresh).await.unwrap();
+    install(&mut config,&drafts[1].id,false,"newer");
+    assert!(matches!(super::super::tab_open::open_now(&config,super::super::tab_choice::Intent::Fresh,&[]).await,Err(RpcError::TabAsk)));
+    install(&mut config,&drafts[1].id,true,"answer");
+    assert!(matches!(super::super::tab_open::open_now(&config,super::super::tab_choice::Intent::Fresh,&[]).await,Err(RpcError::TabAsk)));
+    assert_eq!((browser.0.load(Ordering::SeqCst),browser.3.load(Ordering::SeqCst)),(0,0),"nothing was created or closed");
+    // Quiet and released, the oldest read tab closes; herder's own reader moves off it first.
+    memory.remember_tab("anchor",6).unwrap();
+    let reader=Page::attach(&config,"bezbrowser-tab-7").await.unwrap();
+    let mut sessions=Sessions::with_anchor(&config,reader).unwrap();
+    sessions.create(&config,"fresh").await.unwrap();
+    assert_eq!(sessions.anchor.target(),"bezbrowser-tab-6");
     assert_eq!(memory.remembered_tab("evicted:c0010000-0000-4000-8000-000000000007").unwrap(),Some(7));
-    assert_eq!(browser.3.load(Ordering::SeqCst),1);
-    page.release().await;
+    assert_eq!((browser.0.load(Ordering::SeqCst),browser.3.load(Ordering::SeqCst)),(1,1));
+    sessions.anchor.release().await;
+}
+
+#[tokio::test]
+async fn finished_conversation_keeps_no_cached_writer_lease() {
+    struct Finishing(Arc<dyn BrowserMcp + Send + Sync>,Arc<std::sync::Mutex<Vec<u64>>>);
+    impl BrowserMcp for Finishing {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            if tool == "browser_tab_release" { self.1.lock().unwrap().push(args["tabId"].as_u64().unwrap_or(0)); }
+            if args["method"] == "Runtime.evaluate" && args["tabId"] == 8
+                && args["params"]["expression"].as_str().is_some_and(|s| s.contains("location.pathname") && !s.starts_with("/* herder.chatgpt.")) {
+                return Ok(json!({"result":{"value":{"origin":"https://chatgpt.com","path":format!("/c/{REMOTE}"),"href":format!("https://chatgpt.com/c/{REMOTE}")}}}));
+            }
+            self.0.call(tool, args)
+        }
+    }
+    let home=tempfile::tempdir().unwrap();
+    let released=Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut config=config(home.path(),Arc::new(Browser::default()));
+    config.bezbrowser=Some(Arc::new(Finishing(config.bezbrowser.clone().unwrap(),released.clone())));
+    let memory=super::super::tab_open::memory(&config).unwrap();
+    let reader=Page::attach(&config,"bezbrowser-tab-7").await.unwrap();
+    let mut sessions=Sessions::with_anchor(&config,reader).unwrap();
+    sessions.writer=Some((REMOTE.to_owned(),Page::attach(&config,"bezbrowser-tab-8").await.unwrap()));
+    // An unfinished conversation keeps its cached writer: its lease is renewed, never dropped.
+    assert_eq!(sessions.read_activity(&config,REMOTE,Some("bezbrowser-tab-8")).await.unwrap(),BrowserActivity::Unknown);
+    assert_eq!(sessions.writer.as_ref().map(|(_,page)|page.target()),Some("bezbrowser-tab-8"));
+    assert!(released.lock().unwrap().is_empty());
+    // Once the final answer is read, the same conversation is served through a short lease.
+    memory.remember_tab(&format!("idle:{REMOTE}:answer"),5).unwrap();
+    assert_eq!(sessions.read_activity(&config,REMOTE,Some("bezbrowser-tab-8")).await.unwrap(),BrowserActivity::Unknown);
+    assert!(sessions.writer.is_none(),"a finished conversation must not stay cached as the writer");
+    assert_eq!(*released.lock().unwrap(),vec![8,8]);
+    sessions.close().await;
 }
 
 #[tokio::test]
@@ -255,7 +313,7 @@ async fn cold_create_and_first_send_use_one_tab_and_list_preserves_local_drafts(
     assert!(sessions.anchor_slot.matches(&draft.id));
     assert_eq!(browser.0.load(Ordering::SeqCst), 1);
     assert_eq!(sessions.list(&config, 10).await.unwrap().as_array().unwrap().len(), 1);
-    let _ = sessions.send(&config, &config.provider.public_draft(&draft), "input", "hello", &[], None).await;
+    let _ = sessions.send(&config, &config.provider.public_draft(&draft), "input", "hello", &[], None, None).await;
     assert_eq!(browser.0.load(Ordering::SeqCst), 1);
     sessions.create(&config, "second").await.unwrap();
     assert_eq!(browser.0.load(Ordering::SeqCst), 2);
@@ -273,6 +331,7 @@ async fn confirmed_anchor_send_keeps_the_same_target_without_cleanup_tabs() {
     sessions.drafts.begin(&draft.id).unwrap();
     sessions.finish_anchor(&config, &draft.id, poll_deadline(), "hello", true,
         Ok((REMOTE.into(), "message".into()))).await.unwrap();
+    assert_eq!(observed::get(&config, REMOTE).unwrap().activity, BrowserActivity::Busy);
     assert_eq!(sessions.drafts.get(&draft.id).unwrap().target_id.as_deref(), Some("bezbrowser-tab-1"));
     assert_eq!(sessions.saved_target(&config, REMOTE).unwrap().as_deref(), Some("bezbrowser-tab-1"));
     assert!(!sessions.anchor_slot.matches(&draft.id));
@@ -294,7 +353,7 @@ async fn restart_recovers_only_the_reserved_blank_without_creating() {
     let mut resumed = Sessions::for_request(&config, &draft.id, true).await.unwrap();
     assert!(resumed.anchor_slot.matches(&draft.id));
     assert_eq!(resumed.anchor.target(), "bezbrowser-tab-1");
-    let _ = resumed.send(&config, &draft.id, "input", "fixture", &[], None).await;
+    let _ = resumed.send(&config, &draft.id, "input", "fixture", &[], None, None).await;
     assert_eq!(browser.2.load(Ordering::SeqCst), 1);
     resumed.close().await;
     assert!(Sessions::for_request(&config, &draft.id, true).await.is_err(), "dirty form must not be reclaimed even if its marker survived");
@@ -309,6 +368,6 @@ async fn send_without_a_reserved_tab_never_creates() {
     let mut sessions = Sessions::open(&config).await.unwrap();
     let draft = sessions.drafts.create("fixture").unwrap();
     let id = config.provider.public_draft(&draft);
-    let _ = sessions.send(&config, &id, "input", "hello", &[], None).await;
+    let _ = sessions.send(&config, &id, "input", "hello", &[], None, None).await;
     assert_eq!(browser.0.load(Ordering::SeqCst), 1, "only the explicit anchor setup creates");
 }

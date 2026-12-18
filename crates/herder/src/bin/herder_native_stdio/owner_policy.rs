@@ -107,7 +107,7 @@ impl OwnerPolicy {
                 &self.harness,
             );
         }
-        if self.harness != "chatgpt"
+        if !super::owner_enroll::profiles::profile(&self.harness).enroll
             || self.existing_sessions.is_empty()
             || registration::public_provenance_present(
                 db,
@@ -192,7 +192,7 @@ impl OwnerPolicy {
         {
             return Err("unauthorized");
         }
-        let proofs = (self.harness == "codex")
+        let proofs = super::owner_enroll::profiles::profile(&self.harness).thread_binding
             .then(|| {
                 herder::application::scoped_stop::registration::ListingProofs::load(
                     db,
@@ -234,16 +234,11 @@ impl OwnerPolicy {
         session: &SessionRef,
         action: herder::auth::identity::Action,
     ) -> Result<Option<herder::auth::identity::Grant>, ()> {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::unix::fs::MetadataExt;
         if principal != &self.principal || instance != &self.instance {
             return Ok(None);
         }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.db)
-            .map_err(|_| ())?;
-        let dbm = file.metadata().map_err(|_| ())?;
+        let dbm = std::fs::symlink_metadata(&self.db).map_err(|_| ())?;
         let gm = std::fs::symlink_metadata(&self.gate).map_err(|_| ())?;
         if !dbm.is_file()
             || !gm.is_file()
@@ -254,8 +249,7 @@ impl OwnerPolicy {
         {
             return Err(());
         }
-        let c = Connection::open_with_flags(&self.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|_| ())?;
+        let c = herder::store::Writer::open_read_only(&self.db).map_err(|_| ())?.into_lease();
         c.execute_batch("BEGIN").map_err(|_| ())?;
         let bound:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM humanstop_authority WHERE singleton=1 AND generation=?1 AND gate_device=?2 AND gate_inode=?3 AND database_device=?4 AND database_inode=?5)",params![self.generation,i64::try_from(gm.dev()).map_err(|_|())?,i64::try_from(gm.ino()).map_err(|_|())?,i64::try_from(dbm.dev()).map_err(|_|())?,i64::try_from(dbm.ino()).map_err(|_|())?],|r|r.get(0)).map_err(|_|())?;
         let matches = bound && self.is_member(&c, session).map_err(|_| ())?;

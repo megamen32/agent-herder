@@ -1,4 +1,5 @@
 use super::*;
+use sha2::{Digest, Sha256};
 use herder::application::scoped_stop::{InterruptAttempt, mcp_stop::BrowserInputInterrupt};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -154,8 +155,36 @@ async fn run_ticks(case: Case) {
             }),
         )
     };
-    tick().tick(&identity()).await;
-    tick().tick(&identity()).await;
+    let watcher = tick();
+    if case == Case::Auto {
+        let m = fs::metadata(&o.store.gate).unwrap();
+        let held = acquire_pinned(&o.store.gate, m.dev(), m.ino()).unwrap();
+        // Discovery reaches the session wake lock even while another owner writes.
+        for _ in 0..3 {
+            watcher.tick(&identity()).await;
+        }
+        // The stall rule wakes even while another owner writes; the handoff
+        // watcher wakes its own rule beside it, and nothing dispatches.
+        let wakes: Vec<_> = fs::read_dir(o.store.root.join("automation-wakes"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        let digest = Sha256::digest(format!("[\"stall\",\"{}\"]", o.session));
+        let stall = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert!(
+            wakes
+                .iter()
+                .any(|wake| wake.to_string_lossy().starts_with(&stall)),
+            "{wakes:?}"
+        );
+        assert_eq!(o.native.submits.load(Ordering::SeqCst), 1);
+        drop(held);
+    }
+    watcher.tick(&identity()).await;
+    watcher.tick(&identity()).await;
     assert_eq!(browser.0.load(Ordering::SeqCst), 0);
     if case == Case::PriorManual {
         o.store.change("INSERT INTO humanstop_interrupts(intent_id,session_ref,native_turn_id,state,updated_at)
@@ -230,16 +259,7 @@ async fn run_ticks(case: Case) {
     }
     let c = Connection::open(o.store.db.with_extension("human-requests.sqlite")).unwrap();
     if case == Case::Reject {
-        use herder::application::human_request::{Scope, Store, delivery_key};
-        let raw: String = c
-            .query_row("SELECT scope FROM requests", [], |r| r.get(0))
-            .unwrap();
-        let scope: Scope = serde_json::from_str(&raw).unwrap();
-        let questions = Store::open(&o.store.db.with_extension("human-requests.sqlite")).unwrap();
-        let id = questions.pending(&scope).unwrap().request_id;
-        questions
-            .admit(&scope, &id, "6944969d-ac29-5003-fba0-a545f0c2891c")
-            .unwrap();
+        // A later independent input can proceed without resolving a question.
         o.native.reject_submit.store(false, Ordering::SeqCst);
         initial
             .call(
@@ -250,15 +270,12 @@ async fn run_ticks(case: Case) {
                     session_ref: o.session.clone(),
                     message: "answer".into(),
                     mode: catalog::DeliveryMode::Start,
-                    request_key: delivery_key(&id),
+                    request_key: "next-input".into(),
                     sender: None,
                     expected_turn: None,
                 }),
             )
             .await;
-        questions
-            .confirm(&scope, &id, &serde_json::json!({"native_id":"reply"}))
-            .unwrap();
         for _ in 0..2 {
             o.store.change("UPDATE settings SET value_json=json_set(value_json,'$.due',0,'$.at',1,'$.last_restart',1) WHERE setting_key='session-stall' AND scope LIKE '%\"stall\"%'");
             tick().tick(&identity()).await;
@@ -269,12 +286,12 @@ async fn run_ticks(case: Case) {
         c.query_row("SELECT count(*) FROM requests", [], |r| r
             .get::<_, usize>(0))
             .unwrap(),
-        1
+        0
     );
 }
 
 #[tokio::test]
-async fn watchdog_tick_restarts_three_times_then_asks_once() {
+async fn watchdog_tick_restarts_three_times_without_an_owner_gate() {
     run_ticks(Case::Auto).await;
     run_ticks(Case::Normal).await;
 }
@@ -298,3 +315,6 @@ async fn watchdog_proven_unsent_retries_and_rejected_delivery_escalates() {
         run_ticks(case).await;
     }
 }
+// A finished turn continues on the same tick; the stand is shared.
+#[path = "auto_continue.rs"]
+mod auto_continue;

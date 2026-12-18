@@ -124,7 +124,7 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
 const makeFacade = call => {
   const facade = {};
   facade.ask = (prompt, options = {}, schemaConstraint) => __ask(call, prompt, options, schemaConstraint);
-  facade.agent = (harness, model) => ({ ask: (prompt, options = {}) => harness === "deepseek" && (options.tools || options.finalSchema) ? call("agent.ask", { harness, model, prompt, options }) : facade.ask(prompt, { ...options, harness, model }) });
+  facade.agent = (harness, model) => ({ ask: (prompt, options = {}) => __TOOL_OWNERS__.includes(harness) && (options.tools || options.finalSchema) ? call("agent.ask", { harness, model, prompt, options }) : facade.ask(prompt, { ...options, harness, model }) });
   facade.sleep = value => call("sleep", { value });
   facade.wait = condition => call("wait", condition);
   facade.mcp = (target, tool, args) => call("mcp", { target, tool, args });

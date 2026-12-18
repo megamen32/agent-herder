@@ -9,7 +9,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   const records = existsSync(trace) ? readFileSync(trace, "utf8").trimEnd().split("\n").map(row => JSON.parse(row)) : [];
   let result = null;
   if (method === "initialize") {
-    result = { harness, capabilities: { methods, deliveryModes: ["queue"], nativeProtocol: "direct-cdp",
+    result = { harness, capabilities: { methods, quotaFallback: true, deliveryModes: ["queue"], nativeProtocol: "direct-cdp",
       controlCapabilities: { cancelTurn: true }, browserFeatures: { attachments: true } } };
   } else if (method === "getSession") {
     result = { harness, id: params.id, status: "idle", cwd: process.cwd(), meta: { nativeStateObserved: true } };

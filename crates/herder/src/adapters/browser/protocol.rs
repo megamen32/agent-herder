@@ -7,36 +7,9 @@ use serde_json::{Value, json};
 use std::{io, path::Path};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 const MAX_FRAME: usize = 4 * 1024 * 1024;
-mod methods; mod watchdog;
+mod error; mod methods; mod model; mod watchdog; mod retry;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RpcError {
-    Invalid,
-    Protocol,
-    Unsupported,
-    Identity,
-    Missing,
-    Unavailable,
-    TabLimit,
-    TooLarge,
-    Parse,
-}
-impl RpcError {
-    fn frame(self, id: &Value) -> Value {
-        let (code, message) = match self {
-            Self::Parse => (-32700, "invalid JSON"),
-            Self::Protocol => (-32600, "invalid request or adapter initialization sequence"),
-            Self::Unsupported => (-32601, "method is not supported by this browser adapter"),
-            Self::Invalid => (-32602, "invalid browser adapter parameters"),
-            Self::Identity => (-32000, "provider, account or target identity mismatch"),
-            Self::Missing => (-32000, "browser session not found"),
-            Self::Unavailable => (-32000, "scoped browser operation unavailable"),
-            Self::TabLimit => return json!({"jsonrpc":"2.0","id":id,"error":crate::adapters::ahap::tab_limit::error()}),
-            Self::TooLarge => (-32001, "AHAP frame exceeds 4 MiB"),
-        };
-        json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
-    }
-}
+pub(super) use error::RpcError;
 fn capabilities(config: &Config) -> Value {
     let provider = config.provider;
     let transport = if config.extension.is_some() {
@@ -47,20 +20,20 @@ fn capabilities(config: &Config) -> Value {
         "direct-cdp"
     };
     let methods = methods::available(provider, transport == "bezbrowser");
-    json!({"harness":provider.name(),"name":match provider { Provider::ChatGpt => "ChatGPT", Provider::DeepSeek => "DeepSeek", Provider::Zai => "Z.ai" },
-        "capabilities":{"singleTurn":matches!(provider, Provider::ChatGpt),"nativeProtocol":transport,"methods":methods,"deliveryModes":["queue"],
+    crate::adapters::ahap_dispatch::manifest::browser_init(json!({"harness":provider.name(),"name":match provider { Provider::ChatGpt => "ChatGPT", Provider::DeepSeek => "DeepSeek", Provider::Zai => "Z.ai" },
+        "capabilities":{"singleTurn":false,"liveEmptyValid":matches!(provider, Provider::ChatGpt | Provider::Zai),"liveCache":matches!(provider, Provider::ChatGpt | Provider::Zai),"noSessionConvert":matches!(provider, Provider::ChatGpt | Provider::Zai),"quotaFallback":true,"nativeProtocol":transport,"methods":methods,"deliveryModes":["queue"],
         "controlCapabilities":{"cancelTurn":true,"permissionReply":false,"steer":false},
-        "browserFeatures":{"projects":false,"modelSwitch":false,"attachments":true,
+        "browserFeatures":{"projects":false,"modelSwitch":matches!(provider, Provider::ChatGpt),"attachments":true,
             "accountArchiveViaCdp":methods.contains(&"archiveSession"),
             "guardedRecovery":provider.supports_guarded_recovery(),
             "attachmentCaptionRequired":provider.requires_attachment_caption(),
-            "maxAttachments":crate::domain::attachment::MAX_ATTACHMENTS,"maxAttachmentBytes":super::MAX_ATTACHMENT_BYTES}}})
+            "maxAttachments":crate::domain::attachment::MAX_ATTACHMENTS,"maxAttachmentBytes":super::MAX_ATTACHMENT_BYTES}}}))
 }
 
 use methods::{limit, message_response};
 pub(super) use methods::stored_error;
 
-fn session_id(params: &Value) -> Result<&str, RpcError> {
+pub(super) fn session_id(params: &Value) -> Result<&str, RpcError> {
     params["id"]
         .as_str()
         .filter(|id| !id.is_empty() && id.len() <= 512)
@@ -82,7 +55,7 @@ fn send_options(
     if options.keys().any(|key| {
         !matches!(
             key.as_str(),
-            "message" | "attachments" | "inputId" | "queue" | "activeTurnOnly" | "steer" | "start"
+            "message" | "attachments" | "inputId" | "queue" | "activeTurnOnly" | "steer" | "start" | "model"
         )
     }) || ["activeTurnOnly", "start", "steer"].iter().any(|key| {
         options
@@ -130,7 +103,7 @@ struct Runner {
 }
 
 impl Runner {
-    async fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+    async fn dispatch_once(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
         let config = &self.config;
         if method == "initialize" {
             if self.initialized
@@ -165,7 +138,7 @@ impl Runner {
             return Ok(Value::Null);
         }
         if !self.ready { return Err(RpcError::Protocol); }
-        if method == "watchdogObserve" { return watchdog::observe(config, params).await; }
+        if method == "watchdogObserve" { return watchdog::observe(config, params, self.sessions.as_mut()).await; }
         if method == "listSessions" {
                 let options = params.get("options");
                 if options.is_some_and(|v| !v.is_object()) {
@@ -282,7 +255,7 @@ impl Runner {
                 let mut result =
                     json!({"inputId":key,"sessionId":id,"harness":config.provider.name()});
                 let admission = match sessions
-                    .send(config, id, key, text, &files, recovery.as_ref())
+                    .send(config, id, key, text, &files, recovery.as_ref(), model::send_model(&params["options"])?)
                     .await
                 {
                     Ok(native) => {
@@ -307,7 +280,7 @@ impl Runner {
                 result["admission"] = json!(admission); if let Some(warning) = sessions.take_foreign_warning() { result["warning"] = warning; }
                 Ok(result)
             }
-            _ => Err(RpcError::Unsupported),
+            _ => super::sessions::handoff::dispatch(sessions, config, method, params).await,
         }
     }
 }
@@ -411,11 +384,10 @@ pub(super) async fn serve(
             let result = runner.dispatch(method, params).await;
             let shutdown = method == "shutdown" && result.is_ok();
             let response = match result {
-                Ok(value) => {
-                    let mut frame = json!({"jsonrpc":"2.0","id":id});
-                    frame["result"] = value;
-                    frame
-                }
+                Ok(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
+                // Legacy callers keep the exact refusal; hint-aware callers decide at the cap.
+                Err(RpcError::TabLimit(_) | RpcError::TabAsk) if !crate::adapters::ahap::tab_limit::hints(method, params) => RpcError::TabLimit([0;8]).frame(id),
+                Err(RpcError::TabAsk) => runner.tab_ask(id).await,
                 Err(error) => error.frame(id),
             };
             write_response(&mut output, id, response).await?;
@@ -593,7 +565,7 @@ mod tests {
         assert_eq!(message_response(json!([]), false).unwrap(), json!([]));
     }
 
-    fn config(provider: Provider) -> Config {
+    pub(super) fn config(provider: Provider) -> Config {
         Config {
             provider,
             endpoint: String::new(),

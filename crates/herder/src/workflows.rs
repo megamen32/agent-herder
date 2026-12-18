@@ -6,6 +6,8 @@
 //! is recorded.
 
 use crate::{
+    adapters::ahap_dispatch::manifest,
+    domain::harness_caps::{leader_model, workflow_target},
     application::automation_jobs::{JobRecord, JobRegistry, JobState},
     auth::identity::ConnectionIdentity,
     mcp::{
@@ -497,10 +499,9 @@ fn effective_effort(
     Ok(normalize_effort(options_effort)?.or_else(|| default_effort(model).map(str::to_owned)))
 }
 
-fn is_codex_dispatch(harness: Option<&str>, remote: bool) -> bool {
-    harness
-        .map(|harness| harness.eq_ignore_ascii_case("codex"))
-        .unwrap_or(!remote)
+fn native_dispatch(harness: Option<&str>, remote: bool) -> bool {
+    let id = harness.unwrap_or(if remote { "" } else { manifest::DEFAULT });
+    manifest::caps(&id.to_ascii_lowercase()).native_workflow_turns
 }
 
 fn model_for_create(is_codex: bool, forward_model: bool, model: Option<&str>) -> Option<String> {
@@ -1008,7 +1009,7 @@ impl Default for AskObservation {
 
 pub trait WorkflowCompletionReader: Send + Sync {
     fn harness(&self) -> &'static str {
-        "codex"
+        manifest::DEFAULT
     }
 
     fn observe(
@@ -1372,7 +1373,7 @@ pub fn codex_ask_observation(
     }
 }
 
-fn normalize_workflow_args(args: Value) -> Value {
+pub(crate) fn normalize_workflow_args(args: Value) -> Value {
     match args {
         Value::String(raw) => serde_json::from_str::<Value>(&raw)
             .ok()
@@ -1900,8 +1901,8 @@ impl WorkflowApplication {
         &self, name: String, source: String, args: Value, cpu_limit: Option<u64>,
         manual_key: Option<String>, cron: Option<&CronOccurrence>, leader: Option<Value>,
     ) -> Result<JobRecord, &'static str> {
+        let (args, manual_key) = crate::application::claude_web_parent::limit_handoff::ingress(&name, args, manual_key)?;
         if manual_key.as_ref().is_some_and(|key| key.is_empty() || key.len() > 200) { return Err("workflow_request_key_invalid"); }
-        // Keep retries compatible with runs admitted before string arguments were normalized.
         let args_key = format!(
             "{}{}{}",
             digest(args.to_string().as_bytes()),
@@ -2030,7 +2031,7 @@ impl WorkflowApplication {
         if !created {
             if manual_key.is_some() && job.metadata.as_ref().is_none_or(|existing| {
                 let requested = existing.get("requested_cpu_limit_ms").unwrap_or(&existing["cpu_limit_ms"]);
-                existing["args"] != metadata["args"] || requested != &metadata["requested_cpu_limit_ms"] || existing["leader"] != metadata["leader"]
+                !crate::application::claude_web_parent::limit_handoff::same_input(&name, &existing["args"], &metadata["args"]) || requested != &metadata["requested_cpu_limit_ms"] || existing["leader"] != metadata["leader"]
             }) {
                 return Err("workflow_request_key_conflict");
             }
@@ -2633,7 +2634,7 @@ impl WorkflowApplication {
                 self.arm_resource(&job.id, source, call);
             }
             for call in pending.iter().filter(|call| call.kind == "agent.ask") {
-                if call.args["harness"] == "deepseek"
+                if call.args["harness"].as_str().is_some_and(|id| crate::adapters::profiles::profile(id).tool_loop)
                     && (call.args["options"]["tools"].is_array()
                         || !call.args["options"]["finalSchema"].is_null())
                 {
@@ -4372,7 +4373,7 @@ impl WorkflowApplication {
                     };
                     let next_attempt = attempts + 1;
                     let is_codex = dispatch["is_codex"].as_bool().unwrap_or_else(|| {
-                        is_codex_dispatch(
+                        native_dispatch(
                             call.args["harness"].as_str(),
                             dispatch["remote"].as_bool().unwrap_or(false),
                         )
@@ -4666,8 +4667,7 @@ impl WorkflowApplication {
                     config["native_session_id"].as_str().map(str::to_owned),
                 ))
             } else {
-                let is_codex = host.reader.harness() != "opencode";
-                let model = model_for_create(is_codex, false, config["model"].as_str());
+                let model = leader_model(manifest::caps(host.reader.harness()), config["model"].as_str());
                 let request = catalog::Request::Create(catalog::Create::Named {
                     instance_ref: config["instance"]
                         .as_str()
@@ -5605,13 +5605,10 @@ impl WorkflowApplication {
         let remote_instance = args["instance"]
             .as_str()
             .filter(|instance| !instance.is_empty() && *instance != host.instance_ref);
-        let local_opencode = remote_instance.is_none() && host.reader.harness() == "opencode";
-        let harness = if local_opencode {
-            Some("opencode")
-        } else {
-            args["harness"].as_str()
-        };
-        let is_codex = is_codex_dispatch(harness, remote_instance.is_some());
+        let local = remote_instance.is_none().then(|| host.reader.harness());
+        let (harness, bound) = workflow_target(
+            local.map(|id| (id, manifest::caps(id))), args["harness"].as_str());
+        let is_codex = native_dispatch(harness, remote_instance.is_some());
         if mutating && (!is_codex || remote_instance.is_some() || schema.is_some()) {
             fail("mutating ask requires a local Codex worker without schema corrections");
             return;
@@ -5624,7 +5621,7 @@ impl WorkflowApplication {
             return;
         };
         let instance = remote_instance.unwrap_or(&host.instance_ref);
-        let harness = harness.unwrap_or(if is_codex { "codex" } else { "" });
+        let harness = harness.unwrap_or(if is_codex { manifest::DEFAULT } else { "" });
         let model = args["model"].as_str();
         let cwd = args["cwd"]
             .as_str()
@@ -5724,7 +5721,7 @@ impl WorkflowApplication {
                 cwd: cwd.to_owned(),
                 model: model_for_create(
                     is_codex,
-                    remote_instance.is_some() || local_opencode,
+                    remote_instance.is_some() || bound,
                     model,
                 ),
                 reasoning_effort: is_codex.then(|| effort.clone()).flatten(),
@@ -15260,13 +15257,12 @@ mod tests {
                 .unwrap_err()
                 .contains("invalid workflow reasoning effort")
         );
-        assert!(is_codex_dispatch(None, false));
-        assert!(!is_codex_dispatch(None, true));
-        assert!(!is_codex_dispatch(Some("opencode"), false));
-        assert_eq!(
-            model_for_create(false, true, Some("remote-model")),
-            Some("remote-model".into())
-        );
+        assert!(native_dispatch(None, false));
+        assert!(!native_dispatch(None, true));
+        assert!(!native_dispatch(Some("opencode"), false));
+        assert!(native_dispatch(Some("CoDeX"), true));
+        let forward = !manifest::caps("custom-reader").model_at_create;
+        assert_eq!(model_for_create(false, forward, Some("remote-model")), Some("remote-model".into()));
         assert_eq!(model_for_create(false, false, Some("local-model")), None);
     }
 

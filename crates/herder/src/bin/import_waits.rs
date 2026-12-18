@@ -149,8 +149,9 @@ fn call(rpc: &mut stdio::Rpc, name: &str, args: Value) -> Result<Value> {
 }
 
 fn resolve(rpc: &mut stdio::Rpc, a: &Address) -> Result<String> {
-    if a.harness == "claude" && a.host_id.as_deref() == Some("claude-web") {
-        return Ok(format!("claude-web:{}", a.session_id));
+    use herder::local_owner::owner_enroll::profiles::{WEB_HOST, profile};
+    if profile(&a.harness).web_inventory && a.host_id.as_deref() == Some(WEB_HOST) {
+        return Ok(format!("{WEB_HOST}:{}", a.session_id));
     }
     let mut args = json!({"harness":a.harness,"native_session_id":a.session_id});
     if let Some(host) = &a.host_id {

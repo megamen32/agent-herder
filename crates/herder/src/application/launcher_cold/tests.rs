@@ -1,4 +1,65 @@
 use super::*;
+fn caps(provider: &str) -> HarnessCaps {
+    let mut caps = HarnessCaps::default();
+    match provider {
+        "codex" => {
+            caps.cold_capacity_recovery = true;
+            caps.cold_interrupted_recovery = true;
+            caps.cold_busy_queue = true;
+        }
+        "zcode" => caps.cold_transport_recovery = true,
+        "opencode" => caps.cold_error_recovery = true,
+        _ => (),
+    }
+    caps
+}
+fn candidate(scan: Scan, row: Listing<'_>, reads: usize, now: i64) -> bool {
+    super::candidate(&caps(row.source.provider), scan, row, reads, now)
+}
+fn discover<'a>(scan: Scan, row: Listing<'a>, n: Native<'a>, now: i64) -> Option<Boundary<'a>> {
+    super::discover(&caps(row.source.provider), scan, row, n, now)
+}
+fn next<'a>(a: &Attempt<'a>) -> Step<'a> {
+    super::next(&caps(a.claimed.map_or("", |b| b.source.provider)), a)
+}
+
+#[test]
+fn cold_decisions_require_advertised_features() {
+    let none = HarnessCaps::default();
+    for scan in [
+        Scan::Zcode,
+        Scan::OpenCode,
+        Scan::Capacity,
+        Scan::Interrupted,
+    ] {
+        assert!(!super::candidate(&none, scan, ROW, 0, NOW));
+    }
+    let custom = Source {
+        provider: "custom",
+        ..CODEX
+    };
+    let row = Listing {
+        source: custom,
+        ..ROW
+    };
+    assert!(super::candidate(
+        &caps("codex"),
+        Scan::Capacity,
+        row,
+        0,
+        NOW
+    ));
+    let a = Attempt {
+        claimed: Some(B),
+        fresh: Some(B),
+        admitted: true,
+        busy_writer: true,
+        receipt: Some(Admission::NotSubmitted),
+        ..Default::default()
+    };
+    assert_eq!(super::next(&none, &a), Step::Hold);
+    assert_eq!(super::next(&caps("codex"), &a), Step::ReadInbox);
+}
 
 const NOW: i64 = 3 * DAY;
 const CODEX: Source = Source {

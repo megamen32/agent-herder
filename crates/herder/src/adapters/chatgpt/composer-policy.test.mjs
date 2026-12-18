@@ -97,6 +97,45 @@ test('baseline switches a work-mode home composer to chat', async () => {
     visible: () => true, firstInventory: read => read(), list: async () => ({items: []}), fail: (_, reason) => { throw Error(reason); }});
   assert.equal(work, false);
 });
+test('a missing mode switch sends as is; a present one must say Chat', () => {
+  for (const [name, present, mode, pin, expected] of [
+    ['switch removed by the site', false, null, true, 'proceed'],
+    ['switch removed inside a conversation', false, null, false, 'proceed'],
+    ['already Chat', true, 'chat', true, 'proceed'],
+    ['already Chat inside a conversation', true, 'chat', false, 'proceed'],
+    ['Work on a new chat', true, 'work', true, 'switch'],
+    ['Work inside a conversation', true, 'work', false, 'refuse'],
+    ['unreadable switch', true, null, true, 'refuse'],
+  ]) assert.equal(composer.chatModeDecision({present, mode, pin}), expected, name);
+});
+test('a composer without the mode switch proceeds without waiting', async () => {
+  const form = {querySelector: () => null};
+  const editor = {value: '', closest: () => form, getAttribute: () => null};
+  const document = {querySelector: () => null, querySelectorAll: () => []};
+  const run = runInNewContext(source + '\nuseChatGptComposer', {document, navigation: {},
+    setTimeout: () => assert.fail('waited for a mode switch')});
+  assert.deepEqual(await run({op: 'baseline', scope: 'one', id: null, text: 'hello'}, {
+    exact: () => true, surface: () => ({editor, buttons: []}), sameAccount: async () => true,
+    visible: () => true, firstInventory: read => read(), list: async () => ({items: []}), fail: (_, reason) => { throw Error(reason); }}).then(users => users.length), 0);
+});
+test('a send is neither held nor refused when the mode switch is gone', async () => {
+  let clicked = 0, listener;
+  const form = {querySelector: () => null, addEventListener() {}};
+  const editor = {innerText: '', textContent: '', closest: () => form, getAttribute: () => null,
+    focus() { document.activeElement = this; }, addEventListener(_, fn) { listener = fn; }, removeEventListener() {}};
+  const button = {form, getAttribute: key => key === 'type' ? 'submit' : null, click() { clicked++; }};
+  const document = {querySelector: () => null, querySelectorAll: () => [], addEventListener() {},
+    execCommand(_, __, value) { editor.innerText = editor.textContent = value; listener(); }};
+  const run = runInNewContext(source + '\nuseChatGptComposer', {document, navigation: {addEventListener() {}},
+    AbortController, setTimeout: () => assert.fail('waited for a mode switch')});
+  const api = {exact: () => true, surface: () => ({editor, buttons: [button]}), sameAccount: async () => true,
+    visible: () => true, firstInventory: read => read(), list: async () => ({items: []}), fail: (_, reason) => { throw Error(reason); }};
+  const request = {scope: 'one', id: null, text: 'hello', ticket: 'ticket'};
+  assert.equal((await run({...request, op: 'baseline'}, api)).length, 0);
+  assert.equal(await run({...request, op: 'fill'}, api), true);
+  assert.equal(await run({...request, op: 'click'}, api), true);
+  assert.equal(clicked, 1);
+});
 test('Chrome paragraphs preserve blank lines and code indentation without flattening rich drafts', () => {
   const p = textContent => ({tagName: 'P', textContent, children: textContent ? [] : [{tagName: 'BR'}]});
   const childNodes = [p('Код'), p(''), p('  a < b')];

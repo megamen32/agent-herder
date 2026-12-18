@@ -78,6 +78,10 @@ fn scenario(mode: &str) {
     assert!(status.success(), "{mode} HTTP scenario failed");
 }
 #[test]
+fn shutdown_cuts_off_stalled_http_stream_before_systemd_deadline() {
+    scenario("drain")
+}
+#[test]
 fn none_loopback_create_deliver_and_panel() {
     scenario("none")
 }

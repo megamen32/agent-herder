@@ -885,7 +885,7 @@ impl Bridge {
         request.token = Some(token.clone());
         let id = token_claim_id(&token)?;
         let now = claim::now_seconds().map_err(unavailable)?;
-        let entry = Entry::new(owner.native_session_id.clone(), id, duration, now);
+        let entry = Entry::for_owner(owner, id, duration, now);
         let mut error = None;
         let response = lease_queue::apply_with(
             &lease_queue::directory(),

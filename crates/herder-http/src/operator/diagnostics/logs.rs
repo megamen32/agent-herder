@@ -26,7 +26,6 @@ fn redact(message: &str) -> String {
         r#"(?is)((?:\b(?:[\w-]*[_-])?(?:token|api[_-]?key|password|secret)|[?&](?:code|state))["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s&]+)"#,
         r"(?i)()(?:\bsk-|ghp_|github_pat_|xox[a-z]*-)[a-z0-9_./+=-]+",
         r"()eyJ[\w-]*\.[\w-]+\.[\w-]*",
-        r#"([=:]\s*["']?)[a-zA-Z0-9_+/-]{32,}=*"#,
     ].into_iter().map(|pattern| Regex::new(pattern).unwrap()).collect()
     });
     let mut text = ANSI.replace_all(message, "").into_owned();
@@ -36,6 +35,7 @@ fn redact(message: &str) -> String {
             text = masked;
         }
     }
+    text = redact_long_values(&text);
     text.replace("\r\n", "\n")
         .chars()
         .take(2000)
@@ -45,6 +45,27 @@ fn redact(message: &str) -> String {
             c => c,
         })
         .collect()
+}
+
+/// Masks long opaque values after `=`/`:`, except lowercase hex identifiers
+/// under identifier-like keys (session:…, rule_ref=…, "request_id":"…"),
+/// which the logs console needs for filtering by session.
+fn redact_long_values(text: &str) -> String {
+    static LONG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"([\w-]*)(["']?[=:]\s*["']?)([a-zA-Z0-9_+/-]{32,}=*)"#).unwrap()
+    });
+    static ID_KEY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:(?:^|[_-])(?:session|rule|ref|thread|turn|execution)|(?:^|_)(?:request|session|thread|turn|run|job|execution)_id)$").unwrap()
+    });
+    static HEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{32,64}$").unwrap());
+    LONG.replace_all(text, |c: &regex::Captures| {
+        if ID_KEY.is_match(&c[1]) && HEX.is_match(&c[3]) {
+            c[0].to_string()
+        } else {
+            format!("{}{}[REDACTED]", &c[1], &c[2])
+        }
+    })
+    .into_owned()
 }
 
 fn single_line(text: &str) -> String {
@@ -62,6 +83,23 @@ struct LogEntry {
     unit: &'static str,
     target: String,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor: Option<String>,
+}
+
+fn journal_cursor(e: &Value) -> Option<String> {
+    e["__CURSOR"]
+        .as_str()
+        .filter(|c| valid_cursor(c))
+        .map(str::to_owned)
+}
+
+fn valid_cursor(cursor: &str) -> bool {
+    !cursor.is_empty()
+        && cursor.len() <= 256
+        && cursor
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b";=".contains(&c))
 }
 
 fn parse_journal_line(line: &[u8]) -> Option<LogEntry> {
@@ -104,6 +142,7 @@ fn parse_journal_line(line: &[u8]) -> Option<LogEntry> {
         unit: UNIT,
         target: single_line(&redact(target)),
         message,
+        cursor: journal_cursor(&e),
     })
 }
 
@@ -125,6 +164,7 @@ fn collapse(entries: impl Iterator<Item = LogEntry>) -> Vec<Row> {
         {
             row.count += 1;
             row.last_time = entry.time;
+            row.first.cursor = entry.cursor.or(row.first.cursor.take());
         } else {
             rows.push(Row {
                 last_time: entry.time.clone(),
@@ -141,6 +181,7 @@ pub(super) struct LogQuery {
     lines: Option<String>,
     since: Option<String>,
     level: Option<String>,
+    after: Option<String>,
 }
 
 impl LogQuery {
@@ -151,6 +192,11 @@ impl LogQuery {
             .filter(|n| *n > 0)
             .unwrap_or(400)
             .min(2000)
+    }
+    /// Journal cursor of the last row the client already has: only newer
+    /// records are read, so live polling stays cheap on large journals.
+    fn after(&self) -> Option<&str> {
+        self.after.as_deref().filter(|c| valid_cursor(c))
     }
     fn since(&self) -> Option<&str> {
         self.since.as_deref().filter(|s| {
@@ -171,11 +217,13 @@ fn response(input: &[u8], q: &LogQuery, at: &str) -> Value {
     };
     let records = input.split(|c| *c == b'\n').filter(|s| !s.is_empty());
     let truncated = records.clone().count() >= q.limit();
-    let rows = collapse(
-        records
-            .filter_map(parse_journal_line)
-            .filter(|e| e.priority <= max_priority),
-    );
+    let entries: Vec<_> = records.filter_map(parse_journal_line).collect();
+    let cursor = entries
+        .iter()
+        .rev()
+        .find_map(|e| e.cursor.clone())
+        .or_else(|| q.after().map(str::to_owned));
+    let rows = collapse(entries.into_iter().filter(|e| e.priority <= max_priority));
     let lines: Vec<_> = rows
         .iter()
         .map(|row| {
@@ -193,7 +241,7 @@ fn response(input: &[u8], q: &LogQuery, at: &str) -> Value {
             line
         })
         .collect();
-    json!({"at":at,"unit":UNIT,"truncated":truncated,"since":q.since(),"lines":lines,"rows":rows})
+    json!({"at":at,"unit":UNIT,"truncated":truncated,"since":q.since(),"cursor":cursor,"lines":lines,"rows":rows})
 }
 
 fn journal(q: &LogQuery) -> Option<Vec<u8>> {
@@ -212,7 +260,9 @@ fn journal(q: &LogQuery) -> Option<Vec<u8>> {
         "-n",
         &q.limit().to_string(),
     ]);
-    if let Some(date) = q.since() {
+    if let Some(cursor) = q.after() {
+        cmd.arg(format!("--after-cursor={cursor}"));
+    } else if let Some(date) = q.since() {
         cmd.arg("--since").arg(date);
     }
     let mut child = cmd
@@ -349,6 +399,7 @@ mod tests {
             lines: None,
             since: None,
             level: None,
+            after: None,
         };
         let data = response(input.as_bytes(), &q, "now");
         assert_eq!(data["rows"][0]["unit"], UNIT);
@@ -389,6 +440,7 @@ mod tests {
                 lines: Some("6".into()),
                 since: Some("today".into()),
                 level: Some(level.into()),
+                after: None,
             };
             let data = response(input.as_bytes(), &query, "now");
             assert_eq!(data["rows"].as_array().unwrap().len(), expected);
@@ -406,5 +458,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn keeps_hex_identifiers_under_id_keys_and_masks_other_long_values() {
+        let session = "3e40416c1ce7aadff0043cf672b9d7a6";
+        for text in [
+            format!("session:{session} stalled"),
+            format!("rule_ref=wait-rule:{session}{session} reason=x"),
+            format!(r#"{{"request_id":"{session}","status":200}}"#),
+        ] {
+            assert_eq!(redact(&text), text);
+        }
+        for secret in [
+            format!("key={session}"),
+            format!("session:{}", "A".repeat(40)),
+            format!("value: {session}"),
+            format!("digest={session}"),
+            format!("id={session}"),
+        ] {
+            assert!(redact(&secret).contains("[REDACTED]"), "{secret}");
+        }
+    }
+
+    #[test]
+    fn response_returns_journal_cursor_for_incremental_polling() {
+        let input = [
+            ("s=a;i=1", "one"),
+            ("s=a;i=2", "one"),
+            ("bad cursor!", "two"),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, (c, m))| {
+            json!({"__REALTIME_TIMESTAMP":i.to_string(),"__CURSOR":c,"PRIORITY":"6","MESSAGE":m})
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+        let mut q = LogQuery {
+            lines: None,
+            since: None,
+            level: Some("info".into()),
+            after: None,
+        };
+        let data = response(input.as_bytes(), &q, "now");
+        assert_eq!(data["cursor"], "s=a;i=2");
+        assert_eq!(data["rows"][0]["cursor"], "s=a;i=2");
+        assert_eq!(data["rows"][0]["count"], 2);
+        assert!(data["rows"][1].get("cursor").is_none());
+        q.after = Some("s=a;i=9".into());
+        assert_eq!(response(b"", &q, "now")["cursor"], "s=a;i=9");
+        q.after = Some("--evil".into());
+        assert!(q.after().is_none());
+        assert!(response(b"", &q, "now")["cursor"].is_null());
     }
 }

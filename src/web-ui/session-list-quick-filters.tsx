@@ -26,6 +26,8 @@ export type SessionQuickFilterCounts = {
 export type SessionQuickFiltersProps = {
   counts: SessionQuickFilterCounts;
   status: SessionStatusFilter;
+  /** Status all does not imply the period and other filters are cleared. */
+  allActive?: boolean;
   onStatusChange: (status: SessionStatusFilter) => void;
   /** Выбранная среда фильтра: пустая строка — все среды. */
   harness: string;
@@ -52,11 +54,11 @@ export function harnessLabel(harness: string): string {
   return known[harness] || harness;
 }
 
-export function SessionQuickFilters({ counts, status, onStatusChange, harness, onHarnessChange }: SessionQuickFiltersProps) {
+export function SessionQuickFilters({ counts, status, allActive = true, onStatusChange, harness, onHarnessChange }: SessionQuickFiltersProps) {
   const buttons: { key: string; label: string; count?: number; pressed: boolean; onClick: () => void }[] = [
     { key: "working", label: "Работают", count: counts.working, pressed: status === "working", onClick: () => onStatusChange("working") },
     { key: "waiting", label: "Ждут задачи", count: counts.waiting, pressed: status === "waiting", onClick: () => onStatusChange("waiting") },
-    { key: "all", label: "Все", count: counts.total, pressed: status === "all", onClick: () => onStatusChange("all") },
+    { key: "all", label: "Все", count: allActive ? counts.total : undefined, pressed: status === "all" && allActive, onClick: () => onStatusChange("all") },
   ];
   for (const entry of counts.byHarness) {
     if (!entry.harness) continue;
@@ -70,7 +72,7 @@ export function SessionQuickFilters({ counts, status, onStatusChange, harness, o
   }
   return <div className="session-quick-filters" role="group" aria-label="Быстрый фильтр сессий">
     {buttons.filter(button=>button.key==="all" || button.key==="working" || (button.count??0)>0).map((button) => <button key={button.key} type="button" className={`session-quick-chip ${button.pressed ? "pressed" : ""}`}
-      aria-pressed={button.pressed} onClick={button.onClick} title={button.pressed ? `${button.label}: фильтр включён` : `Показать только: ${button.label}`}>
+      aria-pressed={button.pressed} onClick={button.onClick} title={button.key==="all" ? "Показать все чаты за всё время" : button.pressed ? `${button.label}: фильтр включён` : `Показать только: ${button.label}`}>
       <span>{button.label}</span>{button.count !== undefined && <b>{button.count}</b>}
     </button>)}
   </div>;

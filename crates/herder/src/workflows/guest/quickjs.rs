@@ -152,7 +152,7 @@ fn run_replay(input: ReplayInput<'_>, controls: ReplayControls) -> StepResult {
         };
         ctx.eval::<(), _>(format!(
             "{}\n{{\n{}\nglobalThis.__args = {args_literal};\n{}\n}}",
-            PRELUDE,
+            PRELUDE.replace("__TOOL_OWNERS__", &serde_json::json!(crate::adapters::profiles::TOOL_OWNERS).to_string()),
             source,
             r#"
 globalThis.__result = undefined;

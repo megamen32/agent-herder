@@ -176,6 +176,32 @@ fn startup_failure_and_process_death_do_not_restore_a_builtin() {
     };
     assert!(connect(&dir.path().join("missing")).is_err());
     let adapter = connect(&node).unwrap();
+    let caps = adapter.harness_caps().unwrap();
+    assert!(!caps.stop_fence);
+    assert!(caps.quota_fallback);
+    let call = crate::application::launcher_mutation::Call {
+        provider: "chatgpt",
+        caps: &caps,
+        id: "s1",
+        human: false,
+        message: "",
+        input_id: None,
+        expected_cwd: None,
+        requested_at: None,
+        autopilot: false,
+    };
+    assert_eq!(
+        crate::application::launcher_mutation::plan(
+            call,
+            crate::application::launcher_mutation::Op::Stop
+        ),
+        [
+            crate::application::launcher_mutation::Step::RequireAdapter,
+            crate::application::launcher_mutation::Step::Native(
+                crate::application::launcher_mutation::Op::Stop
+            )
+        ]
+    );
     for method in ["init", "findNamedSessions"] {
         assert!(matches!(
             adapter.call(method, json!({})),

@@ -2,14 +2,15 @@
 //! persist the claim before rereading native state. Only the winner owns a Ticket.
 #[cfg(test)]
 mod tests;
-use super::launcher_identity::{admission, Admission, SendFacts};
-use super::launcher_models::{candidates, first_attempt, Mode};
+use super::launcher_identity::{Admission, SendFacts, admission};
+use super::launcher_models::{Mode, candidates, first_attempt};
+use crate::domain::harness_caps::HarnessCaps;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind<'a> {
     Quota,
     Provider,
-    Codex429,
+    RateLimit429,
     Cohort {
         authorization: &'a str,
         completed: i64,
@@ -34,10 +35,11 @@ pub struct Proof<'a> {
 
 #[derive(Clone, Copy)]
 pub struct Read<'a> {
-    pub snapshot: Option<&'a OpenCode<'a>>,
+    pub snapshot: Option<&'a NativeSnapshot<'a>>,
     pub session: &'a str,
     pub cwd: &'a str,
     pub harness: &'a str,
+    pub caps: &'a HarnessCaps,
     pub model: &'a str,
     pub proof: Proof<'a>,
     pub completed: i64,
@@ -50,9 +52,9 @@ pub struct Read<'a> {
     pub allowed: &'a [&'a str],
 }
 
-/// Facts from the five OpenCode reads. Missing or malformed responses yield
+/// Facts from native reads. Missing or malformed responses yield
 /// no snapshot. Token covers the ordered metadata projection, never user text.
-pub struct OpenCode<'a> {
+pub struct NativeSnapshot<'a> {
     pub session: &'a str,
     pub cwd: &'a str,
     pub model: &'a str,
@@ -69,7 +71,7 @@ pub struct OpenCode<'a> {
     pub token: &'a str,
 }
 
-fn reread(r: Read, s: &OpenCode) -> bool {
+fn reread(r: Read, s: &NativeSnapshot) -> bool {
     let Kind::Continuation {
         native,
         token,
@@ -79,7 +81,7 @@ fn reread(r: Read, s: &OpenCode) -> bool {
     else {
         return false;
     };
-    r.harness == "opencode"
+    r.caps.quota_operator
         && (s.session, s.cwd, s.model) == (r.session, r.cwd, r.proof.route)
         && r.model == s.model
         && s.outcome == "failed"
@@ -129,7 +131,7 @@ pub struct Record<'a> {
 fn valid(p: Proof, r: Read, now: i64) -> bool {
     if !r.safe
         || p != r.proof
-        || !matches!(r.harness, "opencode" | "codex" | "zcode")
+        || !(r.caps.quota_wait || r.caps.quota_fallback || r.caps.quota_operator)
         || [r.session, r.cwd, r.model, p.turn, p.input, p.route]
             .iter()
             .any(|v| v.trim().is_empty())
@@ -137,15 +139,15 @@ fn valid(p: Proof, r: Read, now: i64) -> bool {
         return false;
     }
     match p.kind {
-        Kind::Quota => r.wait || r.fallback,
-        Kind::Codex429 => r.harness == "codex" && r.wait,
+        Kind::Quota => r.wait && r.caps.quota_wait || r.fallback && r.caps.quota_fallback,
+        Kind::RateLimit429 => r.caps.quota_retry_429 && r.caps.quota_wait && r.wait,
         Kind::Provider => {
-            r.harness == "opencode"
+            r.caps.quota_operator
                 && r.fallback
                 && (0..=86_400_000).contains(&now.saturating_sub(r.completed))
         }
         Kind::Cohort { authorization, .. } | Kind::Continuation { authorization, .. } => {
-            r.harness == "opencode"
+            r.caps.quota_operator
                 && (8..=256).contains(&authorization.len())
                 && authorization.as_bytes()[0].is_ascii_alphanumeric()
                 && authorization
@@ -226,13 +228,13 @@ pub fn enroll<'a>(
                 {
                     return None;
                 }
-                if p.kind == Kind::Codex429 && o.proof.kind == Kind::Codex429 {
+                if p.kind == Kind::RateLimit429 && o.proof.kind == Kind::RateLimit429 {
                     attempts = o.attempts;
                 }
             }
             if p.kind == Kind::Provider {
                 Mode::ProviderFailure
-            } else if r.wait {
+            } else if r.wait && r.caps.quota_wait {
                 Mode::Wait
             } else {
                 Mode::Fallback
@@ -246,12 +248,17 @@ pub fn enroll<'a>(
         &routes[..1]
     };
     let fallback =
-        if r.harness == "codex" || !r.fallback && matches!(mode, Mode::Wait | Mode::Fallback) {
+        if matches!(mode, Mode::Wait | Mode::Fallback) && (!r.caps.quota_fallback || !r.fallback) {
             &[][..]
         } else {
             configured
         };
-    let models = candidates(fallback, current, mode);
+    let models = candidates(
+        fallback,
+        current,
+        mode,
+        r.caps.quota_continuation_prefix.as_deref(),
+    );
     if models.is_empty()
         || matches!(mode, Mode::Cohort | Mode::Continuation)
             && !models.iter().any(|m| r.allowed.contains(m))

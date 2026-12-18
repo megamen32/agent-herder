@@ -189,7 +189,7 @@ pub fn serve() -> io::Result<()> {
             .build()
             .map_err(io::Error::other)?,
     };
-    let profile = Profile::new("minimax-code", METHODS).unwrap();
+    let profile = Profile::new("minimax-code", METHODS).unwrap().with_launcher_caps(&["quickNoList", "quickDirectFirst", "quickDirectOnly", "noSessionConvert", "quotaFallback"]);
     stdio::serve(&profile, io::stdin().lock(), io::stdout().lock(), |c| port.invoke(c))
 }
 #[test]
@@ -239,7 +239,7 @@ fn ahap_reads_only_live_leases_and_canonical_workspace() {
         rt: tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap(),
         client: reqwest::Client::new(),
     };
-    let profile = Profile::new("minimax-code", METHODS).unwrap();
+    let profile = Profile::new("minimax-code", METHODS).unwrap().with_launcher_caps(&["quickNoList", "quickDirectFirst", "quickDirectOnly", "noSessionConvert"]);
     let input =
         br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"harness":"minimax-code","ahapVersion":"0.1"}}
 {"jsonrpc":"2.0","id":2,"method":"init","params":{}}
