@@ -1,0 +1,39 @@
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Case {
+    Continue,
+    Stalled,
+    Limit,
+    Question,
+    Unattributed,
+    Off,
+    Held,
+    /// A finished session nobody watched, as after a rollout, until a new input arrives.
+    Resting,
+    /// The page probe never correlates its input; the history read settles the turn.
+    Flaps,
+    /// The first delivery fails before any intent exists.
+    Retry,
+    /// The mode is switched off between that failure and the next check.
+    OffAfterRefusal,
+    /// The adapter takes the message and loses the acknowledgement.
+    LostAck,
+    /// A person chatting from claude.ai is the parent.
+    CloudParent,
+    /// Four different answers in a row keep going: a new answer is progress.
+    Progress,
+    /// Every delivery fails before any intent exists.
+    GivesUp,
+    /// Another holder keeps the write gate busy for the first checks: the watchdog queues
+    /// behind it with a growing wait instead of giving up each tick, and still continues.
+    Starved,
+    /// The turn starts and finishes between two checks: the watchdog never sees it run, but
+    /// the input is newer than anything it knew at its start.
+    Missed,
+    /// The acknowledgement of the continuation is lost for good, then the page moves on.
+    Unproven,
+    /// No snapshot at all: the watchdog waits for a long enough run, then continues once with
+    /// a warning instead of asking a person.
+    Blind,
+}
