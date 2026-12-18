@@ -1,0 +1,59 @@
+use super::*;
+
+pub(super) struct MessageReader(pub(super) Arc<Mutex<NativeReader>>);
+
+impl ScopedMessageReader for MessageReader {
+    fn supports_native_pagination(&self) -> bool {
+        true
+    }
+    fn read_native_page(
+        &mut self,
+        target: &SessionAddress,
+        cursor: &str,
+    ) -> Result<Option<serde_json::Value>, ()> {
+        let reader = self.0.lock().map_err(|_| ())?.clone();
+        let target = target.clone();
+        let cursor = cursor.to_owned();
+        let messages = thread_block_on(async move {
+            reader
+                .reader
+                .get_session_messages_page(&target, &cursor)
+                .await
+        })
+        .map_err(|_| ())?;
+        Ok(Some(
+            json!({"messages":messages.messages,"next_cursor":messages.next}),
+        ))
+    }
+    fn read_message_snapshot(
+        &mut self,
+        target: &SessionAddress,
+    ) -> Result<Option<Vec<serde_json::Value>>, ()> {
+        let reader = self.0.lock().map_err(|_| ())?.clone();
+        let target = target.clone();
+        let messages = thread_block_on(async move {
+            let first = reader.reader.snapshot_messages(&target).await?;
+            if first != reader.reader.snapshot_messages(&target).await? {
+                return Err(ReadError("session changed during message snapshot".into()));
+            }
+            Ok(first)
+        })
+        .map_err(|_| ())?;
+        messages
+            .into_iter()
+            .map(|message| serde_json::to_value(message).map_err(|_| ()))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+    fn read_messages(&mut self, target: &SessionAddress) -> Result<serde_json::Value, ()> {
+        let reader = self.0.lock().map_err(|_| ())?.clone();
+        let target = target.clone();
+        let messages =
+            thread_block_on(async move { reader.messages(&target).await }).map_err(|_| ())?;
+        Ok(json!({
+            "messages": messages.messages,
+            "next_cursor": messages.next,
+            "complete": messages.next.is_none(),
+        }))
+    }
+}
