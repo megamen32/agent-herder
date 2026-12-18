@@ -1,5 +1,4 @@
 use super::*;
-use super::state::StateWritePlan;
 
 pub(super) use workflows_core::state_write::apply_write_plan;
 

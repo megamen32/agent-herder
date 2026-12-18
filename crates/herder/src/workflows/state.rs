@@ -1,6 +1,5 @@
 use super::*;
 pub(super) use workflows_core::state_write::StateWritePlan;
-pub(super) use workflows_core::store_model::validate_state_key;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_state_write(
