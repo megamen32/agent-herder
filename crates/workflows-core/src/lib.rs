@@ -14,3 +14,4 @@ pub mod model;
 pub mod retry;
 pub mod timers;
 pub mod exec_receipt;
+pub mod journal;

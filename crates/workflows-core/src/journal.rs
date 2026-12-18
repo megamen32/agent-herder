@@ -1,0 +1,232 @@
+//! Durable workflow journal: values, settlement ordering and guest replay responses.
+
+use crate::exec_receipt::{ExecError, ExecJournal, options_hash};
+use crate::model::PendingCall;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+pub type Journal = BTreeMap<String, JournalValue>;
+
+/// Loads the bounded result of a saved execution receipt for a guest replay.
+pub type ReplayLoader = Arc<dyn Fn(&ExecJournal) -> Result<Value, ExecError> + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum JournalValue {
+    Sequenced { settlement: JournalSettlement },
+    Exec {
+        native_exec: ExecJournal,
+        #[serde(default)]
+        rev: u64,
+        #[serde(default)]
+        issued_rev: u64,
+    },
+    Ok {
+        ok: bool,
+        value: Value,
+        #[serde(default)]
+        rev: u64,
+        #[serde(default)]
+        issued_rev: u64,
+    },
+    Err {
+        ok: bool,
+        error: String,
+        #[serde(default)]
+        rev: u64,
+        #[serde(default)]
+        issued_rev: u64,
+    },
+}
+
+impl JournalValue {
+    pub fn revision(&self) -> u64 {
+        match self {
+            Self::Ok { rev, .. } | Self::Err { rev, .. } | Self::Exec { rev, .. } => *rev,
+            Self::Sequenced { settlement } => settlement.result.revision(),
+        }
+    }
+
+    pub fn issued_revision(&self) -> u64 {
+        match self {
+            Self::Ok { issued_rev, .. } | Self::Err { issued_rev, .. } | Self::Exec { issued_rev, .. } => *issued_rev,
+            Self::Sequenced { settlement } => settlement.result.issued_revision(),
+        }
+    }
+
+    pub fn is_ok(&self) -> bool {
+        match self {
+            Self::Sequenced { settlement } => settlement.result.is_ok(),
+            Self::Exec { native_exec, .. } => native_exec.error.is_none(),
+            Self::Ok { .. } => true,
+            Self::Err { .. } => false,
+        }
+    }
+
+    pub fn native_receipt(&self) -> Option<&ExecJournal> {
+        match self {
+            Self::Sequenced { settlement } => settlement.result.native_receipt(),
+            Self::Exec { native_exec, .. } => Some(native_exec),
+            _ => None,
+        }
+    }
+}
+
+/// A durable completion order for runs admitted with native execution enabled.
+/// Legacy journals keep their original representation and replay semantics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalSettlement {
+    pub order: u64,
+    pub result: Box<JournalValue>,
+}
+
+pub fn sequence_journal(journal: &mut Journal) {
+    let mut next = journal
+        .values()
+        .filter_map(|value| match value {
+            JournalValue::Sequenced { settlement } => Some(settlement.order),
+            _ => None,
+        })
+        .max()
+        .map_or(0, |order| order.saturating_add(1));
+    for value in journal.values_mut() {
+        if !matches!(value, JournalValue::Sequenced { .. }) {
+            *value = JournalValue::Sequenced {
+                settlement: JournalSettlement {
+                    order: next,
+                    result: Box::new(value.clone()),
+                },
+            };
+            next = next.saturating_add(1);
+        }
+    }
+}
+
+pub fn journal_response(
+    answer: &JournalValue,
+    args: &Value,
+    native_loader: Option<&ReplayLoader>,
+) -> Value {
+    match answer {
+        JournalValue::Sequenced { settlement } => {
+            let mut response = journal_response(&settlement.result, args, native_loader);
+            response["ordered"] = json!(true);
+            response["resolutionOrder"] = json!(settlement.order);
+            response
+        }
+        JournalValue::Exec { native_exec: saved, .. } => {
+            let loaded = if should_read_receipt(saved, args) {
+                native_loader.map(|loader| loader(saved))
+            } else { None };
+            let transient = apply_loaded_receipt(saved, loaded);
+            transient.guest_response(args)
+        }
+        JournalValue::Ok { value, .. } => json!({"done": true, "ok": true, "value": value}),
+        JournalValue::Err { error, .. } => json!({"done": true, "ok": false, "error": error}),
+    }
+}
+pub fn should_read_receipt(saved: &ExecJournal, args: &Value) -> bool {
+    saved.options_hash == options_hash(args) && saved.prepared.is_some()
+}
+pub fn apply_loaded_receipt(saved: &ExecJournal, loaded: Option<Result<Value, ExecError>>) -> ExecJournal {
+    let mut transient = saved.clone();
+    match loaded {
+        Some(Ok(value)) => { transient.value = Some(value); transient.error = None; }
+        Some(Err(error)) => { transient.value = None; transient.error = Some(error); }
+        None => {}
+    }
+    transient
+}
+
+pub fn journal_revision(journal: &Journal) -> u64 {
+    journal
+        .values()
+        .map(JournalValue::revision)
+        .max()
+        .unwrap_or(0)
+}
+
+pub fn stamp_journal(journal: &mut Journal, call: &PendingCall, value: JournalValue) {
+    let rev = journal_revision(journal).saturating_add(1);
+    let value = match value {
+        JournalValue::Ok { ok, value, .. } => JournalValue::Ok {
+            ok,
+            value,
+            rev,
+            issued_rev: call.issued_rev,
+        },
+        JournalValue::Err { ok, error, .. } => JournalValue::Err {
+            ok,
+            error,
+            rev,
+            issued_rev: call.issued_rev,
+        },
+        JournalValue::Exec { native_exec, .. } => JournalValue::Exec {
+            native_exec,
+            rev,
+            issued_rev: call.issued_rev,
+        },
+        JournalValue::Sequenced { settlement } => JournalValue::Sequenced { settlement },
+    };
+    journal.insert(call.key.clone(), value);
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec_receipt::PreparedExec;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn durable_variants_round_trip_and_sequence() {
+        let receipt = ExecJournal::failed("hash".into(), ExecError::new("denied", "no"));
+        let values = [
+            JournalValue::Ok { ok: true, value: json!(42), rev: 1, issued_rev: 0 },
+            JournalValue::Err { ok: false, error: "failure".into(), rev: 2, issued_rev: 1 },
+            JournalValue::Exec { native_exec: receipt, rev: 3, issued_rev: 2 },
+            JournalValue::Sequenced { settlement: JournalSettlement { order: 4, result: Box::new(JournalValue::Ok { ok: true, value: json!("ok"), rev: 4, issued_rev: 0 }) } },
+        ];
+        for value in values {
+            let json = serde_json::to_string(&value).unwrap();
+            assert_eq!(serde_json::from_str::<JournalValue>(&json).unwrap(), value);
+        }
+        let mut journal = Journal::from([(String::from("a"), JournalValue::Ok { ok: true, value: json!(1), rev: 1, issued_rev: 0 })]);
+        sequence_journal(&mut journal);
+        assert_eq!(journal_response(&journal["a"], &Value::Null, None)["resolutionOrder"], 0);
+    }
+
+    #[test]
+    fn mismatch_never_reads_native_receipt() {
+        let args = json!({"argv":["one"]});
+        let prepared = PreparedExec { execution_id: "id".into(), options_hash: options_hash(&args), principal: "p".into(), instance: "i".into(), run_id: "r".into(), step_key: "s".into(), policy_generation: "g".into(), timeout_ms: 1 };
+        let value = JournalValue::Exec { native_exec: ExecJournal::completed(prepared), rev: 1, issued_rev: 0 };
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let loader: ReplayLoader = Arc::new(move |_| { seen.fetch_add(1, Ordering::SeqCst); Ok(json!(7)) });
+        for (input, expected, reads) in [(json!({"argv":["other"]}), false, 0), (args, true, 1)] {
+            let response = journal_response(&value, &input, Some(&loader));
+            assert_eq!(response["ok"], expected);
+            if expected { assert_eq!(response["value"], 7); }
+            assert_eq!(count.load(Ordering::SeqCst), reads);
+        }
+        let failed: ReplayLoader = Arc::new(|_| Err(ExecError::new("receipt_denied", "no")));
+        let response = journal_response(&value, &json!({"argv":["one"]}), Some(&failed));
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["error"]["code"], "receipt_denied");
+    }
+
+    #[test]
+    fn receipt_read_requires_matching_arguments_and_prepared_execution() {
+        let args = json!({"argv":["one"]});
+        let prepared = PreparedExec { execution_id: "id".into(), options_hash: options_hash(&args), principal: "p".into(), instance: "i".into(), run_id: "r".into(), step_key: "s".into(), policy_generation: "g".into(), timeout_ms: 1 };
+        let ready = ExecJournal::completed(prepared);
+        let missing = ExecJournal::failed(options_hash(&args), ExecError::new("denied", "no"));
+        for (saved, input, expected) in [(&ready, args.clone(), true), (&ready, json!({"argv":["other"]}), false), (&missing, args, false)] {
+            assert_eq!(should_read_receipt(saved, &input), expected);
+        }
+    }
+}
