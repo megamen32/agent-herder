@@ -52,7 +52,7 @@ impl ChatGptReader {
 
 fn report(wanted: &str, outcome: Outcome) {
     if outcome != Outcome::Selected {
-        eprintln!("warning: ChatGPT model \"{wanted}\" not selected ({outcome:?}); sending with the current model");
+        super::diag::emit(&format!("chatgpt model not selected outcome={outcome:?}; sending with the current model"));
     }
 }
 
