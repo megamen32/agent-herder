@@ -170,17 +170,24 @@ off при позднем вердикте и отсутствие активн�
   `callback:<sha256(ключ эпизода)>`, что у `McpTaskServer::callback_deliver`, но через
   `WorkflowHost.deliver` (процесс владельца не нужен). Режим `Start`. Неоднозначный исход — ошибка без повтора.
 
-Не смонтировано:
-- Цикл тика в production: нет реализации `DiscoveryEdge` (CAS записи чата) и наблюдения из пассивного
-  читателя; `run_once` в production не вызывается, поэтому квитанции `ask_receipt` некуда подать и
-  `behind`-запуски не перезапускаются.
+Смонтировано в `workflows/autopilot/tick_edge.rs` (включается `AGENT_HERDER_AUTOPILOT_DISCOVERY=1`):
+- Cron `autopilot-discovery` (`* * * * *`) регистрируется при старте владельца только при включённом
+  флаге (`register`). При выключенном флаге ничего не пишется и задание каждую минуту не создаётся.
+  Тело — TypeScript-заглушка с одним вызовом `autopilot()`, это native-вид `autopilot.tick`
+  (`dispatch_decide` External, `app_immediate` -> `tick_edge::run_native`). Флаг проверяется первым.
+- `run_native`: аккаунты и candidate-роли из `AGENT_HERDER_AUTOPILOT_ACCOUNTS` (JSON-массив
+  `{profile, account, worker, summarizer, leader, callback?}`), bezbrowser из `AHAP_BEZBROWSER_CONFIG`.
+  Один `cron::tick` (обнаружение только открытых вкладок, 429 -> backoff), затем на каждый найденный
+  чат `live_run::run_once` с наблюдением `tick_loop::observe` (чистая функция).
+- `WorkflowEdge` — CAS-хранилище записи чата; квитанция асков — `tick_loop::pick_receipt` поверх
+  `ask_run::receipt_for`; ask, который стоял за головой сессии, повторно входит на следующем тике
+  (`tick_loop::redrive_asks`), если ни одного запуска с его ключом ещё не было.
+- `Chat::send` выполняет отправку на отдельном потоке со своим runtime: future адаптера ChatGPT
+  не `Send`, а job, вызывающий тик, должен оставаться spawn-able.
 
-Cron:
-- `cron::tick` с `BackoffStore` (`cron_state.rs`): при выключенном `AGENT_HERDER_AUTOPILOT_DISCOVERY`
-  ничего не читается и не пишется; backoff хранится в состоянии workflow (`autopilot/cron-backoff`,
-  запись с чередованием writer-ключа, как в CAS записи чата).
-- Регистрация `* * * * *` как automation не сделана: тело workflow исполняется в TS-песочнице, которая
-  не может вызвать Rust-шаг (`herder()` только читает). Нужен отдельный тип automation с Rust-обработчиком.
-  Не сделано и в этом PR: нужен вызов из песочницы в Rust (новый native call kind), сборка
-  `BackoffStore`, `BrowserMcp`, identity и списка аккаунтов, и регистрация только при включённом флаге
-  (иначе каждую минуту пишется запуск даже при выключенном флаге).
+Не смонтировано:
+- Запуск пользовательского старта чата: `DiscoveryEdge::admit` и `Active.run_id` без вызывающего
+  (нет шага `Admit` в `live::Step`). Ask-очередь работает, но сам запуск чата не получает job-записи.
+- Идентичность CDP для bezbrowser выводится из `host.instance_ref` и имени браузера; placeholder
+  `target_id` заполняется при захвате вкладки. Проверено только тестами, живой проверки не было.
+- Аккаунты и роли пока задаются переменной окружения; постоянная настройка чата не сделана.
