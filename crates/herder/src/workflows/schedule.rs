@@ -1,9 +1,10 @@
 use super::*;
 pub use workflows_core::schedule::{
-    AutomationScheduleDecision, CronAdmissionReceipt, CronOccurrence, SelectedAdmissionDecision,
-    automation_schedule_decision, cron_admission_receipt, has_enabled_webhook,
-    selected_admission_decision, webhook_matches,
+    CronOccurrence, SelectedAdmissionDecision, automation_schedule_decision, cron_admission_receipt,
+    has_enabled_webhook, selected_admission_decision,
 };
+#[cfg(test)]
+pub use workflows_core::schedule::{AutomationScheduleDecision, CronAdmissionReceipt, webhook_matches};
 
 pub(super) fn sync_automations(
     file: &mut WorkflowFile,
