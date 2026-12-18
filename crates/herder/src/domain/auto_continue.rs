@@ -194,6 +194,20 @@ pub fn plan(
     (Plan::Continue, next)
 }
 
+/// Whether the watchdog remembers the newest input at its start, so that a later input is
+/// known to be new even if the turn finished between two checks. A single-turn adapter
+/// answers in seconds, so waiting to see it run would leave most of its sessions unwatched.
+pub fn tracks_boundary(single_turn: bool, idle_continuation: bool) -> bool {
+    single_turn || idle_continuation
+}
+
+#[test]
+fn boundary_is_kept_for_single_turn_and_idle_continuation_adapters() {
+    for (single_turn, idle, expected) in [(false, false, false), (true, false, true), (false, true, true), (true, true, true)] {
+        assert_eq!(tracks_boundary(single_turn, idle), expected, "single_turn={single_turn} idle={idle}");
+    }
+}
+
 /// The latest input is known to be new when the watchdog saw it run, or when
 /// it is newer than the newest input of a session the watchdog had already
 /// watched. An older input that returns after a newer one was rejected is not.

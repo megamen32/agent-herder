@@ -108,6 +108,9 @@ enum Case {
     /// Another holder keeps the write gate busy for the first checks: the watchdog queues
     /// behind it with a growing wait instead of giving up each tick, and still continues.
     Starved,
+    /// The turn starts and finishes between two checks: the watchdog never sees it run, but
+    /// the input is newer than anything it knew at its start.
+    Missed,
 }
 
 async fn run(case: Case) {
@@ -167,7 +170,7 @@ async fn run(case: Case) {
     }
     let o = Arc::new(o);
     let page = Arc::new(Page {
-        status: Mutex::new(if case == Case::Resting {
+        status: Mutex::new(if matches!(case, Case::Resting | Case::Missed) {
             "idle"
         } else {
             "running"
@@ -248,6 +251,28 @@ async fn run(case: Case) {
                 "now",
             )
             .unwrap();
+    }
+    if case == Case::Missed {
+        let watchdog = tick();
+        initial
+            .call(
+                &identity(),
+                catalog::Request::Deliver(catalog::Deliver::Session {
+                    settings: None,
+                    attachments: None,
+                    session_ref: o.session.clone(),
+                    message: "second".into(),
+                    mode: catalog::DeliveryMode::Start,
+                    request_key: "second".into(),
+                    sender: None,
+                    expected_turn: None,
+                }),
+            )
+            .await;
+        watchdog.tick(&identity()).await;
+        assert_eq!(sent().len(), 1, "{case:?}");
+        assert_eq!(sent()[0].1, "продолжай");
+        return;
     }
     // The watchdog sees the turn run before it finishes.
     tick().tick(&identity()).await;
@@ -502,6 +527,11 @@ async fn auto_continue_sends_continue_until_the_turn_reports_completion() {
 #[tokio::test]
 async fn auto_continue_queues_behind_a_busy_gate_instead_of_missing_every_check() {
     run(Case::Starved).await;
+}
+
+#[tokio::test]
+async fn auto_continue_continues_a_turn_that_finished_between_two_checks() {
+    run(Case::Missed).await;
 }
 
 #[tokio::test]

@@ -118,11 +118,11 @@ impl WaitAutomationApplication {
                 return self;
             };
             // Fast turns can finish between ticks. Never wake old resting inputs on startup.
-            let initial_order = if caps.idle_continuation {
+            let initial_order = if crate::domain::auto_continue::tracks_boundary(caps.single_turn, caps.idle_continuation) {
                 self.authority.read_snapshot().ok().and_then(|writer| writer.connection()
                     .query_row("SELECT coalesce(max(rowid),0) FROM intents", [], |r| r.get(0)).ok())
             } else { None };
-            if caps.idle_continuation && initial_order.is_none() {
+            if crate::domain::auto_continue::tracks_boundary(caps.single_turn, caps.idle_continuation) && initial_order.is_none() {
                 eprintln!("stall watchdog: initial input order unavailable; watching observed turns only");
             }
             self.watchdog = Some(Watchdog {
