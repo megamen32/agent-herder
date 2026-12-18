@@ -1,0 +1,105 @@
+use super::*;
+
+impl Writer {
+    /// Verify required definitions, including the old fences and the v2
+    /// immutability triggers. An integer version alone is not a schema identity.
+    pub(super) fn reference_schema(version: i32) -> Result<&'static Reference> {
+        // The reference is built from compile-time DDL in memory: it either
+        // always succeeds or always fails, so a cached failure is the same
+        // failure every open would have reported.
+        static V2: std::sync::OnceLock<Reference> = std::sync::OnceLock::new();
+        static V3: std::sync::OnceLock<Reference> = std::sync::OnceLock::new();
+        static V4: std::sync::OnceLock<Reference> = std::sync::OnceLock::new();
+        static V5: std::sync::OnceLock<Reference> = std::sync::OnceLock::new();
+        let slot: &'static std::sync::OnceLock<Reference> = match version {
+            2 => &V2,
+            3 => &V3,
+            4 => &V4,
+            5 => &V5,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        };
+        // The reference is compile-time DDL built in memory; failing here is a
+        // build defect, not a property of the opened file, so it is reported
+        // loudly instead of being turned into a per-open "bad store" error.
+        Ok(slot.get_or_init(|| Self::build_reference(version).expect("reference schema builds")))
+    }
+
+    pub(super) fn build_reference(version: i32) -> Result<Reference> {
+        let reference = Self::configure(Connection::open_in_memory()?, WRITER_VERSION)?;
+        reference.execute_batch(&format!("BEGIN EXCLUSIVE;\n{SCHEMA}\nCOMMIT;"))?;
+        reference.execute_batch(include_str!("migration_v1_v2.sql"))?;
+        if version >= 3 {
+            reference.execute_batch(include_str!("migration_v2_v3.sql"))?;
+        }
+        if version >= 4 {
+            reference.execute_batch(include_str!("migration_v3_v4.sql"))?;
+        }
+        if version >= 5 {
+            reference.execute_batch(include_str!("migration_v4_v5.sql"))?;
+        }
+        let mut stmt=reference.prepare("SELECT type,name,sql FROM sqlite_schema WHERE type IN ('table','index','trigger') AND name NOT LIKE 'sqlite_%' ORDER BY type,name")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let rows = rows.collect::<Result<Vec<_>>>()?;
+        let count_sql = "SELECT count(*) FROM sqlite_schema WHERE type IN ('table','index','trigger','view') AND name NOT LIKE 'sqlite_%'";
+        let expected: i64 = reference.query_row(count_sql, [], |r| r.get(0))?;
+        Ok(Reference { rows, expected })
+    }
+
+    pub(super) fn validate_schema(connection: &Connection, version: i32) -> Result<()> {
+        use rusqlite::OptionalExtension;
+        let reference = Self::reference_schema(version)?;
+        for (kind, name, sql) in &reference.rows {
+            let actual: Option<Option<String>> = connection
+                .query_row(
+                    "SELECT sql FROM sqlite_schema WHERE type=?1 AND name=?2",
+                    params![kind, name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if actual != Some(sql.clone()) {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA),
+                    Some(format!("v2 store schema mismatch: {kind} {name}")),
+                ));
+            }
+        }
+        let count_sql = "SELECT count(*) FROM sqlite_schema WHERE type IN ('table','index','trigger','view') AND name NOT LIKE 'sqlite_%'";
+        let actual: i64 = connection.query_row(count_sql, [], |r| r.get(0))?;
+        if reference.expected != actual {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA),
+                Some("unexpected v2 schema objects".into()),
+            ));
+        }
+        Ok(())
+    }
+    /// Check the exact v3 schema on the caller's existing connection. The
+    /// caller owns the read transaction and any filesystem identity checks.
+    pub fn validate_exact_v3(connection: &Connection) -> Result<()> {
+        let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != 3 {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA),
+                Some("scoped authority requires exact schema version 3".into()),
+            ));
+        }
+        Self::validate_schema(connection, 3)
+    }
+    /// Scoped authority accepts only a complete, validated v3, v4 or v5 store.
+    pub fn validate_scoped_schema(connection: &Connection) -> Result<()> {
+        let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if !matches!(version, 3..=5) {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA),
+                Some("scoped authority requires schema version 3, 4 or 5".into()),
+            ));
+        }
+        Self::validate_schema(connection, version)
+    }
+}
