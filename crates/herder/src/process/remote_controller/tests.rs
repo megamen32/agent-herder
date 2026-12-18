@@ -1,4 +1,6 @@
-include!("../remote_tests.rs");
+include!("../remote_tests/fixture.rs");
+include!("../remote_tests/cases_a.rs");
+include!("../remote_tests/cases_b.rs");
 
 struct InspectStart {
     remote: FakeRemote,
