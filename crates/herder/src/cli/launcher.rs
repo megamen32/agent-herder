@@ -494,8 +494,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn production_requires_explicit_owner_and_fences_old_generations() {
-        assert!(production_owner(None, Some("rust"), "run").is_err());
+    fn production_defaults_to_rust_and_fences_old_generations() {
+        assert_eq!(production_owner(None, None, "run"), Ok("rust"));
+        assert!(production_owner(Some("ts"), None, "run").is_err());
         assert!(production_owner(Some("rust"), Some("ts"), "run").is_err());
         assert_eq!(production_owner(Some("rust"), None, "run"), Ok("rust"));
         assert_eq!(production_owner(Some("rust"), None, "rollback"), Ok("ts"));
