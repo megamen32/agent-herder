@@ -1,5 +1,6 @@
-//! Durable state primitives for the future discovery edge. No scheduler is enabled.
-use super::{CasToken, ChatRecord, DiscoveryEdge, Start, cas_decision};
+//! Durable state primitives of the discovery edge: the chat record CAS and the admission of a
+//! claimed start as a chat-run job. The decisions are in `chat_run`, `stop_receipt` and `roles`.
+use super::{CasToken, ChatRecord, DiscoveryEdge, Start, cas_decision, chat_run, stop_receipt};
 use crate::workflows::{WorkflowApplication, WorkflowDefinition, WorkflowRepository};
 use std::io;
 
@@ -24,19 +25,22 @@ impl DiscoveryEdge for WorkflowEdge<'_> {
         save_chat(&self.application.workflows, &self.selected.name, record, expected_version, Some(self.selected.revision))
     }
 
+    /// Starts the chat-run job of `start`, or returns the job that already serves it. The run is
+    /// keyed by the start's manual key, so a retry after a crash never starts a second job.
     fn admit(&self, start: &Start) -> io::Result<String> {
         if start.manual_key != super::manual_key(self.profile, self.chat, &start.command_id) {
             return Err(io::Error::other("autopilot manual key mismatch"));
         }
-        let args = serde_json::json!({"profile": self.profile, "chat": self.chat, "start": start});
-        let request_key = format!("{}:manual:{}", self.selected.name, crate::workflows::digest(start.manual_key.as_bytes()));
+        let args = chat_run::args(self.profile, self.chat, start);
+        let request_key = chat_run::request_key(&start.manual_key);
         let _guard = self.application.workflows.lock.lock().map_err(crate::workflows::lock_error)?;
         let _file_guard = self.application.workflows.lock_file()?;
         let file = self.application.workflows.read()?;
         crate::workflows::check_state_lifetime(&file, &self.selected.name, Some(self.selected.revision))?;
-        if let Some(job) = self.application.jobs.list()?.into_iter().find(|job| job.kind == "workflow" && job.request_key == request_key) {
+        let existing = self.application.jobs.list()?.into_iter().find(|job| job.kind == "workflow" && job.request_key == request_key);
+        if let Some(job) = existing {
             let metadata = job.metadata.as_ref().ok_or_else(|| io::Error::other("workflow_request_key_conflict"))?;
-            let lifetime = file.deleted_workflow_revisions.get(&self.selected.name).copied();
+            let lifetime = file.deleted_workflow_revisions.get(chat_run::CHAT_RUN).copied();
             if !super::retry_matches(metadata, &args, lifetime) {
                 return Err(io::Error::other("workflow_request_key_conflict"));
             }
@@ -44,8 +48,16 @@ impl DiscoveryEdge for WorkflowEdge<'_> {
         }
         drop(_file_guard);
         drop(_guard);
-        self.application.start_selected_workflow(self.selected.clone(), args, None, Some(start.manual_key.clone()))
-            .map(|job| job.id).map_err(io::Error::other)
+        // A new run needs the discovery definition that admitted it to be current: the same check
+        // `admit_selected` makes under the store lock before it starts the job.
+        self.application
+            .workflows
+            .admit_selected(self.selected.clone(), None, |_| {
+                self.application.start_run_with_request_key(chat_run::CHAT_RUN.into(), chat_run::CHAT_RUN_SOURCE.into(), args, None, Some(start.manual_key.clone()))
+            })
+            .map_err(io::Error::other)?
+            .map(|job| job.id)
+            .ok_or_else(|| io::Error::other("workflow_automation_disabled"))
     }
 }
 
@@ -96,7 +108,7 @@ pub fn save_chat(repository: &WorkflowRepository, workflow: &str, record: &ChatR
         }).transpose()?.flatten() } else { None };
     let reserved: Vec<_> = file.state.iter().filter(|state| !(state.workflow == workflow && state.key == key))
         .filter_map(|state| super::roles::reservation_entry(&state.key, &state.value, state.secret)).collect();
-    match super::roles::save_decision(record.active.is_some(), previous_roles.as_ref(), record.roles.as_ref(), &reserved) {
+    match super::roles::save_decision(stop_receipt::keeps_roles(record), previous_roles.as_ref(), record.roles.as_ref(), &reserved) {
         super::roles::SaveDecision::Save => {},
         super::roles::SaveDecision::Conflict => return Ok(false),
         super::roles::SaveDecision::Error => return Err(io::Error::other("autopilot roles require an active run")),

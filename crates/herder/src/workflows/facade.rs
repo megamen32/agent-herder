@@ -55,6 +55,8 @@ declare function callback(sessionId: string, text: string): Promise<null>;
 declare function now(): Promise<number>;
 // Cron body of the autopilot discovery workflow; the host returns before any read when the flag is off.
 declare function autopilot(): Promise<unknown>;
+// Poll of the admitted chat-run job: `{ active }` while its chat still runs this start.
+declare function autopilotRun(args: unknown): Promise<{ active: boolean }>;
 /** Append `value` to the run's event list. */
 declare function log(value: unknown): Promise<null>;
 /** Record an intermediate structured result; status exposes the latest report. */

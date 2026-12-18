@@ -18,7 +18,7 @@ pub(super) fn dispatch(kind: &str, args: &Value) -> Dispatch {
         "log" | "phase" | "report" => Dispatch::Event,
         "step" => Dispatch::Step,
         "artifact" => Dispatch::Artifact,
-        "mcp" | "deliver" | "callback" | "git" | "herder" | "autopilot.tick" => Dispatch::External,
+        "mcp" | "deliver" | "callback" | "git" | "herder" | "autopilot.tick" | "autopilot.run" => Dispatch::External,
         "http" | "browser" | "state.get" | "state.list" | "state.set" | "state.delete" => {
             Dispatch::Immediate
         }
@@ -65,6 +65,7 @@ mod tests {
             ("git", json!({}), Dispatch::External),
             ("herder", json!({}), Dispatch::External),
             ("autopilot.tick", json!({}), Dispatch::External),
+            ("autopilot.run", json!({}), Dispatch::External),
             ("http", json!({}), Dispatch::Immediate),
             ("browser", json!({}), Dispatch::Immediate),
             ("state.get", json!({}), Dispatch::Immediate),

@@ -30,24 +30,43 @@ pub fn with_run_id(record: &ChatRecord, run_key: &str, run_id: &str) -> Option<C
     Some(next)
 }
 
-/// Effect: admit the claimed start of one chat. Returns the stored run id, or `None` when there
-/// is nothing to admit or the CAS kept losing; the next tick then admits again with the same key.
-pub fn admit<S: DiscoveryEdge>(store: &S, profile: &str, chat: &str) -> Result<Option<String>, S::Error> {
+/// What one admission attempt ended with. Only `CasExhausted` is a failure: the run has a job
+/// record that the chat does not yet store, and the next tick admits it again with the same key.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The job id is stored in `Active.run_id`.
+    Stored(String),
+    /// Nothing to admit any more: no claimed start, already admitted, or switched off.
+    NotNeeded,
+    /// Every CAS attempt lost a race; the job record exists but the chat does not point at it yet.
+    CasExhausted,
+}
+
+/// Pure: the step result of an admission, as the run reports it.
+pub fn result(outcome: &Outcome) -> Result<(), String> {
+    match outcome {
+        Outcome::Stored(_) | Outcome::NotNeeded => Ok(()),
+        Outcome::CasExhausted => Err("admission not stored after the CAS limit; the next tick admits it again".into()),
+    }
+}
+
+/// Effect: admit the claimed start of one chat and store the job id in the chat record.
+pub fn admit<S: DiscoveryEdge>(store: &S, profile: &str, chat: &str) -> Result<Outcome, S::Error> {
     for attempt in 0..ATTEMPTS {
         let (record, token): (ChatRecord, CasToken) = store.load(profile, chat)?;
-        let Some(run_key) = decide(&record) else { return Ok(None) };
+        let Some(run_key) = decide(&record) else { return Ok(Outcome::NotNeeded) };
         let Some(start) = record.active.as_ref().map(|active| active.start.clone()) else {
-            return Ok(None);
+            return Ok(Outcome::NotNeeded);
         };
         let run_id = store.admit(&start)?;
-        let Some(next) = with_run_id(&record, &run_key, &run_id) else { return Ok(None) };
+        let Some(next) = with_run_id(&record, &run_key, &run_id) else { return Ok(Outcome::NotNeeded) };
         match commit_decision(store.compare_and_set(&next, token)?, attempt) {
-            Commit::Saved => return Ok(Some(run_id)),
+            Commit::Saved => return Ok(Outcome::Stored(run_id)),
             Commit::Retry => continue,
             Commit::Conflict => break,
         }
     }
-    Ok(None)
+    Ok(Outcome::CasExhausted)
 }
 
 #[cfg(test)]
@@ -139,20 +158,32 @@ mod tests {
     #[test]
     fn autopilot_live_admit_stores_run_id_once_and_is_idempotent() {
         let s = store(chat(None, false, "k1"), 0);
-        assert_eq!(admit(&s, "maha", "chat-1"), Ok(Some("job-for-k1".into())));
+        assert_eq!(admit(&s, "maha", "chat-1"), Ok(Outcome::Stored("job-for-k1".into())));
         assert_eq!(s.stored.borrow().active.as_ref().unwrap().run_id.as_deref(), Some("job-for-k1"));
-        assert_eq!(admit(&s, "maha", "chat-1"), Ok(None));
+        assert_eq!(admit(&s, "maha", "chat-1"), Ok(Outcome::NotNeeded));
         assert_eq!(s.admits.get(), 1);
     }
 
     #[test]
     fn autopilot_live_admit_retries_a_lost_cas_and_gives_up_after_the_limit() {
         let retried = store(chat(None, false, "k1"), ATTEMPTS - 1);
-        assert_eq!(admit(&retried, "maha", "chat-1"), Ok(Some("job-for-k1".into())));
+        assert_eq!(admit(&retried, "maha", "chat-1"), Ok(Outcome::Stored("job-for-k1".into())));
         assert_eq!(retried.admits.get(), ATTEMPTS);
 
         let blocked = store(chat(None, false, "k1"), ATTEMPTS);
-        assert_eq!(admit(&blocked, "maha", "chat-1"), Ok(None));
+        assert_eq!(admit(&blocked, "maha", "chat-1"), Ok(Outcome::CasExhausted));
         assert_eq!(blocked.stored.borrow().active.as_ref().unwrap().run_id, None);
+    }
+
+    #[test]
+    fn autopilot_live_admit_outcome_result_table() {
+        let cases = [
+            (Outcome::Stored("job".into()), true),
+            (Outcome::NotNeeded, true),
+            (Outcome::CasExhausted, false),
+        ];
+        for (outcome, ok) in cases {
+            assert_eq!(result(&outcome).is_ok(), ok, "{outcome:?}");
+        }
     }
 }

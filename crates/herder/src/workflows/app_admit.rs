@@ -34,6 +34,7 @@ impl WorkflowApplication {
         self.admit_workflow_run(name, source, args, cpu_limit, manual_key, None)
     }
 
+    #[cfg(test)]
     pub(super) fn start_selected_workflow(
         &self, selected: WorkflowDefinition, args: Value, cpu_limit: Option<u64>, manual_key: Option<String>,
     ) -> Result<JobRecord, &'static str> {

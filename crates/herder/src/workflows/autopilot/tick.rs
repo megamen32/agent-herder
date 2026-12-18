@@ -508,11 +508,11 @@ fn fail(chat: &mut ChatRecord) -> Vec<Effect> {
         vec![]
     }
 }
+/// Ends the run in this save. The roles stay reserved until the stop receipt (`stop_receipt`).
 fn stop(chat: &mut ChatRecord, reason: String) -> Vec<Effect> {
     let run_key = chat.active.take().unwrap().start.manual_key;
     chat.runtime.run = None;
     chat.runtime.pending.clear();
-    chat.roles = None;
     vec![Effect::StopRun { run_key, reason }]
 }
 fn apply(chat: &mut ChatRecord, event: Event) -> Vec<Effect> {

@@ -95,9 +95,10 @@ async fn autopilot_retry_with_source_leader_and_deleted_workflow() {
     assert_eq!(edge.admit(&start).unwrap(), first);
     app.workflows.delete("sample", selected.revision).unwrap();
     let successor = app.workflows.save_source("sample", source, Some(0)).unwrap();
-    assert!(edge.admit(&start).is_err());
+    assert!(edge.admit(&start).is_err(), "a stale edge of a deleted definition is refused");
+    // The chat-run job belongs to its start, not to the discovery revision, so a retry gets it back.
     let next = edge::WorkflowEdge { application: &app, selected: successor, profile: "p", chat: "c" };
-    assert!(next.admit(&start).is_err());
+    assert_eq!(next.admit(&start).unwrap(), first);
     let mut new_start = start.clone();
     new_start.command_id = "new".into();
     new_start.manual_key = manual_key("p", "c", "new");
@@ -126,7 +127,7 @@ async fn autopilot_retry_after_definition_change_returns_same_job() {
     app.workflows.save_source("sample", "async function main() { return 2; }", Some(selected.revision)).unwrap();
     assert_eq!(edge.admit(&start).unwrap(), first);
     let mut other = start.clone(); other.command_id = "other".into(); other.manual_key = manual_key("p", "c", "other");
-    assert!(edge.admit(&other).is_err());
+    assert!(edge.admit(&other).is_err(), "a new run needs the current definition");
 }
 
 #[test]

@@ -5,17 +5,19 @@
 use super::{
     ask_queue::Ask,
     executor::{self, Step},
-    live_admit,
+    live_admit, stop_receipt,
     tick::{self, Effect, Intent, Observation},
     ChatRecord,
 };
 use std::collections::HashSet;
 
 /// Pure: returns the next record and the Steps for intents this tick produced, in order, then an
-/// `Admit` Step when the record holds a claimed start without a job record.
-/// Intents already pending before the tick are not returned again: they were handed out earlier.
+/// `Admit` Step when the record holds a claimed start without a job record. Stops owed by an
+/// earlier save come first, so an unfinished stop is handed out again on the next tick.
+/// Other intents already pending before the tick are not returned again: they were handed out earlier.
 pub fn plan(chat: ChatRecord, observation: Observation<'_>, now_ms: u64) -> (ChatRecord, Vec<Step>) {
     let known: HashSet<String> = chat.runtime.pending.iter().map(|intent| intent.key.clone()).collect();
+    let owed = stop_receipt::owed_steps(&chat.runtime.pending);
     let (next, effects) = tick::tick(chat, observation, now_ms);
     let fresh: Vec<Step> = next
         .runtime
@@ -29,7 +31,7 @@ pub fn plan(chat: ChatRecord, observation: Observation<'_>, now_ms: u64) -> (Cha
         .filter(|effect| matches!(effect, Effect::Backoff { .. }))
         .map(|effect| executor::step(&Intent { key: String::new(), effect: effect.clone(), receipt: None }));
     let admit = live_admit::decide(&next).map(|run_key| Step::Admit { run_key });
-    let steps = fresh.into_iter().chain(waits).chain(admit).collect();
+    let steps = owed.into_iter().chain(fresh).chain(waits).chain(admit).collect();
     (next, steps)
 }
 
@@ -114,6 +116,27 @@ mod tests {
         chat.active.as_mut().unwrap().run_id = Some("job-1".into());
         let (_, steps) = plan(chat, Observation::Missing, 0);
         assert!(steps.is_empty());
+    }
+
+    #[test]
+    fn autopilot_live_plan_hands_out_an_owed_stop_until_its_receipt() {
+        use crate::workflows::autopilot::tick::Runtime;
+        let stop = |receipt: Option<&str>| Intent {
+            key: "run-a:stop".into(),
+            effect: Effect::StopRun { run_key: "run-a".into(), reason: "done".into() },
+            receipt: receipt.map(str::to_owned),
+        };
+        let owed_step = Step::Stop { run_key: "run-a".into(), reason: "done".into() };
+        for (pending, expected) in [
+            (vec![stop(None)], vec![owed_step.clone()]),
+            (vec![stop(Some("stopped"))], vec![]),
+            (vec![], vec![]),
+        ] {
+            let mut chat = empty();
+            chat.runtime = Runtime { pending, ..Runtime::default() };
+            let (_, steps) = plan(chat, Observation::Missing, 0);
+            assert_eq!(steps, expected);
+        }
     }
 
     #[derive(Default)]
