@@ -214,12 +214,14 @@ pub enum PassiveError {
     Transport,
     Duplicate,
     AccountChanged,
+    RateLimited,
 }
 fn classify_read_error(error: &ChatGptReadError) -> PassiveError {
     match error {
         ChatGptReadError::AccountMismatch | ChatGptReadError::WrongOrigin => {
             PassiveError::AccountChanged
         }
+        ChatGptReadError::RateLimited(_) | ChatGptReadError::ProviderStatus(429) => PassiveError::RateLimited,
         _ => PassiveError::Transport,
     }
 }

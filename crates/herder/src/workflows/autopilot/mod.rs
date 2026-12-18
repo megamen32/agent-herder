@@ -1,6 +1,6 @@
 //! Pure discovery and admission state. No automation is registered here.
 #![allow(dead_code)]
-mod edge; mod off; mod roles; mod discovery; mod backoff; mod ask_queue; mod tick; mod executor;
+mod edge; mod off; mod roles; mod discovery; mod backoff; mod ask_queue; mod tick; mod executor; mod cron;
 
 use crate::adapters::chatgpt::{
     NormalizedMessage, Role,

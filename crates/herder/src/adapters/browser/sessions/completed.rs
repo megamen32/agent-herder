@@ -180,7 +180,7 @@ async fn mounted_page(config: &Config, remote: &str) -> Result<Option<Page>, Rpc
         &config.scope,
     ).await.map(|page| page.map(|reader| Page::ChatGpt(reader.into_reader())))
         .map_err(|error| match error {
-            PassiveError::Transport => RpcError::Unavailable,
+            PassiveError::Transport | PassiveError::RateLimited => RpcError::Unavailable,
             PassiveError::AccountChanged | PassiveError::Duplicate => RpcError::Identity,
         })
 }
