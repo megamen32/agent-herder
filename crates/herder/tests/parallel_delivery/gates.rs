@@ -1,5 +1,6 @@
 use super::*;
 
+/// A busy gate is an honest, retryable refusal - never an unknown outcome.
 #[test]
 fn a_busy_gate_is_reported_as_scope_busy() {
     let f = Arc::new(Fixture::new());
