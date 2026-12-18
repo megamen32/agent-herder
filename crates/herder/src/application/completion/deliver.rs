@@ -46,11 +46,10 @@ pub fn deliver_due_if<S: OutboxStore>(
         .filter(|value| *value > 0)
         .unwrap_or(5)
         .saturating_mul(60_000);
-    if !matches!(
-        store.read(|writer| enqueue_overdue_notices(writer, &now, timeout)),
-        Ok(Ok(()))
-    ) {
-        note("parent callback failure notification could not be queued".into());
+    if let Some(line) =
+        overdue_notice_failure(store.read(|writer| enqueue_overdue_notices(writer, &now, timeout)))
+    {
+        note(line);
     }
     let Ok(Ok(pending)) = store.read(|writer| pending(writer.connection(), now())) else {
         return 0;
@@ -115,6 +114,22 @@ pub fn deliver_due_if<S: OutboxStore>(
         }
     }
     sent
+}
+
+/// The log line for a failed overdue-notice pass, if it is worth one. A busy write
+/// gate is not a failure: the pass simply runs again on the next tick.
+pub(super) fn overdue_notice_failure(
+    outcome: Result<Result<(), OutboxError>, &'static str>,
+) -> Option<String> {
+    match outcome {
+        Ok(Ok(())) | Err("callback_store_busy") => None,
+        Ok(Err(error)) => Some(format!(
+            "parent callback failure notification could not be queued: {error:?}"
+        )),
+        Err(reason) => Some(format!(
+            "parent callback failure notification could not be queued: {reason}"
+        )),
+    }
 }
 
 pub(super) fn enqueue_overdue_notices<F: Fn() -> u64>(
