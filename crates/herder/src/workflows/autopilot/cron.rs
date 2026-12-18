@@ -1,11 +1,11 @@
 //! Cron discovery tick. Gate and backoff decisions are pure; the edge only calls the
 //! read-only discovery path, which observes already-open chatgpt.com/c/{id} tabs.
 //! It never creates a tab, navigates, or sends its own requests.
-use super::{backoff::{self, Backoff}, discovery, executor};
+use super::{backoff::{self, Backoff}, cron_state::BackoffStore, discovery, executor};
 use crate::adapters::cdp::CdpTargetIdentity;
 use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
 use crate::application::browser_chat_parent::BrowserMcp;
-use std::sync::Arc;
+use std::{io, sync::Arc};
 
 pub const RATE_BASE_MS: u64 = 60_000;
 pub const RATE_CAP_MS: u64 = 900_000;
@@ -103,12 +103,114 @@ pub fn flag_from_env() -> bool {
     executor::discovery_enabled(std::env::var(FLAG_ENV).ok().as_deref())
 }
 
+/// Edge: one cron tick. With the flag off it returns before any read or write. Otherwise the
+/// stored backoff is loaded, one sweep runs only when due, and a changed backoff is saved.
+pub async fn tick<B: BackoffStore>(
+    enabled: bool,
+    store: &B,
+    now_ms: u64,
+    jitter_ms: u64,
+    mcp: Arc<dyn BrowserMcp + Send + Sync>,
+    identity: CdpTargetIdentity,
+    accounts: &[(String, String)],
+) -> io::Result<Option<Sweep>> {
+    if !enabled {
+        return Ok(None);
+    }
+    let state = store.load()?;
+    let Some(sweep) = run_if_due(true, state, now_ms, jitter_ms, mcp, identity, accounts).await else {
+        return Ok(None);
+    };
+    if sweep.backoff != state {
+        store.save(sweep.backoff)?;
+    }
+    Ok(Some(sweep))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
 
     fn snapshot() -> ConversationSnapshot {
         ConversationSnapshot { messages: Vec::new(), omitted: None, contiguous_tail_start: None }
+    }
+
+    /// Fake store: counts reads and writes, holds one backoff value.
+    struct Store {
+        state: Cell<Backoff>,
+        loads: Cell<usize>,
+        saves: RefCell<Vec<Backoff>>,
+    }
+
+    impl Store {
+        fn holding(state: Backoff) -> Self {
+            Self { state: Cell::new(state), loads: Cell::new(0), saves: RefCell::new(Vec::new()) }
+        }
+    }
+
+    impl BackoffStore for Store {
+        fn load(&self) -> io::Result<Backoff> {
+            self.loads.set(self.loads.get() + 1);
+            Ok(self.state.get())
+        }
+        fn save(&self, state: Backoff) -> io::Result<()> {
+            self.saves.borrow_mut().push(state);
+            self.state.set(state);
+            Ok(())
+        }
+    }
+
+    /// Fake browser: must not be reached by the flag-off and waiting paths.
+    struct Unreachable;
+
+    impl BrowserMcp for Unreachable {
+        fn call(&self, tool: &str, _: serde_json::Value) -> Result<serde_json::Value, crate::application::completion::ParentSinkError> {
+            panic!("browser must not be called: {tool}")
+        }
+    }
+
+    fn identity() -> CdpTargetIdentity {
+        CdpTargetIdentity {
+            node_id: "n".into(),
+            instance_id: "i".into(),
+            browser_context_id: "c".into(),
+            target_id: "t".into(),
+        }
+    }
+
+    fn block<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn autopilot_cron_tick_flag_off_neither_reads_nor_writes() {
+        let store = Store::holding(Backoff { failures: 4, until_ms: 9 });
+        let accounts = [("maha".to_owned(), "acct".to_owned())];
+        let result = block(tick(false, &store, 0, 0, Arc::new(Unreachable), identity(), &accounts));
+        assert!(result.unwrap().is_none());
+        assert_eq!(store.loads.get(), 0);
+        assert!(store.saves.borrow().is_empty());
+    }
+
+    #[test]
+    fn autopilot_cron_tick_waiting_loads_but_neither_browses_nor_writes() {
+        let due = Backoff { failures: 1, until_ms: 1000 };
+        let store = Store::holding(due);
+        let result = block(tick(true, &store, 999, 0, Arc::new(Unreachable), identity(), &[]));
+        assert!(result.unwrap().is_none());
+        assert_eq!(store.loads.get(), 1);
+        assert!(store.saves.borrow().is_empty());
+    }
+
+    #[test]
+    fn autopilot_cron_tick_idle_sweep_without_accounts_keeps_stored_state() {
+        let store = Store::holding(Backoff::default());
+        let result = block(tick(true, &store, 0, 0, Arc::new(Unreachable), identity(), &[]));
+        let sweep = result.unwrap().expect("due with no backoff");
+        assert_eq!(sweep.backoff, Backoff::default());
+        assert!(sweep.found.is_empty());
+        assert!(store.saves.borrow().is_empty());
     }
 
     #[test]

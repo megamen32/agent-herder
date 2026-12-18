@@ -150,3 +150,25 @@ Herder на Mac, обновить и перезапустить его до вк
 профиля, общую очередь, цепочку уточнение → ответ → ревью и callback в тестовый Claude-тред.
 Перезапустить исполнитель между отправкой и квитанцией, сверить историю без дубля; проверить
 off при позднем вердикте и отсутствие активного запуска. Только затем включить рабочий cron.
+
+## Статус монтажа (production)
+
+Реализовано в `workflows/autopilot/production_edges.rs` (`Production`, `Chat::send`):
+- `deliver` (SendCorrection) и `notify` (NotifyPaused): `passive::observe` (без создания вкладки)
+  -> `PassiveReader::send_guarded` (`passive/send.rs`, существующий `submit_guarded` с ключом доставки
+  и `confirm_submission`). Нет открытой вкладки -> ошибка без отправки. Неоднозначный исход -> ошибка
+  «reconcile by delivery key», без повтора.
+- `stop` (StopRun): job по `request_key` `name:manual:digest(run_key)` -> `jobs.cancel` -> `app.cancel`.
+
+Не смонтировано (явная ошибка в `Edges`, повтора нет):
+- `enqueue` (AskSummarizer/AskLeader): `ask()` существует только внутри запуска workflow; отдельной
+  точки входа для шага нет, очередь `ask_queue` не сохраняется нигде.
+- `callback` (CallbackClaude): `McpTaskServer::callback_deliver` требует экземпляр сервера, которого
+  нет в шаге автопилота.
+
+Cron:
+- `cron::tick` с `BackoffStore` (`cron_state.rs`): при выключенном `AGENT_HERDER_AUTOPILOT_DISCOVERY`
+  ничего не читается и не пишется; backoff хранится в состоянии workflow (`autopilot/cron-backoff`,
+  запись с чередованием writer-ключа, как в CAS записи чата).
+- Регистрация `* * * * *` как automation не сделана: тело workflow исполняется в TS-песочнице, которая
+  не может вызвать Rust-шаг (`herder()` только читает). Нужен отдельный тип automation с Rust-обработчиком.

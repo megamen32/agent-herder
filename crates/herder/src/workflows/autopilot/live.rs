@@ -1,6 +1,7 @@
 //! Live chat step. `plan` is pure: tick decides, executor maps each new intent to a Step.
 //! `execute` is the only effect loop and dispatches each Step to an edge that wraps an
-//! existing function (see docs/design/autopilot-glue.md). No edge is wired in production yet.
+//! existing function (see docs/design/autopilot-glue.md). The production implementation is
+//! `production_edges::Production`; its unwired methods answer with an explicit error.
 use super::{
     ask_queue::Ask,
     executor::{self, Step},
@@ -32,26 +33,27 @@ pub fn plan(chat: ChatRecord, observation: Observation<'_>, now_ms: u64) -> (Cha
 /// One method per Step kind. Each implementation wraps an existing function and must be
 /// idempotent by key: a Step may be handed out again after a crash, never resent blindly.
 pub trait Edges {
-    fn enqueue(&self, ask: &Ask) -> Result<(), String>;
-    fn deliver(&self, key: &str, text: &str) -> Result<(), String>;
-    fn notify(&self, key: &str, text: &str) -> Result<(), String>;
-    fn callback(&self, key: &str, thread: &str, reason: &str) -> Result<(), String>;
-    fn stop(&self, run_key: &str, reason: &str) -> Result<(), String>;
+    async fn enqueue(&self, ask: &Ask) -> Result<(), String>;
+    async fn deliver(&self, key: &str, text: &str) -> Result<(), String>;
+    async fn notify(&self, key: &str, text: &str) -> Result<(), String>;
+    async fn callback(&self, key: &str, thread: &str, reason: &str) -> Result<(), String>;
+    async fn stop(&self, run_key: &str, reason: &str) -> Result<(), String>;
 }
 
 /// Runs every step in order. A failed step does not stop later steps: each carries its own key.
-pub fn execute(edges: &dyn Edges, steps: &[Step]) -> Vec<Result<(), String>> {
-    steps
-        .iter()
-        .map(|step| match step {
-            Step::Enqueue(ask) => edges.enqueue(ask),
-            Step::Deliver { key, text } => edges.deliver(key, text),
-            Step::Notify { key, text } => edges.notify(key, text),
-            Step::Callback { key, thread, reason } => edges.callback(key, thread, reason),
-            Step::Stop { run_key, reason } => edges.stop(run_key, reason),
+pub async fn execute<E: Edges>(edges: &E, steps: &[Step]) -> Vec<Result<(), String>> {
+    let mut results = Vec::with_capacity(steps.len());
+    for step in steps {
+        results.push(match step {
+            Step::Enqueue(ask) => edges.enqueue(ask).await,
+            Step::Deliver { key, text } => edges.deliver(key, text).await,
+            Step::Notify { key, text } => edges.notify(key, text).await,
+            Step::Callback { key, thread, reason } => edges.callback(key, thread, reason).await,
+            Step::Stop { run_key, reason } => edges.stop(run_key, reason).await,
             Step::Wait { .. } => Ok(()),
-        })
-        .collect()
+        });
+    }
+    results
 }
 
 #[cfg(test)]
@@ -94,26 +96,30 @@ mod tests {
     }
 
     impl Edges for Log {
-        fn enqueue(&self, ask: &Ask) -> Result<(), String> {
+        async fn enqueue(&self, ask: &Ask) -> Result<(), String> {
             self.calls.borrow_mut().push(format!("enqueue:{}:{:?}", ask.key, ask.role));
             Ok(())
         }
-        fn deliver(&self, key: &str, text: &str) -> Result<(), String> {
+        async fn deliver(&self, key: &str, text: &str) -> Result<(), String> {
             self.calls.borrow_mut().push(format!("deliver:{key}:{text}"));
             if self.fail_deliver { Err("refused".into()) } else { Ok(()) }
         }
-        fn notify(&self, key: &str, text: &str) -> Result<(), String> {
+        async fn notify(&self, key: &str, text: &str) -> Result<(), String> {
             self.calls.borrow_mut().push(format!("notify:{key}:{text}"));
             Ok(())
         }
-        fn callback(&self, key: &str, thread: &str, reason: &str) -> Result<(), String> {
+        async fn callback(&self, key: &str, thread: &str, reason: &str) -> Result<(), String> {
             self.calls.borrow_mut().push(format!("callback:{key}:{thread}:{reason}"));
             Ok(())
         }
-        fn stop(&self, run_key: &str, reason: &str) -> Result<(), String> {
+        async fn stop(&self, run_key: &str, reason: &str) -> Result<(), String> {
             self.calls.borrow_mut().push(format!("stop:{run_key}:{reason}"));
             Ok(())
         }
+    }
+
+    fn block<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(future)
     }
 
     #[test]
@@ -127,7 +133,7 @@ mod tests {
             Step::Stop { run_key: "r".into(), reason: "off".into() },
             Step::Wait { until_ms: 9 },
         ];
-        let results = execute(&log, &steps);
+        let results = block(execute(&log, &steps));
         assert_eq!(
             results,
             vec![Ok(()), Err("refused".to_string()), Ok(()), Ok(()), Ok(()), Ok(())],

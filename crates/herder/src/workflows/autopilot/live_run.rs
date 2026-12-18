@@ -35,7 +35,7 @@ pub enum Settled {
 }
 
 /// Edge: `store` is the production WorkflowEdge (CAS on the chat record); `edges` performs Steps.
-pub fn run_once<'a, S, E, F>(
+pub async fn run_once<'a, S, E, F>(
     enabled: bool,
     store: &S,
     edges: &E,
@@ -58,7 +58,7 @@ where
         let (next, steps) = live::plan(record, observation, now_ms);
         let saved = store.compare_and_set(&next, token)?;
         match commit_decision(saved, attempt) {
-            Commit::Saved => return Ok(Settled::Ran(live::execute(edges, &steps))),
+            Commit::Saved => return Ok(Settled::Ran(live::execute(edges, &steps).await)),
             Commit::Retry => continue,
             Commit::Conflict => break,
         }
@@ -124,26 +124,30 @@ mod tests {
     struct Calls(RefCell<Vec<String>>);
 
     impl Edges for Calls {
-        fn enqueue(&self, ask: &Ask) -> Result<(), String> {
+        async fn enqueue(&self, ask: &Ask) -> Result<(), String> {
             self.0.borrow_mut().push(format!("enqueue:{}", ask.key));
             Ok(())
         }
-        fn deliver(&self, key: &str, _: &str) -> Result<(), String> {
+        async fn deliver(&self, key: &str, _: &str) -> Result<(), String> {
             self.0.borrow_mut().push(format!("deliver:{key}"));
             Ok(())
         }
-        fn notify(&self, key: &str, _: &str) -> Result<(), String> {
+        async fn notify(&self, key: &str, _: &str) -> Result<(), String> {
             self.0.borrow_mut().push(format!("notify:{key}"));
             Ok(())
         }
-        fn callback(&self, key: &str, _: &str, _: &str) -> Result<(), String> {
+        async fn callback(&self, key: &str, _: &str, _: &str) -> Result<(), String> {
             self.0.borrow_mut().push(format!("callback:{key}"));
             Ok(())
         }
-        fn stop(&self, run_key: &str, _: &str) -> Result<(), String> {
+        async fn stop(&self, run_key: &str, _: &str) -> Result<(), String> {
             self.0.borrow_mut().push(format!("stop:{run_key}"));
             Ok(())
         }
+    }
+
+    fn block<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(future)
     }
 
     fn memory(forced_conflicts: usize) -> Memory {
@@ -158,7 +162,7 @@ mod tests {
     fn autopilot_run_once_is_inert_when_disabled() {
         let store = memory(0);
         let calls = Calls::default();
-        let settled = run_once(false, &store, &calls, "maha", "chat-1", 0, |_| Observation::Missing);
+        let settled = block(run_once(false, &store, &calls, "maha", "chat-1", 0, |_| Observation::Missing));
         assert_eq!(settled, Ok(Settled::Disabled));
         assert_eq!(store.loads.get(), 0);
         assert!(calls.0.borrow().is_empty());
@@ -168,7 +172,7 @@ mod tests {
     fn autopilot_run_once_saves_then_executes_with_no_steps_for_missing_observation() {
         let store = memory(0);
         let calls = Calls::default();
-        let settled = run_once(true, &store, &calls, "maha", "chat-1", 0, |_| Observation::Missing);
+        let settled = block(run_once(true, &store, &calls, "maha", "chat-1", 0, |_| Observation::Missing));
         assert_eq!(settled, Ok(Settled::Ran(vec![])));
         assert_eq!(store.stored.borrow().version, 1);
         assert_eq!(store.loads.get(), 1);
@@ -178,12 +182,12 @@ mod tests {
     fn autopilot_run_once_retries_lost_cas_then_succeeds_and_conflicts_after_limit() {
         let retried = memory(ATTEMPTS - 1);
         let calls = Calls::default();
-        assert_eq!(run_once(true, &retried, &calls, "maha", "chat-1", 0, |_| Observation::Missing), Ok(Settled::Ran(vec![])));
+        assert_eq!(block(run_once(true, &retried, &calls, "maha", "chat-1", 0, |_| Observation::Missing)), Ok(Settled::Ran(vec![])));
         assert_eq!(retried.loads.get(), ATTEMPTS);
         assert_eq!(retried.stored.borrow().version, 1);
 
         let blocked = memory(ATTEMPTS);
-        assert_eq!(run_once(true, &blocked, &calls, "maha", "chat-1", 0, |_| Observation::Missing), Ok(Settled::Conflict));
+        assert_eq!(block(run_once(true, &blocked, &calls, "maha", "chat-1", 0, |_| Observation::Missing)), Ok(Settled::Conflict));
         assert_eq!(blocked.loads.get(), ATTEMPTS);
         assert_eq!(blocked.stored.borrow().version, 0);
         assert!(calls.0.borrow().is_empty());
