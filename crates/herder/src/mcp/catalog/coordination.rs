@@ -1,0 +1,272 @@
+use super::*;
+
+
+// Coordination lives in the owner binary, so these mirrors keep its public
+// MCP schemas typed without making the catalog depend on private store types.
+#[derive(JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub(super) enum CoordinationScope {
+    Global,
+    Workspace,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub(super) enum CoordinationNoteKind {
+    Working,
+    Avoid,
+    Handoff,
+    Info,
+    Question,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct CoordinationNoteCreate {
+    scope: Option<CoordinationScope>,
+    host_id: Option<String>,
+    cwd: Option<String>,
+    path: Option<String>,
+    author_session_id: String,
+    kind: CoordinationNoteKind,
+    message: String,
+    author_harness: Option<String>,
+    paths: Option<Vec<String>>,
+    ttl_seconds: Option<u64>,
+    request_key: Option<String>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct CoordinationNoteList {
+    scope: Option<CoordinationScope>,
+    host_id: Option<String>,
+    cwd: Option<String>,
+    path: Option<String>,
+    author_session_id: Option<String>,
+    include_closed: Option<bool>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct CoordinationNoteGet {
+    note_id: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct CoordinationNoteEdit {
+    note_id: String,
+    author_session_id: String,
+    kind: Option<CoordinationNoteKind>,
+    message: Option<String>,
+    paths: Option<Vec<String>>,
+    ttl_seconds: Option<u64>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct CoordinationOwnershipRead {
+    question_id: Option<String>,
+    reader_session_id: String,
+    scope: Option<CoordinationScope>,
+    host_id: Option<String>,
+    cwd: Option<String>,
+    path: Option<String>,
+    author_session_id: Option<String>,
+    include_closed: Option<bool>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct CoordinationOwnershipClaim {
+    question_id: String,
+    reader_session_id: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct CoordinationOwnershipAnswer {
+    question_id: String,
+    answerer_session_id: String,
+    answer: String,
+    close: Option<bool>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct CoordinationReaction {
+    project: String,
+    harness: String,
+    session_id: String,
+    message_id: String,
+    ack: Option<CoordinationAck>,
+}
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct CoordinationAck {
+    actor: String,
+    reaction: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct CoordinationSource {
+    harness: String,
+    session_id: String,
+    cwd: String,
+}
+#[derive(JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+pub(super) enum HumanMessagesArgs {
+    Source(CoordinationSource),
+    Envelope { envelope: String },
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct ProjectDigestPresence {
+    project: String,
+    quiet_ms: u64,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct ProjectDigestQueue {
+    project: String,
+    id: String,
+    text: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct ProjectDigestFlush {
+    project: String,
+    batch_id: String,
+    send: Option<bool>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct ProjectMemoryRead {
+    project: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct ProjectMemoryWrite {
+    project: String,
+    if_match: u64,
+    text: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct WorkerList {
+    project: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct WorkerUpdate {
+    project: String,
+    harness: String,
+    session_id: String,
+    state: String,
+    prs: Option<Vec<String>>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct WorkerIdentity {
+    project: String,
+    harness: String,
+    session_id: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct ProjectIntegrationStatus {
+    cwd: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct ProjectIntegrationInventory {
+    cwd: String,
+    target: Option<String>,
+}
+
+pub(super) fn coordination_schema(name: &str) -> Option<serde_json::Value> {
+    Some(match name {
+        "coordination_note_create" => {
+            serde_json::to_value(schemars::schema_for!(CoordinationNoteCreate)).ok()?
+        }
+        "coordination_note_list" => {
+            serde_json::to_value(schemars::schema_for!(CoordinationNoteList)).ok()?
+        }
+        "coordination_note_get" => {
+            serde_json::to_value(schemars::schema_for!(CoordinationNoteGet)).ok()?
+        }
+        "coordination_note_update" | "coordination_note_delete" => {
+            serde_json::to_value(schemars::schema_for!(CoordinationNoteEdit)).ok()?
+        }
+        "coordination_ownership_read" => {
+            serde_json::to_value(schemars::schema_for!(CoordinationOwnershipRead)).ok()?
+        }
+        "coordination_ownership_claim" => {
+            serde_json::to_value(schemars::schema_for!(CoordinationOwnershipClaim)).ok()?
+        }
+        "coordination_ownership_answer" => {
+            serde_json::to_value(schemars::schema_for!(CoordinationOwnershipAnswer)).ok()?
+        }
+        "message_reaction" => {
+            serde_json::to_value(schemars::schema_for!(CoordinationReaction)).ok()?
+        }
+        "human_messages" => serde_json::to_value(schemars::schema_for!(HumanMessagesArgs)).ok()?,
+        "project_digest_presence" => {
+            serde_json::to_value(schemars::schema_for!(ProjectDigestPresence)).ok()?
+        }
+        "project_digest_queue" => {
+            serde_json::to_value(schemars::schema_for!(ProjectDigestQueue)).ok()?
+        }
+        "project_digest_flush" => {
+            serde_json::to_value(schemars::schema_for!(ProjectDigestFlush)).ok()?
+        }
+        "project_memory_read" => {
+            serde_json::to_value(schemars::schema_for!(ProjectMemoryRead)).ok()?
+        }
+        "project_memory_write" => {
+            serde_json::to_value(schemars::schema_for!(ProjectMemoryWrite)).ok()?
+        }
+        "worker_list" => serde_json::to_value(schemars::schema_for!(WorkerList)).ok()?,
+        "worker_update" => serde_json::to_value(schemars::schema_for!(WorkerUpdate)).ok()?,
+        "worker_resolve" | "worker_reopen" => {
+            serde_json::to_value(schemars::schema_for!(WorkerIdentity)).ok()?
+        }
+        "project_integration_status" => {
+            serde_json::to_value(schemars::schema_for!(ProjectIntegrationStatus)).ok()?
+        }
+        "project_integration_inventory" => {
+            serde_json::to_value(schemars::schema_for!(ProjectIntegrationInventory)).ok()?
+        }
+        _ => return None,
+    })
+}
+
+pub(super) fn flat_schema(row: &Flat) -> serde_json::Value {
+    if row.name == "deliver_envelope" {
+        return serde_json::to_value(schemars::schema_for!(DeliveryEnvelope))
+            .expect("schema serializes");
+    }
+    if let Some(mut schema) = legacy_schema(row.tool) {
+        crate::mcp::lax_int::widen_integers(&mut schema);
+        return row
+            .action
+            .map_or(schema.clone(), |action| variant_schema(schema, action));
+    }
+    coordination_schema(row.name).expect("flat coordination schema exists")
+}

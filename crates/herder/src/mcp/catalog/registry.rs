@@ -1,0 +1,55 @@
+use super::*;
+
+catalog! {
+    "discover" => Discover(Discover) { read: ["nodes", "instances", "models", "projects", "model_quotas"], mutate: [] },
+    "sessions" => Sessions(Sessions) { read: ["list", "inventory"], mutate: [] },
+    "session" => Session(Session) { read: ["recent", "context", "messages", "search", "last_assistant", "attachment", "resolve", "watch_snapshot", "status", "queue_get"], mutate: ["archive", "unarchive", "register", "workspace", "queue_resume"] },
+    "create" => Create(Create) { read: [], mutate: ["create","named","cloud"] },
+    "deliver" => Deliver(Deliver) { read: ["receipt"], mutate: ["session", "reply_to"] },
+    "resume" => Resume(Resume) { read: [], mutate: ["resume"] },
+    "stop" => Stop(Stop) { read: [], mutate: ["stop"] },
+    "search" => Search(Search) { read: ["search","indexed"], mutate: [] },
+    "watch" => Watch(Watch) { read: ["list","status"], mutate: ["pin","unpin","mark_reported"] },
+    "export" => Export(Export) { read: ["export"], mutate: [] },
+    "automation" => Automation(Automation) { read: ["list", "get", "wait_status"], mutate: ["create", "update", "pause", "delete", "reconcile", "reconcile_process", "cancel_execution"] },
+    "workflow" => Workflow(Workflow) { read: ["list", "get", "status", "revisions", "runs", "automations", "state_list", "graph", "artifact"], mutate: ["save", "run", "cancel", "trigger", "delete", "automation_update", "state_set", "state_delete", "resume", "answer"] },
+    "workflow_block" => Block(Block) { read: ["list", "get"], mutate: ["save"] },
+    "wait" => Wait(Wait) { read: ["await"], mutate: ["register"] },
+    "resource" => Resource(Resource) { read: ["list", "get", "status"], mutate: ["register", "update", "claim", "renew", "release", "declare", "bind", "acquire", "heartbeat", "lease_release", "cancel"] },
+    "configure" => Configure(Configure) { read: ["get"], mutate: ["set","set_session"] },
+    "permission" => Permission(Permission) { read: ["get"], mutate: ["respond"] },
+    "accounts" => Accounts(Accounts) { read: ["list"], mutate: [] },
+    "human_request" => HumanRequest(HumanRequest) { read: ["get"], mutate: ["create", "resolve", "resolve_interactive"] },
+    "job_list" => JobList(JobList) { read: ["list"], mutate: [] },
+    "job_get" => JobGet(JobGet) { read: ["get"], mutate: [] },
+    "job_cancel" => JobCancel(JobCancel) { read: [], mutate: ["cancel"] },
+}
+actions!(Discover {
+    ModelQuotas {},
+    Nodes {},
+    Instances { node_ref: Option<String> },
+    Models { instance_ref: String },
+    Projects { instance_ref: Option<String> },
+});
+actions!(Sessions {
+    // Read metadata from the owner's fixed Codex profile. Thread IDs are descriptive.
+    Inventory {
+        node_ref: String, instance_ref: String, cwd: Option<String>, cursor: Option<String>,
+        limit: Option<u32>, updated_since_ms: Option<i64>, archived: Option<bool>,
+    },
+    List {
+        project_ref: Option<String>, node_ref: Option<String>, instance_ref: Option<String>, cursor: Option<String>, scope: Option<String>, archived: Option<bool>, parent: Option<String>,
+        #[serde(skip)] panel_snapshot: bool,
+        limit: Option<u32>,
+        /// Keep only rows with this status, e.g. running, idle, completed, failed.
+        status: Option<String>,
+    },
+});
+actions!(Accounts {
+    List {
+        harness: Option<String>,
+        instance: Option<String>,
+        provider: Option<String>,
+        account: Option<String>,
+    },
+});
