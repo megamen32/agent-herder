@@ -1,0 +1,9 @@
+//! Reusable workflows engine.
+//!
+//! This crate is the destination of the workflows extraction
+//! (see `docs/plans/workflows-crate-status.md`). It owns the pure parts of the
+//! journal-replay protocol: effect model, replay reducer and host ports.
+//! Delivery, persistence, auth and MCP/HTTP stay in the host (`herder`).
+//!
+//! C01 only creates the crate; code moves in later, one module per change,
+//! with no behaviour change for `herder::workflows`.
