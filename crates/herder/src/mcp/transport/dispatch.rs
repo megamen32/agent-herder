@@ -1,0 +1,289 @@
+use super::*;
+
+impl NativeServer {
+    pub(super) async fn call_application_with_method(
+        &self,
+        application: &Arc<dyn ApplicationPort>,
+        request: catalog::Dispatched,
+        method: Option<&str>,
+    ) -> Option<CallToolResult> {
+        // These owner-policy operations use verified configuration only, so
+        // discovery remains available even when this owner's adapter is busy.
+        let local_discovery = matches!(
+            &request.request,
+            catalog::Request::Discover(
+                catalog::Discover::Nodes {} | catalog::Discover::Instances { .. }
+            )
+        );
+        let Some(isolation) = self.isolation.as_ref().filter(|_| !local_discovery) else {
+            return application.call(&self.identity, request.request).await;
+        };
+        if matches!(
+            &request.request,
+            catalog::Request::Workflow(
+                catalog::Workflow::Save { .. }
+                    | catalog::Workflow::Get { .. }
+                    | catalog::Workflow::List { .. }
+                    | catalog::Workflow::Status { .. }
+                    | catalog::Workflow::Resume { .. }
+                    | catalog::Workflow::Answer { .. }
+                    | catalog::Workflow::Artifact { .. }
+                    | catalog::Workflow::Cancel { .. }
+            ) | catalog::Request::JobGet(_)
+                | catalog::Request::JobList(_)
+        ) {
+            let save = matches!(
+                &request.request,
+                catalog::Request::Workflow(catalog::Workflow::Save { .. })
+            );
+            let (slots, busy) = if save {
+                (&isolation.workflow_saves, "workflow_save_busy")
+            } else {
+                (&isolation.workflow_controls, "workflow_control_busy")
+            };
+            let Ok(permit) = slots.clone().try_acquire_owned() else {
+                return Some(CallToolResult::structured_error(
+                    json!({"code":busy,"effect":"none"}),
+                ));
+            };
+            let read = request.access == catalog::Access::Read;
+            let timeout = if read {
+                isolation.read_timeout
+            } else {
+                isolation.mutation_timeout
+            };
+            let application = application.clone();
+            let identity = self.identity.clone();
+            let runtime = tokio::runtime::Handle::current();
+            let mut task = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                runtime.block_on(application.call(&identity, request.request))
+            });
+            let code = match tokio::time::timeout(timeout, &mut task).await {
+                Ok(Ok(result)) => return result,
+                Ok(Err(_)) => "owner_worker_unavailable",
+                Err(_) => {
+                    task.abort(); // Already running workers keep their permits until they exit.
+                    if read {
+                        "owner_read_timeout"
+                    } else {
+                        "owner_response_timeout"
+                    }
+                }
+            };
+            return Some(CallToolResult::structured_error(
+                json!({"code":code,"effect":if read { "none" } else { "unknown" }}),
+            ));
+        }
+        if matches!(
+            &request.request,
+            catalog::Request::Session(catalog::Session::Resolve { .. })
+        ) {
+            // Registry lookups check scope without entering a native adapter.
+            let Ok(permit) = isolation.registry_reads.clone().try_acquire_owned() else {
+                return Some(CallToolResult::structured_error(
+                    json!({"code":"registry_busy","effect":"none"}),
+                ));
+            };
+            let application = application.clone();
+            let identity = self.identity.clone();
+            let runtime = tokio::runtime::Handle::current();
+            return tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                runtime.block_on(application.call(&identity, request.request))
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Some(CallToolResult::structured_error(
+                    json!({"code":"registry_unavailable","effect":"none"}),
+                ))
+            });
+        }
+        let read = request.access == catalog::Access::Read;
+        let failure = |code, delay| read_failure::reply(self.owner_label.as_deref(), code, delay);
+        if read && let Some(delay) = isolation.retry_after.lock().unwrap()
+            .and_then(|until| until.checked_duration_since(std::time::Instant::now())) {
+            return Some(failure("owner_read_cooling_down", delay));
+        }
+        let started = tokio::time::Instant::now();
+        let list_permit = if matches!(&request.request, catalog::Request::Sessions(catalog::Sessions::List { panel_snapshot: true, .. })) {
+            if let Some(slots) = &self.node_list_slots {
+                match tokio::time::timeout_at(started + isolation.read_timeout, slots.clone().acquire_owned()).await {
+                    Ok(Ok(permit)) => Some(permit),
+                    _ => return Some(failure("owner_queue_timeout", Duration::from_millis(250))),
+                }
+            } else { None }
+        } else { None };
+        let read_timeout = match &request.request {
+            catalog::Request::Search(catalog::Search::Indexed(input))
+                if input.mode != catalog::SearchMode::Exact =>
+            {
+                isolation.read_timeout + crate::rag::SEARCH_TIMEOUT
+            }
+            _ => isolation.read_timeout,
+        };
+        let admission = CreateAdmission {
+            isolation: isolation.clone(),
+            node_slots: self.node_slots.clone(),
+            label: AdmissionLabel {
+                owner: self.owner_label.clone(),
+                caller: match self.identity.caller() {
+                    Caller::Principal(p) => Some(p.id.0.clone()),
+                    _ => None,
+                },
+                method: method.unwrap_or("internal").to_owned(),
+            },
+        };
+        let queue_create = self.create_queue_app.is_some()
+            && matches!(
+                &request.request,
+                catalog::Request::Create(catalog::Create::Create { .. })
+            );
+        // A retry must attach to its accepted ticket even if a slot has since opened.
+        let slots = if queue_create
+            && !isolation
+                .queued_creates
+                .try_lock()
+                .is_ok_and(|queued| queued.is_empty())
+        {
+            Err("owner_queued")
+        } else {
+            admission.try_acquire()
+        };
+        let (permit, node_permit) = match slots {
+            Ok(permits) => permits,
+            Err(_) if queue_create => {
+                let Ok(preflight) = isolation.create_preflights.clone().try_acquire_owned() else {
+                    return Some(CallToolResult::structured_error(
+                        json!({"code":"owner_queue_full","effect":"none"}),
+                    ));
+                };
+                let application = self.create_queue_app.as_ref().unwrap().clone();
+                let identity = self.identity.clone();
+                let runtime = tokio::runtime::Handle::current();
+                return tokio::task::spawn_blocking(move || {
+                    let _preflight = preflight;
+                    runtime.block_on(
+                        QUEUED_CREATE
+                            .scope(admission, application.call(&identity, request.request)),
+                    )
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    Some(CallToolResult::structured_error(
+                        json!({"code":"create_queue_unavailable","effect":"unknown"}),
+                    ))
+                });
+            }
+            Err(_)
+                if self.saturated_stop_hold
+                    && matches!(&request.request, catalog::Request::Stop(_)) =>
+            {
+                // Persist the scoped hold without issuing a native interrupt.
+                let Ok(permit) = isolation.stop_holds.clone().try_acquire_owned() else {
+                    return Some(CallToolResult::structured_error(
+                        json!({"code":"stop_hold_busy","effect":"none"}),
+                    ));
+                };
+                let application = application.clone();
+                let identity = self.identity.clone();
+                let runtime = tokio::runtime::Handle::current();
+                let job = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    runtime.block_on(
+                        HOLD_ONLY_STOP.scope((), application.call(&identity, request.request)),
+                    )
+                });
+                return match tokio::time::timeout(isolation.mutation_timeout, job).await {
+                    Ok(Ok(reply)) => reply,
+                    _ => Some(CallToolResult::structured_error(
+                        json!({"code":"stop_hold_unconfirmed","effect":"unknown"}),
+                    )),
+                };
+            }
+            Err(_)
+                if method.is_some() && !matches!(&request.request, catalog::Request::Stop(_)) =>
+            {
+                let Ok(_waiting) = isolation.waiters.clone().try_acquire_owned() else {
+                    return Some(failure("owner_queue_full", Duration::from_millis(250)));
+                };
+                let Ok(permits) = tokio::time::timeout_at(
+                    started + isolation.read_timeout,
+                    admission.acquire_permits(),
+                )
+                .await
+                else {
+                    return Some(failure("owner_queue_timeout", Duration::from_millis(250)));
+                };
+                permits
+            }
+            Err(code) => {
+                if code == "owner_busy" {
+                    let active = isolation.active.lock().unwrap();
+                    let holders: Vec<_> = active
+                        .values()
+                        .map(|label| json!({"method":label.method, "caller":label.caller}))
+                        .collect();
+                    return Some(CallToolResult::structured_error(
+                        json!({"code":code,"effect":"none","retry_after_ms":250,"holders":holders}),
+                    ));
+                }
+                return Some(CallToolResult::structured_error(
+                    json!({"code":code,"effect":"none"}),
+                ));
+            }
+        };
+        let application = application.clone();
+        let identity = self.identity.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let mut active = ActiveRequest::new(
+            (permit, node_permit),
+            admission.label,
+            isolation.clone(),
+        );
+        active.list_permit = list_permit;
+        let active = Arc::new(active);
+        let mut task = tokio::task::spawn_blocking(move || {
+            // Keep admission until the actual work ends, even if its caller
+            // times out: an adapter may be joining its own blocking worker.
+            let result = runtime.block_on(
+                ACTIVE_REQUEST.scope(active.clone(), application.call(&identity, request.request)),
+            );
+            active.set_reason(match &result {
+                Some(reply) if reply.is_error != Some(true) => "completed",
+                Some(_) => "error",
+                None => "unsupported",
+            });
+            result
+        });
+        let result = if read {
+            match tokio::time::timeout_at(started + read_timeout, task).await {
+                Ok(result) => result,
+                Err(_) => {
+                    *isolation.retry_after.lock().unwrap() =
+                        Some(std::time::Instant::now() + isolation.read_timeout);
+                    return Some(failure("owner_read_timeout", isolation.read_timeout));
+                }
+            }
+        } else {
+            // Submitted mutations retain their durable receipt and execution
+            // guard until the adapter reports its bounded outcome. Never replay.
+            match tokio::time::timeout_at(started + isolation.mutation_timeout, &mut task).await {
+                Ok(result) => result,
+                Err(_) => {
+                    task.abort(); // Cancels only work that has not started.
+                    return Some(CallToolResult::structured_error(json!({
+                        "code":"owner_response_timeout","effect":"unknown","retry":"read_receipt",
+                        "message":"Reconcile the original request key with the ledger and native state"
+                    })));
+                }
+            }
+        };
+        match result {
+            Ok(result) => result,
+            Err(_) => Some(CallToolResult::structured_error(
+                json!({"code":"owner_execution_unavailable","effect":if read {"none"} else {"unknown"},"retryable":false}),
+            )),
+        }
+    }
+}
