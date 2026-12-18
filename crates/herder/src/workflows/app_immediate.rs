@@ -1,0 +1,381 @@
+use super::*;
+
+impl WorkflowApplication {
+    pub(super) async fn execute_immediate(&self, run_id: &str, call: &PendingCall) -> Result<Value, String> {
+        #[cfg(test)]
+        if call.kind == "browser" && let Some(relay) = &self.browser_test_call {
+            return browser_relay_outcome(relay(call));
+        }
+        #[cfg(test)]
+        if matches!(call.kind.as_str(), "http" | "browser")
+            && let Some(effect) = &self.immediate_test_effect
+        {
+            effect();
+            return Ok(Value::Null);
+        }
+        let Some(host) = &self.host else {
+            if !call.kind.starts_with("state.") {
+                return Err("workflow host is unavailable".into());
+            }
+            return self.execute_state(run_id, call);
+        };
+        match call.kind.as_str() {
+            "mcp" => {
+                let target = call.args["target"]
+                    .as_str()
+                    .ok_or_else(|| "mcp target is required".to_owned())?;
+                let tool = call.args["tool"]
+                    .as_str()
+                    .ok_or_else(|| "mcp tool is required".to_owned())?;
+                let args = call.args.get("args").cloned().unwrap_or(Value::Null);
+                let relay = host
+                    .mcp
+                    .as_ref()
+                    .ok_or_else(|| "gptadmin relay is unavailable".to_owned())?;
+                relay.call(target, tool, args).await.map_err(str::to_owned)
+            }
+            "deliver" => {
+                let session_ref = call.args["session_ref"]
+                    .as_str()
+                    .or_else(|| call.args["sessionRef"].as_str())
+                    .ok_or_else(|| "deliver session_ref is required".to_owned())?;
+                let message = call.args["message"]
+                    .as_str()
+                    .ok_or_else(|| "deliver message is required".to_owned())?;
+                self.deliver_value(host, session_ref, message, &call.key)
+                    .await
+            }
+            "callback" => {
+                let session_ref = call.args["sessionId"]
+                    .as_str()
+                    .ok_or_else(|| "callback sessionId is required".to_owned())?;
+                let message = call.args["text"]
+                    .as_str()
+                    .ok_or_else(|| "callback text is required".to_owned())?;
+                let callback = host
+                    .callback
+                    .as_ref()
+                    .ok_or_else(|| "cloud callback is unavailable".to_owned())?;
+                callback.send(session_ref, message, &call.key)
+            }
+            "git" => {
+                let path = call.args["path"]
+                    .as_str()
+                    .ok_or_else(|| "git path is required".to_owned())?;
+                let main = call.args["main"].as_str().unwrap_or("main");
+                match call.args["op"].as_str() {
+                    Some("branches") => {
+                        match tokio::time::timeout(GIT_TIMEOUT, git_branches(path, main)).await {
+                            Ok(report) => report,
+                            Err(_) => Err("git branches timed out after 20 s".to_owned()),
+                        }
+                    }
+                    Some("diff") => {
+                        let Some(base) = call.args["base"].as_str() else {
+                            return Err("git diff base is required".into());
+                        };
+                        let Some(head) = call.args["head"].as_str() else {
+                            return Err("git diff head is required".into());
+                        };
+                        let files = match call.args.get("files") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::Array(files)) => Some(
+                                files
+                                    .iter()
+                                    .map(|file| {
+                                        file.as_str().map(str::to_owned).ok_or_else(|| {
+                                            "git diff files must be an array of strings".to_owned()
+                                        })
+                                    })
+                                    .collect::<Result<Vec<_>, _>>()?,
+                            ),
+                            Some(_) => {
+                                return Err("git diff files must be an array of strings".into());
+                            }
+                        };
+                        let max_bytes = call.args["max_bytes"]
+                            .as_u64()
+                            .map(|value| value.min(1_000_000) as usize)
+                            .unwrap_or(GIT_DIFF_DEFAULT_LIMIT);
+                        let full = call.args["full"].as_bool().unwrap_or(false);
+                        match tokio::time::timeout(
+                            GIT_TIMEOUT,
+                            git_diff(path, base, head, files, max_bytes, full),
+                        )
+                        .await
+                        {
+                            Ok(report) => report,
+                            Err(_) => Err("git diff timed out after 20 s".to_owned()),
+                        }
+                    }
+                    Some(other) => Err(format!("git operation '{other}' is not supported")),
+                    None => Err("git op is required".to_owned()),
+                }
+            }
+            "herder" => {
+                let tool = call.args["tool"]
+                    .as_str()
+                    .ok_or_else(|| "herder tool is required".to_owned())?;
+                let Some(arguments) = call.args["args"].as_object() else {
+                    return Err("herder args must be an object".to_owned());
+                };
+                let input = Value::Object(arguments.clone());
+                let deprecated = catalog::legacy_deprecation(tool, &input);
+                let dispatched = match catalog::dispatch(tool, input) {
+                    Ok(dispatched) => dispatched,
+                    Err(catalog::DispatchError::InvalidInput(error)) => {
+                        return Err(format!("herder {tool} read is not valid: {error}"));
+                    }
+                    Err(catalog::DispatchError::InvalidArguments(error)) => {
+                        return Err(format!("herder {tool} read is not valid: {error}"));
+                    }
+                    Err(_) => return Err(format!("herder {tool} is not a known read")),
+                };
+                if dispatched.access != catalog::Access::Read {
+                    return Err(format!(
+                        "herder() only reads: {tool} is not a read operation"
+                    ));
+                }
+                let reads = host
+                    .reads
+                    .get()
+                    .ok_or_else(|| "herder reads are unavailable".to_owned())?;
+                let result = tokio::time::timeout(
+                    HERDER_READ_TIMEOUT,
+                    reads.call(&host.identity, dispatched.request),
+                )
+                .await
+                .map_err(|_| format!("herder {tool} read exceeded 20 s"))?
+                .ok_or_else(|| format!("herder {tool} read is not connected"))?;
+                if result.is_error == Some(true) {
+                    let code = result
+                        .structured_content
+                        .as_ref()
+                        .and_then(|value| value.get("code"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("refused");
+                    return Err(format!("herder {tool} was refused: {code}"));
+                }
+                let mut value = result.structured_content.unwrap_or(Value::Null);
+                if let Some(deprecated) = deprecated
+                    && let Some(object) = value.as_object_mut()
+                {
+                    object.insert("deprecated".into(), deprecated);
+                }
+                Ok(value)
+            }
+            "http" => {
+                let request: WorkflowHttpRequest = serde_json::from_value(call.args.clone())
+                    .map_err(|_| "invalid HTTP request".to_owned())?;
+                let url = validate_http_url(&request.url)?;
+                let origin = url.origin().ascii_serialization();
+                let identity = self.workflow_identity_for_run(run_id)?;
+                let capture_origin = if request.capture_cookies {
+                    if url.scheme() != "https" {
+                        return Err("HTTP cookie capture requires HTTPS".into());
+                    }
+                    Some(origin.as_str())
+                } else {
+                    None
+                };
+                let mutation = !matches!(request.method.to_ascii_uppercase().as_str(), "GET" | "HEAD" | "OPTIONS");
+                let response = execute_http_request(
+                    request,
+                    |secret_ref| self.resolve_secret_ref(&identity, &origin, secret_ref),
+                    false,
+                )
+                .await?;
+                if response.status >= 400 {
+                    return Err(format!("HTTP request failed with status {}", response.status));
+                }
+                self.project_http_response(run_id, &call.key, capture_origin, response)
+                    .map_err(|error| http_failure_outcome(error, mutation))
+            }
+            "browser" => {
+                let target = call.args["target"]
+                    .as_str()
+                    .ok_or_else(|| "browser target is required".to_owned())?;
+                let tool = call.args["tool"]
+                    .as_str()
+                    .ok_or_else(|| "browser tool is required".to_owned())?;
+                let args = call.args.get("args").cloned().unwrap_or_else(|| json!({}));
+                if !args.is_object() {
+                    return Err("browser args must be an object".into());
+                }
+                let relay = host
+                    .mcp
+                    .as_ref()
+                    .ok_or_else(|| "gptadmin relay is unavailable".to_owned())?;
+                let (relay_tool, relay_args) = browser_mcp_request(tool, args);
+                browser_relay_outcome(relay.call_with_admission(target, relay_tool, relay_args).await)
+            }
+            kind if kind.starts_with("state.") => self.execute_state(run_id, call),
+            _ => Err("unsupported immediate workflow call".into()),
+        }
+    }
+
+    pub(super) fn workflow_for_run(&self, run_id: &str) -> Result<String, String> {
+        self.workflow_identity_for_run(run_id).map(|(workflow, _)| workflow)
+    }
+
+    pub(super) fn workflow_identity_for_run(&self, run_id: &str) -> Result<(String, u64), String> {
+        self.jobs
+            .get(run_id)
+            .map_err(|_| "workflow store unavailable".to_owned())?
+            .and_then(|job| job.metadata)
+            .and_then(|metadata| {
+                let workflow = metadata["workflow"].as_str()?.to_owned();
+                let revision = metadata["definition_revision"].as_u64().unwrap_or(0);
+                Some((workflow, revision))
+            })
+            .ok_or_else(|| "workflow run has no definition identity".to_owned())
+    }
+
+    pub(super) fn execute_state(&self, run_id: &str, call: &PendingCall) -> Result<Value, String> {
+        let (workflow, definition_revision) = self.workflow_identity_for_run(run_id)?;
+        let key = || {
+            call.args["key"]
+                .as_str()
+                .ok_or_else(|| "workflow state key is required".to_owned())
+        };
+        match call.kind.as_str() {
+            "state.get" => self
+                .workflows
+                .state_value(&workflow, key()?, definition_revision)
+                .map(|value| value.unwrap_or(Value::Null))
+                .map_err(|_| "workflow state unavailable".to_owned()),
+            "state.list" => self
+                .workflows
+                .list_state_for_revision(&workflow, Some(definition_revision))
+                .and_then(|state| serde_json::to_value(state).map_err(invalid_data))
+                .map_err(|_| "workflow state unavailable".to_owned()),
+            "state.set" => {
+                let value = call.args.get("value").cloned().unwrap_or(Value::Null);
+                let secret = call.args["secret"].as_bool().unwrap_or(false);
+                let metadata = call
+                    .args
+                    .get("metadata")
+                    .cloned()
+                    .filter(|value| !value.is_null());
+                if key()?.starts_with("__http_cookie/") || metadata.as_ref().is_some_and(|value| value.get("httpOrigin").is_some()) {
+                    return Err("HTTP grants are managed outside workflow code".into());
+                }
+                let revision = match call.args.get("expectedRevision") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(value.as_u64().ok_or_else(|| "expectedRevision must be a non-negative integer".to_owned())?),
+                };
+                self.workflows
+                    .set_state_for_revision(
+                        &workflow,
+                        key()?,
+                        value,
+                        secret,
+                        metadata,
+                        revision,
+                        Some(run_id),
+                        &format!("{run_id}:{}", call.key),
+                        Some(definition_revision),
+                        true,
+                    )
+                    .and_then(|state| serde_json::to_value(state).map_err(invalid_data))
+                    .map_err(|error| error.to_string())
+            }
+            "state.delete" => {
+                let revision = call.args["revision"]
+                    .as_u64()
+                    .ok_or_else(|| "workflow state revision is required".to_owned())?;
+                self.workflows
+                    .delete_state_for_revision(&workflow, key()?, revision, Some(&format!("{run_id}:{}", call.key)), Some(definition_revision))
+                    .map(|_| Value::Null)
+                    .map_err(|error| error.to_string())
+            }
+            _ => Err("unsupported workflow state call".into()),
+        }
+    }
+
+    pub(super) fn resolve_secret_ref(&self, (workflow, revision): &(String, u64), origin: &str, secret_ref: &str) -> Result<String, String> {
+        self.workflows
+            .resolve_secret(workflow, origin, secret_ref, *revision)
+            .map_err(|_| "workflow secret store is unavailable".to_owned())?
+            .ok_or_else(|| "workflow secret reference is unavailable".to_owned())
+    }
+
+    pub(super) fn project_http_response(
+        &self,
+        run_id: &str,
+        call_key: &str,
+        capture_origin: Option<&str>,
+        response: RawHttpResponse,
+    ) -> Result<Value, String> {
+        let workflow = self.workflow_for_run(run_id)?;
+        let mut secrets = response.secrets;
+        secrets.extend(response.cookies.iter().map(|(_, value)| value.clone()).filter(|value| !value.is_empty()));
+        let redact = response_redactor(&secrets);
+        let parsed = serde_json::from_str::<Value>(&response.text).ok().map(|value| redact_json(value, &redact));
+        let text = parsed.as_ref().map(Value::to_string).unwrap_or_else(|| redact(response.text));
+        let mut headers = serde_json::Map::new();
+        for (name, values) in response.headers {
+            let values = if sensitive_header(&name) {
+                vec!["[REDACTED]".to_owned()]
+            } else {
+                values
+                    .into_iter()
+                    .map(&redact)
+                    .collect()
+            };
+            headers.insert(name, json!(values));
+        }
+        let cookies: Vec<_> = if let Some(origin) = capture_origin {
+            let revision = self.jobs.get(run_id).map_err(|_| "workflow run store unavailable".to_owned())?
+                .and_then(|job| job.metadata)
+                .and_then(|metadata| metadata["definition_revision"].as_u64());
+            let eligible: Vec<_> = response.cookies.into_iter().enumerate().filter(|(_, (name, value))| {
+                name.len() <= 256 && !value.is_empty() && value.len() <= 4096
+            }).take(8).collect();
+            (0..3).find_map(|_| self.workflows.capture_cookies(&workflow, run_id, call_key, origin, revision, eligible.clone()).ok()).ok_or(())
+                .map_err(|_| "workflow cookie store unavailable".to_owned())?
+                .into_iter().map(|(name, secret_ref)| json!({"name":redact(name),"value":{"secretRef":secret_ref}}))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(json!({
+            "status":response.status,
+            "headers":headers,
+            "cookies":cookies,
+            "text":text,
+            "json":parsed,
+        }))
+    }
+
+    pub(super) async fn deliver_value(
+        &self,
+        host: &WorkflowHost,
+        session_ref: &str,
+        message: &str,
+        key: &str,
+    ) -> Result<Value, String> {
+        let request = catalog::Request::Deliver(catalog::Deliver::Session {
+            settings: None,
+            session_ref: session_ref.to_owned(),
+            message: message.to_owned(),
+            attachments: None,
+            mode: catalog::DeliveryMode::Start,
+            request_key: format!("workflow:{key}"),
+            sender: None,
+            expected_turn: None,
+        });
+        let result = host
+            .deliver
+            .call(&host.identity, request)
+            .await
+            .ok_or_else(|| "workflow delivery is unavailable".to_owned())?;
+        if result.is_error == Some(true) {
+            return Err(result
+                .structured_content
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "workflow delivery failed".into()));
+        }
+        Ok(result.structured_content.unwrap_or(Value::Null))
+    }
+}
