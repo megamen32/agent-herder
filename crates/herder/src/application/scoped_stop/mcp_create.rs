@@ -627,7 +627,7 @@ where
                             turn_id: receipt.native_id.clone(),
                             name: None, not_before_ms: crate::application::claude_web_parent::limit_handoff::reset(&request_key),
                         };
-                        let _ = authority.callback_store(|mut writer| {
+                        let _ = authority.enroll_store(|mut writer| {
                             callback.enroll(&mut writer, session, &now)
                         });
                     }

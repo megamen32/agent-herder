@@ -805,7 +805,7 @@ where
                         let callback = crate::application::claude_web_parent::CloudCompletion {
                             sender: parent.clone(), turn_id: receipt.native_id.clone(), name: None, not_before_ms: None,
                         };
-                        let _ = authority.callback_store(|mut writer| callback.enroll(&mut writer, &session, &now));
+                        let _ = authority.enroll_store(|mut writer| callback.enroll(&mut writer, &session, &now));
                     }
                 }
                 // Native admission is authoritative even when resolution or mode
