@@ -26,7 +26,7 @@ use tokio_tungstenite::{
 
 use crate::domain::address::InstanceRef;
 
-#[path = "queue.rs"]
+#[path = "queue/mod.rs"]
 pub mod queue;
 #[path = "workspace.rs"]
 pub mod workspace;
