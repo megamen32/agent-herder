@@ -51,7 +51,11 @@ import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CATALOG_SOURCE = REPO_ROOT / "crates/herder/src/mcp/catalog.rs"
+# The flat inventory lives in these row files (split out of catalog.rs).
+CATALOG_SOURCES = (
+    REPO_ROOT / "crates/herder/src/mcp/catalog/flat_rows_a.rs",
+    REPO_ROOT / "crates/herder/src/mcp/catalog/flat_rows_b.rs",
+)
 
 OWNER_SCOPE = "agent-herder:owner"
 PROTOCOL_VERSION = "2026-07-28"
@@ -664,12 +668,9 @@ def consent_and_exchange(oauth, client_id, redirect_uri, state, scope, cookie):
 # ------------------------------------------------------------ catalog parsing
 
 
-def installed_catalog(path=CATALOG_SOURCE):
-    """Read the flat tool inventory from the installed catalog source."""
-    text = path.read_text()
-    start = text.index("pub const FLAT: &[Flat] = &[")
-    end = text.index("\n];", start)
-    block = text[start:end]
+def installed_catalog(paths=CATALOG_SOURCES):
+    """Read the flat tool inventory from the installed catalog row files."""
+    block = "\n".join(path.read_text() for path in paths)
     rows = {}
     for match in re.finditer(
         r'Flat\s*\{\s*name:\s*"([^"]+)",\s*tool:\s*"([^"]+)",\s*action:\s*(?:Some\("([^"]+)"\)|None),'
