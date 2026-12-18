@@ -1,0 +1,379 @@
+use super::*;
+
+#[test]
+fn trusted_owner_opencode_ahap_create_start_task_and_read() {
+    owner_ahap_public_flow("opencode");
+}
+
+#[test]
+fn trusted_owner_other_ahap_types_use_same_public_create_read_and_restart() {
+    for kind in ["codex", "zcode", "chatgpt", "zai"] {
+        owner_ahap_public_flow(kind);
+    }
+}
+
+fn owner_ahap_public_flow(kind: &str) {
+    use std::io::{BufRead, BufReader, Write};
+    let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_herder_native_stdio").into());
+    let f = Fixture::new();
+    f.migrate_v4();
+    let script = f.root.join("adapter.py");
+    fs::write(&script,r##"import json,os,sys,base64
+harness=os.environ['AHAP_HARNESS']; home=os.environ['HOME']; events=os.path.join(home,'events.json')
+def messages():
+ return json.load(open(events)) if os.path.exists(events) else []
+for line in sys.stdin:
+ r=json.loads(line);m=r['method'];p=r.get('params',{})
+ if m=='initialize':v={'harness':harness,'capabilities':{'methods':['init','createSession','sendMessage','getSession','getSessionMessages','getRawTranscript','listSessions','archiveSession'],'deliveryModes':['start'] if harness=='opencode' else ['queue']}}
+ elif m=='init':v=None
+ elif m=='createSession':v={'id':'sesABC','harness':harness}
+ elif m=='getSession':v={'id':'sesABC','harness':harness,'status':'idle','cwd':home}
+ elif m=='listSessions':v=[{'id':'sesABC','harness':harness,'status':'idle','cwd':home}]
+ elif m=='sendMessage':
+  assert p['id']=='sesABC' and p['options']['queue'] is (harness!='opencode') and p['options']['activeTurnOnly'] is False and p['options']['inputId']
+  if p['options']['message']=='unknownmarker' and harness in ('chatgpt','zai'):
+   with open(os.path.join(home,'sent'),'a') as out:out.write('1')
+   stage,reason=('wait_route','wrong_native') if harness=='chatgpt' else ('userio_preclick','route_timeout')
+   data={'method':'sendMessage','outcome':'unknown','retryable':False,'stage':stage,'reason':reason}
+   print(json.dumps({'jsonrpc':'2.0','id':r['id'],'error':{'code':-32000,'message':'fixture-do-not-forward','data':data}}),flush=True)
+   continue
+  rows=messages(); mid='msg_ABC'+str(len(rows)); rows.append({'id':mid,'role':'user','text':p['options']['message']})
+  with open(events,'w') as out:json.dump(rows,out)
+  with open(os.path.join(home,'sent'),'a') as out:out.write('1')
+  v={'ok':True,'admitted':True,'nativeInputMessageId':mid,'inputId':p['options']['inputId']}
+  if p['options']['message']=='unknownmarker':v={'ok':True,'admitted':True}
+ elif m=='getSessionMessages':v=messages()
+ elif m=='archiveSession':
+  assert p['id']=='sesABC'
+  with open(os.path.join(home,'archived'),'a') as out:out.write('1')
+  v={'ok':True,'sessionId':p['id']}
+ elif m=='getRawTranscript':v={'bytes_base64':base64.b64encode(json.dumps(messages()).encode()).decode(),'complete':True,'source':{'kind':'native-api','location':'fixture-session','format':'json'},'timestampCoverage':'none'}
+ else:raise Exception(m)
+ print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
+"##).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let profile = serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{"kind":kind,"principal":"owner","node":"node","instance":"opencode-fixture","executable":fs::canonicalize("/usr/bin/python3").unwrap(),"ahap_script":script,"ahap_base_url":if kind=="opencode" {Some("http://127.0.0.1:3456")} else {None},"code_home":f.root,"cwd":f.root}});
+    fs::write(&f.profile, profile.to_string()).unwrap();
+    let mut child = Command::new(&binary)
+        .arg("--trusted-owner-profile")
+        .arg(&f.profile)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let call = |w: &mut std::process::ChildStdin,
+                r: &mut BufReader<std::process::ChildStdout>,
+                v: serde_json::Value| {
+        writeln!(w, "{v}").unwrap();
+        w.flush().unwrap();
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()
+    };
+    let meta = serde_json::json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"}});
+    let wrong = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":{"instance_ref":"foreign-instance","prompt":"forbidden","request_key":"foreign"}}}),
+    );
+    assert_eq!(wrong["result"]["isError"], true, "{wrong}");
+    assert!(!f.root.join("sent").exists());
+    let create = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":{"instance_ref":"opencode-fixture","prompt":"ahap prompt","request_key":"once"}}}),
+    );
+    assert_eq!(create["result"]["resultType"], "task", "{create}");
+    let task = create["result"]["taskId"].as_str().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let result = loop {
+        let result = call(
+            &mut input,
+            &mut output,
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"_meta":meta,"taskId":task}}),
+        );
+        match result["result"]["status"].as_str() {
+            Some("completed") => break result,
+            Some("working") if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => panic!("{result}"),
+        }
+    };
+    assert_eq!(result["result"]["status"], "completed", "{result}");
+    assert_eq!(
+        result["result"]["result"]["structuredContent"]["prompt"]["outcome"], "confirmed",
+        "{result}"
+    );
+    let session = result["result"]["result"]["structuredContent"]["create"]["session_ref"]
+        .as_str()
+        .unwrap();
+    let read = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":{"session_ref":session}}}),
+    );
+    assert_eq!(
+        read["result"]["structuredContent"]["page"]["messages"][0]["text"], "ahap prompt",
+        "{read}"
+    );
+    assert_eq!(
+        read["result"]["structuredContent"]["page"]["complete"],
+        false
+    );
+    let direct = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":session,"message":"must not send","mode":"current","expected_turn":"missing-fixture-turn","request_key":"direct-denied"}}}),
+    );
+    assert!(direct.to_string().contains("unsupported"), "{direct}");
+    assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "1");
+    let mode = if kind == "opencode" { "start" } else { "queue" };
+    let second_args = serde_json::json!({"session_ref":session,"message":"secondmarker","mode":mode,"request_key":"second-once"});
+    let second = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":second_args}}),
+    );
+    assert_eq!(second["result"]["resultType"], "task", "{second}");
+    let second_id = second["result"]["taskId"].as_str().unwrap();
+    let second_deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let second_result = loop {
+        let second_result = call(
+            &mut input,
+            &mut output,
+            serde_json::json!({"jsonrpc":"2.0","id":32,"method":"tasks/get","params":{"_meta":meta,"taskId":second_id}}),
+        );
+        match second_result["result"]["status"].as_str() {
+            Some("completed") => break second_result,
+            Some("working") if std::time::Instant::now() < second_deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => panic!("{second_result}"),
+        }
+    };
+    assert_eq!(
+        second_result["result"]["status"], "completed",
+        "{second_result}"
+    );
+    assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "11");
+    let duplicate = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":second_args}}),
+    );
+    assert_eq!(duplicate["result"]["taskId"], second_id, "{duplicate}");
+    assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "11");
+    let mut conflicting = second_args.clone();
+    conflicting["message"] = serde_json::json!("different payload");
+    let conflict = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":conflicting}}),
+    );
+    assert_eq!(
+        conflict["result"]["structuredContent"]["code"], "idempotency_conflict",
+        "{conflict}"
+    );
+    assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "11");
+    let exported = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"_meta":meta,"name":"session_export","arguments":{"session_ref":session,"format":"native"}}}),
+    );
+    assert_eq!(
+        exported["result"]["structuredContent"]["complete"], true,
+        "{exported}"
+    );
+    let searched = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":35,"method":"tools/call","params":{"_meta":meta,"name":"search_sessions","arguments":{"query":"secondmarker"}}}),
+    );
+    assert_eq!(
+        searched["result"]["structuredContent"]["total_hits"], 1,
+        "{searched}"
+    );
+    let projects = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":36,"method":"tools/call","params":{"_meta":meta,"name":"discover_projects","arguments":{}}}),
+    );
+    assert_eq!(projects["result"]["isError"], false, "{projects}");
+    let unknown_args = serde_json::json!({"session_ref":session,"message":"unknownmarker","mode":mode,"request_key":"unknown-once"});
+    let unknown = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":unknown_args}}),
+    );
+    assert_eq!(unknown["result"]["resultType"], "task", "{unknown}");
+    let unknown_task = unknown["result"]["taskId"].as_str().unwrap().to_owned();
+    assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "111");
+    let task_owned = task.to_owned();
+    let session_owned = session.to_owned();
+    drop(input);
+    let _ = child.wait();
+    let mut reopened = Command::new(&binary)
+        .arg("--trusted-owner-profile")
+        .arg(&f.profile)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = reopened.stdin.take().unwrap();
+    let mut output = BufReader::new(reopened.stdout.take().unwrap());
+    let after_deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let after = loop {
+        let after = call(
+            &mut input,
+            &mut output,
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tasks/get","params":{"_meta":meta,"taskId":task_owned}}),
+        );
+        match after["result"]["status"].as_str() {
+            Some("completed") => break after,
+            Some("working") if std::time::Instant::now() < after_deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => panic!("{after}"),
+        }
+    };
+    assert_eq!(after["result"]["status"], "completed", "{after}");
+    let after_read = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":{"session_ref":session_owned}}}),
+    );
+    assert_eq!(
+        after_read["result"]["structuredContent"]["page"]["messages"][0]["text"], "ahap prompt",
+        "{after_read}"
+    );
+    // Archived test conversations preserve messages and receipts; repeating the
+    // exact archive key reads the core receipt instead of a second native call.
+    for archive_id in [201, 202] {
+        let archived = call(
+            &mut input,
+            &mut output,
+            serde_json::json!({"jsonrpc":"2.0","id":archive_id,"method":"tools/call","params":{"_meta":meta,"name":"session_archive","arguments":{"session_ref":session_owned,"request_key":"cleanup-once"}}}),
+        );
+        assert_eq!(
+            archived["result"]["structuredContent"]["archived"], true,
+            "{archived}"
+        );
+    }
+    assert_eq!(fs::read_to_string(f.root.join("archived")).unwrap(), "1");
+    let unresolved = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":103,"method":"tasks/get","params":{"_meta":meta,"taskId":unknown_task}}),
+    );
+    assert_eq!(
+        unresolved["result"]["result"]["structuredContent"]["code"], "outcome_unknown",
+        "{unresolved}"
+    );
+    assert_eq!(
+        unresolved["result"]["result"]["structuredContent"]["retry"], "forbidden",
+        "{unresolved}"
+    );
+    let diagnostic = &unresolved["result"]["result"]["structuredContent"]["browser_diagnostic"];
+    match kind {
+        "chatgpt" => assert_eq!(
+            diagnostic,
+            &serde_json::json!({"stage":"wait_route","reason":"wrong_native"})
+        ),
+        "zai" => assert_eq!(
+            diagnostic,
+            &serde_json::json!({"stage":"userio_preclick","reason":"route_timeout"})
+        ),
+        _ => assert!(diagnostic.is_null()),
+    }
+    assert!(!unresolved.to_string().contains("fixture-do-not-forward"));
+    let replay = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":unknown_args}}),
+    );
+    assert_eq!(replay["result"]["taskId"], unknown_task, "{replay}");
+    assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "111");
+    let stopped = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":105,"method":"tools/call","params":{"_meta":meta,"name":"session_stop","arguments":{"session_ref":session_owned,"request_key":"stop-once"}}}),
+    );
+    assert_eq!(
+        stopped["result"]["structuredContent"]["hold"], "active",
+        "{stopped}"
+    );
+    let blocked = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":106,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":session_owned,"message":"forbidden after stop","mode":mode,"request_key":"after-stop"}}}),
+    );
+    assert_eq!(blocked["result"]["isError"], true, "{blocked}");
+    assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "111");
+    drop(input);
+    let _ = reopened.wait();
+}
+
+#[test]
+fn browser_unavailable_does_not_block_mcp_initialize_or_discovery() {
+    let f = Fixture::new();
+    f.migrate_v4();
+    let adapter = f.root.join("lazy-adapter.py");
+    fs::write(&adapter, r#"import json,os,sys,time
+for line in sys.stdin:
+ r=json.loads(line);m=r['method']
+ with open(os.path.join(os.environ['HOME'],'trace'),'a') as out:out.write(m+'\n')
+ if m=='initialize':v={'harness':'chatgpt','capabilities':{'methods':['init','listSessions','getSession','getSessionMessages','sendMessage'],'deliveryModes':['queue']}}
+ else:time.sleep(30);v=None
+ print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
+"#).unwrap();
+    fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&f.profile, serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
+        "kind":"chatgpt","principal":"owner","node":"node","instance":"browser-fixture",
+        "executable":fs::canonicalize("/usr/bin/python3").unwrap(),"ahap_script":adapter,"code_home":f.root,"cwd":f.root}}).to_string()).unwrap();
+    let driver = f.root.join("probe.py");
+    fs::write(&driver, r#"import json,os,select,subprocess,sys
+compat=os.environ.get('HERDER_V1_COMPAT_BINARY')
+env=os.environ.copy();env['HERDER_NATIVE_COMMAND']=sys.argv[1]
+p=subprocess.Popen([compat or sys.argv[1],'--trusted-owner-profile',sys.argv[2]],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=sys.stderr,text=True,bufsize=1)
+def call(i,method,params):
+ p.stdin.write(json.dumps({'jsonrpc':'2.0','id':i,'method':method,'params':params})+'\n');p.stdin.flush()
+ assert select.select([p.stdout],[],[],5)[0], 'timeout '+method
+ reply=json.loads(p.stdout.readline());assert 'result' in reply,reply
+ return reply['result']
+try:
+ meta={'io.modelcontextprotocol/protocolVersion':'2026-07-28','io.modelcontextprotocol/clientCapabilities':{},'io.modelcontextprotocol/clientInfo':{'name':'lazy-fixture','version':'1'}}
+ if compat:
+  call(1,'initialize',{'protocolVersion':'2025-06-18','capabilities':{},'clientInfo':{'name':'lazy-fixture','version':'1'}})
+  p.stdin.write(json.dumps({'jsonrpc':'2.0','method':'notifications/initialized'})+'\n');p.stdin.flush()
+  result=call(2,'tools/call',{'name':'discover_instances','arguments':{}})
+ else:
+  call(1,'server/discover',{'_meta':meta})
+  result=call(2,'tools/call',{'_meta':meta,'name':'discover_instances','arguments':{}})
+ assert len(result['structuredContent']['instances'])==1,result
+finally:
+ p.stdin.close();p.wait(timeout=5)
+"#).unwrap();
+    let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_herder_native_stdio").into());
+    let result = Command::new("/usr/bin/python3")
+        .arg(driver)
+        .arg(binary)
+        .arg(&f.profile)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("trace")).unwrap(),
+        "initialize\n"
+    );
+}
