@@ -1,0 +1,338 @@
+//! Scoped task server routing for task-eligible tools.
+
+use super::types::*;
+use super::working::*;
+use crate::{
+    application::scoped_stop::ScopedAuthority,
+    auth::identity::{ConnectionIdentity, Grant},
+    domain::address::SessionRef,
+    mcp::catalog,
+    mcp::transport::{ApplicationPort, NativeServer},
+};
+use rmcp::model::{CallToolResult, GetTaskResult, TaskPayload};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+
+impl ScopedTaskServer {
+    /// Identity and grants are issued by the same trusted ingress as the inner
+    /// NativeServer; request metadata is never used to establish either.
+    pub fn new(
+        identity: ConnectionIdentity,
+        grants: Vec<Grant>,
+        authority: Arc<ScopedAuthority>,
+        application: Arc<dyn ApplicationPort>,
+    ) -> Self {
+        Self {
+            inner: NativeServer::with_connection_identity(identity.clone(), application)
+                .with_owner_isolation(),
+            identity,
+            grants,
+            authority,
+            create_policy: None,
+            reconciler: None,
+        }
+    }
+    pub async fn poll_codex_cloud(&self) {
+        super::super::codex_cloud::tick(self.authority.clone()).await;
+    }
+
+    pub fn set_node_slots(&mut self, slots: Arc<tokio::sync::Semaphore>) {
+        self.inner.set_node_slots(slots);
+    }
+    pub fn with_request_limit(mut self, limit: usize) -> Self {
+        self.inner.set_owner_request_limit(limit);
+        self
+    }
+    pub fn with_owner_label(mut self, label: String) -> Self {
+        self.inner.set_owner_label(label);
+        self
+    }
+    pub fn with_create_queue(mut self, create: Arc<dyn ApplicationPort>) -> Self {
+        self.inner.set_create_queue_application(create);
+        self
+    }
+    pub fn with_saturated_stop_hold(mut self) -> Self {
+        self.inner.enable_saturated_stop_hold();
+        self
+    }
+
+    /// Read-only routing lookup. A multi-instance ingress must select exactly
+    /// one owner before invoking reconciliation; this method performs no native I/O.
+    pub fn has_task(&self, id: &str) -> Result<bool, ()> {
+        match self.authority.current_task_read_grants(
+            &self.identity,
+            &self.grants,
+            id,
+            self.create_policy.as_deref(),
+        ) {
+            // A task of another owner's session is simply not routed here; only
+            // its exact instance grant names this owner. A shared store can
+            // hold a task for every owner, so a denial is not a store error.
+            Err(super::super::GateError::Invalid) => Ok(false),
+            Err(_) => Err(()),
+            Ok(Some(grants)) => self
+                .authority
+                .get_delivery_task(&self.identity, &grants, id)
+                .map(|task| task.is_some())
+                .map_err(|_| ()),
+            Ok(None) => match self.authority.get_create_task_with_policy(
+                &self.identity,
+                &self.grants,
+                id,
+                self.create_policy.as_deref(),
+            ) {
+                Ok(task) => Ok(task.is_some()),
+                Err(super::super::GateError::Invalid) => Ok(false),
+                Err(_) => Err(()),
+            },
+        }
+    }
+
+    pub fn with_reconciler(
+        mut self,
+        reconciler: Arc<dyn super::super::task_reconcile::TaskReconciler>,
+    ) -> Self {
+        self.reconciler = Some(reconciler);
+        self
+    }
+    pub fn with_create_policy(
+        mut self,
+        policy: Arc<dyn super::super::create_prompt::FreshSessionGrantPolicy + Send + Sync>,
+    ) -> Self {
+        self.create_policy = Some(policy);
+        self
+    }
+
+    /// Deliver one parent wake through the same authorized application path
+    /// used by ordinary clients. The stable key is derived from the child
+    /// event and parent identity so a crashed attempt never replays; the
+    /// ledger already rejects changed content under a reused key.
+    pub async fn callback_deliver(
+        &self,
+        parent: &SessionRef,
+        key: &str,
+        message: &str,
+        mode: catalog::DeliveryMode,
+    ) -> Result<Value, &'static str> {
+        let request_key = format!(
+            "callback:{}",
+            Sha256::digest(key.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        );
+        let request = catalog::Request::Deliver(catalog::Deliver::Session {
+            settings: None,
+            attachments: None,
+            session_ref: parent.0.clone(),
+            message: message.to_owned(),
+            mode,
+            request_key,
+            sender: None,
+            expected_turn: None,
+        });
+        let dispatched = catalog::Dispatched {
+            request,
+            access: catalog::Access::Mutate,
+        };
+        // Reuse the same isolated application path the inner server uses,
+        // including the owner admission slots, timeouts and no-replay fence.
+        let result = match self.inner.call_application_entry(dispatched).await {
+            Some(result) => result,
+            None => return Err("delivery_unavailable"),
+        };
+        if result.is_error == Some(true) {
+            let code = result
+                .structured_content
+                .as_ref()
+                .and_then(|v| v.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("delivery_refused");
+            // The outbox keeps a short class; the owner's log keeps the exact code.
+            eprintln!("parent callback delivery refused: {code}");
+            return Err(match code {
+                "idempotency_conflict" => "idempotency_conflict",
+                "delivery_blocked" => "delivery_blocked",
+                "legacy_migration_quarantined" => "legacy_migration_quarantined",
+                _ => "delivery_refused",
+            });
+        }
+        let handle = result
+            .structured_content
+            .as_ref()
+            .ok_or("missing_delivery_task")?;
+        let (id, false) = Self::task_id(handle).ok_or("missing_delivery_task")? else {
+            return Err("invalid_delivery_task");
+        };
+        self.reconcile_task(id).await;
+        let Some(task) = self
+            .task_result(id, false)
+            .map_err(|_| "task_unavailable")?
+        else {
+            return Err("task_unavailable");
+        };
+        let TaskPayload::Completed { result } = task.task.payload else {
+            return Err("delivery_unconfirmed");
+        };
+        let result = serde_json::from_value::<CallToolResult>(Value::Object(result))
+            .map_err(|_| "invalid_delivery_result")?;
+        result
+            .structured_content
+            .filter(|receipt| result.is_error != Some(true) && receipt["outcome"] == "confirmed")
+            .ok_or("delivery_unconfirmed")
+    }
+
+    pub(super) async fn reconcile_task(&self, id: &str) {
+        if let Some(reconciler) = &self.reconciler {
+            let reconciler = reconciler.clone();
+            let identity = self.identity.clone();
+            let grants = self.grants.clone();
+            let task_id = id.to_owned();
+            let policy = self.create_policy.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                reconciler.reconcile(identity, grants, task_id, policy)
+            })
+            .await;
+        }
+    }
+
+    pub(super) fn task_id(content: &Value) -> Option<(&str, bool)> {
+        if let Some(id) = content.get("_herder_delivery_task").and_then(Value::as_str) {
+            Some((id, false))
+        } else {
+            content
+                .get("_herder_create_task")
+                .and_then(Value::as_str)
+                .map(|id| (id, true))
+        }
+    }
+
+    pub(super) fn task_result(
+        &self,
+        id: &str,
+        is_create: bool,
+    ) -> Result<Option<GetTaskResult>, ()> {
+        let lookup = if is_create {
+            self.authority.get_create_task_with_policy(
+                &self.identity,
+                &self.grants,
+                id,
+                self.create_policy.as_deref(),
+            )
+        } else {
+            match self.authority.current_task_read_grants(
+                &self.identity,
+                &self.grants,
+                id,
+                self.create_policy.as_deref(),
+            ) {
+                Ok(Some(grants)) => self
+                    .authority
+                    .get_delivery_task(&self.identity, &grants, id),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            }
+        };
+        lookup.map_err(|_| ())
+    }
+
+    /// Run a panel operation through the same owner limits and durable receipt path as MCP.
+    pub async fn panel_call(
+        &self,
+        request: crate::mcp::catalog::Dispatched,
+    ) -> Option<CallToolResult> {
+        let result = self.inner.call_application_entry(request).await?;
+        if result.is_error != Some(true)
+            && let Some((id, is_create)) =
+                result.structured_content.as_ref().and_then(Self::task_id)
+        {
+            return Some(self.completed_tool_result(id, is_create).await);
+        }
+        Some(result)
+    }
+
+    /// Deliver a verified webhook event through the same owner application
+    /// used by the native MCP path.
+    pub async fn workflow_trigger(&self, event: Value) -> Option<CallToolResult> {
+        self.inner
+            .call_application_entry(catalog::Dispatched {
+                request: catalog::Request::Workflow(catalog::Workflow::Trigger {
+                    event,
+                    instance_ref: None,
+                }),
+                access: catalog::Access::Mutate,
+            })
+            .await
+    }
+    /// Internal ingress only; the verified operation has no public MCP action.
+    pub async fn coderabbit_finding(
+        &self,
+        repository_id: u64,
+        comment_id: u64,
+        delivery: String,
+        args: Value,
+    ) -> Option<CallToolResult> {
+        self.inner
+            .call_application_entry(catalog::Dispatched {
+                request: catalog::Request::Workflow(catalog::Workflow::VerifiedCodeRabbit {
+                    repository_id,
+                    comment_id,
+                    delivery,
+                    args,
+                }),
+                access: catalog::Access::Mutate,
+            })
+            .await
+    }
+
+    pub(super) async fn completed_tool_result(&self, id: &str, is_create: bool) -> CallToolResult {
+        // Ordinary MCP clients do not poll `tasks/get`. Reconcile the same
+        // durable task before returning, then project its completed tool
+        // result into the normal `tools/call` envelope. The reconciler only
+        // reads native evidence and never submits a second mutation.
+        self.reconcile_task(id).await;
+        let task = self.task_result(id, is_create).ok().flatten();
+        let still_working = task
+            .as_ref()
+            .is_some_and(|task| matches!(task.task.payload, TaskPayload::Working));
+        let mut result = if is_create && still_working {
+            working_create_result(
+                id,
+                self.authority
+                    .create_session_ref(&self.identity, &self.grants, id)
+                    .as_deref(),
+            )
+        } else {
+            Self::ordinary_result(task, id)
+        };
+        // A session_create that still waits for its turn already knows what will
+        // happen to the notification, or why nothing will be sent.
+        if is_create
+            && let (Some(callback), Some(content)) = (
+                self.authority
+                    .create_callback(&self.identity, &self.grants, id),
+                result.structured_content.as_mut(),
+            )
+        {
+            content["callback"] = callback;
+        }
+        result
+    }
+
+    pub(super) fn ordinary_result(task: Option<GetTaskResult>, task_id: &str) -> CallToolResult {
+        if let Some(task) = task
+            && let TaskPayload::Completed { result } = task.task.payload
+            && let Ok(result) = serde_json::from_value::<CallToolResult>(Value::Object(result))
+        {
+            return result;
+        }
+        let mut diagnostic = serde_json::to_value(crate::error::Diagnostic::outcome_unknown(None))
+            .expect("static diagnostic");
+        diagnostic["task_ref"] = json!(task_id);
+        diagnostic["message"] = json!(
+            "durable mutation was admitted but its native receipt is not yet confirmed; inspect the stored task before retrying"
+        );
+        CallToolResult::structured_error(diagnostic)
+    }
+}
