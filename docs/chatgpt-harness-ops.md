@@ -95,6 +95,19 @@ metadata. Use an explicitly validated binding where supported; see
 [ChatGPT wake binding](chatgpt-wake-binding.md) for the historical compatibility
 contract. Verify the installed native adapter's capabilities separately.
 
+## Выкат раннера
+
+The ChatGPT adapter and its page scripts run in the separate
+`herder_native_stdio` binary. Rolling out `herder-http` does not replace it.
+Build the runner and use the guarded unpaired rollout with
+`python3 deploy/fleet/rollout-rust-http.py ... --chatgpt-runner PATH OLD_SHA256 NEW_SHA256 --apply`.
+After rollout, verify that every running runner matches the built binary:
+
+    python3 deploy/fleet/check-runners.py crates/herder/target/release/herder_native_stdio
+
+The check must report `current` for every instance; `OLD` indicates a mismatch.
+See [dev-release](dev-release.md) for the full rollout procedure.
+
 ## Operator checklist
 
 | Symptom | Safe next step |
