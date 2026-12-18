@@ -1,0 +1,479 @@
+use super::*;
+
+impl WorkflowApplication {
+    pub(super) fn fail_ask(&self, id: &str, source: &str, journal: &Journal, call: &PendingCall, error: &str) {
+        self.fail_ask_with_retry(id, source, journal, call, error, true, None);
+    }
+
+    pub(super) fn fail_ask_with_retry(
+        &self,
+        id: &str,
+        source: &str,
+        journal: &Journal,
+        call: &PendingCall,
+        error: &str,
+        allow_retry: bool,
+        expected: Option<&Value>,
+    ) {
+        let allow_retry = allow_retry && call.args["mutating"] != true;
+        let class = classify(error);
+        let now = unix_ms();
+        let next_at = allow_retry
+            .then(|| retry_at(call, class, error, now, id))
+            .flatten();
+        let action = if !allow_retry {
+            "fail"
+        } else if next_at.is_some() {
+            "retry"
+        } else if error.starts_with("code: unsupported_model") {
+            "model_fallback"
+        } else if class != AskError::Permanent || error.starts_with("schema") {
+            "fallback"
+        } else {
+            "fail"
+        };
+        let class = match class {
+            AskError::Transient => "transient",
+            AskError::Quota => "quota",
+            AskError::Permanent => "permanent",
+        };
+        let mut active = false;
+        let saved = self.jobs.update(id, |job| {
+            if expected.is_none_or(|expected| poll_matches(job, &call.key, expected))
+                && job.state == JobState::Waiting
+                && let Some(result) = job.result.as_mut().filter(|result| result.is_object())
+            {
+                active = true;
+                let dispatch = &mut result["dispatch"][&call.key];
+                if has_status(error, "429")
+                    && let Ok(key) = serde_json::from_value::<SlotKey>(dispatch["slot"].clone())
+                {
+                    self.slots
+                        .lock()
+                        .expect("workflow slots are not poisoned")
+                        .feedback(key, ModelSlots::maximum(), true);
+                }
+                if next_at.is_none()
+                    || dispatch["dispatched"] != true
+                    || dispatch["terminal_turn"] == true
+                {
+                    dispatch["slot"] = Value::Null;
+                }
+                dispatch["last_error"] = json!(error);
+                dispatch["next_at"] = json!(next_at);
+                if next_at.is_some() {
+                    dispatch["retrying"] = json!(class);
+                    dispatch["attempt"] = json!(call.args["attempt"].as_u64().unwrap_or(1));
+                }
+            }
+        });
+        if saved.is_err() || !active {
+            return;
+        }
+        let mut failed = journal.clone();
+        stamp_journal(
+            &mut failed,
+            call,
+            JournalValue::Err {
+                ok: false,
+                error: format!("workflow_ask:{}", json!({"action":action,"error":error})),
+                rev: 0,
+                issued_rev: 0,
+            },
+        );
+        if let Some(expected) = expected {
+            self.spawn_advance_from_poll(
+                id.to_owned(),
+                source.to_owned(),
+                failed,
+                call.key.clone(),
+                expected.clone(),
+                None,
+            );
+        } else {
+            self.spawn_advance(id.to_owned(), source.to_owned(), failed);
+        }
+    }
+
+    pub(super) fn record_dispatch_attempt(&self, id: &str, call: &PendingCall, slot: Value) -> bool {
+        let mut admitted = false;
+        self.jobs
+            .update(id, |job| {
+                let Some(result) = job
+                    .result
+                    .as_mut()
+                    .filter(|result| job.state == JobState::Waiting && result.is_object())
+                else {
+                    return;
+                };
+                let previous = call.args["continue_key"].as_str();
+                let attempts = result["dispatch"][&call.key]["attempts"]
+                    .as_u64()
+                    .unwrap_or(0);
+                if attempts >= 5 {
+                    return;
+                }
+                if let Some(key) = previous.filter(|key| result["dispatch"][key]["slot"] == slot) {
+                    result["dispatch"][key]["slot"] = Value::Null;
+                }
+                let started_at = previous
+                    .and_then(|key| result["dispatch"][key]["started_at"].as_u64())
+                    .or_else(|| result["dispatch"][&call.key]["started_at"].as_u64())
+                    .unwrap_or_else(unix_ms);
+                let dispatch = &mut result["dispatch"][&call.key];
+                dispatch["started_at"] = json!(started_at);
+                dispatch["queued_for_slot"] = Value::Null;
+                dispatch["slot"] = slot;
+                dispatch["attempts"] = json!(attempts + 1);
+                dispatch["dispatched"] = json!(false);
+                admitted = true;
+            })
+            .is_ok()
+            && admitted
+    }
+
+    pub(super) fn poll_delivery_receipt(
+        &self,
+        id: &str,
+        source: &str,
+        journal: &Journal,
+        call: &PendingCall,
+        dispatch: &Value,
+    ) {
+        let Some(host) = &self.host else {
+            return;
+        };
+        let Some(port) = (if dispatch["remote"] == true {
+            FLEET.get()
+        } else {
+            Some(&host.deliver)
+        }) else {
+            return;
+        };
+        let idle_key = idle_delivery_pending(dispatch).then(|| {
+            dispatch["idle_delivery_key"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{id}:{}:idle", call.key))
+        });
+        let (Some(session_ref), Some(request_key)) = (
+            dispatch["session_ref"].as_str(),
+            idle_key
+                .as_deref()
+                .or_else(|| dispatch["delivery_key"].as_str()),
+        ) else {
+            return;
+        };
+        let inflight_key = format!("receipt:{id}:{}", call.key);
+        {
+            let mut inflight = self
+                .inflight
+                .lock()
+                .expect("workflow dispatch state is not poisoned");
+            if inflight.contains_key(&inflight_key) {
+                return;
+            }
+            inflight.insert(inflight_key.clone(), id.to_owned());
+        }
+        let application = self.clone_for_task();
+        let (id, source, journal, call) = (
+            id.to_owned(),
+            source.to_owned(),
+            journal.clone(),
+            call.clone(),
+        );
+        let port = Arc::clone(port);
+        let identity = host.identity.clone();
+        let request = catalog::Request::Deliver(catalog::Deliver::Receipt {
+            session_ref: session_ref.to_owned(),
+            request_key: request_key.to_owned(),
+            reconcile: true,
+        });
+        let deadline = idle_key
+            .is_none()
+            .then(|| delivery_receipt_deadline(&call, dispatch))
+            .flatten();
+        tokio::spawn(async move {
+            let read = port.call(&identity, request);
+            let response = match deadline {
+                Some(deadline) if deadline <= unix_ms() => None,
+                Some(deadline) => tokio::time::timeout(
+                    Duration::from_millis(deadline.saturating_sub(unix_ms())),
+                    read,
+                )
+                .await
+                .ok()
+                .flatten(),
+                None => read.await,
+            };
+            let mut rejected_original = false;
+            if let Some(content) = response.and_then(|result| result.structured_content) {
+                let rejected = matches!(
+                    content["state"].as_str(),
+                    Some("refused" | "failed" | "rejected" | "definitely_not_sent")
+                );
+                let turn_id = content["native_receipt"]["native_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && !id.starts_with("queued:"));
+                if let Some(idle_key) = idle_key {
+                    if rejected {
+                        application.settle_idle_delivery(&id, &call.key, &idle_key, None);
+                    } else if turn_id.is_some() {
+                        application.settle_idle_delivery(&id, &call.key, &idle_key, turn_id);
+                    } else if content["found"] == false {
+                        application.settle_idle_delivery(&id, &call.key, &idle_key, None);
+                    }
+                } else if let Some(turn_id) = turn_id.filter(|_| !rejected) {
+                    let _ = application.jobs.update(&id, |job| {
+                        if let Some(result) =
+                            job.result.as_mut().filter(|result| result.is_object())
+                        {
+                            let dispatch = &mut result["dispatch"][&call.key];
+                            dispatch["turn_id"] = json!(turn_id);
+                            dispatch["awaiting_receipt"] = json!(false);
+                            dispatch["last_activity_at"] = json!(unix_ms());
+                        }
+                    });
+                } else if rejected {
+                    rejected_original = true;
+                    application.fail_ask(
+                        &id,
+                        &source,
+                        &journal,
+                        &call,
+                        &format!("deliver failed: {content}"),
+                    );
+                }
+            }
+            if !rejected_original
+                && deadline.is_some_and(|deadline| unix_ms() >= deadline)
+                && application.ask_pending(&id, &call.key)
+                && application
+                    .jobs
+                    .get(&id)
+                    .ok()
+                    .flatten()
+                    .and_then(|job| job.result)
+                    .is_some_and(|result| result["dispatch"][&call.key]["awaiting_receipt"] == true)
+            {
+                application.fail_ask_with_retry(
+                    &id,
+                    &source,
+                    &journal,
+                    &call,
+                    "delivery outcome unknown: receipt deadline elapsed",
+                    false,
+                    None,
+                );
+            }
+            application.finish_host_operation(&inflight_key);
+        });
+    }
+
+    pub(super) fn record_ask_read_error(
+        &self,
+        id: &str,
+        source: &str,
+        journal: &Journal,
+        call: &PendingCall,
+        expected: &Value,
+        error: WorkflowReadError,
+    ) {
+        let mut exhausted = false;
+        let mut active = false;
+        let saved = self.jobs.update(id, |job| {
+            if !poll_matches(job, &call.key, expected) {
+                return;
+            }
+            if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
+                active = true;
+                let dispatch = &mut result["dispatch"][&call.key];
+                dispatch["read_error"] = json!({"code": error, "summary": error.summary()});
+                if error.retryable() {
+                    let now = unix_ms();
+                    let started = dispatch["read_retry_started_at"].as_u64().unwrap_or(now);
+                    dispatch["read_retry_started_at"] = json!(started);
+                    let timeout = call.args["timeout_ms"].as_u64().unwrap_or(30_000);
+                    let deadline = started.saturating_add(timeout);
+                    exhausted = now >= deadline;
+                    dispatch["read_retry_at"] = json!(now.saturating_add(1000).min(deadline));
+                }
+            }
+        });
+        if saved.is_ok() && active && (!error.retryable() || exhausted) {
+            self.fail_ask_with_retry(
+                id,
+                source,
+                journal,
+                call,
+                error.summary(),
+                !exhausted,
+                Some(expected),
+            );
+        }
+    }
+
+    pub(super) fn record_ask_activity(
+        &self,
+        id: &str,
+        key: &str,
+        dispatch: &Value,
+        observed: &AskObservation,
+    ) -> Value {
+        let expected = dispatch.clone();
+        let mut dispatch = expected.clone();
+        let mut changed = false;
+        if let Some(activity) = &observed.activity
+            && dispatch["activity"] != *activity
+        {
+            changed = true;
+            dispatch["activity"] = json!(activity);
+            dispatch["terminal_turn"] = json!(observed.terminal_turn);
+            dispatch["last_activity_at"] = json!(unix_ms());
+            if let Some(text) = &observed.last_assistant {
+                let end = text.floor_char_boundary(text.len().min(4096));
+                dispatch["last_assistant"] = json!(&text[..end]);
+            }
+        }
+        if changed || dispatch["read_retry_started_at"].is_number() {
+            let _ = self.jobs.update(id, |job| {
+                if poll_matches(job, key, &expected)
+                    && let Some(result) = job.result.as_mut().filter(|result| result.is_object())
+                {
+                    let stored = &mut result["dispatch"][key];
+                    if changed {
+                        for field in [
+                            "activity",
+                            "last_activity_at",
+                            "last_assistant",
+                            "terminal_turn",
+                        ] {
+                            if let Some(value) = dispatch.get(field) {
+                                stored[field] = value.clone();
+                            }
+                        }
+                    }
+                    stored["read_retry_started_at"] = Value::Null;
+                    stored["read_retry_at"] = Value::Null;
+                }
+            });
+        }
+        dispatch
+    }
+
+    pub(super) fn poll_ask_timeout(
+        &self,
+        id: &str,
+        source: &str,
+        journal: &Journal,
+        call: &PendingCall,
+        dispatch: &Value,
+        host: &Arc<WorkflowHost>,
+    ) {
+        let Some(error) = ask_timeout(call, dispatch) else {
+            return;
+        };
+        if error.starts_with("wall clock") {
+            self.stop_expired_ask(id, source, journal, call, dispatch, error);
+            return;
+        }
+        if dispatch["idle_probe"] == true {
+            self.fail_ask_with_retry(id, source, journal, call, &error, true, Some(dispatch));
+            return;
+        }
+        let Some(session_ref) = dispatch["session_ref"].as_str() else {
+            return;
+        };
+        let Some(turn_id) = dispatch["turn_id"].as_str() else {
+            self.fail_ask_with_retry(
+                id,
+                source,
+                journal,
+                call,
+                "idle probe requires the original turn",
+                true,
+                Some(dispatch),
+            );
+            return;
+        };
+        let port = if dispatch["remote"] == true {
+            FLEET.get()
+        } else {
+            Some(&host.deliver)
+        };
+        let Some(port) = port.cloned() else {
+            return;
+        };
+        let request_key = format!("{id}:{}:idle", call.key);
+        let request = catalog::Request::Deliver(catalog::Deliver::Session {
+            settings: None,
+            session_ref: session_ref.to_owned(),
+            message: "Report status and continue the same task.".into(),
+            attachments: None,
+            mode: catalog::DeliveryMode::Current,
+            request_key: request_key.clone(),
+            sender: None,
+            expected_turn: Some(turn_id.to_owned()),
+        });
+        let receipt_guard = format!("receipt:{id}:{}", call.key);
+        let mut inflight = self
+            .inflight
+            .lock()
+            .expect("workflow dispatch state is not poisoned");
+        if inflight.contains_key(&receipt_guard) {
+            return;
+        }
+        let mut claimed = false;
+        let saved = self.jobs.update(id, |job| {
+            if poll_matches(job, &call.key, dispatch)
+                && let Some(result) = job.result.as_mut().filter(|result| result.is_object())
+            {
+                let dispatch = &mut result["dispatch"][&call.key];
+                if dispatch["idle_probe"] != true {
+                    dispatch["idle_probe"] = json!(true);
+                    dispatch["idle_delivery_key"] = json!(request_key);
+                    dispatch["last_activity_at"] = json!(unix_ms());
+                    claimed = true;
+                }
+            }
+        });
+        if saved.is_err() || !claimed {
+            return;
+        }
+        inflight.insert(receipt_guard.clone(), id.to_owned());
+        let application = self.clone_for_task();
+        let identity = host.identity.clone();
+        let (id, key) = (id.to_owned(), call.key.clone());
+        tokio::spawn(async move {
+            match port.call(&identity, request).await {
+                None => application.settle_idle_delivery(&id, &key, &request_key, None),
+                Some(result) if !delivery_requires_receipt(&result) => {
+                    let turn = native_delivery_id(&result);
+                    if turn.is_some() || result.is_error == Some(true) {
+                        application.settle_idle_delivery(&id, &key, &request_key, turn);
+                    }
+                }
+                _ => {}
+            }
+            application.finish_host_operation(&receipt_guard);
+        });
+    }
+
+    pub(super) fn settle_idle_delivery(&self, id: &str, key: &str, delivery_key: &str, turn_id: Option<&str>) {
+        let _ = self.jobs.update(id, |job| {
+            if job.state == JobState::Waiting
+                && let Some(result) = job.result.as_mut().filter(|result| result.is_object())
+            {
+                let dispatch = &mut result["dispatch"][key];
+                if idle_delivery_pending(dispatch) {
+                    dispatch["idle_delivery_key"] = Value::Null;
+                    if turn_id.is_some_and(|turn_id| dispatch["turn_id"] == turn_id) {
+                        dispatch["delivery_key"] = json!(delivery_key);
+                        dispatch["terminal_turn"] = json!(false);
+                        dispatch["last_activity_at"] = json!(unix_ms());
+                    }
+                }
+            }
+        });
+    }
+}
