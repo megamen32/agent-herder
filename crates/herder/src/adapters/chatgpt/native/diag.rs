@@ -31,7 +31,7 @@ fn clean(text: &str) -> String {
 
 /// Only the send path: reads fail routinely (a cache miss, an unmounted tab) and would flood the log.
 fn send_step(op: &str) -> bool {
-    matches!(op, "baseline" | "fill" | "click" | "receipt" | "picker" | "releaseUpload" | "recover" | "opened" | "open")
+    matches!(op, "baseline" | "fill" | "click" | "receipt" | "picker" | "releaseUpload" | "recover" | "opened" | "open" | "model" | "foreignDraft")
 }
 
 /// The line for a page-reported error, `None` when the step succeeded.
