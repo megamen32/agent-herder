@@ -254,6 +254,19 @@ pub fn retry_due(enabled: bool, now: u64, interval: u64, failures: u32) -> u64 {
     }
 }
 
+/// How soon to look again after an observation that could not be bound, for the first checks
+/// of a session the watchdog may be able to continue: at most a `SETTLED` pause, so a turn
+/// that just ended is not left for minutes. After `QUICK_CHECKS` misses the ordinary backoff
+/// applies again, so a session that stays unbound does not keep a short poll for good.
+pub const QUICK_CHECKS: u32 = 10;
+pub fn observation_retry_due(enabled: bool, now: u64, interval: u64, failures: u32) -> u64 {
+    if enabled && failures < QUICK_CHECKS {
+        now.saturating_add(interval.min(POLL.saturating_mul(1 << failures)).min(SETTLED))
+    } else {
+        retry_due(enabled, now, interval, failures)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pending {
     /// The continuation is the latest input.
@@ -278,7 +291,7 @@ pub enum Pending {
 /// Checks (one `POLL` apart) to leave an unconfirmed send to that reconcile before a person is
 /// asked. The reconcile starts only after its own grace of 30 s and retries every 30 s, so this
 /// outlasts both; asking earlier reports a delivery that is merely not recorded yet.
-pub const SETTLE_CHECKS: u32 = 12;
+pub const SETTLE_CHECKS: u32 = 4;
 
 /// Reconcile a continuation sent on an earlier tick. `ours` says it is the
 /// latest input, `displaced` that another input took over; `delivery` is the
@@ -534,6 +547,11 @@ mod tests {
         ] {
             assert_eq!(retry_due(enabled, 1000, 1800, failures), expected, "failures={failures}");
         }
+        // The first checks stay short, then the ordinary backoff takes over again.
+        for (failures, expected) in [(0, 10), (1, 20), (2, 40), (3, 60), (4, 60), (9, 60), (10, 1800), (11, 1800)] {
+            assert_eq!(observation_retry_due(true, 1000, 1800, failures), 1000 + expected, "failures={failures}");
+        }
+        assert_eq!(observation_retry_due(false, 1000, 1800, 1), retry_due(false, 1000, 1800, 1));
         for (ours, displaced, delivery, receipt, waits, expected) in [
             (true, false, Some("confirmed"), true, 0, Pending::Delivered),
             (true, false, Some("admitted"), true, 0, Pending::Delivered),

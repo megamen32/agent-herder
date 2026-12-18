@@ -33,7 +33,7 @@ pub(super) fn stale_unknown(c: &Connection, principal: &str, session: &str, pref
 
 #[test]
 fn an_intent_counts_as_old_after_the_settling_window() {
-    for (now, expected) in [(1_797_573_000, Some("2026-12-18T05:48:00Z")), (30, Some("1970-01-01T00:00:00Z")), (u64::MAX, None)] {
+    for (now, expected) in [(1_797_573_000, Some("2026-12-18T05:49:20Z")), (30, Some("1970-01-01T00:00:00Z")), (u64::MAX, None)] {
         assert_eq!(cutoff(now).as_deref(), expected, "{now}");
     }
 }
@@ -45,12 +45,12 @@ fn only_old_unknown_continuations_of_the_session_are_settled() {
         "CREATE TABLE intents(intent_id, principal, target, request_key, state, native_receipt, updated_at);
          CREATE TABLE humanstop_dispatches(intent_id, phase, updated_at);
          INSERT INTO intents VALUES ('old','p','s','auto-continue:a','unknown',NULL,'2026-12-18T05:40:00Z');
-         INSERT INTO intents VALUES ('fresh','p','s','auto-continue:b','unknown',NULL,'2026-12-18T05:49:00Z');
+         INSERT INTO intents VALUES ('fresh','p','s','auto-continue:b','unknown',NULL,'2026-12-18T05:49:40Z');
          INSERT INTO intents VALUES ('receipt','p','s','auto-continue:c','unknown','r','2026-12-18T05:40:00Z');
          INSERT INTO intents VALUES ('other','p','t','auto-continue:d','unknown',NULL,'2026-12-18T05:40:00Z');
          INSERT INTO intents VALUES ('plain','p','s','create-prompt:e','unknown',NULL,'2026-12-18T05:40:00Z');
          INSERT INTO humanstop_dispatches VALUES ('old','handing_off','2026-12-18T05:40:00Z');
-         INSERT INTO humanstop_dispatches VALUES ('fresh','handing_off','2026-12-18T05:49:00Z');",
+         INSERT INTO humanstop_dispatches VALUES ('fresh','handing_off','2026-12-18T05:49:40Z');",
     )
     .unwrap();
     assert_eq!(stale_unknown(&c, "p", "s", "auto-continue:", 1_797_573_000).unwrap(), 1);

@@ -15,7 +15,7 @@ pub(super) fn unbound(s: &mut State, v: Option<&Value>, now: u64) -> bool {
 }
 
 pub(super) fn retry(s: &State, enabled: bool, now: u64, interval: u64) -> u64 {
-    let due = super::retry_due(enabled, now, interval, s.failures);
+    let due = crate::domain::auto_continue::observation_retry_due(enabled, now, interval, s.failures);
     if s.unbound.as_ref().is_some_and(|(at, _)| *at == now) {
         due.min(now.saturating_add(interval))
     } else {
