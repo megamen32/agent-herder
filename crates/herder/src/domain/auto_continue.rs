@@ -163,7 +163,9 @@ pub fn plan(
         return (Plan::Wait, history.clone());
     }
     if reports_done(current.answer) {
-        return (Plan::Stop, History::default());
+        // Keep the order of the input that was answered: a cleared order lets the next tick take
+        // the same, already finished input for a fresh one and continue it after its report.
+        return (Plan::Stop, History { order: history.order, ..History::default() });
     }
     if !history.fresh {
         return (Plan::Wait, history.clone());
