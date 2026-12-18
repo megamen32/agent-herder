@@ -342,3 +342,21 @@ impl herder::domain::adapter::NativeSessionReader for FixtureReader {
         })
     }
 }
+
+pub(super) struct NotSent {
+    pub(super) calls: Arc<AtomicUsize>,
+}
+
+impl BoundedNativeHandoff for NotSent {
+    fn submit_bounded(
+        &self,
+        _: DispatchPlan,
+        _: &str,
+        _: &RequestKey,
+    ) -> Result<Admission, SubmitError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(SubmitError::DefinitelyNotSent {
+            reason: "fixture refused before write".into(),
+        })
+    }
+}
