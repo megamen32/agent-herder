@@ -91,7 +91,6 @@ fn only_codes_and_short_messages_reach_the_journal() {
     ] {
         assert_eq!(page("baseline", &result).as_deref(), expected, "{result}");
     }
-    use serde_json::json;
     for (attempt, read, expected) in [
         (0, None, "chatgpt native op=receipt attempt=0 read=failed"),
         (3, Some(json!({"id": "6b256d3b-1174-83ed-b31b-c0432ea0e6ac", "messageId": null})), "chatgpt native op=receipt attempt=3 id=id messageId=null"),
