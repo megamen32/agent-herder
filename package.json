@@ -3,16 +3,11 @@
   "version": "0.2.2",
   "description": "BezHarness (formerly Agent Herder) coordinates parent/child sessions across Claude, Codex, OpenCode, ZCode, Fast Agent, Hermes, and Qoder with MCP messaging, TTL coordination notes, session inspection, and autopilot.",
   "type": "module",
-  "main": "dist/index.js",
   "workspaces": [
     "packages/*"
   ],
   "bin": {
-    "agent-herder": "scripts/agent-herder",
-    "agent-herder-release-admin": "dist/project-release-admin.js",
-    "agent-herder-autopilot-hook": "dist/autopilot-hook.js",
-    "agent-herder-claude-autopilot-hook": "dist/claude-autopilot-hook.js",
-    "agent-herder-autopilot": "dist/autopilot-runner.js"
+    "agent-herder": "scripts/agent-herder"
   },
   "scripts": {
     "build:codex-history": "rustup target add wasm32-wasip1 && cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/codex-rollout-page/Cargo.toml --target-dir crates/codex-rollout-page/target && mkdir -p dist/codex-history && cp crates/codex-rollout-page/target/wasm32-wasip1/release/codex-rollout-page.wasm scripts/codex-rollout-page.mjs dist/codex-history/",
