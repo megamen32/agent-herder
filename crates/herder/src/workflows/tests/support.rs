@@ -112,3 +112,68 @@ pub(super) async fn wait_for_cancel_attempt(application: &WorkflowApplication, i
     .await
     .unwrap();
 }
+
+pub(super) fn fixture_key(native_or_session: &str) -> String {
+    native_or_session
+        .trim_end_matches("-native")
+        .trim_end_matches("-session")
+        .to_owned()
+}
+
+pub(super) fn question_host(directory: &Path, fixture: Arc<QuestionFixture>) -> Arc<WorkflowApplication> {
+    Arc::new(
+        WorkflowApplication::open(&directory.join("owner.db"))
+            .unwrap()
+            .with_host(WorkflowHost {
+                identity: principal(),
+                create: fixture.clone(),
+                create_resolver: None,
+                deliver: fixture.clone(),
+                mcp: None,
+                callback: None,
+                reader: fixture,
+                instance_ref: "test-instance".into(),
+                cwd: directory.to_string_lossy().into_owned(),
+                reads: OnceLock::new(),
+            }),
+    )
+}
+
+pub(super) fn deliveries(requests: &[Value]) -> Vec<Value> {
+    requests
+        .iter()
+        .filter(|request| request["kind"] == "deliver")
+        .cloned()
+        .collect()
+}
+
+pub(super) async fn cancellation_after_stop_response(response: Value) -> JobRecord {
+    struct StopResponse(Value);
+    impl ApplicationPort for StopResponse {
+        fn call<'a>(
+            &'a self,
+            _: &'a ConnectionIdentity,
+            request: catalog::Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                assert!(matches!(request, catalog::Request::Stop(_)));
+                Some(CallToolResult::structured(self.0.clone()))
+            })
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let port: Arc<dyn ApplicationPort> = Arc::new(StopResponse(response));
+    let application = hosted(directory.path(), port.clone());
+    application.attach_reads(port);
+    let job = application
+        .jobs
+        .start("workflow", "stop-response", None)
+        .unwrap();
+    application.jobs.update(&job.id, |job| {
+        job.state = JobState::Cancelling;
+        job.result = Some(json!({"pending":[{"key":"0:agent.ask"}], "dispatch":{"0:agent.ask":{"session_ref":"session:child"}}, "journal":{}}));
+    }).unwrap();
+    application.tick();
+    wait_for_cancel_attempt(&application, &job.id).await;
+    application.jobs.get(&job.id).unwrap().unwrap()
+}
