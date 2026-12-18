@@ -337,3 +337,17 @@ test('an unconfirmed click blocks the tab only until it is old enough', () => {
     [{clicked: true, nowMs: old * 9}, true],
   ]) assert.equal(composer.submissionUnsettled(state), expected, JSON.stringify(state));
 });
+test('a click is settled once the page accepted a newer user message', () => {
+  const clicked = 1_000, nowMs = 5_000;
+  assert.equal(composer.landedSince(new Set(['a']), ['a']), false);
+  assert.equal(composer.landedSince(new Set(['a']), ['a', 'b']), true);
+  assert.equal(composer.landedSince(undefined, ['b']), false);
+  for (const [state, expected] of [
+    [{clicked, nowMs}, true],
+    [{clicked, nowMs, landed: true}, false],
+    [{clicked, nowMs, confirmed: true}, false],
+    [{clicked, nowMs: clicked + 120_000}, false],
+    [{clicked, nowMs, landed: true, outsideSend: true}, true],
+    [{clicked, nowMs, landed: true, batchPending: true}, true],
+  ]) assert.equal(composer.submissionUnsettled(state), expected, JSON.stringify(state));
+});

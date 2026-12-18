@@ -7,8 +7,10 @@ const chatToggle = candidates => candidates.find(item => item.visible && /^(Chat
 // Accounts without the Chat/Work switch send as is; a present one must say Chat.
 const chatModeDecision = ({present, mode, pin}) => !present || mode === 'chat' ? 'proceed' : mode === 'work' && pin ? 'switch' : 'refuse';
 const UNCONFIRMED_MS = 120_000; // A click the page never confirmed must not block the tab for good.
-const submissionUnsettled = ({outsideSend, clicked, confirmed, nowMs, batchPending}) => !!outsideSend || !!batchPending ||
-  (!!clicked && !confirmed && !(Number.isFinite(clicked) && nowMs - clicked >= UNCONFIRMED_MS));
+// A user message the page accepted after the click proves the click landed, whatever the receipt says.
+const landedSince = (before, now) => typeof before?.has === 'function' && now.some(id => !before.has(id));
+const submissionUnsettled = ({outsideSend, clicked, confirmed, landed, nowMs, batchPending}) => !!outsideSend || !!batchPending ||
+  (!!clicked && !confirmed && !landed && !(Number.isFinite(clicked) && nowMs - clicked >= UNCONFIRMED_MS));
 const baselineBlocker = (available, empty, clean, unsettled) =>
   !available ? 'editor_unavailable' : !empty ? 'draft_present' :
   !clean ? 'attachments_pending' : unsettled ? 'attempt_pending' : null;
@@ -227,12 +229,15 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
     if (items.length > 100 || rows.size !== items.length || [...rows.keys()].some(key => !validId(key))) fail('invalid');
     return rows;
   };
+  const acceptedIds = () => [...document.querySelectorAll('main [data-accepted-prompt-id]')]
+    .map(node => node.getAttribute('data-accepted-prompt-id')).filter(Boolean);
   const unsettled = (target, editor) => {
     const previous = globalThis[witnessKey];
     if (previous?.scope !== request.scope || (previous.target !== target && previous.route !== target)) return false;
     // A picker can already be cleared while its first preview is still
     // uploading. Keep that reservation until submit or explicit file removal.
     return submissionUnsettled({outsideSend: previous.outsideSend, clicked: previous.clicked, confirmed: previous.confirmed,
+      landed: landedSince(previous.accepted, acceptedIds()),
       nowMs: Date.now(), batchPending: previous.editor === editor && previous.batch && !previous.batch.changed});
   };
   const recovery = request.recovery;
@@ -529,6 +534,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
         }
       }, {signal: navigation.signal});
     }
+    witness.accepted = new Set(acceptedIds());
     witness.clicked = Date.now();
     witness.editor = null;
     witness.listeners.abort();
@@ -596,5 +602,5 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
   } finally {
     if (witness.confirmed || witness.interrupted) witness.navigation?.abort();
   }
-}, {draft, allowClear, waitForComposer, baselineBlocker, submissionUnsettled, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendBound, firstSendReceiptFresh, insertCommand, pressedMode, chatToggle, chatModeDecision});
+}, {draft, allowClear, waitForComposer, baselineBlocker, submissionUnsettled, landedSince, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendBound, firstSendReceiptFresh, insertCommand, pressedMode, chatToggle, chatModeDecision});
 })();
