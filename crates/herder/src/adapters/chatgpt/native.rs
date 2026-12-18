@@ -1,4 +1,4 @@
-mod rendered; mod foreign_draft; mod model; mod model_step; mod receipt_step;
+mod rendered; mod foreign_draft; mod model; mod model_step; mod receipt_step; mod diag;
 use std::{collections::HashSet, hash::{BuildHasher, RandomState}, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -67,7 +67,8 @@ impl ChatGptReader {
             .cdp
             .site(op, args.clone(), expression)
             .await
-            .map_err(ChatGptReadError::Cdp)?;
+            .map_err(|error| { if let Some(line) = diag::cdp(op, &error) { eprintln!("{line}"); } ChatGptReadError::Cdp(error) })?;
+        if let Some(line) = diag::page(op, &result) { eprintln!("{line}"); }
         rendered::validate(&result, &self.account_scope)?;
         if result["error"] == "cache_miss" && args["cachePolicy"]["mounted"] == true {
             return rendered::cache_miss(self, &args).await;
