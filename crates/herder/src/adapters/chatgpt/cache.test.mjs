@@ -103,6 +103,14 @@ test('passive snapshots and sidebar work offline, reject stale or unrelated data
   const response = {getAttribute:()=>null,matches:()=>true,innerText:'answer'};
   context.document.querySelectorAll = () => [prompt,response];
   assert.equal((await watchdogRead()).value?.watchdog_nodes.at(-1).text,'answer');
+  // A long tool-using turn (many silent response rows, one huge answer) still reaches its prompt.
+  const silent = () => ({getAttribute:()=>null,matches:()=>true,innerText:''});
+  const huge = {getAttribute:()=>null,matches:()=>true,innerText:'x'.repeat(700*1024)+'END'};
+  context.document.querySelectorAll = () => [prompt,...Array.from({length:60},silent),huge,silent()];
+  const long = (await watchdogRead()).value.watchdog_nodes;
+  assert.equal(long[0].accepted,'m');
+  assert.equal(long.length,63);
+  assert.ok(long.at(-2).text.endsWith('END') && long.at(-2).text.length<=512*1024);
   context.document.querySelectorAll = () => [];
   assert.equal((await watchdogRead()).value?.watchdog_nodes.length,0);
   dataset.themeAccountId = 'other';
