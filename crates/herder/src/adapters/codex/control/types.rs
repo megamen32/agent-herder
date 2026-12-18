@@ -1,0 +1,56 @@
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+    time::Duration,
+};
+
+use crate::domain::{
+    adapter::NativeReceipt,
+    address::InstanceRef,
+};
+
+use crate::adapters::codex::connection::{CodexConnection, CodexInstance};
+
+pub(super) const LOOKUP_PAGE_LIMIT: u32 = 200;
+pub(super) const LOOKUP_MAX_PAGES: usize = 128;
+pub(super) const LOOKUP_RETRY_LIMIT: usize = 20;
+pub(super) const LOOKUP_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestReceiptLookup {
+    Found(NativeReceipt),
+    /// No matching `clientId` was visible. This is not evidence that no submit occurred.
+    NotFound,
+    /// More than one native turn used this correlation value; no turn is guessed.
+    Ambiguous,
+}
+
+/// Result of one exact native Codex turn interrupt attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InterruptOutcome {
+    /// Codex acknowledged the interrupt, or an uncertain attempt was confirmed
+    /// as interrupted by a subsequent read-only lookup of the same turn.
+    Interrupted,
+    /// The exact turn was not active before any interrupt request was sent.
+    DefinitelyNotSent { reason: String },
+    /// The interrupt may have been applied, but exact-turn readback did not
+    /// prove that it completed. Never retry this operation automatically.
+    OutcomeUnknown { reason: String },
+}
+
+pub(super) struct ControlState {
+    pub(super) connection: CodexConnection,
+    /// Only threads created by this control object may receive an ordinary turn/start.
+    /// This is a local scope check, not a native concurrency fence.
+    pub(super) owned_threads: HashSet<String>,
+    pub(super) initial_settings: HashMap<String, crate::domain::turn_settings::TurnSettings>,
+    pub(super) recovery_subscriptions: HashSet<String>,
+}
+
+/// A single native Codex app-server connection bound to one configured instance.
+pub struct CodexControl {
+    pub(super) instance: InstanceRef,
+    pub(super) process: CodexInstance,
+    pub(super) timeout: Duration,
+    pub(super) state: Mutex<ControlState>,
+}

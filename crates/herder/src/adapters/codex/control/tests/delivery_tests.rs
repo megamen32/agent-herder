@@ -1,0 +1,177 @@
+use super::*;
+
+    #[test]
+    fn rename_thread_sets_name_and_reads_it_back() {
+        let _fixture = fixture_lock();
+        let server = "import json, os, sys\nname='Before'\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n m=r['method']; p=r['params']\n if m == 'initialize': result={'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}\n elif m == 'thread/read': result={'thread':{'id':p['threadId'],'name':name}}\n elif m == 'thread/name/set': name=p['name']; result={}\n else: result={}\n print(json.dumps({'id':r['id'],'result':result}), flush=True)\n";
+        let fixture = fake_control(server, Duration::from_secs(2));
+        let control = &fixture.control;
+        let result = control.rename_thread("thread-1", "After").unwrap();
+        assert_eq!(result["previousTitle"], "Before");
+        assert_eq!(result["title"], "After");
+    }
+
+    #[test]
+    fn delivery_snapshot_reads_exact_turns_on_the_control_connection() {
+        let _fixture = fixture_lock();
+        let script = fixture_server(
+            "if m == 'thread/read': assert p['threadId']=='thread-1'; result={'thread':{'id':'thread-1','status':{'type':'active'},'turns':[{'id':'turn-1','status':'inProgress'}] if p['includeTurns'] else []}}",
+        );
+        let fixture = fake_control(&script, Duration::from_secs(2));
+        let control = &fixture.control;
+        let target = control.start_thread("/tmp").unwrap();
+        assert_eq!(
+            control.read_delivery_snapshot(&target).unwrap()["turns"][0]["id"],
+            "turn-1"
+        );
+    }
+
+    #[tokio::test]
+    async fn starts_only_a_controller_created_thread_and_correlates_read_only_receipt() {
+        let _fixture = fixture_lock();
+        let transient_error = "if m == 'thread/items/list' and not globals().get('_transient_error_sent'): _transient_error_sent=True; print(json.dumps({'id':r['id'],'error':{'code':-32601,'message':'thread/items/list is not supported yet'}}), flush=True); continue";
+        let fixture = fake_control(&fixture_server(transient_error), Duration::from_secs(2));
+        let control = &fixture.control;
+        let target = control.start_thread("/tmp").unwrap();
+        assert_eq!(target.native_session_id, "thread-1");
+        drop(_fixture);
+
+        let admission = control
+            .submit(
+                DispatchPlan {
+                    target: target.clone(),
+                    mode: SendMode::Start,
+                    expected_turn: None,
+                },
+                "hello",
+                &RequestKey("request-1".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admission.receipt.native_id, "turn-1");
+        assert_eq!(
+            control
+                .lookup_request(&target, &RequestKey("request-1".into()))
+                .unwrap(),
+            RequestReceiptLookup::Found(NativeReceipt {
+                target,
+                native_id: "turn-1".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn write_fence_needs_a_terminal_turn_for_the_exact_request() {
+        let _fixture = fixture_lock();
+        let script = "if m == 'thread/turns/list':\n  n=globals().get('checked',0); globals()['checked']=n+1\n  result={'data':[{'id':'other','status':'completed'},{'id':'turn-1','status':'inProgress' if n==0 else 'interrupted'}], 'nextCursor':None}";
+        let fixture = fake_control(&fixture_server(script), Duration::from_secs(2));
+        let control = &fixture.control;
+        let target = control.start_thread("/tmp").unwrap();
+        assert!(!control.request_finished(&target, &RequestKey("different-request".into())));
+        assert!(!control.request_finished(&target, &RequestKey("request-1".into())));
+        assert!(control.request_finished(&target, &RequestKey("request-1".into())));
+    }
+
+    #[test]
+    fn idle_wake_reattaches_a_persisted_thread_after_owner_restart() {
+        let _fixture = fixture_lock();
+        let server = r#"thread={'id':'thread-existing','status':{'type':'idle'},'cwd':'/tmp','modelProvider':'openai','turns':[{'id':'prior','status':'completed'}]}
+ if m == 'thread/read': result={'thread':thread}
+ if m == 'thread/resume': result={'thread':thread,'modelProvider':'openai'}; globals()['resumed']=True
+ if m == 'turn/start': assert globals().get('resumed') and p['clientUserMessageId']=='wake-key'"#;
+        let fixture = fake_control(&fixture_server(server), Duration::from_secs(2));
+        let control = &fixture.control;
+        let target = SessionAddress {
+            instance: control.instance().clone(),
+            native_session_id: "thread-existing".into(),
+        };
+        let result = control.submit_with_settings(
+            DispatchPlan {
+                target,
+                mode: SendMode::Start,
+                expected_turn: None,
+            },
+            json!([{"type":"text","text":"wake"}]),
+            &RequestKey("wake-key".into()),
+            None,
+        );
+        assert_eq!(result.unwrap().receipt.native_id, "turn-1");
+    }
+
+    #[tokio::test]
+    async fn queue_is_rejected_before_native_submission() {
+        let _fixture = fixture_lock();
+        let fixture = fake_control(&fixture_server(""), Duration::from_secs(2));
+        let control = &fixture.control;
+        drop(_fixture);
+        let error = control
+            .submit(
+                DispatchPlan {
+                    target: SessionAddress {
+                        instance: control.instance().clone(),
+                        native_session_id: "thread-existing".into(),
+                    },
+                    mode: SendMode::Queue,
+                    expected_turn: None,
+                },
+                "hello",
+                &RequestKey("request-2".into()),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SubmitError::DefinitelyNotSent { .. }));
+    }
+
+    #[test]
+    fn idle_wait_reads_turns_separately_from_thread_metadata() {
+        let _fixture = fixture_lock();
+        let body = "import json, os, sys\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n m=r['method']; p=r['params']\n if m == 'initialize': result={'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}\n elif m == 'thread/read':\n  assert p['includeTurns'] is False\n  result={'thread':{'id':p['threadId'],'status':{'type':'active'}}}\n elif m == 'thread/turns/list': result={'data':[], 'nextCursor':None}\n else: result={}\n print(json.dumps({'id':r['id'],'result':result}), flush=True)";
+        let fixture = fake_control(body, Duration::from_secs(2));
+        let control = &fixture.control;
+        let target = SessionAddress {
+            instance: control.instance().clone(),
+            native_session_id: "thread-empty".into(),
+        };
+        control.wait_for_idle(&target).unwrap();
+    }
+
+    #[tokio::test]
+    async fn disconnect_after_send_is_unknown_and_submission_is_not_retried() {
+        let _fixture = fixture_lock();
+        let barrier = crate::adapters::codex::connection::test_fixture::RpcBarrier::new();
+        let body = format!(
+            "{}{}",
+            barrier.python_prelude(),
+            fixture_server(
+                "with open(os.path.join(os.environ['CODEX_HOME'],'methods'),'a') as f: f.write(m+'\\n')\n if m == 'turn/start': barrier.sendall((json.dumps(r)+'\\n').encode()); assert barrier.recv(1)==b'R'; sys.exit(0)"
+            )
+        );
+        let fixture = fake_control(&body, Duration::from_secs(2));
+        let control = &fixture.control;
+        let target = control.start_thread("/tmp").unwrap();
+        let worker = barrier.accept().release_in_background();
+        drop(_fixture);
+        let result = control
+            .submit(
+                DispatchPlan {
+                    target,
+                    mode: SendMode::Start,
+                    expected_turn: None,
+                },
+                "hello",
+                &RequestKey("request-3".into()),
+            )
+            .await;
+        let observed = worker.finish();
+        assert_eq!(observed["method"], "turn/start");
+        assert_eq!(observed["id"], 3);
+        assert!(matches!(
+            result,
+            Err(SubmitError::OutcomeUnknown { reason, .. }) if reason.contains("disconnected after request 3")
+        ));
+        let methods = fs::read_to_string(fixture.root.path().join("home/methods")).unwrap();
+        assert_eq!(
+            methods.lines().collect::<Vec<_>>(),
+            ["initialize", "thread/start", "turn/start"]
+        );
+    }
