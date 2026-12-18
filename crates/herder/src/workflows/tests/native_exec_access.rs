@@ -1,4 +1,5 @@
 use super::*;
+use super::native_exec::ExecJournal;
 
 #[test]
 fn ask_route_type_checks() {

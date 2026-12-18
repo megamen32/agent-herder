@@ -7,6 +7,22 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// Error text of a journal entry whose external effect has an unknown outcome.
+pub const UNCONFIRMED_EXTERNAL_EFFECT: &str =
+    "workflow_effect_unconfirmed: external call requires reconciliation after interrupted receipt";
+
+pub fn unconfirmed_external_effect(value: &JournalValue) -> bool {
+    match value {
+        JournalValue::Sequenced { settlement } => unconfirmed_external_effect(&settlement.result),
+        JournalValue::Err { error, .. } => error == UNCONFIRMED_EXTERNAL_EFFECT,
+        _ => false,
+    }
+}
+
+pub fn journal_has_unconfirmed_effect(journal: &Journal) -> bool {
+    journal.values().any(unconfirmed_external_effect)
+}
+
 pub type Journal = BTreeMap<String, JournalValue>;
 
 /// Loads the bounded result of a saved execution receipt for a guest replay.

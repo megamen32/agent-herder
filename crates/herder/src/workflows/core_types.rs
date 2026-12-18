@@ -4,8 +4,7 @@ pub use workflows_core::model::{PendingCall, StepResult};
 
 pub use super::journal::Journal;
 
-pub(crate) const UNCONFIRMED_EXTERNAL_EFFECT: &str =
-    "workflow_effect_unconfirmed: external call requires reconciliation after interrupted receipt";
+pub(crate) use workflows_core::journal::UNCONFIRMED_EXTERNAL_EFFECT;
 
 pub(crate) struct ImmediateEffectClaim {
     pub(crate) inflight: Arc<Mutex<BTreeMap<String, String>>>,
