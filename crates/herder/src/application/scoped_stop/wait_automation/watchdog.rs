@@ -4,6 +4,7 @@ mod anchor;
 mod settle;
 mod sample;
 mod refusal;
+mod parent;
 mod auto_continue;
 mod fail_open;
 mod pending;
