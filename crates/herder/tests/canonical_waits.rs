@@ -45,7 +45,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-#[path = "canonical_waits/stall_watchdog.rs"] mod stall_watchdog; #[path = "canonical_waits/handoff.rs"] mod handoff;
+#[path = "canonical_waits/stall_watchdog.rs"] mod stall_watchdog; #[path = "canonical_waits/handoff.rs"] mod handoff; #[path = "canonical_waits/enroll_store.rs"] mod enroll_store;
 fn identity() -> ConnectionIdentity {
     ConnectionIdentity::new(
         Caller::Principal(VerifiedPrincipal {

@@ -349,6 +349,9 @@ impl ScopedAuthority {
     }
 }
 
+/// How long an enrollment waits for the gate before it is given up and logged.
+const ENROLL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl ScopedAuthority {
     /// Fence each short outbox transaction with the configured generation.
     /// No network or harness call may run while this closure holds the gate.
@@ -357,6 +360,19 @@ impl ScopedAuthority {
         f: impl FnOnce(crate::store::Writer) -> T,
     ) -> Result<T, &'static str> {
         let (_gate, writer) = self.lock().map_err(|_| "callback_store_busy")?;
+        Ok(f(writer))
+    }
+
+    /// Like `callback_store`, for a write that must not be lost to a busy gate, such as the
+    /// enrollment of a callback: it queues behind the holder for a bounded time.
+    pub fn enroll_store<T>(
+        &self,
+        f: impl FnOnce(crate::store::Writer) -> T,
+    ) -> Result<T, &'static str> {
+        let (_gate, writer) = self.lock_bounded(ENROLL_WAIT).map_err(|_| {
+            eprintln!("callback enrollment: the write gate stayed busy for {ENROLL_WAIT:?}");
+            "callback_store_busy"
+        })?;
         Ok(f(writer))
     }
 
