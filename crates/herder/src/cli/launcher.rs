@@ -41,6 +41,17 @@ fn decision(owner: Option<&str>, r: &Value) -> &'static str {
     }
 }
 
+/// An UNKNOWN delivery must stop anything that could resend it (a send run
+/// with a provider, or a rollback to the TS owner). Claiming the panel for
+/// Rust without a send is safe: `decision` never sends UNKNOWN rows.
+fn freeze_on_unknown(action: &str, port: Option<u16>) -> bool {
+    match action {
+        "shadow" => false,
+        "rollback" => true,
+        _ => port.is_some(),
+    }
+}
+
 fn accepted(mut row: Value, at: &str) -> Value {
     row.as_object_mut()
         .expect("validated session")
@@ -178,8 +189,15 @@ fn run(
         let plan = decision(owner, r);
         log.push(json!({"sessionId":r["sessionId"],"decision":plan}));
     }
-    if log.iter().any(|r| r["decision"] == "unknown") && action != "shadow" {
+    let unknown = log.iter().filter(|r| r["decision"] == "unknown").count();
+    if unknown > 0 && freeze_on_unknown(action, port) {
         return Err("UNKNOWN: freeze both owners until reconciled".into());
+    }
+    if unknown > 0 && action != "shadow" {
+        // Fail open: the Rust owner never resends an UNKNOWN delivery, so claiming
+        // the panel is safe; those sessions wait for reconciliation instead of
+        // blocking the whole owner.
+        eprintln!("launcher: {unknown} session(s) with UNKNOWN delivery are held for reconciliation, not resent");
     }
     if action == "rollback" && owner == Some("rust") {
         return Err("stop Rust and unset owner first".into());
@@ -492,6 +510,14 @@ mod dedup_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_deliveries_freeze_only_what_could_resend_them() {
+        assert!(!freeze_on_unknown("shadow", None));
+        assert!(!freeze_on_unknown("run", None));
+        assert!(freeze_on_unknown("run", Some(1)));
+        assert!(freeze_on_unknown("rollback", None));
+    }
 
     #[test]
     fn production_defaults_to_rust_and_fences_old_generations() {
