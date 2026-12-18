@@ -1,0 +1,215 @@
+use super::*;
+
+pub(crate) fn session_ref_from_create_content(content: &Value) -> Option<(String, Option<String>)> {
+    let content = content.get("create").unwrap_or(content);
+    let session_ref = content.get("session_ref")?.as_str()?.to_owned();
+    let native_session_id = content["address"]["native_session_id"]
+        .as_str()
+        .or_else(|| content["native_session_id"].as_str())
+        .or_else(|| content["address"]["nativeSessionId"].as_str())
+        .map(str::to_owned);
+    Some((session_ref, native_session_id))
+}
+
+pub(crate) fn create_effect_is_none(content: &Value) -> bool {
+    content.get("effect").and_then(Value::as_str) == Some("none")
+}
+
+pub(crate) fn create_error_text(content: &Value) -> Option<String> {
+    let object = content.as_object()?;
+    let code = object.get("code").and_then(Value::as_str);
+    let message = object.get("message").and_then(Value::as_str);
+    let correction = object.get("correction").and_then(Value::as_str);
+    if code.is_none() && message.is_none() && correction.is_none() {
+        return None;
+    }
+    Some(
+        [
+            code.map(|value| format!("code: {value}")),
+            message.map(|value| format!("message: {value}")),
+            correction.map(|value| format!("correction: {value}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("; "),
+    )
+}
+
+pub(crate) fn signed_finding(job: &JobRecord) -> bool {
+    job.kind == "workflow" && job.request_key.starts_with("coderabbit-fix:github:")
+}
+
+pub(crate) fn unstarted_finding(job: &JobRecord) -> bool {
+    let metadata = job.metadata.as_ref().unwrap_or(&Value::Null);
+    signed_finding(job)
+        && (metadata["queued_source"].is_string()
+            || (metadata["isolated_policy"].is_string()
+                && metadata["native_repair_started"] != true))
+}
+
+pub(crate) fn publication_pending(job: &JobRecord) -> bool {
+    job.metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata["publication_pending"].is_object())
+}
+
+pub(crate) fn repair_worker(job: &JobRecord) -> Option<(&str, &str)> {
+    let worker = job.metadata.as_ref()?.get("repair_worker")?;
+    Some((
+        worker["native_session_id"].as_str()?,
+        worker["key"].as_str()?,
+    ))
+}
+
+pub(crate) fn worktree_identity(path: &Value) -> Option<String> {
+    let path = Path::new(path.as_str()?);
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!("{}:{}", metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(path.canonicalize().ok()?.to_string_lossy().into_owned())
+    }
+}
+
+pub(crate) fn same_repair_scope(job: &JobRecord, candidate: &Value) -> bool {
+    if job.kind != "workflow" || !job.request_key.starts_with("coderabbit-fix:") {
+        return false;
+    }
+    let existing = job.metadata.as_ref().unwrap_or(&Value::Null);
+    let same_repo = existing["github"]["repository_id"]
+        .as_u64()
+        .is_some_and(|id| Some(id) == candidate["github"]["repository_id"].as_u64())
+        || existing["args"]["repo"]
+            .as_str()
+            .zip(candidate["args"]["repo"].as_str())
+            .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right));
+    let number = |value: &Value| value.as_u64().or_else(|| value.as_str()?.parse().ok());
+    let same_pr = same_repo
+        && number(&existing["args"]["pr"])
+            .is_some_and(|pr| Some(pr) == number(&candidate["args"]["pr"]));
+    let same_named_worktree = existing["args"]["worktree"]
+        .as_str()
+        .is_some_and(|path| Some(path) == candidate["args"]["worktree"].as_str());
+    let identity = |metadata: &Value| {
+        metadata["worktree_identity"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| worktree_identity(&metadata["args"]["worktree"]))
+    };
+    same_pr
+        || same_named_worktree
+        || identity(existing).is_some_and(|id| Some(id) == identity(candidate))
+}
+
+pub(crate) fn repair_conflicts(job: &JobRecord, candidate: &Value, automatic: bool) -> bool {
+    (!automatic || job.state != JobState::Queued || !signed_finding(job))
+        && same_repair_scope(job, candidate)
+        && (!job.state.terminal()
+            || (job.state == JobState::Interrupted && job.result.is_some())
+            || publication_pending(job)
+            || repair_worker(job).is_some())
+}
+
+pub(crate) fn run_view(job: &JobRecord) -> Value {
+    let project = |value: &Value, keys: &[&str]| -> Value {
+        value.as_object().map_or(Value::Null, |object| {
+            Value::Object(
+                keys.iter()
+                    .filter_map(|&key| object.get(key).map(|value| (key.to_owned(), value.clone())))
+                    .collect(),
+            )
+        })
+    };
+    let result = if job.state == JobState::Completed {
+        // Completed results are workflow output rather than a replay snapshot.
+        job.result.clone().unwrap_or(Value::Null)
+    } else {
+        job.result.as_ref().map_or(Value::Null, |result| {
+            project(result, &["pending", "due_at", "cpu_ms"])
+        })
+    };
+    let metadata = job.metadata.as_ref().map_or(Value::Null, |metadata| {
+        project(
+            metadata,
+            &[
+                "workflow",
+                "workflow_name",
+                "definition_revision",
+                "events",
+                "args",
+                "pending",
+                "due_at",
+                "armed_waits",
+                "cpu_ms",
+                "cpu_limit_ms",
+                "requested_cpu_limit_ms",
+            ],
+        )
+    });
+    let mut value = json!({
+        "id": job.id, "kind": job.kind, "request_key": job.request_key, "state": job.state,
+        "created_at_ms": job.created_at_ms, "updated_at_ms": job.updated_at_ms,
+        "owner_session_id": job.owner_session_id, "progress": job.progress,
+        "status_message": job.status_message, "result": result, "metadata": metadata,
+        "error": job.error,
+    });
+    redact_sensitive_json(&mut value, None);
+    value
+}
+
+pub(crate) fn redact_sensitive_json(value: &mut Value, parent: Option<&str>) {
+    match value {
+        Value::Array(values) => {
+            for value in values {
+                redact_sensitive_json(value, parent);
+            }
+        }
+        Value::Object(object) => {
+            if object.get("kind").and_then(Value::as_str) == Some("http")
+                && let Some(args) = object.get_mut("args")
+            {
+                *args = json!("[REDACTED]");
+            }
+            if object.get("kind").and_then(Value::as_str) == Some("state.set")
+                && let Some(args) = object.get_mut("args").and_then(Value::as_object_mut)
+                && args.get("secret").and_then(Value::as_bool) == Some(true)
+                && let Some(value) = args.get_mut("value")
+            {
+                *value = json!("[REDACTED]");
+            }
+            if matches!(parent, Some("cookies")) {
+                for value in object.values_mut() {
+                    *value = json!("[REDACTED]");
+                }
+                return;
+            }
+            for (key, value) in object {
+                if matches!(key.as_str(), "secretRef" | "secret_ref") {
+                    continue;
+                }
+                let normalized = key.to_ascii_lowercase().replace('-', "_");
+                if normalized.contains("password")
+                    || normalized.contains("authorization")
+                    || normalized.contains("api_key")
+                    || normalized.ends_with("_token")
+                    || normalized == "token"
+                    || normalized.ends_with("_secret")
+                    || (parent == Some("headers") && sensitive_header(key))
+                {
+                    *value = json!("[REDACTED]");
+                } else {
+                    redact_sensitive_json(value, Some(key));
+                }
+            }
+        }
+        _ => {}
+    }
+}
