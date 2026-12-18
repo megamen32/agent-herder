@@ -49,6 +49,12 @@ pub(super) struct Record {
     pub(super) receipt: Option<Value>,
     #[serde(default)]
     pub(super) attempt_log: Vec<AttemptRecord>,
+    /// Attempts dropped from `attempt_log` by a stale close. Absent when zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(super) attempt_log_truncated: u64,
+}
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct AttemptRecord {

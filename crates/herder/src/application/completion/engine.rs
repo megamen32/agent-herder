@@ -90,6 +90,7 @@ impl<F: Fn() -> u64> CompletionCore<F> {
             cloud_dispatch_unsettled: None,
             receipt: None,
             attempt_log: Vec::new(),
+            attempt_log_truncated: 0,
         };
         let raw = serde_json::to_string(&record).map_err(|_| OutboxError::StoreUnavailable)?;
         // Leave room for first-lease metadata and a bounded transport receipt.

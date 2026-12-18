@@ -1,7 +1,7 @@
 //! Closes outbox rows that no delivery can finish. `decide_stale`, `plan_stale`
 //! and `stale_report` are pure. `read_rows` and `apply_plan` are the store edge
 //! and go through the same settings writer that delivery uses.
-use super::stale_apply::ApplyTally;
+use super::stale_apply::{ApplyTally, ERROR_VALUE_TOO_LARGE};
 use super::*;
 use std::collections::BTreeMap;
 
@@ -19,6 +19,10 @@ const PERMANENT_ERRORS: [&str; 3] = [
 pub struct StalePolicy {
     pub max_age_ms: u64,
     pub max_attempts: u64,
+    /// Newest attempts kept on a row closed as stale.
+    pub attempt_log_keep: usize,
+    /// A closed value above this size drops its whole attempt log.
+    pub closed_value_target_bytes: usize,
 }
 
 impl Default for StalePolicy {
@@ -26,6 +30,8 @@ impl Default for StalePolicy {
         Self {
             max_age_ms: 3 * DAY_MS,
             max_attempts: 50,
+            attempt_log_keep: 20,
+            closed_value_target_bytes: 60_000,
         }
     }
 }
@@ -90,7 +96,12 @@ pub(super) fn has_permanent_error(record: &Record) -> bool {
 }
 
 /// The row as it is left by this pass: finished, with a receipt that names the close.
-pub(super) fn close_record(mut record: Record, reason: StaleReason) -> Record {
+/// The attempt log keeps only its newest entries; the dropped count accumulates.
+pub(super) fn close_record(
+    mut record: Record,
+    reason: StaleReason,
+    policy: &StalePolicy,
+) -> Record {
     record.finished = true;
     record.cloud_dispatch_unsettled = None;
     record.receipt = Some(json!({
@@ -100,7 +111,51 @@ pub(super) fn close_record(mut record: Record, reason: StaleReason) -> Record {
         "code": STALE_REASON,
         "message": format!("closed as {STALE_REASON}: {}", reason.label()),
     }));
+    let excess = record
+        .attempt_log
+        .len()
+        .saturating_sub(policy.attempt_log_keep);
+    record.attempt_log.drain(..excess);
+    record.attempt_log_truncated = record.attempt_log_truncated.saturating_add(count(excess));
     record
+}
+
+/// Drops the whole attempt log of a closed row and counts every entry dropped.
+fn drop_attempt_log(mut record: Record) -> Record {
+    let dropped = record.attempt_log.len();
+    record.attempt_log.clear();
+    record.attempt_log_truncated = record.attempt_log_truncated.saturating_add(count(dropped));
+    record
+}
+
+fn count(entries: usize) -> u64 {
+    u64::try_from(entries).unwrap_or(u64::MAX)
+}
+
+/// The serialized closed row. When it is still over the target after the log is
+/// truncated, the whole log goes; when even that is over, the row is refused as
+/// `value_too_large` and nothing is written.
+pub(super) fn closed_value(
+    record: Record,
+    reason: StaleReason,
+    policy: &StalePolicy,
+) -> Result<String, &'static str> {
+    let closed = close_record(record, reason, policy);
+    let fitted = serialize_record(&closed);
+    if fitted.len() <= policy.closed_value_target_bytes {
+        return Ok(fitted);
+    }
+    let emptied = serialize_record(&drop_attempt_log(closed));
+    if emptied.len() <= policy.closed_value_target_bytes {
+        Ok(emptied)
+    } else {
+        Err(ERROR_VALUE_TOO_LARGE)
+    }
+}
+
+/// An unserializable row becomes an empty value, which the store check reports as `value_empty`.
+fn serialize_record(record: &Record) -> String {
+    serde_json::to_string(record).unwrap_or_default()
 }
 
 /// One stored row as read from the settings table, with the revision it was read at.
@@ -112,12 +167,13 @@ pub struct StaleRow {
 }
 
 /// A planned closure. `value` is the full replacement row, written only if
-/// the row still holds `revision`.
+/// the row still holds `revision`. `Err` carries the class of a closure that
+/// cannot be written at all; it is reported and nothing is written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StaleClose {
     pub key: String,
     pub revision: u64,
-    pub value: String,
+    pub value: Result<String, &'static str>,
     pub reason: StaleReason,
 }
 
@@ -138,7 +194,7 @@ pub(super) fn review_row(row: &StaleRow, now_ms: u64, policy: &StalePolicy) -> R
             StaleDecision::CloseStale { reason } => RowReview::Close(StaleClose {
                 key: row.key.clone(),
                 revision: row.revision,
-                value: serde_json::to_string(&close_record(record, reason)).unwrap_or_default(),
+                value: closed_value(record, reason, policy),
                 reason,
             }),
         },
@@ -260,7 +316,23 @@ mod tests {
                 })
                 .into_iter()
                 .collect(),
+            attempt_log_truncated: 0,
         }
+    }
+
+    /// A row whose log holds `entries` attempts, numbered from 1, each with `error`.
+    fn with_log(entries: u64, error: &str) -> Record {
+        let mut row = record(Some(0), 3, None, false);
+        row.attempt_log = (1..=entries)
+            .map(|attempt| AttemptRecord {
+                attempt,
+                started_at: 1,
+                finished_at: Some(2),
+                outcome: "retrying".into(),
+                error: Some(error.into()),
+            })
+            .collect();
+        row
     }
 
     #[test]
@@ -353,6 +425,7 @@ mod tests {
         let closed = close_record(
             record(Some(0), 3, Some("no_callback_route"), false),
             StaleReason::PermanentErrorOverMaxAttempts,
+            &StalePolicy::default(),
         );
         assert!(closed.finished);
         assert_eq!(closed.cloud_dispatch_unsettled, None);
@@ -364,6 +437,82 @@ mod tests {
             "closed as stale: permanent_error_over_max_attempts"
         );
         assert_eq!(callback_state(true, false, false, Some("closed")), "failed");
+    }
+
+    #[test]
+    fn below_threshold_row_changes_only_closing_fields() {
+        let row = record(Some(0), 3, Some("cloud_send_failed"), false);
+        let closed =
+            closed_value(row, StaleReason::OlderThanMaxAge, &StalePolicy::default()).expect("fits");
+        let stored: Value = serde_json::from_str(&closed).unwrap();
+        assert_eq!(stored["finished"], true);
+        assert_eq!(stored["receipt"]["status"], "closed");
+        assert_eq!(stored["attempts"], 3);
+        assert_eq!(stored["created_at"], 0);
+        assert_eq!(stored["attempt_log"].as_array().map(Vec::len), Some(1));
+        assert_eq!(stored["attempt_log"][0]["error"], "cloud_send_failed");
+        assert!(stored.get("attempt_log_truncated").is_none());
+    }
+
+    #[test]
+    fn long_attempt_log_keeps_newest_twenty_and_counts_the_rest() {
+        let closed = closed_value(
+            with_log(477, "cloud_send_failed"),
+            StaleReason::OlderThanMaxAge,
+            &StalePolicy::default(),
+        )
+        .expect("fits");
+        let stored: Record = serde_json::from_str(&closed).unwrap();
+        assert_eq!(stored.attempt_log.len(), 20);
+        assert_eq!(stored.attempt_log.first().map(|a| a.attempt), Some(458));
+        assert_eq!(stored.attempt_log.last().map(|a| a.attempt), Some(477));
+        assert_eq!(stored.attempt_log_truncated, 457);
+    }
+
+    #[test]
+    fn existing_truncated_counter_accumulates() {
+        let mut row = with_log(477, "cloud_send_failed");
+        row.attempt_log_truncated = 10;
+        let closed =
+            closed_value(row, StaleReason::OlderThanMaxAge, &StalePolicy::default()).expect("fits");
+        let stored: Record = serde_json::from_str(&closed).unwrap();
+        assert_eq!(stored.attempt_log_truncated, 467);
+    }
+
+    #[test]
+    fn log_is_dropped_and_counted_when_the_truncated_row_still_overflows() {
+        let mut row = with_log(20, &"e".repeat(300));
+        row.item.payload = json!({"blob": "a".repeat(58_000)});
+        let closed = closed_value(row, StaleReason::OlderThanMaxAge, &StalePolicy::default())
+            .expect("fits without its log");
+        let stored: Record = serde_json::from_str(&closed).unwrap();
+        assert!(stored.attempt_log.is_empty());
+        assert_eq!(stored.attempt_log_truncated, 20);
+        assert!(stored.finished);
+    }
+
+    #[test]
+    fn row_still_too_large_without_its_log_is_refused() {
+        let mut row = with_log(20, "cloud_send_failed");
+        row.item.payload = json!({"blob": "a".repeat(61_000)});
+        assert_eq!(
+            closed_value(row, StaleReason::OlderThanMaxAge, &StalePolicy::default()),
+            Err("value_too_large")
+        );
+    }
+
+    #[test]
+    fn review_of_an_unwritable_close_carries_its_class() {
+        let mut row = with_log(20, "cloud_send_failed");
+        row.item.payload = json!({"blob": "a".repeat(61_000)});
+        let stale = StaleRow {
+            key: "huge".into(),
+            revision: 9,
+            raw: serde_json::to_string(&row).unwrap(),
+        };
+        let plan = plan_stale(&[stale], 100 * DAY_MS, &StalePolicy::default());
+        assert_eq!(plan.closes.len(), 1);
+        assert_eq!(plan.closes[0].value, Err("value_too_large"));
     }
 
     #[test]
@@ -393,7 +542,7 @@ mod tests {
         assert_eq!(close.key, "old");
         assert_eq!(close.revision, 4);
         assert_eq!(close.reason, StaleReason::OlderThanMaxAge);
-        let stored: Record = serde_json::from_str(&close.value).unwrap();
+        let stored: Record = serde_json::from_str(close.value.as_deref().unwrap()).unwrap();
         assert!(stored.finished);
     }
 
@@ -402,7 +551,7 @@ mod tests {
         let close = |key: &str, reason| StaleClose {
             key: key.into(),
             revision: 1,
-            value: "{}".into(),
+            value: Ok("{}".into()),
             reason,
         };
         let plan = StalePlan {
