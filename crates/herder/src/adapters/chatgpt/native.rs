@@ -496,6 +496,7 @@ impl ChatGptReader {
                 let read = self.native("receipt", json!({
                     "id": conversation_id, "observedId": observed, "before": before, "text": text, "ticket": ticket,
                 })).await.ok();
+                if attempt % 5 == 0 { diag::emit(&diag::receipt(attempt, read.as_ref())); }
                 match receipt_step::step(read.as_ref(), &mut observed, before) {
                     receipt_step::Step::Retry => {}
                     receipt_step::Step::Done(route, message) => return Ok((route, message)),
