@@ -1,5 +1,6 @@
 use super::*;
 mod advance;
+mod anchor;
 mod sample;
 mod auto_continue;
 mod fail_open;
@@ -465,19 +466,7 @@ impl WaitAutomationApplication {
                 Selection::Inspect | Selection::Track(_) => {}
             }
             let observed_address = proof.owner.address();
-            let binding = ReceiptBinding {
-                intent_id: &input.0,
-                principal,
-                target_ref: &session.0,
-                request_key: &input.1,
-                address: &observed_address,
-            };
-            let stored = load_native_receipt(writer.connection(), &binding)
-                .map_err(|_| "store_unavailable")?;
-            let expected = match stored {
-                StoredReceipt::Found(r) => w.control.input_message_id(&r.native_id),
-                _ => None,
-            };
+            let expected = anchor::expected(&writer, w, principal, &session.0, &input, &s.input, &observed_address, observation.as_ref());
             let reason = sample::classify(observation.as_ref(), expected.as_deref());
             if reason != sample::Reason::Bound && !idle_only {
                 let recorded = sample::unbound(&mut s, observation.as_ref(), now);
