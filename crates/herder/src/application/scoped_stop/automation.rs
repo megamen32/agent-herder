@@ -433,9 +433,7 @@ impl<R: CompletedTurnReader> ApplicationPort for ScopedAutomationApplication<R> 
                             },
                         )
                     };
-                    if admission.is_err()
-                        || matches!(admission, Ok(EventAdmission::Conflict))
-                    {
+                    if admission.is_err() || matches!(admission, Ok(EventAdmission::Conflict)) {
                         return Some(error("event_conflict"));
                     }
                     if matches!(admission, Ok(EventAdmission::AlreadyAdmitted)) {

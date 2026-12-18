@@ -1,4 +1,4 @@
-# Изолированный dev-инстанс Agent Herder
+# Изолированный dev-инстанс BezHarness
 
 Документ предназначен для первого запуска хердера из исходников. Все значения
 ниже являются примером размещения. Для каждого исполнителя нужно выбрать свои
@@ -152,8 +152,15 @@ Mcp-Name: <tool name or task id>
 
 ## Owner request admission canary
 
-`owner.request_limit` in a trusted owner profile accepts an integer from 1 to 8
-and defaults to 8. The shared node limit stays at 8. The journal's
+`owner.request_limit` in a trusted owner profile defaults to 8; the process-wide
+`HERDER_OWNER_REQUEST_LIMIT` overrides it. `owner.session_list_node_slots` sets
+the per-node panel session-list limit (default 4), overridden by
+`HERDER_SESSION_LIST_NODE_SLOTS`. Configure the same value for profiles on the
+same node. Both limits are clamped to
+1–64; empty, invalid, or zero values fall back to the applicable default (the
+profile value for an invalid owner environment override). The separate shared
+node limit stays at 8, so raising either limit cannot increase total node
+concurrency beyond that limit. Restart is required to apply changes. The journal's
 `herder_owner_admission` start/end events correlate by process and opaque
 request number. They contain method, owner, principal, timestamp/elapsed time
 and end reason only. A start without an end in the current process is still
@@ -166,7 +173,7 @@ It should promptly return a queued task. A duplicate attaches to that task.
 Release the read, use `tasks/get` on the original task, and verify one native
 thread start, one first-turn receipt, and both admission leases returned.
 Exact registry `session_resolve` should still work while the Codex owner is
-saturated. A queue ticket survives a client disconnect; a Herder restart never
+saturated. A queue ticket survives a client disconnect; a BezHarness restart never
 replays it. Reconcile interrupted or UNKNOWN receipts before considering a retry.
 
 For deployment acceptance, use only a separately authorized disposable Codex
@@ -261,6 +268,11 @@ Door проверяет две формы: открытую HTTP-дверь
 проверяет границу HTTP/OAuth и wire-совместимость, а не восстановление Codex
 хода. Реальные SSO-cookie и авторизацию через живой провайдер в dev не
 подставляйте.
+
+Открытая дверь относится к MCP. Встроенная HTTP-панель проверяет SSO-cookie
+владельца на маршрутах workflow даже при отключённом MCP OAuth: запрос к
+`/api/workflows` без cookie возвращает `401 owner_sso_required`. Для проверки
+редактора используйте изолированный тестовый маршрут с тестовым владельцем.
 
 ## Что dev-инстанс не доказывает
 

@@ -141,7 +141,7 @@ describe("the block keeps five separate rows", () => {
     expect(rows.map((row) => row.label)).toEqual([
       "Остановка сессии",
       "Запреты хуков",
-      "Хуки Agent Herder",
+      "Хуки BezHarness",
       "Квотный гард",
       "Аварийная пауза уведомлений",
     ]);
@@ -150,7 +150,7 @@ describe("the block keeps five separate rows", () => {
   it("renders five rows in the table", () => {
     const html = renderTable(view([pause()]));
     expect(tbodyOf(html).match(/<tr>/g) ?? []).toHaveLength(5);
-    for (const label of ["Остановка сессии", "Запреты хуков", "Хуки Agent Herder", "Квотный гард", "Аварийная пауза уведомлений"]) {
+    for (const label of ["Остановка сессии", "Запреты хуков", "Хуки BezHarness", "Квотный гард", "Аварийная пауза уведомлений"]) {
       expect(html).toContain(label);
     }
   });
@@ -169,7 +169,7 @@ describe("the block keeps five separate rows", () => {
     expect(fifth?.value).toBe("аварийная пауза действует");
     expect(rows[0]?.value).toBe("состояние читается…");
     expect(rows[1]?.value).toBe("запреты выключены");
-    expect(rows[2]?.value).toBe("хуки Agent Herder выключены");
+    expect(rows[2]?.value).toBe("хуки BezHarness выключены");
     expect(rows[3]?.value).toBe("состояние читается…");
   });
 });

@@ -1,4 +1,4 @@
 {
-  "description": "Agent Herder Claude Code autopilot Stop hook and coordination hooks. Every command is safe: a hook that cannot start leaves the session alone.",
+  "description": "BezHarness Claude Code autopilot Stop hook and coordination hooks. Every command is safe: a hook that cannot start leaves the session alone.",
   "hooks": {}
 }

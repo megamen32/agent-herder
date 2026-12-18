@@ -1,5 +1,18 @@
 # Текущее состояние Agent Herder
 
+## Граница доступа к workflow REST
+
+В production HTTP-панель слушает loopback `127.0.0.1:18787`; публичный маршрут
+`https://agent.bezrabotnyi.com/api/workflows` проходит через nginx catch-all с
+`gptadmin-cookie-auth-protect`. Защита REST обеспечивается этим внешним
+cookie-auth контуром, а не встроенным OAuth-защитником MCP. При проверке без
+учётных данных GET и POST с пустым телом вернули 302 на страницу входа, до
+обработки REST. Проверка авторизованного браузера остаётся после deployment.
+Прямой доступ к loopback обходит nginx, но workflow REST сохраняет проверку
+SSO-cookie владельца, в том числе при `Config::None`. Без cookie запрос получает
+`401 owner_sso_required`; недоступность SSO возвращается как
+`503 owner_sso_unavailable`.
+
 ## Сверка 6 декабря 2026 года, 03:55 (лид починки)
 
 - На бою Rust `herder-http` из `main` 7153faa0: OAuth-замок публичного `/mcp` включён (снаружи 401 и вход через auth.bezrabotnyi.com; местные сессии server-100 работают через подстановку токена в nginx), колбэки `notify_parent` в сессию OpenChamber доставляются (подтвердил ведущий Раст-волны 06.12 в 03:47), `sessions list`, каталог моделей, движок workflow и стандартный `initialize` — на бою.

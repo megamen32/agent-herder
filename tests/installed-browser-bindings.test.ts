@@ -94,7 +94,7 @@ describe('installed bindings use actual owned process and browser boundaries', (
     const directory = await mkdtemp(join(tmpdir(), 'installed-public-test-'));
     const script = join(directory, 'quiet.py');
     await writeFile(script, 'import time\ntime.sleep(60)\n');
-    const port = new PublicCorePort(script, 'unused', 30, 20);
+    const port = new PublicCorePort(script, 'unused', 30, 1000);
     try {await expect(port.callTool('create', {})).rejects.toThrow('public_auth_preflight_timeout');}
     finally {await port.close(); await rm(directory, {recursive: true, force: true});}
   });

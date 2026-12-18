@@ -3,7 +3,7 @@ use crate::{
 };
 use serde_json::Value;
 
-pub async fn read(peer: &OpenCodeConnection) -> Option<Vec<ObservedModel>> {
+pub async fn catalog(peer: &OpenCodeConnection) -> Option<Vec<Value>> {
     let response = peer
         .request("discover.models", reqwest::Method::GET, "/api/model")
         .ok()?
@@ -14,7 +14,11 @@ pub async fn read(peer: &OpenCodeConnection) -> Option<Vec<ObservedModel>> {
         return None;
     }
     let raw: Value = response.json().await.ok()?;
-    let rows = raw.as_array().or_else(|| raw["data"].as_array())?;
+    raw.as_array().or_else(|| raw["data"].as_array()).cloned()
+}
+
+pub async fn read(peer: &OpenCodeConnection) -> Option<Vec<ObservedModel>> {
+    let rows = catalog(peer).await?;
     Some(
         rows.iter()
             .filter_map(|row| {

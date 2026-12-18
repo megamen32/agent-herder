@@ -39,13 +39,13 @@ describe("ordinary Agent Herder catalog", () => {
     // (baseline) and callable for the fleet's direct transports.
     expect(baseline.length - projected.length).toBeGreaterThan(2);
     for (const tool of projected) expect(tool).toEqual(baseline.find(original => original.name === tool.name));
-    expect(names).toEqual(expect.arrayContaining(["resume_after", "deliver", "create_session", "list_agents", "mesh_snapshot", "fleet_node_info", "fleet_session_page"]));
+    expect(names).toEqual(expect.arrayContaining(["wait", "deliver", "create_session", "list_agents", "mesh_snapshot", "fleet_node_info", "fleet_session_page"]));
     expect(names).not.toContain("mesh_deliver");
     expect(names).not.toContain("mesh_route");
     for (const facade of ["model", "stop", "rename", "session_info", "list_sessions", "job", "workspace", "search", "service_tier", "session_queue", "coordination_note"]) {
       expect(names).toContain(facade);
     }
-    for (const hidden of ["send_message", "stop_agent", "rename_session", "job_list", "change_model", "resume_after_status"]) {
+    for (const hidden of ["send_message", "stop_agent", "rename_session", "job_list", "change_model"]) {
       expect(names).not.toContain(hidden);
       expect(baseline.map(tool => tool.name)).toContain(hidden);
     }

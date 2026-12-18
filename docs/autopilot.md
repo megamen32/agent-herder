@@ -1,4 +1,4 @@
-# Agent Herder autopilot
+# BezHarness autopilot
 
 ## Turning Autopilot on
 
@@ -9,7 +9,7 @@ The durable current-session switch has one owner per harness:
 | Codex | `/autopilot` skill, Codex Stop hook |
 | Claude Code | `.claude-plugin` `/autopilot`, Claude Code Stop hook |
 | Hermes | extension `register_command`, Hermes completion hook |
-| OpenCode 2 | Agent Herder `autopilot_set` MCP tool, native turn event |
+| OpenCode 2 | BezHarness `autopilot_set` MCP tool, native turn event |
 | OpenCode 1 (legacy servers) | `integrations/opencode/agent-herder-autopilot.js`, `session.idle` event |
 | Z.ai, ChatGPT | browser turn bridge in the herder process (no per-session command; the web Autopilot toggle still works) |
 
@@ -21,7 +21,7 @@ The durable current-session switch has one owner per harness:
 
 OpenCode 2 no longer loads the v1 plugin contract, so its switch lives behind
 the `autopilot_set` MCP tool (`action: on | off | status`), and its Stop
-judgement is triggered by Herder's own subscriber to the native
+judgement is triggered by BezHarness's own subscriber to the native
 `session.execution.*` event stream instead of a plugin hook. The policy already
 lists `opencode`, so a session is on by default unless the store or policy says
 otherwise.
@@ -50,7 +50,7 @@ completion hook for that exact session.
 
 ## Explicit stops in Codex and ZCode
 
-A stop through Herder persists a fence for that native session before the
+A stop through BezHarness persists a fence for that native session before the
 transport is interrupted. The Rust recovery owner respects the explicit stop
 and owner-scope stop records from the compatibility service. If an old
 record obscures an owner command, recovery waits for its release.
@@ -253,14 +253,14 @@ same inventory remains a read-only explicit audit.
 
 ## Agent Plugin package
 
-Agent Herder ships an [Agent Plugins 1.0](https://agent-plugins.org/) package.
-The portable root is `plugin.json`; the existing Agent Herder MCP server is
+BezHarness ships an [Agent Plugins 1.0](https://agent-plugins.org/) package.
+The portable root is `plugin.json`; the existing BezHarness MCP server is
 declared in `mcp.json` and uses the same built `dist/` runtime.
 
 Agent Plugins 1.0 does not standardize lifecycle hooks. Codex loads the thin
 adapter declared under `extensions.com.openai` from
 `com.openai/hooks/hooks.json`; the judge, receipts, NoticePlace choices, and
-continuation logic stay in the shared Agent Herder runtime. The
+continuation logic stay in the shared BezHarness runtime. The
 `.codex-plugin/plugin.json` file is a thin compatibility manifest for Codex
 marketplaces that still discover that location directly.
 
@@ -272,7 +272,7 @@ all-session supervision for the installed plugin. Set
 the armed-session allowlist.
 
 This is an additive Codex `Stop` hook. Codex still owns the session and its
-native continuation mechanism; Agent Herder only judges the stop event and
+native continuation mechanism; BezHarness only judges the stop event and
 returns a continuation reason when the judge says `continue`.
 
 The standalone hook command remains opt-in per session unless its environment
@@ -420,10 +420,10 @@ AGENT_HERDER_AUTOPILOT_NOTIFY_PROJECT=agent-herder
 AGENT_HERDER_AUTOPILOT_NOTIFY_KIND=notification
 ```
 
-If the autopilot-specific recipient is omitted, Agent Herder uses the shared
+If the autopilot-specific recipient is omitted, BezHarness uses the shared
 `NOTIFY_CENTER_RECIPIENT` from the Notice Place environment.
 
-Agent Herder does not call Matrix or Telegram directly. NoticePlace keeps its
+BezHarness does not call Matrix or Telegram directly. NoticePlace keeps its
 configured fan-out, so adding Matrix does not remove existing notification
 channels. `202 Accepted` means the event was durably accepted; it is not proof
 that a person has seen it.
@@ -520,7 +520,7 @@ rollout. This supersedes the initial 18/20 GiB candidate.
 The 2026-10-08 same-generation measurement recorded 23.87 GiB resident memory,
 28.04 GiB lifetime resident peak, 1.047 GiB swap and 2121 tasks. These
 measurements describe the whole shared native tree, which is excluded from
-the smaller Herder supervisor budget.
+the smaller BezHarness supervisor budget.
 
 Before executing the SDK payload, the scope-local guard reads actual
 memory.high, memory.max, memory.swap.max, pids.max and cpu.max. Missing or
@@ -676,20 +676,20 @@ record is appended, with the previous canonical file kept as
 `AGENT_HERDER_LEGACY_AUTOPILOT_STATE_DIR` to merge two populated directories
 explicitly; with only the canonical directory pinned, nothing is adopted.
 
-## One question path: Herder binds, Notice shows, Herder resumes
+## One question path: BezHarness binds, Notice shows, BezHarness resumes
 
 There is exactly one card per question, and it always lives in the dedicated
-Notice human-request intake. Agent Herder sends **no** generic `/v1/events`
+Notice human-request intake. BezHarness sends **no** generic `/v1/events`
 question card. Two callers may create the binding:
 
 - a plugin or agent through `human_request_create`;
-- Herder itself, when the judge decides a human decision is required. It builds
+- BezHarness itself, when the judge decides a human decision is required. It builds
   the same binding and posts exactly one envelope to the **protected AskHuman
   producer**, read at runtime from `~/.config/ask-human/env` (override with
   `ASK_HUMAN_ENV_FILE`): `ASK_HUMAN_URL`, `ASK_HUMAN_ALLOWED_ACTORS`,
   `NOTIFY_CENTER_PROJECT` and its own token. That is the same producer, project
   and actor scope the phone-facing stdio uses, so a Judge question is visible
-  and answerable in the same place as an ordinary one. Herder's own
+  and answerable in the same place as an ordinary one. BezHarness's own
   `/v1/events` intake keeps its `agent-herder` project and is never used for a
   question; no token value is copied or logged, and the startup line reports
   only `project`, endpoint, actor count and source:
@@ -708,17 +708,17 @@ question card. Two callers may create the binding:
 }
 ```
 
-The request id is Herder's canonical key and is sent as the `Idempotency-Key`
+The request id is BezHarness's canonical key and is sent as the `Idempotency-Key`
 header, so a retry updates the same question instead of creating a second card.
 
-A deployment without an AskHuman config falls back to Herder's own notification
+A deployment without an AskHuman config falls back to BezHarness's own notification
 producer, and the fallback is reported explicitly; it is the last resort, not
 the default, because a question must land in the scope where the human looks.
 If the intake is not configured, no request is created at all: a notification
 alone must never leave a request pending behind a question nobody can answer.
 
 
-There is exactly one question card. Agent Herder never sends a generic event
+There is exactly one question card. BezHarness never sends a generic event
 card for a human question: it creates the durable request and returns the
 binding that Notice needs for its own Ask card.
 
@@ -726,7 +726,7 @@ binding that Notice needs for its own Ask card.
 1. MCP human_request_create {kind, harness, sessionId, cwd?, message, choices?}
    or POST /internal/human-requests {kind, harness, session_id, cwd, message, choices?}
 2. Notice: POST /v1/human-requests   (once, with the binding below)
-3. Answer -> Herder human_request_resolve, or
+3. Answer -> BezHarness human_request_resolve, or
             POST /internal/human-requests/ask-user-completion
 ```
 
@@ -870,7 +870,7 @@ POST /api/automation/project-launch
   handled by its own recovery gate.
 - `mode: "handoff_required"` means the project already has a live session on
   another harness. The caller must use the existing context-preserving handoff;
-  Herder does not clone a running session.
+  BezHarness does not clone a running session.
 - `409` with `outcome: "no_harness"` means the route cannot launch: no allowed
   runtime, no route entry left, or an explicit harness outside the route.
 
@@ -887,7 +887,7 @@ profile and predict `predicted_user_request`: what this user would likely ask
 next in the current task. The prediction informs `nextGoal`/`handoff`; existing
 scope, human Stop, pending decisions and verified completion still apply.
 
-The profile is shared between projects within the same Herder OS account and
+The profile is shared between projects within the same BezHarness OS account and
 configured autopilot state directory: `user-style.json` next to `sessions.json`.
 It is local to that instance; this does not synchronize profiles between hosts
 or users. It begins empty. Human messages update a consolidated summary through
@@ -940,7 +940,7 @@ Official code references:
 
 Installed Stop hooks submit `/api/autopilot/stop` and release the native turn.
 The notification has a 1200ms HTTP deadline and never falls back to local LLM
-execution. Herder owns the bounded serial queue (32 pending) in its existing
+execution. BezHarness owns the bounded serial queue (32 pending) in its existing
 job registry; `/api/jobs/:id` exposes the result and provider diagnostics.
 Duplicate native turn identities return the existing job. Interrupted jobs are
 retained without automatic replay after restart.

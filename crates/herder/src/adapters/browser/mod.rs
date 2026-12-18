@@ -3,6 +3,18 @@
 #[cfg(unix)]
 mod drafts;
 mod extension;
+mod refusal;
+pub use refusal::Refusal;
+#[cfg(unix)]
+mod tab_capacity;
+mod tab_choice;
+#[cfg(unix)]
+#[path = "drafts/tab_memory.rs"]
+mod tab_memory;
+#[cfg(unix)]
+mod tab_open;
+#[cfg(unix)]
+mod tab_room;
 pub(crate) mod page;
 #[cfg(unix)]
 mod port;
@@ -24,6 +36,7 @@ pub const BROWSER_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserSubmitError {
     BeforeSend,
+    Refused(Refusal),
     Unknown,
 }
 
@@ -53,6 +66,7 @@ pub enum BrowserActivity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Provider {
     ChatGpt,
+    DeepSeek,
     Zai,
 }
 
@@ -62,7 +76,7 @@ impl Provider {
         // and recheck the failed response and its exact input before clicking.
         match self {
             Self::ChatGpt => true,
-            Self::Zai => false,
+            Self::DeepSeek | Self::Zai => false,
         }
     }
 
@@ -73,6 +87,7 @@ impl Provider {
     fn name(self) -> &'static str {
         match self {
             Self::ChatGpt => "chatgpt",
+            Self::DeepSeek => "deepseek",
             Self::Zai => "zai",
         }
     }
@@ -80,9 +95,30 @@ impl Provider {
     fn origin(self) -> &'static str {
         match self {
             Self::ChatGpt => "https://chatgpt.com",
+            Self::DeepSeek => "https://chat.deepseek.com",
             Self::Zai => "https://chat.z.ai",
         }
     }
+}
+
+/// Owner setting read by the ChatGPT adapter (`chatgpt/native/model.rs`).
+pub const CHATGPT_MODEL_ENV: &str = "AGENT_HERDER_CHATGPT_MODEL";
+
+/// Owner settings passed to the browser process. They are not part of the
+/// browser binding, so they are never validated with it.
+const OWNER_ENV: [&str; 1] = [CHATGPT_MODEL_ENV];
+
+/// Whether a profile may pass this variable to a browser child.
+pub fn is_owner_env(name: &str) -> bool {
+    OWNER_ENV.contains(&name)
+}
+
+/// The browser binding alone: owner settings removed before validation.
+fn binding_only(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    env.iter()
+        .filter(|(k, _)| !OWNER_ENV.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 const NATIVE_ENV: [&str; 9] = [
@@ -200,7 +236,7 @@ impl Config {
         args: impl Iterator<Item = OsString>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         const USAGE: &str =
-            "usage: herder-browser --harness chatgpt|zai --node NODE --instance INSTANCE";
+            "usage: herder-browser --harness chatgpt|deepseek|zai --node NODE --instance INSTANCE";
         let mut flags = BTreeMap::new();
         let mut args = args.map(|s| s.into_string().map_err(|_| USAGE));
         while let Some(flag) = args.next() {
@@ -215,14 +251,16 @@ impl Config {
         }
         let provider = match flags.get("--harness").map(String::as_str) {
             Some("chatgpt") => Provider::ChatGpt,
+            Some("deepseek") => Provider::DeepSeek,
             Some("zai") => Provider::Zai,
             _ => return Err(USAGE.into()),
         };
-        let env = NATIVE_ENV
+        let env: BTreeMap<String, String> = NATIVE_ENV
             .iter()
+            .chain(OWNER_ENV.iter())
             .filter_map(|&k| std::env::var(k).ok().map(|v| (k.to_owned(), v)))
             .collect();
-        validate_native_browser_env(&env)?;
+        validate_native_browser_env(&binding_only(&env))?;
         let (
             extension,
             browser_id,
@@ -232,48 +270,46 @@ impl Config {
             browser_context_id,
             target_id,
             endpoint,
-        ) =
-            if let Some(listen) = env.get("AHAP_BROWSER_EXTENSION_LISTEN") {
-                let address = extension::listen_address(listen)
-                    .ok_or("invalid browser extension listener")?;
-                let token_file = std::path::Path::new(&env["AHAP_BROWSER_EXTENSION_TOKEN_FILE"]);
-                let link =
-                    extension::ExtensionLink::bind(address, token_file, provider.name()).await?;
-                (
-                    Some(link),
-                    None,
-                    None,
-                    None,
-                    None,
-                    "herder-extension".into(),
-                    "extension-anchor".into(),
-                    format!("extension://{listen}"),
-                )
-            } else if env.get("AHAP_BROWSER_TRANSPORT").map(String::as_str) == Some("bezbrowser") {
-                let path = std::path::Path::new(&env["AHAP_BEZBROWSER_CONFIG"]);
-                let binding = crate::application::browser_mcp::load(path)?;
-                (
-                    None,
-                    Some(binding.browser_id.clone()),
-                    Some(binding.namespace),
-                    Some(binding.legacy_namespace),
-                    Some(binding.mcp),
-                    binding.browser_id,
-                    "bezbrowser-anchor".into(),
-                    provider.origin().into(),
-                )
-            } else {
-                (
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    env["AHAP_BROWSER_CDP_CONTEXT_ID"].clone(),
-                    env["AHAP_BROWSER_CDP_TARGET_ID"].clone(),
-                    env["AHAP_BROWSER_CDP_WS_URL"].clone(),
-                )
-            };
+        ) = if let Some(listen) = env.get("AHAP_BROWSER_EXTENSION_LISTEN") {
+            let address =
+                extension::listen_address(listen).ok_or("invalid browser extension listener")?;
+            let token_file = std::path::Path::new(&env["AHAP_BROWSER_EXTENSION_TOKEN_FILE"]);
+            let link = extension::ExtensionLink::bind(address, token_file, provider.name()).await?;
+            (
+                Some(link),
+                None,
+                None,
+                None,
+                None,
+                "herder-extension".into(),
+                "extension-anchor".into(),
+                format!("extension://{listen}"),
+            )
+        } else if env.get("AHAP_BROWSER_TRANSPORT").map(String::as_str) == Some("bezbrowser") {
+            let path = std::path::Path::new(&env["AHAP_BEZBROWSER_CONFIG"]);
+            let binding = crate::application::browser_mcp::load(path)?;
+            (
+                None,
+                Some(binding.browser_id.clone()),
+                Some(binding.namespace),
+                Some(binding.legacy_namespace),
+                Some(binding.mcp),
+                binding.browser_id,
+                "bezbrowser-anchor".into(),
+                provider.origin().into(),
+            )
+        } else {
+            (
+                None,
+                None,
+                None,
+                None,
+                None,
+                env["AHAP_BROWSER_CDP_CONTEXT_ID"].clone(),
+                env["AHAP_BROWSER_CDP_TARGET_ID"].clone(),
+                env["AHAP_BROWSER_CDP_WS_URL"].clone(),
+            )
+        };
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
@@ -332,6 +368,24 @@ mod tests {
                 "/home/herder/.config/bezbrowser.json".into(),
             ),
         ])
+    }
+
+    #[test]
+    fn owner_settings_are_passed_but_never_part_of_the_binding() {
+        let owner_only = |key: &str| BTreeMap::from([(key.to_owned(), "x".to_owned())]);
+        let table = [
+            (CHATGPT_MODEL_ENV, true),
+            ("AHAP_BROWSER_TRANSPORT", false),
+            ("AHAP_BROWSER_CDP_TARGET_ID", false),
+        ];
+        for (key, owner) in table {
+            assert_eq!(is_owner_env(key), owner, "{key}");
+            assert_eq!(binding_only(&owner_only(key)).is_empty(), owner, "{key}");
+        }
+        let mut env = bezbrowser_env();
+        env.insert(CHATGPT_MODEL_ENV.into(), "6.3 Astra".into());
+        assert!(validate_native_browser_env(&binding_only(&env)).is_ok());
+        assert!(validate_native_browser_env(&env).is_err());
     }
 
     #[test]

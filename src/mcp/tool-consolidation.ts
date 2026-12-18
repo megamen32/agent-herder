@@ -69,17 +69,6 @@ const families: readonly Family[] = [
     { value: "update", tool: "coordination_note_update" },
     { value: "delete", tool: "coordination_note_delete" },
   ] },
-  { name: "resume_after", selector: "action", choices: [
-    { value: "wait", tool: "resume_after" },
-    { value: "status", tool: "resume_after_status" },
-    { value: "cancel", tool: "resume_after_cancel" },
-  ] },
-  { name: "cadence", selector: "action", choices: [
-    { value: "schedule", tool: "cadence_schedule" },
-    { value: "status", tool: "cadence_status" },
-    { value: "pause", tool: "cadence_control", keepSelector: true },
-    { value: "complete", tool: "cadence_control", keepSelector: true },
-  ] },
   { name: "human_request", selector: "action", choices: [
     { value: "create", tool: "human_request_create" },
     { value: "resolve", tool: "human_request_resolve" },
@@ -195,8 +184,6 @@ function validationGuidance(name: string, selector: Selector, entries: Entry[], 
 
 function withSelector(schema: z.ZodType, fields: Record<string, z.ZodType>): z.ZodType[] {
   if (schema instanceof z.ZodObject) return [schema.safeExtend(fields)];
-  // resume_after has two independent, super-refined input variants. Keep
-  // BOTH validators rather than projecting a weaker combined shape.
   if (schema instanceof z.ZodUnion) {
     return schema.options.flatMap(option => withSelector(option as z.ZodType, fields));
   }

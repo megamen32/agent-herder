@@ -30,6 +30,7 @@ for (const family of ["v2","v22"] as const) it(`pins ${family} before one fresh 
     input.end(requests.map(x=>JSON.stringify(x)).join("\n")+"\n");await done;
     const response=chunks.join("").trim().split("\n").map(x=>JSON.parse(x));
     expect(response[0].result.capabilities.nativeProtocol).toBe(family);
+    expect(response[0].result.capabilities).toMatchObject({quotaWait:true,quotaFallback:true,quotaOperator:true,quotaContinuationPrefix:"omniroute/"});
     expect(response[0].result.capabilities.nativeStartAdmission).toBe(family === "v2" ? "steer-before-turn-v1" : undefined);
     expect(response[0].result.capabilities.nativeAutomaticContinuation).toBe(family === "v2" ? "synthetic-queue-v1" : undefined);
     expect(response[1].result.id).toBe("ses_test");

@@ -1,0 +1,145 @@
+use super::Provider;
+
+pub(super) fn cold_refusal(provider: Provider, params: &super::Value) -> Result<super::Value, super::RpcError> {
+    let id = super::session_id(params)?;
+    let (_, key, _) = super::send_options(provider, &params["options"])?;
+    Ok(serde_json::json!({"inputId":key,"sessionId":id,"harness":provider.name(),
+        "ok":false,"notSubmitted":true,"admission":"not_submitted",
+        "reason":super::BrowserSubmitError::BeforeSend.refusal_reason()}))
+}
+
+#[test]
+fn cold_miss_preserves_not_submitted_evidence() {
+    let result = cold_refusal(Provider::ChatGpt, &serde_json::json!({"id":"missing","options":{"inputId":"once","message":"hello"}})).unwrap();
+    assert_eq!(result["admission"], "not_submitted");
+    assert_eq!(result["notSubmitted"], true);
+    assert_eq!(result["inputId"], "once");
+}
+
+/// Legacy AHAP callers receive the same message array. The owner explicitly
+/// opts into a separate evidence envelope used only for indexing.
+pub(super) fn message_response(mut messages: super::Value, include_observation: bool) -> Result<super::Value, super::RpcError> {
+    use super::{Value, RpcError, json};
+    let rows = messages.as_array_mut().ok_or(RpcError::Unavailable)?;
+    let mut evidence = Vec::new();
+    for row in rows {
+        if let Some(row) = row.as_object_mut() {
+            let metadata = row.remove("_herder_index");
+            if include_observation
+                && let (Some(id), Some(metadata)) =
+                    (row.get("id").and_then(Value::as_str), metadata)
+            {
+                evidence.push(json!({"id":id,"metadata":metadata}));
+            }
+        }
+    }
+    if include_observation {
+        Ok(json!({"messages":messages,"index_observations":evidence}))
+    } else {
+        Ok(messages)
+    }
+}
+
+pub(super) fn available(provider: Provider, bezbrowser: bool) -> &'static [&'static str] {
+    const METHODS: &[&str] = &[
+        "init",
+        "listSessions",
+        "getSession",
+        "getSessionMessages",
+        "getRecoveryBoundary",
+        "createSession",
+        "sendMessage",
+        "cancelTurn",
+        "getMessageAttachment",
+        "archiveSession",
+        "watchdogObserve",
+        "chatgptBinding",
+        "sessionHandoff",
+        "clickHandoff",
+    ];
+    if bezbrowser && provider == Provider::ChatGpt {
+        METHODS
+    } else if bezbrowser && provider == Provider::Zai {
+        &METHODS[..METHODS.len() - 4]
+    } else {
+        &METHODS[..METHODS.len() - 5]
+    }
+}
+
+#[test]
+fn archive_only_on_verified_transport_and_provider() {
+    for provider in [Provider::ChatGpt, Provider::Zai, Provider::DeepSeek] {
+        for bez in [false, true] {
+            let methods = available(provider, bez);
+            assert_eq!(
+                methods.contains(&"archiveSession"),
+                bez && provider != Provider::DeepSeek
+            );
+            assert!(methods.contains(&"cancelTurn"));
+        }
+    }
+}
+
+#[test]
+fn watchdog_observation_is_only_advertised_on_chatgpt_bezbrowser() {
+    for provider in [Provider::ChatGpt, Provider::Zai, Provider::DeepSeek] {
+        for bez in [false, true] {
+            assert_eq!(available(provider, bez).contains(&"watchdogObserve"), bez && provider == Provider::ChatGpt);
+        }
+    }
+}
+
+#[test]
+fn handoff_methods_are_only_advertised_on_chatgpt_bezbrowser() {
+    for provider in [Provider::ChatGpt, Provider::Zai, Provider::DeepSeek] {
+        for bez in [false, true] {
+            let methods = available(provider, bez);
+            for method in ["sessionHandoff", "clickHandoff"] {
+                assert_eq!(
+                    methods.contains(&method),
+                    bez && provider == Provider::ChatGpt,
+                    "{method} {provider:?} bezbrowser={bez}"
+                );
+            }
+        }
+    }
+}
+pub(in crate::adapters::browser) fn stored_error(error: std::io::Error) -> super::RpcError {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => super::RpcError::Missing,
+        _ => super::RpcError::Unavailable,
+    }
+}
+
+pub(super) fn limit(
+    value: Option<&serde_json::Value>,
+    default: usize,
+    cap: usize,
+) -> Result<usize, super::RpcError> {
+    match value {
+        None => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .filter(|n| *n > 0)
+            .map(|n| n.min(cap as u64) as usize)
+            .ok_or(super::RpcError::Invalid),
+    }
+}
+#[test]
+fn chatgpt_message_byte_limit() {
+    for (size, accepted) in [(12_000, true), (16_001, false)] {
+        let value = serde_json::json!({"message":"x".repeat(size),"inputId":"key"});
+        assert_eq!(super::send_options(super::Provider::ChatGpt, &value).is_ok(), accepted);
+    }
+}
+pub(super) fn read_error(reason: super::RpcError, id: &serde_json::Value) -> serde_json::Value {
+    use super::RpcError;
+    let (message, error, retry) = match reason {
+        RpcError::Identity => ("provider, account or target identity mismatch", "identity_mismatch", None),
+        RpcError::Missing => ("browser session not found", "not_found", None),
+        RpcError::RateLimited(ms) => ("provider rate limit", "rate_limited", ms),
+        _ => unreachable!(),
+    };
+    serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":message,
+        "data":{"error":error,"retry_after_ms":retry}}})
+}

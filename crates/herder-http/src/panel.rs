@@ -1,11 +1,20 @@
+#[cfg(test)]
+mod capacity_integration;
 mod chats;
+mod listing;
+#[cfg(test)]
+mod listing_integration;
+pub use listing::Source;
 mod events;
 mod rag;
+mod workflows;
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
     http::StatusCode,
+    middleware::{self, Next},
+    response::Response,
     routing::{get, post},
 };
 use herder::{application::scoped_stop::mcp_task_server::ScopedTaskServer, mcp::catalog};
@@ -15,6 +24,7 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct Panel {
+    pub sources: Arc<Vec<Source>>,
     pub server: Arc<ScopedTaskServer>,
     pub harness: String,
     pub host: String,
@@ -25,8 +35,12 @@ fn error(status: StatusCode, code: &str) -> Error {
 }
 impl Panel {
     async fn call(&self, name: &str, args: Value) -> Result<Value, Error> {
-        let request = catalog::dispatch(name, args)
-            .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid arguments"))?;
+        let request = if name == "session_list" {
+            listing::snapshot_request()
+        } else {
+            catalog::dispatch(name, args)
+                .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid arguments"))?
+        };
         let result = self
             .server
             .panel_call(request)
@@ -36,33 +50,21 @@ impl Panel {
         if result.is_error == Some(true) {
             let code = value["code"].as_str().unwrap_or("operation_failed");
             let unknown = code == "outcome_unknown" || value["effect"] == "unknown";
-            return Err((
-                StatusCode::CONFLICT,
-                Json(json!({"error":code,"admissionUnknown":unknown})),
-            ));
+            let mut body = json!({"error": code, "admissionUnknown": unknown});
+            if name == "workflow_save"
+                && code == "workflow_compile_failed"
+                && let Some(message) = value["message"].as_str()
+            {
+                body["message"] = json!(message);
+            }
+            return Err((StatusCode::CONFLICT, Json(body)));
         }
         Ok(value)
     }
-    async fn registered(&self, id: &str) -> Result<Value, Error> {
-        let listing = self.call("session_list", json!({})).await?;
-        let rows = listing["sessions"]
-            .as_array()
-            .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid sessions"))?;
-        let mut matches = rows.iter().filter(|r| {
-            r.get("id")
-                .or_else(|| r.pointer("/address/native_session_id"))
-                .and_then(Value::as_str)
-                == Some(id)
-        });
-        let row = matches
-            .next()
-            .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown session"))?;
-        if matches.next().is_some() {
-            return Err(error(StatusCode::CONFLICT, "ambiguous session"));
-        }
-        Ok(row.clone())
-    }
     fn row(&self, row: &Value) -> Result<Value, Error> {
+        Self::source_row(row, &self.harness, &self.host)
+    }
+    fn source_row(row: &Value, harness: &str, host: &str) -> Result<Value, Error> {
         let id = row
             .get("id")
             .or_else(|| row.pointer("/address/native_session_id"))
@@ -73,9 +75,18 @@ impl Panel {
             .or_else(|| row.as_object())
             .cloned()
             .unwrap_or_default();
+        // A registered row the adapter no longer sees carries nulls (model,
+        // cwd, title); the panel reads absent fields, never null strings.
+        native.retain(|_, value| !value.is_null());
         native.insert("id".into(), json!(id));
-        native.insert("harness".into(), json!(self.harness));
-        native.insert("hostId".into(), json!(self.host));
+        native.insert("harness".into(), json!(harness));
+        native.insert("hostId".into(), json!(host));
+        if let Some(parent) = parent_key(row, harness) {
+            let meta = native.entry("meta").or_insert_with(|| json!({}));
+            if let Some(fields) = meta.as_object_mut() {
+                fields.insert("parentSessionKey".into(), json!(parent));
+            }
+        }
         if let Some(held) = row.pointer("/human_stop/held").and_then(Value::as_bool) {
             let meta = native.entry("meta").or_insert_with(|| json!({}));
             if let Some(fields) = meta.as_object_mut() {
@@ -86,13 +97,114 @@ impl Panel {
         native.entry("status").or_insert(json!("unknown"));
         Ok(Value::Object(native))
     }
-    fn target(&self, harness: &str, host: Option<&str>) -> Result<(), Error> {
-        if harness != self.harness || host.is_some_and(|h| h != self.host) {
-            return Err(error(StatusCode::NOT_FOUND, "unknown target"));
+    async fn target(
+        &self,
+        harness: &str,
+        host: Option<&str>,
+        id: &str,
+    ) -> Result<(Self, Value), Error> {
+        // The shared registry checks grants and ambiguity across all bindings,
+        // independently of adapter health and paginated native observations.
+        let mut args = json!({"harness":harness,"native_session_id":id});
+        if let Some(host) = host {
+            args["node_ref"] = json!(host);
         }
-        Ok(())
+        let mapping = self.call("session_resolve", args).await.map_err(|e| {
+            if e.1.0["error"] == "native_session_not_registered" {
+                error(StatusCode::NOT_FOUND, "unknown session")
+            } else {
+                e
+            }
+        })?;
+        let owner = &mapping["owner"];
+        let source = self
+            .sources
+            .iter()
+            .find(|s| {
+                matches_owner(
+                    owner,
+                    (&s.instance, &s.host, &s.harness),
+                    (host, harness, id),
+                )
+            })
+            .ok_or_else(|| error(StatusCode::CONFLICT, "unverified owner"))?;
+        let panel = Self {
+            server: source.server.clone(),
+            host: source.host.clone(),
+            harness: source.harness.clone(),
+            sources: self.sources.clone(),
+        };
+        Ok((panel, mapping))
     }
 }
+
+fn matches_owner(
+    owner: &Value,
+    source: (&str, &str, &str),
+    target: (Option<&str>, &str, &str),
+) -> bool {
+    let (instance, node, kind) = source;
+    let (host, harness, id) = target;
+    kind == harness
+        && host.is_none_or(|h| h == node)
+        && owner["instance_ref"] == instance
+        && owner["node_ref"] == node
+        && owner["native_session_id"] == id
+        && owner["harness"] == harness
+}
+
+/// The panel key of the session that created or spawned this one: the
+/// recorded parent, else the native parent thread of the same harness.
+fn parent_key(row: &Value, harness: &str) -> Option<String> {
+    let recorded = &row["parentSession"];
+    if let (Some(h), Some(id)) = (recorded["harness"].as_str(), recorded["nativeSessionId"].as_str()) {
+        return Some(format!("{h}:{id}"));
+    }
+    row.pointer("/native/parentThreadId")
+        .or_else(|| row.get("parent"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("{harness}:{id}"))
+}
+
+#[test]
+fn parent_key_prefers_the_recorded_parent_then_the_native_thread() {
+    let cases = [
+        (json!({"parentSession":{"hostId":"claude-web","harness":"claude","nativeSessionId":"session_1"},"parent":"t"}), Some("claude:session_1")),
+        (json!({"native":{"parentThreadId":"t1"}}), Some("codex:t1")),
+        (json!({"parent":"t2"}), Some("codex:t2")),
+        (json!({"parent":""}), None),
+        (json!({}), None),
+    ];
+    for (row, expected) in cases {
+        assert_eq!(parent_key(&row, "codex").as_deref(), expected, "{row}");
+    }
+}
+
+#[test]
+fn source_row_drops_nulls_of_a_registered_only_row() {
+    let row = json!({"id":"chatgpt::c1","native":null,"model":null,"cwd":null,"title":null,"status":"unknown"});
+    let session = Panel::source_row(&row, "chatgpt", "h1").unwrap();
+    assert_eq!(session["title"], "chatgpt::c1");
+    assert_eq!(session["status"], "unknown");
+    assert_eq!(session["hostId"], "h1");
+    for key in ["model", "cwd", "native"] {
+        assert!(session.get(key).is_none(), "{key} should be absent: {session}");
+    }
+}
+
+#[test]
+fn owner_requires_exact_registration() {
+    let owner = json!({"instance_ref":"a","node_ref":"n","harness":"h","native_session_id":"x"});
+    assert!(matches_owner(&owner, ("a", "n", "h"), (None, "h", "x")));
+    assert!(!matches_owner(&owner, ("b", "n", "h"), (None, "h", "x")));
+    assert!(!matches_owner(
+        &owner,
+        ("a", "n", "h"),
+        (Some("other"), "h", "x")
+    ));
+}
+
 #[derive(Deserialize)]
 struct Filter {
     status: Option<String>,
@@ -103,14 +215,13 @@ async fn list(
     State(panel): State<Panel>,
     Query(filter): Query<Filter>,
 ) -> Result<Json<Value>, Error> {
-    let value = panel.call("session_list", json!({})).await?;
+    let value = panel.listing().await;
     let mut rows = Vec::new();
-    for item in value["sessions"]
-        .as_array()
-        .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid sessions"))?
-    {
-        let row = panel.row(item)?;
-        if filter.harness.as_ref().is_none_or(|h| h == &panel.harness)
+    for row in value.rows {
+        if filter
+            .harness
+            .as_ref()
+            .is_none_or(|h| row["harness"] == h.as_str())
             && filter
                 .status
                 .as_ref()
@@ -122,7 +233,8 @@ async fn list(
     let total = rows.len();
     rows.truncate(filter.limit.unwrap_or(total));
     Ok(Json(
-        json!({"sessions":rows,"total":total,"complete":value["complete"]}),
+        json!({"sessions":rows,"total":total,"complete":value.degraded.is_empty(),
+            "partial":!value.degraded.is_empty(),"degraded":value.degraded}),
     ))
 }
 
@@ -162,6 +274,7 @@ async fn models(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Detail {
+    #[serde(alias = "runtimeHostId")]
     host_id: Option<String>,
     limit: Option<usize>,
     cursor: Option<String>,
@@ -172,15 +285,24 @@ async fn details(
     Path((harness, id)): Path<(String, String)>,
     Query(query): Query<Detail>,
 ) -> Result<Json<Value>, Error> {
-    panel.target(&harness, query.host_id.as_deref())?;
     if query.cursor.is_some() || query.before_message_id.is_some() {
         return Err(error(
             StatusCode::NOT_IMPLEMENTED,
             "older history unavailable",
         ));
     }
-    let context = panel.registered(&id).await?;
-    let session = panel.row(&context)?;
+    let (panel, context) = panel
+        .target(&harness, query.host_id.as_deref(), &id)
+        .await?;
+    let page = panel.call("session_list", json!({})).await?;
+    let row = page["sessions"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|r| r["session_ref"] == context["session_ref"])
+        })
+        .ok_or_else(|| error(StatusCode::CONFLICT, "unverified session"))?;
+    let session = panel.row(row)?;
     let result = panel
         .call(
             "session_messages",
@@ -212,13 +334,28 @@ struct Message {
     host_id: Option<String>,
     human_requested: bool,
 }
+fn missing_message_host(sources: usize, host: Option<&str>) -> bool {
+    sources > 1 && host.is_none_or(|value| value.trim().is_empty())
+}
+
+#[test]
+fn multi_source_messages_need_an_explicit_destination() {
+    for (count, host, missing) in [
+        (1, None, false),
+        (2, None, true),
+        (2, Some(" "), true),
+        (2, Some("secondary"), false),
+    ] {
+        assert_eq!(missing_message_host(count, host), missing);
+    }
+}
+
 async fn message(
     State(panel): State<Panel>,
     Path((harness, id)): Path<(String, String)>,
     axum::Extension(events): axum::Extension<events::Journal>,
     Json(input): Json<Message>,
 ) -> Result<Json<Value>, Error> {
-    panel.target(&harness, input.host_id.as_deref())?;
     if !input.human_requested || input.input_id.trim().is_empty() {
         return Err(error(StatusCode::BAD_REQUEST, "explicit input required"));
     }
@@ -227,7 +364,12 @@ async fn message(
         "queue" => "queue",
         _ => return Err(error(StatusCode::BAD_REQUEST, "unknown delivery mode")),
     };
-    let target = panel.registered(&id).await?;
+    if missing_message_host(panel.sources.len(), input.host_id.as_deref()) {
+        return Err(error(StatusCode::BAD_REQUEST, "explicit host required"));
+    }
+    let (panel, target) = panel
+        .target(&harness, input.host_id.as_deref(), &id)
+        .await?;
     let args = json!({
         "session_ref": target["session_ref"],
         "message": input.message,
@@ -254,8 +396,9 @@ async fn message_status(
     Path((harness, id)): Path<(String, String)>,
     Query(query): Query<ReceiptQuery>,
 ) -> Result<Json<Value>, Error> {
-    panel.target(&harness, query.host_id.as_deref())?;
-    let target = panel.registered(&id).await?;
+    let (panel, target) = panel
+        .target(&harness, query.host_id.as_deref(), &id)
+        .await?;
     let args = json!({
         "session_ref": target["session_ref"],
         "request_key": query.input_id
@@ -270,26 +413,134 @@ async fn message_status(
     }
     Ok(Json(result))
 }
-pub fn routes(panel: Panel) -> Router {
-    Router::new()
-        .route(
-            "/api/rag/settings",
-            get(|| async { Json(herder::rag::settings_view()) }),
-        )
-        .route("/api/rag/search", post(rag::search))
-        .route("/api/rag/search/stream", post(rag::subscribe))
-        .route("/api/fleet/chats", get(chats::list))
-        .route("/api/sessions/rescan", post(chats::rescan))
+fn workflow_owner_response(result: Result<(), crate::oauth::Denied>) -> Option<Response> {
+    result.err().map(crate::oauth::oauth_error)
+}
+
+async fn workflow_owner(
+    State(oauth): State<Arc<crate::oauth::OAuthService>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Some(response) = workflow_owner_response(oauth.check_owner(request.headers()).await) {
+        return response;
+    }
+    next.run(request).await
+}
+
+pub fn routes(
+    panel: Panel,
+    workflow_sso: Option<Arc<crate::oauth::OAuthService>>,
+    guard_sessions: bool,
+) -> Router {
+    let sessions = Router::new()
         .route("/api/events", get(events::list))
         .route("/api/events/stream", get(events::subscribe))
-        .route("/api/models", get(models))
+        .route("/api/fleet/chats", get(chats::list))
+        .route("/api/sessions/rescan", post(chats::rescan))
         .route("/api/sessions", get(list))
         .route("/api/sessions/{harness}/{id}/details", get(details))
         .route("/api/sessions/{harness}/{id}/message", post(message))
         .route(
             "/api/sessions/{harness}/{id}/message-status",
             get(message_status),
+        );
+    let sessions = if guard_sessions {
+        sessions.route_layer(middleware::from_fn_with_state(
+            workflow_sso.clone().expect("OAuth owner service"),
+            workflow_owner,
+        ))
+    } else {
+        sessions
+    };
+    let readiness = Router::new().route(
+        "/api/rag/qdrant-ready",
+        get(|| async {
+            if herder::rag::qdrant_ready().await {
+                (StatusCode::OK, Json(json!({"ready":true})))
+            } else {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"ready":false})),
+                )
+            }
+        }),
+    );
+    let readiness = if let Some(oauth) = workflow_sso.clone() {
+        readiness.route_layer(middleware::from_fn_with_state(oauth, workflow_owner))
+    } else {
+        readiness
+    };
+    let workflows = workflows::routes();
+    let workflows = if let Some(oauth) = workflow_sso {
+        workflows.route_layer(middleware::from_fn_with_state(oauth, workflow_owner))
+    } else {
+        workflows
+    };
+    Router::new()
+        .merge(readiness)
+        .route(
+            "/api/rag/settings",
+            get(|| async { Json(herder::rag::settings_view()) }),
         )
+        .route("/api/rag/search", post(rag::search))
+        .route("/api/rag/search/stream", post(rag::subscribe))
+        .merge(sessions)
+        .route("/api/models", get(models))
+        .merge(workflows)
         .layer(axum::Extension(events::Journal::new()))
         .with_state(panel)
+}
+
+#[cfg(test)]
+mod workflow_access_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn workflow_owner_decision_preserves_required_and_unavailable_codes() {
+        assert!(workflow_owner_response(Ok(())).is_none());
+        for (code, expected) in [
+            ("owner_sso_required", StatusCode::UNAUTHORIZED),
+            ("owner_sso_unavailable", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let response = workflow_owner_response(Err(crate::oauth::Denied::from(code))).unwrap();
+            assert_eq!(response.status(), expected, "{code}");
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({"error": code})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_owner_gate_rejects_anonymous_reads_and_mutations() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = Arc::new(crate::oauth::OAuthService::new(
+            directory.path().join("oauth.json"),
+            "https://agent.example".into(),
+            "https://agent.example/mcp".into(),
+        ));
+        let app = Router::new()
+            .route(
+                "/api/workflows",
+                get(|| async { StatusCode::OK }).post(|| async { StatusCode::CREATED }),
+            )
+            .route_layer(middleware::from_fn_with_state(service, workflow_owner));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/workflows", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(
+            client.get(&url).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client.post(&url).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        server.abort();
+    }
 }

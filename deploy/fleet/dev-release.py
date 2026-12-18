@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import time
@@ -23,11 +24,6 @@ RUST_CHECK = ROOT / "deploy/fleet/check-rust-http.py"
 RUST_ROLLOUT = ROOT / "deploy/fleet/rollout-rust-http.py"
 DEFAULT_CATALOG = Path(os.environ.get("AGENT_HERDER_DEV_FLEET_DIR", str(Path.home() / "agents-projects/.fleet-candidate"))).expanduser()
 DEFAULT_STATE = Path(os.environ.get("AGENT_HERDER_DEV_RELEASE_STATE", str(Path.home() / ".local/state/agent-herder/dev-releases"))).expanduser()
-DEFAULT_OWNER_PROFILES = [
-    Path.home() / "herder-artifacts/installed-v1/herder-owner-home/authority/profile-process-leases-native-3b1169868914-d16539f44e0e9f35af4f.json",
-    Path.home() / "herder-artifacts/ci-runs/resume-browser-20261110-01a1c551/zcode-install13/herder-owner-home/authority/profile-process-leases-dbfdf4cdac41-eecbbdaaca3f87bf34c8.json",
-    Path.home() / "herder-artifacts/ci-runs/resume-browser-20261110-01a1c551/browser-profile-stage/herder-owner-home/authority/profile-browser-diagnostic-a7fbc548-chatgpt.json",
-]
 
 
 def full_sha(repo: Path, value: str | None) -> str:
@@ -65,18 +61,32 @@ def run_command(command: list[str], label: str, state_dir: Path, apply: bool) ->
     if not apply:
         print(json.dumps({"state": "planned", "label": label, "command": command}, ensure_ascii=False))
         return 0
-    result = subprocess.run(command, check=False, capture_output=True, text=True)
+    # A rollout may wait for an answer while the HTTP service is down.
+    rollout = label in ("promote", "rollback")
+    result = subprocess.run(command, check=False, stdout=subprocess.PIPE,
+                            stderr=None if rollout else subprocess.PIPE, text=True)
     log.write_text((result.stdout or "") + ("\n" + result.stderr if result.stderr else ""))
-    lines = [line.strip() for line in (result.stdout + "\n" + result.stderr).splitlines() if line.strip()]
-    print(json.dumps({"state": "green" if result.returncode == 0 else "failed", "label": label, "returncode": result.returncode, "log": str(log), "tail": lines[-4:]}, ensure_ascii=False))
+    lines = [line.strip() for line in (result.stdout + "\n" + (result.stderr or "")).splitlines() if line.strip()]
+    states = {3: "input_required", 4: "cancelled"} if rollout else {}
+    state = "green" if result.returncode == 0 else states.get(result.returncode, "failed")
+    print(json.dumps({"state": state, "label": label, "returncode": result.returncode, "log": str(log), "tail": lines[-4:]}, ensure_ascii=False))
     return result.returncode
 
 
 def build_command(args: argparse.Namespace, sha: str) -> list[str]:
     if not args.rust_binary:
         raise RuntimeError("--rust-binary is required for rust-http build")
-    return [sys.executable, str(RUST_BUILD), "--binary", str(args.rust_binary),
-            "--catalog", str(args.catalog), "--source-sha", sha, "--port", str(args.port)]
+    command = [sys.executable, str(RUST_BUILD), "--binary", str(args.rust_binary),
+               "--catalog", str(args.catalog), "--source-sha", sha, "--port", str(args.port)]
+    process_inputs = (getattr(args, "process_worker", None), getattr(args, "process_config", None),
+                      getattr(args, "process_source_sha", None))
+    if any(value is not None for value in process_inputs):
+        for flag, value in zip(("--process-worker", "--process-config", "--process-source-sha"), process_inputs):
+            if value is not None:
+                command.extend((flag, str(value)))
+        for profile in args.owner_profiles:
+            command.extend(("--trusted-owner-profile", str(profile)))
+    return command
 
 
 def green_command(args: argparse.Namespace, sha: str) -> list[str]:
@@ -86,13 +96,13 @@ def green_command(args: argparse.Namespace, sha: str) -> list[str]:
 def promote_command(args: argparse.Namespace, sha: str, previous: str) -> list[str]:
     public_origin_args = ["--public-origin", args.public_origin] if args.public_origin else []
     auth_config_args = ["--auth-config", str(args.auth_config)] if args.auth_config else []
-    command = [sys.executable, str(RUST_ROLLOUT), "--resource-bridge", args.resource_bridge,
-            "--resource", args.resource,
+    web_root_args = ["--web-root", str(args.web_root)] if getattr(args, "web_root", None) else []
+    command = [sys.executable, str(RUST_ROLLOUT), "--resource", args.resource,
             "--fleet-dir", str(args.catalog), "--unit", args.unit, "--sha", sha,
             "--previous-sha", previous, "--port", str(args.port),
-            *public_origin_args, *auth_config_args,
+            *public_origin_args, *auth_config_args, *web_root_args,
             "--restart-cmd", args.restart_cmd,
-            *sum((["--trusted-owner-profile", str(profile)] for profile in (args.owner_profiles or DEFAULT_OWNER_PROFILES)), []),
+            *sum((["--trusted-owner-profile", str(profile)] for profile in args.owner_profiles), []),
             "--apply"]
     return command
 
@@ -159,16 +169,16 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--catalog", type=Path, default=DEFAULT_CATALOG)
     root.add_argument("--runtime", choices=("rust-http",), default="rust-http")
     root.add_argument("--rust-binary", type=Path)
+    root.add_argument("--process-worker", type=Path)
+    root.add_argument("--process-config", type=Path)
+    root.add_argument("--process-source-sha")
     root.add_argument("--state-dir", type=Path, default=DEFAULT_STATE)
     root.add_argument("--unit", default="agent-herder.service")
     root.add_argument("--port", type=int, default=18787)
     root.add_argument("--public-origin")
     root.add_argument("--auth-config", type=Path)
+    root.add_argument("--web-root", type=Path)
     root.add_argument("--restart-cmd", default="systemctl --user restart agent-herder.service")
-    root.add_argument("--resource-bridge", default=os.environ.get(
-        "AGENT_HERDER_RESOURCE_BRIDGE",
-        str(ROOT / "crates/herder/target/release/herder_resource_bridge"),
-    ))
     root.add_argument("--resource", default="agent-herder.service")
     root.add_argument("--codex-bin", default="")
     root.add_argument("--opencode-bin", default="")
@@ -177,6 +187,10 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--trusted-owner-profile", dest="owner_profiles", action="append", default=[])
     sub = root.add_subparsers(dest="action", required=True)
     sub.add_parser("status")
+    smoke = sub.add_parser("public-mcp-smoke", help="Read-only HTTPS smoke; never uses live credentials")
+    smoke.add_argument("--sha", required=True, help="Installed source SHA")
+    smoke.add_argument("--run-id", required=True, help="Unique label for the smoke receipt and request IDs")
+    smoke.add_argument("--public-ip", required=True, help="Current public DNS answer for agent.bezrabotnyi.com")
     build = sub.add_parser("build"); build.add_argument("--sha"); build.add_argument("--skip-build", action="store_true")
     green = sub.add_parser("green"); green.add_argument("--sha", required=True); green.add_argument("--apply", action="store_true", default=argparse.SUPPRESS)
     promote = sub.add_parser("promote"); promote.add_argument("--sha", required=True); promote.add_argument("--apply", action="store_true", default=argparse.SUPPRESS)
@@ -189,6 +203,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     args.catalog = args.catalog.expanduser().resolve(); args.state_dir = args.state_dir.expanduser().resolve()
     if args.action == "status": return status(args)
+    if args.action == "public-mcp-smoke":
+        return runpy.run_path(str(Path(__file__).with_name("public-mcp-smoke.py")))["main"](args)
     if args.action == "build": return run_command(build_command(args, full_sha(ROOT, args.sha)), "build", args.state_dir, True)
     if args.action == "green":
         if not candidate_path(args.catalog, args.sha).is_dir(): raise SystemExit(f"green candidate missing: {candidate_path(args.catalog, args.sha)}")

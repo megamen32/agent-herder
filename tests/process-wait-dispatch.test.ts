@@ -1,8 +1,7 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createCadenceRuntime } from "../src/cadence-runtime.js";
 import { SessionSupervisor } from "../src/session-supervisor.js";
 import type { HarnessAdapter } from "../src/types/index.js";
 
@@ -22,67 +21,10 @@ async function fixture() {
   const adapters = new Map([["codex", adapter]]);
   const held = { value: false };
   const processWaits = { blocks: vi.fn(async () => held.value) };
-  const cadenceSupervisor = {
-    isAutomationHeld: vi.fn(async () => false),
-    sendMessage: vi.fn(async () => ({ ok: true, admitted: true })),
-  };
-  const path = join(root, "cadence.json");
-  const runtime = createCadenceRuntime(adapters, cadenceSupervisor, path, processWaits);
-  return { root, session, adapter, adapters, held, processWaits, cadenceSupervisor, path, runtime };
+  return { root, session, adapter, adapters, held, processWaits };
 }
 
-describe("process wait fences at cadence and native admission", () => {
-  it("keeps a waiting cadence scheduled and advances it once after the canonical gate clears", async () => {
-    const f = await fixture();
-    const row = await f.runtime.schedule({ sessionId: "session", requestId: "cadence" });
-    await writeFile(f.path, JSON.stringify([{ ...row, nextAt: new Date(0).toISOString() }]));
-    f.held.value = true;
-    await f.runtime.sweep();
-    expect(f.cadenceSupervisor.sendMessage).not.toHaveBeenCalled();
-    expect((await f.runtime.list())[0]).toMatchObject({ state: "scheduled", sequence: 0 });
-    f.held.value = false;
-    await f.runtime.sweep();
-    expect(f.cadenceSupervisor.sendMessage).toHaveBeenCalledTimes(1);
-    expect((await f.runtime.list())[0]).toMatchObject({ state: "scheduled", sequence: 1 });
-  });
-
-  it("honors HumanStop as a permanent pause even while a process wait is active", async () => {
-    const f = await fixture();
-    const row = await f.runtime.schedule({ sessionId: "session", requestId: "cadence" });
-    f.held.value = true;
-    f.cadenceSupervisor.isAutomationHeld.mockResolvedValue(true);
-    await f.runtime.sweep();
-    f.held.value = false;
-    f.cadenceSupervisor.isAutomationHeld.mockResolvedValue(false);
-    await writeFile(f.path, JSON.stringify((await f.runtime.list()).map(item => ({ ...item, nextAt: new Date(0).toISOString() }))));
-    await f.runtime.sweep();
-    expect((await f.runtime.list())[0]).toMatchObject({ id: row.id, state: "paused", reason: "HumanStop" });
-    expect(f.cadenceSupervisor.sendMessage).not.toHaveBeenCalled();
-  });
-
-  it("defers a wait armed after cadence preflight without losing the scheduled occurrence", async () => {
-    const f = await fixture();
-    const row = await f.runtime.schedule({ sessionId: "session", requestId: "cadence" });
-    await writeFile(f.path, JSON.stringify([{ ...row, nextAt: new Date(0).toISOString() }]));
-    f.processWaits.blocks.mockReset();
-    f.processWaits.blocks.mockResolvedValueOnce(false).mockResolvedValueOnce(false)
-      .mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
-    await f.runtime.sweep();
-    expect(f.cadenceSupervisor.sendMessage).not.toHaveBeenCalled();
-    expect((await f.runtime.list())[0]).toMatchObject({ state: "scheduled", result: { status: "deferred", notSubmitted: true } });
-  });
-
-  it("defers a final supervisor process fence without treating it as lost native ACK", async () => {
-    const f = await fixture();
-    const row = await f.runtime.schedule({ sessionId: "session", requestId: "cadence" });
-    await writeFile(f.path, JSON.stringify([{ ...row, nextAt: new Date(0).toISOString() }]));
-    f.cadenceSupervisor.sendMessage.mockResolvedValue({
-      ok: false, notSubmitted: true, nonRetryable: true, error: "process_wait_active",
-    } as never);
-    await f.runtime.sweep();
-    expect((await f.runtime.list())[0]).toMatchObject({ state: "scheduled", result: { status: "deferred" } });
-  });
-
+describe("process wait fences at native admission", () => {
   it("blocks native automatic sends while allowing an explicit human message", async () => {
     const f = await fixture();
     const humanStops = { isHeld: vi.fn(async () => false), observe: vi.fn(async () => false) };

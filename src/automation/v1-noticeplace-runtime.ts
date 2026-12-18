@@ -33,12 +33,44 @@ type Config = {
 function object(value:unknown):Record<string,unknown>{return value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:{};}
 function canonical(value:unknown):unknown{return Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.entries(value as Record<string,unknown>).sort(([a],[b])=>a.localeCompare(b)).map(([key,item])=>[key,canonical(item)])):value;}
 
+export function classifyNoticePlaceExecution(snapshot:{sessionRef:string;nativeSessionId:string;revision:string;status:string;messages:unknown[];complete:boolean},receipt:string,created=false){
+  const unknown={execution_state:'unknown' as const,execution_evidence:{revision:snapshot.revision,source:'rust-session-messages'}};
+  if(!receipt||!snapshot.complete)return unknown;
+  const rows=snapshot.messages.map(object),users=rows.filter(row=>row.id===receipt);
+  if(users.length!==1||users[0]!.role!=='user')return unknown;
+  const linked=rows.filter(row=>row.role==='assistant'&&row.parent_id===receipt);
+  // Created-session correlation: opencode 2.5.1 emits no assistant parentID and splits
+  // one turn into tool-call steps plus the terminal record, so the single prompt links
+  // to the LAST record when it is the only one carrying an outcome; else unknown.
+  const linkedProven=linked.length===1;
+  let assistant:Record<string,unknown>|undefined=linkedProven?linked[0]:undefined;
+  if(!linkedProven&&created===true
+    &&rows.every(row=>typeof row.id==='string'&&row.id)
+    &&rows.every(row=>row.role==='user'||row.role==='assistant')){
+    const assistants=rows.filter(row=>row.role==='assistant');
+    const terminal=assistants.filter(row=>row.phase==='stop'||row.terminal_failure!==undefined);
+    if(rows.filter(row=>row.role==='user').length===1&&terminal.length===1&&terminal[0]===assistants[assistants.length-1])assistant=terminal[0]!;
+  }
+  if(!assistant)return unknown;
+  if(typeof assistant.id!=='string'||!assistant.id||rows.filter(row=>row.id===assistant.id).length!==1)return unknown;
+  const execution_evidence={user_message_id:receipt,assistant_message_id:assistant.id,revision:snapshot.revision,source:'rust-session-messages'};
+  const completed=typeof assistant.created==='number'&&typeof assistant.completed==='number'&&assistant.completed>=assistant.created&&assistant.partial===false;
+  if(completed&&assistant.terminal_failure!==undefined){
+    const failure=object(assistant.terminal_failure);
+    if(typeof failure.cause!=='string'||!(failure.httpStatus===null||typeof failure.httpStatus==='number'))return unknown;
+    return {execution_state:'failed' as const,error:{cause:failure.cause,httpStatus:failure.httpStatus},execution_evidence};
+  }
+  if(completed&&assistant.phase==='stop'&&typeof assistant.text==='string')return {execution_state:'succeeded' as const,result:{text:assistant.text.slice(0,32768)},execution_evidence};
+  if(linkedProven&&typeof assistant.created==='number'&&assistant.completed==null&&assistant.phase!=='stop'&&assistant.terminal_failure===undefined&&snapshot.status==='running')return {execution_state:'running' as const,execution_evidence};
+  return unknown;
+}
+
 /** Map only the installed Rust row, messages and HumanStop receipt into autopilot's snapshot. */
 export function noticePlaceSnapshot(rowValue:unknown,messagesValue:unknown){
   const row=object(rowValue),native=object(row.native),address=object(row.address),hold=object(row.human_stop);
   const page=object(object(messagesValue).page),messages=page.messages;
   if(typeof row.session_ref!=='string'||typeof address.native_session_id!=='string'||typeof native.cwd!=='string'
-    ||typeof native.status!=='string'||typeof native.model!=='string'||typeof hold.held!=='boolean'||!Array.isArray(messages))
+    ||typeof native.status!=='string'||typeof hold.held!=='boolean'||!Array.isArray(messages))
     throw new Error('rust_authoritative_snapshot_contract_unavailable');
   const rows=messages as Array<Record<string,unknown>>;
   let terminal:Record<string,unknown>|undefined;
@@ -48,7 +80,7 @@ export function noticePlaceSnapshot(rowValue:unknown,messagesValue:unknown){
   const turnId=typeof terminal?.turnId==='string'?terminal.turnId:
     native.status==='idle'&&terminal?.phase==='stop'&&typeof terminal.id==='string'?terminal.id:'';
   const revision=createHash('sha256').update(JSON.stringify(canonical({row,messages:rows}))).digest('hex');
-  return {sessionRef:row.session_ref,nativeSessionId:address.native_session_id,cwd:native.cwd,status:native.status,humanStopHeld:hold.held,turnId,revision,model:native.model,messages:rows};
+  return {sessionRef:row.session_ref,nativeSessionId:address.native_session_id,cwd:native.cwd,status:native.status,humanStopHeld:hold.held,turnId,revision,model:native.model,messages:rows,complete:page.complete===true&&page.next_cursor===null};
 }
 
 export type NoticePlaceCompletionEvent={kind:string;sessionId?:string;data?:Record<string,unknown>};
@@ -97,19 +129,36 @@ export function createNoticePlaceCompletionRegistrar(source:NoticePlaceCompletio
   };
 }
 
+const SESSION_REGISTRY_PAGE_LIMIT=16;
+/** Pure page decision: accept the rows and name the next cursor, or refuse when a complete listing cannot be proven. */
+export function noticePlaceSessionPage(payload:unknown,followed:ReadonlyArray<string>){
+  const page=object(payload),rows=page.sessions,next=page.next_cursor;
+  if(!Array.isArray(rows))throw new Error('rust_session_registry_unknown');
+  if(next==null)return {rows,cursor:undefined};
+  // A cursor on the last allowed page leaves the listing incomplete.
+  if(followed.length>=SESSION_REGISTRY_PAGE_LIMIT-1||typeof next!=='string'||!next.trim()||followed.includes(next))throw new Error('rust_session_registry_unknown');
+  return {rows,cursor:next};
+}
+
 export function createNoticePlaceRustAutopilotPort(port:{call(tool:string,args:Record<string,unknown>,operationKey?:string):Promise<unknown>},instanceRef:string,deliveryMode:'start'|'queue'){
   if(deliveryMode!=='start'&&deliveryMode!=='queue')throw new Error('noticeplace_delivery_mode_required');
   const value=(value:unknown):Record<string,unknown>=>object(value);
   const listSessions=async()=>{
-    const payload=value(await port.call('session_list',{instance_ref:instanceRef}));
-    if(!Array.isArray(payload.sessions))throw new Error('rust_session_registry_unknown');
-    return payload.sessions as Array<{session_ref:string;address:{native_session_id:string};native:{harness:string;cwd:string}|null;human_stop?:{held?:unknown}}>;
+    const rows:unknown[]=[],followed:string[]=[];
+    let cursor:string|undefined;
+    for(;;){
+      const page=noticePlaceSessionPage(await port.call('session_list',{instance_ref:instanceRef,...(cursor?{cursor}:{})}),followed);
+      rows.push(...page.rows);
+      if(!page.cursor)return rows as Array<{session_ref:string;address:{native_session_id:string};native:{harness:string;cwd:string}|null;human_stop?:{held?:unknown}}>;
+      cursor=page.cursor;followed.push(cursor);
+    }
   };
-  const snapshot=async(sessionRef:string)=>{
-    const [rows,messageValue]=await Promise.all([listSessions(),port.call('session_messages',{session_ref:sessionRef})]);
+  const snapshot=async(sessionRef:string,readOnly=false)=>{
+    const [rows,messageValue]=await Promise.all([listSessions(),port.call('session_messages',{session_ref:sessionRef,...(readOnly?{cursor:'message-read-only-v1'}:{})})]);
     const matches=rows.filter(row=>row.session_ref===sessionRef);
     if(matches.length!==1||matches[0]!.native?.harness!=='opencode')throw new Error('exact_rust_session_unavailable');
     const messages=value(messageValue);
+    if(readOnly&&messages.session_ref!==sessionRef)throw new Error('exact_rust_messages_unavailable');
     return noticePlaceSnapshot(matches[0],messages);
   };
   return {listSessions,snapshot,async deliver(input:{sessionRef:string;nativeSessionId:string;message:string;requestKey:string;model:string;expectedRevision:string;turnId:string}){
@@ -168,7 +217,7 @@ export async function createNoticePlaceRuntime(config:Config) {
   if(typeof profile.endpoint!=='string'||typeof auth!=='string'||!auth||typeof process.env[config.noticeplaceBearerEnv]!=='string')throw new Error('noticeplace_protected_profile_incomplete');
   const token=auth.replace(/^Bearer\s+/iu,'');
   if(!token||/\r|\n/u.test(token))throw new Error('noticeplace_protected_profile_incomplete');
-  const mcp=new NoticePlaceMcpPort(async()=>token);
+  const mcp=new NoticePlaceMcpPort(async()=>token,undefined,undefined,profile.endpoint);
   const port={call:(tool:'session_list'|'session_create'|'deliver_message'|'compat_task'|'session_stop'|'session_messages',args:Record<string,unknown>,_operationKey?:string)=>mcp.call(tool,args)};
   const stateDir=resolve(config.stateDirectory);
   const instance={instanceRef:config.instance.instanceRef,harness:'opencode' as const,model:NOTICEPLACE_V1_MODEL as typeof NOTICEPLACE_V1_MODEL,cwd:resolve(config.cwd),deliveryMode:config.instance.deliveryMode};
@@ -236,5 +285,6 @@ export async function createNoticePlaceRuntime(config:Config) {
       return {enabled:loaded.state.policy.enabled,harnesses:loaded.state.policy.harnesses};
     },
   });
-  return {uiRead,nativeSessionRead,policyStore,attempts,runner,ownerState:createExistingNoticePlaceOwnerStateProvider(),autopilot,sessionRead,identity:createNoticePlaceSessionIdentity(listSessions,instance.cwd),resume:{...port,deliveryMode:instance.deliveryMode}};
+  const executionRead={async read(input:{sessionRef:string;nativeSessionId:string;nativeInputMessageId:string;created:boolean}){const snapshot=await rust.snapshot(input.sessionRef,true);if(snapshot.nativeSessionId!==input.nativeSessionId||snapshot.cwd!==instance.cwd)throw new Error('exact_rust_session_unavailable');return classifyNoticePlaceExecution(snapshot,input.nativeInputMessageId,input.created);}};
+  return {uiRead,nativeSessionRead,executionRead,policyStore,attempts,runner,ownerState:createExistingNoticePlaceOwnerStateProvider(),autopilot,sessionRead,identity:createNoticePlaceSessionIdentity(listSessions,instance.cwd),resume:{...port,deliveryMode:instance.deliveryMode}};
 }

@@ -20,6 +20,15 @@ impl Drop for Server {
 
 #[tokio::test]
 async fn mounted_chats_returns_query_projection() {
+    panel(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_preserves_panel_mcp_and_preflight() {
+    panel(true).await;
+}
+
+async fn panel(production: bool) {
     let root = tempfile::Builder::new()
         .prefix("herder-http-")
         .tempdir_in(std::env::var_os("HOME").unwrap())
@@ -70,33 +79,148 @@ async fn mounted_chats_returns_query_projection() {
     let cfg = json!({"database": db,"gate": gate,"generation":"generation","owner":{"kind":"chatgpt","principal":"test-owner","node":"http-node","instance":"fixture","code_home":root.path(),"cwd":root.path(),"executable":fs::canonicalize("/usr/bin/python3").unwrap(),"ahap_script":root.path().join("adapter.py"),"ahap_env":{"AHAP_BROWSER_PAGE_ID":"fixture"}}});
     fs::write(&profile, cfg.to_string()).unwrap();
     fs::set_permissions(&profile, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_herder-http"));
+    cmd.env_clear().env("PATH", "/usr/bin:/bin");
+    let state = root.path().join("autopilot");
+    let native = if production {
+        use axum::{Json, Router, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app=Router::new().route("/openapi.json",get(||async{Json(json!({"openapi":"3.1.0","paths":{"/api/session":{"get":{},"post":{}},"/api/event":{"get":{}}}}))}))
+            .route("/check",get(||async{(axum::http::StatusCode::NO_CONTENT,[("X-GPTAdmin-User","test-owner")])}))
+            .route("/api/event",get(||async{axum::response::Sse::new(futures_util::stream::pending::<Result<axum::response::sse::Event,std::convert::Infallible>>())}))
+            .route("/api/session",get(||async{Json(json!([]))}))
+            .route("/api/session/active",get(||async{Json(json!({}))}));
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let second = root.path().join("native.json");
+        cmd.env("AGENT_HERDER_SSO_CHECK_URL", format!("{url}/check"));
+        let mut other = cfg.clone();
+        // The script would exit immediately. Only the native route can answer discovery.
+        other["owner"] = json!({"kind":"opencode","principal":"test-owner","node":"http-node","instance":"native","code_home":root.path(),"cwd":root.path(),"executable":fs::canonicalize("/usr/bin/true").unwrap(),"ahap_script":root.path().join("adapter.py"),"ahap_base_url":url});
+        fs::write(&second, other.to_string()).unwrap();
+        fs::set_permissions(&second, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            state.join("unfinished-sessions.json"),
+            r#"{"version":1,"sessions":[]}"#,
+        )
+        .unwrap();
+        cmd.env("AGENT_HERDER_PRODUCTION_OWNER", "rust")
+            .env("AGENT_HERDER_AUTOPILOT_STATE_DIR", &state);
+        Some((task, second))
+    } else {
+        None
+    };
+    cmd.args(["--listen", "127.0.0.1:0", "--trusted-owner-profile"])
+        .arg(profile);
+    if let Some((_, path)) = &native {
+        cmd.arg("--trusted-owner-profile").arg(path);
+    }
     let mut server = Server(
-        Command::new(env!("CARGO_BIN_EXE_herder-http"))
-            .args(["--listen", "127.0.0.1:0", "--trusted-owner-profile"])
-            .arg(profile)
-            .env("HOME", root.path())
+        cmd.env("HOME", root.path())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let mut line = String::new();
-    BufReader::new(server.0.stderr.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
+    let mut logs = BufReader::new(server.0.stderr.take().unwrap())
+        .lines()
+        .map(Result::unwrap);
+    let line = logs
+        .by_ref()
+        .inspect(|s| eprintln!("{s}"))
+        .find(|s| s.starts_with("herder-http: listening on "))
+        .expect("fixture did not start");
+    std::thread::spawn(move || {
+        for line in logs {
+            eprintln!("{line}");
+        }
+    });
     let addr = line
         .trim()
         .strip_prefix("herder-http: listening on ")
-        .expect("fixture startup");
-    let response = reqwest::get(format!(
-        "http://{addr}/api/fleet/chats?search=target&limit=1"
-    ))
-    .await
-    .unwrap();
+        .unwrap_or_else(|| panic!("fixture startup: {line}"));
+    let response = reqwest::Client::new()
+        .get(format!(
+            "http://{addr}/api/fleet/chats?search=target&limit=1"
+        ))
+        .header("Cookie", "owner=test")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.status(), 200);
     let page: Value = response.json().await.unwrap();
     assert_eq!(page["sessions"], json!([]));
     assert_eq!(page["applied"]["search"], "target");
     assert_eq!(page["counts"]["total"], 0);
+    if let Some((task, _)) = native {
+        let report: Value = reqwest::get(format!("http://{addr}/api/preflight"))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(report["instances"].as_array().unwrap().len(), 2);
+        assert_eq!(report["production"]["launcher"], "rust", "{report}");
+        assert_eq!(
+            report["production"]["adapters"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(report["production"]["adapters"][0]["instance"], "native");
+        assert!(herder::cli::launcher::claim_panel(&state, None).is_err());
+        let store =
+            herder::application::adapter_lease::Store::new(&state, "http-node", "native").unwrap();
+        let j = store.load().unwrap();
+        assert_eq!(j.generation, 1);
+        assert_eq!(
+            j.phase,
+            herder::application::adapter_lease::Phase::PanelActive
+        );
+        assert!(
+            state
+                .join("unfinished-sessions.json.lock.lock/rust-owner")
+                .exists()
+        );
+        let response=reqwest::Client::new().post(format!("http://{addr}/mcp")).header("accept","application/json, text/event-stream").json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response.text().await.unwrap().contains("serverInfo"));
+        // A forced process exit leaves PanelActive on disk, but releases the
+        // launcher lock. Only the next exclusive owner can retire that generation.
+        server.0.kill().unwrap();
+        server.0.wait().unwrap();
+        assert_eq!(store.load().unwrap(), j);
+        server = Server(cmd.spawn().unwrap());
+        let mut restarted = BufReader::new(server.0.stderr.take().unwrap()).lines();
+        assert!(
+            restarted
+                .by_ref()
+                .map(Result::unwrap)
+                .any(|s| s.starts_with("herder-http: listening on "))
+        );
+        let next = store.load().unwrap();
+        assert_eq!(next.generation, j.generation + 1);
+        assert_eq!(
+            next.phase,
+            herder::application::adapter_lease::Phase::PanelActive
+        );
+        assert!(
+            Command::new("kill")
+                .args(["-TERM", &server.0.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(server.0.wait().unwrap().success());
+        assert_eq!(
+            store.load().unwrap().phase,
+            herder::application::adapter_lease::Phase::Stopped
+        );
+        assert!(herder::cli::launcher::claim_panel(&state, None).is_ok());
+        task.abort();
+        return;
+    }
     let models = reqwest::get(format!("http://{addr}/api/models?harness=chatgpt"))
         .await
         .unwrap();

@@ -55,32 +55,40 @@ impl ScopedMessageReader for QoderReader {
                 partial = true;
                 continue;
             };
-            let message = &row["message"];
-            let role = message["role"].as_str().or_else(|| row["type"].as_str());
-            if !matches!(role, Some("user" | "assistant")) {
-                continue;
-            }
-            let content = &message["content"];
-            let text = match content {
-                Value::String(text) => text.clone(),
-                Value::Array(parts) => parts
-                    .iter()
-                    .filter(|p| p["type"] == "text")
-                    .filter_map(|p| p["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                _ => continue,
-            };
-            if !text.is_empty() {
-                let id = row["uuid"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("{}:{}", address.native_session_id, index + 1));
-                messages.push(json!({"id":id, "role":role,"text":text}));
+            if let Some(msg) = Self::message(&row, &address.native_session_id, index) {
+                messages.push(msg);
             }
         }
         Ok(
             json!({"messages": messages, "partial":partial, "next_cursor": null, "backwards_cursor":null}),
         )
+    }
+}
+
+impl QoderReader {
+    pub(crate) fn message(row: &Value, session: &str, index: usize) -> Option<Value> {
+        let message = &row["message"];
+        let role = message["role"].as_str().or_else(|| row["type"].as_str());
+        if !matches!(role, Some("user" | "assistant")) {
+            return None;
+        }
+        let content = &message["content"];
+        let text = match content {
+            Value::String(text) => text.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter(|p| p["type"] == "text")
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => return None,
+        };
+        (!text.is_empty()).then(|| {
+            let id = row["uuid"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{}:{}", session, index + 1));
+            json!({"id":id, "role":role,"text":text})
+        })
     }
 }

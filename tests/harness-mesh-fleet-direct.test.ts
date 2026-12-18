@@ -284,8 +284,9 @@ urllib.request.build_opener=lambda *args:Opener()
 request={'hostId':socket.gethostname(),'nativeUser':pwd.getpwuid(os.getuid()).pw_name,'port':18791,'timeoutMs':10000,'method':'tools/call','params':{'name':'mesh_snapshot','arguments':{'limit':3}}}
 sys.stdin=io.TextIOWrapper(io.BytesIO(json.dumps(request).encode()))
 exec(compile(source,'owned-http-bridge','exec'))`;
-  const stdout=execFileSync('/usr/bin/python3',['-I','-S','-B','-c',fixture],{input:JSON.stringify({program}),encoding:'utf8',timeout:5000,maxBuffer:65536});expect(JSON.parse(stdout).marker).toBe('Я'.repeat(3000));
- });
+  // Allow interpreter startup before the bridge starts its own 10s deadline.
+  const stdout=execFileSync('/usr/bin/python3',['-I','-S','-B','-c',fixture],{input:JSON.stringify({program}),encoding:'utf8',timeout:15000,maxBuffer:65536});expect(JSON.parse(stdout).marker).toBe('Я'.repeat(3000));
+ },20000);
  it.each(['history-unavailable','history-response','history-tail','foreign-id','foreign-host','auth-failure'])('actual bridge local logic preserves native metadata/history distinction: %s',async(mode)=>{
   const {execFileSync}=await vi.importActual<typeof import('node:child_process')>('node:child_process');
   const program=readFileSync('src/mesh/fleet-direct-transport.ts','utf8').split('const bridge=String.raw`')[1]!.split('`;')[0]!;

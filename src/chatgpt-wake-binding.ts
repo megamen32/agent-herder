@@ -13,7 +13,7 @@ import { dirname } from "node:path";
  * binding id together with a shared secret and a validated owner session;
  * later calls that present the same binding id and secret receive that
  * validated owner back, to pass explicitly to session_identity or
- * resume_after. Secrets are stored only as salted SHA-256 digests and never
+ * wait_register. Secrets are stored only as salted SHA-256 digests and never
  * logged or returned.
  */
 

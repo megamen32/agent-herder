@@ -47,6 +47,16 @@ const PAGE_SIZE: u32 = 32;
 const MAX_STARTS_PER_TICK: u32 = 8;
 const RETAIN_UNTIL: &str = "9999-12-31T23:59:59Z";
 
+// The driver supplies the page observation; the policy itself has no I/O.
+fn scan_interval_after_page(error: Option<&GateError>) -> Duration {
+    match error {
+        // Contention did not inspect any session or submit any native work.
+        // Retry at the next existing driver tick, without a new timer or loop.
+        Some(GateError::Busy) => Duration::ZERO,
+        _ => SCAN_INTERVAL,
+    }
+}
+
 fn now_ms() -> Option<u64> {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -121,7 +131,7 @@ impl OmniRouteQuota {
 impl RecoveryProfile {
     pub fn valid_for(&self, harness: &str) -> bool {
         self.valid()
-            && (harness == "codex"
+            && (crate::adapters::ahap_dispatch::manifest::caps(harness).scan_workspaces
                 || self.runner == RecoveryRunner::Mcp
                     && self
                         .legacy_handoff
@@ -171,8 +181,8 @@ impl RecoveryProfile {
         self.legacy_handoff
             .as_ref()
             .is_some_and(|handoff| handoff.held(harness, native_id))
-            || (harness == "opencode"
-                && notice_attempt_held(&self.autopilot_state_dir.join("sessions.json"), native_id))
+            || (crate::adapters::ahap_dispatch::manifest::caps(harness).notice_hold
+                && notice_attempt_held(&self.autopilot_state_dir.join("sessions.json"), harness, native_id))
     }
 
     fn automation_disarmed(&self, harness: &str, boundary: &RecoveryBoundary) -> bool {
@@ -871,8 +881,11 @@ impl AutomationTick for SessionRecovery {
                 let wide = handoff.is_some_and(|h| h.instance_wide || h.scans_workspaces());
                 // A settled or archived thread can disappear from listing while its
                 // previous admission still needs receipt reconciliation.
-                let Ok(sessions) = authority.session_page(&principal, instance, &scan.after, wide)
-                else {
+                let sessions = authority.session_page(&principal, instance, &scan.after, wide);
+                if scan_interval_after_page(sessions.as_ref().err()).is_zero() {
+                    scan.last_tick = None;
+                }
+                let Ok(sessions) = sessions else {
                     return;
                 };
                 let mut starts = 0;
@@ -1189,6 +1202,32 @@ mod tests {
         os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
     };
 
+    #[test]
+    fn scan_interval_preserves_completed_and_failed_page_cooldowns() {
+        for error in [
+            None,
+            Some(GateError::Unavailable),
+            Some(GateError::Invalid),
+            Some(GateError::InvalidAttachments("invalid")),
+            Some(GateError::AttachmentsUnsupported(
+                "adapter_does_not_support_attachments",
+            )),
+            Some(GateError::SettingsUnsupported),
+            Some(GateError::IdempotencyConflict),
+            Some(GateError::Store),
+        ] {
+            assert_eq!(scan_interval_after_page(error.as_ref()), SCAN_INTERVAL);
+        }
+    }
+
+    #[test]
+    fn scan_interval_retries_gate_contention_on_next_driver_tick() {
+        assert_eq!(
+            scan_interval_after_page(Some(&GateError::Busy)),
+            Duration::ZERO
+        );
+    }
+
     pub(super) struct TestState(pub(super) PathBuf);
 
     impl TestState {
@@ -1473,7 +1512,6 @@ mod tests {
         fn credential(&self, _: &str, _: &str, _: &str) -> Option<RecoveryCredential> {
             unreachable!()
         }
-
         fn submit(
             &self,
             _: &SessionAddress,
@@ -1493,7 +1531,6 @@ mod tests {
             })
         }
     }
-
     #[test]
     fn recovery_handoff_rereads_owner_disarm_in_native_permit() {
         let state = TestState::new();

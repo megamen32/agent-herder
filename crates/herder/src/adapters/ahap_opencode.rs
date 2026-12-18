@@ -2,8 +2,8 @@
 //! This module owns no ledger; the scoped authority persists intents/receipts.
 #[path = "zcode/recovery.rs"]
 mod admission_readback;
-mod browser_interrupt;
-
+mod browser_interrupt; mod model_switch;
+pub(crate) mod chatgpt_callback;
 use crate::{
     adapters::{
         ahap::{AhapClient, AhapError},
@@ -11,7 +11,7 @@ use crate::{
     },
     application::{
         scoped_stop::{
-            BoundedFreshRootCreate, BoundedNativeHandoff,
+            BoundedFreshRootCreate, BoundedNativeHandoff, GateError,
             session_recovery::{RecoveryListing, RecoveryPage},
         },
         target::RegistryUnavailable,
@@ -34,6 +34,9 @@ use crate::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{borrow::Cow, path::PathBuf, sync::Arc};
+
+mod attachment_decision;
+use attachment_decision::{attachment_capability_reason, handoff_request_refusal};
 
 #[derive(Clone)]
 pub struct AhapOpenCode {
@@ -282,10 +285,10 @@ impl AhapOpenCode {
     }
 
     fn native_browser(&self) -> bool {
-        matches!(self.policy.harness.as_str(), "chatgpt" | "zai")
+        matches!(self.policy.harness.as_str(), "chatgpt" | "deepseek" | "zai")
             && matches!(
                 self.capabilities()["nativeProtocol"].as_str(),
-                Some("direct-cdp" | "herder-extension")
+                Some("direct-cdp" | "herder-extension" | "bezbrowser")
             )
     }
 
@@ -299,15 +302,15 @@ impl AhapOpenCode {
             && self.mutation_ready()
     }
 
-    /// Invoke only a method advertised by the existing TypeScript port.
-    /// No retries, inferred completeness, or native protocol implementation.
+    pub fn owner_read(&self, method: &str, params: Value) -> Result<Value, AhapError> {
+        self.client.call(method, params)
+    }
+
     pub fn raw_call(&self, method: &str, params: Value) -> Result<Value, ReadError> {
-        if !self.client.supports(method) {
-            return Err(ReadError(format!("AHAP method not advertised: {method}")));
-        }
-        self.client
-            .call(method, params)
-            .map_err(|_| ReadError(format!("AHAP {method} unavailable")))
+        self.owner_read(method, params).map_err(|err| match err {
+            AhapError::Unsupported => ReadError(format!("AHAP method not advertised: {method}")),
+            _ => ReadError(format!("AHAP {method} unavailable")),
+        })
     }
 
     pub fn list_sessions(&self, options: Value) -> Result<Value, ReadError> {
@@ -582,6 +585,9 @@ impl crate::application::scoped_stop::wait_automation::NativeTurnReader for Ahap
         if !self.matches(target) || !valid_native_id(turn_id) {
             return Ok(None);
         }
+        if self.policy.harness == "chatgpt" {
+            return chatgpt_callback::read(self, &target.native_session_id, turn_id);
+        }
         let session = self.raw_call("getSession", json!({"id":target.native_session_id}))?;
         Ok(
             exact_native_turn(&session, &target.native_session_id, &self.policy.harness)
@@ -661,7 +667,7 @@ fn valid_native_id(v: &str) -> bool {
 }
 
 /// Only the verified native synthetic projection can confirm automatic input.
-fn is_opencode_synthetic_input(row: &Value, session: &str) -> bool {
+pub(crate) fn is_opencode_synthetic_input(row: &Value, session: &str) -> bool {
     if row.get("role").and_then(Value::as_str) != Some("system")
         || row.get("nativeInputType").and_then(Value::as_str) != Some("synthetic")
         || row.get("sessionId").and_then(Value::as_str) != Some(session)
@@ -799,17 +805,15 @@ impl ReceiptReference {
 }
 fn transport_failure(e: AhapError) -> SubmitError {
     match e {
-        AhapError::BrowserSendUnconfirmed(diagnostic) => {
-            SubmitError::BrowserOutcomeUnknown(diagnostic)
-        }
+        AhapError::BrowserSendUnconfirmed(diagnostic) => SubmitError::BrowserOutcomeUnknown(diagnostic),
+        AhapError::ChatGptTabLimit(reason) => SubmitError::DefinitelyNotSent { reason },
         AhapError::CodexInvalidCreateOptions => SubmitError::DefinitelyNotSent {
             reason: "invalid target directory or Codex settings".into(),
         },
         AhapError::CodexCreateQuotaNotSubmitted => SubmitError::DefinitelyNotSent {
             reason: "Codex quota guard rejected thread/start before native submission".into(),
         },
-        AhapError::BeforeSend
-        | AhapError::Unavailable
+        AhapError::BeforeSend | AhapError::Unavailable
         | AhapError::Unsupported
         | AhapError::InvalidConfig => SubmitError::DefinitelyNotSent {
             reason: "AHAP request not sent".into(),
@@ -843,11 +847,30 @@ impl BoundedFreshRootCreate for AhapOpenCode {
             });
         }
         let mut native = json!({"name":options.name.as_ref().unwrap_or(&self.name), "cwd":options.cwd.as_deref().map(std::path::Path::new).unwrap_or(self.cwd.as_path())});
-        let method = if options.name.is_none() && *options != Default::default()
+        if self.policy.harness == "opencode"
+            && options.model.is_some()
+            && self.capabilities()["nativeProtocol"].as_str() != Some("v2")
+        {
+            return Err(SubmitError::DefinitelyNotSent {
+                reason: "OpenCode v22 cannot bind an explicit model".into(),
+            });
+        }
+        if self.policy.harness == "opencode"
+            && options.model.as_deref().is_some_and(|model| {
+                !model
+                    .split_once('/')
+                    .is_some_and(|(provider, model)| !provider.is_empty() && !model.is_empty())
+            })
+        {
+            return Err(SubmitError::DefinitelyNotSent {
+                reason: "OpenCode model must use provider/model".into(),
+            });
+        }
+        let extended = options.name.is_none() && *options != Default::default()
             || options.model.is_some()
             || options.reasoning_effort.is_some()
-            || options.service_tier.is_some()
-        {
+            || options.service_tier.is_some();
+        let method = if self.policy.harness == "codex" && extended {
             if self.policy.harness != "codex" || !self.client.supports("createSessionWithOptions") {
                 return Err(SubmitError::DefinitelyNotSent {
                     reason: "Codex executor lacks create options support".into(),
@@ -867,11 +890,19 @@ impl BoundedFreshRootCreate for AhapOpenCode {
             }
             "createSessionWithOptions"
         } else {
+            if options.reasoning_effort.is_some() || options.service_tier.is_some() {
+                return Err(SubmitError::DefinitelyNotSent {
+                    reason: "OpenCode executor lacks turn settings support".into(),
+                });
+            }
+            if let Some(v) = &options.model {
+                native["model"] = json!(v);
+            }
             "createSession"
         };
         let result = self
             .client
-            .call(method, json!({"options":native}))
+            .call(method, crate::adapters::ahap::tab_limit::params(&self.policy.harness, native))
             .map_err(transport_failure)?;
         let id = result
             .get("id")
@@ -900,6 +931,7 @@ impl BoundedNativeHandoff for AhapOpenCode {
     fn codex_turn_settings(&self) -> bool {
         self.policy.harness == "codex" && self.mutation_ready()
     }
+    fn model_switch(&self) -> bool { model_switch::declared(self.capabilities()) && self.mutation_ready() }
     fn current_turn_settings(
         &self,
         address: &SessionAddress,
@@ -939,13 +971,20 @@ impl BoundedNativeHandoff for AhapOpenCode {
     }
 
     fn supports_attachments(&self) -> bool {
-        let caps = self.capabilities();
-        self.native_browser()
-            && self.mutation_ready()
-            && caps
+        self.attachment_refusal_reason().is_none()
+    }
+
+    fn attachment_refusal_reason(&self) -> Option<&'static str> {
+        attachment_capability_reason(
+            &self.policy.harness,
+            self.capabilities()["nativeProtocol"].as_str(),
+            ["init", "sendMessage", "getSession", "getSessionMessages"]
+                .map(|method| self.client.supports(method)),
+            self.capabilities()
                 .pointer("/browserFeatures/attachments")
                 .and_then(Value::as_bool)
-                == Some(true)
+                == Some(true),
+        )
     }
 
     fn submit_bounded(
@@ -963,14 +1002,25 @@ impl BoundedNativeHandoff for AhapOpenCode {
         payload: SendPayload<'_>,
         key: &RequestKey,
     ) -> Result<Admission, SubmitError> {
-        if !self.mutation_ready()
-            || !self.matches(&plan.target)
-            || payload.is_empty()
-            || self.check_attachment_support(payload).is_err()
-            || !valid_native_id(&key.0)
-        {
+        if let Err(error) = self.check_attachment_support(payload) {
             return Err(SubmitError::DefinitelyNotSent {
-                reason: "invalid AHAP delivery request".into(),
+                reason: match error {
+                    GateError::AttachmentsUnsupported(reason) => reason,
+                    GateError::InvalidAttachments(_) => "attachment_caption_required",
+                    GateError::SettingsUnsupported => "turn_settings_unsupported",
+                    _ => "attachment_check_refused",
+                }
+                .into(),
+            });
+        }
+        if let Some(reason) = handoff_request_refusal(
+            self.mutation_ready(),
+            self.matches(&plan.target),
+            payload.is_empty(),
+            valid_native_id(&key.0),
+        ) {
+            return Err(SubmitError::DefinitelyNotSent {
+                reason: reason.into(),
             });
         }
         if self.automatic_delivery
@@ -1043,9 +1093,8 @@ impl BoundedNativeHandoff for AhapOpenCode {
                 options["serviceTier"] = json!(tier);
             }
         }
-        if let Some(turn) = &plan.expected_turn {
-            options["expectedTurnId"] = json!(turn);
-        }
+        if options.get("model").is_none() && let Some(model) = model_switch::requested_model(self.capabilities(), payload.settings) { options["model"] = json!(model); }
+        if let Some(turn) = &plan.expected_turn { options["expectedTurnId"] = json!(turn); }
         if self.automatic_delivery {
             options["origin"] = json!("automation");
         }
@@ -1095,7 +1144,7 @@ impl AhapOpenCode {
                 || result.get("admission").and_then(Value::as_str) == Some("not_submitted"))
         {
             return Err(SubmitError::DefinitelyNotSent {
-                reason: "native adapter reports no admission".into(),
+                reason: result["reason"].as_str().and_then(crate::error::safe_refusal_reason).unwrap_or("native_not_submitted").into(),
             });
         }
         let id = result
@@ -1135,7 +1184,7 @@ impl AhapOpenCode {
                 reason: "native input receipt unavailable or invalid".into(),
             });
         }
-        Ok(Admission {
+        Ok(Admission { warning: crate::domain::adapter::foreign_draft_warning(self.capabilities()["foreignDraftWarnings"] == true, &self.policy.harness, &key.0, &target.native_session_id, &result),
             receipt: NativeReceipt {
                 target,
                 native_id: id.unwrap(),
@@ -1144,9 +1193,9 @@ impl AhapOpenCode {
     }
 }
 impl NativeSessionReader for AhapOpenCode {
-    async fn snapshot(&self, target: &SessionAddress) -> Result<SessionSnapshot, ReadError> {
-        self.read_snapshot(target)
-    }
+    async fn snapshot(&self, target: &SessionAddress) -> Result<SessionSnapshot, ReadError> { self.read_snapshot(target) }
+    fn chatgpt_binding(&self, target:&SessionAddress, input:&str, confirm:Option<&str>) -> Option<Value> {
+        chatgpt_callback::binding(self,target,input,confirm) }
     async fn recover_admission(
         &self,
         target: &SessionAddress,
@@ -1370,15 +1419,8 @@ mod tests {
                 .is_err()
         );
     }
-    struct Temp(PathBuf);
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    fn setup(mode: &str) -> (Temp, AhapOpenCode) {
-        setup_with_policy(mode, "opencode", SendMode::Start, "sesABC").unwrap()
-    }
+    include!("ahap_opencode/test_support.rs");
+    include!("ahap_opencode/chatgpt_callback_test.rs");
     fn setup_with_policy(
         mode: &str,
         harness: &str,
@@ -1409,7 +1451,9 @@ for line in sys.stdin:
  elif m=='createSessionWithOptions':
   with open(os.environ['TRACE']+'.create','w') as f:json.dump(p['options'],f)
   v={'id':session,'harness':harness}
- elif m=='createSession':v={'id':session,'harness':harness}
+ elif m=='createSession':
+  with open(os.environ['TRACE']+'.create','w') as f:json.dump(p['options'],f)
+  v={'id':session,'harness':harness}
  elif m=='getSession':v={'id':session,'harness':harness,'status':'idle'}
  elif m=='getRecoveryBoundary':v=({'id':session,'status':'failed','turnId':'failed-turn','inputItemId':'latest-user','startedAtMs':int(time.time()*1000)} if harness=='chatgpt' and os.environ['MODE']=='recovery' else None)
  elif m=='getQueuedContinuationState':
@@ -1436,10 +1480,11 @@ for line in sys.stdin:
   v=[{'id':native_id,'role':'user','text':'hi','inputId':'key'}]
   if os.environ['MODE']=='recovery' or os.environ['MODE']=='zcode_eof' and os.path.exists(os.environ['TRACE']+'.wire'):v=[{'id':native_id,'nativeMessageId':native_id,'role':'user','sourceCommandId':'queue_agent-herder:auto:key','sessionId':session}]
   if os.environ['MODE']=='duplicate':v.append({'id':native_id,'role':'assistant','text':'ambiguous'})
+  if os.environ['MODE']=='callback' and p.get('includeIndexObservation') and p['id']==session:v=json.load(open('history'))
   if automatic:v=[{'id':native_id,'nativeMessageId':native_id,'role':'system','nativeInputType':'synthetic','inputId':'key','sessionId':session}]
  else:raise Exception(m)
  if m=='initialize' and os.environ['MODE']=='owner-options':v['capabilities']['methods'].append('createSessionWithOptions')
- if m=='initialize' and automatic:v['capabilities'].update({'nativeProtocol':'v2','deliveryModes':['queue','start'],'nativeAutomaticContinuation':'synthetic-queue-v1'})
+ if m=='initialize' and (automatic or os.environ['MODE']=='owner-v2'):v['capabilities'].update({'nativeProtocol':'v2','deliveryModes':['queue','start'],'nativeAutomaticContinuation':'synthetic-queue-v1'})
  if m=='initialize' and harness in ('chatgpt','zai'):v['capabilities']['nativeProtocol']='direct-cdp'
  if m=='initialize' and os.environ['MODE']=='upload-marker':v['capabilities'].update({'nativeProtocol':'direct-cdp','browserFeatures':{'attachments':True}})
  if m=='initialize' and cold:v['capabilities']['methods'].append('getQueuedContinuationState');v['capabilities']['nativeAutomaticContinuation']='cold-queue-subscription-v1'
@@ -1488,7 +1533,6 @@ for line in sys.stdin:
         );
         b.map(|port| (Temp(dir), port))
     }
-
     #[tokio::test]
     async fn zcode_cold_queue_uses_typed_read_and_one_bounded_handoff() {
         for mode in [
@@ -1563,7 +1607,6 @@ for line in sys.stdin:
             );
         }
     }
-
     #[tokio::test]
     async fn automatic_composition_sets_typed_origin_and_confirms_exact_synthetic_receipt() {
         for automatic in [false, true] {
@@ -1607,7 +1650,6 @@ for line in sys.stdin:
             assert_eq!(rows[0].pointer("/options/queue"), Some(&json!(true)));
         }
     }
-
     #[test]
     fn attachments_marker_on_a_non_browser_harness_cannot_enable_uploads() {
         use crate::domain::attachment::InlineAttachment;
@@ -1638,7 +1680,6 @@ for line in sys.stdin:
                 .any(|m| m == "sendMessage")
         );
     }
-
     #[test]
     fn automatic_clone_refuses_without_the_explicit_native_capability() {
         let (fixture, adapter) = setup("success");
@@ -1665,7 +1706,6 @@ for line in sys.stdin:
                 .any(|line| line == "sendMessage")
         );
     }
-
     #[test]
     fn remote_codex_create_options_reach_only_a_capable_executor() {
         let options = crate::application::scoped_stop::CodexCreateOptions {
@@ -1686,7 +1726,6 @@ for line in sys.stdin:
                 .unwrap()
                 .contains("createSession")
         );
-
         let (current, adapter) =
             setup_with_policy("owner-options", "codex", SendMode::Queue, "thread").unwrap();
         let address = adapter
@@ -1699,6 +1738,67 @@ for line in sys.stdin:
             wire,
             json!({"name":"fixture","cwd":"/target/project","model":"gpt-6.2-sol","reasoningEffort":"low","serviceTier":"normal"})
         );
+    }
+    #[test]
+    fn opencode_model_and_cwd_use_create_session() {
+        let options = crate::application::scoped_stop::CodexCreateOptions {
+            model: Some("opencodex/gpt-5.6-sol".into()),
+            cwd: Some("/target/project".into()),
+            ..Default::default()
+        };
+        let (v22_fixture, v22) = setup("success");
+        assert!(matches!(
+            v22.create_root_with_options("key", "", &options),
+            Err(SubmitError::DefinitelyNotSent { .. })
+        ));
+        assert!(
+            !fs::read_to_string(v22_fixture.0.join("trace"))
+                .unwrap()
+                .lines()
+                .any(|line| line == "createSession")
+        );
+        let (fixture, adapter) = setup("owner-v2");
+        adapter
+            .create_root_with_options("key", "", &options)
+            .unwrap();
+        let wire: Value =
+            serde_json::from_slice(&fs::read(fixture.0.join("trace.create")).unwrap()).unwrap();
+        assert_eq!(
+            wire,
+            json!({"name":"fixture","cwd":"/target/project","model":"opencodex/gpt-5.6-sol"})
+        );
+        assert!(
+            fs::read_to_string(fixture.0.join("trace"))
+                .unwrap()
+                .lines()
+                .any(|line| line == "createSession")
+        );
+        let creates_before_invalid = fs::read_to_string(fixture.0.join("trace"))
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "createSession")
+            .count();
+        for model in ["gpt-5", "/gpt-5", "opencodex/"] {
+            let mut invalid = options.clone();
+            invalid.model = Some(model.into());
+            assert!(matches!(
+                adapter.create_root_with_options("invalid", "", &invalid),
+                Err(SubmitError::DefinitelyNotSent { .. })
+            ));
+        }
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("trace"))
+                .unwrap()
+                .lines()
+                .filter(|line| *line == "createSession")
+                .count(),
+            creates_before_invalid
+        );
+        let mut nested = options;
+        nested.model = Some("opencodex/gpt-5/preview".into());
+        adapter
+            .create_root_with_options("nested", "", &nested)
+            .unwrap();
     }
     #[tokio::test]
     async fn existing_session_send_does_not_require_create_capability() {
@@ -1811,7 +1911,6 @@ for line in sys.stdin:
             Observation::Unknown { .. }
         ));
     }
-
     #[tokio::test]
     async fn zcode_queue_uses_opaque_ids_and_runner_receipt_stays_unknown_once() {
         let (f, b) = setup_with_policy(
@@ -1866,7 +1965,6 @@ for line in sys.stdin:
         let trace = fs::read_to_string(f.0.join("trace")).unwrap();
         assert_eq!(trace.lines().filter(|m| *m == "sendMessage").count(), 1);
     }
-
     #[test]
     fn configured_harness_and_instance_must_match_verified_client() {
         let (f, b) =
@@ -1906,7 +2004,6 @@ for line in sys.stdin:
             2
         );
     }
-
     #[test]
     fn native_ids_are_opaque_bounded_and_control_free() {
         assert!(valid_native_id("session:opaque/β"));
@@ -1915,7 +2012,6 @@ for line in sys.stdin:
         assert!(!valid_native_id(&"x".repeat(4097)));
         assert!(!valid_native_id("session\nforged"));
     }
-
     #[test]
     fn recovery_requires_one_native_user_message_with_exact_session_and_key_evidence() {
         let row = json!({"id":"msg-native","nativeMessageId":"msg-native","role":"user",
@@ -1983,7 +2079,6 @@ for line in sys.stdin:
             None
         );
     }
-
     #[test]
     fn zcode_recovery_requires_automation_anchor_and_rejects_reserved_key_aliases() {
         let base = json!({"id":"msg-native","nativeMessageId":"msg-native","role":"user"});
@@ -2045,7 +2140,6 @@ for line in sys.stdin:
             Some("msg_mwfieii0_d643363f-cb40-4f1d-a28f-570d5ee3a54c".into())
         );
     }
-
     #[tokio::test]
     async fn zcode_unloaded_idle_requires_cold_proof() {
         let (_fixture, port) =
@@ -2059,7 +2153,6 @@ for line in sys.stdin:
             SessionActivity::Unknown
         );
     }
-
     #[tokio::test]
     async fn zcode_recovers_original_queue_after_runner_eof() {
         let (fixture, port) =
@@ -2096,7 +2189,6 @@ for line in sys.stdin:
             1
         );
     }
-
     #[tokio::test]
     async fn zcode_lost_ack_recovery_uses_only_bounded_native_reads() {
         let (fixture, adapter) =
@@ -2132,7 +2224,6 @@ for line in sys.stdin:
         );
     }
 }
-
 fn automatic_continuation_supported(harness: &str, capabilities: &Value) -> bool {
     let admission = capabilities
         .get("nativeAutomaticContinuation")
@@ -2162,7 +2253,6 @@ fn automatic_continuation_supported(harness: &str, capabilities: &Value) -> bool
         admission != Some("unsupported-no-idle-admission-v1")
     }
 }
-
 fn zcode_cold_preparable(value: &Value, session_id: &str) -> bool {
     value.pointer("/meta/nativeLoaded").and_then(Value::as_bool) == Some(false)
         && value
@@ -2204,7 +2294,6 @@ fn zcode_cold_preparable(value: &Value, session_id: &str) -> bool {
                     })
             })
 }
-
 #[cfg(test)]
 #[path = "../../../../tests/ahap_v1_reuse.rs"]
 mod ahap_v1_reuse;
@@ -2251,7 +2340,6 @@ mod canonical_wait_turn_tests {
             assert!(!zcode_cold_preparable(&value, "native-exact"));
         }
     }
-
     #[test]
     fn opencode_queue_and_absent_marker_never_prove_automatic_continuation() {
         for capabilities in [
@@ -2323,7 +2411,6 @@ mod canonical_wait_turn_tests {
             );
         }
     }
-
     #[test]
     fn native_turn_requires_exact_identity_and_explicit_status() {
         let base = json!({"id":"child","harness":"codex","status":"idle",

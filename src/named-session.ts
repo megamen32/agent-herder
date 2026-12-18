@@ -69,6 +69,7 @@ export interface NamedSessionResult {
   delivery?: "accepted" | "accepted_unconfirmed" | "accepted_failed" | "completed" | "failed" | "not_attempted" | "deferred" | "skipped_inactive" | "not_found" | "previously_admitted" | "admission_unknown";
   admitted?: boolean;
   inputId?: string;
+  nativeInputMessageId?: string;
   turnId?: string;
   admissionUnknown?: boolean;
   nonRetryable?: boolean;

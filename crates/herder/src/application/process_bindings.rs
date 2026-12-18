@@ -30,6 +30,8 @@ pub struct ProcessRuntimeConfig {
     pub administrators: Vec<String>,
     #[serde(default)]
     pub remote_executors: Vec<crate::process::remote::RemoteExecutorConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_policy: Option<crate::process::scratch::ScratchPolicy>,
 }
 
 impl ProcessRuntimeConfig {
@@ -55,6 +57,12 @@ impl ProcessRuntimeConfig {
             || self.administrators.iter().any(|v| v.is_empty())
         {
             return Err(invalid("invalid installed process configuration"));
+        }
+        if let Some(policy) = &self.scratch_policy {
+            policy.validate()?;
+            if policy.execution_store.path != self.execution_root {
+                return Err(invalid("scratch policy belongs to another execution store"));
+            }
         }
         let mut executors = std::collections::HashSet::new();
         let mut targets = std::collections::HashSet::new();
@@ -564,6 +572,49 @@ impl ExecutionHooks for BindingHooks {
             }
         }
         Ok(())
+    }
+}
+
+/// Both native worker and controller recovery compose the same authenticated
+/// binding lifecycle with scratch. Construction does not acquire scratch locks.
+pub struct ProcessHooks {
+    bindings: BindingHooks,
+    scratch: crate::process::scratch::ScratchHooks,
+}
+impl ProcessHooks {
+    pub fn new(
+        store: &ExecutionStore,
+        execution_ref: &str,
+        principal_ref: &str,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            bindings: BindingHooks::new(store, execution_ref, principal_ref)?,
+            scratch: crate::process::scratch::ScratchHooks::new(store),
+        })
+    }
+}
+impl ExecutionHooks for ProcessHooks {
+    fn before_spawn(&mut self, record: &ExecutionRecord) -> io::Result<()> {
+        self.bindings.before_spawn(record)?;
+        self.scratch.before_spawn(record)
+    }
+    fn scratch_directory(&self) -> Option<&Path> {
+        self.scratch.directory()
+    }
+    fn tick(&mut self, record: &ExecutionRecord) -> io::Result<()> {
+        self.bindings.tick(record)?;
+        self.scratch.tick()
+    }
+    fn launch_valid_for_ms(&mut self, record: &ExecutionRecord) -> io::Result<u64> {
+        self.bindings.launch_valid_for_ms(record)
+    }
+    fn terminal(
+        &mut self,
+        record: &ExecutionRecord,
+        receipt: &CompletionReceipt,
+    ) -> io::Result<()> {
+        self.bindings.terminal(record, receipt)?;
+        self.scratch.terminal(record, receipt)
     }
 }
 

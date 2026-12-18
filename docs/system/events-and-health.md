@@ -2,7 +2,7 @@
 
 ## Что система делает сейчас
 
-TypeScript поставляет ограниченный журнал `HerderEventBus` и Web stream с порядковыми номерами, собирает статистику сессий и отмечает свежесть потока харнесса. Notice Place открывает health-инцидент и вызывает scoped запуск починки, а Herder наблюдает привязанную сессию и публикует её прогресс. Нативные эффекты и их квитанции хранят владельцы соответствующих систем. [Журнал](../../src/herder-events.ts) · [Статистика](../../src/session-statistics.ts) · [Состояние потока](../../src/harness-event-health.ts) · [Notice Place](../noticeplace-health-observer.md)
+TypeScript поставляет ограниченный журнал `HerderEventBus` и Web stream с порядковыми номерами, собирает статистику сессий и отмечает свежесть потока харнесса. Notice Place открывает health-инцидент и вызывает scoped запуск починки, а BezHarness наблюдает привязанную сессию и публикует её прогресс. Нативные эффекты и их квитанции хранят владельцы соответствующих систем. [Журнал](../../src/herder-events.ts) · [Статистика](../../src/session-statistics.ts) · [Состояние потока](../../src/harness-event-health.ts) · [Notice Place](../noticeplace-health-observer.md)
 
 ## Проблема
 

@@ -1,7 +1,7 @@
 //! One-shot universal waits in the canonical authority.
 pub use super::wait_sources::{
-    ContinuationCheck, DependencyRegistry, DependencySource, NativeOwner, NativeTurn, NativeTurnReader,
-    NativeTurnStatus, native_turn,
+    ContinuationCheck, DependencyRegistry, DependencySource, NativeOwner, NativeTurn,
+    NativeTurnReader, NativeTurnStatus, native_turn,
 };
 use super::{
     GateError, ScopedAuthority,
@@ -39,13 +39,22 @@ use std::{
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     pin::Pin,
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use urlobservation::UrlObservation;
-
+mod ensure;
+mod passive;
+mod persistence;
+#[path = "resume_after.rs"]
+pub mod resume_after;
 #[path = "wait_url_observation.rs"]
 mod urlobservation;
+mod watchdog;
+use resume_after::{Wait, check_retry, deadline, recover};
 type Result<T> = std::result::Result<T, &'static str>;
 const CONTINUATION_UNSUPPORTED: &str = "automatic_continuation_unsupported";
 
@@ -138,12 +147,6 @@ impl WaitState {
                 "confirmed" | "rejected" | "failed" | "paused" | "cancelled"
             )
     }
-    fn cancel(&mut self, detail: &str) {
-        self.phase = "cancelled".into();
-        self.wake_cancelled = true;
-        self.cancel_generation = self.cancel_generation.saturating_add(1);
-        self.detail = Some(detail.into());
-    }
 }
 
 struct WakeLock(File);
@@ -217,6 +220,7 @@ pub struct WaitAutomationApplication {
     recovery_handoff: Option<(LegacyRecoveryHandoff, Arc<dyn RecoveryListing>)>,
     workflow_jobs: Option<Arc<crate::application::automation_jobs::JobRegistry>>,
     external_runtime_available: bool,
+    watchdog: Option<watchdog::Watchdog>,
 }
 impl WaitAutomationApplication {
     pub fn new(
@@ -239,6 +243,7 @@ impl WaitAutomationApplication {
             recovery_handoff: None,
             workflow_jobs: None,
             external_runtime_available: false,
+            watchdog: None,
         }
     }
     pub fn with_automatic_continuation(mut self, allowed: bool) -> Self {
@@ -251,12 +256,15 @@ impl WaitAutomationApplication {
             return Ok(self.automatic_continuation.load(Ordering::Relaxed));
         };
         let supported = check.await?;
-        self.automatic_continuation.store(supported, Ordering::Relaxed);
+        self.automatic_continuation
+            .store(supported, Ordering::Relaxed);
         Ok(supported)
     }
 
-    async fn require_automatic_continuation(&self, session_ref: &str) -> Result<()> {
-        if cloud_wait_session(session_ref).is_none() && !self.refresh_automatic_continuation().await? {
+    pub(crate) async fn require_automatic_continuation(&self, session_ref: &str) -> Result<()> {
+        if cloud_wait_session(session_ref).is_none()
+            && !self.refresh_automatic_continuation().await?
+        {
             return Err(CONTINUATION_UNSUPPORTED);
         }
         Ok(())
@@ -330,7 +338,10 @@ impl WaitAutomationApplication {
         Ok(rule)
     }
     fn read_rule(&self, principal: &str, rule_ref: &str) -> Result<Option<WaitRule>> {
-        let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
+        let writer = self
+            .authority
+            .read_snapshot()
+            .map_err(|_| "scope_unavailable")?;
         writer
             .get_setting(&Self::scope(principal), &Self::rule_key(rule_ref))
             .map_err(|_| "store_unavailable")?
@@ -338,7 +349,10 @@ impl WaitAutomationApplication {
             .transpose()
     }
     fn rules(&self, principal: &str) -> Result<Vec<WaitRule>> {
-        let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
+        let writer = self
+            .authority
+            .read_snapshot()
+            .map_err(|_| "scope_unavailable")?;
         Self::rules_locked(&writer, principal, &self.source.instance)
     }
     fn rules_locked(
@@ -361,30 +375,6 @@ impl WaitAutomationApplication {
         self.read_rule(principal, rule_ref)
             .map(|r| r.is_some_and(|r| r.target.owner.address().instance == self.source.instance))
             .map_err(|_| ())
-    }
-    fn ensure_state_locked(writer: &mut Writer, rule: &WaitRule) -> Result<()> {
-        let scope = Self::scope(&rule.principal);
-        let key = Self::state_key(&rule.rule_ref);
-        if writer
-            .get_setting(&scope, &key)
-            .map_err(|_| "store_unavailable")?
-            .is_none()
-        {
-            writer
-                .put_setting_once(
-                    &scope,
-                    &key,
-                    &serde_json::to_string(&WaitState::new(rule))
-                        .map_err(|_| "store_unavailable")?,
-                    &utc_millis(now_ms()?)?,
-                )
-                .map_err(|_| "store_unavailable")?;
-        }
-        Ok(())
-    }
-    fn ensure_state(&self, rule: &WaitRule) -> Result<()> {
-        let (_gate, mut writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
-        Self::ensure_state_locked(&mut writer, rule)
     }
     fn read_state_locked(writer: &Writer, rule: &WaitRule) -> Result<(u64, WaitState)> {
         let (revision, raw) = writer
@@ -434,7 +424,10 @@ impl WaitAutomationApplication {
         Ok((revision, state))
     }
     fn read_state(&self, rule: &WaitRule) -> Result<(u64, WaitState)> {
-        let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
+        let writer = self
+            .authority
+            .read_snapshot()
+            .map_err(|_| "scope_unavailable")?;
         Self::read_state_locked(&writer, rule)
     }
     fn state_cas_locked(
@@ -459,10 +452,6 @@ impl WaitAutomationApplication {
                 &utc_millis(now_ms()?)?,
             )
             .map_err(|_| "store_unavailable")
-    }
-    fn state_cas(&self, rule: &WaitRule, revision: u64, state: &WaitState) -> Result<bool> {
-        let (_gate, mut writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
-        Self::state_cas_locked(&mut writer, rule, revision, state)
     }
     fn authorized_rule(
         &self,
@@ -513,7 +502,10 @@ impl WaitAutomationApplication {
         )
     }
     fn intent_state(&self, rule: &WaitRule) -> Result<Option<String>> {
-        let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
+        let writer = self
+            .authority
+            .read_snapshot()
+            .map_err(|_| "scope_unavailable")?;
         Self::intent_state_locked(&writer, rule)
     }
     fn intent_state_locked(writer: &Writer, rule: &WaitRule) -> Result<Option<String>> {
@@ -544,6 +536,7 @@ impl WaitAutomationApplication {
         )
     }
     fn validate_request(rule: &catalog::AutomationRule, key: &str) -> Result<()> {
+        resume_after::validate_binding(rule)?;
         if !wait_sources::valid_id(key) {
             return Err("invalid_request");
         }
@@ -552,6 +545,7 @@ impl WaitAutomationApplication {
             catalog::AutomationRule::SessionCompletion {
                 dependencies,
                 wake_message,
+                ..
             } => {
                 if dependencies.is_empty() || dependencies.len() > 32 {
                     return Err("invalid_dependencies");
@@ -729,10 +723,11 @@ impl WaitAutomationApplication {
                     .get(run_id)
                     .map_err(|_| "workflow_store_unavailable")?
                     .ok_or("workflow_run_not_found")?;
-                if job.state.terminal() {
-                    return Ok(Some(serde_json::json!({"kind":"workflow_run","run":job})));
-                }
-                Ok(None)
+                workflow_completion_evidence(
+                    &job,
+                    self.principal(identity)?,
+                    &self.source.instance.instance_id,
+                )
             }
             catalog::AutomationRule::WebhookEvent { .. } => Ok(None),
             _ => Ok(None),
@@ -788,12 +783,10 @@ impl WaitAutomationApplication {
         let principal = self.principal(identity)?.to_owned();
         let rule_ref = Self::rule_ref(&principal, &session_ref, &key);
         if let Some(existing) = self.read_rule(&principal, &rule_ref)? {
-            if existing.session_ref != session_ref
-                || existing.request_key != key
-                || existing.rule != original
-            {
-                return Err("idempotency_conflict");
-            }
+            check_retry(
+                (&existing.session_ref, &existing.request_key, &existing.rule),
+                (&session_ref, &key, &original),
+            )?;
             self.authorized_rule(identity, &rule_ref, false)?;
             self.ensure_state(&existing)?;
             if self.read_state(&existing)?.1.phase != "confirmed" {
@@ -823,6 +816,7 @@ impl WaitAutomationApplication {
                         .await?
                         .ok_or("completion_identity_unavailable")?,
                 );
+                resume_after::check_turn(&original, &proof)?;
                 dependencies.push(proof);
             }
         }
@@ -858,12 +852,10 @@ impl WaitAutomationApplication {
             .map_err(|_| "store_unavailable")?;
         let admitted = if let Some(raw) = saved {
             let saved = Self::decode_rule(&raw, &principal, Some(&rule_ref))?;
-            if saved.rule != original
-                || saved.session_ref != session_ref
-                || saved.request_key != key
-            {
-                return Err("idempotency_conflict");
-            }
+            check_retry(
+                (&saved.session_ref, &saved.request_key, &saved.rule),
+                (&session_ref, &key, &original),
+            )?;
             saved
         } else {
             let migration = self
@@ -876,14 +868,7 @@ impl WaitAutomationApplication {
             let now = now_ms()?;
             let mut baseline = None;
             let due = match &original {
-                catalog::AutomationRule::Timer {
-                    trigger: catalog::TimerTrigger::Delay { delay_ms },
-                    ..
-                } => Some(now.checked_add(*delay_ms).ok_or("invalid_timer")?),
-                catalog::AutomationRule::Timer {
-                    trigger: catalog::TimerTrigger::At { at },
-                    ..
-                } => Some(parse_at(at)?),
+                catalog::AutomationRule::Timer { trigger, .. } => Some(deadline(now, trigger)?),
                 _ => None,
             };
             if let Some(observation) = self.initial_observation(&original).await? {
@@ -978,14 +963,14 @@ impl WaitAutomationApplication {
         }
         state.delivery_task = Some(Self::task_id(rule));
         if !state.wake_cancelled {
-            state.phase = delivery_phase(&intent)?.into();
+            state.apply_intent(rule, &intent)?;
             if matches!(state.phase.as_str(), "confirmed" | "rejected")
                 && state.completed_at.is_none()
             {
                 state.completed_at = Some(utc_millis(now_ms()?)?);
             }
         }
-        let _ = self.state_cas(rule, revision, &state)?;
+        self.persist_receipt(rule, revision, state).await?;
         self.snapshot(rule)
     }
     async fn reconcile_rule(
@@ -1008,8 +993,11 @@ impl WaitAutomationApplication {
         if state.settled() {
             return self.snapshot(rule);
         }
-        if state.phase == "armed" && cloud_wait_session(&rule.session_ref).is_none()
-            && !(*capability.get_or_init(|| self.refresh_automatic_continuation()).await)?
+        if state.phase == "armed"
+            && cloud_wait_session(&rule.session_ref).is_none()
+            && !(*capability
+                .get_or_init(|| self.refresh_automatic_continuation())
+                .await)?
         {
             state.phase = "failed".into();
             state.detail = Some(CONTINUATION_UNSUPPORTED.into());
@@ -1030,14 +1018,16 @@ impl WaitAutomationApplication {
             let _ = self.state_cas(rule, revision, &state)?;
             return self.snapshot(rule);
         }
-        if matches!(
-            state.phase.as_str(),
-            "dispatching" | "delivery_unknown" | "waiting_receipt"
-        ) {
+        if recover(Wait::snapshot(rule, &state), None)? == "delivery_unknown" {
             state.phase = "delivery_unknown".into();
             state.detail = Some(
                 "dispatch admission receipt unavailable; automatic resend is forbidden".into(),
             );
+            let _ = self.state_cas(rule, revision, &state)?;
+            return self.snapshot(rule);
+        }
+        if resume_after::expired(&rule.rule, now_ms()?)? {
+            state.cancel("wait_expired");
             let _ = self.state_cas(rule, revision, &state)?;
             return self.snapshot(rule);
         }
@@ -1055,8 +1045,8 @@ impl WaitAutomationApplication {
             Err(code) => return Err(code),
         }
         let external_evidence = self.external_condition(identity, rule).await?;
-        if let Some(due) = rule.due_unix_ms {
-            if now_ms()? < due {
+        if rule.due_unix_ms.is_some() {
+            if !self.timer_ready(rule, revision, &mut state).await? {
                 return self.snapshot(rule);
             }
         } else if rule.kind() == "session_completion" {
@@ -1093,13 +1083,17 @@ impl WaitAutomationApplication {
                 return self.snapshot(rule);
             }
             (revision, state) = self.read_state(rule)?;
-            if state.settled() || state.completed_dependencies.len() != rule.dependencies.len() {
+            if !Wait::snapshot(rule, &state).ready(0) {
                 return self.snapshot(rule);
             }
         }
+        if resume_after::expired(&rule.rule, now_ms()?)? {
+            state.cancel("wait_expired");
+            let _ = self.state_cas(rule, revision, &state)?;
+            return self.snapshot(rule);
+        }
         if let Some(evidence) = external_evidence {
-            state.phase = "dispatching".into();
-            state.detail = None;
+            state.begin_dispatch()?;
             if !self.state_cas(rule, revision, &state)? {
                 return self.snapshot(rule);
             }
@@ -1131,24 +1125,14 @@ impl WaitAutomationApplication {
             let (revision, mut state) = self.read_state(rule)?;
             if let Some(intent) = self.intent_state(rule)? {
                 state.delivery_task = Some(Self::task_id(rule));
-                if !state.wake_cancelled {
-                    state.phase = delivery_phase(&intent)?.into();
-                }
+                state.apply_intent(rule, &intent)?;
             } else if !state.wake_cancelled {
                 let none = result
                     .as_ref()
                     .and_then(|r| r.structured_content.as_ref())
                     .and_then(|v| v.get("effect"))
                     == Some(&json!("none"));
-                state.phase = if none { "armed" } else { "delivery_unknown" }.into();
-                state.detail = Some(
-                    if none {
-                        "wake deferred; no canonical admission"
-                    } else {
-                        "wake outcome unknown; automatic resend is forbidden"
-                    }
-                    .into(),
-                );
+                state.missing_intent(none);
             }
             if matches!(state.phase.as_str(), "confirmed" | "rejected")
                 && state.completed_at.is_none()
@@ -1176,8 +1160,7 @@ impl WaitAutomationApplication {
             }
             Err(code) => return Err(code),
         };
-        state.phase = "dispatching".into();
-        state.detail = None;
+        state.begin_dispatch()?;
         if !Self::state_cas_locked(
             &mut wait_sources::locked_for(&mut locked, &rule.target)?.writer,
             rule,
@@ -1227,7 +1210,7 @@ impl WaitAutomationApplication {
                     state.completed_at = Some(utc_millis(now_ms()?)?);
                 }
                 Ok(Err(error)) => {
-                    state.phase = "delivery_unknown".into();
+                    state.phase = cloud_failure_phase(&error).into();
                     state.detail = Some(error.code.into());
                 }
                 Err(_) => {
@@ -1258,24 +1241,14 @@ impl WaitAutomationApplication {
         let (revision, mut state) = self.read_state(rule)?;
         if let Some(intent) = self.intent_state(rule)? {
             state.delivery_task = Some(Self::task_id(rule));
-            if !state.wake_cancelled {
-                state.phase = delivery_phase(&intent)?.into();
-            }
+            state.apply_intent(rule, &intent)?;
         } else if !state.wake_cancelled {
             let none = result
                 .as_ref()
                 .and_then(|r| r.structured_content.as_ref())
                 .and_then(|v| v.get("effect"))
                 == Some(&json!("none"));
-            state.phase = if none { "armed" } else { "delivery_unknown" }.into();
-            state.detail = Some(
-                if none {
-                    "wake deferred; no canonical admission"
-                } else {
-                    "wake outcome unknown; automatic resend is forbidden"
-                }
-                .into(),
-            );
+            state.missing_intent(none);
         }
         if matches!(state.phase.as_str(), "confirmed" | "rejected") && state.completed_at.is_none()
         {
@@ -1283,26 +1256,6 @@ impl WaitAutomationApplication {
         }
         let _ = self.state_cas(rule, revision, &state)?;
         self.snapshot(rule)
-    }
-    pub async fn reconcile_registered(&self, identity: &ConnectionIdentity) {
-        let Ok(principal) = self.principal(identity) else {
-            return;
-        };
-        if !super::automation_driver::has_rule_hint(&self.authority, &Self::scope(principal)) {
-            return;
-        }
-        let Ok(rules) = self.rules(principal) else {
-            return;
-        };
-        let capability = tokio::sync::OnceCell::new();
-        for rule in rules {
-            if let Err(reason) = self.reconcile_rule(identity, &rule, &capability).await {
-                eprintln!(
-                    "wait rule reconciliation failed: rule_ref={} reason={reason}",
-                    rule.rule_ref
-                );
-            }
-        }
     }
     fn change(
         &self,
@@ -1317,20 +1270,9 @@ impl WaitAutomationApplication {
         };
         self.ensure_state(&rule)?;
         let (actual, mut state) = self.read_state(&rule)?;
-        if state.phase == phase {
+        if !state.change_phase(actual, revision, phase)? {
             return self.snapshot(&rule);
         }
-        if actual != revision {
-            return Err("revision_conflict");
-        }
-        if matches!(state.phase.as_str(), "confirmed" | "rejected" | "failed" | "cancelled")
-            && phase != "cancelled"
-        {
-            return Err("wait_already_resolved");
-        }
-        state.phase = phase.into();
-        state.wake_cancelled = true;
-        state.cancel_generation = state.cancel_generation.saturating_add(1);
         if !self.state_cas(&rule, revision, &state)? {
             return Err("revision_conflict");
         }
@@ -1354,6 +1296,7 @@ impl WaitAutomationApplication {
                 catalog::AutomationRule::Timer {
                     trigger: b,
                     wake_message,
+                    ..
                 },
             ) if a == b => wake_message,
             (
@@ -1363,6 +1306,7 @@ impl WaitAutomationApplication {
                 catalog::AutomationRule::SessionCompletion {
                     dependencies: b,
                     wake_message,
+                    ..
                 },
             ) if a == b => wake_message,
             _ => return Err("wait_trigger_immutable"),
@@ -1510,7 +1454,7 @@ impl WaitAutomationApplication {
         Ok(value)
     }
 
-    fn wait_status_current(
+    pub(crate) fn wait_status_current(
         &self,
         identity: &ConnectionIdentity,
         native: &str,
@@ -1623,14 +1567,36 @@ impl WaitAutomationApplication {
         Ok(blocked)
     }
 }
-impl AutomationTick for WaitAutomationApplication {
-    fn tick<'a>(
-        &'a self,
-        identity: &'a ConnectionIdentity,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        Box::pin(self.reconcile_registered(identity))
+
+fn cloud_failure_phase(error: &crate::application::completion::ParentSinkError) -> &'static str {
+    if error.code == "cloud_sender_unreachable" {
+        "armed"
+    } else {
+        "delivery_unknown"
     }
 }
+
+#[cfg(test)]
+mod cloud_failure_tests {
+    use super::*;
+
+    #[test]
+    fn confirmed_pre_send_failure_rearms_but_unknown_send_does_not() {
+        assert_eq!(
+            cloud_failure_phase(&crate::application::completion::ParentSinkError::unknown(
+                "cloud_sender_unreachable"
+            )),
+            "armed"
+        );
+        assert_eq!(
+            cloud_failure_phase(&crate::application::completion::ParentSinkError::unknown(
+                "browser_chat_send_unconfirmed"
+            )),
+            "delivery_unknown"
+        );
+    }
+}
+
 impl ApplicationPort for WaitAutomationApplication {
     fn call<'a>(
         &'a self,
@@ -1783,22 +1749,14 @@ fn reject_cycle(
             return Err("wait_dependency_cycle");
         }
         if seen.insert(session.clone())
-            && let Some(next) = graph.get(&session) {
-                pending.extend(next.iter().cloned());
-            }
+            && let Some(next) = graph.get(&session)
+        {
+            pending.extend(next.iter().cloned());
+        }
     }
     Ok(())
 }
 
-fn delivery_phase(intent: &str) -> Result<&'static str> {
-    match intent {
-        "confirmed" => Ok("confirmed"),
-        "rejected" => Ok("rejected"),
-        "admitted" => Ok("waiting_receipt"),
-        "unknown" | "prepared" | "dispatching" => Ok("delivery_unknown"),
-        _ => Err("delivery_state_invalid"),
-    }
-}
 fn now_ms() -> Result<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1815,16 +1773,6 @@ fn utc_millis(ms: u64) -> Result<String> {
         return Err("invalid_timer");
     }
     Ok(t.to_rfc3339_opts(SecondsFormat::Millis, true))
-}
-fn parse_at(at: &str) -> Result<u64> {
-    if at.len() > 128 {
-        return Err("invalid_timer");
-    }
-    DateTime::parse_from_rfc3339(at)
-        .map_err(|_| "invalid_timer")?
-        .timestamp_millis()
-        .try_into()
-        .map_err(|_| "invalid_timer")
 }
 pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -1868,8 +1816,7 @@ impl CronSchedule {
         )
         .ok_or("invalid_timer")?;
         let mut candidate = start
-            .with_minute(0)
-            .and_then(|t| t.with_second(0))
+            .with_second(0)
             .and_then(|t| t.with_nanosecond(0))
             .ok_or("invalid_timer")?;
         if candidate <= start {
@@ -2018,7 +1965,10 @@ pub(super) fn cancel_for_stop(
             },
             None => WaitState::new(&rule),
         };
-        if matches!(state.phase.as_str(), "confirmed" | "rejected" | "failed" | "cancelled") {
+        if matches!(
+            state.phase.as_str(),
+            "confirmed" | "rejected" | "failed" | "cancelled"
+        ) {
             continue;
         }
         state.cancel("HumanStop cancelled this wait; releasing the hold does not reauthorize it");
@@ -2063,7 +2013,7 @@ pub(super) fn wake_cancelled(
     key: &str,
 ) -> std::result::Result<bool, super::GateError> {
     let Some(reference) = key.strip_prefix("wait-wake:") else {
-        return Ok(false);
+        return super::mcp_stop::stall::cancelled(c, principal, target, key);
     };
     let scope = WaitAutomationApplication::scope(principal);
     let raw: String = c
@@ -2115,3 +2065,11 @@ pub(super) fn wake_cancelled(
     }
     Ok(false)
 }
+
+#[path = "wait_evidence.rs"]
+mod wait_evidence;
+use wait_evidence::workflow_completion_evidence;
+
+#[cfg(test)]
+#[path = "wait_evidence_tests.rs"]
+mod workflow_evidence_tests;

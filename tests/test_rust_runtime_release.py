@@ -39,17 +39,17 @@ class RustRuntimeReleaseTests(unittest.TestCase):
     def test_rust_promote_uses_rust_rollout_coordinator(self):
         args = MODULE.parser().parse_args([
             "--runtime", "rust-http", "--catalog", "/tmp/herder-fleet",
-            "--release-proof", "/tmp/proof.json", "promote", "--sha", "a" * 40,
+            "promote", "--sha", "a" * 40,
         ])
         command = MODULE.promote_command(args, "a" * 40, "b" * 40)
         self.assertIn("rollout-rust-http.py", " ".join(command))
         self.assertIn("--previous-sha", command)
-        self.assertIn("--release-proof", command)
+        self.assertNotIn("--lease-client", command)
+        self.assertNotIn("--trusted-owner-profile", command, "inherit the active profile set under lock")
 
     def test_rust_promote_carries_all_harness_owner_profiles(self):
         args = MODULE.parser().parse_args([
             "--runtime", "rust-http", "--catalog", "/tmp/herder-fleet",
-            "--release-proof", "/tmp/proof.json",
             "--trusted-owner-profile", "/profiles/codex.json",
             "--trusted-owner-profile", "/profiles/zcode.json",
             "--trusted-owner-profile", "/profiles/chatgpt.json",
@@ -67,10 +67,46 @@ class RustRuntimeReleaseTests(unittest.TestCase):
             "/profiles/chatgpt.json",
         ])
 
+    def test_cli_rejects_non_deployable_revision_before_acquiring_lock(self):
+        with tempfile.TemporaryDirectory() as fleet:
+            args = ["rollout-rust-http.py", "--fleet-dir", fleet, "--sha", "a" * 40,
+                    "--previous-sha", "b" * 40, "--apply"]
+            with (patch.object(ROLLOUT_MODULE.sys, "argv", args),
+                  patch.object(ROLLOUT_MODULE, "running_release_sha", return_value=None),
+                  patch.object(ROLLOUT_MODULE.main_guard, "check_deployable",
+                               side_effect=RuntimeError("lineage_unverified")) as guard,
+                  patch.object(ROLLOUT_MODULE, "RolloutLock") as lock):
+                with self.assertRaisesRegex(RuntimeError, "lineage_unverified"):
+                    ROLLOUT_MODULE.main()
+                self.assertEqual(guard.call_args.args[1:], ("b" * 40, "a" * 40))
+                lock.assert_not_called()
+
+    def test_cli_rechecks_running_revision_under_the_locks(self):
+        with tempfile.TemporaryDirectory() as fleet:
+            args = ["rollout-rust-http.py", "--fleet-dir", fleet, "--sha", "a" * 40,
+                    "--previous-sha", "b" * 40, "--apply"]
+            with (patch.object(ROLLOUT_MODULE.sys, "argv", args),
+                  patch.object(ROLLOUT_MODULE, "running_release_sha",
+                               side_effect=["c" * 40, "d" * 40]),
+                  patch.object(ROLLOUT_MODULE.main_guard, "check_deployable") as guard,
+                  patch.object(ROLLOUT_MODULE.main_guard, "reconcile_live") as reconcile,
+                  patch.object(ROLLOUT_MODULE, "RolloutLock"), \
+                  patch.object(ROLLOUT_MODULE, "apply", return_value={"state": "completed"}) as apply_mock):
+                ROLLOUT_MODULE.main()
+            self.assertEqual(guard.call_count, 2, "early refusal plus the authoritative under-lock check")
+            early, under = guard.call_args_list
+            self.assertEqual(early.kwargs.get("extra_live_shas"), ["c" * 40])
+            self.assertIsNone(early.kwargs.get("fetch"))
+            self.assertEqual(under.kwargs.get("extra_live_shas"), ["d" * 40],
+                             "the running revision is re-read under the locks")
+            self.assertIs(under.kwargs.get("fetch"), False)
+            self.assertEqual(reconcile.call_args.args, (None, None, "d" * 40))
+            self.assertEqual(apply_mock.call_args.args[0].sha, "a" * 40)
+
+
     def test_rust_promote_carries_the_auth_config(self):
         args = MODULE.parser().parse_args([
             "--runtime", "rust-http", "--catalog", "/tmp/herder-fleet",
-            "--release-proof", "/tmp/proof.json",
             "--public-origin", "https://herder.example.test",
             "--auth-config", "/protected/http-auth.json",
             "promote", "--sha", "a" * 40,
@@ -126,23 +162,25 @@ class RustRolloutAcceptanceTests(unittest.TestCase):
         self.current = self.catalog / "current"
         self.dropin = self.root / "service.d/zzzz-rust-runtime.conf"
         self.dropin.parent.mkdir()
+        self.profile = self.root / "owner.json"
+        self.profile.write_text(json.dumps({"database": str(self.root / "owner.db")}))
         self.args = Namespace(fleet_dir=self.catalog, unit="agent-herder.service",
                               previous_sha=self.BLUE, sha=self.GREEN, rollback=False,
-                              port=18787, owner_profiles=[Path("/new/owner.json")],
+                              port=18787, owner_profiles=[self.profile],
                               public_origin=None, auth_config=None, web_root=Path("/new/web"),
                               restart_cmd="test-restart")
         self.config.write_bytes(self.config_bytes(self.BLUE, self.blue, 19999))
         self.dropin.write_bytes(ROLLOUT_MODULE.render_service_command(
-            self.blue, 19999, [Path("/old/owner.json")], Path("/old/web"),
+            self.blue, 19999, [self.profile], Path("/old/web"),
             "https://old.example.test",
         ))
         self.current.symlink_to(self.blue.parent)
-        self.gate = Mock()
         self.addCleanup(patch.stopall)
         patch.object(ROLLOUT_MODULE, "paths", return_value={
             "config": self.config, "current": self.current, "dropin": self.dropin,
         }).start()
         self.run = patch.object(ROLLOUT_MODULE.subprocess, "run").start()
+        self.quiesce = patch.object(ROLLOUT_MODULE, "quiesce_unit").start()
         self.generation = patch.object(ROLLOUT_MODULE, "active_generation", return_value=(15, "new")).start()
         self.probe = patch.object(ROLLOUT_MODULE, "mcp_ready", return_value=True).start()
 
@@ -161,22 +199,29 @@ class RustRolloutAcceptanceTests(unittest.TestCase):
                            "binary": str(binary), "binarySha256": ROLLOUT_MODULE.digest(binary),
                            "port": port, "unrelated": "preserved on rollback"}).encode()
 
-    def test_promote_checks_lineage_authority_and_mcp_before_receipt(self):
-        self.gate.check.side_effect = lambda: self.assertFalse(
-            (self.catalog / "ci-receipts" / f"{self.GREEN}.rust.json").exists())
-        result = ROLLOUT_MODULE.apply(self.args, self.gate)
-        self.gate.candidate_descends_from.assert_called_once_with(self.BLUE, self.GREEN)
-        self.gate.check.assert_called_once()
-        self.assertEqual(self.gate.compare_revision.call_args_list[-1].args, (self.config, self.GREEN))
+    def test_promote_checks_mcp_before_receipt(self):
+        receipt = self.catalog / "ci-receipts" / f"{self.GREEN}.rust.json"
+        def ready(*_args):
+            self.assertFalse(receipt.exists())
+            return True
+
+        self.probe.side_effect = ready
+        result = ROLLOUT_MODULE.apply(self.args, Mock())
         self.assertEqual(self.probe.call_args.args[:2], (18787, "https://old.example.test"))
         self.assertTrue(result["mcpReady"])
 
-    def test_lineage_failure_cannot_restart_or_modify_current(self):
-        self.gate.candidate_descends_from.side_effect = RuntimeError("lineage_unverified")
-        with self.assertRaisesRegex(RuntimeError, "lineage_unverified"):
-            ROLLOUT_MODULE.apply(self.args, self.gate)
+    def test_promote_refuses_when_no_snapshot_can_be_restored(self):
+        # A Rust->Rust promote without an existing drop-in cannot be rolled back:
+        # it must be refused before the unit is stopped, not after the receipt.
+        self.dropin.unlink()
+        with patch.object(ROLLOUT_MODULE, "candidate",
+                          return_value=(self.green, {"binary_sha256": ROLLOUT_MODULE.digest(self.green)})):
+            with self.assertRaisesRegex(ValueError, "rust_launch_snapshot_invalid"):
+                ROLLOUT_MODULE.apply(self.args, Mock())
         self.run.assert_not_called()
+        self.quiesce.assert_not_called()
         self.assertEqual(self.current.resolve(), self.blue.parent)
+
 
     def test_systemd_active_without_mcp_restores_old_launch(self):
         old = [self.config.read_bytes(), self.dropin.read_bytes(), self.current.readlink()]
@@ -184,25 +229,25 @@ class RustRolloutAcceptanceTests(unittest.TestCase):
         with patch.object(ROLLOUT_MODULE.time, "monotonic", side_effect=[0, 1, 2, 31]), \
              patch.object(ROLLOUT_MODULE.time, "sleep"):
             with self.assertRaisesRegex(ValueError, "rust_runtime_readback_timeout"):
-                ROLLOUT_MODULE.apply(self.args, self.gate)
+                ROLLOUT_MODULE.apply(self.args, Mock())
         self.assertEqual(old, [self.config.read_bytes(), self.dropin.read_bytes(), self.current.readlink()])
         self.assertFalse((self.catalog / "ci-receipts" / f"{self.GREEN}.rust.json").exists())
 
-    def test_changed_generation_after_authority_check_cannot_be_accepted(self):
+    def test_changed_generation_after_mcp_readback_cannot_be_accepted(self):
         self.generation.side_effect = [(15, "first"), (15, "first"), (15, "second")]
         with self.assertRaisesRegex(ValueError, "rust_runtime_generation_changed"):
-            ROLLOUT_MODULE.apply(self.args, self.gate)
+            ROLLOUT_MODULE.apply(self.args, Mock())
         self.assertFalse((self.catalog / "ci-receipts" / f"{self.GREEN}.rust.json").exists())
 
     def test_manual_rollback_restores_saved_origin_profiles_port_and_config(self):
         old = [self.config.read_bytes(), self.dropin.read_bytes(), self.current.readlink()]
         self.args.public_origin = "https://new.example.test"
-        ROLLOUT_MODULE.apply(self.args, self.gate)
-        self.gate.reset_mock()
+        ROLLOUT_MODULE.apply(self.args, Mock())
+        self.run.reset_mock()
+        self.run.return_value.returncode = 0
         self.args.previous_sha, self.args.sha = self.GREEN, self.BLUE
         self.args.rollback = True
-        result = ROLLOUT_MODULE.apply(self.args, self.gate)
-        self.gate.candidate_descends_from.assert_not_called()
+        result = ROLLOUT_MODULE.apply(self.args, Mock())
         self.assertEqual(old, [self.config.read_bytes(), self.dropin.read_bytes(), self.current.readlink()])
         self.assertEqual(self.probe.call_args.args[:2], (19999, "https://old.example.test"))
         self.assertEqual(result["sha"], self.BLUE)
@@ -214,7 +259,7 @@ class RustRolloutAcceptanceTests(unittest.TestCase):
         current["runtime"] = "node"
         self.config.write_bytes(json.dumps(current).encode())
         self.dropin.unlink()
-        ROLLOUT_MODULE.apply(self.args, self.gate)
+        ROLLOUT_MODULE.apply(self.args, Mock())
         self.assertIn(f"--public-origin {ROLLOUT_MODULE.DEFAULT_PUBLIC_ORIGIN}\n",
                       self.dropin.read_text())
         self.assertEqual(self.probe.call_args.args[:2],
@@ -223,7 +268,7 @@ class RustRolloutAcceptanceTests(unittest.TestCase):
     def test_explicit_auth_config_is_rendered_into_the_launch(self):
         # An explicit auth file is the way a rollout keeps the built-in OAuth door off.
         self.args.auth_config = Path("/protected/http-auth.json")
-        ROLLOUT_MODULE.apply(self.args, self.gate)
+        ROLLOUT_MODULE.apply(self.args, Mock())
         self.assertIn(
             " --auth-config /protected/http-auth.json --web-root /new/web"
             " --public-origin https://old.example.test\n",
@@ -233,7 +278,7 @@ class RustRolloutAcceptanceTests(unittest.TestCase):
     def test_relative_auth_config_cannot_be_rendered(self):
         self.args.auth_config = Path("http-auth.json")
         with self.assertRaisesRegex(ValueError, "rust_auth_config_invalid"):
-            ROLLOUT_MODULE.apply(self.args, self.gate)
+            ROLLOUT_MODULE.apply(self.args, Mock())
         self.run.assert_not_called()
 
 

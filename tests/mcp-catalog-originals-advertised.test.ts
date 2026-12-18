@@ -39,7 +39,7 @@ describe("the consolidated catalog (v2: selector facades plus protected proofs)"
 
   it("advertises the selector facades over the superseded originals", async () => {
     const names = await advertisedNames();
-    for (const facade of ["stop", "rename", "session_info", "list_sessions", "search", "model", "service_tier", "session_queue", "job", "coordination_note", "resume_after", "cadence", "human_request", "workspace", "read_message", "export_transcript", "browser_wake", "chatgpt_wake", "session_lineage", "deliver"]) {
+    for (const facade of ["stop", "rename", "session_info", "list_sessions", "search", "model", "service_tier", "session_queue", "job", "coordination_note", "human_request", "workspace", "read_message", "export_transcript", "browser_wake", "chatgpt_wake", "session_lineage", "deliver"]) {
       expect(names).toContain(facade);
     }
   });

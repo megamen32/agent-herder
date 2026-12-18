@@ -1,0 +1,207 @@
+//! Pure discovery and admission state. No automation is registered here.
+#![allow(dead_code)]
+mod edge; mod off; mod roles; mod discovery; mod backoff; mod ask_queue; mod tick;
+
+use crate::adapters::chatgpt::{
+    NormalizedMessage, Role,
+    autopilot_commands::{Command, DetectionError, detect_commands, initial_context},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+pub const MISSING_ANSWER: &str = "не вижу предыдущего ответа в хвосте переписки; отправьте в чат любое сообщение и дождитесь ответа";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Start {
+    pub command_id: String,
+    pub manual_key: String,
+    pub hint: Option<String>,
+    pub preceding: Vec<NormalizedMessage>,
+    pub previous_answer: Option<NormalizedMessage>,
+    pub blocked_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Active {
+    pub start: Start,
+    pub off_requested: bool,
+    pub run_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChatRecord {
+    pub version: u64,
+    pub profile: String,
+    pub chat: String,
+    pub cursor: Option<String>,
+    pub last_answer: Option<NormalizedMessage>,
+    pub active: Option<Active>,
+    pub queue: Vec<Start>,
+    #[serde(default)]
+    pub roles: Option<roles::Reservation>,
+    #[serde(default)]
+    pub runtime: tick::Runtime,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CasToken {
+    pub revision: u64,
+    pub existed: bool,
+    pub lifetime: Option<u64>,
+}
+
+fn retry_matches(metadata: &serde_json::Value, args: &serde_json::Value, lifetime: Option<u64>) -> bool {
+    let same_lifetime = match lifetime {
+        None => metadata["definition_lifetime"].is_null(),
+        Some(deleted) => metadata["definition_lifetime"].as_u64() == Some(deleted)
+            || metadata["definition_revision"].as_u64().is_some_and(|revision| revision > deleted),
+    };
+    same_lifetime && metadata["args"] == *args && metadata["requested_cpu_limit_ms"].is_null()
+}
+
+pub fn cas_decision(expected: CasToken, current: CasToken) -> Option<u64> {
+    (expected == current).then(|| current.revision.checked_add(1)).flatten()
+}
+
+impl ChatRecord {
+    pub fn new(profile: &str, chat: &str) -> Self {
+        Self {
+            version: 0,
+            profile: profile.into(),
+            chat: chat.into(),
+            cursor: None,
+            last_answer: None,
+            active: None,
+            queue: Vec::new(),
+            roles: None,
+            runtime: Default::default(),
+        }
+    }
+}
+
+pub fn manual_key(profile: &str, chat: &str, command: &str) -> String {
+    // Admission caps keys at 200 bytes; a digest also avoids ambiguous tuples.
+    let bytes = serde_json::to_vec(&(profile, chat, command)).expect("strings serialize");
+    format!("autopilot:{}", super::digest(&bytes))
+}
+
+pub fn previous_answer(
+    messages: &[NormalizedMessage],
+    saved: Option<&NormalizedMessage>,
+) -> Result<NormalizedMessage, &'static str> {
+    messages
+        .iter()
+        .rev()
+        .find(|m| {
+            m.role == Role::Assistant
+                && m.end_turn == Some(true)
+                && m.completion_status.as_deref() == Some("finished_successfully")
+        })
+        .cloned()
+        .or_else(|| saved.cloned())
+        .ok_or(MISSING_ANSWER)
+}
+
+fn apply_messages(
+    record: &ChatRecord,
+    messages: &[NormalizedMessage],
+    own_ids: &HashSet<String>,
+) -> Result<ChatRecord, DetectionError> {
+    let (cursor, commands, _) = detect_commands(
+        messages,
+        record.cursor.as_deref(),
+        own_ids,
+        record.last_answer.as_ref(),
+    )?;
+    let mut next = record.clone();
+    for command in commands {
+        match command.command {
+            Command::Off => {
+                if let Some(active) = &mut next.active {
+                    active.off_requested = true;
+                }
+                next.queue.clear();
+            }
+            Command::Start(hint) => {
+                let context = initial_context(
+                    messages,
+                    &command.id,
+                    hint.as_deref(),
+                    own_ids,
+                    record.last_answer.as_ref(),
+                )?;
+                let answer = previous_answer(&context.preceding, record.last_answer.as_ref());
+                next.queue.push(Start {
+                    manual_key: manual_key(&record.profile, &record.chat, &command.id),
+                    command_id: command.id,
+                    hint,
+                    preceding: context.preceding,
+                    previous_answer: answer.as_ref().ok().cloned(),
+                    blocked_reason: answer.err().map(str::to_owned),
+                });
+            }
+        }
+    }
+    next.cursor = cursor;
+    next.last_answer = previous_answer(messages, record.last_answer.as_ref()).ok();
+    next.version += 1;
+    Ok(next)
+}
+
+/// A reader must positively establish that no visible message was omitted.
+pub fn apply_complete_messages(
+    record: &ChatRecord,
+    messages: &[NormalizedMessage],
+    own_ids: &HashSet<String>,
+    complete: bool,
+) -> Result<ChatRecord, DetectionError> {
+    if record.cursor.is_some() && !complete {
+        return Err(DetectionError::BoundaryLost);
+    }
+    apply_messages(record, messages, own_ids)
+}
+
+pub fn apply_complete_snapshot(
+    record: &ChatRecord,
+    snapshot: &crate::adapters::chatgpt::passive::ConversationSnapshot,
+    own_ids: &HashSet<String>,
+) -> Result<ChatRecord, DetectionError> {
+    let complete = crate::adapters::chatgpt::passive::snapshot_complete(snapshot.omitted, snapshot.contiguous_tail_start.as_deref(), record.cursor.as_deref(), &snapshot.messages);
+    let mut next = apply_complete_messages(record, &snapshot.messages, own_ids, complete)?;
+    if snapshot.omitted != Some(false) && record.cursor.is_some() {
+        for start in next.queue.iter_mut().filter(|start| !record.queue.iter().any(|old| old.manual_key == start.manual_key)) {
+            start.blocked_reason = Some("Предыдущая история переписки усечена".into());
+        }
+    }
+    Ok(next)
+}
+
+pub fn claim_next(record: &ChatRecord) -> Option<ChatRecord> {
+    if record.active.is_some() || record.queue.first().is_none_or(|start| start.blocked_reason.is_some()) {
+        return None;
+    }
+    let mut next = record.clone();
+    next.active = Some(Active {
+        start: next.queue.remove(0),
+        off_requested: false,
+        run_id: None,
+    });
+    next.version += 1;
+    Some(next)
+}
+
+/// Boundary for a future cron integration; implementations must compare revisions
+/// atomically and reuse the exact saved start arguments on admission retries.
+pub trait DiscoveryEdge {
+    type Error;
+    fn load(&self, profile: &str, chat: &str) -> Result<(ChatRecord, CasToken), Self::Error>;
+    fn compare_and_set(
+        &self,
+        record: &ChatRecord,
+        expected_version: CasToken,
+    ) -> Result<bool, Self::Error>;
+    fn admit(&self, start: &Start) -> Result<String, Self::Error>;
+}
+
+#[cfg(test)]
+mod tests;

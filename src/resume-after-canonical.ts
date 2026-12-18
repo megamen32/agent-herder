@@ -1,17 +1,9 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { CanonicalAutomationClient } from "./canonical-herder.js";
-import { CanonicalHerderError, requireCanonicalMigrationReady } from "./canonical-herder.js";
+import { type CanonicalAutomationClient, CanonicalHerderError, requireCanonicalMigrationReady } from "./canonical-herder.js";
 import { readRetainedResumeAfter } from "./canonical-migration.js";
-import { DEFAULT_RESUME_AFTER_MESSAGE, validRfc3339Instant } from "./resume-after.js";
-import type { ResumeAfterBackend, ResumeAfterRequest, ResumeAfterTrigger, ResumeAfterWait, SessionRef } from "./resume-after.js";
-
 type ObjectValue = Record<string, unknown>;
-type CanonicalRule = { kind: "timer"; trigger: { kind: "delay"; delay_ms: number } | { kind: "at"; at: string }; wake_message: string }
-  | { kind: "session_completion"; dependencies: string[]; wake_message: string };
-const key = (ref: SessionRef): string => JSON.stringify(
-  ref.hostId === undefined ? [ref.harness, ref.sessionId] : [ref.harness, ref.sessionId, ref.hostId],
-);
+const key = (ref: SessionRef) => JSON.stringify([ref.harness, ref.sessionId, ...(ref.hostId ? [ref.hostId] : [])]);
 const cloudWaitRef = (ref: SessionRef): string | undefined =>
   ref.harness === "claude" && ref.hostId === "claude-web" ? `claude-web:${ref.sessionId}` : undefined;
 const object = (value: unknown): ObjectValue => {
@@ -23,46 +15,41 @@ const exact = (value: unknown): value is string => typeof value === "string" && 
 const publicId = (value: string): boolean => /^wait-rule:[a-f0-9]{64}$/.test(value);
 const legacyId = (value: string): boolean => /^wait_[a-f0-9]{32}$/.test(value);
 const facadeKey = (value: unknown): value is string => typeof value === "string" && /^resume-after:wait_[a-f0-9]{32}$/.test(value);
-const phaseState: Record<string, ResumeAfterWait["state"]> = {
+const phaseState: Record<string, WaitRecord["state"]> = {
   armed: "waiting", paused: "delivery_blocked", cancelled: "cancelled", dispatching: "dispatching",
   waiting_receipt: "delivery_unknown", delivery_unknown: "delivery_unknown", confirmed: "resumed", rejected: "delivery_blocked",
   failed: "delivery_failed",
 };
-
-function fingerprint(wait: Pick<ResumeAfterWait, "owner" | "dependencies" | "message" | "trigger" | "humanRequestId" | "expiresAt">): string {
+function fingerprint(wait: Pick<WaitRecord, "owner" | "dependencies" | "message" | "trigger" | "humanRequestId" | "expiresAt">): string {
   return JSON.stringify({ owner: wait.owner, dependencies: wait.dependencies, message: wait.message,
     ...(wait.trigger ? { trigger: wait.trigger } : {}), ...(wait.humanRequestId ? { humanRequestId: wait.humanRequestId } : {}),
     ...(wait.expiresAt ? { expiresAt: wait.expiresAt } : {}),
   });
 }
-
-/** Preserve the legacy retry key without computing a new due time in the facade. */
-export function canonicalResumeRequest(input: ResumeAfterRequest): {
+export function canonicalResumeRequest(input: WaitRequest): {
   legacyId: string; requestKey: string; owner: SessionRef; dependencies: SessionRef[]; message: string; fingerprint: string;
 } {
   const valid = (ref: SessionRef): boolean => Boolean(ref && exact(ref.harness) && exact(ref.sessionId) && (ref.hostId === undefined || exact(ref.hostId)));
   if (!valid(input.owner)) throw new Error("An exact owner session is required");
-  if (input.humanRequestId !== undefined || input.expiresAt !== undefined) throw new Error("canonical_human_request_wait_unsupported");
   const requested = input.dependencies ?? [];
   if (!Array.isArray(requested) || requested.length > 32 || !requested.every(valid)) throw new Error("Dependencies must contain at most 32 exact sessions");
   if (input.trigger && requested.length) throw new Error("A scheduled resume cannot also wait for session dependencies");
   if (!input.trigger && !requested.length) throw new Error("Provide a schedule trigger or 1..32 session dependencies");
   const dependencies = [...new Map(requested.map(ref => [key(ref), { ...ref }])).values()].sort((a, b) => key(a).localeCompare(key(b)));
   if (dependencies.some(ref => key(ref) === key(input.owner))) throw new Error("A session cannot wait for itself");
-  const message = input.message ?? DEFAULT_RESUME_AFTER_MESSAGE;
+  const message = input.message ?? DEFAULT_WAIT_MESSAGE;
   if (typeof message !== "string" || !message.trim() || message.length > 16000) throw new Error("A nonempty continuation up to 16000 characters is required");
   if (input.requestId !== undefined && (typeof input.requestId !== "string" || !input.requestId.trim() || input.requestId.length > 256)) throw new Error("A stable requestId up to 256 characters is required");
   if (input.trigger) {
-    if (!input.requestId?.trim() || !input.message?.trim()) throw new Error("A scheduled resume requires an explicit message and stable requestId");
+    if (!input.message?.trim()) throw new Error("A scheduled resume requires an explicit message");
     if (input.trigger.kind === "delay") {
       if (!Number.isSafeInteger(input.trigger.delayMs) || input.trigger.delayMs <= 0) throw new Error("delayMs must be a positive safe integer");
     } else if (input.trigger.kind !== "at" || !validRfc3339Instant(input.trigger.at)) throw new Error("at must be a timezone-qualified RFC3339 instant");
   }
-  const signature = fingerprint({ owner: input.owner, dependencies, message, ...(input.trigger ? { trigger: input.trigger } : {}) });
+  const signature = fingerprint({ ...input, dependencies, message });
   const id = "wait_" + createHash("sha256").update(JSON.stringify([key(input.owner), input.requestId ?? signature])).digest("hex").slice(0, 32);
   return { legacyId: id, requestKey: "resume-after:" + id, owner: { ...input.owner }, dependencies, message, fingerprint: signature };
 }
-
 function nativeOwner(value: unknown): SessionRef {
   const owner = object(value);
   if (!exact(owner.harness) || !exact(owner.native_session_id) || !exact(owner.node_ref) || !exact(owner.instance_ref)) throw new Error("canonical_wait_owner_invalid");
@@ -70,8 +57,7 @@ function nativeOwner(value: unknown): SessionRef {
     ...(owner.node_ref === "claude-web" ? { hostId: owner.node_ref } : {}),
   };
 }
-
-function projection(value: unknown, epoch: string): { raw: ObjectValue; wait: ResumeAfterWait; rule: CanonicalRule } {
+function projection(value: unknown, epoch: string) {
   const raw = object(value);
   const rule = object(raw.rule);
   const state = object(raw.wait);
@@ -94,7 +80,7 @@ function projection(value: unknown, epoch: string): { raw: ObjectValue; wait: Re
     dependencyTurns[key(native)] = dependency.native_turn_id;
     canonicalDependencies.push(dependency.session_ref);
   }
-  let trigger: ResumeAfterTrigger | undefined;
+  let trigger: WaitTrigger | undefined;
   let scheduledAt: string | undefined;
   if (rule.kind === "timer") {
     const nativeTrigger = object(rule.trigger);
@@ -112,10 +98,11 @@ function projection(value: unknown, epoch: string): { raw: ObjectValue; wait: Re
       || JSON.stringify([...rule.dependencies].sort()) !== JSON.stringify(canonicalDependencies.sort())
       || raw.due_at !== null || raw.due_unix_ms !== null) throw new Error("canonical_wait_dependency_invalid");
   }
-  const wait: ResumeAfterWait = {
+  const wait: WaitRecord = {
     id: raw.rule_ref, owner, dependencies, message: rule.wake_message, createdAt: raw.created_at,
     state: phaseState[raw.status]!, completed: {}, ...(trigger ? { trigger, scheduledAt } : {}),
     ...(dependencies.length ? { dependencyTurns } : {}),
+    ...(rule.binding ? { humanRequestId: object(rule.binding).human_request_id as string, expiresAt: object(rule.binding).expires_at as string } : {}),
     ...(typeof state.detail === "string" ? { reason: state.detail } : {}),
     canonical: { ruleRef: raw.rule_ref, epoch, phase: raw.status, requestKey: raw.request_key, sessionRef: raw.session_ref,
       ...(typeof state.delivery_task === "string" ? { deliveryTask: state.delivery_task } : {}) },
@@ -123,15 +110,11 @@ function projection(value: unknown, epoch: string): { raw: ObjectValue; wait: Re
   if (raw.status === "confirmed") wait.delivery = { status: "accepted" };
   if (["dispatching", "waiting_receipt", "delivery_unknown"].includes(raw.status)) wait.delivery = { status: "ambiguous", reason: wait.reason };
   if (raw.status === "rejected") wait.delivery = { status: "rejected", reason: wait.reason };
-  return { raw, wait, rule: rule as unknown as CanonicalRule };
+  return { raw, wait, rule };
 }
-
-/** A stateless compatibility facade. The native authority owns all clocks and deliveries. */
-export class CanonicalResumeAfterService implements ResumeAfterBackend {
+export class CanonicalWaitClient implements WaitBackend {
   readonly authority = "canonical" as const;
   constructor(private readonly client: CanonicalAutomationClient) {}
-
-  /** Observe the actual loaded backend without a second facade or native call. */
   async canonicalReadiness(scope: "preflight" | "operational" = "operational"): Promise<{ config: string; config_sha256: string; epoch: string; authority: string; writer_drain_sha256: string; quarantine?: import("./canonical-quarantine.js").CanonicalQuarantineStatus }> {
     const { canonicalClientBinding } = await import("./canonical-herder.js");
     const binding = canonicalClientBinding(this.client);
@@ -143,7 +126,6 @@ export class CanonicalResumeAfterService implements ResumeAfterBackend {
     return { ...binding, epoch: this.client.epoch, authority: this.client.config.authority,
       writer_drain_sha256: this.client.config.writer_drain.sha256, ...(quarantine ? { quarantine } : {}) };
   }
-
   private async readCanonical(id: string): Promise<ReturnType<typeof projection> | null> {
     try {
       const result = projection(await this.client.call("automation_get", { rule_ref: id }), this.client.epoch);
@@ -154,8 +136,7 @@ export class CanonicalResumeAfterService implements ResumeAfterBackend {
       throw error;
     }
   }
-
-  async register(input: ResumeAfterRequest): Promise<ResumeAfterWait> {
+  async register(input: WaitRequest): Promise<WaitRecord> {
     const normalized = canonicalResumeRequest(input);
     const retained = await readRetainedResumeAfter(this.client);
     const existing = retained.waits.find(wait => wait.id === normalized.legacyId);
@@ -166,45 +147,43 @@ export class CanonicalResumeAfterService implements ResumeAfterBackend {
     await requireCanonicalMigrationReady(this.client);
     const [ownerRef, ...dependencies] = await Promise.all([
       this.resolveOwner(normalized.owner),
-      ...normalized.dependencies.map(ref => this.client.resolveNative(ref.harness, ref.sessionId)),
+      ...normalized.dependencies.map(ref => this.client.resolveNative(ref.harness, ref.sessionId, ref.hostId)),
     ]);
-    const rule: CanonicalRule = input.trigger ? {
-      kind: "timer", trigger: input.trigger.kind === "delay" ? { kind: "delay", delay_ms: input.trigger.delayMs }
-        : { kind: "at", at: input.trigger.at }, wake_message: normalized.message,
-    } : { kind: "session_completion", dependencies: dependencies.map(ref => ref.sessionRef).sort(), wake_message: normalized.message };
-    const result = projection(await this.client.call("automation_create", {
-      session_ref: ownerRef, request_key: normalized.requestKey, rule,
+    const binding = input.humanRequestId !== undefined || input.expiresAt !== undefined ? { ...(input.humanRequestId !== undefined && { human_request_id: input.humanRequestId }), expires_at: input.expiresAt } : undefined;
+    const kind = input.trigger ? {
+      kind: "scheduled", binding, trigger: input.trigger.kind === "delay" ? { kind: "delay", delay_ms: input.trigger.delayMs }
+        : { kind: "at", at: input.trigger.at },
+    } : { kind: "sessions", binding, dependencies: dependencies.map(ref => ref.sessionRef).sort() };
+    const result = projection(await this.client.call("wait_register", {
+      session_ref: ownerRef, request_key: normalized.requestKey, kind, wake_message: normalized.message,
     }), this.client.epoch);
     if (result.raw.session_ref !== ownerRef || result.raw.request_key !== normalized.requestKey
-      || !isDeepStrictEqual(result.rule, rule) || !this.ownerMatches(result, normalized.owner)) {
+      || result.wait.message !== normalized.message || !isDeepStrictEqual(result.wait.trigger, input.trigger)
+      || !isDeepStrictEqual(result.rule.binding, binding) || !isDeepStrictEqual(result.rule.dependencies, kind.dependencies) || !this.ownerMatches(result, normalized.owner)) {
       throw new Error("canonical_wait_admission_identity_mismatch");
     }
     return result.wait;
   }
-
   private async resolveOwner(owner: SessionRef): Promise<string> {
     return cloudWaitRef(owner) ?? (await this.client.resolveNative(owner.harness, owner.sessionId, owner.hostId)).sessionRef;
   }
-
   private ownerMatches(result: ReturnType<typeof projection>, owner: SessionRef): boolean {
     const actual = result.wait.owner;
     return actual.harness === owner.harness && actual.sessionId === owner.sessionId
       && (actual.hostId !== undefined || owner.hostId !== undefined
         ? object(result.raw.owner).node_ref === owner.hostId : true);
   }
-
-  async get(id: string): Promise<ResumeAfterWait | null> {
+  async get(id: string): Promise<WaitRecord | null> {
     if (legacyId(id)) return (await readRetainedResumeAfter(this.client)).waits.find(wait => wait.id === id) ?? null;
     if (!publicId(id)) throw new Error("Invalid wait id");
     return (await this.readCanonical(id))?.wait ?? null;
   }
-
-  async list(): Promise<ResumeAfterWait[]> {
+  async list(): Promise<WaitRecord[]> {
     const [retained, listed] = await Promise.all([
       readRetainedResumeAfter(this.client), this.client.call("automation_list", {}),
     ]);
     if (listed.complete !== true || !Array.isArray(listed.rules)) throw new Error("canonical_wait_list_incomplete");
-    const waits: ResumeAfterWait[] = [...retained.waits];
+    const waits: WaitRecord[] = [...retained.waits];
     const ids = new Set(waits.map(wait => wait.id));
     for (const value of listed.rules) {
       const row = object(value);
@@ -215,8 +194,7 @@ export class CanonicalResumeAfterService implements ResumeAfterBackend {
     }
     return waits.sort((a, b) => a.id.localeCompare(b.id));
   }
-
-  async cancel(id: string, owner: SessionRef): Promise<ResumeAfterWait | null> {
+  async cancel(id: string, owner: SessionRef): Promise<WaitRecord | null> {
     if (legacyId(id)) {
       const retained = await this.get(id);
       if (!retained) return null;
@@ -235,19 +213,40 @@ export class CanonicalResumeAfterService implements ResumeAfterBackend {
     if (after.wait.id !== id || after.raw.session_ref !== before.raw.session_ref) throw new Error("canonical_wait_cancel_identity_mismatch");
     return after.wait;
   }
-
-  async invalidateByHumanRequest(_requestId: string, _reason: string): Promise<number> {
-    throw new Error("canonical_human_request_wait_unsupported");
+  async invalidateByHumanRequest(id: string): Promise<number> {
+    const active = (await this.list()).filter(w => w.canonical && w.humanRequestId === id && w.state === "waiting");
+    for (const w of active) await this.cancel(w.id, w.owner);
+    return active.length;
   }
 }
-
-export function createCanonicalResumeAfterRuntime(client: CanonicalAutomationClient): {
-  service: ResumeAfterBackend; start(): Promise<() => void>;
-} {
-  return { service: new CanonicalResumeAfterService(client), async start() {
-    // Validate retained evidence for read-only status, even when cutover remains
-    // blocked. No intervals, native subscriptions, sweeps, or writable registry.
-    await readRetainedResumeAfter(client);
-    return () => {};
-  } };
+export interface SessionRef { harness: string; sessionId: string; hostId?: string }
+export type WaitTrigger = { kind: "delay"; delayMs: number } | { kind: "at"; at: string };
+export interface WaitRequest { owner: SessionRef; dependencies?: SessionRef[]; message?: string; requestId?: string; trigger?: WaitTrigger; humanRequestId?: string; expiresAt?: string; }
+export interface WaitRecord { id: string; owner: SessionRef; dependencies: SessionRef[]; trigger?: WaitTrigger; scheduledAt?: string; humanRequestId?: string; expiresAt?: string; message: string; createdAt: string;
+  state: "waiting" | "dispatching" | "resumed" | "cancelled" | "delivery_unknown" | "delivery_failed" | "delivery_blocked";
+  completed: Record<string, { at: string; outcome: string; turnId?: string }>; reason?: string;
+  dependencyTurns?: Record<string, string>;
+  delivery?: { status: "accepted" | "rejected" | "failed" | "ambiguous"; reason?: string; receipt?: Record<string, unknown> };
+  canonical?: { ruleRef: string; epoch: string; phase: string; requestKey: string; sessionRef: string; deliveryTask?: string };
+  migration?: { epoch: string; retained: true; dispatchBlocked: true; recordSha256: string };
+}
+export interface WaitBackend {
+  readonly authority?: "canonical";
+  register(input: WaitRequest): Promise<WaitRecord>;
+  get(id: string): Promise<WaitRecord | null>;
+  list(): Promise<WaitRecord[]>;
+  cancel(id: string, owner: SessionRef): Promise<WaitRecord | null>;
+  invalidateByHumanRequest(requestId: string, reason: string): Promise<number>;
+}
+export const DEFAULT_WAIT_MESSAGE = "Указанные сессии закончили выполнение. Продолжи исходную задачу: проверь их результаты, подтяни изменения, сведи PR и повтори необходимые тесты. Завершение сессии само по себе не означает зелёный результат.";
+export function validRfc3339Instant(value:string):boolean{
+  const match=/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-](\d{2}):(\d{2}))$/.exec(value);
+  if(!match)return false;
+  const [,year,month,day,hour,minute,second,zone,offsetHour,offsetMinute]=match;
+  if(zone==="-00:00")return false;
+  const y=Number(year),m=Number(month),d=Number(day),h=Number(hour),min=Number(minute),s=Number(second);
+  const check=new Date(0);check.setUTCFullYear(y,m-1,d);check.setUTCHours(h,min,s,0);
+  if(check.getUTCFullYear()!==y||check.getUTCMonth()!==m-1||check.getUTCDate()!==d||h>23||min>59||s>59)return false;
+  if(zone!=="Z"&&(Number(offsetHour)>23||Number(offsetMinute)>59))return false;
+  return Number.isFinite(Date.parse(value));
 }

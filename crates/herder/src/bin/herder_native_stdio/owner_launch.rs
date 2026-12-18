@@ -1,5 +1,5 @@
 //! Explicit single-principal local-owner composition. Never used by default.
-use super::{native_reader::NativeReader, owner_policy::OwnerPolicy, scoped_profile::OpenedOwner};
+use super::{native_reader::NativeReader, owner_enroll::profiles, owner_policy::OwnerPolicy, scoped_profile::OpenedOwner};
 use herder::store::Writer;
 use herder::{
     adapters::codex::{
@@ -17,7 +17,7 @@ use herder::{
             create_prompt::FreshSessionGrantPolicy,
             mcp_create::ScopedCreateApplication,
             mcp_deliver::ScopedDeliverApplication,
-            mcp_read::{ScopedMessageReader, ScopedReadApplication},
+            mcp_read::{IndexObservationSlot, ScopedMessageReader, ScopedReadApplication},
             mcp_stop::ScopedStopApplication,
             mcp_task_server::{ScopedCreateResolver, ScopedTaskServer},
             process_automation::ProcessAutomationApplication,
@@ -45,9 +45,11 @@ use herder::{
         transport::{ApplicationFuture, ApplicationPort},
     },
     workflows::WorkflowApplication,
-    workflows::{CloudWorkflowCallback, WorkflowCompletionReader, WorkflowHost, WorkflowReadError},
+    workflows::{
+        CloudWorkflowCallback, WorkflowCompletionReader, WorkflowCreateResolver, WorkflowHost,
+        WorkflowReadError,
+    },
 };
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read},
@@ -194,169 +196,9 @@ async fn write_hook_response(
     Ok(())
 }
 
-pub(super) fn wait_registration_automation(
-    session_ref: &str,
-    request_key: &str,
-    kind: &catalog::WaitKind,
-    wake_message: &str,
-) -> catalog::Request {
-    let rule = match kind {
-        catalog::WaitKind::Process { execution } => catalog::AutomationRule::ProcessCompletion {
-            execution: execution.clone(),
-            bindings: Vec::new(),
-            wake_message: wake_message.to_owned(),
-        },
-        catalog::WaitKind::Session { session_ref } => catalog::AutomationRule::SessionCompletion {
-            dependencies: vec![session_ref.clone()],
-            wake_message: wake_message.to_owned(),
-        },
-        catalog::WaitKind::Timer { delay_ms } => catalog::AutomationRule::Timer {
-            trigger: catalog::TimerTrigger::Delay {
-                delay_ms: *delay_ms,
-            },
-            wake_message: wake_message.to_owned(),
-        },
-        catalog::WaitKind::Cron {
-            expression,
-            timezone,
-        } => catalog::AutomationRule::CronSchedule {
-            expression: expression.clone(),
-            timezone: timezone.clone(),
-            wake_message: wake_message.to_owned(),
-        },
-        catalog::WaitKind::File { path } => catalog::AutomationRule::FileObservation {
-            path: path.clone(),
-            wake_message: wake_message.to_owned(),
-        },
-        catalog::WaitKind::Url { url } => catalog::AutomationRule::UrlObservation {
-            url: url.clone(),
-            wake_message: wake_message.to_owned(),
-        },
-        catalog::WaitKind::WorkflowRun { run_id } => {
-            catalog::AutomationRule::WorkflowRunCompletion {
-                run_id: run_id.clone(),
-                wake_message: wake_message.to_owned(),
-            }
-        }
-        catalog::WaitKind::Webhook { source, event } => catalog::AutomationRule::WebhookEvent {
-            source: source.clone(),
-            event: event.clone(),
-            token: Sha256::digest(
-                serde_json::to_vec(&("wait-webhook-v1", session_ref, request_key))
-                    .unwrap_or_default(),
-            )
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-            wake_message: wake_message.to_owned(),
-        },
-    };
-    catalog::Request::Automation(catalog::Automation::Create {
-        session_ref: session_ref.to_owned(),
-        request_key: request_key.to_owned(),
-        rule,
-    })
-}
-
-#[cfg(test)]
-mod wait_registration_tests {
-    use super::wait_registration_automation;
-    use herder::mcp::catalog;
-
-    #[test]
-    fn maps_every_wait_kind_to_canonical_automation() {
-        let cases = [
-            (
-                catalog::WaitKind::Process {
-                    execution: catalog::ProcessExecution::Start {
-                        argv: vec!["true".into()],
-                        cwd: "/tmp".into(),
-                        deadline_unix_ms: None,
-                        stop_grace_ms: None,
-                    },
-                },
-                "process_completion",
-            ),
-            (
-                catalog::WaitKind::Session {
-                    session_ref: "dependency".into(),
-                },
-                "session_completion",
-            ),
-            (catalog::WaitKind::Timer { delay_ms: 10 }, "timer"),
-            (
-                catalog::WaitKind::Cron {
-                    expression: "* * * * *".into(),
-                    timezone: "UTC".into(),
-                },
-                "cron_schedule",
-            ),
-            (
-                catalog::WaitKind::File {
-                    path: "/tmp/file".into(),
-                },
-                "file_observation",
-            ),
-            (
-                catalog::WaitKind::Url {
-                    url: "https://example.com".into(),
-                },
-                "url_observation",
-            ),
-            (
-                catalog::WaitKind::WorkflowRun {
-                    run_id: "run".into(),
-                },
-                "workflow_run_completion",
-            ),
-            (
-                catalog::WaitKind::Webhook {
-                    source: "source".into(),
-                    event: Some("event".into()),
-                },
-                "webhook_event",
-            ),
-        ];
-
-        for (kind, expected) in cases {
-            let request = wait_registration_automation("session", "request", &kind, "wake");
-            let catalog::Request::Automation(catalog::Automation::Create { rule, .. }) = request
-            else {
-                panic!("wait registration did not become automation");
-            };
-            assert_eq!(serde_json::to_value(&rule).unwrap()["kind"], expected);
-        }
-
-        let first = wait_registration_automation(
-            "session",
-            "request",
-            &catalog::WaitKind::Webhook {
-                source: "source".into(),
-                event: None,
-            },
-            "wake",
-        );
-        let second = wait_registration_automation(
-            "session",
-            "request",
-            &catalog::WaitKind::Webhook {
-                source: "source".into(),
-                event: None,
-            },
-            "wake",
-        );
-        assert_eq!(first, second);
-        let catalog::Request::Automation(catalog::Automation::Create {
-            rule: catalog::AutomationRule::WebhookEvent { token, .. },
-            ..
-        }) = first
-        else {
-            panic!("webhook registration did not become webhook automation");
-        };
-        assert_eq!(token.len(), 64);
-        assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    }
-}
+#[path = "wait_registration.rs"]
+mod wait_registration;
+pub(super) use wait_registration::wait_registration_automation;
 
 pub(super) struct Ids;
 fn random_id() -> Result<String, ()> {
@@ -402,6 +244,8 @@ impl BoundedFreshRootCreate for Control {
         self.create.create_root_bounded(k, s)
     }
 }
+#[path = "owner_launch/queued.rs"]
+mod queued;
 impl BoundedNativeHandoff for Control {
     fn preferred_delivery_mode(&self) -> Option<herder::domain::adapter::SendMode> {
         Some(herder::domain::adapter::SendMode::Start)
@@ -428,6 +272,10 @@ impl BoundedNativeHandoff for Control {
             let request_key = key.clone();
             let settings = payload.decided().cloned();
             let queued_plan = plan.clone();
+            let native_id = format!("queued:{}", random_id().map_err(|_| SubmitError::DefinitelyNotSent {
+                reason: "could not allocate queued delivery receipt".into(),
+            })?);
+            let ticket = native_id.clone();
             let database = self.database.clone();
             std::thread::Builder::new()
                 .name("codex-queued-delivery".into())
@@ -445,42 +293,15 @@ impl BoundedNativeHandoff for Control {
                     } else {
                         Err(SubmitError::DefinitelyNotSent { reason: "Codex queued delivery did not become idle".into() })
                     };
-                    if let Ok(writer) = Writer::open_file(&database) {
-                        let now = format!("{:?}", std::time::SystemTime::now());
-                        let _ = match result {
-                            Ok(admission) => {
-                                let receipt = serde_json::json!({"native_id": admission.receipt.native_id});
-                                Some(receipt).map(|receipt| {
-                                    let _ = writer.connection().execute(
-                                        "UPDATE intents SET state='admitted',native_receipt=json_set(native_receipt,'$.native_id',json_extract(?1,'$.native_id')),updated_at=?2 WHERE request_key=?3 AND native_receipt LIKE '%queued:%'",
-                                        rusqlite::params![receipt.to_string(), now, request_key.0],
-                                    );
-                                })
-                            }
-                            Err(SubmitError::DefinitelyNotSent { reason }) => {
-                                let _ = writer.connection().execute(
-                                    "UPDATE intents SET state='rejected',updated_at=?1 WHERE request_key=?2 AND native_receipt LIKE '%queued:%'",
-                                    rusqlite::params![now, request_key.0],
-                                );
-                                let _ = writer.connection().execute(
-                                    "UPDATE tasks SET result_json=?1,updated_at=?2 WHERE task_id=(SELECT task_id FROM intents WHERE request_key=?3 AND native_receipt LIKE '%queued:%' LIMIT 1)",
-                                    rusqlite::params![serde_json::json!({"outcome":"failed","reason":reason}).to_string(), now, request_key.0],
-                                );
-                                None
-                            }
-                            Err(_) => None,
-                        };
-                    }
+                    queued::finish(&database, &target, &request_key.0, &ticket, result);
                 })
                 .map_err(|error| SubmitError::DefinitelyNotSent {
                     reason: format!("failed to start queued Codex delivery: {error}"),
                 })?;
-            return Ok(Admission {
-                receipt: NativeReceipt {
-                    target: plan.target,
-                    native_id: format!("queued:{}", key.0),
-                },
-            });
+            return Ok(Admission::from(NativeReceipt {
+                target: plan.target,
+                native_id,
+            }));
         }
         self.create.native_control().submit_with_settings(
             plan,
@@ -520,7 +341,7 @@ impl BoundedSessionProbe for Control {
     }
 
     fn harness(&self) -> &str {
-        "codex"
+        profiles::THREAD_OWNER
     }
 
     fn probe_session(&self, native_session_id: &str) -> Result<SessionSnapshot, ()> {
@@ -567,6 +388,36 @@ struct OwnerNativeReader {
     reopened: Arc<NativeReader>,
 }
 
+pub(super) fn open_workflow_host(
+    (database, jobs, legacy_owner): (&std::path::Path, Arc<JobRegistry>, bool),
+    identity: ConnectionIdentity,
+    (create, deliver): (Arc<dyn ApplicationPort>, Arc<dyn ApplicationPort>),
+    create_resolver: Arc<dyn WorkflowCreateResolver>,
+    reader: Arc<dyn WorkflowCompletionReader>,
+    instance_ref: &str,
+    workspace: &std::path::Path,
+    native_exec: Option<Arc<herder::workflows::native_exec::NativeExec>>,
+) -> std::io::Result<Arc<WorkflowApplication>> {
+    let application = WorkflowApplication::open_with_jobs(database, jobs)?
+        .with_legacy_jobs(legacy_owner)
+        .with_host(WorkflowHost {
+            identity,
+            create,
+            create_resolver: Some(create_resolver),
+            deliver,
+            mcp: Relay::configured().map(Arc::new),
+            callback: Some(Arc::new(CloudWorkflowCallback)),
+            reader,
+            instance_ref: instance_ref.to_owned(),
+            cwd: workspace.to_string_lossy().into_owned(),
+            reads: std::sync::OnceLock::new(),
+        });
+    Ok(Arc::new(match native_exec {
+        Some(native) => application.with_native_exec(native),
+        None => application,
+    }))
+}
+
 struct CodexWorkflowReader {
     messages: Arc<Mutex<CodexReader>>,
     control: Option<Arc<Control>>,
@@ -605,15 +456,12 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
     ) -> herder::workflows::AskObservation {
         use herder::workflows::{AskObservation, codex_ask_observation};
 
-        let result = self
-            .messages
-            .lock()
-            .map_err(|_| WorkflowReadError::ConnectionUnavailable)
-            .and_then(|mut reader| {
-                reader
-                    .read_workflow_turn(native_session_id, turn_id)
-                    .map_err(herder::workflows::workflow_read_error)
-            });
+        let Ok(mut reader) = self.messages.try_lock() else {
+            return AskObservation::default();
+        };
+        let result = reader
+            .read_workflow_turn(native_session_id, turn_id)
+            .map_err(herder::workflows::workflow_read_error);
         match result {
             Ok(thread) => codex_ask_observation(&thread, turn_id, last_message_id),
             Err(error) => AskObservation {
@@ -626,6 +474,39 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
 #[cfg(test)]
 #[path = "owner_recovery_receipt_tests.rs"]
 mod receipt_tests;
+
+#[cfg(test)]
+mod workflow_reader_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn codex_workflow_read_timeout_is_reported() {
+        let home = tempfile::tempdir().unwrap();
+        let executable = home.path().join("codex");
+        fs::write(&executable, "#!/usr/bin/python3\nimport json, os, sys\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n if r['method'] == 'initialize': print(json.dumps({'id':r['id'],'result':{'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}}), flush=True)\n else: sys.stdin.read()\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut messages = CodexReader::open(
+            CodexInstance {
+                instance_id: "test".into(),
+                executable,
+                code_home: home.path().into(),
+                cwd: home.path().into(),
+                socket_path: None,
+            },
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        messages.set_test_timeout(Duration::from_millis(300)); let reader = CodexWorkflowReader {
+            messages: Arc::new(Mutex::new(messages)),
+            control: None,
+        };
+        assert!(matches!(
+            reader.observe("child", Some("turn"), None).read_error,
+            Some(WorkflowReadError::Timeout)
+        ));
+    }
+}
 
 impl NativeSessionReader for OwnerNativeReader {
     async fn snapshot(&self, target: &SessionAddress) -> Result<SessionSnapshot, ReadError> {
@@ -671,6 +552,23 @@ impl NativeSessionReader for OwnerNativeReader {
 }
 struct SharedRead(Arc<Mutex<CodexReader>>);
 impl ScopedMessageReader for SharedRead {
+    fn read_index_observation(
+        &mut self,
+        address: &SessionAddress,
+        deadline: std::time::Instant,
+    ) -> Result<Option<serde_json::Value>, ()> {
+        ScopedMessageReader::read_index_observation(
+            &mut *self.0.try_lock().map_err(|_| ())?,
+            address,
+            deadline,
+        )
+    }
+    fn read_message_snapshot(
+        &mut self,
+        a: &SessionAddress,
+    ) -> Result<Option<Vec<serde_json::Value>>, ()> {
+        ScopedMessageReader::read_message_snapshot(&mut *self.0.lock().map_err(|_| ())?, a)
+    }
     fn read_workflow_turn(
         &mut self,
         address: &SessionAddress,
@@ -691,6 +589,121 @@ impl ScopedMessageReader for SharedRead {
         ScopedMessageReader::read_messages(&mut *r, a)
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeWaitRoute {
+    ReturnBase,
+    TryProcess,
+    MergeProcessList,
+    MergeProcessStatus,
+}
+
+fn native_wait_route(
+    request: &catalog::Request,
+    base: Option<&rmcp::model::CallToolResult>,
+    process_configured: bool,
+) -> NativeWaitRoute {
+    if !process_configured || base.is_some_and(|result| result.is_error == Some(true)) {
+        return NativeWaitRoute::ReturnBase;
+    }
+    match (request, base.is_some()) {
+        (catalog::Request::Automation(catalog::Automation::List { .. }), true) => {
+            NativeWaitRoute::MergeProcessList
+        }
+        (catalog::Request::Automation(catalog::Automation::WaitStatus { .. }), true) => {
+            NativeWaitRoute::MergeProcessStatus
+        }
+        (
+            catalog::Request::Automation(
+                catalog::Automation::List { .. } | catalog::Automation::WaitStatus { .. },
+            ),
+            false,
+        ) => NativeWaitRoute::ReturnBase,
+        (_, false) => NativeWaitRoute::TryProcess,
+        (_, true) => NativeWaitRoute::ReturnBase,
+    }
+}
+
+fn merge_process_rules(
+    mut base: rmcp::model::CallToolResult,
+    extra: Option<rmcp::model::CallToolResult>,
+) -> rmcp::model::CallToolResult {
+    use rmcp::model::CallToolResult;
+    use serde_json::{Value, json};
+    let fail = || {
+        CallToolResult::structured_error(json!({
+            "code":"process_automation_unavailable","effect":"none",
+        }))
+    };
+    let Some(extra) = extra else { return fail() };
+    if extra.is_error == Some(true) {
+        return extra;
+    }
+    let (Some(mut value), Some(extra)) = (base.structured_content.take(), extra.structured_content)
+    else {
+        return fail();
+    };
+    let (Some(base_complete), Some(process_complete), Some(add)) = (
+        value.get("complete").and_then(Value::as_bool),
+        extra.get("complete").and_then(Value::as_bool),
+        extra.get("rules").and_then(Value::as_array),
+    ) else {
+        return fail();
+    };
+    if add
+        .iter()
+        .any(|row| row.get("kind").and_then(Value::as_str) != Some("process_completion"))
+    {
+        return fail();
+    }
+    let Some(rows) = value.get_mut("rules").and_then(Value::as_array_mut) else {
+        return fail();
+    };
+    rows.extend(add.iter().cloned());
+    value["complete"] = json!(base_complete && process_complete);
+    value["process_gauges"] = json!(herder::application::process_diagnostics::list_gauges(
+        add,
+        process_complete
+    ));
+    CallToolResult::structured(value)
+}
+
+fn merge_process_status(
+    base: rmcp::model::CallToolResult,
+    extra: Option<rmcp::model::CallToolResult>,
+) -> rmcp::model::CallToolResult {
+    let extra = extra.unwrap_or_else(|| {
+        rmcp::model::CallToolResult::structured_error(
+            serde_json::json!({"code":"canonical_wait_unavailable","effect":"none"}),
+        )
+    });
+    super::owner_opencode::merge_wait_status(base, extra)
+}
+
+async fn call_waits_and_process(
+    identity: &ConnectionIdentity,
+    request: catalog::Request,
+    waits: &dyn ApplicationPort,
+    process: Option<&dyn ApplicationPort>,
+) -> Option<rmcp::model::CallToolResult> {
+    let base = waits.call(identity, request.clone()).await;
+    match native_wait_route(&request, base.as_ref(), process.is_some()) {
+        NativeWaitRoute::ReturnBase => base,
+        NativeWaitRoute::TryProcess => process?.call(identity, request).await,
+        NativeWaitRoute::MergeProcessList => Some(merge_process_rules(
+            base?,
+            process?.call(identity, request).await,
+        )),
+        NativeWaitRoute::MergeProcessStatus => Some(merge_process_status(
+            base?,
+            process?.call(identity, request).await,
+        )),
+    }
+}
+
+#[cfg(test)]
+#[path = "owner_launch_process_tests.rs"]
+mod process_composition_tests;
+
 struct OwnerApp {
     models: super::owner_policy::models::Reader,
     quota_config: QuotaConfigReader,
@@ -702,6 +715,7 @@ struct OwnerApp {
     grants: Vec<Grant>,
     policy: Arc<OwnerPolicy>,
     messages: Arc<Mutex<CodexReader>>,
+    index_observation: IndexObservationSlot,
     reader: Arc<OwnerNativeReader>,
     create: Arc<dyn ApplicationPort>,
     deliver: Arc<dyn ApplicationPort>,
@@ -734,7 +748,29 @@ impl ApplicationPort for OwnerApp {
                     .await,
                 );
             }
-            let request = request.into_owner_read();
+            let mut request = request.into_owner_read();
+            if let Some(result) =
+                super::owner_reads::indexed_call(identity, &request, &self.policy, &self.instance)
+            {
+                return Some(result);
+            }
+            if let catalog::Request::Session(catalog::Session::Messages { session_ref, .. }) =
+                &mut request
+            {
+                match super::owner_reads::authorize_reference(
+                    identity,
+                    &self.policy,
+                    &self.instance,
+                    session_ref,
+                ) {
+                    Ok((canonical, _, _)) => *session_ref = canonical.0,
+                    Err(code) => {
+                        return Some(rmcp::model::CallToolResult::structured_error(
+                            serde_json::json!({"code":code,"effect":"none"}),
+                        ));
+                    }
+                }
+            }
             if let catalog::Request::Wait(catalog::Wait::Register {
                 session_ref,
                 request_key,
@@ -778,8 +814,49 @@ impl ApplicationPort for OwnerApp {
                     &self.instance.node.0,
                     &self.instance.instance_id,
                 );
+                let list_limit = match &request {
+                    catalog::Request::JobList(input) => Some(input.limit),
+                    _ => None,
+                };
+                let read_request = match &request {
+                    catalog::Request::JobList(input) => {
+                        catalog::Request::JobList(catalog::JobList {
+                            instance_ref: input.instance_ref.clone(),
+                            limit: None,
+                        })
+                    }
+                    _ => request.clone(),
+                };
+                let workflow_response = self
+                    .workflows
+                    .call_jobs(identity, read_request.clone())
+                    .await?;
+                let workflow_value = workflow_response.structured_content.as_ref();
+                if !matches!(&request, catalog::Request::JobList(_)) {
+                    // A miss alone permits routing to the legacy owner registry.
+                    // Denial, corruption and an actual workflow stay authoritative.
+                    if !workflow_value.is_some_and(|value| value["code"] == "job_not_found") {
+                        return Some(workflow_response);
+                    }
+                } else if workflow_response.is_error == Some(true) {
+                    return Some(workflow_response);
+                }
                 return match JobRegistry::open(path) {
-                    Ok(jobs) => jobs.call(identity, request).await,
+                    Ok(jobs) => {
+                        let response = jobs.call(identity, read_request).await?;
+                        if let Some(limit) = list_limit
+                            && response.is_error != Some(true)
+                            && let (Some(owner), Some(workflows)) =
+                                (response.structured_content.as_ref(), workflow_value)
+                        {
+                            return Some(rmcp::model::CallToolResult::structured(
+                                serde_json::json!({
+                                    "jobs": combined_job_list(&owner["jobs"], &workflows["jobs"], limit)
+                                }),
+                            ));
+                        }
+                        Some(response)
+                    }
                     Err(_) => Some(rmcp::model::CallToolResult::structured_error(
                         serde_json::json!({"code":"job_store_unavailable","effect":"none"}),
                     )),
@@ -876,6 +953,12 @@ impl ApplicationPort for OwnerApp {
                     if *format == catalog::ExportFormat::Common {
                         return Err("unsupported_format");
                     }
+                    let index_revision = super::owner_reads::observation_revision(
+                        identity,
+                        &self.policy,
+                        &canonical,
+                    )
+                    .ok();
                     let thread = self
                         .interrupt
                         .create
@@ -911,12 +994,15 @@ impl ApplicationPort for OwnerApp {
                     let raw = json!({"lineage":super::owner_reads::export_lineage(identity,&self.policy,&canonical)?,"source":{"kind":"native-file","location":path,"format":"jsonl"},"complete":true,"timestampCoverage":"native","currentTask":thread["currentTask"],"lastActivityAt":thread["updatedAt"].as_i64().and_then(|s|s.checked_mul(1000))});
                     let mut result = super::transcript_archive::Archive {
                         workspace: &self.workspace,
-                        harness: "codex",
+                        harness: &self.policy.harness,
                         host: &self.instance.node.0,
                         id: &address.native_session_id,
                         session_ref: &canonical.0,
                     }
                     .save(&bytes, &raw, status, options)?;
+                    if !options.observation_only && let Some(expected) = &index_revision {
+                        super::owner_reads::observe_transcript_at(identity, &self.policy, &canonical, &bytes, true, expected);
+                    }
                     if options.observation_only {
                         result["ownerCwd"] = thread["cwd"].clone();
                     }
@@ -941,7 +1027,7 @@ impl ApplicationPort for OwnerApp {
                             .unwrap_or_else(|| {
                                 (
                                     saved
-                                        .filter(|p| !matches!(p.as_str(), "openai" | "codex"))
+                                        .filter(|p| !profiles::BUILTIN_PROVIDERS.contains(&p.as_str()))
                                         .unwrap_or_default(),
                                     None,
                                 )
@@ -984,6 +1070,12 @@ impl ApplicationPort for OwnerApp {
                     )
                     .map_err(|_| ReadError("rollout unavailable".into()))?;
                     Ok((bytes, "jsonl"))
+                },
+                |address| {
+                    self.interrupt
+                        .create
+                        .native_control()
+                        .read_snapshot_thread(address)
                 },
             ) {
                 return Some(result);
@@ -1064,7 +1156,16 @@ impl ApplicationPort for OwnerApp {
                     serde_json::json!({"code":"autopilot_not_configured","effect":"none"}),
                 ));
             }
-            if let Some(mut result) = self.waits.call(identity, request.clone()).await {
+            if let Some(mut result) = call_waits_and_process(
+                identity,
+                request.clone(),
+                self.waits.as_ref(),
+                self.process
+                    .as_ref()
+                    .map(|process| process.as_ref() as &dyn ApplicationPort),
+            )
+            .await
+            {
                 if let (
                     Some(pilot),
                     catalog::Request::Automation(catalog::Automation::List { session_ref, .. }),
@@ -1165,6 +1266,7 @@ impl ApplicationPort for OwnerApp {
                             grants,
                             SharedRead(self.messages.clone()),
                         )
+                        .with_index_observation_slot(self.index_observation.clone())
                         .call(identity, request)
                         .await
                     }
@@ -1186,6 +1288,86 @@ impl ApplicationPort for OwnerApp {
                 _ => None,
             }
         })
+    }
+}
+
+pub(super) fn trusted_config_ancestor(owner: u32, mode: u32, directory: bool, index: usize, uid: u32) -> bool {
+    (owner == uid || owner == 0) && mode & 0o022 == 0 && (index == 0 || directory)
+}
+
+pub(super) fn private_config_file(regular: bool, links: u64, mode: u32, bytes: u64) -> bool {
+    regular && links == 1 && mode & 0o077 == 0 && bytes <= 65_536
+}
+
+fn combined_job_list(
+    owner: &serde_json::Value,
+    workflows: &serde_json::Value,
+    limit: Option<u32>,
+) -> serde_json::Value {
+    let mut records = std::collections::BTreeMap::new();
+    for record in [owner, workflows]
+        .into_iter()
+        .filter_map(serde_json::Value::as_array)
+        .flatten()
+    {
+        if let Some(id) = record["id"].as_str() {
+            records.insert(id, record.clone());
+        }
+    }
+    let mut records: Vec<_> = records.into_values().collect();
+    records.sort_by_key(|record| std::cmp::Reverse(record["created_at_ms"].as_u64().unwrap_or(0)));
+    if let Some(limit) = limit {
+        records.truncate(limit as usize);
+    }
+    serde_json::json!(records)
+}
+
+#[cfg(test)]
+mod native_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn native_config_boundary_decisions_are_pure() {
+        for (owner, mode, directory, index, expected) in [
+            (1001, 0o700, true, 1, true),
+            (0, 0o755, true, 1, true),
+            (1002, 0o700, true, 1, false),
+            (1001, 0o770, true, 1, false),
+            (1001, 0o600, false, 1, false),
+            (1001, 0o600, false, 0, true),
+        ] {
+            assert_eq!(
+                trusted_config_ancestor(owner, mode, directory, index, 1001),
+                expected
+            );
+        }
+        for (regular, links, mode, bytes, expected) in [
+            (true, 1, 0o600, 65_536, true),
+            (true, 1, 0o600, 65_537, false),
+            (true, 2, 0o600, 10, false),
+            (false, 1, 0o600, 10, false),
+            (true, 1, 0o644, 10, false),
+        ] {
+            assert_eq!(private_config_file(regular, links, mode, bytes), expected);
+        }
+    }
+
+    #[test]
+    fn native_job_alias_merge_preserves_both_registries_and_applies_one_limit() {
+        let owner = serde_json::json!([{"id":"legacy","created_at_ms":1},{"id":"shared","created_at_ms":2}]);
+        let workflow = serde_json::json!([{"id":"native","created_at_ms":3},{"id":"shared","created_at_ms":2,"workflow":true}]);
+        let all = combined_job_list(&owner, &workflow, None);
+        assert_eq!(all.as_array().unwrap().len(), 3);
+        assert_eq!(all[0]["id"], "native");
+        assert_eq!(all[1]["workflow"], true);
+        assert_eq!(
+            combined_job_list(&owner, &workflow, Some(1)),
+            serde_json::json!([all[0]])
+        );
+        assert_eq!(
+            combined_job_list(&owner, &workflow, Some(0)),
+            serde_json::json!([])
+        );
     }
 }
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
@@ -1322,6 +1504,10 @@ fn build_owner(
         timeout,
     )?);
     let messages = Arc::new(Mutex::new(CodexReader::open(process.clone(), timeout)?));
+    let workflow_messages = Arc::new(Mutex::new(CodexReader::open(
+        process.clone(),
+        Duration::from_secs(2),
+    )?));
     let catalog_process = process.clone();
     let control = Arc::new(Control {
         create: Arc::new(CodexCreateControl::open(
@@ -1353,7 +1539,7 @@ fn build_owner(
         existing_sessions: Vec::new(),
         principal,
         instance: instance.clone(),
-        harness: "codex".into(),
+        harness: profiles::THREAD_OWNER.into(),
         generation: opened.generation,
         db: opened.database,
         gate: opened.gate,
@@ -1364,6 +1550,13 @@ fn build_owner(
             .with_caller_session(opened.owner.caller_session.clone()),
     );
     let config = herder::application::process_bindings::ProcessRuntimeConfig::from_environment()?;
+    let native_exec = super::owner_exec::open(
+        (opened.owner.native_exec.clone(), opened.owner_host_exec.then_some(opened.owner.cwd.as_path())),
+        config.as_ref(),
+        &policy,
+        &authority,
+        &identity,
+    )?;
     let mut deliver = ScopedDeliverApplication::new(
         authority.clone(),
         instance.clone(),
@@ -1406,7 +1599,7 @@ fn build_owner(
     let source = Arc::new(DependencySource::new(
         authority.clone(),
         instance.clone(),
-        "codex".into(),
+        profiles::THREAD_OWNER.into(),
         policy.principal.clone(),
         grants.clone(),
         policy.clone(),
@@ -1427,7 +1620,7 @@ fn build_owner(
             reconciler.clone(),
             policy.clone(),
         )
-        .with_workflow_jobs(Some(workflow_jobs))
+        .with_workflow_jobs(Some(workflow_jobs.clone()))
         .with_recovery_handoff(handoff, control.clone()),
     );
     let autopilot = opened
@@ -1483,29 +1676,26 @@ fn build_owner(
             .map(|process| Arc::new(process.with_automatic_continuation(true)))
         })
         .transpose()?;
-    let workflows = Arc::new(
-        WorkflowApplication::open(&policy.db)?.with_host(WorkflowHost {
-            identity: identity.clone(),
-            create: create.clone(),
-            create_resolver: Some(Arc::new(ScopedCreateResolver::new(
-                identity.clone(),
-                grants.clone(),
-                authority.clone(),
-                Some(policy.clone()),
-                Some(reconciler.clone()),
-            ))),
-            deliver: deliver.clone(),
-            mcp: Relay::configured().map(Arc::new),
-            callback: Some(Arc::new(CloudWorkflowCallback)),
-            reader: Arc::new(CodexWorkflowReader {
-                messages: messages.clone(),
-                control: Some(control.clone()),
-            }),
-            instance_ref: instance.instance_id.clone(),
-            cwd: workspace.to_string_lossy().into_owned(),
-            reads: std::sync::OnceLock::new(),
+    // Keep real resource waits disconnected until GPTAdmin #210 is verified.
+    let workflows = open_workflow_host(
+        (&policy.db, workflow_jobs, opened.legacy_workflow_owner),
+        identity.clone(),
+        (create.clone(), deliver.clone()),
+        Arc::new(ScopedCreateResolver::new(
+            identity.clone(),
+            grants.clone(),
+            authority.clone(),
+            Some(policy.clone()),
+            Some(reconciler.clone()),
+        )),
+        Arc::new(CodexWorkflowReader {
+            messages: workflow_messages,
+            control: Some(control.clone()),
         }),
-    );
+        &instance.instance_id,
+        &workspace,
+        native_exec,
+    )?;
     workflows.start_tick();
     let app = Arc::new(OwnerApp {
         models: super::owner_policy::models::Reader::new(
@@ -1520,6 +1710,7 @@ fn build_owner(
         grants: grants.clone(),
         policy: policy.clone(),
         messages,
+        index_observation: IndexObservationSlot::default(),
         reader,
         create: create.clone(),
         deliver,
@@ -1530,7 +1721,6 @@ fn build_owner(
         autopilot: autopilot.clone(),
         workflows: workflows.clone(),
     });
-    // The sandbox reads herder through this owner application under the owner identity.
     let _ = workflows.attach_reads(app.clone());
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
@@ -1541,15 +1731,19 @@ fn build_owner(
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
     Ok(super::owner_opencode::BoundOwner {
+        canonical_chat_owner: false,
         callback_mode: Some(catalog::DeliveryMode::Start),
         callback_control: Some(super::owner_opencode::CallbackCodex {
             control: control.create.share_native_control(),
             reader: control.reader.clone(),
         }),
+        callback_events: None,
         adapter_available: true,
+        workflow_engine: true,
+        legacy_workflow_owner: opened.legacy_workflow_owner,
         autopilot,
         process,
-        harness: "codex".into(),
+        harness: profiles::THREAD_OWNER.into(),
         session_recovery,
         waits,
         source,
@@ -1572,7 +1766,7 @@ fn codex_process(
         .zip(owner.ahap_env.get("CODEX_HOME"))
         .zip(owner.ahap_env.get("AHAP_CODEX_CWD"));
     let (executable, code_home, cwd) = match binding {
-        Some(((executable, code_home), cwd)) if owner.kind == "codex" => {
+        Some(((executable, code_home), cwd)) if profiles::profile(&owner.kind).thread_binding => {
             (executable.into(), code_home.into(), cwd.into())
         }
         _ => (
@@ -1591,5 +1785,5 @@ fn codex_process(
 }
 
 pub(super) fn has_native_opencode_binding(owner: &super::scoped_profile::OwnerProfile) -> bool {
-    owner.kind == "opencode" && owner.ahap_script.is_none() && owner.ahap_base_url.is_some()
+    profiles::profile(&owner.kind).http_binding && owner.ahap_script.is_none() && owner.ahap_base_url.is_some()
 }

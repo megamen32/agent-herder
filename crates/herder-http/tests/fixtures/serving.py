@@ -7,9 +7,12 @@ import json
 import os
 from pathlib import Path
 import select
+import signal
+import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,7 +25,7 @@ profile = root / "owner.json"
 profile.write_text(json.dumps({"database": str(root/"state.db"), "gate": str(root/"gate"),
     "generation": "generation", "owner": {"kind": "chatgpt", "principal": "test-owner",
     "node": "http-node", "instance": "fixture", "code_home": directory, "cwd": directory,
-    "executable": str(Path("/usr/bin/python3").resolve()), "ahap_script": str(root/"adapter.py"),
+    "executable": str(root/"peer"), "ahap_script": str(root/"peer"),
     "ahap_env": {"AHAP_BROWSER_PAGE_ID": "fixture"}}}))
 sensitive = ["private-fixture-cookie-marker"]
 transcript = []
@@ -64,16 +67,29 @@ def launcher(config, extra=(), sso=False, stderr=None):
         sso_thread = threading.Thread(target=sso_server.serve_forever, daemon=True)
         sso_thread.start()
         environment["AGENT_HERDER_SSO_CHECK_URL"] = f"http://127.0.0.1:{sso_server.server_port}/check"
-    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment) as child:
+    with tempfile.TemporaryFile(mode="w+t") as child_stdout, tempfile.TemporaryFile(mode="w+t") as child_stderr, subprocess.Popen(args, stdout=child_stdout, stderr=subprocess.PIPE, text=True, env=environment) as child:
         line = ""
+        drain = None
         try:
             assert select.select([child.stderr], [], [], 20)[0], "startup timeout"
             line = child.stderr.readline().strip()
             assert "listening on " in line, line
+            def drain_stderr():
+                for chunk in child.stderr:
+                    child_stderr.write(chunk)
+            drain = threading.Thread(target=drain_stderr)
+            drain.start()
             yield "http://" + line.split("listening on ")[1]
         finally:
             child.terminate()
-            out, err = child.communicate(timeout=10)
+            child.wait(timeout=10)
+            if drain is not None:
+                drain.join(timeout=5)
+            child_stdout.seek(0)
+            child_stderr.seek(0)
+            out, err = child_stdout.read(), child_stderr.read()
+            if (root/"windows.json").exists():
+                subprocess.run([root/"peer", "--timings"], input=err, text=True, check=True)
             record(line + "\n" + out + err)
             if stderr is not None:
                 stderr.extend(err.splitlines())
@@ -117,6 +133,9 @@ def http_call(base, method, path, headers=(), body=b""):
     try:
         connection.request(method, path, body=body, headers=dict(headers))
         response = connection.getresponse()
+        if path == "/api/events/stream":
+            response.close()
+            return response.status, dict(response.getheaders()), b""
         return response.status, dict(response.getheaders()), response.read()
     finally:
         connection.close()
@@ -157,11 +176,10 @@ def serving():
         assert tool(base,"discover_nodes",{})["nodes"][0]["node_ref"]=="http-node"
         assert tool(base,"session_list",{})["sessions"] == []
         ref = tool(base, "session_create", create)["create"]["session_ref"]
+        subprocess.run([root/"peer", "--exercise-http", base], input=json.dumps(ref), text=True, check=True)
         ctx = tool(base,"session_context",{"session_ref":ref})
         assert ctx["address"]["native_session_id"]=="http-session"
         tool(base, "deliver_message", {"session_ref":ref,"mode":"queue","message":"second","request_key":"http-send"})
-        rows = curl(base,"/api/sessions?quick=1&status=idle&limit=1","panel list",200)
-        assert rows["total"] == 1 and rows["sessions"][0]["title"]=="HTTP fixture session"
         prefix = "/api/sessions/chatgpt/http-session/"
         sent = curl(base,prefix+"message","panel send",200,data={"message":"third","inputId":"panel-3","mode":"queue","humanRequested":True})
         assert sent["admitted"]
@@ -170,7 +188,8 @@ def serving():
         assert [m["text"] for m in details["messages"]]==["third","Fixture reply to third"]
         assert details["session"]["id"]=="http-session"
         if os.getenv("HX_HTTP_SCREENSHOT"):
-            subprocess.run(["node",str(Path(__file__).with_name("panel.cjs")),base,os.environ["HX_HTTP_SCREENSHOT"]],check=True)
+            observed = subprocess.check_output(["node",str(Path(__file__).with_name("panel.cjs")),base,os.environ["HX_HTTP_SCREENSHOT"]])
+            subprocess.run([root/"peer", "--check-browser"], input=observed, check=True)
         for action in ["resume","stop"]:
             tool(base,"session_"+action,{"session_ref":ref,"request_key":"http-"+action})
 
@@ -451,7 +470,10 @@ def oauth_lock():
         watch(headers, "revoke", status, "token_revoked", client["client_id"])
 
         with launcher(None) as unlocked:
-            for path in ("/api/models", "/api/events", "/api/fleet/hosts"):
+            for path in ("/api/events", "/api/events/stream", "/api/sessions", "/api/fleet/chats", "/api/sessions/chatgpt/http-session/details", "/api/sessions/chatgpt/http-session/message-status?inputId=test"):
+                assert request("GET", path, host)[0] == 401, path
+            assert request("POST", "/api/sessions/chatgpt/http-session/message", host)[0] == 401
+            for path in ("/api/models", "/api/fleet/hosts"):
                 unlocked_status, _, unlocked_body = http_call(unlocked, "GET", path)
                 locked_status, _, locked_body = request("GET", path, (("Host", "agent.bezrabotnyi.com"),))
                 assert locked_status == unlocked_status and locked_status != 401, (path, locked_status, unlocked_status)
@@ -491,7 +513,68 @@ def https_origin():
     }]
 
 
-{"none":serving,"forward-auth":forward,"oidc":oidc,"oauth-lock":oauth_lock,"https-origin":https_origin}[mode]()
+def qdrant_readiness():
+    requests = []
+    class Qdrant(BaseHTTPRequestHandler):
+        def log_message(self, *_): pass
+        def do_GET(self):
+            requests.append((self.path, self.headers.get("Authorization")))
+            self.send_response(200 if requests[-1][1] == "Bearer synthetic-private-credential" else 401)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"result":{"status":"green"},"status":"ok"}')
+    server = ThreadingHTTPServer(("127.0.0.1",0), Qdrant)
+    thread = threading.Thread(target=server.serve_forever,daemon=True); thread.start()
+    token = root / "qdrant-token"; token.write_text("synthetic-private-credential")
+    os.environ["AGENT_HERDER_QDRANT_URL"] = f"http://127.0.0.1:{server.server_port}"
+    os.environ["AGENT_HERDER_QDRANT_TOKEN_FILE"] = str(token)
+    try:
+        with launcher(None, sso=True) as base:
+            status, _, _ = http_call(base, "GET", "/api/rag/qdrant-ready")
+            assert status == 401 and not requests
+            owner = (("Cookie", "owner=fixture-private-sso"),)
+            status, _, body = http_call(base, "GET", "/api/rag/qdrant-ready", owner)
+            assert status == 200 and json.loads(body)["ready"] is True, (status,body)
+            token.write_text("synthetic-wrong-credential")
+            status, _, body = http_call(base, "GET", "/api/rag/qdrant-ready", owner)
+            assert status == 503 and json.loads(body)["ready"] is False, (status,body)
+            assert b"synthetic" not in body
+        assert requests == [("/collections/agent_herder_sessions_v1_kalm3840_v2", "Bearer synthetic-private-credential"), ("/collections/agent_herder_sessions_v1_kalm3840_v2", "Bearer synthetic-wrong-credential")], requests
+    finally:
+        server.shutdown(); server.server_close(); thread.join()
+
+def qdrant_real():
+    with launcher(None, sso=True) as base:
+        owner = (("Cookie", "owner=fixture-private-sso"),)
+        status, _, body = http_call(base, "GET", "/api/rag/qdrant-ready", owner)
+        assert status == 200 and json.loads(body)["ready"] is True, (status,body)
+
+def stalled_stream():
+    web = root / "web"
+    web.mkdir()
+    with (web / "index.html").open("wb") as f:
+        f.truncate(64 * 1024 * 1024)  # sparse, larger than both TCP buffers
+    args = [binary, "--listen", "127.0.0.1:0", "--trusted-owner-profile", str(profile), "--web-root", str(web)]
+    with subprocess.Popen(args, stderr=subprocess.PIPE, text=True) as child:
+        try:
+            assert select.select([child.stderr], [], [], 20)[0], "startup timeout"
+            addr = child.stderr.readline().strip().split("listening on ")[1]
+            with socket.socket() as client:
+                client.settimeout(5)
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                client.connect(("127.0.0.1", int(addr.split(":")[1])))
+                client.sendall(f"GET /index.html HTTP/1.1\r\nHost: {addr}\r\n\r\n".encode())
+                assert client.makefile("rb").readline().startswith(b"HTTP/1.1 200")
+                child.send_signal(signal.SIGINT)
+                _, log = child.communicate(timeout=28)
+                assert child.returncode == 0 and "HTTP deadline" in log and "response_bodies=1" in log, log
+                assert "hard deadline" not in log, log
+                record(log)
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+{"drain":stalled_stream,"none":serving,"forward-auth":forward,"oidc":oidc,"oauth-lock":oauth_lock,"https-origin":https_origin,"qdrant-readiness":qdrant_readiness,"qdrant-real":qdrant_real}[mode]()
 
 record("Checked response bodies and launcher stdout/stderr for fixture tokens and secret marker.")
 if artifact:

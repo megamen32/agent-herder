@@ -36,12 +36,13 @@ impl Source {
     }
 
     pub fn profile(owner: &OwnerProfile) -> Self {
-        match owner.kind.as_str() {
-            "zcode" => Self::Zcode(
+        use super::super::owner_enroll::profiles::{Reader as Binding, profile};
+        match profile(&owner.kind) {
+            p if p.task_index => Self::Zcode(
                 owner.code_home.join(".zcode/cli/config.json"),
                 owner.ahap_env.get("AHAP_ZCODE_CREATE_MODEL").cloned(),
             ),
-            "fast-agent" => Self::FastAgent(
+            p if p.reader == Binding::Yaml => Self::FastAgent(
                 owner
                     .ahap_env
                     .get("FAST_AGENT_HOME")

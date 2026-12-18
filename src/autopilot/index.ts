@@ -34,12 +34,12 @@ export type AutopilotDecision =
   | { kind: "continue"; nextGoal: string }
   | { kind: "done"; summary: string; notify?: boolean }
   | {
-      kind: "human";
+      kind: "human"; risk?: "permission" | "data_loss";
       title: string;
       body: string;
       severity: "low" | "medium" | "high";
     }
-  | { kind: "choice"; choices: AutopilotChoice[]; recommendedChoiceId?: string | null };
+  | { kind: "choice"; risk?: "permission" | "data_loss"; choices: AutopilotChoice[]; recommendedChoiceId?: string | null };
 
 export type AutopilotHookResult =
   | { decision: "block"; reason: string }
@@ -321,22 +321,14 @@ export function createOpenAICompatibleJudge(config: {
                 "Act on the user objective: choose and execute the most useful authorized next step yourself. " +
                 "Multiple reasonable implementation approaches are not a reason to wait for the human. " +
                 "Observation, more planning and cautious reporting do not substitute for delivery. " +
-                "For a genuine user preference between 2-4 next steps, use choice with " +
-                "{kind:choice,choices:[{choiceId,label,nextGoal}],recommendedChoiceId:string|null}; " +
-                "recommendedChoiceId selects the most productive authorized action to execute if the human does not answer. " +
-                "Use null only if all useful actions require missing authority or information. Never recommend wait/observe when executable work remains. choiceId is opaque, " +
-                "label is a concise, self-contained Russian user-facing action, and nextGoal is bounded text for this exact agent session. " +
+                "For reversible preferences choose a useful default yourself. " +
                 "Use continue only when a concrete next goal can be executed " +
                 "in the same agent session. Use done only when the user's " +
-                "objective is actually complete. For a bounded user decision, including " +
-                "proceed, modify, or abort before an irreversible action, use choice so " +
-                "the user receives actionable Russian buttons. Use human only when " +
-                "free-form input, credentials, or a secret is required and 2-4 safe " +
-                "enumerated choices cannot represent the answer. When " +
-                "remaining_continuations is 0, never return continue; return done, choice, or human. " +
+                "objective is actually complete. Use human only for missing permission or irreversible data loss. " +
+                "Secrets require the dedicated secret channel, never request their value in chat. " +
                 "Shape: {kind:continue,nextGoal:string} or " +
                 "{kind:done,summary:string} or " +
-                "{kind:human,title:string,body:string,severity:low|medium|high}. " +
+                "{kind:human,risk:permission|data_loss,title:string,body:string,severity:low|medium|high}. " +
                 "All decision shapes also include predicted_user_request and, when supported by fresh human evidence, user_style_update. " +
                 "Do not put credentials, tokens, private keys, or raw secrets " +
                 "in nextGoal, summary, title, or body.",
@@ -562,13 +554,17 @@ export function createAutopilotCore(options: {
 
       activeTurnKeys.add(turnPrefix);
       try {
-        const decision = normalizeDecision(
-          await options.judge.decide({
+        const raw = await options.judge.decide({
             hook: sanitizeHookForJudge(input),
             evidence: await readBoundedEvidence(input.transcript_path, input.last_assistant_message, true),
             remainingContinuations,
-          }),
-        );
+          });
+        let decision = normalizeDecision(raw);
+        const risk = (raw as { risk?: string }).risk;
+        if ((decision.kind === "choice" || decision.kind === "human") && risk !== "permission" && risk !== "data_loss") {
+          console.warn("Autopilot: continuing without a routine owner question");
+          decision = { kind: "continue", nextGoal: "Continue with a reversible default. Use dedicated permission and secret channels; preserve user data." };
+        }
 
         // A process wait may have been armed while the judge request was in flight.
         if (await processWaitBlocks(options.processWaits, options.harness ?? input.harness ?? "codex", input.session_id, input.cwd)) return {};
@@ -587,31 +583,8 @@ export function createAutopilotCore(options: {
         if (decision.kind === "continue") {
           options.onDecision?.(decision);
           if (remainingContinuations <= 0) {
-            if (options.noticeIncident) {
-              await publishIncident("human", "Нужен человек: достигнут лимит автоматических продолжений");
-              return {};
-            }
-            await options.notify.send(
-              createNoticePlacePayload({
-                title: `Agent Herder: достигнут лимит автопродолжений по ${projectLabel(input.cwd)}`,
-                body: boundedUtf8(
-                  [
-                    `Сессия: ${shortSessionId(input.session_id)}`,
-                    "",
-                    "MiniMax предложил ещё один шаг, но лимит автоматических продолжений для текущей задачи исчерпан.",
-                    "",
-                    "Предложенный следующий шаг:",
-                    decision.nextGoal,
-                  ].join("\n"),
-                  MAX_CHOICE_CONTEXT_BYTES,
-                ),
-                severity: "medium",
-                dedupKey: `agent-herder:continuation-limit:${input.session_id}:${input.turn_id}`,
-                correlationId: `${input.session_id}/${input.turn_id}`,
-                ...notification,
-              }),
-            );
-            options.receiptStore.set(receiptKey, { kind: "human" });
+            console.warn("Autopilot: continuation budget exhausted; releasing hook without an owner gate");
+            options.receiptStore.set(receiptKey, { kind: "continue" });
             return {};
           }
           continuationCounts.set(budgetKey, currentCount + 1);
@@ -652,21 +625,12 @@ export function createAutopilotCore(options: {
               ? await readLastUserMessage(input.transcript_path)
               : sanitizeChoiceContext(input.last_user_message) ?? null
             : null;
-          const timeoutEnabled = persistedPolicy?.timeout.mode === "auto_continue";
-          const timeoutChoiceId = timeoutEnabled
-            ? decision.recommendedChoiceId === null ? undefined : decision.recommendedChoiceId ?? decision.choices[0]?.choiceId
-            : undefined;
-          const expiresAt = timeoutEnabled && timeoutChoiceId
-            ? new Date(Date.now() + persistedPolicy.timeout.delayMs).toISOString()
-            : undefined;
           const pending = await options.choiceRegistry.create({
             harness: options.harness ?? input.harness ?? "codex",
             sessionId: input.session_id,
             turnId: input.turn_id,
             cwd: input.cwd,
             choices: decision.choices,
-            ...(expiresAt ? { expiresAt } : {}),
-            ...(timeoutChoiceId ? { timeoutChoiceId } : {}),
             ...(options.effectivePolicy?.source === "persisted"
               ? {
                   policyRevision: options.effectivePolicy.revision,
@@ -676,8 +640,7 @@ export function createAutopilotCore(options: {
           });
           const pendingNotice = createNoticePlacePayload({
             title: `Agent Herder: выбор следующего шага по ${projectLabel(input.cwd)}`,
-            body: buildChoiceNotificationBody(input, decision.choices, lastUserMessage, includeContext, options.harness ?? input.harness ?? "codex")
-              + (timeoutChoiceId ? `\n\nЕсли вы не ответите, автопилот выберет: ${decision.choices.find((choice) => choice.choiceId === timeoutChoiceId)?.label}.` : ""),
+            body: buildChoiceNotificationBody(input, decision.choices, lastUserMessage, includeContext, options.harness ?? input.harness ?? "codex"),
             severity: "medium",
             dedupKey: `agent-herder:choice:${pending.requestId}`,
             correlationId: `${input.session_id}/${input.turn_id}`,

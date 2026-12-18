@@ -5,11 +5,13 @@ use super::{
     owner_opencode::{self, BoundOwner},
     scoped_profile::OpenedOwner,
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use herder::{
     application::scoped_stop::{
         create_prompt::FreshSessionGrantPolicy, mcp_task_server::ScopedTaskServer,
     },
     domain::address::SessionRef,
+    workflows::WorkflowApplication,
 };
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
@@ -20,6 +22,7 @@ use rmcp::{
     service::RequestContext,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 #[path = "owner_fleet.rs"]
@@ -69,7 +72,10 @@ impl herder::mcp::transport::ApplicationPort for FleetPort {
                     (owner.by_session(session_ref).ok()?, Access::Read)
                 }
                 Request::Session(
-                    Session::Status { session_ref } | Session::Messages { session_ref, .. },
+                    Session::Status { session_ref }
+                    | Session::Messages { session_ref, .. }
+                    | Session::Search { session_ref, .. }
+                    | Session::LastAssistant { session_ref },
                 ) => (owner.by_session(session_ref).ok()?, Access::Read),
                 _ => return None,
             };
@@ -97,16 +103,9 @@ fn native_reference_unavailable(authorized: bool, reason: Option<&str>) -> CallT
         denied("session_unavailable")
     }
 }
-pub(super) fn canonical_host_id(value: &str) -> &str {
-    match value {
-        "104.bezrabotnyi.com" | "remote-ssh-discovered:104.bezrabotnyi.com" => {
-            "roomhacker-server-100"
-        }
-        "44.bezrabotnyi.com" | "remote-ssh-discovered:44.bezrabotnyi.com" => "server-44",
-        "88.bezrabotnyi.com" | "remote-ssh-discovered:88.bezrabotnyi.com" => "roomhacker-server-88",
-        other => other,
-    }
-}
+#[path = "owner_multi/host_identity.rs"]
+mod host_identity;
+pub(super) use host_identity::canonical_host_id;
 impl MultiOwner {
     /// The canonical session_ref of a native session id, when exactly one
     /// harness on one node has it registered.
@@ -222,7 +221,7 @@ impl MultiOwner {
 enum AwaitRoute {
     Instance(String),
     Session(String),
-    Workflow,
+    Workflow(String),
 }
 
 /// Where `wait action=await` must run: the owner of the awaited session or
@@ -244,9 +243,33 @@ fn await_route(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> Opt
     }
     match target.get("kind").and_then(Value::as_str)? {
         "session" => text("session_ref").map(AwaitRoute::Session),
-        "workflow_run" => Some(AwaitRoute::Workflow),
+        "workflow_run" => text("run_id").map(AwaitRoute::Workflow),
         _ => None,
     }
+}
+
+fn workflow_owner(bindings: &[BoundOwner], run_id: &str) -> Option<String> {
+    let mut databases = HashSet::new();
+    let mut owner = None;
+    for binding in bindings.iter().filter(|binding| binding.workflow_engine) {
+        let db = &binding.policy.db;
+        if !databases.insert(db) {
+            continue;
+        }
+        let Some(job) = WorkflowApplication::read_job(db, run_id).ok()? else {
+            continue;
+        };
+        let instance = WorkflowApplication::job_owner(&job).or_else(|| {
+            bindings
+                .iter()
+                .find(|candidate| candidate.legacy_workflow_owner && &candidate.policy.db == db)
+                .map(|candidate| candidate.instance.instance_id.as_str())
+        })?;
+        if owner.replace(instance.to_owned()).is_some() {
+            return None;
+        }
+    }
+    owner
 }
 
 fn register_route(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> Option<String> {
@@ -257,41 +280,24 @@ fn register_route(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> 
     {
         return None;
     }
-    args.get("session_ref")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+    let session = args.get("session_ref")?.as_str()?;
+    herder::application::claude_web_parent::cloud_wait_session(session)
+        .is_none()
+        .then(|| session.to_owned())
 }
 
 fn routed_action_for(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> Option<String> {
     herder::mcp::catalog::routed_action(tool, &Value::Object(args.cloned().unwrap_or_default()))
 }
 
-#[cfg(test)]
-mod route_argument_tests {
-    use super::routed_action_for;
-
-    #[test]
-    fn omitted_arguments_route_like_an_empty_object() {
-        let empty = serde_json::Map::new();
-        for tool in [
-            "session_list",
-            "discover_instances",
-            "discover_model_quotas",
-        ] {
-            assert_eq!(
-                routed_action_for(tool, None),
-                routed_action_for(tool, Some(&empty)),
-                "{tool}"
-            );
-        }
-    }
-}
+#[path = "wait_routes.rs"]
+mod wait_routes;
 
 impl MultiOwner {
     async fn route_call(
         &self,
         request: CallToolRequestParams,
-        ctx: RequestContext<RoleServer>,
+        mut ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.clone().unwrap_or_default();
         let route_name = herder::mcp::catalog::routed_tool(request.name.as_ref());
@@ -312,9 +318,56 @@ impl MultiOwner {
             let binding = match route {
                 AwaitRoute::Instance(instance) => self.by_instance(&instance).ok(),
                 AwaitRoute::Session(session) => self.by_session(&session).ok(),
-                AwaitRoute::Workflow => self.bindings.iter().find(|binding| {
-                    binding.adapter_available && serves_listing("workflow", &binding.harness)
-                }),
+                AwaitRoute::Workflow(run_id) => {
+                    use herder::mcp::await_turn;
+                    use std::time::Duration;
+                    let begun = tokio::time::Instant::now();
+                    let timeout = args.get("timeout_ms").and_then(|value| {
+                        herder::mcp::lax_int::lax_int(value.clone()).ok().flatten()
+                    });
+                    let limit = Duration::from_millis(await_turn::timeout_ms(timeout));
+                    let deadline = begun + limit;
+                    let bindings = self.bindings.clone();
+                    let lookup_id = run_id.clone();
+                    let lookup =
+                        tokio::task::spawn_blocking(move || workflow_owner(&bindings, &lookup_id));
+                    let results = tokio::select! {
+                        _ = ctx.ct.cancelled() => return Ok(denied("cancelled")),
+                        results = tokio::time::timeout_at(deadline, lookup) => results,
+                    };
+                    let Ok(results) = results else {
+                        return Ok(CallToolResult::structured(await_turn::timed_out(
+                            &herder::mcp::catalog::AwaitKind::WorkflowRun {
+                                run_id,
+                                instance_ref: None,
+                            },
+                            begun.elapsed().as_millis() as u64,
+                            &Value::Null,
+                        ))
+                        .into());
+                    };
+                    let Some(owner) = results
+                        .ok()
+                        .flatten()
+                        .and_then(|id| self.by_instance(&id).ok())
+                        .filter(|binding| binding.workflow_engine)
+                    else {
+                        return Ok(CallToolResult::structured_error(json!({
+                            "code":"instance_or_session_required", "effect":"none",
+                            "message":"Cannot identify one workflow owner; pass target.instance_ref."
+                        })).into());
+                    };
+                    let mut request = request;
+                    if timeout.is_some() || args.get("timeout_ms").is_none_or(Value::is_null) {
+                        let mut args = args;
+                        args.insert(
+                            "timeout_ms".into(),
+                            json!(limit.saturating_sub(begun.elapsed()).as_millis().max(1) as u64),
+                        );
+                        request.arguments = Some(args);
+                    }
+                    return owner.server.call_tool(request, ctx).await;
+                }
             };
             return match binding {
                 Some(binding) => binding.server.call_tool(request, ctx).await,
@@ -344,7 +397,7 @@ impl MultiOwner {
             let host = args.get("hostId").and_then(Value::as_str);
             let mut selected = None;
             for binding in self.bindings.iter() {
-                if queue && binding.harness != "zcode" {
+                if queue && !super::owner_enroll::profiles::profile(&binding.harness).native_queue {
                     continue;
                 }
                 if host.is_some_and(|h| {
@@ -455,16 +508,15 @@ impl MultiOwner {
             if route_name == "session" && route_action.as_deref() == Some("status") {
                 return self.route_native_reference(request, ctx).await;
             }
-            if session.starts_with("ses_")
-                && (route_name == "session"
-                    && matches!(
-                        route_action.as_deref(),
-                        Some("recent") | Some("context") | Some("messages")
-                    ))
+            if route_name == "session"
+                && matches!(
+                    route_action.as_deref(),
+                    Some("recent") | Some("context") | Some("messages")
+                )
             {
                 return self.route_native_reference(request, ctx).await;
             }
-            if route_name == "automation"
+            if matches!(route_name, "automation" | "wait")
                 && herder::application::claude_web_parent::cloud_wait_session(session).is_some()
             {
                 return self.bindings[0].server.call_tool(request, ctx).await;
@@ -663,7 +715,6 @@ impl MultiOwner {
         if herder::mcp::catalog::COORDINATION_TOOLS.contains(&route_name) {
             return self.primary().server.call_tool(request, ctx).await;
         }
-        // Only these read operations may fan out. Mutations never probe adapters.
         let action = route_action.as_deref().unwrap_or("");
         if route_name == "session" && action == "context" {
             // A shared account can invoke this core from several conversations.
@@ -679,6 +730,20 @@ impl MultiOwner {
             && (action == "indexed"
                 || args.contains_key("mode")
                 || args.get("scope") == Some(&json!("indexed")));
+        if (route_name == "search" && action == "search" && !indexed)
+            || (route_name == "sessions" && action == "list")
+        {
+            let node = args.get("node_ref").and_then(Value::as_str);
+            let mut owners = self
+                .bindings
+                .iter()
+                .filter(|binding| node.is_none_or(|node| node == binding.instance.node.0));
+            if let Some(owner) = owners.next()
+                && owners.next().is_none()
+            {
+                return owner.server.call_tool(request, ctx).await;
+            }
+        }
         // Instance-scoped listings without instance_ref go to the bindings that
         // serve the tool. One candidate answers; several stay an explicit error.
         if is_instance_scoped_listing(route_name) {
@@ -686,7 +751,8 @@ impl MultiOwner {
                 .bindings
                 .iter()
                 .filter(|binding| {
-                    binding.adapter_available && serves_listing(route_name, &binding.harness)
+                    binding.adapter_available
+                        && serves_listing(route_name, binding.workflow_engine, &binding.harness)
                 })
                 .collect();
             return match candidates.as_slice() {
@@ -713,6 +779,14 @@ impl MultiOwner {
             _ => return Ok(denied("instance_or_session_required")),
         };
         let node = args.get("node_ref").and_then(Value::as_str);
+        let paged_search = (field == "hits" && !indexed) || field == "sessions";
+        if field == "sessions" {
+            ctx.extensions.insert(herder::mcp::transport::FleetSnapshot);
+        }
+        let mut source_request = request.clone();
+        if paged_search && let Some(arguments) = source_request.arguments.as_mut() {
+            arguments.remove("cursor");
+        }
         let mut rows = Vec::new();
         let mut sources = Vec::new();
         let mut complete = true;
@@ -722,41 +796,78 @@ impl MultiOwner {
             .bindings
             .iter()
             .filter(|binding| {
+                let caps = super::owner_enroll::profiles::profile(&binding.harness);
                 node.is_none_or(|node| node == binding.instance.node.0)
-                    && (!indexed
-                        || matches!(binding.harness.as_str(), "codex" | "zcode" | "opencode"))
+                    && (!indexed || caps.indexed_search)
             })
             .map(|binding| {
-                let call = binding.server.call_tool(request.clone(), ctx.clone());
+                let call = binding.server.call_tool(source_request.clone(), ctx.clone());
                 async move { (binding, call.await) }
             });
         let mut failed_sources = Vec::new();
-        for (binding, result) in futures_util::future::join_all(reads).await {
-            let result = result?;
-            let CallToolResponse::Complete(result) = result else {
-                return Err(unavailable());
+        'owners: for (binding, result) in futures_util::future::join_all(reads).await {
+            let result = match result {
+                Ok(CallToolResponse::Complete(result)) => result,
+                _ if field == "sessions" => {
+                    complete = false;
+                    if let Some(source) = owner_fleet::unavailable_source(binding, Some(&json!({"code":"source_unavailable"}))) {
+                        failed_sources.push(source);
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+                _ => return Err(unavailable()),
             };
             if result.is_error == Some(true) {
-                let code = result
-                    .structured_content
-                    .as_ref()
-                    .and_then(|error| error.get("code"))
-                    .and_then(Value::as_str);
-                // One unreachable or busy instance must not discard the other
-                // instances' verified data. Its failure stays visible.
-                if owner_fleet::optional_read_error(code) {
+                if let Some(source) = owner_fleet::unavailable_source(binding, result.structured_content.as_ref()) {
                     complete = false;
-                    failed_sources.push(owner_fleet::unavailable_source(
-                        binding,
-                        code.unwrap_or("source_unavailable"),
-                    ));
+                    failed_sources.push(source);
                     continue;
                 }
                 return Ok(result.into());
             }
-            let Some(data) = result.structured_content else {
+            let Some(mut data) = result.structured_content else {
                 return Err(unavailable());
             };
+            if paged_search {
+                let mut count = 0;
+                while let Some(cursor) = data["next_cursor"].as_str().map(str::to_owned) {
+                    count += 1;
+                    if count > 41 {
+                        return Ok(denied("invalid_cursor"));
+                    }
+                    let mut next = source_request.clone();
+                    next.arguments
+                        .get_or_insert_default()
+                        .insert("cursor".into(), json!(cursor));
+                    let CallToolResponse::Complete(result) =
+                        binding.server.call_tool(next, ctx.clone()).await?
+                    else {
+                        return Err(unavailable());
+                    };
+                    if result.is_error == Some(true) {
+                        if let Some(source) = owner_fleet::unavailable_source(binding, result.structured_content.as_ref()) {
+                            complete = false;
+                            failed_sources.push(source);
+                            continue 'owners;
+                        }
+                        return Ok(result.into());
+                    }
+                    let Some(next) = result.structured_content else {
+                        return Err(unavailable());
+                    };
+                    let Some(items) = next[field].as_array() else {
+                        return Err(unavailable());
+                    };
+                    let Some(all) = data[field].as_array_mut() else {
+                        return Err(unavailable());
+                    };
+                    all.extend(items.iter().cloned());
+                    data["next_cursor"] = next["next_cursor"].clone();
+                    data["complete"] = next["complete"].clone();
+                }
+            }
+            super::registry_cleanup::maintain(binding, &mut data, &ctx, field, &args).await;
             let Some(items) = data.get(field).and_then(Value::as_array) else {
                 return Err(unavailable());
             };
@@ -766,22 +877,21 @@ impl MultiOwner {
                     rows.push(item.clone());
                 }
             }
-            complete &=
-                binding.adapter_available && data.get("complete") == Some(&Value::Bool(true));
+            complete &= binding.adapter_available
+                && if paged_search && field == "hits" {
+                    data.get("coverage") == Some(&json!("complete"))
+                } else {
+                    data.get("complete") == Some(&Value::Bool(true))
+                };
             total_hits += data.get("total_hits").and_then(Value::as_u64).unwrap_or(0);
             has_more |= data.get("has_more") == Some(&Value::Bool(true));
-            // The rows already sit in the merged `field` array; repeating them
-            // per source doubled every fan-out answer.
-            let mut data = data;
             if let Some(object) = data.as_object_mut() {
                 object.remove(field);
                 object.insert(format!("{field}_count"), json!(item_count));
             }
             sources.push(json!({"instance_ref":binding.instance.instance_id,"result":data}));
         }
-        // Every source failed: report the concrete reason instead of an empty
-        // result that would look like an empty fleet.
-        if sources.is_empty() && !failed_sources.is_empty() {
+        if field != "sessions" && sources.is_empty() && !failed_sources.is_empty() {
             return Ok(CallToolResult::structured_error(json!({
                 "code":"fleet_read_unavailable","effect":"none","sources":failed_sources,
                 "message":"No configured instance returned a verified read result.",
@@ -789,6 +899,27 @@ impl MultiOwner {
             .into());
         }
         sources.extend(failed_sources);
+        super::chat_registry::project(&self.bindings, field, &args, &mut rows, &mut sources);
+        if paged_search {
+            let mut scope = args.clone();
+            let cursor = scope.remove("cursor");
+            let snapshot = URL_SAFE_NO_PAD.encode(Sha256::digest(json!([&self.primary().policy.principal.0, scope, &rows, owner_fleet::snapshot_sources(&sources)]).to_string().as_bytes()));
+            let offset = if let Some(cursor) = cursor.filter(|v| !v.is_null()) {
+                let Some(offset) = owner_fleet::offset(&cursor, &snapshot, rows.len()) else {
+                    return Ok(denied("invalid_cursor"));
+                };
+                offset
+            } else {
+                0
+            };
+            let (total, end) = (rows.len(), offset.saturating_add(50).min(rows.len()));
+            let next = (end < total).then(|| URL_SAFE_NO_PAD.encode(json!([snapshot, end]).to_string()));
+            let mut result = json!({"total_hits":total,
+                "coverage":if complete {"complete"} else {"partial"},"complete":complete && next.is_none(),
+                "has_more":next.is_some(),"next_cursor":next,"scope":"configured_owner_instances","sources":sources});
+            result[field] = json!(&rows[offset..end]);
+            return Ok(CallToolResult::structured(result).into());
+        }
         let mut value = json!({"complete":complete,"next_cursor":null,"scope":"configured_owner_instances", "sources":sources});
         if field == "rules" {
             let process_rows: Vec<_> = rows
@@ -875,17 +1006,25 @@ impl ServerHandler for MultiOwner {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let request = if request.name.starts_with("resume_after") {
+            match self.wait_alias(request, &ctx).await {
+                Some(request) => request,
+                None => return Ok(denied("invalid_legacy_wait")),
+            }
+        } else {
+            request
+        };
         let route_name = herder::mcp::catalog::routed_tool(request.name.as_ref());
         let route_action = request.arguments.as_ref().and_then(|args| {
             herder::mcp::catalog::routed_action(request.name.as_ref(), &Value::Object(args.clone()))
         });
-        // Token budget: `sessions list` may carry a thousand rows. limit/status
-        // shape the final answer here, once, whatever instance produced it.
         if route_name == "sessions"
             && let Some(mut args) = request.arguments.clone()
             && route_action.as_deref() == Some("list")
-            && (args.contains_key("limit") || args.contains_key("status"))
+            && (args.contains_key("limit") || args.contains_key("status") || args.get("parent").is_some_and(Value::is_string))
         {
+            // A parent asking for its children, on any route, also hears what each one is doing now.
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
             let shape = ListShape {
                 limit: args
                     .remove("limit")
@@ -894,6 +1033,7 @@ impl ServerHandler for MultiOwner {
                 status: args
                     .remove("status")
                     .and_then(|v| v.as_str().map(str::to_owned)),
+                children_now: args.get("parent").is_some_and(Value::is_string).then_some(now),
             };
             let mut inner = request;
             inner.arguments = Some(args);
@@ -930,8 +1070,9 @@ impl ServerHandler for MultiOwner {
             .await
     }
 }
+
 async fn build_bindings(
-    profiles: Vec<OpenedOwner>,
+    mut profiles: Vec<OpenedOwner>,
 ) -> Result<Vec<BoundOwner>, Box<dyn std::error::Error>> {
     let principal = &profiles
         .first()
@@ -953,12 +1094,23 @@ async fn build_bindings(
             );
         }
     }
+    // Match the legacy store's first Codex owner when profiles share a database.
+    let mut codex: Vec<_> = profiles
+        .iter_mut()
+        .filter(|profile| profile.legacy_workflow_owner)
+        .collect();
+    codex.sort_by(|a, b| a.owner.instance.cmp(&b.owner.instance));
+    let mut databases = HashSet::new();
+    for profile in codex {
+        profile.legacy_workflow_owner = databases.insert(profile.database.clone());
+    }
     let registry =
         Arc::new(herder::application::scoped_stop::wait_automation::DependencyRegistry::new());
     // Read before the profiles move into their owners.
     let message_prefix = profiles
         .iter()
         .find_map(|profile| profile.owner.callback_message_prefix.clone());
+    let list_config: std::collections::HashMap<_, _> = profiles.iter().filter_map(|p| p.owner.session_list_node_slots.clone().map(|v| (canonical_host_id(&p.owner.node).to_owned(), v))).collect();
     // Independent owner handshakes share wall-clock startup time. Keep the
     // MCP runtime free to drive async native owners while AHAP waits on pipes.
     let runtime = tokio::runtime::Handle::current();
@@ -1003,13 +1155,17 @@ async fn build_bindings(
     // Join every startup before propagating a static configuration failure.
     let results = futures_util::future::join_all(pending).await;
     let mut bindings = Vec::with_capacity(results.len());
-    let mut nodes = std::collections::HashMap::new();
+    let (mut nodes, mut node_lists) = (std::collections::HashMap::new(), std::collections::HashMap::new());
     for result in results {
         let mut binding = result??;
         let slots = nodes
             .entry(canonical_host_id(&binding.instance.node.0).to_owned())
             .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(8)));
         binding.server.set_node_slots(slots.clone());
+        let list_slots = node_lists
+            .entry(canonical_host_id(&binding.instance.node.0).to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(herder::application::scoped_stop::mcp_task_server::node_list_slots::configured_node_list_slots(list_config.get(canonical_host_id(&binding.instance.node.0))))));
+        binding.server.set_node_list_slots(list_slots.clone());
         bindings.push(binding);
     }
     registry.configure(bindings.iter().map(|b| b.source.clone()).collect())?;
@@ -1022,17 +1178,15 @@ async fn build_bindings(
 
 pub async fn build_http(
     profiles: Vec<OpenedOwner>,
-) -> Result<(Arc<impl ServerHandler>, Arc<ScopedTaskServer>), Box<dyn std::error::Error>> {
+) -> Result<(Arc<impl ServerHandler>, Arc<ScopedTaskServer>, Vec<(String, String, String, ScopedTaskServer)>), Box<dyn std::error::Error>> {
     let bindings = Arc::new(build_bindings(profiles).await?);
-    let primary = bindings
-        .iter()
-        .find(|binding| binding.adapter_available)
-        .unwrap_or(&bindings[0])
-        .server
-        .clone();
+    let primary = bindings.iter().find(|binding| binding.adapter_available)
+        .unwrap_or(&bindings[0]).server.clone();
+    let readers = bindings.iter().map(|b| (b.instance.node.0.clone(), b.instance.instance_id.clone(), b.harness.clone(), b.server.clone())).collect();
+    super::outboxes::start(Arc::downgrade(&bindings));
     super::owner_callbacks::start(Arc::downgrade(&bindings));
     FleetPort::attach(&bindings);
-    Ok((Arc::new(MultiOwner { bindings }), Arc::new(primary)))
+    Ok((Arc::new(MultiOwner { bindings }), Arc::new(primary), readers))
 }
 
 pub async fn serve(profiles: Vec<OpenedOwner>) -> Result<(), Box<dyn std::error::Error>> {
@@ -1067,12 +1221,12 @@ pub(super) async fn serve_bindings(
 }
 
 /// Which owner bindings answer an instance-scoped listing when the caller
-/// omits instance_ref. Workflows run only in the native Codex owner; workflow
+/// omits instance_ref. The native Codex and OpenCode owners serve workflows;
 /// jobs also exist in the zcode owner's job registry.
-fn serves_listing(tool: &str, harness: &str) -> bool {
+fn serves_listing(tool: &str, workflow_engine: bool, harness: &str) -> bool {
     match tool {
-        "workflow" | "workflow_block" => harness == "codex",
-        "job_list" => matches!(harness, "codex" | "zcode"),
+        "workflow" | "workflow_block" => workflow_engine,
+        "job_list" => workflow_engine || super::owner_enroll::profiles::profile(harness).jobs,
         _ => false,
     }
 }
@@ -1101,7 +1255,7 @@ mod tests {
                 "{tool} keeps its own routing"
             );
         }
-        // Workflows live in the native Codex owner only.
+        // Await takes its instance and run identifiers from the nested target.
         assert_eq!(
             await_route(
                 "wait",
@@ -1119,7 +1273,7 @@ mod tests {
                 "wait",
                 json!({"action":"await","target":{"kind":"workflow_run","run_id":"r"}}).as_object()
             ),
-            Some(AwaitRoute::Workflow)
+            Some(AwaitRoute::Workflow("r".into()))
         );
         assert_eq!(
             await_route(
@@ -1136,19 +1290,27 @@ mod tests {
             ),
             Some(AwaitRoute::Session("s2".into()))
         );
-        assert!(serves_listing("workflow", "codex"));
-        assert!(serves_listing("workflow_block", "codex"));
-        assert!(!serves_listing("workflow", "zcode"));
-        assert!(!serves_listing("workflow_block", "zcode"));
+        assert!(serves_listing("workflow", true, "codex"));
+        assert!(serves_listing("workflow", true, "opencode"));
+        assert!(serves_listing("job_list", true, "opencode"));
+        assert!(serves_listing("workflow_block", true, "codex"));
+        assert!(!serves_listing("workflow", false, "zcode"));
+        assert!(!serves_listing("workflow_block", false, "zcode"));
         // Jobs also exist in the zcode owner's registry.
-        assert!(serves_listing("job_list", "codex"));
-        assert!(serves_listing("job_list", "zcode"));
+        assert!(serves_listing("job_list", true, "codex"));
+        assert!(serves_listing("job_list", false, "zcode"));
         // A browser, unknown or unlabelled owner never answers these listings.
         for harness in [
             "chatgpt", "zai", "opencode", "hermes", "claude", "qoder", "",
         ] {
-            assert!(!serves_listing("job_list", harness), "job_list/{harness}");
-            assert!(!serves_listing("workflow", harness), "workflow/{harness}");
+            assert!(
+                !serves_listing("job_list", false, harness),
+                "job_list/{harness}"
+            );
+            assert!(
+                !serves_listing("workflow", false, harness),
+                "workflow/{harness}"
+            );
         }
     }
 }
@@ -1157,6 +1319,7 @@ mod tests {
 struct ListShape {
     limit: Option<usize>,
     status: Option<String>,
+    children_now: Option<u64>,
 }
 
 impl ListShape {
@@ -1182,7 +1345,9 @@ impl ListShape {
             rows.truncate(limit);
         }
         let shown = rows.len();
+        let children = self.children_now.map(|now| herder::application::session_children::annotate(rows, now, herder::application::session_children::STALLED_AFTER_MS));
         value["matched"] = json!(matched);
+        if let Some(children) = children { value["children"] = children; }
         if shown < matched {
             value["omitted"] = json!(matched - shown);
         }
@@ -1213,15 +1378,13 @@ mod list_shape_tests {
             {"id":"c","status":"idle","lastActivity":3000},
             {"id":"d","status":"idle"},
         ]});
-        let shape = ListShape {
-            limit: Some(2),
-            status: Some("idle".into()),
-        };
+        let shape = ListShape { limit: Some(2), status: Some("idle".into()), children_now: Some(4000) };
         let CallToolResponse::Complete(out) = shape.apply(CallToolResult::structured(rows).into())
         else {
             panic!("complete expected");
         };
         let value = out.structured_content.unwrap();
+        assert_eq!(value["children"]["text"], "2 children: done 2", "{value}");
         let ids: Vec<_> = value["sessions"]
             .as_array()
             .unwrap()

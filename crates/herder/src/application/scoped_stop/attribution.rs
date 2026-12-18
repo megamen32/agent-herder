@@ -41,10 +41,7 @@ pub struct OwnedAttribution {
 }
 
 pub(crate) fn scope_address(peer: &DeliveryPeer) -> (&str, &str, &str) {
-    let harness = match peer.harness.as_str() {
-        "openchamber" => "opencode",
-        harness => harness,
-    };
+    let harness = crate::adapters::ahap_dispatch::manifest::callback_owner(&peer.harness);
     (&peer.host_id, harness, &peer.native_session_id)
 }
 
@@ -79,6 +76,62 @@ pub fn selected(
         }
     }
     selected
+}
+
+/// The record a create writes. A claude.ai sender named by the create is only
+/// the parent: its callback has its own enrollment, and the creator scan must
+/// not notify it twice. A bound caller session stays the creator.
+pub fn create_record(
+    caller: Option<&DeliveryPeer>,
+    explicit_sender: bool,
+    label: Option<&str>,
+    callback_disabled: bool,
+) -> AttributionRecord {
+    let cloud = explicit_sender && caller.is_some_and(crate::application::claude_web_parent::is_claude_web);
+    AttributionRecord {
+        callback_disabled,
+        created_by_session: caller.filter(|_| !cloud).cloned(),
+        parent_session: caller.cloned(),
+        first_delivered_by_session: None,
+        created_by_label: label.map(str::to_owned),
+    }
+}
+
+/// A session made before its claude.ai parent was recorded still names that
+/// parent in its callback enrollment.
+pub fn with_enrolled_parent(mut record: AttributionRecord, sender: Option<DeliveryPeer>) -> AttributionRecord {
+    if record.created_by_session.is_none() && record.parent_session.is_none() {
+        record.parent_session = sender;
+    }
+    record
+}
+
+/// Who a create's completion callback goes to. The request that admits the
+/// prompt decides: an opt-out wins (the caller reads nothing); a recovered create falls
+/// back to the parent the stored attribution names, unless it disabled callbacks.
+pub fn callback_target(
+    opted_out: bool,
+    recovered: bool,
+    sender: Option<DeliveryPeer>,
+    stored: Option<AttributionRecord>,
+) -> Option<DeliveryPeer> {
+    if opted_out {
+        None
+    } else if recovered {
+        stored
+            .filter(|record| !record.callback_disabled)
+            .and_then(|record| record.parent_session)
+    } else {
+        sender
+    }
+}
+
+/// Whether the session was created by, or natively spawned from, the parent.
+pub fn child_of(record: &AttributionRecord, parent_native_id: &str) -> bool {
+    [&record.created_by_session, &record.parent_session]
+        .into_iter()
+        .flatten()
+        .any(|peer| peer.native_session_id == parent_native_id)
 }
 
 pub(super) fn valid_parent(peer: &DeliveryPeer) -> bool {
@@ -116,6 +169,7 @@ impl ScopedAuthority {
         &self,
         session_ref: &str,
         caller: Option<&DeliveryPeer>,
+        explicit_sender: bool,
         fallback_label: Option<&str>,
         callback_disabled: bool,
     ) -> Result<(), ()> {
@@ -127,14 +181,7 @@ impl ScopedAuthority {
         {
             return Err(());
         }
-        let created = caller.cloned();
-        let record = AttributionRecord {
-            callback_disabled,
-            created_by_session: created.clone(),
-            parent_session: created,
-            first_delivered_by_session: None,
-            created_by_label: fallback_label.map(str::to_owned),
-        };
+        let record = create_record(caller, explicit_sender, fallback_label, callback_disabled);
         let scope = scope_key(session_ref);
         let (_gate, mut writer) = self.lock().map_err(|_| ())?;
         let old: Option<String> = writer
@@ -264,7 +311,9 @@ impl ScopedAuthority {
             return Err("invalid_session");
         }
         let scope = scope_key(session_ref);
-        let (_gate, writer) = self.lock().map_err(|_| "watch_store_unavailable")?;
+        let (_gate, writer) = self
+            .lock_bounded(std::time::Duration::from_millis(150))
+            .map_err(|_| "watch_store_unavailable")?;
         let db = writer.connection();
         let mut record = AttributionRecord {
             created_by_session: None,
@@ -330,6 +379,82 @@ mod tests {
             host_id: "local".into(),
             harness: "codex".into(),
             native_session_id: id.into(),
+        }
+    }
+
+    #[test]
+    fn a_claude_web_creator_is_recorded_only_as_the_parent() {
+        let cloud = DeliveryPeer {
+            host_id: "claude-web".into(),
+            harness: "claude".into(),
+            native_session_id: "session_01abc".into(),
+        };
+        let agent = peer("agent");
+        let cases = [
+            (Some(&cloud), true, None, Some(&cloud)),
+            (Some(&cloud), false, Some(&cloud), Some(&cloud)),
+            (Some(&agent), true, Some(&agent), Some(&agent)),
+            (None, false, None, None),
+        ];
+        for (caller, explicit, created, parent) in cases {
+            let record = create_record(caller, explicit, Some("label"), true);
+            assert_eq!(record.created_by_session.as_ref(), created);
+            assert_eq!(record.parent_session.as_ref(), parent);
+            assert!(record.callback_disabled);
+            assert_eq!(record.created_by_label.as_deref(), Some("label"));
+        }
+    }
+
+    #[test]
+    fn an_enrolled_parent_fills_only_an_unattributed_record() {
+        let sender = Some(peer("cloud"));
+        let empty = with_enrolled_parent(AttributionRecord::default(), sender.clone());
+        assert_eq!(empty.parent_session, sender);
+        let known = AttributionRecord {
+            created_by_session: Some(peer("agent")),
+            ..Default::default()
+        };
+        assert_eq!(with_enrolled_parent(known.clone(), sender.clone()), known);
+        assert_eq!(with_enrolled_parent(AttributionRecord::default(), None), AttributionRecord::default());
+    }
+
+    #[test]
+    fn callback_target_follows_the_admitting_request() {
+        let stored = |disabled: bool| AttributionRecord {
+            callback_disabled: disabled,
+            parent_session: Some(peer("stored")),
+            ..Default::default()
+        };
+        let cases = [
+            (true, true, Some("sender"), Some(stored(false)), None),
+            (true, false, Some("sender"), None, None),
+            (false, false, Some("sender"), Some(stored(false)), Some("sender")),
+            (false, false, None, None, None),
+            (false, true, Some("sender"), Some(stored(false)), Some("stored")),
+            (false, true, None, Some(stored(true)), None),
+            (false, true, None, None, None),
+        ];
+        for (opted_out, recovered, sender, record, expected) in cases {
+            let target = callback_target(opted_out, recovered, sender.map(peer), record.clone());
+            assert_eq!(target.map(|p| p.native_session_id), expected.map(str::to_owned));
+        }
+    }
+
+    #[test]
+    fn child_of_matches_creator_or_parent_by_native_id() {
+        let record = |created: Option<&str>, parent: Option<&str>| AttributionRecord {
+            created_by_session: created.map(peer),
+            parent_session: parent.map(peer),
+            ..Default::default()
+        };
+        let cases = [
+            (record(Some("p"), None), true),
+            (record(None, Some("p")), true),
+            (record(Some("q"), Some("r")), false),
+            (record(None, None), false),
+        ];
+        for (row, expected) in cases {
+            assert_eq!(child_of(&row, "p"), expected, "{row:?}");
         }
     }
 

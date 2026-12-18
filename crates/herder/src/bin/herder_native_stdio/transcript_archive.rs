@@ -279,6 +279,25 @@ impl Archive<'_> {
 mod tests {
     use super::*;
     #[test]
+    fn codex_rollout_stays_inside_storage_without_following_symlinks() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        let data = b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"fixture\"}}\n";
+        let good = sessions.join("good.jsonl");
+        let foreign = outside.path().join("foreign.jsonl");
+        std::fs::write(&good, data).unwrap();
+        std::fs::write(&foreign, data).unwrap();
+        let link = sessions.join("link.jsonl");
+        symlink(&foreign, &link).unwrap();
+        assert_eq!(rollout(home.path(), &good, "fixture").unwrap(), data);
+        assert!(rollout(home.path(), &foreign, "fixture").is_err());
+        assert!(rollout(home.path(), &link, "fixture").is_err());
+        assert!(rollout(home.path(), &good, "different").is_err());
+    }
+    #[test]
     fn archive_stems_and_inline_boundary() {
         for (raw, plain) in [
             ("x.y", true),

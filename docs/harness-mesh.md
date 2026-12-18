@@ -1,8 +1,8 @@
-# Harness Mesh через GPTAdmin
+# Harness Mesh через BezHands
 
 Агент может читать настоящие native ID и подтверждённые текущие проекты на
 других управляемых компьютерах, а затем адресно передать короткую дельту работы.
-GPTAdmin остаётся единственным маршрутом доступа: `discover → schema →
+BezHands остаётся единственным маршрутом доступа: `discover → schema →
 mcp_tools → mcp_call`. Mesh не создаёт новый Hub и не меняет runtime-core.
 
 Адрес — `{hostId, harness, nativeSessionId}`. Каталог проекта — состояние,
@@ -14,7 +14,7 @@ mcp_tools → mcp_call`. Mesh не создаёт новый Hub и не мен�
 
 ## Использование из любого подключённого харнеса
 
-1. GPTAdmin `discover`: выбрать **полученные** child MCP target IDs, затем
+1. BezHands `discover`: выбрать **полученные** child MCP target IDs, затем
    запросить `schema` / родительский `mcp_tools` для их реальной схемы.
 2. `mesh_snapshot({limit:12})`: host proof, native session IDs, project proof,
    по каждой среде явная capability/причина недоступности/repair plan.
@@ -32,13 +32,13 @@ mcp_tools → mcp_call`. Mesh не создаёт новый Hub и не мен�
 
 `sender` — объявленная атрибуция, а не удостоверение отправителя. Для реальной
 межхостовой приёмки вызов выполняется непосредственно на исходном хосте через
-его authenticated GPTAdmin consumer; сохраняются host/actor proof и native
+его authenticated BezHands consumer; сохраняются host/actor proof и native
 квитанция цели. Объявить `sender.hostId=88` на server-100 недостаточно.
 
 `GptAdminMesh` принимает authenticated `GptAdminTransport` от существующего
 consumer. Он не читает/выдаёт/подменяет токены. Если consumer передан в
 `registerHarnessMeshTools`, дополнительно доступны `mesh_discover` и
-`mesh_route`; без него GPTAdmin consumer сам использует snapshot/delivery
+`mesh_route`; без него BezHands consumer сам использует snapshot/delivery
 через стандартную relay-поверхность.
 
 ## Ограничения и защита от повторов
@@ -68,7 +68,7 @@ consumer. Он не читает/выдаёт/подменяет токены. �
 
 ## Удалённый leaf
 
-`src/mesh/native-peer.ts` — stdio MCP leaf, управляемый существующим GPTAdmin
+`src/mesh/native-peer.ts` — stdio MCP leaf, управляемый существующим BezHands
 ShellMCP supervisor, без HTTP listener, watcher, нового Hub или private writer.
 Он читает Codex SQLite в read-only режиме и не более 128 KiB хвоста native
 rollout для metadata, а также metadata-only стор MiniMax Code. Остальные
@@ -183,7 +183,7 @@ matrix — slow nightly через существующие finite per-host queu
 
 ### Fleet cabinet slice (2026-10-10)
 
-The cabinet reuses GPTAdmin's existing registry and child MCP relay, rather than a search API or another node registry. Expected hosts are display policy only: a configured route does not prove native ownership or availability. Each local Herder must answer `fleet_node_info` with its actual OS hostname/user before its sessions or creation capability are accepted. A forwarded Mac endpoint returning server100 is rejected.
+The cabinet reuses the existing BezHands registry and child MCP relay, rather than a search API or another node registry. Expected hosts are display policy only: a configured route does not prove native ownership or availability. Each local BezHarness must answer `fleet_node_info` with its actual OS hostname/user before its sessions or creation capability are accepted. A forwarded endpoint reporting the wrong host is rejected.
 
 Owned exports for the sole integration/runtime executor:
 
@@ -200,7 +200,7 @@ Creation requires a configured durable journal. Before mutation it writes UNKNOW
 
 Checks: focused integration `harness-mesh-fleet` and `harness-mesh-fleet-api` detect wrong forwarded owner, stale freshness, merged overflow, creation identity mismatch, durable UNKNOWN/no replay and real HTTP/MCP envelope behavior (expected3s, max30s each). Fast unit `harness-mesh-fleet-intent` detects browser reload replay and profile isolation (expected1s, max10s). Ordinary release total remains ≤180s; UI/native consumer acceptance is still required after the sole executor integrates hooks.
 
-The concrete factory may use `FleetGptAdminTransport` from `src/mesh/fleet-gptadmin-transport.ts`: `{endpoint,headersProvider}` comes from the sole executor's existing protected ZCode GPTAdmin config, memory-only, bound to the verified SSO roomhacker identity. It calls the tenant facade's `discover`, `schema`, `execute` and bounded `job` reads; it never calls Hub admin tools directly, mints tokens, borrows GrepMesh keys or retries mutations. Node identities remain independently checked. Supply `credentialGeneration` to `FleetCabinetService` when making a factory context, recreating the service if the authenticated client/generation changes. It does not partition durable intent identity by rotating credentials. Scoped mutation digest is64chars, below facade idempotency200 limit. A cached GET window lasts60s from each actual host read, so an early peer remains fresh through the finite45s full-fleet refresh; explicit refresh uses `/api/fleet/hosts?refresh=1`, and creation always performs a fresh preflight.
+The concrete factory may use `FleetGptAdminTransport` from `src/mesh/fleet-gptadmin-transport.ts`: `{endpoint,headersProvider}` comes from the sole executor's existing protected ZCode BezHands config, memory-only, bound to the verified SSO identity. It calls the tenant facade's `discover`, `schema`, `execute` and bounded `job` reads; it never calls Hub admin tools directly, mints tokens, borrows GrepMesh keys or retries mutations. Node identities remain independently checked. Supply `credentialGeneration` to `FleetCabinetService` when making a factory context, recreating the service if the authenticated client/generation changes. It does not partition durable intent identity by rotating credentials. Scoped mutation digest is64chars, below facade idempotency200 limit. A cached GET window lasts60s from each actual host read, so an early peer remains fresh through the finite45s full-fleet refresh; explicit refresh uses `/api/fleet/hosts?refresh=1`, and creation always performs a fresh preflight.
 
 Actual tenant-facade read consumer exposed an undersized3s metadata budget: discovery2.284s succeeded but schema timed out. Retained failure receipt; a finite5s/read consumer completed discovery3.855s, schema2.792s and registered100 snapshot3.837s (10.487s total, actual host/native IDs, partial). That initial5s/read and30s aggregate bound remains in the historical receipt; current Fleet defaults use10s/read and45s overall discovery after cold registered reads exceeded5s, three workers; creation remains30s and UNKNOWN never replays. This is registered metadata evidence, not a created-session/UI receipt.
 

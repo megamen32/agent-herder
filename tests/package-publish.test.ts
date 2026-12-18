@@ -16,11 +16,10 @@ const repositoryRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const packageMetadata = JSON.parse(
   readFileSync(resolve(repositoryRoot, "package.json"), "utf8"),
 ) as PackageMetadata;
-const englishReadme = readFileSync(resolve(repositoryRoot, "README.md"), "utf8");
 
 describe("npm package metadata", () => {
-  it("exposes a one-line npx MCP entrypoint and publishes the animated asset", () => {
-    expect(packageMetadata.bin?.["agent-herder"]).toBe("dist/index.js");
+  it("keeps the existing CLI entrypoint and publishes the animated asset", () => {
+    expect(packageMetadata.bin?.["agent-herder"]).toBe("scripts/agent-herder");
     expect(packageMetadata.scripts?.prepublishOnly).toContain("npm run build");
     expect(packageMetadata.publishConfig?.access).toBe("public");
     expect(packageMetadata.files).toEqual(
@@ -40,39 +39,38 @@ describe("npm package metadata", () => {
     expect(animatedSvg).toMatch(/@keyframes|<animate\b/);
   });
 
-  it("keeps the landing page searchable and immediately actionable", () => {
+  it.each(["README.md", "README.ru.md", "README.zh.md"])("keeps %s searchable and actionable", (file) => {
+    const readme = readFileSync(resolve(repositoryRoot, file), "utf8");
     for (const phrase of [
+      "# BezHarness\n",
+      'B["BezHarness"]',
       "Agent Herder",
-      "MCP control center for coding agents",
-      "Build from source",
-      "MCP server",
       "git clone https://github.com/megamen32/agent-herder.git",
       "npm ci",
       "npm run build",
-      "npm start",
-      "Monitor, inspect, and coordinate",
-      "OpenCode",
-      "Claude Code",
-      "Codex CLI",
-      "Qoder",
-      "find_parent",
-      "list_children",
-      "export_transcript",
+      "npm start -- --trusted-owner-profile /protected/owner.json --listen 127.0.0.1:18787 --web-root dist/web-static",
+      "docs/dev-instance.md",
+      "docs/rust-http-auth.md",
+      "http://127.0.0.1:18787/",
+      "`/mcp`",
+      "`tools/list`",
     ]) {
-      expect(englishReadme).toContain(phrase);
+      expect(readme).toContain(phrase);
     }
+    expect(readme).not.toContain("npx -y agent-herder");
     expect(packageMetadata.description).toContain("parent/child sessions");
     expect(packageMetadata.keywords).toEqual(
       expect.arrayContaining(["agent-orchestration", "transcript-export", "mcp-server"]),
     );
   });
 
-  it("does not send first-time users to an unpublished npm package", () => {
-    const russianReadme = readFileSync(resolve(repositoryRoot, "README.ru.md"), "utf8");
-    for (const readme of [englishReadme, russianReadme]) {
-      expect(readme).not.toContain("npx -y agent-herder");
-      expect(readme).toContain("http://127.0.0.1:18787/mcp");
-      expect(readme).toContain("AGENT_HERDER_WEB_PORT=18787 npm start");
-    }
+  it("shows BezHarness on public and installed surfaces", () => {
+    const read = (file: string) => readFileSync(resolve(repositoryRoot, file), "utf8");
+    expect(read("src/web-ui/index.html")).toContain("<title>BezHarness</title>");
+    expect(read("landing/index.html")).toContain("<span>BezHarness</span>");
+    expect(read("landing/index.html")).toContain("npm start -- --trusted-owner-profile /protected/owner.json");
+    expect(read("landing/index.html")).toContain(">BezHands ↗</a>");
+    expect(JSON.parse(read("integrations/chrome/agent-herder/manifest.json")).name).toBe("BezHarness");
+    expect(JSON.parse(read(".codex-plugin/plugin.json")).interface.displayName).toBe("BezHarness");
   });
 });

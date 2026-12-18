@@ -80,6 +80,36 @@ fn target(id: &str) -> SessionAddress {
 }
 
 #[test]
+fn stuck_initialization_lock_times_out_without_allocating_or_replacing_registry() {
+    use std::{
+        fs::OpenOptions,
+        os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+        time::{Duration, Instant},
+    };
+
+    let (root, authority) = fixture();
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.path().join("delivery-bindings.init.lock"))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let start = Instant::now();
+    let error = DeliveryKeyRegistry::new(authority.clone()).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(start.elapsed() >= Duration::from_secs(3));
+    assert!(!root.path().join("delivery-bindings").exists());
+    assert!(!root.path().join("delivery-bindings.json").exists());
+    drop(lock);
+    assert!(DeliveryKeyRegistry::new(authority).is_ok());
+}
+
+#[test]
 fn canonical_key_is_principal_wide_durable_and_bound_to_target_and_payload() {
     let (_root, authority) = fixture();
     let one = DeliveryKeyRegistry::new(authority.clone()).unwrap();

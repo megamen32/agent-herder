@@ -1,13 +1,14 @@
-// node --test native.test.mjs (PLAYWRIGHT_MODULE may name playwright-core/index.mjs).
+import {baselineCases} from './first-baseline.test.mjs';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {after, before, test} from 'node:test';
 
 const {chromium} = await import(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
-const [native, composer, read, cancel, download] = await Promise.all(
-  ['native.js', 'composer.js', 'read.js', 'cancel.js', 'download.js'].map(file => readFile(new URL(file, import.meta.url), 'utf8'))
+const [native, composer, read, cancel, download, prepareInput] = await Promise.all(
+  ['native.js', 'composer.js', 'read.js', 'cancel.js', 'download.js', 'input.js'].map(file => readFile(new URL(file, import.meta.url), 'utf8'))
 );
+const composerOperation = '(() => {\n' + composer + '\nreturn useChatGptComposer;\n})()';
 const origin = 'https://chatgpt.com';
 const scope = createHash('sha256').update('fixture').digest('hex');
 const text = 'same prompt';
@@ -51,10 +52,32 @@ async function fixture(t, id = null) {
   });
   const operations = {activity: read, read, recovery: read, cancel, download};
   const call = (op, args = {}) => page.evaluate(
-    '(' + native + ')(' + (operations[op] || composer) + ',' +
+    '(' + native + ')(' + (operations[op] || composerOperation) + ',' +
     JSON.stringify({op, id, text, scope, maxBytes: 2 * 1024 * 1024, ...args}) + ')'
   );
-  return {page, call};
+  const guardInput = ({ticket, id: guardId = id, scope: guardScope = scope}) => page.evaluate(
+    '(' + prepareInput + ')(' + JSON.stringify(ticket) + ',' + JSON.stringify({id: guardId, scope: guardScope}) + ')'
+  );
+  return {page, call, guardInput};
+}
+
+baselineCases(fixture);
+// Block the first picker wait; advance subsequent attempts as microtasks.
+async function holdPickerWait(page) {
+  await page.evaluate(() => {
+    const original = window.setTimeout.bind(window);
+    let held = false;
+    window.setTimeout = (callback, delay, ...args) => {
+      if (delay !== 100) return original(callback, delay, ...args);
+      if (!held) {
+        held = true;
+        window.releasePickerWait = () => callback(...args);
+      } else {
+        queueMicrotask(() => callback(...args));
+      }
+      return 0;
+    };
+  });
 }
 
 test('pending attachments preserve an empty draft and block navigation, input and click', async t => {
@@ -77,6 +100,15 @@ test('pending attachments preserve an empty draft and block navigation, input an
     '<button type="button" aria-label="Remove file">draft.txt</button>'));
   assert.equal((await call('click')).value, false);
   assert.deepEqual(await page.evaluate(() => [clicks, document.querySelector('textarea').value]), [0, text]);
+});
+
+test('a leftover home text draft does not block opening a chat in a Herder tab', async t => {
+  const {page, call} = await fixture(t);
+  await page.locator('textarea').fill('text a failed send left behind');
+  // The fixture blocks the navigation itself; the call must get past preflight.
+  const opened = await call('open', {id: 'old'}).catch(() => ({navigated: true}));
+  assert.notEqual(opened.error, 'preflight');
+  assert.ok(opened.value === true || opened.navigated);
 });
 
 test('ambiguous send controls and a changed account preserve the draft', async t => {
@@ -125,18 +157,17 @@ test('new chats pin regular Chat mode before the first send', async t => {
   assert.equal(await page.locator('[data-testid="mode-selector"]').innerText(), 'Chat');
 });
 
-test('new chats wait for a delayed mode control before the first send', async t => {
+test('new chats do not wait for a missing mode control', async t => {
   const {page, call} = await fixture(t);
-  await page.evaluate(() => {
-    document.querySelector('[data-testid="mode-selector"]').remove();
-    setTimeout(() => {
-      const mode = document.createElement('button');
-      mode.dataset.testid = 'mode-selector';
-      mode.textContent = 'Chat';
-      document.body.prepend(mode);
-    }, 50);
-  });
+  await page.evaluate(() => document.querySelector('[data-testid="mode-selector"]').remove());
   assert.deepEqual((await call('baseline')).value, []);
+});
+
+test('a conversation without a mode control sends without waiting', async t => {
+  const {page, call} = await fixture(t, 'old');
+  await page.evaluate(() => document.querySelector('[data-testid="mode-selector"]').remove());
+  assert.deepEqual((await call('baseline')).value, ['old-user']); assert.equal((await call('fill')).value, true);
+  assert.equal((await call('click')).value, true); assert.equal(await page.evaluate(() => clicks), 1);
 });
 
 test('bezbrowser submit clicks the provider control after CDP input', async t => {
@@ -164,9 +195,9 @@ test('a newly published conversation confirms its own native user ID', async t =
   await page.evaluate(() => {
     document.querySelector('form').addEventListener('submit', () => {
       chats.fresh = {conversation_id: 'fresh', messages: [
-        {id: 'new-user', author: {role: 'user'}, content: {parts: ['same prompt']}, create_time: 2},
+        {id: 'new-user', author: {role: 'user'}, content: {parts: ['same prompt']}, create_time: Date.now()/1000},
       ]};
-      inventory.push({id: 'fresh', create_time: 2, update_time: 2});
+      inventory.push({id: 'fresh', create_time: Date.now()/1000, update_time: Date.now()/1000});
       history.replaceState({}, '', '/c/fresh');
     });
   });
@@ -175,7 +206,7 @@ test('a newly published conversation confirms its own native user ID', async t =
   assert.equal(await page.evaluate(() => clicks), 1);
 });
 
-test('a visible new route confirms the first receipt after the navigation witness is lost', async t => {
+test('a visible new route alone cannot confirm a receipt after the navigation witness is lost', async t => {
   const {page, call} = await fixture(t);
   const ticket = 'attempt-route-readback';
   const before = (await call('baseline', {ticket})).value;
@@ -185,14 +216,13 @@ test('a visible new route confirms the first receipt after the navigation witnes
   assert.deepEqual((await call('receipt', {before, ticket})).value, {id: null, messageId: null});
   await page.evaluate(() => {
     chats.fresh = {conversation_id: 'fresh', messages: [
-      {id: 'new-user', author: {role: 'user'}, content: {parts: ['same prompt']}},
+      {id: 'new-user', author: {role: 'user'}, content: {parts: ['same prompt']}, create_time: Date.now()/1000},
     ]};
-    inventory.push({id: 'fresh', create_time: 2, update_time: 2});
+    inventory.push({id: 'fresh', create_time: Date.now()/1000, update_time: Date.now()/1000});
     history.replaceState({}, '', '/c/fresh');
     globalThis[Symbol.for('agent-herder.chatgpt.submission')].route = null;
   });
-  assert.deepEqual((await call('receipt', {before, ticket})).value,
-    {id: 'fresh', messageId: 'new-user'});
+  assert.equal((await call('receipt', {before, ticket})).error, 'preflight');
 });
 
 test('the optimistic local route after Send neither interrupts nor fails the first receipt', async t => {
@@ -209,9 +239,9 @@ test('the optimistic local route after Send neither interrupts nor fails the fir
   assert.deepEqual((await call('receipt', {before, ticket})).value, {id: null, messageId: null});
   await page.evaluate(() => {
     chats.fresh = {conversation_id: 'fresh', messages: [
-      {id: 'new-user', author: {role: 'user'}, content: {parts: ['same prompt']}, create_time: 2},
+      {id: 'new-user', author: {role: 'user'}, content: {parts: ['same prompt']}, create_time: Date.now()/1000},
     ]};
-    inventory.push({id: 'fresh', create_time: 2, update_time: 2});
+    inventory.push({id: 'fresh', create_time: Date.now()/1000, update_time: Date.now()/1000});
     history.replaceState({}, '', '/c/fresh');
   });
   assert.deepEqual((await call('witness', {ticket})).value, {route: 'fresh'});
@@ -309,6 +339,19 @@ test('a conversation keeps the explicit ChatGPT mode label without the home togg
   assert.equal(await page.evaluate(() => clicks), 0);
 });
 
+test('a Russian UI mode switch names regular Chat inside a conversation', async t => {
+  const {page, call} = await fixture(t, 'old');
+  await page.evaluate(() => {
+    document.querySelector('[data-testid="mode-selector"]').outerHTML =
+      '<button aria-haspopup="menu" aria-label="Переключить режим, текущий режим: ChatGPT">ChatGPT</button>' +
+      '<button aria-label="Выбрать модель ChatGPT">6 Pro</button>';
+  });
+  assert.deepEqual((await call('baseline')).value, ['old-user']);
+  assert.equal((await call('fill')).value, true);
+  assert.equal((await call('click')).value, true);
+  assert.equal(await page.evaluate(() => clicks), 1);
+});
+
 test('a first-send witness is bound to the same attempt ticket', async t => {
   const {page, call} = await fixture(t);
   const args = {ticket: 'attempt-1'};
@@ -328,15 +371,14 @@ test('a first-send witness is bound to the same attempt ticket', async t => {
   assert.deepEqual((await call('witness', args)).value, {route: 'fresh'});
 });
 
-test('native async status is scoped to the requested chat and a busy signal survives an idle-looking editor', async t => {
+test('the exact loaded chat surface overrides stale native async status', async t => {
   const {page, call} = await fixture(t, 'old');
-  for (const [status, expected] of [[-1, 'busy'], [3, 'busy'], ['running', 'busy'], [0, 'idle']]) {
+  for (const [status, expected] of [[-1, 'idle'], [3, 'idle'], [4, 'idle'], ['running', 'idle'], [0, 'idle']]) {
     await page.evaluate(status => { inventory[0].async_status = chats.old.async_status = status; }, status);
     assert.equal((await call('activity')).value.activity, expected);
-    if (expected === 'busy') assert.equal((await call('baseline')).error, 'preflight');
   }
   await page.evaluate(() => { history.replaceState({}, '', '/c/other'); });
-  for (const [status, expected] of [[-1, 'busy'], [0, 'idle'], ['unrecognized', 'unknown']]) {
+  for (const [status, expected] of [[-1, 'busy'], [4, 'unknown'], [0, 'idle'], ['unrecognized', 'unknown']]) {
     await page.evaluate(status => { inventory[0].async_status = chats.old.async_status = status; }, status);
     assert.equal((await call('activity')).value.activity, expected);
   }
@@ -437,6 +479,326 @@ test('attachment-only submit waits for the composer upload and proves the new na
   assert.equal((await call('receipt', {...args, before})).error, 'preflight');
 });
 
+test('attachment fill waits for the hydrated file picker to become enabled', async t => {
+  const {page, call} = await fixture(t, 'old');
+  await page.locator('input').evaluate(input => { input.disabled = true; });
+  await call('baseline');
+  await holdPickerWait(page);
+  const filling = call('fill', {
+    attachments: [{name: 'note.txt', mime_type: 'text/plain', data_base64: 'aGVsbG8K'}]
+  });
+  await page.waitForFunction(() => typeof window.releasePickerWait === 'function');
+  assert.equal(await page.locator('input').isDisabled(), true);
+  await page.locator('input').evaluate(input => {
+    input.disabled = false;
+    releasePickerWait();
+  });
+  assert.equal((await filling).value, true);
+});
+
+test('a missing attachment picker refuses before inserting text into an existing chat', async t => {
+  const {page, call} = await fixture(t, 'old');
+  const args = {ticket: 'missing-picker', text: 'must stay uninserted'};
+  assert.deepEqual((await call('baseline', args)).value, ['old-user']);
+  await page.locator('input').evaluate(input => input.remove());
+  await holdPickerWait(page);
+  const filling = call('fill', {...args,
+    attachments: [{name: 'note.txt', mime_type: 'text/plain', data_base64: 'aGVsbG8K'}]});
+  await page.waitForFunction(() => typeof window.releasePickerWait === 'function');
+  await page.evaluate(() => releasePickerWait());
+  assert.equal((await filling).value, false);
+  assert.deepEqual(await page.evaluate(() => [document.querySelector('textarea').value, inputs, clicks]),
+    ['', 0, 0]);
+});
+
+for (const pickerArrives of [false, true]) {
+  test(`outside submit while waiting for picker is unknown, picker arrives=${pickerArrives}`, async t => {
+    const {page, call} = await fixture(t, 'old');
+    const args = {ticket: 'outside-picker-' + pickerArrives, text: 'must not be inserted'};
+    await call('baseline', args);
+    await page.locator('input').evaluate(input => { input.disabled = true; });
+    await holdPickerWait(page);
+    const filling = call('fill', {...args,
+      attachments: [{name: 'note.txt', mime_type: 'text/plain', data_base64: 'aGVsbG8K'}]});
+    await page.waitForFunction(() => typeof window.releasePickerWait === 'function');
+    await page.evaluate(arrives => {
+      document.querySelector('form').requestSubmit();
+      document.querySelector('textarea').value = '';
+      document.querySelector('input').disabled = !arrives;
+      releasePickerWait();
+    }, pickerArrives);
+    assert.equal((await filling).value, 'unknown');
+    assert.equal((await call('click', args)).value, 'unknown');
+    assert.deepEqual(await page.evaluate(() => [inputs, clicks]), [0, 1]);
+  });
+}
+
+test('a draft typed during picker hydration is preserved without automated insertion', async t => {
+  const {page, call} = await fixture(t, 'old');
+  const args = {ticket: 'draft-during-picker', text: 'automated text'};
+  await call('baseline', args);
+  await page.locator('input').evaluate(input => { input.disabled = true; });
+  await holdPickerWait(page);
+  const filling = call('fill', {...args,
+    attachments: [{name: 'note.txt', mime_type: 'text/plain', data_base64: 'aGVsbG8K'}]});
+  await page.waitForFunction(() => typeof window.releasePickerWait === 'function');
+  await page.locator('textarea').fill('a person is typing');
+  await page.evaluate(() => {
+    document.querySelector('input').disabled = false;
+    releasePickerWait();
+  });
+  assert.equal((await filling).value, false);
+  assert.deepEqual(await page.evaluate(() => [document.querySelector('textarea').value, inputs, clicks]),
+    ['a person is typing', 1, 0]);
+});
+
+test('bezbrowser can select a hydrated picker before its inline upload', async t => {
+  const {page, call} = await fixture(t, 'old');
+  const args = {ticket: 'remote-upload'};
+  await call('baseline', args);
+  const contents = Buffer.from('hello');
+  const attachments = [{name: 'note.txt', mime_type: 'text/plain', size: contents.length,
+    sha256: createHash('sha256').update(contents).digest('hex')}];
+  const selector = (await call('picker', {...args, attachments})).value;
+  await page.locator(selector).setInputFiles({
+    name: 'note.txt', mimeType: 'text/plain', buffer: contents,
+  });
+  await page.locator('form').evaluate(form => form.insertAdjacentHTML('beforeend',
+    '<span data-file-id="file-note">note.txt</span>'));
+  assert.equal((await call('fill', args)).value, true);
+  assert.equal((await call('click', args)).value, true);
+});
+
+const uploadQuote = 'HERDER_ATTACHMENT_PROOF_10K=correct contents';
+const uploadBytes = Buffer.from((uploadQuote + '\n').padEnd(10 * 1024, '.'));
+const uploadFile = {name: 'proof-10k.txt', mimeType: 'text/plain', buffer: uploadBytes};
+const uploadMetadata = {
+  name: uploadFile.name, mime_type: uploadFile.mimeType, size: uploadBytes.length,
+  sha256: createHash('sha256').update(uploadBytes).digest('hex'),
+};
+
+test('a definite upload refusal releases only the untouched reservation and permits a new baseline', async t => {
+  const {page, call} = await fixture(t, 'old');
+  const args = {ticket: 'refused-upload'};
+  await call('baseline', args);
+  const selector = (await call('picker', {...args, attachments: [uploadMetadata]})).value;
+  assert.equal(await page.locator(selector).count(), 1);
+  assert.equal((await call('releaseUpload', {...args, definiteFailure: true})).value, true);
+  assert.deepEqual(await page.evaluate(() => {
+    const witness = globalThis[Symbol.for('agent-herder.chatgpt.submission')];
+    return [Boolean(witness.batch), Boolean(witness.uploadedInput), Boolean(witness.watchingSend),
+      Boolean(witness.listeners), document.querySelector('input').hasAttribute('data-herder-upload'), inputs, clicks];
+  }), [false, false, false, false, false, 0, 0]);
+  assert.deepEqual((await call('baseline', {ticket: 'after-refusal'})).value, ['old-user']);
+});
+
+test('upload refusal keeps uncertain, captured, changed, foreign and draft-bearing reservations', async t => {
+  for (const reason of ['unknown', 'captured', 'changed', 'foreign', 'draft']) {
+    const {page, call} = await fixture(t, 'old');
+    const args = {ticket: 'keep-' + reason};
+    await call('baseline', args);
+    const selector = (await call('picker', {...args, attachments: [uploadMetadata]})).value;
+    await page.evaluate(() => {
+      window.originalUploadBatch = globalThis[Symbol.for('agent-herder.chatgpt.submission')].batch;
+    });
+    if (reason === 'captured') {
+      await page.locator(selector).setInputFiles(uploadFile);
+      await page.locator('input').evaluate(input => { input.value = ''; });
+    }
+    if (reason === 'changed') await page.evaluate(() => {
+      const another = document.createElement('input');
+      another.type = 'file';
+      document.body.append(another);
+      another.dispatchEvent(new Event('change', {bubbles: true}));
+      another.remove();
+    });
+    if (reason === 'draft') await page.locator('textarea').fill('keep this personal draft');
+    assert.equal((await call('releaseUpload', {...args,
+      ticket: reason === 'foreign' ? 'another-ticket' : args.ticket,
+      definiteFailure: reason !== 'unknown'})).value, false, reason);
+    assert.equal(await page.evaluate(() =>
+      globalThis[Symbol.for('agent-herder.chatgpt.submission')].batch === originalUploadBatch), true, reason);
+    assert.equal(await page.locator(selector).count(), 1, reason);
+    assert.equal(await page.locator('textarea').inputValue(), reason === 'draft' ? 'keep this personal draft' : '');
+    if (reason === 'captured' || reason === 'unknown') {
+      assert.equal((await call('baseline', {ticket: 'next-' + reason})).error, 'preflight');
+    }
+    assert.equal(await page.evaluate(() => clicks), 0);
+  }
+});
+
+test('an outside submit takes precedence over release of a refused upload', async t => {
+  const {page, call} = await fixture(t, 'old');
+  const args = {ticket: 'release-after-outside-send'};
+  await call('baseline', args);
+  const selector = (await call('picker', {...args, attachments: [uploadMetadata]})).value;
+  await page.locator('form').evaluate(form => form.requestSubmit());
+  assert.equal((await call('releaseUpload', {...args, definiteFailure: true})).value, 'unknown');
+  assert.equal(await page.locator(selector).count(), 1);
+  assert.equal((await call('click', args)).value, 'unknown');
+  assert.equal(await page.evaluate(() => clicks), 1);
+});
+
+async function remoteUploadFixture(t, clearPicker = false) {
+  const ctx = await fixture(t);
+  await ctx.page.evaluate(({clearPicker, quote}) => {
+    const form = document.querySelector('form');
+    const picker = form.querySelector('input');
+    const send = form.querySelector('button');
+    window.uploads = [];
+    window.finishUpload = () => {
+      for (const chip of form.querySelectorAll('[data-testid="file-preview"]')) {
+        chip.removeAttribute('aria-busy');
+        chip.dataset.fileId = 'file-proof';
+      }
+      send.disabled = false;
+    };
+    picker.onchange = async () => {
+      const selected = [...picker.files];
+      send.disabled = true;
+      for (const old of form.querySelectorAll('[data-testid="file-preview"]')) old.remove();
+      for (const file of selected) {
+        const chip = document.createElement('span');
+        chip.dataset.testid = 'file-preview';
+        chip.setAttribute('aria-busy', 'true');
+        chip.textContent = file.name;
+        form.append(chip);
+      }
+      if (clearPicker) picker.value = '';
+      uploads = await Promise.all(selected.map(async file => ({
+        id: 'file-proof', name: file.name, mimeType: file.type, size: file.size,
+        bytes: [...new Uint8Array(await file.arrayBuffer())],
+      })));
+    };
+    form.addEventListener('submit', () => {
+      chats.fresh = {conversation_id: 'fresh', messages: [
+        {id: 'attachment-user', author: {role: 'user'}, content: {parts: ['']},
+          metadata: {attachments: uploads}, create_time: Date.now()/1000},
+        {id: 'attachment-answer', author: {role: 'assistant'}, content: {parts: [quote]},
+          status: 'finished_successfully', end_turn: true, create_time: 3},
+      ]};
+      inventory.push({id: 'fresh', create_time: Date.now()/1000, update_time: Date.now()/1000});
+      history.replaceState({}, '', '/c/fresh');
+    });
+  }, {clearPicker, quote: uploadQuote});
+  return ctx;
+}
+
+for (const clearPicker of [false, true]) {
+  test(`bezbrowser 10 KiB upload reaches one receipt after readiness with picker cleared=${clearPicker}`, async t => {
+    const {page, call} = await remoteUploadFixture(t, clearPicker);
+    const args = {text: '', ticket: 'remote-10k-' + clearPicker};
+    const before = (await call('baseline', args)).value;
+    const selector = (await call('picker', {...args, attachments: [uploadMetadata]})).value;
+    assert.equal(typeof selector, 'string');
+    await page.locator(selector).setInputFiles(uploadFile);
+    await page.waitForFunction(() => uploads.length === 1);
+    assert.deepEqual(await page.evaluate(() => uploads[0].bytes), [...uploadBytes]);
+    assert.equal(await page.locator('[data-testid="file-preview"]').innerText(), uploadFile.name);
+    const filling = call('fill', args);
+    await page.waitForFunction(() => globalThis[Symbol.for('agent-herder.chatgpt.submission')].started);
+    assert.equal((await call('click', args)).value, false, 'upload progress blocks Send');
+    assert.equal(await page.evaluate(() => clicks), 0);
+    await page.evaluate(() => finishUpload());
+    assert.equal((await filling).value, true);
+    assert.equal((await call('click', args)).value, true);
+    assert.deepEqual((await call('receipt', {...args, before})).value,
+      {id: 'fresh', messageId: 'attachment-user'});
+    const rows = (await call('read', {id: 'fresh'})).value.messages;
+    assert.deepEqual(rows[0].attachments, [{id: 'file-proof', name: uploadFile.name, mime_type: 'text/plain'}]);
+    assert.equal(rows.at(-1).text, uploadQuote);
+    assert.equal((await call('click', args)).value, false);
+    assert.equal(await page.evaluate(() => clicks), 1);
+    await page.evaluate(() => {
+      document.querySelector('input[type=file]').value = '';
+      for (const chip of document.querySelectorAll('[data-testid="file-preview"]')) chip.remove();
+    });
+    assert.deepEqual((await call('baseline', {id: 'fresh', ticket: 'next-turn'})).value, ['attachment-user']);
+  });
+}
+
+test('bezbrowser rejects missing files, changed names and same-size changed bytes before Send', async t => {
+  const changed = Buffer.from(uploadBytes);
+  changed[changed.length - 1] ^= 1;
+  for (const file of [null, {...uploadFile, name: 'another.txt'}, {...uploadFile, buffer: changed}]) {
+    const {page, call} = await remoteUploadFixture(t, true);
+    const args = {text: '', ticket: 'remote-mismatch'};
+    await call('baseline', args);
+    const selector = (await call('picker', {...args, attachments: [uploadMetadata]})).value;
+    if (file) {
+      await page.locator(selector).setInputFiles(file);
+      await page.waitForFunction(() => uploads.length === 1);
+      await page.evaluate(() => finishUpload());
+    }
+    assert.equal((await call('fill', args)).value, false);
+    assert.equal((await call('click', args)).value, false);
+    assert.equal(await page.evaluate(() => clicks), 0);
+  }
+});
+
+test('bezbrowser file reselection with identical bytes invalidates the armed upload', async t => {
+  const {page, call} = await remoteUploadFixture(t, true);
+  const args = {text: '', ticket: 'remote-reselection'};
+  await call('baseline', args);
+  const selector = (await call('picker', {...args, attachments: [uploadMetadata]})).value;
+  await page.locator(selector).setInputFiles(uploadFile);
+  await page.waitForFunction(() => uploads.length === 1);
+  await page.evaluate(() => finishUpload());
+  assert.equal((await call('fill', args)).value, true);
+  await page.locator('input[type=file]').setInputFiles(uploadFile);
+  await page.evaluate(() => finishUpload());
+  assert.equal((await call('click', args)).value, false);
+  assert.equal(await page.evaluate(() => clicks), 0);
+});
+
+test('bezbrowser upload without a provider preview never reaches Send', async t => {
+  const {page, call} = await fixture(t);
+  const args = {text: '', ticket: 'remote-no-preview'};
+  await call('baseline', args);
+  const selector = (await call('picker', {...args, attachments: [uploadMetadata]})).value;
+  await page.locator(selector).setInputFiles(uploadFile);
+  assert.equal((await call('fill', args)).value, false);
+  assert.equal((await call('click', args)).value, false);
+  assert.equal(await page.evaluate(() => clicks), 0);
+});
+
+test('an outside submit during bezbrowser upload is unknown and never clicked again', async t => {
+  const {page, call, guardInput} = await remoteUploadFixture(t, true);
+  const args = {text: 'must not be inserted', ticket: 'remote-outside-send'};
+  await call('baseline', args);
+  const selector = (await call('picker', {...args, attachments: [uploadMetadata]})).value;
+  await page.locator(selector).setInputFiles(uploadFile);
+  await page.waitForFunction(() => uploads.length === 1);
+  await page.locator('form').evaluate(form => form.requestSubmit());
+  assert.equal(await guardInput(args), 'unknown');
+  assert.equal(await page.locator('textarea').inputValue(), '');
+  assert.equal((await call('fill', args)).value, 'unknown');
+  assert.equal((await call('click', args)).value, 'unknown');
+  assert.equal(await page.evaluate(() => clicks), 1);
+});
+
+test('bezbrowser upload input guard binds scope, ticket, route and the original empty editor', async t => {
+  const {page, call, guardInput} = await remoteUploadFixture(t, true);
+  const args = {text: 'Quote the proof', ticket: 'remote-input-guard'};
+  await call('baseline', args);
+  const selector = (await call('picker', {...args, attachments: [uploadMetadata]})).value;
+  await page.locator(selector).setInputFiles(uploadFile);
+  await page.waitForFunction(() => uploads.length === 1);
+  await page.evaluate(() => finishUpload());
+  assert.equal(await guardInput({...args, ticket: 'other'}), false);
+  assert.equal(await guardInput({...args, scope: 'other'}), false);
+  await page.evaluate(() => history.replaceState({}, '', '/c/other'));
+  assert.equal(await guardInput(args), false);
+  assert.equal(await page.locator('textarea').inputValue(), '');
+  assert.equal(await page.evaluate(() => globalThis.__herderCdpInsertTextTicket), undefined);
+  await page.evaluate(() => history.replaceState({}, '', '/'));
+  assert.equal(await guardInput(args), true);
+  await page.keyboard.insertText(args.text);
+  assert.equal((await call('fill', args)).value, true);
+  assert.deepEqual(await page.evaluate(() => [document.querySelector('textarea').value, inputs, clicks]),
+    [args.text, 1, 0]);
+});
+
 test('a second file selection with the same name invalidates an otherwise ready send', async t => {
   const {page, call} = await fixture(t, 'old');
   await call('baseline');
@@ -458,7 +820,7 @@ test('a cleared picker still uploading reserves the composer, and a manual submi
   await page.waitForFunction(() => window.uploading);
   assert.equal((await call('baseline', {ticket: 'second'})).error, 'preflight');
   await page.locator('form').evaluate(form => {
-    form.insertAdjacentHTML('beforeend', '<span data-file-id="file-x">x.txt</span>');
+    form.insertAdjacentHTML('beforeend', '<span class="group/composer-attachment"><span>x.txt</span></span>');
     form.querySelector('button').disabled = false;
   });
   assert.equal((await filling).value, true);

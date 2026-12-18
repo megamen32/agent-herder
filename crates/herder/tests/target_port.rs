@@ -75,12 +75,10 @@ impl NativeSessionControl for Fake {
     ) -> Result<Admission, SubmitError> {
         assert_eq!(key.0, "key");
         self.sends.set(self.sends.get() + 1);
-        Ok(Admission {
-            receipt: NativeReceipt {
-                target: plan.target,
-                native_id: "fake-turn".into(),
-            },
-        })
+        Ok(Admission::from(NativeReceipt {
+            target: plan.target,
+            native_id: "fake-turn".into(),
+        }))
     }
 }
 

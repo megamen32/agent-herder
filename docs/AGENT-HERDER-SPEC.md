@@ -53,7 +53,7 @@ P0 состоит из двух параллельных результатов:
 
 GPTAdmin modern stdio — отдельная consumer/infrastructure lane. Она нужна для одной проверки обычным потребителем, но не является причиной задерживать adapter readiness или Rust mesh. `automation` — один typed инструмент для будущих durable timer/schedule/autopilot/process waits; он не является механизмом общения между агентами.
 
-После P0 идут resources/offline claims, cleanup после смерти owner, recovery receipts и проверяемая transcript/file projection. Затем закрывается modern automation control surface и выключаются/мигрируют старые cadence/resume-after записи. Незавершённые Go adapters остаются выключенными, а OpenCode V1 не поддерживается.
+После P0 идут resources/offline claims, cleanup после смерти owner, recovery receipts и проверяемая transcript/file projection. Затем закрывается modern automation control surface и выключаются/мигрируют старые cadence записи. Незавершённые Go adapters остаются выключенными, а OpenCode V1 не поддерживается.
 
 ## Архитектура
 
@@ -224,7 +224,7 @@ Unit tests и source fixtures нужны для RED/GREEN, но не являю�
 2. Параллельно закрыть реальные Codex, ChatGPT и Z.ai adapter lanes по capability matrix и Rust-owned cross-host ordinary `deliver` с remote readback и A↔A/B peer visibility.
 3. Один раз проверить новый Rust child через GPTAdmin modern stdio как обычного MCP consumer; исправление GPTAdmin не смешивать с Herder adapter design.
 4. Закрыть resources/offline claims, global/project/node coordination, owner cleanup, recovery receipts и transcript/file projection.
-5. Довести typed `automation` list/get/delete и безопасно отключить или мигрировать старые cadence/resume-after authorities.
+5. Довести typed `automation` list/get/delete, [перенести cadence в workflow](cadence-scheduler.md) и [перенести одноразовые ожидания](resume-after.md).
 6. После consumer evidence расширять остальные Rust adapters, browser extension lanes и immutable install matrix; Go adapters держать выключенными, OpenCode V1 не поддерживать.
 
 Не начинать с массового Rust rewrite, нового orchestrator, повторной сборки уже принятого candidate, GPTAdmin housekeeping или automation cleanup вместо P0. Каждый новый шаг сначала закрывает observable consumer path, затем расширяет поддержку.

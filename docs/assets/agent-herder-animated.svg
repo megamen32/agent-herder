@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" role="img" aria-labelledby="title desc">
-  <title id="title">Agent Herder session lineage</title>
+  <title id="title">BezHarness session lineage</title>
   <desc id="desc">An animated MCP hub connecting a parent agent to child agent sessions.</desc>
   <style>
     :root { color-scheme: dark; }

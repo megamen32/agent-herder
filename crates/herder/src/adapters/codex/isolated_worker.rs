@@ -16,7 +16,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -155,26 +155,11 @@ impl IsolatedWorker {
             ),
         )?;
 
-        let mut command = Command::new("/usr/bin/bwrap");
+        let mut command =
+            crate::process::isolation::base_command(Path::new("/usr/bin/bwrap"), false);
         command
-            .env_clear()
             .stderr(Stdio::null())
-            .args([
-                "--die-with-parent",
-                "--unshare-pid",
-                "--unshare-ipc",
-                "--unshare-uts",
-                "--new-session",
-                "--proc",
-                "/proc",
-                "--dev",
-                "/dev",
-                "--tmpfs",
-                "/tmp",
-                "--dir",
-                "/etc",
-                "--ro-bind",
-            ])
+            .arg("--ro-bind")
             .arg(&passwd)
             .arg("/etc/passwd");
         for system in ["/usr", "/bin", "/lib", "/lib64"] {

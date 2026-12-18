@@ -18,6 +18,10 @@ name = "herder-opencode"
 path = "src/bin/herder_opencode.rs"
 
 [[bin]]
+name = "herder_ahap_mcp"
+path = "src/bin/herder_ahap_mcp/main.rs"
+
+[[bin]]
 name = "herder-codex"
 path = "src/bin/herder_codex.rs"
 
@@ -32,10 +36,11 @@ libc = "0.2"
 futures-util = { version = "0.3", features = ["sink"] }
 http = "1"
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rquickjs = { version = "0.15", default-features = true }
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 regex = "1"
-rusqlite = { version = "0.37", features = ["bundled", "functions"] }
+rusqlite = { version = "0.37", features = ["bundled", "functions", "hooks"] }
 rmcp = { version = "=3.9.0", default-features = false, features = ["server", "transport-io"] }
 schemars = "1.2.3"
 serde = { version = "1", features = ["derive"] }
@@ -46,6 +51,7 @@ sha2 = "0.11"
 serde_path_to_error = "0.1"
 tokio = { version = "1", features = ["io-std", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 tempfile = "3.27"
+notify = "8.2.0"
 
 [dev-dependencies]
 
@@ -60,3 +66,7 @@ doc_lazy_continuation = "allow"
 cloned_ref_to_slice_refs = "allow"
 match_like_matches_macro = "allow"
 ptr_arg = "allow"
+
+# Keep test binaries under the 256 MiB evidence-pin limit of the release bridge tests.
+[profile.dev]
+debug = "line-tables-only"

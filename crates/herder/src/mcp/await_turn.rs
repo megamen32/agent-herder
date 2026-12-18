@@ -29,7 +29,7 @@ const SESSION_ENDED: &[&str] = &[
     "interrupted",
     "cancelled",
 ];
-const RUN_ENDED: &[&str] = &["completed", "failed", "cancelled", "interrupted"];
+const RUN_ENDED: &[&str] = &["completed", "failed", "cancelled"];
 
 /// What the loop has seen so far: pure state threaded through each read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +254,11 @@ mod tests {
         let running = json!({"run":{"state":"running"}});
         assert!(matches!(
             verdict(&kind, START, &running, false, 0),
+            Verdict::Pending(_)
+        ));
+        let interrupted = json!({"run":{"state":"interrupted"}});
+        assert!(matches!(
+            verdict(&kind, START, &interrupted, false, 0),
             Verdict::Pending(_)
         ));
         let done = json!({"run":{"state":"completed","result":42}});

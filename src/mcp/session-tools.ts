@@ -12,7 +12,7 @@ import { dirname } from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { HarnessAdapter } from "../types/index.js";
-import type { ResumeAfterBackend } from "../resume-after.js";
+import type { WaitBackend } from "../resume-after-canonical.js";
 import type { CanonicalAutomationClient } from "../canonical-herder.js";
 import { meshDeliverySchema } from "../mesh/delivery-schema.js";
 import { sessionIdentity } from "../session-identity.js";
@@ -167,8 +167,8 @@ export function registerSessionTools(server: McpServer, deps: {
   userMessageDelivery?: UserMessageDelivery;
   /** Owner-routed explicit ZCode queue processing, backed by its native owner's durable job registry. */
   sessionQueueControl?: SessionQueueControlGateway;
-  /** Durable resume-after service backing scheduled deliveries. */
-  resumeAfter?: ResumeAfterBackend;
+  /** Canonical wait authority backing scheduled deliveries. */
+  waitBackend?: WaitBackend;
   /** Session supervisor that delivers the owner MCP intro into freshly created or first-adopted chats. */
   supervisor?: Pick<SessionSupervisor, "sendMessage">;
 }): void {
@@ -963,7 +963,7 @@ export function registerSessionTools(server: McpServer, deps: {
     deliverMcpIntroForNamedResult(deps.supervisor, result, args.humanRequested === false ? "automation" : "human");
     return { content: [{ type: "text" as const, text: result }] };
   });
-  server.registerTool("deliver", { description: "Deliver a message to an agent. Existing targets default to current-turn-only delivery; idle/completed targets are skipped without deferred debt. Newly created named targets receive their initial task. inputId deduplicates retries for 24 hours. Target by sessionId or harness+name+cwd. create=if_missing creates a missing named session; create=never does not. activation=always may wake/start; if_running returns skipped_inactive for inactive threads; defer stores deduplicated input without waking an inactive thread. Herder checks native activity at delivery time; no list_agents pre-check is needed. deliverIn (seconds) or deliverAt (RFC3339) schedules the message through the durable resume-after service: exact sessionId targets of this machine, the target must exist, a model override is refused, busy sessions queue the message at fire time; status via resume_after_status, cancel via resume_after_cancel with the owner from the schedule receipt. Exact native targets use target={hostId,harness,nativeSessionId}, sender and inputId; the target host selects local or remote native transport. For ChatGPT or Z.ai include inline attachments as {name,mime_type,data_base64}. Up to 16 files and 2 MiB in total. Z.ai requires a caption.", inputSchema: universalDeliverySchema }, async(args, ctx)=>{
+  server.registerTool("deliver", { description: "Deliver a message to an agent. Existing targets default to current-turn-only delivery; idle/completed targets are skipped without deferred debt. Newly created named targets receive their initial task. inputId deduplicates retries for 24 hours. Target by sessionId or harness+name+cwd. create=if_missing creates a missing named session; create=never does not. activation=always may wake/start; if_running returns skipped_inactive for inactive threads; defer stores deduplicated input without waking an inactive thread. Herder checks native activity at delivery time; no list_agents pre-check is needed. deliverIn (seconds) or deliverAt (RFC3339) schedules the message through the wait authority: exact sessionId targets of this machine, the target must exist, a model override is refused, busy sessions queue the message at fire time; status via automation_get, cancel via automation_delete with the current revision receipt. Exact native targets use target={hostId,harness,nativeSessionId}, sender and inputId; the target host selects local or remote native transport. For ChatGPT or Z.ai include inline attachments as {name,mime_type,data_base64}. Up to 16 files and 2 MiB in total. Z.ai requires a caption.", inputSchema: universalDeliverySchema }, async(args, ctx)=>{
     if (isTargetDelivery(args)) return deliverTargetEnvelope(args, ctx);
     const hostId = normalizeHostId(args.hostId, hostname());
     if (hostId.toLowerCase() !== hostname().toLowerCase()) {
@@ -991,7 +991,7 @@ export function registerSessionTools(server: McpServer, deps: {
     if (route.hostTargetUnavailable) throw new Error(`host_target_unavailable:${route.hostTargetUnavailable}`);
     const policy = assertDeliveryModelAllowed(route.adapters, {sessionId:args.sessionId,harness:args.harness,cwd:args.cwd,model:args.model});
     await (scheduled ? boundedScheduledTarget(policy, deadline) : policy);
-    if (scheduled) { const result=await scheduleDeliver(route.adapters,deps.resumeAfter,route.args,deadline); const value=withCallbackWarning(JSON.parse(result), args.sender); return {content:[{type:"text" as const,text:JSON.stringify(value)}],structuredContent:value}; }
+    if (scheduled) { const result=await scheduleDeliver(route.adapters,deps.waitBackend,route.args,deadline); const value=withCallbackWarning(JSON.parse(result), args.sender); return {content:[{type:"text" as const,text:JSON.stringify(value)}],structuredContent:value}; }
     const result=await handleDeliver(route.adapters,await prepareSecretFiles(route.args as Record<string, any>),
       (input, receipt) => { userMessageDelivery.recordExternalReceipt(input, receipt); });
     if (args.sender) {

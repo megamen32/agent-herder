@@ -72,7 +72,7 @@ pub(super) async fn list(State(owner): State<Owner>) -> Result<Json<Value>, Erro
         .collect();
     let now: chrono::DateTime<chrono::Utc> = std::time::SystemTime::now().into();
     Ok(Json(
-        json!({"tasks":tasks,"sources":{"cadence":false,"resumeAfter":true},"errors":[{"source":"cadence","error":"cadence_owner_unavailable"}],"generatedAt":now.to_rfc3339()}),
+        json!({"tasks":tasks,"sources":{"resumeAfter":true},"errors":[],"generatedAt":now.to_rfc3339()}),
     ))
 }
 pub(super) async fn cancel(
@@ -82,12 +82,6 @@ pub(super) async fn cancel(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, Error> {
     super::require_local(&owner.host, &query, &body)?;
-    if kind == "cadence" {
-        return Err(error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "cadence_owner_unavailable",
-        ));
-    }
     if kind != "resume-after" || !id.starts_with("wait-rule:") {
         return Err(error(StatusCode::NOT_FOUND, "unknown_schedule"));
     }

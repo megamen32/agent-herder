@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import type { Stats } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ResumeAfterBackend } from "./resume-after.js";
+import type { WaitBackend } from "./resume-after-canonical.js";
 import { canonicalMode, readCanonicalPrivateBytes } from "./canonical-herder.js";
 import { observeInstalledCanonicalProcessWait } from "./process-wait-gate.js";
 import type { CanonicalWaitObservation, ProcessWaitTarget } from "./process-wait-gate.js";
@@ -14,11 +14,11 @@ const CAPABILITY = "canonical-scheduler-wait-gate-v1";
 const MiB = 1024 * 1024;
 const HASH = /^[a-f0-9]{64}$/;
 const requiredFiles = ["index.js", "canonical-runtime-status.js", "canonical-herder.js", "canonical-migration.js",
-  "resume-after-runtime.js", "resume-after-canonical.js", "process-wait-gate.js"];
+  "resume-after-canonical.js", "process-wait-gate.js"];
 
 type BackendProof = { config: string; config_sha256: string; epoch: string; authority: string; writer_drain_sha256: string;
   quarantine?: import("./canonical-quarantine.js").CanonicalQuarantineStatus };
-type ObservableBackend = ResumeAfterBackend & { canonicalReadiness?: (scope?: "preflight" | "operational") => Promise<BackendProof> };
+type ObservableBackend = WaitBackend & { canonicalReadiness?: (scope?: "preflight" | "operational") => Promise<BackendProof> };
 type Manifest = { version: 1; kind: "herder-canonical-ts-runtime"; capability: typeof CAPABILITY;
   source_commit: string; root: string; entry: "index.js"; files: Record<string, string>; node_binary: string; node_sha256: string };
 export type RuntimeStatusRequest = { challenge: string; probe?: ProcessWaitTarget };
@@ -175,7 +175,7 @@ async function linuxIdentity(): Promise<RuntimeProcessIdentity> {
 }
 
 /** Observe this process's installed scheduler and gate. Never starts another backend. */
-export function createCanonicalRuntimeStatus(service: ResumeAfterBackend, options: Options = {}): CanonicalRuntimeStatusSource {
+export function createCanonicalRuntimeStatus(service: WaitBackend, options: Options = {}): CanonicalRuntimeStatusSource {
   const env = options.env ?? process.env;
   const selected = env.AGENT_HERDER_TS_RUNTIME_MANIFEST, selectedHash = env.AGENT_HERDER_TS_RUNTIME_MANIFEST_SHA256;
   const identity = options.processIdentity ?? linuxIdentity;

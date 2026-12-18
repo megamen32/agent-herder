@@ -17,8 +17,12 @@ use crate::{
     },
 };
 use rmcp::model::CallToolResult;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
+
+#[path = "model_fallback.rs"]
+mod model_fallback;
+use model_fallback::{Catalog, Verdict, verdict, warning, with_warnings};
 
 fn input_error(
     code: &'static str,
@@ -29,6 +33,7 @@ fn input_error(
 ) -> CallToolResult {
     let diagnostic = crate::error::Diagnostic {
         code,
+        reason: None,
         field: Some(field),
         received: Some(issue),
         expected: Some(vec![expected]),
@@ -48,7 +53,7 @@ pub struct ScopedCreateApplication<C, I, G, R, D, P> {
     authority: Arc<ScopedAuthority>,
     instance_ref: String,
     named_cwd: Option<std::path::PathBuf>,
-    owner: Option<(String, bool)>,
+    owner: Option<(String, bool, &'static str)>,
     grants: Vec<Grant>,
     creator: Arc<C>,
     issuer: Arc<I>,
@@ -58,13 +63,37 @@ pub struct ScopedCreateApplication<C, I, G, R, D, P> {
     policy: Arc<P>,
     retain_until: String,
 }
+fn valid_owner_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 128
+        && model.as_bytes()[0].is_ascii_alphanumeric()
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
+}
+fn first_message_settings(
+    settings: Option<crate::domain::turn_settings::TurnSettings>,
+    model_at_create: bool,
+) -> Option<crate::domain::turn_settings::TurnSettings> {
+    if !model_at_create {
+        return settings;
+    }
+    settings.and_then(|mut settings| {
+        settings.model = None;
+        (settings != Default::default()).then_some(settings)
+    })
+}
 impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
     pub fn with_named_cwd(mut self, cwd: Option<std::path::PathBuf>) -> Self {
         self.named_cwd = cwd;
         self
     }
     pub fn with_codex_owner(mut self, principal: String, restrict_cwd: bool) -> Self {
-        self.owner = Some((principal, restrict_cwd));
+        self.owner = Some((principal, restrict_cwd, crate::adapters::ahap_dispatch::manifest::DEFAULT));
+        self
+    }
+    pub fn with_opencode_owner(mut self, principal: String, restrict_cwd: bool) -> Self {
+        self.owner = Some((principal, restrict_cwd, crate::adapters::ahap_dispatch::manifest::CREATE_MODEL_OWNER));
         self
     }
     pub fn new(
@@ -99,29 +128,18 @@ impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
     }
 }
 impl<C: BoundedFreshRootCreate, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
-    /// The instance catalog is the only list of models a create may name.
-    fn check_model(creator: &C, model: Option<&str>) -> Option<CallToolResult> {
-        let model = model?;
-        let (code, issue, expected, correction) = match creator.model_in_catalog(model) {
-            Ok(true) => return None,
-            Ok(false) => (
-                "unsupported_model",
-                "model is not in the instance catalog",
-                "a model id listed by discover models for this instance",
-                "Call discover models for this instance and retry with a listed id.",
-            ),
-            Err(_) => (
-                "model_catalog_unavailable",
-                "the instance model catalog could not be read",
-                "a reachable instance catalog",
-                "Retry, or omit model to use the instance default.",
-            ),
+    /// The instance catalog is the only list of models a create may name. An
+    /// unusable model falls back to the default with a warning (fail open).
+    fn settle_model(creator: &C, supported: bool, model: Option<&str>) -> (Option<String>, Vec<Value>) {
+        let catalog = || match model.map(|m| creator.model_in_catalog(m)) {
+            Some(Ok(true)) => Catalog::Listed,
+            Some(Ok(false)) => Catalog::Unlisted,
+            _ => Catalog::Unavailable,
         };
-        let mut result = input_error(code, "model", issue, expected, correction);
-        if let Some(value) = result.structured_content.as_mut() {
-            value["model"] = json!(model);
+        match verdict(model, supported, catalog) {
+            Verdict::Keep => (model.map(str::to_owned), vec![]),
+            Verdict::Fallback(reason) => (None, vec![warning(reason, model.unwrap_or_default())]),
         }
-        Some(result)
     }
 }
 impl<C, I, G, R, D, P> ApplicationPort for ScopedCreateApplication<C, I, G, R, D, P>
@@ -142,12 +160,15 @@ where
             if let catalog::Request::Create(catalog::Create::Named {
                 instance_ref,
                 name,
+                title,
+                recover_only,
                 cwd,
                 model,
                 reasoning_effort,
                 service_tier,
             }) = &request
             {
+                let recover_only = *recover_only;
                 let invalid_target = instance_ref != &self.instance_ref
                     || self
                         .named_cwd
@@ -160,9 +181,11 @@ where
                         json!({"code":"invalid_named_target","effect":"none"}),
                     ));
                 }
-                if let Some(result) = Self::check_model(self.creator.as_ref(), model.as_deref()) {
-                    return Some(result);
-                }
+                let (model, warnings) = if recover_only {
+                    (model.clone(), vec![])
+                } else {
+                    Self::settle_model(self.creator.as_ref(), true, model.as_deref())
+                };
                 let Caller::Principal(principal) = identity.caller() else {
                     return Some(CallToolResult::structured_error(
                         json!({"code":"unauthorized","effect":"none"}),
@@ -179,7 +202,7 @@ where
                 // session.
                 let receipt_ref = format!("named-intent:{suffix}");
                 let options = super::CodexCreateOptions {
-                    name: Some(name.clone()),
+                    name: Some(title.clone().unwrap_or_else(|| name.clone())),
                     cwd: Some(cwd.clone()),
                     model: model.clone(),
                     reasoning_effort: reasoning_effort.clone(),
@@ -203,15 +226,17 @@ where
                         now: &now,
                         retain_until: &retain,
                     };
-                    authority.create_bound_root(
-                        &identity,
-                        &grants,
-                        creator.as_ref(),
-                        issuer.as_ref(),
-                        generations.as_ref(),
-                        &request.into_payload_request(),
-                        &options,
-                    )?;
+                    if !recover_only {
+                        authority.create_bound_root(
+                            &identity,
+                            &grants,
+                            creator.as_ref(),
+                            issuer.as_ref(),
+                            generations.as_ref(),
+                            &request.into_payload_request(),
+                            &options,
+                        )?;
+                    }
                     authority.recover_create_with_options(
                         &identity,
                         &grants,
@@ -227,9 +252,14 @@ where
                     Ok(Ok(RecoveredCreate::Created {
                         session, address, ..
                     })) => CallToolResult::structured(
-                        json!({"state":"created","session_ref":session,"address":address,"launchCwd":cwd}),
+                        with_warnings(json!({"state":"created","session_ref":session,"address":address,"launchCwd":cwd}), &warnings),
                     ),
                     Ok(Ok(RecoveredCreate::DefinitelyNotSent { .. })) => {
+                        CallToolResult::structured_error(
+                            json!({"code":"create_not_sent","effect":"none"}),
+                        )
+                    }
+                    Ok(Ok(RecoveredCreate::Missing)) if recover_only => {
                         CallToolResult::structured_error(
                             json!({"code":"create_not_sent","effect":"none"}),
                         )
@@ -298,8 +328,11 @@ where
                     "Select the authorized instance reference from discovery and retry.",
                 ));
             }
-            let owner = self.owner.as_ref().filter(|(id, _)| id == &principal.id.0);
-            if project_ref.is_some() && !matches!(owner, Some((_, false))) {
+            let owner = self
+                .owner
+                .as_ref()
+                .filter(|(id, _, _)| id == &principal.id.0);
+            if project_ref.is_some() && !matches!(owner, Some((_, false, _))) {
                 return Some(input_error(
                     "project_unsupported",
                     "project_ref",
@@ -329,6 +362,9 @@ where
                 output_schema: None,
             };
             let settings = settings.unwrap_or_default().overlay(&flat);
+            let supported = owner.is_some() && settings.model.as_deref().is_none_or(valid_owner_model);
+            let (effective_model, model_warnings) = Self::settle_model(self.creator.as_ref(), supported, settings.model.as_deref());
+            let settings = crate::domain::turn_settings::TurnSettings { model: effective_model, ..settings };
             let crate::domain::turn_settings::TurnSettings {
                 model,
                 reasoning_effort,
@@ -336,31 +372,11 @@ where
                 output_schema: _,
             } = settings.clone();
             let settings = (settings != Default::default()).then_some(settings);
-            if model.as_deref().is_some_and(|s| {
-                owner.is_none()
-                    || s.is_empty()
-                    || s.len() > 128
-                    || !s.as_bytes()[0].is_ascii_alphanumeric()
-                    || !s
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            }) {
-                return Some(input_error(
-                    "invalid_model",
-                    "model",
-                    "invalid Codex model",
-                    "protected route model",
-                    "Select the model supported by the owner binding.",
-                ));
-            }
+            let at_create = owner.is_some_and(|(_, _, id)| crate::adapters::ahap_dispatch::manifest::caps(id).model_at_create);
+            let delivery_settings = first_message_settings(settings.clone(), at_create);
             let admission = crate::mcp::transport::QUEUED_CREATE
                 .try_with(Clone::clone)
                 .ok();
-            if admission.is_none()
-                && let Some(result) = Self::check_model(self.creator.as_ref(), model.as_deref())
-            {
-                return Some(result);
-            }
             if reasoning_effort.as_deref().is_some_and(|s| {
                 owner.is_none()
                     || !matches!(
@@ -470,10 +486,11 @@ where
             let policy = self.policy.clone();
             let retain = self.retain_until.clone();
             let identity = identity.clone();
+            let principal_id = principal.id.clone();
             use super::create_prompt::CreatePromptOutcome;
             let pending = if let Some(admission) = admission {
                 let payload = match SendPayload::new(&prompt, &attachments) {
-                    Ok(payload) => payload.with_settings(settings.as_ref()),
+                    Ok(payload) => payload.with_settings(delivery_settings.as_ref()),
                     Err(reason) => {
                         return Some(CallToolResult::structured_error(json!(
                             Diagnostic::invalid_attachments(reason)
@@ -501,7 +518,7 @@ where
                     Ok((task, Some(reservation))) => Some((admission, task, reservation)),
                     Ok((task, None)) => {
                         return Some(CallToolResult::structured(
-                            json!({"_herder_create_task":task,"state":"queued"}),
+                            with_warnings(json!({"_herder_create_task":task,"state":"queued"}), &model_warnings),
                         ));
                     }
                     Err(code) => {
@@ -517,7 +534,7 @@ where
             let execute = move || {
                 let payload = SendPayload::new(&prompt, &attachments)
                     .map_err(GateError::InvalidAttachments)?
-                    .with_settings(settings.as_ref());
+                    .with_settings(delivery_settings.as_ref());
                 let record = |outcome: CreatePromptOutcome| loop {
                     let result = authority.record_create_task(
                         &identity,
@@ -542,39 +559,11 @@ where
                         return record(CreatePromptOutcome::CreateQueueFailed {
                             code: "clock_unavailable",
                             effect: "none",
+                            reason: None,
                         });
                     }
                     Err(_) => return Err(GateError::Unavailable),
                 };
-                if queued
-                    && matches!(
-                        authority.recover_create_with_options(
-                            &identity,
-                            &grants,
-                            &instance,
-                            &request_key,
-                            payload,
-                            &options,
-                        ),
-                        Ok(super::create_recovery::RecoveredCreate::Missing)
-                    )
-                    && let Some(error) =
-                        Self::check_model(creator.as_ref(), options.model.as_deref())
-                {
-                    let code = if error
-                        .structured_content
-                        .as_ref()
-                        .is_some_and(|body| body["code"] == "unsupported_model")
-                    {
-                        "unsupported_model"
-                    } else {
-                        "model_catalog_unavailable"
-                    };
-                    return record(CreatePromptOutcome::CreateQueueFailed {
-                        code,
-                        effect: "none",
-                    });
-                }
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -599,39 +588,49 @@ where
                     },
                     &options,
                     on_complete == Some(catalog::OnComplete::None),
-                    // A claude.ai sender keeps its explicit enrollment; any
-                    // other sender is the parent the scan will notify.
-                    sender
-                        .as_ref()
-                        .filter(|peer| !crate::application::claude_web_parent::is_claude_web(peer)),
+                    // Every sender is the parent; a claude.ai one keeps its
+                    // explicit enrollment and is not the creator the scan notifies.
+                    sender.as_ref(),
                 )) {
                     Ok(outcome) => outcome,
                     Err(error) if queued => {
-                        let (code, effect) = match error {
-                            GateError::InvalidAttachments(_) => ("invalid_attachments", "none"),
-                            GateError::SettingsUnsupported => ("turn_settings_unsupported", "none"),
-                            GateError::AttachmentsUnsupported => {
-                                ("attachments_unsupported", "none")
+                        let (code, effect, reason) = match error {
+                            GateError::InvalidAttachments(reason) => ("invalid_attachments", "none", Some(reason)),
+                            GateError::SettingsUnsupported => ("turn_settings_unsupported", "none", Some("turn_settings_unsupported")),
+                            GateError::AttachmentsUnsupported(reason) => {
+                                ("attachments_unsupported", "none", Some(reason))
                             }
-                            _ => ("create_outcome_unknown", "unknown"),
+                            _ => ("create_outcome_unknown", "unknown", None),
                         };
-                        return record(CreatePromptOutcome::CreateQueueFailed { code, effect });
+                        return record(CreatePromptOutcome::CreateQueueFailed { code, effect, reason });
                     }
                     Err(error) => return Err(error),
                 };
-                if on_complete != Some(catalog::OnComplete::None)
-                    && let Some(sender) =
-                        sender.filter(crate::application::claude_web_parent::is_claude_web)
-                    && let super::create_prompt::CreatePromptOutcome::Admitted { session, receipt } =
-                        &outcome
+                if let super::create_prompt::CreatePromptOutcome::Admitted {
+                    session,
+                    receipt,
+                    recovered,
+                } = &outcome
                 {
-                    let callback = crate::application::claude_web_parent::CloudCompletion {
-                        sender,
-                        turn_id: receipt.native_id.clone(),
-                        name: None,
-                    };
-                    let _ = authority
-                        .callback_store(|mut writer| callback.enroll(&mut writer, session, &now));
+                    let opted_out = on_complete == Some(catalog::OnComplete::None);
+                    let stored = (*recovered && !opted_out)
+                        .then(|| authority.read_attribution(&identity, &principal_id, &session.0).ok())
+                        .flatten()
+                        .flatten();
+                    let callback_sender =
+                        super::attribution::callback_target(opted_out, *recovered, sender.clone(), stored);
+                    if let Some(sender) =
+                        callback_sender.filter(crate::application::claude_web_parent::is_claude_web)
+                    {
+                        let callback = crate::application::claude_web_parent::CloudCompletion {
+                            sender,
+                            turn_id: receipt.native_id.clone(),
+                            name: None, not_before_ms: crate::application::claude_web_parent::limit_handoff::reset(&request_key),
+                        };
+                        let _ = authority.callback_store(|mut writer| {
+                            callback.enroll(&mut writer, session, &now)
+                        });
+                    }
                 }
                 record(outcome)
             };
@@ -651,13 +650,13 @@ where
                     .await;
                 });
                 return Some(CallToolResult::structured(
-                    json!({"_herder_create_task":task,"state":"queued"}),
+                    with_warnings(json!({"_herder_create_task":task,"state":"queued"}), &model_warnings),
                 ));
             }
             let run = tokio::task::spawn_blocking(execute).await;
             match run {
                 Ok(Ok(id)) => Some(CallToolResult::structured(
-                    json!({"_herder_create_task":id}),
+                    with_warnings(json!({"_herder_create_task":id}), &model_warnings),
                 )),
                 Ok(Err(GateError::InvalidAttachments(reason))) => {
                     Some(CallToolResult::structured_error(json!(
@@ -667,9 +666,11 @@ where
                 Ok(Err(GateError::SettingsUnsupported)) => Some(CallToolResult::structured_error(
                     json!({"code":"turn_settings_unsupported","effect":"none"}),
                 )),
-                Ok(Err(GateError::AttachmentsUnsupported)) => Some(
-                    CallToolResult::structured_error(json!(Diagnostic::attachments_unsupported())),
-                ),
+                Ok(Err(GateError::AttachmentsUnsupported(reason))) => {
+                    Some(CallToolResult::structured_error(json!(
+                        Diagnostic::attachments_unsupported(reason)
+                    )))
+                }
                 Ok(Err(GateError::IdempotencyConflict)) => Some(CallToolResult::structured_error(
                     json!({"code":"idempotency_conflict","effect":"none","retry":"forbidden"}),
                 )),
@@ -681,5 +682,32 @@ where
                 )),
             }
         })
+    }
+}
+#[cfg(test)]
+mod model_id_tests {
+    use super::{first_message_settings, valid_owner_model};
+    use crate::domain::turn_settings::TurnSettings;
+    #[test]
+    fn provider_qualified_model_ids_are_valid() {
+        assert!(valid_owner_model("opencodex/gpt-5.6-sol"));
+        assert!(valid_owner_model(
+            "opencodex/omniroute/opencode/glm-5.3-flash-free"
+        ));
+        assert!(valid_owner_model("openai:gpt-5.6-sol"));
+        assert!(!valid_owner_model("/gpt-5.6-sol"));
+        assert!(!valid_owner_model("openai/gpt 5.6"));
+    }
+    #[test]
+    fn opencode_model_is_a_create_option_not_a_first_message_setting() {
+        let settings = TurnSettings {
+            model: Some("opencodex/gpt-5.6-sol".into()),
+            ..Default::default()
+        };
+        assert_eq!(first_message_settings(Some(settings.clone()), true), None);
+        assert_eq!(
+            first_message_settings(Some(settings.clone()), false),
+            Some(settings)
+        );
     }
 }

@@ -1,6 +1,6 @@
 # Context economy
 
-Agent Herder keeps full reports out of automatic prompt delivery when they exceed
+BezHarness keeps full reports out of automatic prompt delivery when they exceed
 1,200 characters. The recipient gets a short preview and one short resource
 link. `read_message({messageId})` also accepts the short ID. Read the
 complete original before acting on an incomplete preview; the preview grants no
@@ -100,7 +100,7 @@ has been read before execution.
 
 Context Mode 1.0.169 confines `ctx_execute_file` to its project root. Export to
 that actual project root, not the Herder private store or a different host's
-path. Agent Herder uses Context Mode's existing interface; it does not require
+path. BezHarness uses Context Mode's existing interface; it does not require
 it as a dependency, auto-index every report, install it, or change its runtime.
 
 Current notification policy: ordinary messages remain complete. Long messages

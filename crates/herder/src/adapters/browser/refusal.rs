@@ -1,0 +1,162 @@
+use super::BrowserSubmitError;
+use crate::{adapters::cdp::CdpError, application::completion::ParentSinkError};
+
+pub(super) fn map_mcp_error(error: ParentSinkError) -> CdpError {
+    match (error.code, error.message.as_str()) {
+        ("browser_chat_tool_error", "TAB_NOT_FOUND") => CdpError::TabNotFound,
+        ("browser_chat_tool_error", "ROUTE_MISMATCH") => CdpError::InvalidIdentity,
+        ("browser_chat_transport_unknown" | "browser_chat_timeout", _) => {
+            CdpError::OutcomeUnknown { request_id: 0 }
+        }
+        ("browser_chat_unreachable", _) => CdpError::Connect,
+        _ => CdpError::Protocol,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Scope,
+    Page,
+    Composer,
+    Editor,
+    Draft,
+    ForeignDraft,
+    ForeignDraftAttachments,
+    ForeignDraftSaveFailed,
+    ForeignDraftCancelled,
+    ForeignDraftConfirmationPending,
+    ForeignDraftConfirmationUnavailable,
+    Attachments,
+    Attempt,
+    Mode,
+    Recovery,
+    Context,
+    Baseline,
+    Fill,
+    Click,
+}
+
+impl Refusal {
+    pub(crate) fn composer(blocker: Option<&str>) -> Self {
+        match blocker {
+            Some("editor_unavailable") => Self::Editor,
+            Some("draft_present") => Self::Draft,
+            Some("draft_foreign") => Self::ForeignDraft,
+            Some("draft_foreign_attachments") => Self::ForeignDraftAttachments,
+            Some("attachments_pending") => Self::Attachments,
+            Some("attempt_pending") => Self::Attempt,
+            Some("mode_unavailable") => Self::Mode,
+            Some("recovery_changed") => Self::Recovery,
+            Some("context_changed") => Self::Context,
+            _ => Self::Composer,
+        }
+    }
+}
+
+impl BrowserSubmitError {
+    pub(super) fn refusal_reason(self) -> Option<&'static str> {
+        use Refusal::*;
+        match self {
+            Self::Unknown => None,
+            Self::BeforeSend => Some("browser_before_send"),
+            Self::Refused(stage) => Some(match stage {
+                Scope => "browser_scope_check_failed",
+                Page => "browser_page_unavailable",
+                Composer => "chatgpt_composer_preflight",
+                Editor => "chatgpt_editor_unavailable",
+                Draft => "chatgpt_draft_present",
+                ForeignDraft => "chatgpt_draft_foreign",
+                ForeignDraftAttachments => "chatgpt_draft_foreign_attachments",
+                ForeignDraftSaveFailed => "chatgpt_foreign_draft_save_failed",
+                ForeignDraftCancelled => "chatgpt_foreign_draft_cancelled",
+                ForeignDraftConfirmationPending => "chatgpt_foreign_draft_confirmation_pending",
+                ForeignDraftConfirmationUnavailable => {
+                    "chatgpt_foreign_draft_confirmation_unavailable"
+                }
+                Attachments => "chatgpt_attachments_pending",
+                Attempt => "chatgpt_attempt_pending",
+                Mode => "chatgpt_mode_unavailable",
+                Recovery => "chatgpt_recovery_changed",
+                Context => "chatgpt_context_changed",
+                Baseline => "chatgpt_baseline_unavailable",
+                Fill => "chatgpt_fill_refused",
+                Click => "chatgpt_click_refused",
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tab_loss_is_only_a_structured_tool_error() {
+        use super::{CdpError, ParentSinkError, map_mcp_error};
+        for (code, message, expected) in [
+            (
+                "browser_chat_tool_error",
+                "TAB_NOT_FOUND",
+                CdpError::TabNotFound,
+            ),
+            (
+                "browser_chat_rpc_error",
+                "TAB_NOT_FOUND",
+                CdpError::Protocol,
+            ),
+            (
+                "browser_chat_tool_error",
+                "ROUTE_MISMATCH",
+                CdpError::InvalidIdentity,
+            ),
+        ] {
+            assert_eq!(
+                map_mcp_error(ParentSinkError {
+                    code,
+                    message: message.into(),
+                    retry_at: None
+                }),
+                expected
+            );
+        }
+    }
+    use super::{BrowserSubmitError::*, Refusal::*};
+
+    #[test]
+    fn browser_refusal_only_projects_definite_failures() {
+        for (error, expected) in [
+            (BeforeSend, "browser_before_send"),
+            (Refused(Scope), "browser_scope_check_failed"),
+            (Refused(Page), "browser_page_unavailable"),
+            (Refused(Composer), "chatgpt_composer_preflight"),
+            (Refused(ForeignDraft), "chatgpt_draft_foreign"),
+            (
+                Refused(ForeignDraftSaveFailed),
+                "chatgpt_foreign_draft_save_failed",
+            ),
+            (Refused(Baseline), "chatgpt_baseline_unavailable"),
+            (Refused(Fill), "chatgpt_fill_refused"),
+            (Refused(Click), "chatgpt_click_refused"),
+        ] {
+            assert_eq!(error.refusal_reason(), Some(expected));
+            assert_eq!(crate::error::safe_refusal_reason(expected), Some(expected));
+        }
+        assert_eq!(Unknown.refusal_reason(), None);
+        for blocker in [
+            "editor_unavailable",
+            "draft_present",
+            "draft_foreign",
+            "draft_foreign_attachments",
+            "attachments_pending",
+            "attempt_pending",
+            "mode_unavailable",
+            "recovery_changed",
+            "context_changed",
+        ] {
+            let error = Refused(super::Refusal::composer(Some(blocker)));
+            let code = error.refusal_reason().unwrap();
+            assert_eq!(code, format!("chatgpt_{blocker}"));
+            assert_eq!(crate::error::safe_refusal_reason(code), Some(code));
+        }
+        assert_eq!(super::Refusal::composer(Some("private text")), Composer);
+        assert_eq!(super::Refusal::composer(None), Composer);
+    }
+}

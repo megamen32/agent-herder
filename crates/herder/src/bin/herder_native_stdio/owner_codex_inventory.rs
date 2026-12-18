@@ -33,7 +33,7 @@ pub(super) fn list(
     if !matches!(identity.caller(), Caller::Principal(p) if p.id == policy.principal) {
         return error("unauthorized");
     }
-    if policy.harness != "codex"
+    if !super::owner_enroll::profiles::profile(&policy.harness).thread_binding
         || policy.instance.node.0 != node
         || policy.instance.instance_id != instance
     {

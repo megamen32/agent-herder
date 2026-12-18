@@ -27,7 +27,8 @@ pub fn get(
             grants,
             &PrivateResource::Resource(resource_ref.0.clone()),
             Action::Read,
-        ).is_err()
+        )
+        .is_err()
     {
         return Err(ResourceReadError::Unauthorized);
     }

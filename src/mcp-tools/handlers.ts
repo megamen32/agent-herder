@@ -3,7 +3,7 @@ import { taskOptions } from "../effort-tier-policy.js";
 import { recordProjectLifecycle } from "../project-integration.js";
 import { projectReleaseLeases } from "../project-release-lease.js";
 import {meshDiscoveryTimeoutMs} from "../mesh/discovery-timeout.js";
-import type { ResumeAfterBackend } from "../resume-after.js";
+import type { WaitBackend } from "../resume-after-canonical.js";
 import { HarnessAdapter, AgentSession, type SendMessageResult } from "../types/index.js";
 import { isShortSessionId, sessionShortId } from "../session-short-id.js";
 import { z } from "zod";
@@ -1182,21 +1182,21 @@ function formatDuration(seconds: number): string {
 
 
 /**
- * Schedule a delivery through the durable resume-after service.
+ * Schedule a delivery through the wait authority.
  *
  * The schedule is registered, not delayed in-process: a restart re-arms the
- * timer, the wait fires exactly once and is visible through resume_after_status,
- * and resume_after_cancel removes it. The target is resolved to an exact
+ * timer, the wait fires exactly once and is visible through automation_get,
+ * and automation_delete removes it. The target is resolved to an exact
  * native session at registration time, so a schedule can never fire into a
  * guessed or newly created session.
  */
 export async function scheduleDeliver(
   adapters: Map<string, HarnessAdapter>,
-  resumeAfter: ResumeAfterBackend | undefined,
+  waitBackend: WaitBackend | undefined,
   args: unknown,
   deadlineAt: number = scheduledDeliveryDeadline(),
 ): Promise<string> {
-  if (!resumeAfter) throw new Error("scheduled_delivery_unavailable: this runtime has no durable resume-after service");
+  if (!waitBackend) throw new Error("scheduled_delivery_unavailable: this runtime has no wait authority");
   const parsed = DeliverSchema.parse(args);
   if (parsed.deliverIn === undefined && parsed.deliverAt === undefined) {
     throw new Error("scheduled_delivery_needs_trigger: provide deliverIn (seconds) or deliverAt (RFC3339)");
@@ -1211,7 +1211,7 @@ export async function scheduleDeliver(
     throw new Error("scheduled_delivery_needs_session_id: schedule deliveries with an exact sessionId target; named targets are resolved only at immediate delivery time");
   }
   let ref: { harness: string; sessionId: string };
-  if (resumeAfter.authority === "canonical") {
+  if (waitBackend.authority === "canonical") {
     if (parsed.hostId) throw new Error("scheduled_delivery_canonical_host_mapping_required: omit hostId and provide the exact native harness/sessionId tuple");
     if (!parsed.harness) throw new Error("scheduled_delivery_canonical_harness_required: provide the exact native harness");
     ref = { harness: parsed.harness, sessionId: parsed.sessionId };
@@ -1233,7 +1233,7 @@ export async function scheduleDeliver(
     ?? `deliver-scheduled:${createHash("sha256").update(JSON.stringify([ref.harness, ref.sessionId, parsed.message, trigger])).digest("hex").slice(0, 40)}`;
   if (Date.now() >= deadlineAt) throw new Error("scheduled_register_timeout: the request deadline elapsed before registration");
   const wait = await boundedScheduledTarget(
-    resumeAfter.register({ owner: ref, message: parsed.message, requestId, trigger }),
+    waitBackend.register({ owner: ref, message: parsed.message, requestId, trigger }),
     deadlineAt,
     "scheduled_register_timeout: the durable registration was slow, so treat the schedule as not confirmed — the exact same call is safe to retry (an already-registered wait is returned unchanged)",
   );
@@ -1251,7 +1251,7 @@ export async function scheduleDeliver(
     owner: wait.owner,
     deliverAt: wait.scheduledAt ?? null,
     requestId,
-    status: "resume_after_status",
-    cancel: "resume_after_cancel",
+    status: "automation_get",
+    cancel: "automation_delete",
   });
 }

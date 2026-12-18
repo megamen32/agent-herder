@@ -154,7 +154,7 @@ impl LegacyRecoveryHandoff {
         if self.owns_id(id) {
             return Ok(true);
         }
-        if harness != "codex" || !self.scans_workspaces() || !valid_native_id(id) {
+        if !crate::adapters::ahap_dispatch::manifest::caps(harness).scan_workspaces || !self.scans_workspaces() || !valid_native_id(id) {
             return Ok(false);
         }
         let matches = observe()
@@ -441,12 +441,12 @@ fn disarm_path(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-pub(super) fn notice_attempt_held(path: &Path, native_id: &str) -> bool {
+pub(super) fn notice_attempt_held(path: &Path, harness: &str, native_id: &str) -> bool {
     match private_json::<Sessions<AutopilotSession>>(path) {
         Ok(state) => {
             state.version != 1
                 || state.sessions.iter().any(|r| {
-                    r.harness == "opencode"
+                    r.harness == harness
                         && r.session_id == native_id
                         && r.notice_attempt.is_some()
                         && !r.enabled
@@ -514,7 +514,7 @@ fn human_held(
                 .agent
                 .or(target.harness)
                 .as_deref()
-                .unwrap_or("codex")
+                .unwrap_or(crate::adapters::ahap_dispatch::manifest::DEFAULT)
                 == harness
             && (matches!(request.status.as_str(), "pending" | "resuming")
                 || request.status == "resume_failed"
@@ -528,7 +528,7 @@ fn human_held(
     require_v1(choices.version)?;
     Ok(choices.requests.iter().any(|r| {
         r.session_id == native_id
-            && r.harness.as_deref().unwrap_or("codex") == harness
+            && r.harness.as_deref().unwrap_or(crate::adapters::ahap_dispatch::manifest::DEFAULT) == harness
             && matches!(
                 r.status.as_str(),
                 "pending" | "claimed" | "dispatching" | "expired-needs-human" | "delivery_unknown"

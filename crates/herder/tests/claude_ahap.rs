@@ -1,0 +1,95 @@
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    process::{Command, Stdio},
+};
+
+#[test]
+fn claude_sdk_lifecycle_rejects_cli_handshake() {
+    let output = Command::new(env!("CARGO_BIN_EXE_herder_claude_ahap"))
+        .env_clear()
+        .env("ENABLE_CLAUDE_SDK", "true")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Claude SDK requires"));
+}
+
+#[test]
+fn owned_cli_over_stdio() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dir = root.join("projects/work");
+    fs::create_dir_all(&dir).unwrap();
+    let row = json!({"cwd":root,"type":"user","message":{"content":"hello"}});
+    fs::write(dir.join("local.jsonl"), row.to_string()).unwrap();
+    let src = root.join("cli.rs");
+    let cli = root.join("cli");
+    fs::write(
+        &src,
+        r#"fn main(){
+        let args:Vec<_> = std::env::args().skip(1).collect();
+        if args == ["--version"] { return; }
+        assert_eq!(args,["-p","wait","--resume","local","--output-format","json"]);
+        loop { std::thread::park() }
+    }"#,
+    )
+    .unwrap();
+    assert!(
+        Command::new("rustc")
+            .arg(src)
+            .arg("-o")
+            .arg(&cli)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_herder_claude_ahap"))
+        .env_clear()
+        .env("ENABLE_CLAUDE_SDK", "false")
+        .env("CLAUDE_CONFIG_DIR", root)
+        .env("CLAUDE_BIN", cli)
+        .env("HERDER_CLAUDE_WEB_CONFIG_DIR", root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut rpc = |method: &str, params: Value| {
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+        )
+        .unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let mut response: Value = serde_json::from_str(&line).unwrap();
+        assert!(response.get("result").is_some(), "{response}");
+        response["result"].take()
+    };
+    let init = rpc(
+        "initialize",
+        json!({"harness":"claude","ahapVersion":"0.1"}),
+    );
+    let methods = init["capabilities"]["methods"].as_array().unwrap();
+    assert!(methods.contains(&json!("cancelTurn")) && !methods.contains(&json!("changeModel")));
+    rpc("init", json!({}));
+    assert_eq!(rpc("listSessions", json!({}))[0]["id"], "local");
+    let id = json!({"id":"local"});
+    assert_eq!(rpc("getTranscript", id.clone()), "User: hello");
+    assert_eq!(rpc("getRawTranscript", id.clone())["complete"], true);
+    assert_eq!(rpc("stopSession", id.clone())["ok"], false);
+    let send = json!({"id":"local","options":{"message":"wait","queue":true}});
+    assert_eq!(rpc("sendMessage", send)["ok"], true);
+    assert_eq!(rpc("cancelTurn", id.clone())["ok"], false);
+    assert_eq!(rpc("stopSession", json!({"id":"session_A"}))["ok"], false);
+    assert_eq!(rpc("getSession", id.clone())["status"], "running");
+    assert_eq!(rpc("stopSession", id.clone())["ok"], true);
+    assert_eq!(rpc("stopSession", id)["ok"], false);
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}

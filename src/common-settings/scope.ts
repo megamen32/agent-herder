@@ -69,11 +69,6 @@ export const COMMON_SETTINGS_SCOPE: readonly CommonSettingScopeEntry[] = [
     scope: "common",
     reason: "Глубина размышления дозора: предпочтение владельца, а не свойство машины.",
   },
-  {
-    id: "herder.env/AGENT_HERDER_RESUME_AFTER_STARTUP_HOLD",
-    scope: "common",
-    reason: "Удержание ожидания на старте: предпочтение владельца.",
-  },
 ];
 
 /**

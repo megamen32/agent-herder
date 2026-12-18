@@ -1,0 +1,307 @@
+// Table-driven unit tests for the pure fake bezbrowser core. No I/O.
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  admitCreate, auditRecord, claimTab, clearScript, commandGate, focusScript, initialState,
+  keyEventParams, liveLease, openTabCount, parseCall, releaseTab, syncTargets, tabIdFor,
+  tabListing, targetIdFor, toolError, toolResult, classifyTool, TAB_LIMIT, themeScript,
+  conversationIdFromUrl, historyRefetchScript, parseHoldTabs, busyRefusal,
+} from "./fake_bezbrowser_core.mjs";
+
+const TTL = 1000;
+const withTabs = (...targets) => syncTargets(initialState(), targets);
+
+describe("syncTargets", () => {
+  it("assigns increasing ids and keeps the id of a surviving target", () => {
+    const cases = [
+      { before: [], targets: ["a", "b"], want: { a: 1, b: 2 } },
+      { before: ["a", "b"], targets: ["b"], want: { b: 2 } },
+      { before: ["a"], targets: ["a", "c"], want: { a: 1, c: 2 } },
+      { before: ["a", "b"], targets: ["x"], want: { x: 3 } },
+    ];
+    for (const { before, targets, want } of cases) {
+      const state = syncTargets(initialState(), before);
+      const next = syncTargets(state, targets);
+      const got = Object.fromEntries(targets.map(t => [t, tabIdFor(next, t)]).filter(([, id]) => id !== undefined));
+      assert.deepEqual(got, want, `before=${before} targets=${targets}`);
+    }
+  });
+
+  it("does not reuse the id of a removed target", () => {
+    const state = syncTargets(withTabs("a", "b"), ["b"]);
+    assert.equal(tabIdFor(state, "a"), undefined);
+    assert.equal(tabIdFor(syncTargets(state, ["b", "c"]), "c"), 3);
+  });
+});
+
+describe("admitCreate", () => {
+  const cases = [
+    { tabs: 0, want: { ok: true } },
+    { tabs: TAB_LIMIT - 1, want: { ok: true } },
+    { tabs: TAB_LIMIT, want: { ok: false, code: "TAB_LIMIT" } },
+  ];
+  for (const { tabs, want } of cases) {
+    it(`admits with ${tabs} open tabs as ${JSON.stringify(want)}`, () => {
+      const targets = Array.from({ length: tabs }, (_, i) => `t${i}`);
+      assert.deepEqual(admitCreate(withTabs(...targets)), want);
+    });
+  }
+});
+
+describe("claimTab and releaseTab", () => {
+  const base = () => withTabs("a");
+  const claim = (state, overrides) => claimTab(state, {
+    tabId: 1, owner: "herder-chatgpt", requestedLeaseId: undefined, newLeaseId: "L1",
+    now: 100, ttlMs: TTL, ...overrides,
+  });
+
+  it("grants a lease on a free tab", () => {
+    const got = claim(base());
+    assert.equal(got.ok, true);
+    assert.deepEqual(got.lease, { leaseId: "L1", owner: "herder-chatgpt", expiresAt: 1100 });
+  });
+
+  const refusals = [
+    { name: "unknown tab", state: base, overrides: { tabId: 9 }, code: "NO_SUCH_TAB" },
+    {
+      name: "live lease of another owner",
+      state: () => claim(base()).state,
+      overrides: { owner: "someone-else", newLeaseId: "L2" },
+      code: "TAB_LEASED",
+    },
+    {
+      name: "live lease, same owner, wrong lease id",
+      state: () => claim(base()).state,
+      overrides: { requestedLeaseId: "stale" },
+      code: "TAB_LEASED",
+    },
+  ];
+  for (const { name, state, overrides, code } of refusals) {
+    it(`refuses: ${name}`, () => {
+      assert.deepEqual(claim(state(), overrides), { ok: false, code });
+    });
+  }
+
+  it("renews a live lease held with its own id and owner", () => {
+    const first = claim(base());
+    const renewed = claim(first.state, { requestedLeaseId: "L1", now: 500, newLeaseId: "ignored" });
+    assert.deepEqual(renewed.lease, { leaseId: "L1", owner: "herder-chatgpt", expiresAt: 1500 });
+  });
+
+  it("grants a new lease after the old one expired", () => {
+    const first = claim(base());
+    const later = claim(first.state, { now: 1100, newLeaseId: "L2", requestedLeaseId: "L1" });
+    assert.equal(later.lease.leaseId, "L2");
+  });
+
+  const releases = [
+    { name: "free tab is a no-op", lease: null, leaseId: "any", now: 100, ok: true, released: false },
+    { name: "exact live lease is released", lease: { leaseId: "L1", owner: "o", expiresAt: 999 }, leaseId: "L1", now: 100, ok: true, released: true },
+    { name: "wrong live lease is refused", lease: { leaseId: "L1", owner: "o", expiresAt: 999 }, leaseId: "L2", now: 100, ok: false, code: "LEASE_INVALID" },
+    { name: "expired lease counts as free", lease: { leaseId: "L1", owner: "o", expiresAt: 50 }, leaseId: "L2", now: 100, ok: true, released: false },
+  ];
+  for (const row of releases) {
+    it(`release: ${row.name}`, () => {
+      const state = { nextTabId: 2, tabs: { 1: { targetId: "a", lease: row.lease } } };
+      const got = releaseTab(state, { tabId: 1, leaseId: row.leaseId, now: row.now });
+      assert.equal(got.ok, row.ok);
+      if (row.ok) assert.equal(got.released, row.released);
+      else assert.equal(got.code, row.code);
+    });
+  }
+});
+
+describe("commandGate", () => {
+  const leased = claimTab(withTabs("a"), {
+    tabId: 1, owner: "o", newLeaseId: "L1", now: 0, ttlMs: TTL,
+  }).state;
+  const cases = [
+    { name: "live lease", state: leased, tabId: 1, leaseId: "L1", now: 500, want: { ok: true, targetId: "a" } },
+    { name: "no tab", state: leased, tabId: 2, leaseId: "L1", now: 500, want: { ok: false, code: "NO_SUCH_TAB" } },
+    { name: "wrong lease", state: leased, tabId: 1, leaseId: "L9", now: 500, want: { ok: false, code: "LEASE_INVALID" } },
+    { name: "expired lease", state: leased, tabId: 1, leaseId: "L1", now: 1000, want: { ok: false, code: "LEASE_INVALID" } },
+    { name: "free tab", state: withTabs("a"), tabId: 1, leaseId: "L1", now: 0, want: { ok: false, code: "LEASE_INVALID" } },
+  ];
+  for (const { name, state, tabId, leaseId, now, want } of cases) {
+    it(name, () => assert.deepEqual(commandGate(state, { tabId, leaseId, now }), want));
+  }
+});
+
+describe("tabListing and lease view", () => {
+  it("reports only live leases and the page URL of each tab", () => {
+    const state = claimTab(withTabs("a", "b"), {
+      tabId: 2, owner: "herder-chatgpt", newLeaseId: "L1", now: 0, ttlMs: TTL,
+    }).state;
+    const listing = tabListing(state, {
+      browserId: "fixture", urls: { a: "https://example.test/", b: "https://chatgpt.com/" }, now: 10,
+    });
+    assert.deepEqual(listing.tabs, [
+      { tabId: 1, browserId: "fixture", url: "https://example.test/", leased: false },
+      { tabId: 2, browserId: "fixture", url: "https://chatgpt.com/", leased: true, owner: "herder-chatgpt" },
+    ]);
+    assert.deepEqual(listing.leases, [{ tabId: 2, owner: "herder-chatgpt", leaseId: "L1" }]);
+    const expired = tabListing(state, { browserId: "fixture", urls: {}, now: 1000 });
+    assert.deepEqual(expired.leases, []);
+  });
+
+  it("liveLease is strict about the expiry instant", () => {
+    const lease = { leaseId: "x", owner: "o", expiresAt: 10 };
+    assert.equal(liveLease(lease, 9), lease);
+    assert.equal(liveLease(lease, 10), null);
+    assert.equal(liveLease(null, 0), null);
+  });
+});
+
+describe("tool envelopes and call parsing", () => {
+  it("success carries the same payload as text and structuredContent", () => {
+    const got = toolResult({ tab: { tabId: 3 } });
+    assert.equal(got.isError, false);
+    assert.deepEqual(got.structuredContent, { tab: { tabId: 3 } });
+    assert.deepEqual(JSON.parse(got.content[0].text), { tab: { tabId: 3 } });
+  });
+
+  it("errors are marked isError with a code in structuredContent", () => {
+    const got = toolError("TAB_LIMIT", "too many tabs");
+    assert.equal(got.isError, true);
+    assert.deepEqual(got.structuredContent, { error: { code: "TAB_LIMIT", message: "too many tabs" } });
+  });
+
+  const calls = [
+    { params: { name: "browser_status", arguments: {} }, want: { ok: true, name: "browser_status", args: {} } },
+    { params: { name: "browser_tabs" }, want: { ok: true, name: "browser_tabs", args: {} } },
+    { params: { name: 7, arguments: {} }, want: { ok: false, code: "INVALID_PARAMS" } },
+    { params: { name: "x", arguments: [] }, want: { ok: false, code: "INVALID_PARAMS" } },
+    { params: undefined, want: { ok: false, code: "INVALID_PARAMS" } },
+  ];
+  for (const { params, want } of calls) {
+    it(`parses ${JSON.stringify(params)}`, () => assert.deepEqual(parseCall(params), want));
+  }
+
+  const kinds = [
+    ["browser_tabs", "tabs"], ["browser_tab_claim", "claim"], ["browser_tab_release", "release"],
+    ["browser_cdp", "cdp"], ["browser_evaluate", "evaluate"], ["browser_type", "type"],
+    ["browser_key", "key"], ["browser_files_upload", "upload"], ["browser_script_save", "script"],
+    ["browser_tab_label_set", null], ["browser_unknown", null],
+  ];
+  for (const [name, kind] of kinds) {
+    it(`classifies ${name} as ${kind}`, () => assert.equal(classifyTool(name), kind));
+  }
+});
+
+describe("key and script builders", () => {
+  it("Enter is a keyDown with carriage return followed by keyUp", () => {
+    const [down, up] = keyEventParams("Enter", "Enter", 8);
+    assert.deepEqual(down, {
+      type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers: 8, text: "\r",
+    });
+    assert.deepEqual(up, { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers: 8 });
+  });
+
+  it("a printable character carries its text; a named key without text does not", () => {
+    const [down] = keyEventParams("a", undefined, 0);
+    assert.equal(down.text, "a");
+    assert.equal(down.windowsVirtualKeyCode, 65);
+    const [arrow] = keyEventParams("ArrowLeft", undefined, 0);
+    assert.equal("text" in arrow, false);
+    assert.equal(arrow.code, "ArrowLeft");
+  });
+
+  it("scripts quote the selector and do not interpolate raw text", () => {
+    const selector = 'a[aria-label="x\\"y"]';
+    assert.ok(focusScript(selector).includes(JSON.stringify(selector)));
+    assert.ok(clearScript(selector).includes(JSON.stringify(selector)));
+    assert.ok(focusScript(selector).includes("document.querySelector("));
+  });
+});
+
+describe("themeScript", () => {
+  it("writes both ids JSON-quoted, so quotes in ids cannot break the script", () => {
+    const script = themeScript('local-"x"', "fixture-user");
+    assert.ok(script.includes(JSON.stringify('local-"x"')));
+    assert.ok(script.includes(JSON.stringify("fixture-user")));
+  });
+  it("defers to DOMContentLoaded when the document root is not there yet", () => {
+    assert.ok(themeScript("a", "b").includes('"DOMContentLoaded"'));
+  });
+});
+
+describe("audit records", () => {
+  it("keeps identifiers and outcome, never payload text", () => {
+    const record = auditRecord("browser_type", { tabId: 4, leaseId: "L", text: "secret" }, { ok: false, code: "LEASE_INVALID" });
+    assert.deepEqual(record, {
+      tool: "browser_type", tabId: 4, leaseId: "L", owner: null, action: null, method: null,
+      head: null, value: null, ok: false, code: "LEASE_INVALID",
+    });
+    assert.equal(JSON.stringify(record).includes("secret"), false);
+  });
+
+  it("counts open tabs for the limit", () => {
+    assert.equal(openTabCount(withTabs("a", "b")), 2);
+    assert.equal(targetIdFor(withTabs("a"), 1), "a");
+  });
+});
+
+describe("conversationIdFromUrl", () => {
+  it("accepts only an exact chat route", () => {
+    const cases = [
+      ["https://chatgpt.com/c/abc-123", "abc-123"],
+      ["https://chatgpt.com/", null],
+      ["https://chatgpt.com/c/abc?x=1", null],
+      ["https://example.com/c/abc", null],
+      [undefined, null],
+    ];
+    for (const [url, want] of cases) assert.equal(conversationIdFromUrl(url), want, String(url));
+  });
+});
+
+describe("historyRefetchScript", () => {
+  it("fetches the conversation path and never rejects", () => {
+    const script = historyRefetchScript("abc-123");
+    assert.match(script, /"\/backend-api\/conversation\/abc-123"/);
+    assert.match(script, /then\(\(\) => true, \(\) => false\)/);
+  });
+});
+
+describe("parseHoldTabs", () => {
+  const hold = { url: "https://chatgpt.com/c/abc-123", owner: "herder-chatgpt", ttlMs: 1000 };
+  const cases = [
+    { text: "[]", want: { ok: true, tabs: [] } },
+    { text: JSON.stringify([hold]), want: { ok: true, tabs: [hold] } },
+    { text: JSON.stringify([{ ...hold, url: "https://chatgpt.com/" }]), want: { ok: true, tabs: [{ ...hold, url: "https://chatgpt.com/" }] } },
+    { text: "{not json", want: { ok: false, code: "HOLD_TABS_JSON" } },
+    { text: JSON.stringify({ ...hold }), want: { ok: false, code: "HOLD_TABS_SHAPE" } },
+    { text: JSON.stringify([{ ...hold, url: "https://example.org/" }]), want: { ok: false, code: "HOLD_TABS_SHAPE" } },
+    { text: JSON.stringify([{ ...hold, url: "https://chatgpt.com/c/abc?x=1" }]), want: { ok: false, code: "HOLD_TABS_SHAPE" } },
+    { text: JSON.stringify([{ ...hold, owner: "" }]), want: { ok: false, code: "HOLD_TABS_SHAPE" } },
+    { text: JSON.stringify([{ ...hold, ttlMs: 0 }]), want: { ok: false, code: "HOLD_TABS_SHAPE" } },
+    { text: JSON.stringify([{ ...hold, ttlMs: 1.5 }]), want: { ok: false, code: "HOLD_TABS_SHAPE" } },
+    { text: JSON.stringify([{ ...hold, ttlMs: 60 * 60 * 1000 + 1 }]), want: { ok: false, code: "HOLD_TABS_SHAPE" } },
+    { text: JSON.stringify([null]), want: { ok: false, code: "HOLD_TABS_SHAPE" } },
+    { text: JSON.stringify(Array(TAB_LIMIT + 1).fill(hold)), want: { ok: false, code: "HOLD_TABS_SHAPE" } },
+  ];
+  for (const { text, want } of cases) {
+    it(`parses ${text.slice(0, 60)} as ${JSON.stringify(want)}`, () => {
+      assert.deepEqual(parseHoldTabs(text), want);
+    });
+  }
+});
+
+describe("hidden tab listing (no mounted page)", () => {
+  it("drops every tab from the list but keeps live leases visible", () => {
+    const state = claimTab(withTabs("a", "b"), {
+      tabId: 2, owner: "herder-chatgpt", newLeaseId: "L1", now: 0, ttlMs: TTL,
+    }).state;
+    const hidden = tabListing(state, { browserId: "fixture", urls: { b: "https://chatgpt.com/c/x" }, now: 10, hidden: true });
+    assert.deepEqual(hidden.tabs, []);
+    assert.deepEqual(hidden.leases, [{ tabId: 2, owner: "herder-chatgpt", leaseId: "L1" }]);
+    const shown = tabListing(state, { browserId: "fixture", urls: { b: "https://chatgpt.com/c/x" }, now: 10 });
+    assert.equal(shown.tabs.length, 2);
+  });
+});
+
+describe("busyRefusal (scope held by another tenant)", () => {
+  it("refuses every claim only while the scope is busy", () => {
+    assert.deepEqual(busyRefusal(true), { ok: false, code: "TAB_LEASED" });
+    assert.deepEqual(busyRefusal(false), { ok: true });
+  });
+});

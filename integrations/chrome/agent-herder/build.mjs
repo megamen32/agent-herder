@@ -6,7 +6,7 @@ export async function build(output) {
   const adapter = new URL("../../../crates/herder/src/adapters/", import.meta.url);
   const kit = new URL("../../../../browser-chat-kit/", import.meta.url);
   const source = [
-    "chatgpt/account.js", "chatgpt/native.js", "chatgpt/read.js", "chatgpt/composer.js",
+    "chatgpt/account.js", "chatgpt/native.js", "chatgpt/read.js", "chatgpt/model-picker.js", "chatgpt/composer.js", "chatgpt/foreign-draft.js",
     "chatgpt/cancel.js", "chatgpt/download.js", "zai/list.js", "zai/page.js", "zai/files.js", "zai/stop.js",
   ];
   const shared = await Promise.all(source.map(name => readFile(new URL(name, adapter), "utf8")));
@@ -22,7 +22,8 @@ export async function build(output) {
   }
   // Chrome serializes the injected function alone. Keep the shared provider
   // functions inside it so it is self-contained in the page's main world.
-  const body = shared.map(source => source.trim()).join("\n\n");
+  const body = shared.map((text, index) => source[index] === "chatgpt/read.js"
+    ? `const readChatGpt = ${text.trim()};` : text.trim()).join("\n\n");
   await writeFile(join(output, "site.js"),
     `export async function executeSite(provider, op, encoded) {
   const params = JSON.parse(encoded);

@@ -10,7 +10,7 @@ export interface HumanRequestResumeDependencies {
   admitResume(requestId: string, input?: ResumeClaimInput): Promise<ResumeAdmissionReceipt>;
   completeResume(requestId: string, input: ResumeCompletionInput): Promise<HumanRequestRecord>;
   failResume(requestId: string, input: ResumeCompletionInput): Promise<HumanRequestRecord>;
-  /** Cancels the still-waiting resume_after wake bound to this request. */
+  /** Cancels the still-waiting wait_register wake bound to this request. */
   invalidateResumeWaits?: (requestId: string, reason: string) => Promise<number>;
 }
 

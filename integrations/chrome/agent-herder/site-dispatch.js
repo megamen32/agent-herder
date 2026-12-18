@@ -1,11 +1,12 @@
   if (provider === "chatgpt") {
-    if (op === "account") return chatGptAccount();
+    if (op === "account") return chatGptAccount(params?.cacheOnly, params?.usePage);
     const run = (action, args = params) => {
       const read = ["list", "read", "activity", "recovery"].includes(action);
       const handler = read ? readChatGpt
         : action === "cancel" ? cancelChatGptTurn
         : action === "download" ? downloadChatGptFile
-        : useChatGptComposer;
+        : action === "foreignDraft" ? useForeignDraft
+        : action === "model" ? useChatGptModelPicker : useChatGptComposer;
       return chatGptNative(handler, { ...args, op: action });
     };
     if (op === "recover") {
@@ -30,7 +31,7 @@
       return { status: "unknown" };
     }
     if (["list", "read", "activity", "recovery", "cancel", "download",
-      "opened", "open", "baseline", "fill", "click", "receipt"].includes(op)) {
+      "opened", "open", "baseline", "fill", "click", "receipt", "foreignDraft", "model"].includes(op)) {
       return run(op);
     }
   }

@@ -58,18 +58,41 @@ def _log(base, spec, limit=15):
     return out or "(none)"
 
 
-def reconcile_live(config_sha, link_sha, process_sha=None):
-    """The configured, linked and running revisions must be one revision."""
+def live_revision_drift(config_sha, link_sha, process_sha=None):
+    """Pure: describe how the configured, linked and running revisions disagree."""
     seen = {"node-config sourceSha": config_sha, "current symlink": link_sha}
     if process_sha:
         seen["running process"] = process_sha
-    if len(set(seen.values())) > 1:
-        detail = ", ".join(name + "=" + str(value)[:12] for name, value in seen.items())
-        raise MainGuardError(
-            "release_live_revision_mismatch: фактическая живая ревизия расходится с node-config.json (" + detail + "). "
-            "Исправь node-config.json или перезапусти юнит на нужной ревизии. / "
-            "The running revision disagrees with node-config.json (" + detail + "). "
-            "Fix node-config.json or restart the unit on the intended release, then retry.")
+    values = set(seen.values())
+    if len(values) <= 1 and None not in values:
+        return None
+    return seen
+
+def journal_live_revision(drift):
+    path = journal_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as handle:
+            handle.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                     "event": "live_revision_drift",
+                                     "witnesses": drift, "user": os.environ.get("USER", "")}) + "\n")
+    except OSError:
+        pass
+
+def reconcile_live(config_sha, link_sha, process_sha=None):
+    """Advisory: record disagreement between the witnesses of the live revision.
+
+    Drift used to veto the rollout here, which forced manual state surgery on
+    every hand-repaired unit (see docs/plans/release-guard-simplification.md).
+    The rollout itself proves the live revision: it restores or writes all
+    three witnesses and verifies the new process by path and tools/list.
+    """
+    drift = live_revision_drift(config_sha, link_sha, process_sha)
+    if drift is not None:
+        detail = ", ".join(name + "=" + str(value)[:12] for name, value in drift.items())
+        print("WARNING: live revision witnesses disagree (advisory, not blocking): " + detail)
+        journal_live_revision(drift)
+    return drift
 
 
 def revision_mismatch_message(config_sha, expected_sha):
@@ -84,13 +107,18 @@ def sha_of_release_path(text):
     return match.group(1) if match else None
 
 
-def _violation(base, live_sha, candidate_sha):
-    """Return (code, message) for the first violated rule, or None."""
+def _candidate_violation(base, candidate_sha):
+    """Return (code, message) when the candidate is not merged into origin/main."""
     if not _is_ancestor(base, candidate_sha, MAIN_REF):
         extra = _log(base, MAIN_REF + ".." + candidate_sha)
         return ("release_candidate_not_in_main",
                 "ОТКАЗ: ветка не влита в main, сделай PR. / REFUSED: the branch is not merged into origin/main, open a PR.\n"
                 "Коммиты вне main / commits not in main:\n" + extra)
+    return None
+
+
+def _discard_violation(base, live_sha, candidate_sha):
+    """Return (code, message) when the candidate would drop commits of one live witness."""
     if live_sha and not _is_ancestor(base, live_sha, candidate_sha):
         extra = _log(base, candidate_sha + ".." + live_sha)
         return ("release_candidate_would_discard_live_commits",
@@ -100,14 +128,30 @@ def _violation(base, live_sha, candidate_sha):
     return None
 
 
-def check_deployable(base, live_sha, candidate_sha, fetch=True):
-    """Raise MainGuardError unless candidate is in origin/main and descends from live."""
-    for sha in (candidate_sha, live_sha):
+def _violation(base, live_sha, candidate_sha):
+    """Return (code, message) for the first violated rule, or None."""
+    return _candidate_violation(base, candidate_sha) or _discard_violation(base, live_sha, candidate_sha)
+
+
+def check_deployable(base, live_sha, candidate_sha, fetch=True, extra_live_shas=()):
+    """Raise MainGuardError unless candidate is in origin/main and descends from every live witness.
+
+    Witnesses: node-config sourceSha plus every extra live revision the caller
+    observed (e.g. the sha parsed from the running process's exe path). A drift
+    between witnesses stays advisory; the ancestry of each real witness is not.
+    """
+    witnesses = [sha for sha in (live_sha, *extra_live_shas) if sha]
+    for sha in (candidate_sha, *witnesses):
         if sha and not SHA_RE.fullmatch(sha):
             raise RuntimeError("release_revision_invalid")
     if fetch:
         fetch_main(base)
-    problem = _violation(base, live_sha, candidate_sha)
+    problem = _candidate_violation(base, candidate_sha)
+    if problem is None:
+        for witness in witnesses:
+            problem = _discard_violation(base, witness, candidate_sha)
+            if problem is not None:
+                break
     if problem is None:
         return
     code, message = problem

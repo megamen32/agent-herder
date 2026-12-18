@@ -1,18 +1,40 @@
 //! Shared building blocks for the Herder daemon.
 pub mod pr_patch;
 pub mod adapters {
+    mod legacy_autopilot;
+    pub mod omniroute_credits;
+    pub mod opencode_auth;
+    pub mod opencodex_live_quota;
+    pub mod openrouter_credits;
+    pub mod quota_envelope;
+    pub mod plan_pool;
+    pub mod quota_providers;
+    pub(crate) use legacy_autopilot::legacy_autopilot_harness;
     pub mod ahap;
+    pub mod ahap_contract;
+    pub mod ahap_dispatch;
     pub mod ahap_opencode;
-    pub mod claude;
     pub mod browser;
     pub mod cdp;
+    pub mod claude;
+    pub mod fast_agent;
+    pub mod fast_agent_port;
+    pub mod profiles;
+    pub mod qoder;
+    pub mod minimax_code {
+        pub mod read;
+    }
+    pub mod acp_port;
+    pub mod hermes_port;
+    pub mod qoder_port;
     pub mod codex {
+        pub mod ahap_projection;
         pub mod connection;
-        #[cfg(target_os = "linux")]
-        pub mod isolated_worker;
-        pub mod inventory;
         pub mod control;
         pub mod create;
+        pub mod inventory;
+        #[cfg(target_os = "linux")]
+        pub mod isolated_worker;
         pub mod read;
     }
     pub mod opencode {
@@ -21,33 +43,63 @@ pub mod adapters {
         pub mod create;
         pub mod read;
         mod recovery_quota;
+        pub mod watchdog;
     }
     pub mod chatgpt;
+    pub mod deepseek;
+    pub mod external_registry;
+    pub mod legacy_launcher;
     pub mod zai;
     pub mod zcode {
+        pub mod ahap_projection;
         pub mod app_server;
         pub mod connection;
         pub mod create;
+        pub mod create_pin;
         pub mod read;
     }
 }
 pub mod application {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub mod adapter_lease;
     pub mod automation_jobs;
-    pub mod human_request;
-    pub mod coordination;
-    pub(crate) mod browser_mcp;
     pub mod browser_chat_parent;
+    pub(crate) mod browser_mcp;
+    pub mod cadence;
+    pub mod claude_project_export;
     pub mod claude_web_parent;
     pub mod codex_cloud;
-    pub mod completion_message;
-    pub mod cadence;
     pub mod completion;
+    pub mod completion_message;
+    pub mod coordination;
+    pub mod deferred;
+    pub mod deferred_storage;
     pub mod delivery_keys;
-    pub mod interface_quota;
     pub mod fleet;
+    pub mod human_request;
+    pub mod interface_quota;
+    pub mod launcher_admission;
+    pub mod launcher_cold;
+    pub mod launcher_context;
+    pub mod launcher_facade;
+    pub mod launcher_identity;
+    pub mod launcher_judge;
+    pub mod launcher_models;
+    pub mod launcher_mutation;
+    pub mod launcher_observation;
+    pub mod launcher_plan;
+    pub mod launcher_quota;
+    pub mod launcher_read;
+    pub mod launcher_registry;
+    pub mod launcher_settings;
+    pub mod launcher_turn;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub mod lease_queue;
     pub mod list;
     pub mod model_quotas;
     pub mod models;
+    pub mod plan_accounts;
+    pub mod plan_credentials;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod process_bindings;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -56,8 +108,6 @@ pub mod application {
     pub mod process_evidence;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod process_resources;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub mod lease_queue;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod project_release_bridge;
     #[cfg(unix)]
@@ -68,6 +118,7 @@ pub mod application {
     pub mod router_quota;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod scoped_stop;
+    pub mod session_children;
     pub mod settings;
     pub mod target;
     pub mod target_gate;
@@ -76,40 +127,48 @@ pub mod application {
 pub mod auth {
     pub mod identity;
 }
-pub mod config;
 pub mod cli;
+pub mod config;
 pub mod domain {
     pub mod adapter;
     pub mod address;
     pub mod attachment;
+    pub mod auto_continue;
     pub mod completion;
+    pub mod harness_caps;
+    pub mod lease_holder;
     pub mod recovery;
     pub mod resource;
+    pub mod stall_watchdog;
     pub mod transcript;
     pub mod turn_settings;
+    pub mod unobserved;
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod process;
 
+pub mod deepseek_workflow;
 pub mod error;
 pub mod search;
 pub mod store;
+pub mod workflow_resource;
 pub mod workflows;
 
 pub mod ownership {
-    pub mod migration_hold;
     pub mod claim;
     pub mod manifest;
-    pub mod resource;
-    pub mod release_runner;
+    pub mod migration_hold;
     pub mod release_receipt;
+    pub mod release_runner;
+    pub mod resource;
 }
 
 pub mod mcp {
     pub mod await_turn;
     pub mod catalog;
     pub mod lax_int;
+    pub mod limits;
     pub mod transport;
 }
 

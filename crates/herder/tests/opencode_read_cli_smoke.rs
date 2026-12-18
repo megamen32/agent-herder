@@ -98,13 +98,33 @@ fn serve(mut stream: TcpStream, paths: &Arc<Mutex<Vec<String>>>) {
         .nth(1)
         .unwrap_or("/")
         .to_owned();
-    paths.lock().unwrap().push(path.clone());
+    let mut log = paths.lock().unwrap();
+    log.push(path.clone());
+    let changed = log
+        .iter()
+        .filter(|p| *p == "/api/session/ses_fixture_001")
+        .count()
+        == 4;
+    drop(log);
     let body = match path.as_str() {
-        "/openapi.json" => r#"{"openapi":"3.1.0","paths":{"/api/session":{"get":{}}}}"#.to_owned(),
+        "/openapi.json" => r#"{"openapi":"3.1.0","paths":{"/api/session":{"get":{},"post":{}},"/api/event":{"get":{}}}}"#.to_owned(),
+        "/api/session/ses_fixture_001" if changed => {
+            let mut s = session();
+            s["time"]["updated"] = json!(1700000003000.0);
+            s.to_string()
+        }
+        "/api/session" if request_line.starts_with("POST ") => session().to_string(),
+        "/api/model" => json!({"data":[{"providerID":"p","id":"alias","modelID":"m"}]}).to_string(),
         "/api/session" => json!({"data":[session()],"cursor":{"previous":null,"next":null}}).to_string(),
         "/api/session/ses_fixture_001" => session().to_string(),
         "/api/session/ses_fixture_001/message?limit=200&order=asc" => PAGE_ONE.to_owned(),
         "/api/session/ses_fixture_001/message?cursor=second" => PAGE_TWO.to_owned(),
+        "/api/session/ses_fixture_001/message?limit=5&order=asc&type=user" =>
+            json!({"data":[{"id":"msg_first","type":"user","text":"initial"}]}).to_string(),
+        "/api/session/ses_fixture_001/message?limit=20&order=desc" =>
+            json!({"data":[{"id":"msg_final","type":"assistant"},{"id":"msg_last","type":"user"}]}).to_string(),
+        "/api/session/ses_fixture_001/message/msg_final" =>
+            json!({"id":"msg_final","parentID":"msg_last"}).to_string(),
         "/api/session/ses_fixture_001/message" => json!({"data":[
             {"type":"user","id":"msg_user_001","time":{"created":1700000000000.0},"text":"fixture question"},
             {"type":"assistant","id":"msg_assistant_001","time":{"created":1700000001000.0,"completed":1700000002000.0},"content":[{"type":"text","text":"fixture answer"}]}
@@ -127,6 +147,72 @@ fn session() -> Value {
     json!({"id":SESSION_ID,"parentID":null,"projectID":"project-fixture","outcome":null,
         "time":{"created":1700000000000.0,"updated":1700000002000.0,"busy":null,"idle":1700000002000.0,"archived":null},
         "location":{"directory":"/tmp/opencode-fixture"}})
+}
+
+#[test]
+fn ahap_rejects_changed_second_export() {
+    let fixture = Fixture::start();
+    let input = [
+        (
+            "initialize",
+            json!({"ahapVersion":"0.1","harness":"opencode"}),
+        ),
+        ("init", json!({})),
+        ("getRawTranscript", json!({"id":SESSION_ID})),
+        ("getRawTranscript", json!({"id":SESSION_ID})),
+        ("listModels", json!({})),
+        (
+            "createSession",
+            json!({"options":{"name":"fixture","cwd":"/tmp/opencode-fixture","model":"p/m"}}),
+        ),
+        ("sendMessage", json!({})),
+        ("getFirstUserMessage", json!({"id":SESSION_ID})),
+        ("getNativeMessageLinkage", json!({"id":SESSION_ID})),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(id, (method, params))| {
+        format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+        )
+    })
+    .collect();
+    let output = Command::new(env!("CARGO_BIN_EXE_herder_ahap_opencode"))
+        .env_clear()
+        .env("AHAP_HOST_ID", "fixture")
+        .env("AHAP_INSTANCE_ID", "local")
+        .env("OPENCODE_URL", &fixture.endpoint)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap()
+        .tap_stdin(input)
+        .wait_with_output()
+        .unwrap();
+    assert!(output.status.success());
+    let replies: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(replies[2]["result"]["complete"], true, "{replies:?}");
+    assert_eq!(replies[3].get("result"), Some(&Value::Null));
+    assert_eq!(replies[4]["result"], json!(["p/m"]));
+    assert_eq!(replies[5]["result"]["id"], SESSION_ID, "{replies:?}");
+    assert_eq!(replies[6]["error"]["code"], -32601);
+    assert_eq!(replies[7]["result"]["id"], "msg_first");
+    assert_eq!(
+        replies[8]["result"]["finalAssistantNativeParentMessageId"],
+        "msg_last"
+    );
+    assert_eq!(
+        fixture
+            .finish()
+            .iter()
+            .filter(|p| *p == "/api/session")
+            .count(),
+        1
+    );
 }
 
 #[test]

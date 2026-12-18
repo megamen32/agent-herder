@@ -40,3 +40,11 @@ description: Ремонт Rust-автовозобновления Agent Herder, 
 5. В отчёте укажи, где воспроизводится результат. Для выпуска нужны установленный SHA и чтение через штатного потребителя. Для боевого 429 дождись естественного события и сверь исходный ход, один новый ход, прежний чат и маршрут. Ручная отправка «Продолжай» меняет чат и лишает наблюдение доказательной силы.
 
 Спецификации в репозитории Agent Herder находятся в `docs/system/recovery.md`, `docs/system/browser-extension.md` и `docs/system/releases.md`.
+
+## Durable waits
+
+Use `session_resolve` for the exact owner, then `wait_register` with that
+`session_ref`, a stable `request_key`, `wake_message`, and `kind`. End the
+turn after admission. Inspect `automation_get` before recovery. Never replace
+an uncertain wake with a new timer. The [cutover guide](../../docs/resume-after.md)
+covers sealed JSON inventories and rollback.

@@ -1,10 +1,10 @@
 {
   "name": "agent-herder-local",
   "owner": {
-    "name": "Agent Herder contributors"
+    "name": "BezHarness contributors"
   },
   "metadata": {
-    "description": "Local development marketplace for Agent Herder",
+    "description": "Local development marketplace for BezHarness",
     "version": "0.2.2"
   },
   "plugins": [

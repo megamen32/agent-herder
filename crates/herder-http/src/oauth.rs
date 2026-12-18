@@ -13,7 +13,7 @@ use axum::{
 /// A refusal: `wire` is the error code the client sees, `reason` is the stable
 /// internal code the journal shows.
 #[derive(Clone, Debug)]
-struct Denied {
+pub(crate) struct Denied {
     wire: String,
     reason: &'static str,
 }
@@ -504,7 +504,7 @@ impl OAuthService {
             Err(Denied::new("invalid_client", "redirect_mismatch"))
         }
     }
-    async fn check_owner(&self, headers: &HeaderMap) -> Result<(), Denied> {
+    pub(crate) async fn check_owner(&self, headers: &HeaderMap) -> Result<(), Denied> {
         let owner = headers
             .get(header::COOKIE)
             .and_then(|v| v.to_str().ok())
@@ -871,7 +871,7 @@ async fn authorize(
     let (reason, response) = match service.begin(query, &headers).await {
         Ok(transaction) => {
             let response = Html(format!(
-            "<html><body><h1>Connect Agent Herder</h1><form method=\"post\" action=\"/oauth/consent\"><input type=\"hidden\" name=\"transaction\" value=\"{transaction}\"><input type=\"hidden\" name=\"client_id\" value=\"{}\"><input type=\"hidden\" name=\"redirect_uri\" value=\"{}\"><input type=\"hidden\" name=\"state\" value=\"{}\"><button>Allow</button></form></body></html>",
+            "<html><body><h1>Connect BezHarness</h1><form method=\"post\" action=\"/oauth/consent\"><input type=\"hidden\" name=\"transaction\" value=\"{transaction}\"><input type=\"hidden\" name=\"client_id\" value=\"{}\"><input type=\"hidden\" name=\"redirect_uri\" value=\"{}\"><input type=\"hidden\" name=\"state\" value=\"{}\"><button>Allow</button></form></body></html>",
             html_escape(&client_id),
             html_escape(&redirect_uri),
             html_escape(&state_value),
@@ -1019,7 +1019,7 @@ async fn token(
     request_id.respond("oauth", TOKEN, reason, Some(&client_id), response)
 }
 
-fn oauth_error(error: Denied) -> Response {
+pub(crate) fn oauth_error(error: Denied) -> Response {
     let status = match error.wire.as_str() {
         "owner_sso_required" => StatusCode::UNAUTHORIZED,
         "owner_sso_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
@@ -1149,7 +1149,10 @@ fn same_redirect(registered: &str, requested: &str) -> bool {
 
 fn basic_client_id(headers: &HeaderMap) -> Option<String> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let encoded = value.strip_prefix("Basic ").or_else(|| value.strip_prefix("basic "))?;
+    let (scheme, encoded) = value.split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("Basic") {
+        return None;
+    }
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(encoded.trim())
         .ok()?;
@@ -1484,10 +1487,10 @@ mod tests {
             }
             assert_eq!(page.status(), StatusCode::OK);
             let html = page.text().await.unwrap();
+            assert!(html.contains("<h1>Connect BezHarness</h1>"));
             let transaction = html
-                .split("name=\"transaction\" value=\"")
-                .nth(1)
-                .and_then(|rest| rest.split('"').next())
+                .split_once("name=\"transaction\" value=\"")
+                .and_then(|(_, rest)| rest.split('"').next())
                 .unwrap()
                 .to_owned();
             let form = [
@@ -1606,5 +1609,14 @@ mod tests {
         assert!(same_redirect("http://127.0.0.1/callback", "http://127.0.0.1:9/callback"));
         assert!(!same_redirect("http://localhost:1/callback", "http://localhost:1/other"));
         assert!(!same_redirect("https://a.example:1/cb", "https://a.example:2/cb"));
+    }
+
+    #[test]
+    fn basic_client_id_accepts_case_insensitive_auth_scheme() {
+        let mut headers = HeaderMap::new();
+        let encoded = base64::engine::general_purpose::STANDARD.encode("registered-client:");
+        headers.insert(header::AUTHORIZATION, format!("BASIC {encoded}").parse().unwrap());
+
+        assert_eq!(basic_client_id(&headers).as_deref(), Some("registered-client"));
     }
 }

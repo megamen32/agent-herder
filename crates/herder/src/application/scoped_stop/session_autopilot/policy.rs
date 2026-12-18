@@ -2,6 +2,7 @@ use super::{Result, digest};
 use crate::application::scoped_stop::recovery_handoff::{
     automation_disarm_held, private_json, read_automation_holds,
 };
+use crate::domain::harness_caps::{HarnessCaps, judge_applicable};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -12,6 +13,8 @@ use std::{
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AutopilotProfile {
+    #[serde(skip)]
+    pub(super) caps: HarnessCaps,
     state_dir: PathBuf,
     policy_file: Option<PathBuf>,
     holds: Holds,
@@ -33,9 +36,9 @@ fn keys(v: &Value, allowed: &[&str]) -> bool {
 }
 
 /// Validate the persisted v1 switch before honoring a personal override. An absent
-/// harness array is the earlier Codex-only format. A valid personal switch wins
+/// harness array is the earlier format. A valid personal switch wins
 /// even when the global enabled flag is false.
-fn llm_policy(v: &Value) -> bool {
+fn llm_policy(v: &Value, caps: &HarnessCaps) -> bool {
     if !keys(
         v,
         &[
@@ -54,18 +57,9 @@ fn llm_policy(v: &Value) -> bool {
         || v.get("harnesses").is_some_and(|h| {
             !h.as_array().is_some_and(|a| {
                 a.iter().all(|entry| {
-                    matches!(
-                        entry.as_str(),
-                        Some(
-                            "codex"
-                                | "opencode"
-                                | "claude"
-                                | "hermes"
-                                | "zcode"
-                                | "chatgpt"
-                                | "zai"
-                        )
-                    )
+                    entry.as_str().is_some_and(|id| {
+                        id == caps.harness || crate::adapters::legacy_autopilot_harness(id)
+                    })
                 })
             })
         })
@@ -82,8 +76,15 @@ fn llm_policy(v: &Value) -> bool {
                         keys(
                             s,
                             &["harness", "sessionId", "conversationId", "cwd", "ingressId"],
-                        ) && s["harness"] == "codex"
-                            && s["ingressId"] == "codex-stop-hook-v1"
+                        ) && s["harness"]
+                            .as_str()
+                            .zip(s["ingressId"].as_str())
+                            .is_some_and(|(harness, ingress)| {
+                                !harness.trim().is_empty()
+                                    && !ingress.trim().is_empty()
+                                    && (harness != caps.harness
+                                        || judge_applicable(caps, true, Some((harness, ingress))))
+                            })
                             && s["sessionId"]
                                 .as_str()
                                 .is_some_and(|id| !id.trim().is_empty() && id.len() <= 512)
@@ -123,6 +124,27 @@ pub(super) struct PolicyVersion {
     pub limit: u64,
 }
 
+#[test]
+fn mixed_selectors_validate_only_the_connected_ingress() {
+    use serde_json::json;
+    let caps = HarnessCaps::from_init(
+        &json!({"harness":"fixture","capabilities":{"stopHook":{"ingressId":"in"}}}),
+    )
+    .unwrap();
+    let mut policy = json!({"schemaVersion":1,"enabled":false,"harnesses":["fixture"],
+        "scope":{"mode":"allowlist","selectors":[
+            {"harness":"fixture","ingressId":"in","cwd":"/a","sessionId":"a","conversationId":"a"},
+            {"harness":"another","ingressId":"other","cwd":"/b","sessionId":"b","conversationId":"b"}]},
+        "timeout":{"mode":"hold","delayMs":0},"maxContinuationsPerSession":3,
+        "card":{"includeUserMessage":true,"includeAssistantMessage":true,"includeReason":true}});
+    assert!(llm_policy(&policy, &caps));
+    policy["harnesses"][0] = json!("typo");
+    assert!(!llm_policy(&policy, &caps));
+    policy["harnesses"] = json!([]);
+    policy["scope"]["selectors"][0]["ingressId"] = json!("wrong");
+    assert!(!llm_policy(&policy, &caps));
+}
+
 impl AutopilotProfile {
     pub fn valid(&self) -> bool {
         let h = &self.holds;
@@ -150,11 +172,11 @@ impl AutopilotProfile {
             .as_array()
             .ok_or(unavailable)?
             .iter()
-            .filter(|r| r["harness"] == "codex" && r["sessionId"] == *id);
+            .filter(|r| r["harness"] == self.caps.harness && r["sessionId"] == *id);
         let row = rows.next().ok_or(unavailable)?;
         if rows.next().is_some()
             || row["cwd"] != cwd
-            || row["enabled"] != true
+            || !judge_applicable(&self.caps, row["enabled"] == true, None)
             || row["executor"] != "rust"
             || !row["noticeIncident"].is_null()
             || !row["noticeAttempt"].is_null()
@@ -163,7 +185,7 @@ impl AutopilotProfile {
         }
         let updated = row["updatedAt"].as_str().ok_or(unavailable)?;
         chrono::DateTime::parse_from_rfc3339(updated).map_err(|_| unavailable)?;
-        let goal_key = digest(format!("codex\0{id}\0{cwd}").as_bytes());
+        let goal_key = digest(format!("{}\0{id}\0{cwd}", self.caps.harness).as_bytes());
         match private_json::<Value>(
             &self
                 .state_dir
@@ -183,7 +205,7 @@ impl AutopilotProfile {
             Ok(file)
                 if keys(&file, &["schemaVersion", "revision", "updatedAt", "policy"])
                     && file["schemaVersion"] == 1
-                    && llm_policy(&file["policy"])
+                    && llm_policy(&file["policy"], &self.caps)
                     && file["updatedAt"]
                         .as_str()
                         .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok()) =>
@@ -210,7 +232,7 @@ impl AutopilotProfile {
         let h = &self.holds;
         matches!(
             read_automation_holds(
-                "codex",
+                &self.caps.harness,
                 id,
                 &h.human_stops,
                 &h.human_requests,
@@ -218,6 +240,6 @@ impl AutopilotProfile {
                 &h.unfinished_sessions
             ),
             Ok(false)
-        ) && !automation_disarm_held(&self.state_dir, "codex", Path::new(cwd))
+        ) && !automation_disarm_held(&self.state_dir, &self.caps.harness, Path::new(cwd))
     }
 }

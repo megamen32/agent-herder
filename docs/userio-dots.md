@@ -1,6 +1,6 @@
-# Agent Herder Dots through UserIO MV3
+# BezHarness Dots through UserIO MV3
 
-Agent Herder uses the existing Universal UserIO Chrome MV3 extension for
+BezHarness uses the existing Universal UserIO Chrome MV3 extension for
 ChatGPT Dots. Herder does not install a second extension and does not execute
 arbitrary JavaScript in the browser.
 

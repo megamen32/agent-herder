@@ -23,7 +23,6 @@ import * as catalog from "../src/web/settings-catalog.js";
 const JUDGE_EFFORT = "AGENT_HERDER_UNFINISHED_JUDGE_REASONING_EFFORT";
 
 /** The key whose empty value the service refuses at the start. */
-const RESUME_HOLD = "AGENT_HERDER_RESUME_AFTER_STARTUP_HOLD";
 
 /** The key whose value the service reads as a port. */
 const WORKER_PORT = "AGENT_HERDER_BROWSER_WORKER_PORT";
@@ -139,10 +138,6 @@ describe("the value of a setting is checked against the contract of its key befo
   });
 
   it("refuses the value that the service refuses for every key with a contract", async () => {
-    // The service reads this value exactly and throws on anything else.
-    await expect(store.applyEnvironment({ [RESUME_HOLD]: "on" })).rejects.toThrow(/AGENT_HERDER_RESUME_AFTER_STARTUP_HOLD/);
-    // The empty value of this key breaks the service as well.
-    await expect(store.applyEnvironment({ [RESUME_HOLD]: "" })).rejects.toThrow(/AGENT_HERDER_RESUME_AFTER_STARTUP_HOLD/);
     // The service reads this value as a port of the node.
     await expect(store.applyEnvironment({ [WORKER_PORT]: "70000" })).rejects.toThrow(/AGENT_HERDER_BROWSER_WORKER_PORT/);
     await expect(store.applyEnvironment({ [WORKER_PORT]: "9012" })).resolves.toBeTruthy();

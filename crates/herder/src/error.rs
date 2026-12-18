@@ -40,6 +40,8 @@ pub struct Diagnostic {
     pub retry: Retry,
     pub receipt_ref: Option<String>,
     pub diagnostic_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
 }
 
 fn mode_name(mode: SendMode) -> &'static str {
@@ -50,10 +52,99 @@ fn mode_name(mode: SendMode) -> &'static str {
     }
 }
 
+pub(crate) fn safe_refusal_reason(reason: &str) -> Option<&'static str> {
+    match reason {
+        "native adapter reports no admission" | "native_not_submitted" => Some("native_not_submitted"),
+        "browser_before_send" => Some("browser_before_send"),
+        "browser_scope_check_failed" => Some("browser_scope_check_failed"),
+        "browser_page_unavailable" => Some("browser_page_unavailable"),
+        "chatgpt_composer_preflight" => Some("chatgpt_composer_preflight"),
+        "chatgpt_editor_unavailable" => Some("chatgpt_editor_unavailable"),
+        "chatgpt_draft_present" => Some("chatgpt_draft_present"),
+        "chatgpt_draft_foreign" => Some("chatgpt_draft_foreign"),
+        "chatgpt_draft_foreign_attachments" => Some("chatgpt_draft_foreign_attachments"),
+        "chatgpt_foreign_draft_save_failed" => Some("chatgpt_foreign_draft_save_failed"),
+        "chatgpt_foreign_draft_cancelled" => Some("chatgpt_foreign_draft_cancelled"),
+        "chatgpt_foreign_draft_confirmation_pending" => Some("chatgpt_foreign_draft_confirmation_pending"),
+        "chatgpt_foreign_draft_confirmation_unavailable" => Some("chatgpt_foreign_draft_confirmation_unavailable"),
+        "chatgpt_attachments_pending" => Some("chatgpt_attachments_pending"),
+        "chatgpt_attempt_pending" => Some("chatgpt_attempt_pending"),
+        "chatgpt_mode_unavailable" => Some("chatgpt_mode_unavailable"),
+        "chatgpt_recovery_changed" => Some("chatgpt_recovery_changed"),
+        "chatgpt_context_changed" => Some("chatgpt_context_changed"),
+        "chatgpt_baseline_unavailable" => Some("chatgpt_baseline_unavailable"),
+        "chatgpt_fill_refused" => Some("chatgpt_fill_refused"),
+        "chatgpt_click_refused" => Some("chatgpt_click_refused"),
+        "unsupported_harness" => Some("unsupported_harness"),
+        "unsupported_transport" => Some("unsupported_transport"),
+        "missing_init" => Some("missing_init"),
+        "missing_send_message" => Some("missing_send_message"),
+        "missing_get_session" => Some("missing_get_session"),
+        "missing_get_session_messages" => Some("missing_get_session_messages"),
+        "attachments_not_advertised" => Some("attachments_not_advertised"),
+        "adapter_does_not_support_attachments" => Some("adapter_does_not_support_attachments"),
+        "attachment_caption_required" => Some("attachment_caption_required"),
+        "turn_settings_unsupported" => Some("turn_settings_unsupported"),
+        "attachment_check_refused" => Some("attachment_check_refused"),
+        "mutation_not_ready" => Some("mutation_not_ready"),
+        "target_mismatch" => Some("target_mismatch"),
+        "empty_payload" => Some("empty_payload"),
+        "invalid_request_key" => Some("invalid_request_key"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod refusal_reason_tests {
+    use super::*;
+
+    #[test]
+    fn browser_refusal_survives_receipt_projection() {
+        for (raw, expected) in [
+            ("native adapter reports no admission", Some("native_not_submitted")),
+            ("browser_before_send", Some("browser_before_send")),
+            ("chatgpt_composer_preflight", Some("chatgpt_composer_preflight")),
+            ("chatgpt_composer_preflight: private text", None),
+        ] {
+            assert_eq!(safe_refusal_reason(raw), expected);
+        }
+    }
+
+    #[test]
+    fn refusal_diagnostics_only_expose_known_rules() {
+        for reason in [
+            "unsupported_harness",
+            "unsupported_transport",
+            "missing_init",
+            "missing_send_message",
+            "missing_get_session",
+            "missing_get_session_messages",
+            "attachments_not_advertised",
+            "adapter_does_not_support_attachments",
+            "attachment_caption_required",
+            "turn_settings_unsupported",
+            "attachment_check_refused",
+            "mutation_not_ready",
+            "target_mismatch",
+            "empty_payload",
+            "invalid_request_key",
+        ] {
+            assert_eq!(safe_refusal_reason(reason), Some(reason));
+            let receipt = serde_json::json!(Diagnostic::attachments_unsupported(
+                safe_refusal_reason(reason).unwrap()
+            ));
+            assert_eq!(receipt["reason"], reason);
+            assert_eq!(receipt["effect"], "none");
+        }
+        assert_eq!(safe_refusal_reason("sensitive user data"), None);
+    }
+}
+
 impl Diagnostic {
     pub(crate) fn invalid_attachments(reason: &'static str) -> Self {
         Self {
             code: "invalid_attachments",
+            reason: Some(reason),
             field: Some("attachments"),
             received: Some(reason),
             expected: None,
@@ -65,9 +156,10 @@ impl Diagnostic {
         }
     }
 
-    pub(crate) fn attachments_unsupported() -> Self {
+    pub(crate) fn attachments_unsupported(reason: &'static str) -> Self {
         Self {
             code: "attachments_unsupported",
+            reason: Some(reason),
             field: Some("attachments"),
             received: None,
             expected: Some(vec!["a native browser adapter with attachment support"]),
@@ -96,6 +188,7 @@ impl Diagnostic {
         };
         Self {
             code: "unsupported_mode",
+            reason: None,
             field: Some("mode"),
             received: Some(mode_name(received)),
             expected: Some(expected),
@@ -112,6 +205,7 @@ impl Diagnostic {
     pub fn reply_to_conflict(_target: &str, _reply_to: &str) -> Self {
         Self {
             code: "reply_to_conflict",
+            reason: None,
             field: Some("reply_to"),
             received: Some("[REDACTED]"),
             expected: Some(vec![
@@ -130,6 +224,7 @@ impl Diagnostic {
     pub fn scope_busy() -> Self {
         Self {
             code: "scope_busy",
+            reason: None,
             field: None,
             received: None,
             expected: Some(vec!["the canonical instance gate to be released"]),
@@ -147,6 +242,7 @@ impl Diagnostic {
     pub fn create_unknown(receipt_ref: Option<String>) -> Self {
         Self {
             code: "create_outcome_unknown",
+            reason: None,
             field: None,
             received: None,
             expected: Some(vec!["the same request to recover the created session"]),
@@ -167,6 +263,7 @@ impl Diagnostic {
         };
         Self {
             code: "outcome_unknown",
+            reason: None,
             field: None,
             received: None,
             expected: None,

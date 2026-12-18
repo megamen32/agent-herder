@@ -1,6 +1,8 @@
 //! ChatGPT operations on one account and Chrome target, and offline transcript projection.
 
-mod native;
+pub mod answer_ready;
+pub mod answer_ready_edge; pub mod autopilot_commands; pub mod autopilot_loop; pub mod autopilot_review; pub mod autopilot_turn;
+mod handoff; mod native; pub mod passive; pub use handoff::{Handoff, HandoffClick, MAX_KEY, classify, printable};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,16 +45,8 @@ pub enum NormalizeError {
     ContextTooLarge,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChatGptReadError {
-    Cdp(CdpError),
-    TargetCreate(CdpCreateError),
-    WrongOrigin,
-    AccountMismatch,
-    ProviderStatus(u16),
-    InvalidResponse,
-    Normalize(NormalizeError),
-}
+mod read_error; mod throttle;
+pub use read_error::ChatGptReadError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatGptSendError {
@@ -75,16 +69,15 @@ pub struct ChatGptSendReceipt {
 pub struct ChatGptReader {
     cdp: PageConnection,
     account_scope: String,
-    fresh_blank: bool,
+    fresh_blank: bool, pub(crate) model: Option<String>, // requested for the next send
 }
 
 impl ChatGptReader {
     pub(crate) fn from_extension(cdp: PageConnection, scope: &str, fresh_blank: bool) -> Self {
-        Self {
-            cdp,
-            account_scope: scope.to_owned(),
-            fresh_blank,
-        }
+        Self { cdp, account_scope: scope.to_owned(), fresh_blank, model: None }
+    }
+    pub(crate) fn resume_verified_blank(&mut self) {
+        if let PageConnection::Bezbrowser { created, .. } = &mut self.cdp { *created = true; self.fresh_blank = true; }
     }
 
     pub async fn account_scope_for_target(
@@ -133,7 +126,7 @@ impl ChatGptReader {
         let mut reader = Self {
             cdp: cdp.into(),
             account_scope: expected_account_scope.to_ascii_lowercase(),
-            fresh_blank: true,
+            fresh_blank: true, model: None,
         };
         match reader.cdp.wait_for_origin("https://chatgpt.com").await {
             Ok(true) => {}
@@ -177,7 +170,7 @@ impl ChatGptReader {
         Ok(Self {
             cdp: cdp.into(),
             account_scope: expected,
-            fresh_blank: false,
+            fresh_blank: false, model: None,
         })
     }
 
@@ -221,7 +214,7 @@ impl ChatGptReader {
         Ok(Self {
             cdp: cdp.into(),
             account_scope: expected_account_scope.to_ascii_lowercase(),
-            fresh_blank: false,
+            fresh_blank: false, model: None,
         })
     }
 
@@ -231,17 +224,6 @@ impl ChatGptReader {
 
     pub fn account_scope(&self) -> &str {
         &self.account_scope
-    }
-
-    pub(crate) async fn verify_account_pin(&mut self) -> Result<(), ChatGptReadError> {
-        let result = self
-            .cdp
-            .site("account", Value::Null, || {
-                CHATGPT_ACCOUNT_SCOPE_EXPRESSION.into()
-            })
-            .await
-            .map_err(ChatGptReadError::Cdp)?;
-        check_chatgpt_scope(&result, &self.account_scope)
     }
 
     pub(crate) async fn verify_chat_mode(&mut self) -> Result<(), ChatGptReadError> {
@@ -266,7 +248,7 @@ impl ChatGptReader {
         expected_response_marker: &str,
     ) -> Result<ChatGptSendReceipt, ChatGptSendError> {
         if text.trim().is_empty()
-            || text.len() > 8_000
+            || text.len() > 16_000
             || expected_response_marker.trim().is_empty()
         {
             return Err(ChatGptSendError::InvalidInput);
@@ -276,13 +258,13 @@ impl ChatGptReader {
             self.submit_message(None, text)
                 .await
                 .map_err(|error| match error {
-                    BrowserSubmitError::BeforeSend => ChatGptSendError::Preflight,
+                    BrowserSubmitError::BeforeSend | BrowserSubmitError::Refused(_) => ChatGptSendError::Preflight,
                     BrowserSubmitError::Unknown => ChatGptSendError::ResponseNotObserved {
                         conversation_id: None,
                     },
                 })?;
         for _ in 0..30 {
-            match self.read_conversation(&conversation_id).await {
+            match self.read_conversation_snapshot(&conversation_id).await.map(|s| s.messages) {
                 Ok(messages) if response_seen(&messages, &input_id, expected_response_marker) => {
                     return Ok(ChatGptSendReceipt {
                         conversation_id,

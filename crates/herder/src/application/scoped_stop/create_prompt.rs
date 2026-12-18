@@ -53,6 +53,7 @@ impl FreshSessionGrantPolicy for NoAdditionalGrant {
 fn grant_diagnostic(code: &'static str) -> Diagnostic {
     Diagnostic {
         code,
+        reason: None,
         field: Some("session_ref"),
         received: None,
         expected: Some(vec![
@@ -75,8 +76,13 @@ pub enum CreatePromptOutcome {
     CreateQueueFailed {
         code: &'static str,
         effect: &'static str,
+        reason: Option<&'static str>,
     },
     Conflict,
+    BindingQuestion {
+        session: SessionRef,
+        question: serde_json::Value,
+    },
     /// Create succeeded; delivery may have happened or may be blocked.
     DeliveryUnknownOrBlocked {
         session: SessionRef,
@@ -87,6 +93,7 @@ pub enum CreatePromptOutcome {
     },
     DeliveryDefinitelyNotSent {
         session: SessionRef,
+        reason: Option<&'static str>,
     },
     DeliveryNotSent {
         session: SessionRef,
@@ -98,6 +105,7 @@ pub enum CreatePromptOutcome {
     Admitted {
         session: SessionRef,
         receipt: NativeReceipt,
+        recovered: bool,
     },
 }
 pub(super) fn delivery_identifiers(
@@ -279,6 +287,7 @@ where
                     let _ = authority.record_attribution(
                         &session.0,
                         caller.as_ref(),
+                        explicit_parent.is_some(),
                         None,
                         callback_disabled,
                     );
@@ -373,7 +382,24 @@ where
         else {
             return Ok(None);
         };
-        if hash != expected {
+        // A pinned owner may report Start for first-input admission and Queue
+        // after the session exists. Both identify the same already-receipted
+        // first prompt; never turn that capability drift into a second send.
+        let mode_drift_match = [SendMode::Start, SendMode::Queue].into_iter().any(|mode| {
+            dispatch_payload_binding(
+                &DispatchPlan {
+                    target: address.clone(),
+                    mode,
+                    expected_turn: None,
+                },
+                payload,
+            ) == hash
+        });
+        if hash != expected
+            && !(matches!(state.as_str(), "admitted" | "confirmed")
+                && raw_receipt.is_some()
+                && mode_drift_match)
+        {
             return Ok(Some(CreatePromptOutcome::Conflict));
         }
         if state == "rejected" && raw_receipt.is_none() {
@@ -398,6 +424,11 @@ where
             {
                 return Ok(Some(CreatePromptOutcome::DeliveryDefinitelyNotSent {
                     session: session.clone(),
+                    reason: value
+                        .get("reason")
+                        .or_else(|| value.pointer("/structuredContent/reason"))
+                        .and_then(|v| v.as_str())
+                        .and_then(crate::error::safe_refusal_reason),
                 }));
             }
         }
@@ -415,6 +446,7 @@ where
                 return Ok(Some(CreatePromptOutcome::Admitted {
                     session: session.clone(),
                     receipt,
+                    recovered: true,
                 }));
             }
         }
@@ -434,8 +466,46 @@ where
             session: session.clone(),
         }))
     })();
+    let ask = |outcome: CreatePromptOutcome| {
+        use crate::application::human_request::{Scope, Store, binding_question};
+        let try_question = || {
+            let session = match &outcome {
+                CreatePromptOutcome::DeliveryBrowserOutcomeUnknown { session, .. }
+                | CreatePromptOutcome::DeliveryUnknownOrBlocked { session } => session,
+                _ => return None,
+            };
+            let (address, generation) = authority
+                .resolve_session(identity, &effective_grants, session, instance)
+                .ok()?;
+            let candidate = reader.chatgpt_binding(&address, &delivery_key, None)?;
+            if !crate::application::human_request::binding_needs_owner(&candidate) {
+                return None;
+            }
+            let scope = Scope {
+                principal: principal.id.0.clone(),
+                generation,
+                instance: instance.instance_id.clone(),
+                session_ref: session.0.clone(),
+                native_session_id: address.native_session_id,
+            };
+            let store = Store::open(&authority.db.with_extension("human-requests.sqlite")).ok()?;
+            let question = binding_question(&candidate, &delivery_key)?;
+            let record = store
+                .create(
+                    &scope,
+                    &format!("binding:{}", question.incident_ref.as_deref()?),
+                    &question,
+                )
+                .ok()?;
+            Some(CreatePromptOutcome::BindingQuestion {
+                session: session.clone(),
+                question: serde_json::json!({"request_id":record.request_id,"question":record.question.question,"status":record.status}),
+            })
+        };
+        try_question().unwrap_or(outcome)
+    };
     match previous {
-        Ok(Some(outcome)) => return Ok(outcome),
+        Ok(Some(outcome)) => return Ok(ask(outcome)),
         Err(_) => return Ok(CreatePromptOutcome::DeliveryUnknownOrBlocked { session }),
         Ok(None) => (),
     }
@@ -462,17 +532,19 @@ where
         },
     )
     .await;
-    Ok(match result {
-        Ok(DurableDispatch::Admitted(receipt)) => {
-            CreatePromptOutcome::Admitted { session, receipt }
+    Ok(ask(match result {
+        Ok(DurableDispatch::Admitted(receipt)) => CreatePromptOutcome::Admitted {
+            session,
+            receipt,
+            recovered: false,
+        },
+        Ok(DurableDispatch::DefinitelyNotSent(reason)) => {
+            CreatePromptOutcome::DeliveryDefinitelyNotSent { session, reason }
         }
-        Ok(DurableDispatch::DefinitelyNotSent) => {
-            CreatePromptOutcome::DeliveryDefinitelyNotSent { session }
-        }
-        Err(crate::application::target::TargetError::AttachmentsUnsupported) => {
+        Err(crate::application::target::TargetError::AttachmentsUnsupported(reason)) => {
             CreatePromptOutcome::DeliveryNotSent {
                 session,
-                diagnostic: Diagnostic::attachments_unsupported(),
+                diagnostic: Diagnostic::attachments_unsupported(reason),
             }
         }
         Err(crate::application::target::TargetError::InvalidAttachments(reason)) => {
@@ -493,5 +565,5 @@ where
         Ok(DurableDispatch::Unknown | DurableDispatch::NotClaimed) | Err(_) => {
             CreatePromptOutcome::DeliveryUnknownOrBlocked { session }
         }
-    })
+    }))
 }

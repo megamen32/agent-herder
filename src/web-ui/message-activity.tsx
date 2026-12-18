@@ -29,7 +29,7 @@ function toolLabel(part: SessionMessagePart): { label: string; commands: boolean
   if (short === "write_stdin") return { label: "Проверено выполнение команды", commands: false };
   const mcp = name.match(/^(?:mcp__)?(.+?)__(?:.+)$/) || name.match(/^([^/]+)\/(.+)$/);
   if (mcp) {
-    const aliases: Record<string, string> = { agent_herder: "Agent Herder", context_mode: "Context Mode", UserIO: "UserIO", userio: "UserIO", gptadmin: "GPTAdmin", noticeplace: "Notice Place", AskSecret: "AskSecret", xerj: "XERJ", grepmesh: "GrepMesh" };
+    const aliases: Record<string, string> = { agent_herder: "BezHarness", context_mode: "Context Mode", UserIO: "UserIO", userio: "UserIO", gptadmin: "BezHands", noticeplace: "Notice Place", AskSecret: "AskSecret", xerj: "XERJ", grepmesh: "GrepMesh" };
     const integration = aliases[mcp[1]!.replace(/-/g, "_")] || mcp[1]!.replace(/^(?:codex_apps__)/, "").replace(/[_-]+/g, " ");
     return { label: `Использовано ${integration}`, commands: false };
   }

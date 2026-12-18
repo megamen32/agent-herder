@@ -17,6 +17,32 @@ pub(super) struct ObservedTurn {
     pub failure: Option<String>,
 }
 
+pub(super) struct CallbackObservation {
+    pub turns: Vec<ObservedTurn>,
+    pub index_enrichment: super::owner_reads::IndexEnrichment,
+}
+
+fn observed_native_turn(
+    turn: herder::application::scoped_stop::NativeTurn,
+) -> Option<ObservedTurn> {
+    use herder::application::scoped_stop::wait_automation::NativeTurnStatus;
+    let status = match turn.status {
+        NativeTurnStatus::Completed => "completed",
+        NativeTurnStatus::Failed => "failed",
+        NativeTurnStatus::Interrupted | NativeTurnStatus::Cancelled => "stopped",
+        NativeTurnStatus::Running => return None,
+    };
+    Some(ObservedTurn {
+        enrolled_turn: turn.turn_id.clone(),
+        turn_id: turn.turn_id,
+        status: status.into(),
+        title: None,
+        last_assistant: turn.last_assistant.map(|text| excerpt(&text, 600)),
+        cause: None,
+        failure: turn.failure,
+    })
+}
+
 impl BoundOwner {
     /// Whether the process that owns the child's turn still runs it. Another
     /// app-server process reads a running turn from its rollout as interrupted,
@@ -43,37 +69,38 @@ impl BoundOwner {
         &self,
         target: &SessionAddress,
         session: &SessionRef,
-    ) -> Result<Vec<ObservedTurn>, &'static str> {
+        enrolled_turn: Option<&str>,
+    ) -> Result<CallbackObservation, &'static str> {
         let Some(control) = &self.callback_control else {
-            use herder::application::scoped_stop::wait_automation::NativeTurnStatus;
-            let Some(turn) = self.source.callback_turn(&self.identity, session)? else {
-                return Ok(Vec::new());
+            let Some(turn) = self
+                .source
+                .callback_turn(&self.identity, session, enrolled_turn)?
+            else {
+                return Ok(CallbackObservation {
+                    turns: Vec::new(),
+                    index_enrichment: super::owner_reads::IndexEnrichment::Unavailable,
+                });
             };
-            let status = match turn.status {
-                NativeTurnStatus::Completed => "completed",
-                NativeTurnStatus::Failed => "failed",
-                NativeTurnStatus::Interrupted | NativeTurnStatus::Cancelled => "stopped",
-                NativeTurnStatus::Running => return Ok(Vec::new()),
-            };
-            return Ok(vec![ObservedTurn {
-                enrolled_turn: turn.turn_id.clone(),
-                turn_id: turn.turn_id,
-                status: status.into(),
-                title: None,
-                last_assistant: None,
-                cause: None,
-                failure: None,
-            }]);
+            return Ok(CallbackObservation {
+                turns: observed_native_turn(turn).into_iter().collect(),
+                index_enrichment: super::owner_reads::IndexEnrichment::Unavailable,
+            });
         };
         if target.instance != self.instance {
             return Err("child_instance_mismatch");
         }
+        let index_revision = super::owner_reads::observation_revision(
+            &self.identity, &self.policy, session,
+        ).ok();
         let thread = control
             .reader
             .try_lock()
             .map_err(|_| "observation_busy")?
             .read_thread_with_turns(&target.native_session_id)
             .map_err(|_| "terminal_events_unavailable")?;
+        let index_enrichment = super::owner_reads::observe_codex_turns(
+            &self.identity, &self.policy, session, &thread, index_revision.as_ref(),
+        );
         let retries = (|| -> Option<HashSet<String>> {
             let db = super::owner_reads::read_store(&self.policy).ok()?;
             let mut query = db
@@ -94,7 +121,10 @@ impl BoundOwner {
                 .ok()
         })()
         .unwrap_or_default();
-        Ok(terminal_turns(&thread, &retries))
+        Ok(CallbackObservation {
+            turns: terminal_turns(&thread, &retries),
+            index_enrichment,
+        })
     }
 }
 
@@ -198,6 +228,21 @@ pub(super) fn terminal_turns(thread: &Value, retries: &HashSet<String>) -> Vec<O
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn native_opencode_answer_reaches_the_observed_turn() {
+        use herder::application::scoped_stop::{NativeTurn, NativeTurnStatus};
+        let answer = "x".repeat(700);
+        let observed = observed_native_turn(NativeTurn {
+            turn_id: "user-message".into(),
+            status: NativeTurnStatus::Completed,
+            last_assistant: Some(answer),
+            failure: None,
+        })
+        .unwrap();
+        assert!(observed.last_assistant.as_ref().unwrap().chars().count() <= 600);
+        assert!(observed.last_assistant.as_ref().unwrap().ends_with('…'));
+    }
 
     #[test]
     fn cloud_retry_chain_keeps_one_notice_and_the_enrolled_success() {

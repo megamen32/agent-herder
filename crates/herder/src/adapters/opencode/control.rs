@@ -28,6 +28,9 @@ const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 #[path = "recovery.rs"]
 mod recovery;
+#[cfg(test)]
+pub(crate) use recovery::recovery_id;
+pub(crate) use recovery::recovery_input;
 
 #[derive(Debug, Deserialize)]
 struct PromptResponse {
@@ -218,11 +221,11 @@ impl NativeSessionControl for OpenCodeSessionControl {
             ));
         }
 
-        Ok(Admission { receipt })
+        Ok(Admission::from(receipt))
     }
 }
 
-fn valid_session_id(value: &str) -> bool {
+pub(super) fn valid_session_id(value: &str) -> bool {
     value.starts_with("ses")
         && value.len() <= 4096
         && value
@@ -230,7 +233,7 @@ fn valid_session_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
-fn valid_message_id(value: &str) -> bool {
+pub(super) fn valid_message_id(value: &str) -> bool {
     value.strip_prefix("msg_").is_some_and(|suffix| {
         !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
     })

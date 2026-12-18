@@ -974,7 +974,7 @@ export function ProjectModelPolicyEditor({
       <p><strong>«Запрещённые модели»</strong> — что проект не может запускать никогда. Запрет сильнее разрешения.</p>
       <p><strong>Откуда берётся модель.</strong> Сначала модель маршрута проекта, иначе общая модель среды для этой среды.</p>
       <p><strong>Доступность модели — свойство среды.</strong> Панель показывает, подтверждает ли среда этот id, и больше ничего о нём не выдумывает.</p>
-      <p><strong>Одно и то же бывает двумя написаниями.</strong> Модель может называться маршрутом и полным id каталога — это одна и та же модель. Пишите маршрут: его понимают политика и Herder.</p>
+      <p><strong>Одно и то же бывает двумя написаниями.</strong> Модель может называться маршрутом и полным id каталога — это одна и та же модель. Пишите маршрут: его понимают политика и BezHarness.</p>
       <p><strong>Как убрать блок.</strong> В карточке блока написано, что заблокировано и почему. Нажмите «Поставить рабочую модель» — панель запишет id, который среда подтверждает.</p>
     </div>
     <ProjectModelList project={project} route={route} field="allowedModels" title="Разрешённые модели"
@@ -1222,7 +1222,7 @@ export function ProjectRoutesEditor({
       <fieldset className="projects-fieldset" disabled={disabled}>
         <legend>Модель маршрута</legend>
         <p className="projects-concept-caption">{MODEL_CONCEPT_CAPTIONS.route}</p>
-        <p className="projects-help">Укажите модель, которую Herder отдаст этой среде для этого проекта. Например, <code>omniroute/minimax-combo-m3.1</code> для OpenCode. Пустое поле берёт общую модель среды.</p>
+        <p className="projects-help">Укажите модель, которую BezHarness отдаст этой среде для этого проекта. Например, <code>omniroute/minimax-combo-m3.1</code> для OpenCode. Пустое поле берёт общую модель среды.</p>
         {route.harnesses.map((harness) => <div className="projects-field" key={`${project}-${harness}`}>
           <label htmlFor={routeInputId(project, harness)}>Модель · {labelFor(harness, runtimes)}</label>
           <input id={routeInputId(project, harness)} type="text" maxLength={256} list={routeInputId(project, harness)}
@@ -1344,7 +1344,7 @@ export function BlockedModelNotice({
 /**
  * The first-class Projects screen.
  *
- * It edits only the project routes of the Herder launch policy. The model of
+ * It edits only the project routes of the BezHarness launch policy. The model of
  * the incident model and the global allowlist stay in the launch settings,
  * so this page never changes either of them.
  *
@@ -1490,12 +1490,11 @@ export function ProjectsSettings({ onOpenLaunchSettings }: { onOpenLaunchSetting
     </div>;
   };
 
-  return <section className="projects-page" aria-label="Проекты">
+  return <section className="projects-page" aria-labelledby="project-routes-title">
     <header className="projects-heading">
       <div>
-        <span className="eyebrow">AGENT HERDER · ПРОЕКТЫ</span>
-        <h1>Проекты</h1>
-        <p>Здесь задаётся маршрут каждого проекта: в какой среде Herder запустит работу, какая модель у этой среды и по каким идентификаторам приходят карточки. Страница меняет только маршруты проектов в политике запуска Herder.</p>
+        <h2 id="project-routes-title">Маршруты запуска</h2>
+        <p>Здесь задаётся маршрут каждого проекта: в какой среде BezHarness запустит работу, какая модель у этой среды и по каким идентификаторам приходят карточки. Страница меняет только маршруты проектов в политике запуска BezHarness.</p>
       </div>
       {onOpenLaunchSettings && <button type="button" className="quiet-button projects-heading-action" aria-label="Открыть общие настройки запуска" onClick={onOpenLaunchSettings}>Общие настройки запуска</button>}
     </header>
@@ -1506,7 +1505,7 @@ export function ProjectsSettings({ onOpenLaunchSettings }: { onOpenLaunchSetting
         <p><strong>Списки моделей — это фильтр проекта.</strong> «Разрешённые модели» — что проект может запускать, «Запрещённые модели» — что не может никогда. Запрет всегда сильнее разрешения.</p>
         <p><strong>Что мешает запуску.</strong> Модель может не подтверждаться средой, может быть запрещена списками проекта, а у закрытых проектов (TelegramAuto, video_watching) маршрут дополнительно проверяет сервер: он смотрит провайдера за маршрутом и отвечает, разрешён маршрут или нет. Пока сервер не ответил, панель не обещает, что запуск пройдёт.</p>
         <p><strong>Что именно проверяет панель.</strong> Три проверяемых факта: подтверждает ли среда этот id, закрыт ли провайдер правилом владельца и разрешена ли модель списками проекта. Ничего догадываться или обещать панель не станет.</p>
-        <p><strong>Порядок сред.</strong> Herder идёт по списку сверху вниз и переключается на следующую среду только после отказа, когда запуск точно не состоялся. Проекты без маршрута работают как раньше.</p>
+        <p><strong>Порядок сред.</strong> BezHarness идёт по списку сверху вниз и переключается на следующую среду только после отказа, когда запуск точно не состоялся. Проекты без маршрута работают как раньше.</p>
       </div>
     </details>
 
@@ -1519,7 +1518,7 @@ export function ProjectsSettings({ onOpenLaunchSettings }: { onOpenLaunchSetting
       <div>
         <span className="eyebrow">МОДЕЛЬ ДЛЯ АНАЛИЗА ИНЦИДЕНТОВ</span>
         <p className="projects-globals-value">{incidentModelRoute(policy) || "Не задана"}</p>
-        <small className="projects-help">Модель инцидентов задаётся в политике Herder и меняется в общих настройках запуска.</small>
+        <small className="projects-help">Модель инцидентов задаётся в политике BezHarness и меняется в общих настройках запуска.</small>
       </div>
       <div>
         <span className="eyebrow">ОБЩИЕ МОДЕЛИ СРЕДЫ</span>

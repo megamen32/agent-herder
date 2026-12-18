@@ -172,9 +172,9 @@ def prepare(selector):
         profile = private_json(path)
         owner = profile['owner']
         kind = owner['kind']
-        canonical = manifest['adapters'][kind]
         ahap_script = owner.get('ahap_script')
-        native_browser = kind in ('chatgpt', 'zai') and ahap_script is None
+        native_browser = kind in ('chatgpt', 'deepseek', 'zai') and ahap_script is None
+        canonical = manifest['adapters'].get(kind)
         if owner['executable'] != manifest['core' if native_browser else 'node']:
             raise ValueError('profile does not select the installed executable')
         identity = (owner.get('node'), owner.get('instance'), kind)
@@ -182,7 +182,7 @@ def prepare(selector):
             # The pinned core validates the transport and account binding.
             adapter_env = owner.get('ahap_env')
             if (not isinstance(adapter_env, dict)
-                    or adapter_env.get('AHAP_BROWSER_TRANSPORT') not in ('direct-cdp', 'herder-extension')
+                    or adapter_env.get('AHAP_BROWSER_TRANSPORT') not in ('direct-cdp', 'herder-extension', 'bezbrowser')
                     or owner.get('ahap_base_url') is not None):
                 raise ValueError('native browser profile requires a supported browser transport')
         elif ahap_script is None:
@@ -190,7 +190,7 @@ def prepare(selector):
             # owner composition validates the endpoint and owns the transport.
             if kind != 'opencode' or not isinstance(owner.get('ahap_base_url'), str):
                 raise ValueError('native profile has no supported endpoint binding')
-        elif ahap_script != canonical and pinned.get(identity) != ahap_script:
+        elif canonical is None or (ahap_script != canonical and pinned.get(identity) != ahap_script):
             raise ValueError('profile does not select the installed artifact')
         fresh_remote_codex = owner.get('fresh_remote_codex_authority', False)
         if type(fresh_remote_codex) is not bool or (fresh_remote_codex and

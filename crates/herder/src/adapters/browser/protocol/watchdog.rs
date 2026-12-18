@@ -1,0 +1,196 @@
+use super::{Config, RpcError, Value, json, session_id};
+
+fn watchdog_id(id: &str) -> Option<&str> {
+    let id = id.strip_prefix("chatgpt::").unwrap_or(id);
+    (!id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')).then_some(id)
+}
+
+pub(super) async fn observe(
+    config: &Config,
+    params: &Value,
+    sessions: Option<&mut super::Sessions>,
+) -> Result<Value, RpcError> {
+    if config.provider != super::Provider::ChatGpt {
+        return Err(RpcError::Unsupported);
+    }
+    let route = super::Sessions::cached_route(config, session_id(params)?)?;
+    let id = watchdog_id(&route).ok_or(RpcError::Invalid)?;
+    let mcp = config.bezbrowser.clone().ok_or(RpcError::Unsupported)?;
+    let browser = config.browser_id.as_deref().ok_or(RpcError::Unavailable)?;
+    let display = params["statusOnly"] == true;
+    let session = session_id(params)?;
+    // A finished conversation is sampled through a short lease, never through the cached writer.
+    if let Some(sessions) = sessions {
+        sessions.release_finished_writer(config).await;
+        if !display && let Some(reader) = sessions.watchdog_reader(config, id)? {
+            return Ok(sample(reader, id, session).await);
+        }
+    }
+    let reader = crate::adapters::chatgpt::passive::observe_cached(
+        mcp,
+        config.identity.clone(),
+        browser,
+        id,
+        &config.scope,
+    )
+    .await;
+    let reader = match reader {
+        Ok(reader) => reader,
+        Err(_) if !display => {
+            return Ok(json!({"id":session,"status":"unknown","cacheMiss":"read_failed"}));
+        }
+        Err(_) => return Err(RpcError::Unavailable),
+    };
+    let Some(mut reader) = reader else {
+        return Ok(json!({"id":session,"status":"unknown","cacheMiss":"no_mounted_tab"}));
+    };
+    if !display {
+        let result = sample(reader.reader_mut(), id, session).await;
+        reader.close().await;
+        return Ok(result);
+    }
+    // Text and activity are separate page reads: a settled status is trusted
+    // only when it held on both sides of the text read.
+    let before = reader.read_cached_activity().await;
+    let snapshot = reader.cached_preview().await;
+    let after = reader.read_cached_activity().await;
+    reader.close().await;
+    let assistant = snapshot.map_err(|_| RpcError::Unavailable)?;
+    let activity = match (before, after) {
+        (Ok(before), Ok(after)) if before == after => Ok(before),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+        _ => Ok(crate::adapters::browser::BrowserActivity::Unknown),
+    };
+    let status = match activity.map_err(|_| RpcError::Unavailable)? {
+        crate::adapters::browser::BrowserActivity::Busy => "running",
+        crate::adapters::browser::BrowserActivity::Idle => "idle",
+        crate::adapters::browser::BrowserActivity::Unknown => "unknown",
+    };
+    Ok(json!({"id":session,"status":status,"input":null,"assistant":assistant}))
+}
+
+async fn sample(
+    reader: &mut crate::adapters::chatgpt::ChatGptReader,
+    id: &str,
+    session: &str,
+) -> Value {
+    let before = reader.session_activity(id).await;
+    let snapshot = reader.snapshot_mode(id, false, true).await;
+    let after = reader.session_activity(id).await;
+    response(
+        session,
+        before.ok(),
+        after.ok(),
+        snapshot.ok().and_then(|(_, turn)| turn),
+    )
+}
+
+use crate::adapters::browser::BrowserActivity;
+fn response(
+    session: &str,
+    before: Option<BrowserActivity>,
+    after: Option<BrowserActivity>,
+    snapshot: Option<(String, String)>,
+) -> Value {
+    let status = match (before, after) {
+        (Some(BrowserActivity::Busy), Some(BrowserActivity::Busy)) => "running",
+        (Some(BrowserActivity::Idle), Some(BrowserActivity::Idle)) => "idle",
+        _ => "unknown",
+    };
+    match snapshot {
+        Some((input, text)) => {
+            json!({"id":session,"status":status,"input":(!input.is_empty()).then_some(input),"assistant":text})
+        }
+        _ => json!({"id":session,"status":status,"cacheMiss":"snapshot"}),
+    }
+}
+
+#[test]
+fn status_requires_two_consistent_reads() {
+    use BrowserActivity::*;
+    let statuses = [Some(Busy), Some(Idle), Some(Unknown), None];
+    for (i, before) in statuses.into_iter().enumerate() {
+        for (j, after) in statuses.into_iter().enumerate() {
+            let result = response("chat", before, after, Some((String::new(), String::new())));
+            assert_eq!(
+                result["status"],
+                [
+                    ["running", "unknown", "unknown", "unknown"],
+                    ["unknown", "idle", "unknown", "unknown"],
+                    ["unknown"; 4],
+                    ["unknown"; 4]
+                ][i][j]
+            );
+            assert!(result["input"].is_null());
+        }
+    }
+}
+
+#[test]
+fn watchdog_accepts_only_exact_chatgpt_conversation_ids() {
+    assert_eq!(watchdog_id("chatgpt::abc-123"), Some("abc-123"));
+    assert_eq!(watchdog_id("abc-123"), Some("abc-123"));
+    for bad in ["zai::abc", "draft%3Aabc", "abc/def", "", "abc?x"] {
+        assert_eq!(watchdog_id(bad), None);
+    }
+}
+
+#[tokio::test]
+async fn display_keeps_cached_activity_without_relaxing_watchdog_evidence() {
+    use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
+    const ID: &str = "c0010000-0000-4000-8000-000000000001";
+    struct Offline(bool);
+    impl BrowserMcp for Offline {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            let href = format!("https://chatgpt.com/c/{ID}");
+            Ok(match tool {
+                "browser_tabs" if args["action"] == "list" => {
+                    if self.0 {
+                        json!({"tabs":[{"tabId":4,"url":href}]})
+                    } else {
+                        json!({"tabs":[]})
+                    }
+                }
+                "browser_tab_claim" => json!({"lease":{"leaseId":"fixture"}}),
+                "browser_tab_release" => Value::Null,
+                "browser_cdp" if args["method"] == "Runtime.evaluate" => {
+                    let expr = args["params"]["expression"].as_str().unwrap();
+                    let mut v = json!({"origin":"https://chatgpt.com","scope":"0".repeat(64),"href":href,"path":format!("/c/{ID}")});
+                    if expr.starts_with("/* herder.chatgpt.activity") {
+                        v["value"] = json!({"id":ID,"activity":"idle"});
+                    }
+                    if expr.starts_with("/* herder.chatgpt.read") {
+                        assert!(expr.contains("\"gateDenied\":true"));
+                        v["error"] = json!("cache_miss");
+                    }
+                    if expr.starts_with("/* herder.chatgpt.rendered") {
+                        v["value"] = json!({"snapshot":"{}"});
+                    }
+                    json!({"result":{"value":v}})
+                }
+                "browser_cdp" => Value::Null,
+                _ => panic!("unexpected operation: {tool}"),
+            })
+        }
+    }
+    let mut config = super::tests::config(super::Provider::ChatGpt);
+    config.browser_id = Some("fixture".into());
+    for (mounted, status) in [(false, "unknown"), (true, "idle")] {
+        config.bezbrowser = Some(std::sync::Arc::new(Offline(mounted)));
+        let value = observe(&config, &json!({"id":ID,"statusOnly":true}), None)
+            .await
+            .unwrap();
+        assert_eq!(value["status"], status);
+        assert!(value["assistant"].is_null());
+        let missed = observe(&config, &json!({"id":ID}), None).await.unwrap();
+        assert_eq!(
+            missed["cacheMiss"],
+            if mounted {
+                "snapshot"
+            } else {
+                "no_mounted_tab"
+            }
+        );
+        assert!(missed["assistant"].is_null());
+    }
+}

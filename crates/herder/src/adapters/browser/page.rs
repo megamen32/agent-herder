@@ -1,6 +1,6 @@
 use super::extension::ExtensionLink;
 use crate::adapters::cdp::{CdpConnection, CdpError, CdpTargetIdentity, CdpTargetInfo};
-use crate::application::browser_chat_parent::BrowserMcp;
+use crate::application::browser_chat_parent::{BrowserMcp, Lease};
 use serde_json::{Value, json};
 use std::{
     sync::Arc,
@@ -9,7 +9,8 @@ use std::{
 
 const TAB_PREFIX: &str = "extension-tab-";
 const BEZBROWSER_TAB_PREFIX: &str = "bezbrowser-tab-";
-const BEZBROWSER_OWNER: &str = "herder-chatgpt";
+pub(crate) const BEZBROWSER_OWNER: &str = "herder-chatgpt";
+const CHATGPT_INPUT: &str = include_str!("../chatgpt/input.js");
 const LEASE_TTL: Duration = Duration::from_secs(5 * 60);
 const LEASE_RENEWAL_WINDOW: Duration = Duration::from_secs(60);
 
@@ -27,14 +28,13 @@ pub(crate) enum PageConnection {
         session_id: String,
         tab: u64,
         lease: BezbrowserLease,
-        created: bool,
+        created: bool, reusable: bool,
         identity: CdpTargetIdentity,
     },
 }
 
 pub(crate) struct BezbrowserLease {
-    id: String,
-    expires_at: Instant,
+    id: String, owner: String, expires_at: Instant,
 }
 
 impl From<CdpConnection> for PageConnection {
@@ -80,21 +80,21 @@ impl PageConnection {
         })
     }
 
-    pub(super) async fn claim_bezbrowser(
+    pub(crate) async fn claim_bezbrowser(
         mcp: Arc<dyn BrowserMcp + Send + Sync>,
         browser_id: String,
         mut identity: CdpTargetIdentity,
         target: Option<&str>,
         origin: &str,
+        owner: Option<&str>, expected: Option<Value>,
     ) -> Result<Self, CdpError> {
-        let (tab, lease_value, session_id, created) = match target {
+        let owner = owner.unwrap_or(BEZBROWSER_OWNER).to_owned(); let (tab, lease_value, session_id, created) = match target {
             Some(target) => {
                 let tab = parse_bezbrowser_tab(target).ok_or(CdpError::InvalidIdentity)?;
-                let result = call_mcp(
+                let mut args = json!({"browserId": browser_id, "tabId": tab, "owner": owner, "ttlMs": LEASE_TTL.as_millis()}); if let Some(expected) = expected { args["expectedRoute"] = expected; } let result = call_mcp(
                     mcp.clone(),
                     "browser_tab_claim",
-                    json!({"browserId": browser_id, "tabId": tab,
-                           "owner": BEZBROWSER_OWNER, "ttlMs": LEASE_TTL.as_millis()}),
+                    args,
                 )
                 .await?;
                 let session_id = session_id(&result);
@@ -105,7 +105,7 @@ impl PageConnection {
                     mcp.clone(),
                     "browser_tabs",
                     json!({"action": "create", "browserId": browser_id, "url": format!("{origin}/"),
-                           "active": false, "owner": BEZBROWSER_OWNER, "ttlMs": LEASE_TTL.as_millis()}),
+                           "active": false, "owner": owner, "ttlMs": LEASE_TTL.as_millis()}),
                 )
                 .await?;
                 let tab = tab_id(&result).ok_or(CdpError::Protocol)?;
@@ -122,10 +122,10 @@ impl PageConnection {
             session_id,
             tab,
             lease: BezbrowserLease {
-                id: lease_id,
+                id: lease_id, owner,
                 expires_at: Instant::now() + LEASE_TTL,
             },
-            created,
+            created, reusable: false,
             identity,
         };
         let ready = if created {
@@ -179,6 +179,31 @@ impl PageConnection {
             Self::Bezbrowser { created, .. } => *created,
         }
     }
+    pub(super) fn mark_reusable(&mut self) { if let Self::Bezbrowser { reusable, .. } = self { *reusable = true; } } pub(super) fn reusable(&self) -> bool { matches!(self, Self::Bezbrowser { reusable: true, .. }) }
+    /// Only expose an existing lease for a tab this connection created. This
+    /// read never claims a borrowed tab or renews a lease for an optional hint.
+    pub(crate) fn owned_hint_lease(&self, now: Instant) -> Option<Lease> {
+        let Self::Bezbrowser {
+            browser_id,
+            tab,
+            lease,
+            created,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let remaining = lease.expires_at.saturating_duration_since(now).as_millis();
+        crate::adapters::chatgpt::answer_ready::owned_hint_allowed(
+            *created,
+            u64::try_from(remaining).unwrap_or(u64::MAX),
+        )
+        .then(|| Lease {
+            browser_id: browser_id.clone(),
+            tab_id: *tab,
+            lease_id: lease.id.clone(),
+        })
+    }
 
     pub(crate) fn is_extension(&self) -> bool {
         matches!(self, Self::Extension { .. })
@@ -209,7 +234,12 @@ impl PageConnection {
                 if cdp_input {
                     let text = params["text"].as_str().ok_or(CdpError::Protocol)?;
                     let ticket = params["ticket"].as_str().ok_or(CdpError::Protocol)?;
-                    self.insert_text(ticket, text).await?;
+                    let guard = if params["cdpUploadGuard"] == true {
+                        json!({"id":params["id"],"scope":params["scope"]})
+                    } else {
+                        Value::Null
+                    };
+                    self.insert_text(ticket, text, guard).await?;
                 }
                 let result = self.evaluate(&direct_expression()).await?;
                 Ok(result)
@@ -233,21 +263,27 @@ impl PageConnection {
         .map(|_| ())
     }
 
-    async fn insert_text(&mut self, ticket: &str, text: &str) -> Result<(), CdpError> {
+    async fn insert_text(
+        &mut self,
+        ticket: &str,
+        text: &str,
+        guard: Value,
+    ) -> Result<(), CdpError> {
         let ticket = serde_json::to_string(ticket).map_err(|_| CdpError::Protocol)?;
-        let focused = self.command(
-            "Runtime.evaluate",
-            json!({
-                    "expression": format!(
-                    "(()=>{{const e=document.querySelector('[contenteditable=\\\"true\\\"][aria-label=\\\"Ask ChatGPT\\\"],[contenteditable=\\\"true\\\"][role=\\\"textbox\\\"],[contenteditable=\\\"true\\\"][data-composer-markdown],#prompt-textarea[contenteditable=\\\"true\\\"],textarea#prompt-textarea');if(!e)return false;e.focus();globalThis.__herderCdpInsertTextTicket={ticket};return document.activeElement===e}})()",
-                    ticket = ticket,
-                ),
-                "awaitPromise": true,
-                "returnByValue": true,
-                "userGesture": false,
-            }),
-        )
-        .await?;
+        let focused = self
+            .command(
+                "Runtime.evaluate",
+                json!({
+                        "expression": format!("({CHATGPT_INPUT})({ticket},{guard})"),
+                    "awaitPromise": true,
+                    "returnByValue": true,
+                    "userGesture": false,
+                }),
+            )
+            .await?;
+        if focused == "unknown" {
+            return Err(CdpError::OutcomeUnknown { request_id: 0 });
+        }
         if focused.as_bool() != Some(true) {
             return Err(CdpError::Protocol);
         }
@@ -259,7 +295,7 @@ impl PageConnection {
             .map(|_| ())
     }
 
-    pub(super) async fn location(&mut self) -> Result<Value, CdpError> {
+    pub(crate) async fn location(&mut self) -> Result<Value, CdpError> {
         match self {
             Self::Direct(connection) => {
                 connection
@@ -383,6 +419,48 @@ impl PageConnection {
         }
     }
 
+    pub(crate) async fn upload_files(
+        &mut self,
+        selector: &str,
+        files: &[crate::adapters::browser::BrowserAttachment],
+    ) -> Result<(), CdpError> {
+        let Self::Bezbrowser {
+            mcp,
+            browser_id,
+            session_id,
+            tab,
+            lease,
+            ..
+        } = self
+        else {
+            return Err(CdpError::Protocol);
+        };
+        renew_lease(mcp, browser_id, session_id, *tab, lease).await?;
+        let files = files
+            .iter()
+            .map(|file| {
+                json!({
+                    "name": file.name,
+                    "mimeType": file.mime_type,
+                    "data": file.data_base64,
+                })
+            })
+            .collect::<Vec<_>>();
+        call_mcp(
+            mcp.clone(),
+            "browser_files_upload",
+            json!({
+                "browserId": browser_id,
+                "tabId": tab,
+                "leaseId": lease.id,
+                "selector": selector,
+                "files": files,
+            }),
+        )
+        .await
+        .map(|_| ())
+    }
+
     pub(crate) async fn close(self) {
         match self {
             Self::Direct(connection) => connection.close().await,
@@ -446,15 +524,13 @@ impl PageConnection {
         }
     }
 
+    pub(super) async fn close_idle(&mut self, expected: u64) -> Result<(), CdpError> {
+        let Self::Bezbrowser { mcp, browser_id, tab, lease, .. } = self else { return Err(CdpError::Protocol) };
+        if *tab != expected { return Err(CdpError::Protocol); }
+        call_mcp_blocking(mcp.clone(), "browser_tabs", json!({"action":"close", "browserId":browser_id,"tabId":tab,"leaseId":lease.id})).await.map(|_| ())
+    }
     async fn command(&mut self, method: &str, params: Value) -> Result<Value, CdpError> {
-        let Self::Bezbrowser {
-            mcp,
-            browser_id,
-            session_id: lease_session_id,
-            tab,
-            lease,
-            ..
-        } = self
+        let Self::Bezbrowser { mcp, browser_id, session_id: lease_session_id, tab, lease, .. } = self
         else {
             return Err(CdpError::Protocol);
         };
@@ -471,7 +547,7 @@ impl PageConnection {
     }
 }
 
-async fn call_mcp(
+pub(super) async fn call_mcp(
     mcp: Arc<dyn BrowserMcp + Send + Sync>,
     tool: &'static str,
     args: Value,
@@ -490,15 +566,7 @@ async fn call_mcp_blocking(
     call_mcp(mcp, tool, args).await
 }
 
-fn map_mcp_error(error: crate::application::completion::ParentSinkError) -> CdpError {
-    match error.code {
-        "browser_chat_transport_unknown" | "browser_chat_timeout" => {
-            CdpError::OutcomeUnknown { request_id: 0 }
-        }
-        "browser_chat_unreachable" => CdpError::Connect,
-        _ => CdpError::Protocol,
-    }
-}
+use super::refusal::map_mcp_error;
 
 async fn renew_lease(
     mcp: &Arc<dyn BrowserMcp + Send + Sync>,
@@ -514,7 +582,7 @@ async fn renew_lease(
         "browserId": browser_id,
         "tabId": tab,
         "leaseId": lease.id,
-        "owner": BEZBROWSER_OWNER,
+        "owner": lease.owner,
         "ttlMs": LEASE_TTL.as_millis(),
     });
     if !session_id.is_empty() {
@@ -528,7 +596,7 @@ async fn renew_lease(
     Ok(())
 }
 
-fn cdp_value(value: Value) -> Result<Value, CdpError> {
+pub(crate) fn cdp_value(value: Value) -> Result<Value, CdpError> {
     if value.get("exceptionDetails").is_some() {
         return Err(CdpError::Protocol);
     }
@@ -581,6 +649,7 @@ fn session_id(value: &Value) -> String {
 mod tests {
     use super::*;
     use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use futures_util::{SinkExt, StreamExt};
     use std::sync::{
         Arc, Mutex,
@@ -598,6 +667,8 @@ mod tests {
         drop_cdp: AtomicBool,
         fail_claim: bool,
         false_click: bool,
+        drop_upload: bool,
+        guard_unknown: bool,
     }
 
     impl BrowserMcp for FakeMcp {
@@ -607,6 +678,9 @@ mod tests {
                 return Err(ParentSinkError::unknown("browser_chat_tool_error"));
             }
             if tool == "browser_cdp" && self.drop_cdp.load(Ordering::Relaxed) {
+                return Err(ParentSinkError::unknown("browser_chat_transport_unknown"));
+            }
+            if tool == "browser_files_upload" && self.drop_upload {
                 return Err(ParentSinkError::unknown("browser_chat_transport_unknown"));
             }
             match tool {
@@ -632,7 +706,9 @@ mod tests {
                                 expression.contains("__herderCdpInsertTextTicket")
                             }) =>
                 {
-                    Ok(json!({"result": {"value": true}}))
+                    Ok(
+                        json!({"result": {"value": if self.guard_unknown { json!("unknown") } else { json!(true) }}}),
+                    )
                 }
                 "browser_cdp"
                     if args["method"] == "Runtime.evaluate"
@@ -643,6 +719,7 @@ mod tests {
                 "browser_cdp" => Ok(json!({"result": {"value": {
                     "origin": "https://chatgpt.com", "path": "/", "href": "https://chatgpt.com/"
                 }}})),
+                "browser_files_upload" => Ok(json!({"uploaded": 1})),
                 "browser_tab_release" | "browser_tabs" => Ok(Value::Null),
                 _ => Err(ParentSinkError::unknown("browser_chat_tool_error")),
             }
@@ -666,7 +743,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com",
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -700,6 +777,126 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bezbrowser_uploads_inline_files_to_the_selected_remote_input() {
+        let fake = Arc::new(FakeMcp::default());
+        let bytes: Vec<u8> = (0..10 * 1024).map(|i| (i % 256) as u8).collect();
+        let mut page = PageConnection::claim_bezbrowser(
+            fake.clone(),
+            "browser".into(),
+            identity(),
+            None,
+            "https://chatgpt.com", None, None,
+        )
+        .await
+        .unwrap();
+        page.upload_files(
+            "[data-herder-upload=\"ticket\"]",
+            &[crate::domain::attachment::InlineAttachment {
+                name: "proof-10k.txt".into(),
+                mime_type: "text/plain".into(),
+                data_base64: STANDARD.encode(&bytes),
+            }],
+        )
+        .await
+        .unwrap();
+        let calls = fake.calls.lock().unwrap();
+        let (_, args) = calls
+            .iter()
+            .find(|(tool, _)| tool == "browser_files_upload")
+            .unwrap();
+        assert_eq!(args["selector"], "[data-herder-upload=\"ticket\"]");
+        assert_eq!(args["browserId"], "browser");
+        assert_eq!(args["tabId"], 41);
+        assert_eq!(args["leaseId"], "lease-1");
+        assert_eq!(args["files"][0]["name"], "proof-10k.txt");
+        assert_eq!(args["files"][0]["mimeType"], "text/plain");
+        assert_eq!(
+            STANDARD
+                .decode(args["files"][0]["data"].as_str().unwrap())
+                .unwrap(),
+            bytes
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(tool, _)| tool == "browser_files_upload")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn bezbrowser_upload_outcome_unknown_is_not_repeated() {
+        let fake = Arc::new(FakeMcp {
+            drop_upload: true,
+            ..Default::default()
+        });
+        let mut page = PageConnection::claim_bezbrowser(
+            fake.clone(),
+            "browser".into(),
+            identity(),
+            None,
+            "https://chatgpt.com", None, None,
+        )
+        .await
+        .unwrap();
+        let result = page
+            .upload_files(
+                "[data-herder-upload=\"ticket\"]",
+                &[crate::domain::attachment::InlineAttachment {
+                    name: "proof.txt".into(),
+                    mime_type: "text/plain".into(),
+                    data_base64: STANDARD.encode(b"proof"),
+                }],
+            )
+            .await;
+        assert!(matches!(result, Err(CdpError::OutcomeUnknown { .. })));
+        assert_eq!(
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(tool, _)| tool == "browser_files_upload")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn bezbrowser_upload_guard_blocks_text_when_submit_is_unknown() {
+        let fake = Arc::new(FakeMcp {
+            guard_unknown: true,
+            ..Default::default()
+        });
+        let mut page = PageConnection::claim_bezbrowser(
+            fake.clone(),
+            "browser".into(),
+            identity(),
+            None,
+            "https://chatgpt.com", None, None,
+        )
+        .await
+        .unwrap();
+        let result = page
+            .site(
+                "fill",
+                json!({"cdpInput":true,"cdpUploadGuard":true,
+            "id":null,"scope":"scope","ticket":"ticket","text":"must not be inserted"}),
+                || "fill".into(),
+            )
+            .await;
+        assert!(matches!(result, Err(CdpError::OutcomeUnknown { .. })));
+        assert!(
+            !fake
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(tool, args)| tool == "browser_cdp" && args["method"] == "Input.insertText")
+        );
+    }
+
+    #[tokio::test]
     async fn bezbrowser_fill_uses_focused_cdp_input_without_lease_session() {
         let fake = Arc::new(FakeMcp::default());
         let mut page = PageConnection::claim_bezbrowser(
@@ -707,7 +904,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com",
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -743,7 +940,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com",
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -774,7 +971,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com",
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -963,7 +1160,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com",
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -993,7 +1190,7 @@ mod tests {
             "browser".into(),
             identity(),
             Some("bezbrowser-tab-41"),
-            "https://chatgpt.com",
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -1025,7 +1222,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com",
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();
@@ -1047,7 +1244,7 @@ mod tests {
             "browser".into(),
             identity(),
             None,
-            "https://chatgpt.com",
+            "https://chatgpt.com", None, None,
         )
         .await
         .unwrap();

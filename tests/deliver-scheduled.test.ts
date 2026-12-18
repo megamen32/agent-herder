@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { HarnessAdapter } from "../src/types/index.js";
-import type { ResumeAfterService, ResumeAfterWait } from "../src/resume-after.js";
+import type { WaitBackend, WaitRecord } from "../src/resume-after-canonical.js";
 import { DeliverSchema } from "../src/mcp-tools/definitions.js";
 import { scheduleDeliver } from "../src/mcp-tools/handlers.js";
 
@@ -12,7 +12,7 @@ function fakeAdapter(known: string[] = ["s1"]): HarnessAdapter {
   } as unknown as HarnessAdapter;
 }
 
-function stubService(state: ResumeAfterWait["state"] = "waiting") {
+function stubService(state: WaitRecord["state"] = "waiting") {
   const registered: Array<Record<string, unknown>> = [];
   const service = {
     register: async (input: Record<string, unknown>) => {
@@ -27,9 +27,9 @@ function stubService(state: ResumeAfterWait["state"] = "waiting") {
         createdAt: "2026-11-01T00:00:00.000Z",
         state,
         completed: {},
-      } as ResumeAfterWait;
+      } as WaitRecord;
     },
-  } as unknown as ResumeAfterService;
+  } as unknown as WaitBackend;
   return { service, registered };
 }
 

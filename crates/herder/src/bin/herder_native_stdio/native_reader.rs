@@ -383,7 +383,9 @@ for line in sys.stdin:
             reader.current_turn(&r.target).unwrap(),
             Some(NativeTurn {
                 turn_id: "t".into(),
-                status: NativeTurnStatus::Completed
+                status: NativeTurnStatus::Completed,
+                last_assistant: None,
+                failure: None,
             })
         );
         assert!(reader.observed_turn(&r.target, "other").unwrap().is_none());

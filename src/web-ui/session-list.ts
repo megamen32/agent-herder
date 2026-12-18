@@ -89,6 +89,8 @@ export type SessionListEntry = {
 
 export const sessionKey = (session: Pick<SessionListSession, "harness" | "id" | "hostId" | "remote">) => session.remote ? `mesh:${JSON.stringify([session.hostId,session.harness,session.id])}` : `${session.harness}:${session.id}`;
 
+export const sessionUrl = (session: Pick<SessionListSession, "harness" | "id">) => `/#/session/${encodeURIComponent(sessionKey(session))}`;
+
 export function sessionKeyFromHash(hash: string): string | undefined {
   try {
     const canonical = hash.match(/^#\/session\/([^?]+)(?:\?.*)?$/);

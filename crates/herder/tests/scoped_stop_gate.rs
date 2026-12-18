@@ -336,12 +336,10 @@ impl BoundedNativeHandoff for Control {
                 .recv()
                 .unwrap();
         }
-        Ok(Admission {
-            receipt: NativeReceipt {
-                target: p.target,
-                native_id: "turn-1".into(),
-            },
-        })
+        Ok(Admission::from(NativeReceipt {
+            target: p.target,
+            native_id: "turn-1".into(),
+        }))
     }
 }
 fn binding<'a>(a: &'a SessionAddress, id: &'a str, key: &'a str) -> ReceiptBinding<'a> {
@@ -704,9 +702,38 @@ async fn rust_owner_stop_selects_confirmed_receipt_and_deduplicates_interrupt() 
         catalog::Request::Stop(catalog::Stop::Stop {
             session_ref: "issued".into(),
             request_key: "stop-key".into(),
+            expected_delivery_key: None,
         })
     };
-    let first = app.call(&identity(), request()).await.unwrap();
+    // A workflow stop with an unknown exact delivery must not fall back
+    // to the most recent receipt in the same session.
+    let mismatched = app
+        .call(
+            &identity(),
+            catalog::Request::Stop(catalog::Stop::Stop {
+                session_ref: "issued".into(),
+                request_key: "workflow-stop".into(),
+                expected_delivery_key: Some("not-the-owned-delivery".into()),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        mismatched.structured_content.as_ref().unwrap()["native_interrupt"],
+        "required_or_reconcile"
+    );
+    assert_eq!(interrupt.calls.load(Ordering::SeqCst), 0);
+    let first = app
+        .call(
+            &identity(),
+            catalog::Request::Stop(catalog::Stop::Stop {
+                session_ref: "issued".into(),
+                request_key: "workflow-stop".into(),
+                expected_delivery_key: Some("k".into()),
+            }),
+        )
+        .await
+        .unwrap();
     assert_eq!(
         first.structured_content.as_ref().unwrap()["native_interrupt"],
         "acknowledged"
@@ -1860,22 +1887,26 @@ struct BlockedCreator {
     instance: InstanceRef,
     ready: mpsc::SyncSender<()>,
     proceed: std::sync::Mutex<mpsc::Receiver<()>>,
+    calls: Arc<AtomicUsize>,
 }
 impl BoundedFreshRootCreate for BlockedCreator {
     fn instance(&self) -> &InstanceRef {
         &self.instance
     }
     fn create_root_bounded(&self, _: &str, _: &str) -> Result<SessionAddress, SubmitError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.ready.send(()).unwrap();
         self.proceed.lock().unwrap().recv().unwrap();
         Ok(address())
     }
 }
 #[test]
-fn fresh_root_is_gated_from_before_native_create_through_atomic_scope_commit() {
+fn stop_during_native_create_prevents_scope_commit_and_never_redispatches() {
     let f = Fixture::new();
     let (ready_tx, ready_rx) = mpsc::sync_channel(0);
     let (go_tx, go_rx) = mpsc::sync_channel(0);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let create_calls = calls.clone();
     let db = f.db.clone();
     let gate = f.gate.clone();
     let creator = std::thread::spawn(move || {
@@ -1888,6 +1919,7 @@ fn fresh_root_is_gated_from_before_native_create_through_atomic_scope_commit() {
                     instance: address().instance,
                     ready: ready_tx,
                     proceed: std::sync::Mutex::new(go_rx),
+                    calls: create_calls,
                 },
                 &Issuer,
                 &Generation,
@@ -1904,25 +1936,103 @@ fn fresh_root_is_gated_from_before_native_create_through_atomic_scope_commit() {
     });
     ready_rx.recv().unwrap();
     let stop_authority = f.authority();
+    let (stop_tx, stop_rx) = mpsc::sync_channel(1);
     let stopper = std::thread::spawn(move || {
-        stop_authority.stop(&identity(), &grants(), "global", "stop", "now")
+        stop_tx
+            .send(stop_authority.stop(&identity(), &grants(), "global", "stop", "now"))
+            .unwrap();
     });
+    // Native creation holds its durable claim, not the global write gate.
+    // Establish STOP before releasing the native reply instead of racing two
+    // threads for the commit gate and accepting whichever happens to win.
+    assert_eq!(
+        stop_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap()
+            .unwrap(),
+        StopDisposition::HeldBeforeHandoff
+    );
+    stopper.join().unwrap();
     let db = Connection::open(&f.db).unwrap();
     let count:i64=db.query_row("SELECT (SELECT count(*) FROM session_bindings)+(SELECT count(*) FROM humanstop_sessions)+(SELECT count(*) FROM humanstop_scopes)",[],|r|r.get(0)).unwrap();
     assert_eq!(count, 0);
     drop(db);
     go_tx.send(()).unwrap();
-    assert_eq!(
-        creator.join().unwrap(),
-        CreateResult::Created(SessionRef("issued".into()))
-    );
+    assert_eq!(creator.join().unwrap(), CreateResult::Unknown);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     let db = Connection::open(&f.db).unwrap();
     let result:(i64,i64,i64)=db.query_row("SELECT (SELECT count(*) FROM session_bindings WHERE session_ref='issued'),(SELECT count(*) FROM humanstop_sessions WHERE session_ref='issued' AND scope_generation='scope-1'),(SELECT count(*) FROM humanstop_scopes WHERE session_ref='issued')",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
-    assert_eq!(result, (1, 1, 2));
+    assert_eq!(result, (0, 0, 0));
+    let state: String = db
+        .query_row(
+            "SELECT state FROM intents WHERE intent_id='create'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "unknown");
+    let held: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM humanstop_holds WHERE scope_ref='global' AND released_at IS NULL)", [], |r| r.get(0)).unwrap();
+    assert!(held);
+    drop(db);
+
+    // Model an authorized release in this private fixture. Even without the
+    // hold, reopening the exact durable key cannot dispatch native create again.
+    let meta = fs::metadata(&f.gate).unwrap();
+    let gate = acquire_pinned(&f.gate, meta.dev(), meta.ino()).unwrap();
+    let writer = Connection::open(&f.db).unwrap();
+    let version: i64 = writer
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    writer
+        .create_scalar_function(
+            "herder_writer_version",
+            0,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            move |_| Ok(version),
+        )
+        .unwrap();
     assert_eq!(
-        stopper.join().unwrap().unwrap(),
-        StopDisposition::HeldBeforeHandoff
+        writer
+            .execute(
+                "UPDATE humanstop_holds SET released_at='later' WHERE scope_ref='global'",
+                []
+            )
+            .unwrap(),
+        1
     );
+    drop(writer);
+    drop(gate);
+    let retry = RefusesBeforeWrite(address().instance, AtomicUsize::new(0));
+    assert_eq!(
+        f.authority()
+            .create_fresh_root(
+                &identity(),
+                &grants(),
+                &retry,
+                &Issuer,
+                &Generation,
+                CreateRequest {
+                    intent_id: "create",
+                    task_id: "create-task",
+                    request_key: "create-key",
+                    specification: "isolated",
+                    now: "now",
+                    retain_until: "later",
+                },
+            )
+            .unwrap(),
+        CreateResult::Existing
+    );
+    assert_eq!(retry.1.load(Ordering::SeqCst), 0);
+    let db = Connection::open(&f.db).unwrap();
+    let state: String = db
+        .query_row(
+            "SELECT state FROM intents WHERE intent_id='create'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "unknown");
 }
 
 #[test]
@@ -2093,7 +2203,7 @@ fn definitely_not_sent_is_durable_and_allows_a_new_key() {
             &control,
         )
         .unwrap();
-    assert_eq!(outcome, DurableDispatch::DefinitelyNotSent);
+    assert_eq!(outcome, DurableDispatch::DefinitelyNotSent(None));
     let db = Connection::open(&f.db).unwrap();
     let (state, diagnostic): (String, Option<String>) = db.query_row("SELECT i.state,t.result_json FROM intents i JOIN tasks t ON t.task_id=i.task_id WHERE i.intent_id=?1", [old.intent_id], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
     assert_eq!(
@@ -2147,7 +2257,7 @@ fn definitely_not_sent_is_durable_and_allows_a_new_key() {
                 &control
             )
             .unwrap(),
-        DurableDispatch::DefinitelyNotSent
+        DurableDispatch::DefinitelyNotSent(None)
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
@@ -2868,12 +2978,10 @@ async fn create_prompt_success_and_unknown_create_are_never_replayed() {
         ) -> Result<Admission, SubmitError> {
             assert_eq!(message, "prompt");
             self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(Admission {
-                receipt: NativeReceipt {
-                    target: plan.target,
-                    native_id: "turn-created".into(),
-                },
-            })
+            Ok(Admission::from(NativeReceipt {
+                target: plan.target,
+                native_id: "turn-created".into(),
+            }))
         }
     }
     for unknown in [false, true] {
@@ -2936,11 +3044,11 @@ async fn create_prompt_success_and_unknown_create_are_never_replayed() {
             assert_eq!(second, CreatePromptOutcome::CreateUnknown);
         } else {
             assert!(
-                matches!(second,CreatePromptOutcome::Admitted{ref session,ref receipt} if session.0=="issued" && receipt.native_id=="turn-created"),
+                matches!(second,CreatePromptOutcome::Admitted{ref session,ref receipt,..} if session.0=="issued" && receipt.native_id=="turn-created"),
                 "exact prior receipt must be recovered: {second:?}"
             );
         }
-        assert_eq!(creator.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
         assert_eq!(sender.0.load(Ordering::SeqCst), if unknown { 0 } else { 1 });
     }
 }
@@ -2978,12 +3086,10 @@ async fn create_prompt_requires_trusted_grant_for_new_exact_session() {
             _: &RequestKey,
         ) -> Result<Admission, SubmitError> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(Admission {
-                receipt: NativeReceipt {
-                    target: plan.target,
-                    native_id: "turn".into(),
-                },
-            })
+            Ok(Admission::from(NativeReceipt {
+                target: plan.target,
+                native_id: "turn".into(),
+            }))
         }
     }
     let f = Fixture::new();
@@ -3140,7 +3246,7 @@ async fn mcp_delivery_task_persists_terminal_result_and_requires_exact_read_gran
                             &control
                         )
                         .unwrap(),
-                    DurableDispatch::DefinitelyNotSent
+                    DurableDispatch::DefinitelyNotSent(None)
                 );
             }
             "unknown" => {
@@ -3564,12 +3670,10 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
                     receipt: None,
                     reason: "fixture lost".into(),
                 }),
-                _ => Ok(Admission {
-                    receipt: NativeReceipt {
-                        target: p.target,
-                        native_id: "turn".into(),
-                    },
-                }),
+                _ => Ok(Admission::from(NativeReceipt {
+                    target: p.target,
+                    native_id: "turn".into(),
+                })),
             }
         }
     }
@@ -3656,6 +3760,13 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
         let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"spoofed"});
         let call = |id, msg: &str| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":"issued","message":msg,"mode":"start","request_key":"key"}}});
         let no_tasks_meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"unsupported","version":"1"}});
+        if outcome == "confirmed" {
+            let negotiated=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":"issued","message":"message","mode":"queue","request_key":"negotiated-key"}}})).await;
+            assert_eq!(
+                negotiated["result"]["resultType"], "task",
+                "a successful delivery must not become an idempotency conflict: {negotiated}"
+            );
+        }
         let unsupported=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"deliver_message","arguments":{"session_ref":"issued","message":"message","mode":"start","request_key":"key"}}})).await;
         assert!(unsupported.get("error").is_none(), "{unsupported}");
         assert_eq!(
@@ -3669,7 +3780,8 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
             "unknown" => assert_eq!(ordinary["effect"], "unknown"),
             _ => assert_eq!(ordinary["outcome"], "confirmed"),
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let expected_calls = if outcome == "confirmed" { 2 } else { 1 };
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
         let first = request(&mut w, &mut lines, call(1, "message")).await;
         assert_eq!(first["result"]["resultType"], "task", "{first}");
         let task_id = first["result"]["taskId"].as_str().unwrap().to_owned();
@@ -3708,7 +3820,7 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
         drop(w);
         drop(lines);
         job.await.unwrap();
@@ -3788,14 +3900,12 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                     reason: "lost".into(),
                 }),
                 "not_sent" => Err(SubmitError::DefinitelyNotSent {
-                    reason: "private diagnostic".into(),
+                    reason: "missing_send_message".into(),
                 }),
-                _ => Ok(Admission {
-                    receipt: NativeReceipt {
-                        target: p.target,
-                        native_id: "turn".into(),
-                    },
-                }),
+                _ => Ok(Admission::from(NativeReceipt {
+                    target: p.target,
+                    native_id: "turn".into(),
+                })),
             }
         }
     }
@@ -4002,6 +4112,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                 "unknown_delivery" => assert_eq!(data["prompt"]["effect"], "unknown"),
                 "not_sent" => {
                     assert_eq!(data["prompt"]["code"], "adapter_refused");
+                    assert_eq!(data["prompt"]["reason"], "missing_send_message");
                     assert!(!data.to_string().contains("private diagnostic"));
                 }
                 _ => assert_eq!(data["prompt"]["outcome"], "confirmed"),
@@ -4041,6 +4152,10 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                     "{replay}"
                 );
                 assert_eq!(
+                    replay["result"]["result"]["structuredContent"]["prompt"]["reason"],
+                    "missing_send_message"
+                );
+                assert_eq!(
                     replay["result"]["result"]["structuredContent"]["create"]["session_ref"],
                     "issued"
                 );
@@ -4078,6 +4193,10 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                     "adapter_refused",
                     "{projected}"
                 );
+                assert_eq!(
+                    projected["result"]["result"]["structuredContent"]["prompt"]["reason"],
+                    "missing_send_message"
+                );
             }
 
             if scenario == "confirmed" {
@@ -4090,15 +4209,18 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                 );
             }
             let conflict=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":{"instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/second","request_key":"key"}}})).await;
-            assert_eq!(conflict["result"]["resultType"], "task", "{conflict}");
-            let conflict_id = conflict["result"]["taskId"].as_str().unwrap();
-            let conflict_status=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":9,"method":"tasks/get","params":{"_meta":meta,"taskId":conflict_id}})).await;
+            assert_eq!(conflict["result"]["resultType"], "complete", "{conflict}");
+            assert_eq!(conflict["result"]["isError"], true);
+            assert!(conflict["result"]["taskId"].is_null());
             assert_eq!(
-                conflict_status["result"]["result"]["structuredContent"]["code"],
-                "idempotency_conflict",
-                "{conflict_status}"
+                conflict["result"]["structuredContent"]["code"], "idempotency_conflict",
+                "{conflict}"
             );
-
+            assert_eq!(conflict["result"]["structuredContent"]["effect"], "none");
+            assert_eq!(
+                conflict["result"]["structuredContent"]["retry"],
+                "forbidden"
+            );
             let original=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":6,"method":"tasks/get","params":{"_meta":meta,"taskId":task}})).await;
             assert_eq!(original["result"]["status"], "completed");
             if scenario == "no_grant" {
@@ -4126,14 +4248,12 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
         }
     }
 }
-
 #[tokio::test]
 async fn native_create_attribution_uses_authenticated_parent_session() {
     use herder::application::scoped_stop::{
         create_prompt::NoAdditionalGrant, mcp_create::ScopedCreateApplication,
     };
     use herder::mcp::transport::ApplicationPort;
-
     struct Submit;
     impl BoundedNativeHandoff for Submit {
         fn submit_bounded(
@@ -4142,15 +4262,12 @@ async fn native_create_attribution_uses_authenticated_parent_session() {
             _: &str,
             _: &RequestKey,
         ) -> Result<Admission, SubmitError> {
-            Ok(Admission {
-                receipt: NativeReceipt {
-                    target: plan.target,
-                    native_id: "turn-1".into(),
-                },
-            })
+            Ok(Admission::from(NativeReceipt {
+                target: plan.target,
+                native_id: "turn-1".into(),
+            }))
         }
     }
-
     let f = Fixture::new();
     let authority = Arc::new(f.authority());
     let app = ScopedCreateApplication::new(
@@ -4189,21 +4306,14 @@ async fn native_create_attribution_uses_authenticated_parent_session() {
         attachments: None,
         request_key: "callback-parent".into(),
     });
-
     let result = app.call(&identity, request).await.unwrap();
     assert_eq!(result.is_error, Some(false));
-
     let db = Connection::open(&f.db).unwrap();
-    let callback = herder::application::completion::callback_descriptor(
-        &db,
-        "issued",
-        None,
-    )
-    .unwrap();
+    let callback =
+        herder::application::completion::callback_descriptor(&db, "issued", None).unwrap();
     assert_eq!(callback["parent"], serde_json::to_value(parent).unwrap());
     assert_ne!(callback["reason"], "no_parent", "{callback}");
 }
-
 #[tokio::test]
 async fn create_prompt_recovers_stopped_before_handoff_before_and_after_projection() {
     use herder::application::scoped_stop::create_prompt::{
@@ -4364,7 +4474,6 @@ async fn create_prompt_recovers_stopped_before_handoff_before_and_after_projecti
         assert_eq!(sends.load(Ordering::SeqCst), 0);
     }
 }
-
 #[tokio::test]
 async fn task_reconciliation_checks_exact_receipt_without_holding_gate_or_transaction() {
     use herder::application::reconcile::Reconciliation;
@@ -4492,7 +4601,6 @@ async fn task_reconciliation_checks_exact_receipt_without_holding_gate_or_transa
     assert_eq!(mismatch.reads.load(Ordering::SeqCst), 1);
     assert_eq!(matched.reads.load(Ordering::SeqCst), 1);
 }
-
 #[tokio::test]
 async fn direct_delivery_task_uses_current_exact_policy_after_reopen() {
     use herder::{
@@ -4567,12 +4675,10 @@ async fn direct_delivery_task_uses_current_exact_policy_after_reopen() {
             _: &RequestKey,
         ) -> Result<Admission, SubmitError> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(Admission {
-                receipt: NativeReceipt {
-                    target: p.target,
-                    native_id: "turn-policy".into(),
-                },
-            })
+            Ok(Admission::from(NativeReceipt {
+                target: p.target,
+                native_id: "turn-policy".into(),
+            }))
         }
     }
     async fn exchange(server: ScopedTaskServer, requests: Vec<Value>) -> Vec<Value> {
@@ -4662,17 +4768,14 @@ async fn direct_delivery_task_uses_current_exact_policy_after_reopen() {
         "completed"
     );
 }
-
 #[tokio::test]
 async fn restricted_owner_create_reports_actionable_input_errors_without_effect_or_echo() {
     check_restricted_create("alice", true).await;
 }
-
 #[tokio::test]
 async fn delegated_instance_writer_cannot_select_owner_cwd() {
     check_restricted_create("other-owner", false).await;
 }
-
 async fn check_restricted_create(owner: &str, restrict_cwd: bool) {
     use herder::{
         application::scoped_stop::{
@@ -4840,7 +4943,6 @@ async fn check_restricted_create(owner: &str, restrict_cwd: bool) {
     drop(lines);
     job.await.unwrap();
 }
-
 #[tokio::test]
 async fn fresh_create_uses_explicit_trusted_queue_mode_and_never_replays() {
     use herder::application::scoped_stop::create_prompt::{
@@ -4852,13 +4954,18 @@ async fn fresh_create_uses_explicit_trusted_queue_mode_and_never_replays() {
     struct Create {
         instance: InstanceRef,
         calls: AtomicUsize,
+        queue: std::sync::atomic::AtomicBool,
     }
     impl BoundedFreshRootCreate for Create {
         fn instance(&self) -> &InstanceRef {
             &self.instance
         }
         fn initial_delivery_mode(&self) -> SendMode {
-            SendMode::Queue
+            if self.queue.load(Ordering::SeqCst) {
+                SendMode::Queue
+            } else {
+                SendMode::Start
+            }
         }
         fn create_root_bounded(&self, _: &str, _: &str) -> Result<SessionAddress, SubmitError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -4887,12 +4994,10 @@ async fn fresh_create_uses_explicit_trusted_queue_mode_and_never_replays() {
             assert_eq!(p.mode, SendMode::Queue);
             assert_eq!(p.expected_turn, None);
             self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(Admission {
-                receipt: NativeReceipt {
-                    target: p.target,
-                    native_id: "queue-receipt".into(),
-                },
-            })
+            Ok(Admission::from(NativeReceipt {
+                target: p.target,
+                native_id: "queue-receipt".into(),
+            }))
         }
     }
     let f = Fixture::new();
@@ -4900,6 +5005,7 @@ async fn fresh_create_uses_explicit_trusted_queue_mode_and_never_replays() {
     let creator = Create {
         instance: a.instance.clone(),
         calls: AtomicUsize::new(0),
+        queue: std::sync::atomic::AtomicBool::new(true),
     };
     let sender = Sender(AtomicUsize::new(0));
     let reader = QueueReader(FixtureReader {
@@ -4916,7 +5022,7 @@ async fn fresh_create_uses_explicit_trusted_queue_mode_and_never_replays() {
         retain_until: "later",
     };
     let auth = f.authority();
-    for _ in 0..2 {
+    for attempt in 0..2 {
         let result = create_with_prompt(
             &auth,
             &identity(),
@@ -4935,13 +5041,15 @@ async fn fresh_create_uses_explicit_trusted_queue_mode_and_never_replays() {
             matches!(result, CreatePromptOutcome::Admitted { .. }),
             "{result:?}"
         );
+        if attempt == 0 {
+            creator.queue.store(false, Ordering::SeqCst);
+        }
     }
     assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
     assert_eq!(sender.0.load(Ordering::SeqCst), 1);
 }
-
 #[tokio::test]
-async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
+async fn direct_queue_delivery_requires_capability_and_deduplicates_across_activity_changes() {
     use herder::{
         application::scoped_stop::mcp_deliver::ScopedDeliverApplication,
         domain::adapter::{
@@ -4952,6 +5060,7 @@ async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
     struct QueueReader {
         inner: FixtureReader,
         busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        authorized: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
     impl NativeSessionReader for QueueReader {
         async fn snapshot(&self, a: &SessionAddress) -> Result<SessionSnapshot, ReadError> {
@@ -4962,6 +5071,11 @@ async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
                 };
             }
             s.capabilities[0].name = "deliver.queue".into();
+            s.capabilities[0].authorized = if self.authorized.load(Ordering::SeqCst) {
+                herder::domain::address::Authorization::Authorized
+            } else {
+                herder::domain::address::Authorization::Denied
+            };
             Ok(s)
         }
         async fn reconcile(&self, r: &NativeReceipt) -> Result<Observation, ReadError> {
@@ -4977,13 +5091,12 @@ async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
             _: &RequestKey,
         ) -> Result<Admission, SubmitError> {
             assert_eq!(p.mode, SendMode::Queue);
+            assert_eq!(p.expected_turn, None);
             self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(Admission {
-                receipt: NativeReceipt {
-                    target: p.target,
-                    native_id: "msg_ABC".into(),
-                },
-            })
+            Ok(Admission::from(NativeReceipt {
+                target: p.target,
+                native_id: "msg_ABC".into(),
+            }))
         }
     }
     let f = Fixture::new();
@@ -4996,6 +5109,7 @@ async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
     });
     let a = address();
     let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let authorized = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reader = std::sync::Arc::new(QueueReader {
         inner: FixtureReader {
             target: a.clone(),
@@ -5003,6 +5117,7 @@ async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
             db: f.db.clone(),
         },
         busy: busy.clone(),
+        authorized: authorized.clone(),
     });
     let sender = std::sync::Arc::new(Sender(AtomicUsize::new(0)));
     let app = ScopedDeliverApplication::new(
@@ -5029,17 +5144,30 @@ async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
     let denied = app.call(&identity(), req()).await.unwrap();
     assert_eq!(denied.is_error, Some(true));
     assert_eq!(sender.0.load(Ordering::SeqCst), 0);
+    let db = Connection::open(&f.db).unwrap();
+    let intents: i64 = db
+        .query_row(
+            "SELECT count(*) FROM intents WHERE request_key='queue-key'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(intents, 0);
+    drop(db);
+    authorized.store(true, Ordering::SeqCst);
+    // A supported queue is allowed while busy and is not tied to that turn.
+    let first = app.call(&identity(), req()).await.unwrap();
+    assert_eq!(first.is_error, Some(false));
+    assert!(first.structured_content.as_ref().unwrap()["_herder_delivery_task"].is_string());
+    assert_eq!(sender.0.load(Ordering::SeqCst), 1);
     let queue = app.with_delivery_mode(SendMode::Queue).unwrap();
-    let busy_result = queue.call(&identity(), req()).await.unwrap();
-    assert_eq!(busy_result.is_error, Some(true));
-    assert_eq!(sender.0.load(Ordering::SeqCst), 0);
     busy.store(false, Ordering::SeqCst);
-    let first = queue.call(&identity(), req()).await.unwrap();
     let second = queue.call(&identity(), req()).await.unwrap();
     assert_eq!(first.structured_content, second.structured_content);
+    let third = queue.call(&identity(), req()).await.unwrap();
+    assert_eq!(first.structured_content, third.structured_content);
     assert_eq!(sender.0.load(Ordering::SeqCst), 1);
 }
-
 #[tokio::test]
 async fn current_delivery_keeps_the_exact_native_busy_turn() {
     use herder::{
@@ -5073,12 +5201,10 @@ async fn current_delivery_keeps_the_exact_native_busy_turn() {
         ) -> Result<Admission, SubmitError> {
             assert_eq!(plan.mode, SendMode::Current);
             assert_eq!(plan.expected_turn.as_deref(), Some("native-turn"));
-            Ok(Admission {
-                receipt: NativeReceipt {
-                    target: plan.target,
-                    native_id: "receipt".into(),
-                },
-            })
+            Ok(Admission::from(NativeReceipt {
+                target: plan.target,
+                native_id: "receipt".into(),
+            }))
         }
     }
     let fixture = Fixture::new();
@@ -5133,7 +5259,6 @@ async fn current_delivery_keeps_the_exact_native_busy_turn() {
         "{result:?}"
     );
 }
-
 #[test]
 fn archive_is_scoped_durable_and_does_not_repeat_after_restart() {
     use serde_json::json;
@@ -5197,7 +5322,6 @@ fn archive_is_scoped_durable_and_does_not_repeat_after_restart() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
-
 #[test]
 fn archive_preserves_unknown_and_respects_stop() {
     use serde_json::json;
@@ -5240,7 +5364,6 @@ fn archive_preserves_unknown_and_respects_stop() {
     .unwrap();
     assert_eq!(parsed.access, herder::mcp::catalog::Access::Mutate);
 }
-
 #[test]
 fn migration_quarantine_create_gate_blocks_before_native_effect() {
     let outcome = std::process::Command::new(std::env::current_exe().unwrap())
@@ -5260,7 +5383,6 @@ fn migration_quarantine_create_gate_blocks_before_native_effect() {
         String::from_utf8_lossy(&outcome.stderr)
     );
 }
-
 #[test]
 fn migration_quarantine_create_gate_child() {
     if std::env::var("HERDER_MIGRATION_CREATE_FIXTURE").as_deref() != Ok("1") {
@@ -5352,7 +5474,6 @@ fn migration_quarantine_create_gate_child() {
         }
     }
 }
-
 #[tokio::test]
 async fn migration_quarantine_create_prompt_rechecks_original_key_and_recovers_receipt() {
     use herder::application::scoped_stop::{
@@ -5482,7 +5603,6 @@ async fn migration_quarantine_create_prompt_rechecks_original_key_and_recovers_r
         assert_eq!(create.1.load(Ordering::SeqCst), 1);
     }
 }
-
 fn migration_fixture_connection(f: &Fixture) -> Connection {
     let connection = Connection::open(&f.db).unwrap();
     connection
@@ -5495,7 +5615,6 @@ fn migration_fixture_connection(f: &Fixture) -> Connection {
         .unwrap();
     connection
 }
-
 #[test]
 fn zcode_queue_resume_recovers_only_its_own_intent_and_obeys_human_stop() {
     use herder::application::scoped_stop::zcode_queue::QueueAdmission;
@@ -5544,7 +5663,6 @@ fn zcode_queue_resume_recovers_only_its_own_intent_and_obeys_human_stop() {
     };
     assert!(!stopped.allow_send);
 }
-
 #[tokio::test]
 async fn create_with_a_model_outside_the_instance_catalog_is_refused_before_any_native_create() {
     use herder::application::scoped_stop::{

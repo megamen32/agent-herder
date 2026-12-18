@@ -1,0 +1,156 @@
+//! Pure autopilot transition and delivery-intent logic; timestamps are supplied by the caller.
+use super::autopilot_review::Verdict;
+
+#[cfg(test)]
+#[path = "autopilot_loop/tests.rs"]
+mod tests;
+
+pub const PAUSE_SECONDS: u64 = 24 * 60 * 60;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Phase {
+    Waiting,
+    Reviewing { result_id: String },
+    Paused { reason: String },
+    Stopped { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Correction {
+    pub result_id: String,
+    pub text: String,
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct State {
+    pub run_key: String,
+    pub phase: Phase,
+    pub corrections: Vec<Correction>,
+    pub results: Vec<(String, String)>,
+    pub correction_count: usize,
+    pub last_progress_at: u64,
+    pub pause_started_at: Option<u64>,
+    pub pause_deadline: Option<u64>,
+}
+
+impl State {
+    pub fn new(run_key: String, at: u64) -> Self {
+        Self { run_key, phase: Phase::Waiting, corrections: Vec::new(), results: Vec::new(),
+            correction_count: 0, last_progress_at: at, pause_started_at: None, pause_deadline: None }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event {
+    StartBlocked { reason: String, at: u64 },
+    ResultCompleted { id: String, fingerprint: String, at: u64 },
+    VerdictReceived { result_id: String, verdict: Verdict, at: u64 },
+    CorrectionConfirmed { result_id: String, at: u64 },
+    HumanInput { at: u64 },
+    CommandOff,
+    TurnFailed,
+    TimedOut,
+    LeaderTimedOut,
+    PauseExpired { at: u64 },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    RequestReview { result_id: String },
+    SendCorrection { text: String, delivery_key: String },
+    NotifyPaused { reason: String },
+    Stop { reason: String },
+    Noop,
+}
+
+pub fn delivery_key(run_key: &str, result_id: &str) -> String {
+    format!("{}:{}{}", run_key.len(), run_key, result_id)
+}
+
+fn normalize(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn stop(mut state: State, reason: &str) -> (State, Action) {
+    let reason = reason.to_owned();
+    state.phase = Phase::Stopped { reason: reason.clone() };
+    state.pause_started_at = None;
+    state.pause_deadline = None;
+    (state, Action::Stop { reason })
+}
+
+fn pause(mut state: State, reason: String, at: u64) -> (State, Action) {
+    state.phase = Phase::Paused { reason: reason.clone() };
+    state.pause_started_at = Some(at);
+    state.pause_deadline = Some(at.saturating_add(PAUSE_SECONDS));
+    (state, Action::NotifyPaused { reason })
+}
+
+pub fn advance(mut state: State, event: Event) -> (State, Action) {
+    if matches!(state.phase, Phase::Stopped { .. }) {
+        return (state, Action::Noop);
+    }
+    if matches!(event, Event::CommandOff) {
+        return stop(state, "disabled by human");
+    }
+    match event {
+        Event::HumanInput { at } => {
+            if state.pause_deadline.is_some_and(|deadline| at >= deadline) {
+                return stop(state, "pause expired");
+            }
+            if let Some(started) = state.pause_started_at.take() {
+                state.last_progress_at = state.last_progress_at.saturating_add(at.saturating_sub(started.max(state.last_progress_at)));
+            }
+            state.pause_deadline = None;
+            state.phase = Phase::Waiting;
+        }
+        Event::StartBlocked { reason, at } if matches!(state.phase, Phase::Waiting) => {
+            return pause(state, reason, at);
+        }
+        Event::ResultCompleted { id, fingerprint, at } if matches!(state.phase, Phase::Waiting) => {
+            if state.results.iter().any(|(seen, _)| *seen == id) { return (state, Action::Noop); }
+            let fingerprint = normalize(&fingerprint);
+            if state.results.iter().any(|(_, seen)| *seen == fingerprint) {
+                return stop(state, "repeated result");
+            }
+            state.results.push((id.clone(), fingerprint));
+            state.last_progress_at = at;
+            state.phase = Phase::Reviewing { result_id: id.clone() };
+            return (state, Action::RequestReview { result_id: id });
+        }
+        Event::VerdictReceived { result_id, verdict, at }
+            if state.phase == (Phase::Reviewing { result_id: result_id.clone() }) => {
+            state.last_progress_at = at;
+            match verdict {
+                Verdict::Done => return stop(state, "done"),
+                Verdict::Blocked(reason) => {
+                    return pause(state, reason, at);
+                }
+                Verdict::Continue(text) => {
+                    if state.correction_count >= 5 { return stop(state, "correction limit reached"); }
+                    if state.corrections.iter().any(|c| normalize(&c.text) == normalize(&text)) {
+                        return stop(state, "repeated correction");
+                    }
+                    let key = delivery_key(&state.run_key, &result_id);
+                    state.corrections.push(Correction { result_id, text: text.clone(), confirmed: false });
+                    state.phase = Phase::Waiting;
+                    return (state, Action::SendCorrection { text, delivery_key: key });
+                }
+            }
+        }
+        Event::CorrectionConfirmed { result_id, at } => {
+            if let Some(c) = state.corrections.iter_mut().find(|c| c.result_id == result_id && !c.confirmed) {
+                c.confirmed = true;
+                state.correction_count += 1;
+                state.last_progress_at = at;
+            }
+        }
+        Event::TurnFailed => return stop(state, "turn failed"),
+        Event::TimedOut if !matches!(state.phase, Phase::Paused { .. }) => return stop(state, "progress timed out"),
+        Event::LeaderTimedOut if !matches!(state.phase, Phase::Paused { .. }) => return stop(state, "leader timed out"),
+        Event::PauseExpired { at } if state.pause_deadline.is_some_and(|deadline| at >= deadline) => return stop(state, "pause expired"),
+        _ => {}
+    }
+    (state, Action::Noop)
+}

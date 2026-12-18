@@ -5,15 +5,9 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    fs::File,
-    io::Read,
-    path::PathBuf,
-    process::{Command, Stdio},
-    time::SystemTime,
-};
+use std::{fs::File, io::Read, path::PathBuf};
 type Error = (StatusCode, Json<Value>);
-fn failed(code: &str) -> Error {
+pub(super) fn failed(code: &str) -> Error {
     (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({"available":false,"error":code})),
@@ -101,86 +95,4 @@ pub(super) async fn stats(
             json!("Обновление статистики недоступно. Показан последний сохранённый расчёт.");
     }
     Ok(Json(v))
-}
-#[derive(Deserialize)]
-pub(super) struct LogQuery {
-    lines: Option<String>,
-    since: Option<String>,
-}
-pub(super) async fn logs(Query(q): Query<LogQuery>) -> Result<Json<Value>, Error> {
-    let limit = q
-        .lines
-        .as_deref()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(400)
-        .min(2000);
-    let since = q.since.filter(|s| {
-        !s.is_empty()
-            && s.len() <= 128
-            && s.bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b" :.-".contains(&c))
-    });
-    let date = since.clone();
-    let lines = tokio::task::spawn_blocking(move || {
-        // Free-form MESSAGE can contain arbitrary credentials. Request only
-        // numeric journald metadata, even before the output is parsed.
-        let mut cmd = Command::new("/usr/bin/timeout");
-        cmd.args([
-            "-k",
-            "1",
-            "8",
-            "/usr/bin/journalctl",
-            "--user-unit=agent-herder.service",
-            "--no-pager",
-            "--quiet",
-            "--output=json",
-            "--output-fields=PRIORITY,_PID",
-            "-n",
-            &limit.to_string(),
-        ]);
-        if let Some(date) = date {
-            cmd.arg("--since").arg(date);
-        }
-        let mut child = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .stdin(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut bytes = Vec::new();
-        let read = child.stdout.take()?.take(4_194_305).read_to_end(&mut bytes);
-        if !child.wait().ok()?.success() || read.is_err() || bytes.len() > 4_194_304 {
-            return None;
-        }
-        let mut rows = Vec::new();
-        for line in bytes.split(|c| *c == b'\n').filter(|s| !s.is_empty()) {
-            let e: Value = serde_json::from_slice(line).ok()?;
-            let ts = e["__REALTIME_TIMESTAMP"].as_str()?.parse::<i64>().ok()?;
-            let time = chrono::DateTime::from_timestamp_micros(ts)?.to_rfc3339();
-            let priority = e["PRIORITY"].as_str().and_then(|s| s.parse::<u8>().ok());
-            let pid = e["_PID"].as_str().and_then(|s| s.parse::<u32>().ok());
-            rows.push(format!(
-                "{time} agent-herder.service {} pid={} priority={}",
-                if priority.is_some_and(|n| n <= 3) {
-                    "error"
-                } else {
-                    "event"
-                },
-                pid.map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
-                priority
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|| "?".into())
-            ));
-        }
-        Some(rows)
-    })
-    .await
-    .ok()
-    .flatten()
-    .ok_or_else(|| failed("journal_unavailable"))?;
-    let now: chrono::DateTime<chrono::Utc> = SystemTime::now().into();
-    Ok(Json(
-        json!({"at":now.to_rfc3339(),"unit":"agent-herder.service","lines":lines,"since":since,"truncated":lines.len()>=limit,"metadataOnly":true}),
-    ))
 }

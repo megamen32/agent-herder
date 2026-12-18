@@ -16,10 +16,68 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::{Duration, Instant},
 };
 
 pub(crate) const CANONICAL_RESUME_PREFIX: &str = "compat-resume:v1:";
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+const INIT_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
+const INIT_LOCK_RETRY: Duration = Duration::from_millis(10);
+
+#[derive(Debug, PartialEq, Eq)]
+enum InitializationRetry {
+    Retry(Duration),
+    TimedOut,
+    ReturnError,
+}
+
+fn initialization_retry(kind: io::ErrorKind, remaining: Duration) -> InitializationRetry {
+    if !matches!(kind, io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) {
+        InitializationRetry::ReturnError
+    } else if remaining.is_zero() {
+        InitializationRetry::TimedOut
+    } else {
+        InitializationRetry::Retry(remaining.min(INIT_LOCK_RETRY))
+    }
+}
+
+fn initialization_timeout() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "delivery key initialization lock timed out",
+    )
+}
+
+// Independent owners bootstrap the same resource registry concurrently.
+// Only initialization waits: per-key delivery reservations remain fail-closed
+// and nonblocking. Bound the wait so a genuinely stuck owner cannot stall
+// service startup indefinitely.
+fn lock_initialization(
+    file: &File,
+    timeout: Duration,
+    mut on_retry: impl FnMut(io::ErrorKind),
+) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match initialization_retry(error.kind(), remaining) {
+            InitializationRetry::ReturnError => return Err(error),
+            InitializationRetry::TimedOut => return Err(initialization_timeout()),
+            InitializationRetry::Retry(delay) => {
+                on_retry(error.kind());
+                thread::sleep(delay);
+                if Instant::now() >= deadline {
+                    return Err(initialization_timeout());
+                }
+            }
+        }
+    }
+}
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -139,6 +197,15 @@ impl DeliveryKeyRegistry {
         key.starts_with(CANONICAL_RESUME_PREFIX)
     }
     pub fn new(authority: StorageAuthority) -> io::Result<Self> {
+        Self::new_with_lock(authority, |file| {
+            lock_initialization(file, INIT_LOCK_TIMEOUT, |_| {})
+        })
+    }
+
+    fn new_with_lock(
+        authority: StorageAuthority,
+        acquire: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<Self> {
         if !matches!(authority.route, AuthorityRoute::Local)
             || !authority.root.is_absolute()
             || fs::canonicalize(&authority.root)? != authority.root
@@ -150,9 +217,7 @@ impl DeliveryKeyRegistry {
         Self::marker(&authority)?;
         let init_path = authority.root.join("delivery-bindings.init.lock");
         let init = private_file(&init_path, true, true)?;
-        if unsafe { libc::flock(init.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        acquire(&init)?;
         let actual = fs::symlink_metadata(&init_path)?;
         let pinned = init.metadata()?;
         if (actual.dev(), actual.ino()) != (pinned.dev(), pinned.ino()) {
@@ -331,5 +396,95 @@ impl DeliveryKeyRegistry {
         self.lookup(principal, session, target, key)?
             .ok_or_else(|| invalid("delivery key reservation disappeared"))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod initialization_tests {
+    use super::*;
+    use crate::{domain::address::NodeRef, ownership::manifest::StorageId};
+    use std::{collections::BTreeSet, os::unix::fs::PermissionsExt, sync::mpsc};
+
+    #[test]
+    fn initialization_retry_policy_is_bounded_and_only_retries_transient_errors() {
+        use io::ErrorKind::*;
+        let short = Duration::from_millis(4);
+        let long = Duration::from_secs(1);
+        for (kind, remaining, expected) in [
+            (
+                WouldBlock,
+                long,
+                InitializationRetry::Retry(INIT_LOCK_RETRY),
+            ),
+            (Interrupted, short, InitializationRetry::Retry(short)),
+            (WouldBlock, Duration::ZERO, InitializationRetry::TimedOut),
+            (Interrupted, Duration::ZERO, InitializationRetry::TimedOut),
+            (PermissionDenied, long, InitializationRetry::ReturnError),
+            (
+                InvalidInput,
+                Duration::ZERO,
+                InitializationRetry::ReturnError,
+            ),
+        ] {
+            assert_eq!(initialization_retry(kind, remaining), expected);
+        }
+    }
+
+    #[test]
+    fn concurrent_owner_initialization_waits_for_shared_registry_lock() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let root_path = fs::canonicalize(root.path()).unwrap();
+        let marker = root_path.join("storage.json");
+        fs::write(&marker, br#"{"schema":"v1","storage_id":"qa-delivery"}"#).unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+        let authority = StorageAuthority {
+            root: root_path.clone(),
+            storage_id: StorageId("qa-delivery".into()),
+            schema: "v1".into(),
+            authority_node: NodeRef("qa-node".into()),
+            route: AuthorityRoute::Local,
+        };
+        let held =
+            private_file(&root_path.join("delivery-bindings.init.lock"), true, true).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let (send, receive) = mpsc::channel();
+        let workers: Vec<_> = (0..4)
+            .map(|index| {
+                let authority = authority.clone();
+                let send = send.clone();
+                thread::spawn(move || {
+                    DeliveryKeyRegistry::new_with_lock(authority, |file| {
+                        let mut observed = false;
+                        lock_initialization(file, Duration::from_secs(15), |kind| {
+                            if !observed && kind == io::ErrorKind::WouldBlock {
+                                observed = true;
+                                send.send(index).unwrap();
+                            }
+                        })
+                    })
+                })
+            })
+            .collect();
+        drop(send);
+        let mut contending = BTreeSet::new();
+        // The channel is the synchronization, not the deadline. The lock is
+        // released only after every worker has observed a real kernel EAGAIN.
+        for _ in 0..workers.len() {
+            contending.insert(receive.recv_timeout(Duration::from_secs(10)).unwrap());
+        }
+        assert_eq!(contending.len(), workers.len());
+        assert!(!root_path.join("delivery-bindings").exists());
+        drop(held);
+        for worker in workers {
+            worker.join().unwrap().unwrap().verify().unwrap();
+        }
+        DeliveryKeyRegistry::new(authority)
+            .unwrap()
+            .verify()
+            .unwrap();
     }
 }

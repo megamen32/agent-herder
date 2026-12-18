@@ -1,6 +1,6 @@
 //! One opt-in semantic Codex rule in the existing owner's automation driver and delivery ledger.
 mod executor;
-mod judge;
+pub(crate) mod judge;
 mod policy;
 pub use policy::AutopilotProfile;
 
@@ -110,8 +110,9 @@ impl SessionAutopilot {
         reconciler: Arc<dyn TaskReconciler>,
         grants_policy: Arc<dyn FreshSessionGrantPolicy + Send + Sync>,
         principal: &str,
-        profile: AutopilotProfile,
+        mut profile: AutopilotProfile,
     ) -> Result<Self> {
+        profile.caps = control.harness_caps();
         let scope = format!(
             "automation:codex-autopilot:{}",
             fingerprint(&(principal, &source.instance))?
@@ -440,10 +441,7 @@ impl ApplicationPort for SessionAutopilot {
                 Automation::Get { rule_ref }
                 | Automation::Update { rule_ref, .. }
                 | Automation::Pause { rule_ref, .. }
-                    if rule_ref.starts_with("autopilot-rule:") =>
-                {
-
-                }
+                    if rule_ref.starts_with("autopilot-rule:") => {}
                 _ => return None,
             }
             let (app, id) = (self.clone(), identity.clone());

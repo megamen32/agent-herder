@@ -123,7 +123,7 @@ mod inventory_runtime;
 mod models;
 
 pub struct CodexReader {
-    connection: CodexConnection,
+    pub(super) connection: CodexConnection,
     instance: CodexInstance,
     timeout: Duration,
     refresh_before_first_message_read: bool,
@@ -199,6 +199,7 @@ impl CodexReader {
         })
     }
 
+    #[cfg(test)] pub(crate) fn set_test_timeout(&mut self, timeout: Duration) { self.timeout = timeout; }
     pub fn reopen(&mut self) -> Result<(), CodexReadError> {
         self.reopen_with_deadline(None)
     }
@@ -207,7 +208,6 @@ impl CodexReader {
     pub fn connection_unavailable(&mut self) -> bool {
         self.shared_connection_closed()
     }
-
     fn shared_connection_closed(&mut self) -> bool {
         self.instance.socket_path.is_some() && self.connection.unavailable()
     }
@@ -377,7 +377,7 @@ impl CodexReader {
         Ok(json!({"turns":[turn]}))
     }
 
-    pub fn read_thread_with_turns(&mut self, thread_id: &str) -> Result<Value, CodexReadError> {
+    pub fn read_thread_status(&mut self, thread_id: &str) -> Result<Value, CodexReadError> {
         if self.shared_connection_closed() {
             self.reopen()?;
         }
@@ -396,11 +396,15 @@ impl CodexReader {
             }
             Err(error) => return Err(error.into()),
         };
-        let mut thread = response
+        response
             .get("thread")
             .filter(|thread| thread["id"] == thread_id)
             .cloned()
-            .ok_or_else(|| CodexReadError::InvalidThreadList("missing bound thread".into()))?;
+            .ok_or_else(|| CodexReadError::InvalidThreadList("missing bound thread".into()))
+    }
+
+    pub fn read_thread_with_turns(&mut self, thread_id: &str) -> Result<Value, CodexReadError> {
+        let mut thread = self.read_thread_status(thread_id)?;
         // The newest 100 turns with their summary items: callers read each
         // turn's final answer, and they walk turns oldest first.
         let turns = self.connection.request(
@@ -414,6 +418,55 @@ impl CodexReader {
         thread["turns"] = Value::Array(oldest_first(data));
         Ok(thread)
     }
+
+    /// Optional index evidence gets one bounded RPC on the existing connection.
+    /// Reopen, status reads and retries belong to mandatory reads, not enrichment.
+    pub fn read_index_observation_before(
+        &mut self,
+        thread_id: &str,
+        deadline: Instant,
+    ) -> Result<Value, CodexReadError> {
+        if self.shared_connection_closed() {
+            return Err(CodexReadError::Rpc(RpcError::NotRunning));
+        }
+        let timeout = self.timeout;
+        index_turn_summary(
+            thread_id,
+            deadline,
+            Instant::now,
+            |method, params, remaining| {
+                self.connection
+                    .request(method, params, remaining.min(timeout))
+                    .map_err(CodexReadError::from)
+            },
+        )
+    }
+}
+
+fn index_turn_summary(
+    thread_id: &str,
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+    mut request: impl FnMut(&str, Value, Duration) -> Result<Value, CodexReadError>,
+) -> Result<Value, CodexReadError> {
+    let remaining = deadline
+        .checked_duration_since(now())
+        .filter(|value| !value.is_zero())
+        .ok_or(CodexReadError::ReceiptDeadline)?;
+    let turns = request(
+        "thread/turns/list",
+        json!({
+            "threadId":thread_id,"cursor":null,"limit":100,"sortDirection":"desc","itemsView":"summary"
+        }),
+        remaining,
+    )?;
+    if now() >= deadline {
+        return Err(CodexReadError::ReceiptDeadline);
+    }
+    let data = turns["data"].as_array().ok_or_else(|| {
+        CodexReadError::InvalidThreadList("thread/turns/list omitted data".into())
+    })?;
+    Ok(json!({"id":thread_id,"turns":oldest_first(data)}))
 }
 
 /// `thread/turns/list` pages newest first; a thread reads oldest first.
@@ -682,12 +735,35 @@ fn optional_cursor(result: &Value, name: &str) -> Result<Option<String>, CodexRe
 #[cfg(test)]
 mod tests {
     #[test]
+    fn workflow_status_read_needs_only_thread_read() {
+        use std::fs;
+        let directory = tempfile::tempdir().unwrap();
+        // Keep the fixture as data; execute the stable interpreter, as create.rs does.
+        let script = directory.path().join("app-server");
+        fs::write(&script, "#!/usr/bin/python3\nimport json, os, sys\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n m=r['method']; p=r['params']\n if m == 'initialize': result={'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}\n elif m == 'thread/read': result={'thread':{'id':p['threadId'],'status':{'type':'idle'}}}\n else: raise Exception(m)\n print(json.dumps({'id':r['id'],'result':result}), flush=True)\n").unwrap();
+        let mut reader = CodexReader::open(
+            CodexInstance {
+                instance_id: "test".into(),
+                executable: PathBuf::from("/usr/bin/python3"),
+                code_home: directory.path().to_owned(),
+                cwd: directory.path().to_owned(),
+                socket_path: None,
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(
+            reader.read_thread_status("child").unwrap()["status"]["type"],
+            "idle"
+        );
+    }
+
+    #[test]
     fn workflow_read_reopens_exited_stdio_reader() {
-        use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
-        let executable = home.path().join("codex");
+        let script = home.path().join("app-server");
         fs::write(
-            &executable,
+            &script,
             r#"#!/usr/bin/python3
 import json, os, sys
 home = os.path.realpath(os.environ['CODEX_HOME'])
@@ -704,11 +780,10 @@ for line in sys.stdin:
 "#,
         )
         .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let mut reader = CodexReader::open(
             CodexInstance {
                 instance_id: "fixture".into(),
-                executable,
+                executable: PathBuf::from("/usr/bin/python3"),
                 code_home: home.path().into(),
                 cwd: home.path().into(),
                 socket_path: None,
@@ -745,6 +820,63 @@ for line in sys.stdin:
             .map(|turn| turn["id"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(ids, ["old", "mid", "new"]);
+    }
+
+    #[test]
+    fn optional_index_summary_is_one_rpc_with_an_absolute_budget_and_no_late_result() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(250);
+        let clock = std::cell::Cell::new(start);
+        let calls = std::cell::Cell::new(0);
+        let result = index_turn_summary(
+            "thread",
+            deadline,
+            || clock.get(),
+            |method, params, timeout| {
+                calls.set(calls.get() + 1);
+                assert_eq!(method, "thread/turns/list");
+                assert_eq!(params["threadId"], "thread");
+                assert_eq!(params["itemsView"], "summary");
+                assert_eq!(timeout, Duration::from_millis(250));
+                clock.set(start + Duration::from_millis(249));
+                Ok(json!({"data":[{"id":"new"},{"id":"old"}]}))
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(result["turns"], json!([{"id":"old"},{"id":"new"}]));
+        assert!(matches!(
+            index_turn_summary(
+                "thread",
+                deadline,
+                || deadline,
+                |_, _, _| panic!("expired observation cannot issue RPC")
+            ),
+            Err(CodexReadError::ReceiptDeadline)
+        ));
+        clock.set(start);
+        let late = index_turn_summary(
+            "thread",
+            deadline,
+            || clock.get(),
+            |_, _, _| {
+                clock.set(deadline);
+                Ok(json!({"data":[]}))
+            },
+        );
+        assert!(matches!(late, Err(CodexReadError::ReceiptDeadline)));
+        let failed_calls = std::cell::Cell::new(0);
+        let failed = index_turn_summary(
+            "thread",
+            deadline,
+            || start,
+            |_, _, _| {
+                failed_calls.set(failed_calls.get() + 1);
+                Err(CodexReadError::Rpc(RpcError::NotRunning))
+            },
+        );
+        assert!(failed.is_err());
+        assert_eq!(failed_calls.get(), 1, "optional metadata is never retried");
     }
 
     use super::*;

@@ -14,15 +14,18 @@ SPEC.loader.exec_module(MODULE)
 
 
 class DevReleaseTests(unittest.TestCase):
-    def test_promote_uses_universal_resource_lease(self):
-        args = MODULE.parser().parse_args(["--catalog", "/tmp/herder-fleet", "promote", "--sha", "a" * 40])
+    def test_promote_passes_explicit_settings_without_lease_ceremony(self):
+        args = MODULE.parser().parse_args(["--catalog", "/tmp/herder-fleet",
+            "--web-root", "/actual/web", "promote", "--sha", "a" * 40])
         command = MODULE.promote_command(args, "a" * 40, "b" * 40)
         self.assertIn(str(MODULE.RUST_ROLLOUT), command)
-        self.assertIn("--resource-bridge", command)
+        self.assertNotIn("--resource-bridge", command)
         self.assertIn("agent-herder.service", command)
         self.assertNotIn("--release-proof", command)
         self.assertIn("--previous-sha", command)
         self.assertNotIn("--current", command)
+        self.assertNotIn("--lease-client", command)
+        self.assertIn("/actual/web", command)
 
     def test_status_keeps_blue_and_staged_green_without_mutation(self):
         with tempfile.TemporaryDirectory() as raw:

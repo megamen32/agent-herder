@@ -1,9 +1,9 @@
 import * as React from "react";
 
-type ScheduledTaskAction = "pause" | "disable" | "cancel";
+type ScheduledTaskAction = "cancel";
 type ScheduledTask = {
   id: string;
-  kind: "cadence" | "resume-after";
+  kind: "resume-after";
   state: string;
   harness: string;
   sessionId: string;
@@ -30,7 +30,6 @@ const stateLabels: Record<string, string> = {
   dispatching: "передаётся",
   delivery_unknown: "исход неизвестен",
   blocked: "заблокировано",
-  paused: "пауза",
   complete: "выключено",
   resumed: "выполнено",
   cancelled: "отменено",
@@ -45,13 +44,6 @@ function formatTime(value: string | null): string {
   return new Intl.DateTimeFormat("ru-RU", { dateStyle: "medium", timeStyle: "short" }).format(at);
 }
 
-function taskKindLabel(kind: ScheduledTask["kind"]): string {
-  return kind === "cadence" ? "Периодическое продолжение" : "Одноразовое продолжение";
-}
-
-function actionLabel(action: ScheduledTaskAction): string {
-  return action === "pause" ? "Пауза" : action === "disable" ? "Выключить" : "Отменить";
-}
 
 export function ScheduledTasksPanel() {
   const [tasks, setTasks] = React.useState<ScheduledTask[]>([]);
@@ -104,14 +96,14 @@ export function ScheduledTasksPanel() {
     }
   };
 
-  return <section className="scheduled-tasks-panel" aria-label="Запланированные задачи">
+  return <section className="scheduled-tasks-panel" aria-labelledby="scheduled-tasks-title">
     <div className="scheduled-tasks-heading">
-      <div><span className="eyebrow">РАСПИСАНИЯ</span><h3>Запланированные задачи</h3><p>Здесь видны durable cadence и одноразовые wake из того же backend, который их выполняет.</p></div>
-      <button className="quiet-button" disabled={loading} onClick={() => void load()}>{loading ? "Читаю…" : "Обновить"}</button>
+      <div><h3 id="scheduled-tasks-title">По расписанию</h3><p>Одноразовые действия с заданным временем запуска.</p></div>
+      <button className="quiet-button" disabled={loading} onClick={() => void load()} aria-label="Обновить расписание">{loading ? "Читаю…" : "Обновить"}</button>
     </div>
     {error && <div className="scheduled-tasks-error" role="alert">{error}</div>}
     {errors?.map((item) => <div className="scheduled-tasks-warning" key={item.source}>Источник {item.source} недоступен: {item.error}</div>)}
-    {loading && tasks.length === 0 && <div className="scheduled-tasks-empty">Загружаю durable расписания…</div>}
+    {loading && tasks.length === 0 && <div className="scheduled-tasks-empty">Загружаю расписание…</div>}
     {!loading && tasks.length === 0 && !errors?.length && <div className="scheduled-tasks-empty">Запланированных задач нет.</div>}
     <div className="scheduled-tasks-list">
       {tasks.map((task) => {
@@ -119,7 +111,7 @@ export function ScheduledTasksPanel() {
         const due = task.dueAt ? formatTime(task.dueAt) : "после завершения зависимостей";
         return <article className={"scheduled-task-card" + (task.overdue ? " scheduled-task-overdue" : "")} key={key}>
           <div className="scheduled-task-head">
-            <div><span className={"job-state job-state-" + task.state}>{task.overdue ? "просрочено · " : ""}{stateLabels[task.state] || task.state}</span><strong>{taskKindLabel(task.kind)}</strong></div>
+            <div><span className={"job-state job-state-" + task.state}>{task.overdue ? "просрочено · " : ""}{stateLabels[task.state] || task.state}</span><strong>Одноразовое продолжение</strong></div>
             <span className="scheduled-task-harness">{task.harness}</span>
           </div>
           <p className="scheduled-task-message">{task.message}</p>
@@ -132,7 +124,7 @@ export function ScheduledTasksPanel() {
             {task.reason && <div><dt>Причина</dt><dd>{task.reason}</dd></div>}
           </dl>
           <div className="scheduled-task-meta"><code>{task.id}</code>{task.requestId && <span>ключ · <code>{task.requestId}</code></span>}{task.sequence !== null && <span>выполнений · {task.sequence}</span>}</div>
-          {task.actions.length > 0 && <div className="scheduled-task-actions">{task.actions.map((action) => <button key={action} className={action === "disable" || action === "cancel" ? "danger-button" : "quiet-button"} disabled={saving !== undefined} onClick={() => void control(task, action)}>{saving === key ? "Сохраняю…" : actionLabel(action)}</button>)}</div>}
+          {task.actions.length > 0 && <div className="scheduled-task-actions">{task.actions.map((action) => <button key={action} className={"danger-button"} disabled={saving !== undefined} onClick={() => void control(task, action)}>{saving === key ? "Сохраняю…" : "Отменить"}</button>)}</div>}
         </article>;
       })}
     </div>

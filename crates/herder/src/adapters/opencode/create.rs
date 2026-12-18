@@ -6,6 +6,7 @@
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 
 use crate::{
     application::target::{NativeCreateControl, NativeCreateOutcome},
@@ -50,11 +51,24 @@ struct CreatedSession {
 #[derive(Debug, Clone)]
 pub struct OpenCodeCreateControl {
     connection: OpenCodeConnection,
+    /// Configured directory of the trusted profile. OpenCode places a created
+    /// session in the server's own working directory when no location is sent.
+    directory: Option<PathBuf>,
 }
 
 impl OpenCodeCreateControl {
     pub fn new(connection: OpenCodeConnection) -> Self {
-        Self { connection }
+        Self {
+            connection,
+            directory: None,
+        }
+    }
+
+    /// Bind the configured directory of the trusted profile. Only trusted
+    /// composition calls this; no MCP request reaches it.
+    pub fn with_profile_directory(mut self, directory: PathBuf) -> Self {
+        self.directory = Some(directory);
+        self
     }
 
     pub fn connection(&self) -> &OpenCodeConnection {
@@ -87,6 +101,7 @@ impl NativeCreateControl for OpenCodeCreateControl {
         {
             return NativeCreateOutcome::Unknown;
         }
+        let spec = locate(spec, self.directory.as_deref());
 
         // The request key is deliberately not sent as a made-up header or native
         // ID. OpenCode has no idempotency contract for this endpoint.
@@ -124,6 +139,21 @@ impl NativeCreateControl for OpenCodeCreateControl {
             native_session_id: created.id,
             parent_ref: created.parent_id,
         }
+    }
+}
+
+/// `location` is the documented `session.create` field; without it OpenCode
+/// uses the server's own working directory. A bound profile directory is the
+/// location of every delegated create. A location that trusted composition
+/// already chose (the owner-only create option) stands.
+fn locate(spec: SessionCreateSpec, directory: Option<&Path>) -> SessionCreateSpec {
+    if spec.location.is_some() {
+        return spec;
+    }
+    SessionCreateSpec {
+        location: directory
+            .map(|directory| serde_json::json!({"directory": directory.to_path_buf()})),
+        ..spec
     }
 }
 
@@ -339,6 +369,81 @@ mod tests {
         assert!(matches!(outcome, NativeCreateOutcome::Unknown));
         sleep(Duration::from_millis(250)).await;
         assert_eq!(fixture.stop().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn native_create_is_located_in_the_trusted_profile_directory() {
+        let fixture = Fixture::start(Duration::ZERO).await;
+        let control = control(&fixture, Duration::from_secs(2))
+            .await
+            .with_profile_directory(PathBuf::from("/trusted/profile-project"));
+        let outcome = control
+            .create_once("request-native-create-located", "")
+            .await;
+        assert!(matches!(outcome, NativeCreateOutcome::Confirmed { .. }));
+        let posts = fixture.stop().await;
+        assert_eq!(posts.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&posts[0]).unwrap(),
+            serde_json::json!({"location":{"directory":"/trusted/profile-project"}})
+        );
+        drop(control);
+    }
+
+    fn located(specification: &str, directory: Option<&Path>) -> Value {
+        let spec = if specification.is_empty() {
+            SessionCreateSpec::default()
+        } else {
+            serde_json::from_str(specification).unwrap()
+        };
+        serde_json::to_value(locate(spec, directory)).unwrap()
+    }
+
+    #[test]
+    fn trusted_directory_is_the_native_location_unless_composition_chose_one() {
+        let trusted = Some(Path::new("/trusted/profile-project"));
+        let there = serde_json::json!({"location":{"directory":"/trusted/profile-project"}});
+        assert_eq!(located("", trusted), there);
+        assert_eq!(
+            located(r#"{"title":"t"}"#, trusted),
+            serde_json::json!({"title":"t","location":{"directory":"/trusted/profile-project"}})
+        );
+        // An explicit null asks for the server default; the profile directory wins.
+        assert_eq!(located(r#"{"location":null}"#, trusted), there);
+        // The owner-only create option is a choice of trusted composition.
+        assert_eq!(
+            located(r#"{"location":{"directory":"/owner/chosen"}}"#, trusted),
+            serde_json::json!({"location":{"directory":"/owner/chosen"}})
+        );
+        // Without a bound profile directory the request is unchanged.
+        assert_eq!(located("", None), serde_json::json!({}));
+        assert_eq!(
+            located(r#"{"title":"t"}"#, None),
+            serde_json::json!({"title":"t"})
+        );
+    }
+
+    #[tokio::test]
+    async fn caller_fields_cannot_redirect_the_trusted_profile_directory() {
+        let fixture = Fixture::start(Duration::ZERO).await;
+        let control = control(&fixture, Duration::from_secs(2))
+            .await
+            .with_profile_directory(PathBuf::from("/trusted/profile-project"));
+        // Only the documented `location` is understood, and trusted composition
+        // alone composes it. Caller-shaped directory fields never reach the POST.
+        for specification in [
+            r#"{"cwd":"/elsewhere"}"#,
+            r#"{"directory":"/elsewhere"}"#,
+            r#"{"workingDirectory":"/elsewhere"}"#,
+        ] {
+            assert!(matches!(
+                control
+                    .create_once("request-native-create-redirect", specification)
+                    .await,
+                NativeCreateOutcome::Unknown
+            ));
+        }
+        assert!(fixture.stop().await.is_empty());
     }
 
     #[test]

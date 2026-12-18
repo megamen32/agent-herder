@@ -93,7 +93,7 @@ pub(super) fn bound_quota(
     reserve: u8,
     now: DateTime<Utc>,
 ) -> Option<BoundQuota> {
-    if provider != "codex"
+    if !crate::adapters::ahap_dispatch::manifest::quota_provider(provider)
         || connection_id.trim().is_empty()
         || reserve > 100
         || credential_sha256.len() != 64
@@ -163,7 +163,7 @@ pub(super) fn bound_quota(
 }
 
 fn codex_model_id(model: &str) -> Option<&str> {
-    let id = model.strip_prefix("codex/")?;
+    let id = crate::adapters::ahap_dispatch::manifest::quota_model(model)?;
     (!id.is_empty()
         && id
             .bytes()
