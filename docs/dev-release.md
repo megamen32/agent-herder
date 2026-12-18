@@ -124,3 +124,22 @@ node/store/authority/administrators/remote settings. Откат восстана
 выбор конфигурации. Это также позволяет вернуть прежний релиз без пары,
 если именно такой снимок был сохранён. История и политика хранилища при
 откате не удаляются.
+
+## Раннер ChatGPT выкатывается отдельно
+
+Адаптер ChatGPT и его страничные скрипты (`crates/herder/src/adapters/chatgpt/**`, в том числе `composer.js`) исполняет не
+`herder-http`, а бинарь `herder_native_stdio`: `herder-http` запускает его четыре экземпляра (`chatgpt-maha`,
+`chatgpt-pro100`, `chatgpt-maha-srv`, `chatgpt-pro100-srv`) из пути, который указан в профилях владельцев. Выкат
+`herder-http` этот бинарь не заменяет. Поэтому после PR под `crates/herder/src/adapters/**` (и другого кода, который
+собирается в раннер) нужен выкат раннера вместе с обычным unpaired-promote:
+
+    cargo build --locked --release --bin herder_native_stdio --manifest-path crates/herder/Cargo.toml
+    # положить в ~/herder-artifacts/browser-runners/<sha>/herder_native_stdio (не пишется группе и остальным)
+    python3 deploy/fleet/rollout-rust-http.py ... --chatgpt-runner <путь> <старый sha256> <новый sha256> --apply
+
+Проверка после выката: хэш работающих раннеров должен совпасть с собранным бинарём.
+
+    python3 deploy/fleet/check-runners.py crates/herder/target/release/herder_native_stdio
+
+Скрипт печатает `current` или `OLD` по каждому экземпляру и завершается с кодом 1, если какой-то раннер работает на другом
+бинаре. Без этой проверки правка адаптера может неделями не попадать в прод, пока сторож в `herder-http` уже новый.
