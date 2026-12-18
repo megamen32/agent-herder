@@ -8,6 +8,16 @@ use super::stall_watchdog::Status;
 /// Checks in a row without a usable snapshot before the watchdog stops waiting for one.
 pub const LIMIT: u32 = 6;
 
+/// Continuations the watchdog may send without ever reading the page. Without a snapshot it
+/// cannot tell that the work is done, so a finished chat would otherwise get the whole
+/// continuation budget, one «продолжай» every few minutes, before anyone is asked.
+pub const BLIND_MAX: u32 = 3;
+
+/// The continuation limit that applies while the page cannot be read.
+pub fn blind_budget(max: u32) -> u32 {
+    max.min(BLIND_MAX)
+}
+
 /// How long a run of checks must have gone without a snapshot before the watchdog acts.
 /// A turn of the adapters we watch lasts seconds to a couple of minutes; acting sooner
 /// would hit a turn that is still going.
@@ -96,6 +106,16 @@ mod tests {
                 "skips={skips} {status:?} actionable={actionable} blind={blind} continued={continued}"
             );
         }
+    }
+
+    #[test]
+    fn a_blind_session_gets_a_small_share_of_the_budget() {
+        for (max, expected) in [(0, 0), (1, 1), (3, 3), (4, 3), (20, 3), (u32::MAX, 3)] {
+            assert_eq!(blind_budget(max), expected, "{max}");
+        }
+        // Past it a person is asked, not another continuation sent.
+        assert_eq!(decide(LIMIT, Status::Idle, true, MIN_BLIND_SECS, BLIND_MAX, blind_budget(20)), Decision::Ask);
+        assert_eq!(decide(LIMIT, Status::Idle, true, MIN_BLIND_SECS, BLIND_MAX - 1, blind_budget(20)), Decision::Continue);
     }
 
     #[test]
