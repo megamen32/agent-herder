@@ -98,6 +98,8 @@ pub struct History {
     /// Order of the newest input the watchdog has seen. A turn is new only
     /// when its input is newer than this, never when an older input returns.
     pub order: i64,
+    /// When the current run of checks without a page snapshot began; 0 when there is none.
+    pub blind_since: u64,
 }
 
 static DONE: LazyLock<Regex> = LazyLock::new(|| {
