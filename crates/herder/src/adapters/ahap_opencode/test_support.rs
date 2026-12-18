@@ -1,4 +1,4 @@
-struct Temp(PathBuf);
+pub(super) struct Temp(pub(super) PathBuf);
 
 impl Drop for Temp {
     fn drop(&mut self) {
@@ -6,6 +6,6 @@ impl Drop for Temp {
     }
 }
 
-fn setup(mode: &str) -> (Temp, AhapOpenCode) {
+pub(super) fn setup(mode: &str) -> (Temp, AhapOpenCode) {
     setup_with_policy(mode, "opencode", SendMode::Start, "sesABC").unwrap()
 }
