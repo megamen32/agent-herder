@@ -17,7 +17,7 @@
 Журнал зависит от `ExecJournal`/`ExecError`/`PreparedExec` (из `native_receipt`) и `JournalSettlement`, поэтому:
 1. C04: `native_receipt` → `workflows_core::exec_receipt` (чистый, serde+sha2). Сделано.
 2. C05: `JournalValue`, `JournalSettlement`, `Journal`, чистые части `journal.rs` (`sequence_journal`, `stamp_journal`, `journal_revision`, `should_read_receipt`); `native_exec::ReplayLoader` остаётся в хосте, в ядро идёт через параметр-функцию. Сделано.
-3. C06: `resume` (чистая логика поверх `Journal`), `state`, `schedule` (чистые вычисления), `graph`, `definition`. (resume — сделано; state, schedule, graph, definition — дальше). + store_model (определения, триггеры, WorkflowFile, state-записи).
+3. C06: `resume` (чистая логика поверх `Journal`), `state`, `schedule` (чистые вычисления), `graph`, `definition`. (resume — сделано; state, schedule, graph, definition — дальше). + store_model (определения, триггеры, WorkflowFile, state-записи), graph.
 4. C07: порты хоста (трейты ask/exec/wait/state) и модель эффектов.
 5. C08: редьюсер `step` и барьеры квитанций (B01–B05).
 Каждый шаг: re-export в `herder::workflows`, тесты переезжают, JSON не меняется.
