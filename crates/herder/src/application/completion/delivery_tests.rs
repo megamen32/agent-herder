@@ -305,3 +305,13 @@ fn restart_and_unknown_preserve_the_original_wake_and_fence_stale_ack() {
     assert!(open().acquire_lease(&event, 2000).is_err());
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn busy_gate_is_not_logged_as_a_failed_notice_but_real_errors_are() {
+    use super::deliver::overdue_notice_failure;
+    assert!(overdue_notice_failure(Ok(Ok(()))).is_none());
+    assert!(overdue_notice_failure(Err("callback_store_busy")).is_none());
+    let line = overdue_notice_failure(Ok(Err(OutboxError::StoreUnavailable))).unwrap();
+    assert!(line.contains("could not be queued") && line.contains("StoreUnavailable"));
+    assert!(overdue_notice_failure(Err("other")).unwrap().ends_with("other"));
+}
