@@ -2,6 +2,29 @@
 //! journal. The page reports short codes only; a CDP failure carries its own message (for
 //! example "Another debugger is already attached"). Never the draft, an answer or a handle.
 
+/// The runner's stderr is /dev/null under the launcher, so the line goes to a file in its working
+/// directory (the instance home) as well. Best effort: a log must never fail a send.
+const FILE: &str = "native-diag.log";
+const MAX_BYTES: u64 = 1 << 20;
+
+fn needs_trim(len: u64) -> bool {
+    len >= MAX_BYTES
+}
+
+pub(super) fn emit(line: &str) {
+    use std::io::Write;
+    eprintln!("{line}");
+    let trim = std::fs::metadata(FILE).is_ok_and(|m| needs_trim(m.len()));
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true);
+    if trim { options.truncate(true); } else { options.append(true); }
+    if let Ok(mut file) = options.open(FILE) {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let _ = writeln!(file, "{at} {line}");
+    }
+}
+
 fn clean(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(160).collect()
 }
@@ -27,6 +50,12 @@ pub(super) fn page(op: &str, result: &serde_json::Value) -> Option<String> {
 /// The line for a failed CDP call.
 pub(super) fn cdp(op: &str, error: &dyn std::fmt::Debug) -> Option<String> {
     send_step(op).then(|| format!("chatgpt native op={} cdp_error={}", clean(op), clean(&format!("{error:?}"))))
+}
+
+#[test]
+fn the_log_file_is_cut_at_a_megabyte() {
+    assert!(!needs_trim(MAX_BYTES - 1));
+    assert!(needs_trim(MAX_BYTES));
 }
 
 #[test]
