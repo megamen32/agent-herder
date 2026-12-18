@@ -181,6 +181,7 @@ pub(super) fn reconcile(
         input.0 != s.input && input.1 != key,
         delivery.as_ref().map(|(_, state)| state.as_str()),
         receipt,
+        s.auto.waits,
     ) {
         // The continuation is the latest input now; its history carries over.
         Delivered => {
@@ -190,16 +191,14 @@ pub(super) fn reconcile(
             s.auto.waits = 0;
             return Ok(Proceed);
         }
-        Displaced => {
-            s.pending = None;
-            return Ok(Proceed);
-        }
+        Displaced => { s.pending = None; return Ok(Proceed); }
         // Nothing was sent, so the same key may be; the caller decides whether to.
         NotSent => {
             s.auto.waits = 0;
             return Ok(Redeliver);
         }
         Wait => s.due = turn.now.saturating_add(policy::POLL),
+        Settling => { s.auto.waits = s.auto.waits.saturating_add(1); s.due = turn.now.saturating_add(policy::POLL) }
         // The parent can reconcile this handoff without resending the input.
         HandingOff => {
             s.auto.waits = s.auto.waits.saturating_add(1);
