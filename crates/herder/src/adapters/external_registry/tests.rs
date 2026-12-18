@@ -244,21 +244,60 @@ fn empty_configuration_preserves_the_existing_route() {
 }
 
 #[test]
-fn default_backend_is_rust_except_zcode_browser_hermes_qoder() {
-    for h in ["codex", "claude", "opencode", "minimax-code", "fast-agent", "acp"] {
+fn default_backend_is_rust_except_browser_harnesses() {
+    let rust = [
+        "codex",
+        "claude",
+        "opencode",
+        "minimax-code",
+        "fast-agent",
+        "acp",
+        "zcode",
+        "hermes",
+        "qoder",
+    ];
+    for h in rust {
         assert_eq!(Backend::default_for(h), Backend::Rust, "{h}");
     }
-    for h in ["zcode", "chatgpt", "zai", "hermes", "qoder"] {
+    for h in ["chatgpt", "zai"] {
         assert_eq!(Backend::default_for(h), Backend::Ts, "{h}");
     }
 }
 
 #[test]
-fn zcode_without_choice_keeps_the_existing_route_even_with_an_entry() {
-    let raw = json!([{"harness":"zcode","command":"/bin/x"}]).to_string();
-    let registry = Registry::parse(Some(&raw)).unwrap();
-    assert!(matches!(
-        registry.resolve("zcode", "a", None, Path::new("/work")),
-        Ok(Route::Existing)
-    ));
+fn zcode_hermes_qoder_default_to_rust_and_fail_open_without_candidate() {
+    for h in ["zcode", "hermes", "qoder"] {
+        let raw = json!([{"harness":h,"command":"/bin/x"}]).to_string();
+        let registry = Registry::parse(Some(&raw)).unwrap();
+        assert!(
+            matches!(
+                registry.resolve(h, "a", None, Path::new("/work")),
+                Ok(Route::Rust(_))
+            ),
+            "{h}"
+        );
+        let empty = Registry::parse(None).unwrap();
+        assert!(
+            matches!(
+                empty.resolve(h, "a", None, Path::new("/work")),
+                Ok(Route::Existing)
+            ),
+            "{h}"
+        );
+    }
+}
+
+#[test]
+fn explicit_ts_overrides_the_rust_default_for_zcode_hermes_qoder() {
+    for h in ["zcode", "hermes", "qoder"] {
+        let raw = json!([{"harness":h,"command":"/bin/x"}]).to_string();
+        let registry = Registry::parse(Some(&raw)).unwrap();
+        assert!(
+            matches!(
+                registry.resolve(h, "a", Some(Backend::Ts), Path::new("/work")),
+                Ok(Route::Ts)
+            ),
+            "{h}"
+        );
+    }
 }

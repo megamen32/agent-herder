@@ -36,12 +36,12 @@ struct Entry {
 }
 
 impl Backend {
-    /// Backend used when a profile does not choose one. ZCode, the browser
-    /// harnesses and the unimportant Hermes/Qoder stay on TypeScript until
-    /// their Rust runners are ready.
+    /// Backend used when a profile does not choose one. The browser harnesses
+    /// (chatgpt, zai) stay on TypeScript until bezbrowser moves to Rust.
     pub fn default_for(harness: &str) -> Self {
         match harness {
-            "codex" | "claude" | "opencode" | "minimax-code" | "fast-agent" | "acp" => Self::Rust,
+            "codex" | "claude" | "opencode" | "minimax-code" | "fast-agent" | "acp" | "zcode"
+            | "hermes" | "qoder" => Self::Rust,
             _ => Self::Ts,
         }
     }
