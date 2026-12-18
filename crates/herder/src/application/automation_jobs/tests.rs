@@ -1,11 +1,10 @@
 use super::*;
-use super::helpers::now_ms;
 use std::fs;
 
 #[test]
 fn second_client_observes_running_job() {
-    let root = std::env::temp_dir().join(format!("herder-jobs-peer-{}", std::process::id()));
-    let path = root.join("jobs.json");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.json");
     let owner = JobRegistry::open(&path).unwrap();
     let job = owner.start("session-convert", "peer-read", None).unwrap();
     owner
@@ -13,14 +12,13 @@ fn second_client_observes_running_job() {
         .unwrap();
     let peer = JobRegistry::open(path).unwrap();
     let observed = peer.get(&job.id).unwrap().unwrap().state;
-    fs::remove_dir_all(root).unwrap();
     assert_eq!(observed, JobState::Running);
 }
 
 #[test]
 fn restart_marks_non_terminal_job_interrupted_and_keeps_terminal_receipt() {
-    let root = std::env::temp_dir().join(format!("herder-jobs-{}", now_ms()));
-    let path = root.join("jobs.json");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.json");
     let registry = JobRegistry::open(&path).unwrap();
     let job = registry
         .start("session-convert", "same-key", Some("session".into()))
@@ -46,7 +44,6 @@ fn restart_marks_non_terminal_job_interrupted_and_keeps_terminal_receipt() {
         reopened.get(&pending.id).unwrap().unwrap().state,
         JobState::Interrupted
     );
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -76,8 +73,8 @@ fn restart_does_not_make_a_cancel_requested_job_resumable() {
 
 #[test]
 fn interrupted_job_can_be_reopened_without_reopening_other_terminal_states() {
-    let root = std::env::temp_dir().join(format!("herder-jobs-resume-{}", now_ms()));
-    let path = root.join("jobs.json");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.json");
     let registry = JobRegistry::open(&path).unwrap();
     let job = registry.start("workflow", "resume", None).unwrap();
     drop(registry);
@@ -93,7 +90,6 @@ fn interrupted_job_can_be_reopened_without_reopening_other_terminal_states() {
         registry.resume_interrupted(&job.id).unwrap().unwrap().state,
         JobState::Completed
     );
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -155,8 +151,8 @@ fn native_exec_terminal_intent_survives_restart_but_explicit_cancel_wins() {
 
 #[test]
 fn reopened_job_reacquires_its_owner_lock() {
-    let root = std::env::temp_dir().join(format!("herder-jobs-reopen-lock-{}", now_ms()));
-    let path = root.join("jobs.json");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.json");
     let registry = JobRegistry::open(&path).unwrap();
     let job = registry.start("workflow", "resume-lock", None).unwrap();
     registry
@@ -170,13 +166,12 @@ fn reopened_job_reacquires_its_owner_lock() {
         observer.get(&job.id).unwrap().unwrap().state,
         JobState::Waiting
     );
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn reopen_releases_a_new_owner_lock_when_persist_fails() {
-    let root = std::env::temp_dir().join(format!("herder-jobs-reopen-error-{}", now_ms()));
-    let path = root.join("jobs.json");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.json");
     let registry = JobRegistry::open(&path).unwrap();
     let job = registry.start("workflow", "resume-error", None).unwrap();
     registry
@@ -193,7 +188,6 @@ fn reopen_releases_a_new_owner_lock_when_persist_fails() {
     observer
         .reopen(&job.id, |job| job.state = JobState::Waiting)
         .unwrap();
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
