@@ -1,0 +1,414 @@
+//! Owner startup: adapter opening, composition root and serve entry.
+use super::super::{
+    owner_enroll::profiles::{delivery_modes, profile},
+    owner_launch::Ids,
+    owner_policy::OwnerPolicy,
+    scoped_profile::{OpenedOwner, OwnerProfile},
+};
+use super::*;
+use herder::{
+    adapters::{
+        ahap::{AhapClient, AhapConfig},
+        ahap_opencode::{AhapOpenCode, AhapPortPolicy},
+    },
+    application::scoped_stop::{
+        automation::ScopedAutomationApplication,
+        automation_driver::{self, AutomationTick},
+        mcp_create::ScopedCreateApplication,
+        mcp_deliver::ScopedDeliverApplication,
+        mcp_task_server::ScopedTaskServer,
+        process_automation::ProcessAutomationApplication,
+        session_recovery::{RecoveryDiscovery, SessionRecovery},
+        task_reconcile::ScopedReceiptReconciler,
+        wait_automation::{DependencyRegistry, DependencySource, WaitAutomationApplication},
+    },
+    auth::identity::{
+        Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource, VerifiedPrincipal,
+    },
+    domain::{
+        adapter::SendMode,
+        address::{InstanceRef, NodeRef},
+    },
+    mcp::{
+        catalog::{self},
+        transport::ApplicationPort,
+    },
+    workflows::WorkflowApplication,
+};
+use std::{sync::Arc, time::Duration};
+
+pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
+    let registry = Arc::new(DependencyRegistry::new());
+    let fallback = opened.clone();
+    let binding = match build_with_registry(opened, registry.clone()) {
+        Ok(binding) => binding,
+        Err(error) => {
+            let reason = error.to_string();
+            eprintln!("owner adapter startup unavailable cause={reason}");
+            super::super::owner_unavailable::build_with_reason(fallback, registry.clone(), reason)?
+        }
+    };
+    registry.configure(vec![binding.source.clone()])?;
+    automation_driver::start(vec![binding.driver_owner()])?;
+    super::super::owner_multi::serve_bindings(vec![binding]).await
+}
+
+pub(crate) fn open_adapter(
+    owner: &OwnerProfile,
+    instance: &InstanceRef,
+) -> Result<(Arc<AhapOpenCode>, SendMode), Box<dyn std::error::Error>> {
+    let harness = owner.kind.clone();
+    let args = match &owner.ahap_script {
+        Some(script) => vec![script.to_string_lossy().into_owned()],
+        None if owner.has_ahap_runner() => vec![
+            "--harness".into(),
+            harness.clone(),
+            "--node".into(),
+            instance.node.0.clone(),
+            "--instance".into(),
+            instance.instance_id.clone(),
+        ],
+        None => return Err("missing trusted AHAP runner".into()),
+    };
+    let mut env = vec![
+        (
+            "HOME".into(),
+            owner.code_home.to_string_lossy().into_owned(),
+        ),
+        ("PATH".into(), "/usr/bin:/bin".into()),
+    ];
+    if let Some(endpoint) = owner.ahap_base_url.clone() {
+        env.push(("AHAP_OPENCODE_BASE_URL".into(), endpoint));
+    }
+    env.extend(owner.ahap_env.clone());
+    let local = profile(&harness);
+    if local.http_binding
+        && !env.iter().any(|(name, _)| name == "AHAP_OPENCODE_PASSWORD")
+        && let Some(password) = std::env::var_os("AHAP_OPENCODE_PASSWORD")
+    {
+        env.push((
+            "AHAP_OPENCODE_PASSWORD".into(),
+            password
+                .into_string()
+                .map_err(|_| "invalid password encoding")?,
+        ));
+    }
+    let config = AhapConfig {
+        instance_id: instance.instance_id.clone(),
+        harness: harness.clone(),
+        executable: owner.executable.clone(),
+        args,
+        cwd: owner.cwd.clone(),
+        env,
+        // Browser operations compose several existing 30-second transport calls
+        // (inventory, pinned-page lookup, account verification). The outer
+        // deadline must not kill a healthy inner call after only 20 seconds.
+        // Expiry still poisons the runner and never retries a mutation.
+        timeout: if local.browser {
+            herder::adapters::browser::BROWSER_RPC_TIMEOUT
+        } else if local.web_inventory {
+            // The SDK waits 30s for the queued user echo. Let it return its
+            // receipt timeout while the native turn continues to a terminal reply.
+            Duration::from_secs(40)
+        } else {
+            Duration::from_secs(20)
+        },
+    };
+    // The MCP controller gives Close -> Start ten seconds in total. Reserve
+    // three seconds for core/compat startup after bounded owner handshakes.
+    let client = AhapClient::open_bounded_startup(config, local.browser, Duration::from_secs(7))
+        .map_err(|error| -> Box<dyn std::error::Error> {
+            Box::new(super::super::owner_unavailable::AdapterStartupUnavailable(
+                format!("AHAP {harness} startup failed: {error:?}"),
+            ))
+        })?;
+    let (delivery_mode, initial_delivery_mode) =
+        delivery_modes(local.http_binding, client.capabilities());
+    let adapter = Arc::new(
+        AhapOpenCode::new_with_policy(
+            Arc::new(client),
+            instance.clone(),
+            owner.cwd.clone(),
+            "Herder".into(),
+            AhapPortPolicy {
+                harness: harness.clone(),
+                initial_delivery_mode,
+            },
+        )
+        .map_err(|_| "AHAP capabilities invalid")?,
+    );
+    Ok((adapter, delivery_mode))
+}
+pub fn build_with_registry(
+    opened: OpenedOwner,
+    registry: Arc<DependencyRegistry>,
+) -> Result<BoundOwner, Box<dyn std::error::Error>> {
+    let instance = InstanceRef {
+        node: NodeRef(opened.owner.node.clone()),
+        instance_id: opened.owner.instance.clone(),
+    };
+    let model_source = super::super::owner_policy::models::Source::profile(&opened.owner);
+    let canonical_chat_owner = opened.owner.canonical_chat_owner();
+    let harness = opened.owner.kind.clone();
+    let (adapter, delivery_mode) = match open_adapter(&opened.owner, &instance) {
+        Ok(adapter) => adapter,
+        Err(error) => {
+            let reason = error.to_string();
+            eprintln!(
+                "owner adapter startup unavailable harness={} instance={} cause={reason}",
+                harness, instance.instance_id
+            );
+            return super::super::owner_unavailable::build_with_reason(opened, registry, reason);
+        }
+    };
+    let native_queue =
+        super::super::owner_zcode::NativeQueue::from_profile(&opened.owner, &instance);
+    let local = profile(&harness);
+    let zcode_store = local.task_index.then(|| {
+        super::super::owner_zcode::Store::new(opened.owner.code_home.clone(), instance.clone())
+    });
+    let registration_probe = RegistrationProbe {
+        adapter: adapter.clone(),
+        zcode_store: zcode_store.clone(),
+        instance: instance.clone(),
+        harness: harness.clone(),
+    };
+    let recovery = opened.owner.browser_recovery;
+    if recovery.is_some() && !adapter.guarded_recovery_supported() {
+        return Err("browser recovery requires the guarded native send capability".into());
+    }
+    let handoff = recovery
+        .as_ref()
+        .and_then(|profile| profile.legacy_handoff.clone());
+    let automatic_continuation = adapter.automatic_continuation_supported();
+    let principal = PrincipalId(opened.owner.principal);
+    let identity = ConnectionIdentity::new(
+        Caller::Principal(VerifiedPrincipal {
+            id: principal.clone(),
+        }),
+        None,
+    );
+    let grants = vec![Grant {
+        principal: principal.clone(),
+        resource: PrivateResource::Resource(format!(
+            "instance:{}",
+            serde_json::to_string(&instance)?
+        )),
+        action: Action::Write,
+    }];
+    let policy = Arc::new(OwnerPolicy {
+        existing_sessions: opened.owner.existing_sessions,
+        principal,
+        instance: instance.clone(),
+        harness: harness.clone(),
+        generation: opened.generation,
+        db: opened.database,
+        gate: opened.gate,
+    });
+    let authority = Arc::new(
+        opened
+            .authority
+            .with_caller_session(opened.owner.caller_session.clone()),
+    );
+    let create = ScopedCreateApplication::new(
+        authority.clone(),
+        instance.instance_id.clone(),
+        grants.clone(),
+        adapter.clone(),
+        Arc::new(Ids),
+        Arc::new(Ids),
+        adapter.clone(),
+        adapter.clone(),
+        policy.clone(),
+        "9999-12-31T23:59:59Z".into(),
+    )
+    .map_err(|_| "invalid create policy")?
+    .with_named_cwd(opened.owner.restrict_cwd.then(|| opened.owner.cwd.clone()));
+    let create = Arc::new(match local {
+        p if p.thread_binding => {
+            create.with_codex_owner(policy.principal.0.clone(), opened.owner.restrict_cwd)
+        }
+        p if p.http_binding => {
+            create.with_opencode_owner(policy.principal.0.clone(), opened.owner.restrict_cwd)
+        }
+        _ => create,
+    });
+    let config = herder::application::process_bindings::ProcessRuntimeConfig::from_environment()?;
+    let mut deliver = ScopedDeliverApplication::new(
+        authority.clone(),
+        instance.clone(),
+        grants.clone(),
+        adapter.clone(),
+        adapter.clone(),
+        "9999-12-31T23:59:59Z".into(),
+    )
+    .map_err(|_| "invalid delivery policy")?
+    .with_delivery_mode(delivery_mode)
+    .map_err(|_| "unsupported delivery mode")?
+    .with_policy(policy.clone())
+    .with_automatic_continuation(automatic_continuation);
+    if let Some(config) = &config {
+        deliver = deliver.with_delivery_keys(Arc::new(
+            herder::application::delivery_keys::DeliveryKeyRegistry::new(config.resources.clone())?,
+        ));
+    }
+    let deliver = Arc::new(deliver);
+    // Only background deliveries use the adapter's typed automatic seam.
+    let mut automatic_deliver = ScopedDeliverApplication::new(
+        authority.clone(),
+        instance.clone(),
+        grants.clone(),
+        adapter.clone(),
+        Arc::new(adapter.for_automatic_continuation()),
+        "9999-12-31T23:59:59Z".into(),
+    )
+    .map_err(|_| "invalid automatic delivery policy")?
+    .with_delivery_mode(delivery_mode)
+    .map_err(|_| "unsupported automatic delivery mode")?
+    .with_policy(policy.clone())
+    .with_automatic_continuation(automatic_continuation);
+    if let Some(config) = &config {
+        automatic_deliver = automatic_deliver.with_delivery_keys(Arc::new(
+            herder::application::delivery_keys::DeliveryKeyRegistry::new(config.resources.clone())?,
+        ));
+    }
+    let automatic_deliver = Arc::new(automatic_deliver);
+    let automation = Arc::new(
+        ScopedAutomationApplication::new(
+            authority.clone(),
+            instance.clone(),
+            grants.clone(),
+            policy.clone(),
+            adapter.clone(),
+            automatic_deliver.clone(),
+            match delivery_mode {
+                SendMode::Queue => catalog::DeliveryMode::Queue,
+                _ => catalog::DeliveryMode::Start,
+            },
+        )
+        .with_automatic_continuation(automatic_continuation),
+    );
+    let reconciler = Arc::new(ScopedReceiptReconciler::new(
+        authority.clone(),
+        adapter.clone(),
+    ));
+    let resources = match &config {
+        Some(config) => Some(Arc::new(
+            herder::application::process_resources::ProcessResourceApplication::new(
+                config.clone(),
+            )?,
+        ) as Arc<dyn ApplicationPort>),
+        None => None,
+    };
+    let process = match config {
+        Some(config) => {
+            let process = Arc::new(
+                ProcessAutomationApplication::new(
+                    authority.clone(),
+                    instance.clone(),
+                    grants.clone(),
+                    policy.clone(),
+                    automatic_deliver.clone(),
+                    match delivery_mode {
+                        SendMode::Queue => catalog::DeliveryMode::Queue,
+                        _ => catalog::DeliveryMode::Start,
+                    },
+                    reconciler.clone(),
+                    config,
+                )?
+                .with_automatic_continuation(automatic_continuation),
+            );
+            Some(process)
+        }
+        None => None,
+    };
+    let source = Arc::new(DependencySource::new(
+        authority.clone(),
+        instance.clone(),
+        harness.clone(),
+        policy.principal.clone(),
+        grants.clone(),
+        policy.clone(),
+        adapter.clone(),
+    ));
+    let workflow_jobs = Arc::new(WorkflowApplication::open_jobs(&policy.db)?);
+    let waits = Arc::new(
+        WaitAutomationApplication::new(
+            source.clone(),
+            registry,
+            automatic_deliver.clone(),
+            match delivery_mode {
+                SendMode::Queue => catalog::DeliveryMode::Queue,
+                _ => catalog::DeliveryMode::Start,
+            },
+            reconciler.clone(),
+            policy.clone(),
+        )
+        .with_workflow_jobs(Some(workflow_jobs))
+        .with_owner_watchdog(adapter.clone())
+        .with_automatic_continuation(automatic_continuation)
+        .with_recovery_handoff(handoff, adapter.clone()),
+    );
+    let session_recovery = recovery.map(|profile| {
+        Arc::new(SessionRecovery::new(
+            authority.clone(),
+            adapter.clone(),
+            policy.clone(),
+            waits.clone(),
+            reconciler.clone(),
+            profile,
+            RecoveryDiscovery::new(adapter.clone(), grants.clone()),
+        )) as Arc<dyn AutomationTick>
+    });
+    let app = Arc::new(App {
+        models: super::super::owner_policy::models::Reader::new(model_source),
+        native_queue,
+        zcode_store,
+        registration_probe,
+        authority: authority.clone(),
+        instance: instance.clone(),
+        harness: harness.clone(),
+        grants: grants.clone(),
+        policy: policy.clone(),
+        adapter: adapter.clone(),
+        delivery_mode,
+        create,
+        deliver,
+        automation,
+        waits: waits.clone(),
+        process: process.clone(),
+        resources,
+    });
+    let app =
+        super::super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
+    let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
+        .with_request_limit(opened.owner.request_limit)
+        .with_owner_label(instance.instance_id.clone())
+        .with_create_policy(policy.clone())
+        .with_reconciler(reconciler);
+    Ok(BoundOwner {
+        canonical_chat_owner,
+        callback_mode: automatic_continuation.then_some(if delivery_mode == SendMode::Start {
+            catalog::DeliveryMode::Start
+        } else {
+            catalog::DeliveryMode::Queue
+        }),
+        callback_control: None,
+        callback_events: None,
+        adapter_available: true,
+        workflow_engine: false,
+        legacy_workflow_owner: false,
+        autopilot: None,
+        session_recovery,
+        server,
+        policy,
+        instance,
+        process,
+        harness,
+        waits,
+        source,
+        identity,
+        caller_session: opened.owner.caller_session.clone(),
+        startup_reason: None,
+    })
+}
