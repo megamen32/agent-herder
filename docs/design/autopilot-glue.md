@@ -160,11 +160,20 @@ off при позднем вердикте и отсутствие активн�
   «reconcile by delivery key», без повтора.
 - `stop` (StopRun): job по `request_key` `name:manual:digest(run_key)` -> `jobs.cancel` -> `app.cancel`.
 
-Не смонтировано (явная ошибка в `Edges`, повтора нет):
-- `enqueue` (AskSummarizer/AskLeader): `ask()` существует только внутри запуска workflow; отдельной
-  точки входа для шага нет, очередь `ask_queue` не сохраняется нигде.
-- `callback` (CallbackClaude): `McpTaskServer::callback_deliver` требует экземпляр сервера, которого
-  нет в шаге автопилота.
+- `enqueue` (AskSummarizer/AskLeader): `production_ask.rs` -> `ask_run.rs`. Открытые `autopilot-ask`
+  запуски (`start_run_with_request_key`, ключ запуска = ключ ask) образуют очередь по сессии; старт
+  только за головой сессии (`executor::owns_turn`). Тело запуска: один `ask(args.prompt)`, ответ —
+  результат запуска. Квитанция для тика: `ask_run::receipt_for` (только завершённый запуск).
+  Ограничение: ask за головой сессии возвращает ошибку «behind», и ничто его не перезапускает, пока
+  цикл тика не будет подключён (см. ниже).
+- `callback` (CallbackClaude): `production_callback.rs`, тот же запрос `Deliver::Session` и ключ
+  `callback:<sha256(ключ эпизода)>`, что у `McpTaskServer::callback_deliver`, но через
+  `WorkflowHost.deliver` (процесс владельца не нужен). Режим `Start`. Неоднозначный исход — ошибка без повтора.
+
+Не смонтировано:
+- Цикл тика в production: нет реализации `DiscoveryEdge` (CAS записи чата) и наблюдения из пассивного
+  читателя; `run_once` в production не вызывается, поэтому квитанции `ask_receipt` некуда подать и
+  `behind`-запуски не перезапускаются.
 
 Cron:
 - `cron::tick` с `BackoffStore` (`cron_state.rs`): при выключенном `AGENT_HERDER_AUTOPILOT_DISCOVERY`
@@ -172,3 +181,6 @@ Cron:
   запись с чередованием writer-ключа, как в CAS записи чата).
 - Регистрация `* * * * *` как automation не сделана: тело workflow исполняется в TS-песочнице, которая
   не может вызвать Rust-шаг (`herder()` только читает). Нужен отдельный тип automation с Rust-обработчиком.
+  Не сделано и в этом PR: нужен вызов из песочницы в Rust (новый native call kind), сборка
+  `BackoffStore`, `BrowserMcp`, identity и списка аккаунтов, и регистрация только при включённом флаге
+  (иначе каждую минуту пишется запуск даже при выключенном флаге).

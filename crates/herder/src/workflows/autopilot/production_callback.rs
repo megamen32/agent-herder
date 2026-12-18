@@ -1,0 +1,121 @@
+//! Edge for `Edges::callback`: the Claude parent thread is woken through the workflow host's
+//! deliver port, with the same catalog request and `callback:<sha256>` key that
+//! `McpTaskServer::callback_deliver` builds. The key is the pause episode key, so a retry of
+//! the same episode is the same delivery.
+use super::executor::pause_text;
+use crate::mcp::catalog;
+use crate::workflows::remote_poll::delivery_may_have_landed;
+use rmcp::model::CallToolResult;
+use sha2::{Digest, Sha256};
+
+pub const UNREACHABLE: &str = "callback unavailable: the workflow host has no deliver port";
+pub const UNKNOWN: &str = "callback outcome unknown: reconcile by callback key, do not resend";
+pub const REFUSED: &str = "callback refused by the parent thread; nothing was delivered";
+
+/// Pure: the stable request key, identical to `McpTaskServer::callback_deliver`.
+pub fn callback_request_key(key: &str) -> String {
+    let digest: String = Sha256::digest(key.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    format!("callback:{digest}")
+}
+
+/// Pure: the deliver request that wakes `thread`. A callback starts a new turn in the parent.
+pub fn callback_request(thread: &str, key: &str, message: &str) -> catalog::Request {
+    catalog::Request::Deliver(catalog::Deliver::Session {
+        settings: None,
+        session_ref: thread.to_owned(),
+        message: message.to_owned(),
+        attachments: None,
+        mode: catalog::DeliveryMode::Start,
+        request_key: callback_request_key(key),
+        sender: None,
+        expected_turn: None,
+    })
+}
+
+/// Pure: the outcome of one deliver call. A reply that may have landed is never reported as sent.
+pub fn outcome(received: Option<&CallToolResult>) -> Result<(), &'static str> {
+    match received {
+        None => Err(UNREACHABLE),
+        Some(result) if result.is_error != Some(true) => Ok(()),
+        Some(result) if delivery_may_have_landed(result) => Err(UNKNOWN),
+        Some(_) => Err(REFUSED),
+    }
+}
+
+/// Effect: one deliver call through the workflow host. The message is the pause notice.
+pub async fn deliver(app: &crate::workflows::WorkflowApplication, key: &str, thread: &str, reason: &str) -> Result<(), String> {
+    let host = app.host.as_ref().ok_or(UNREACHABLE)?;
+    let request = callback_request(thread, key, &pause_text(reason));
+    let received = host.deliver.call(&host.identity, request).await;
+    outcome(received.as_ref()).map_err(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn autopilot_callback_key_matches_sha256_of_key() {
+        // sha256("abc") and sha256("") are the standard test vectors.
+        assert_eq!(
+            callback_request_key("abc"),
+            "callback:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        );
+        assert_eq!(
+            callback_request_key(""),
+            "callback:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        );
+    }
+
+    #[test]
+    fn autopilot_callback_request_table() {
+        let cases = [("thread-1", "pause:a", "text"), ("", "", "")];
+        for (thread, key, message) in cases {
+            match callback_request(thread, key, message) {
+                catalog::Request::Deliver(catalog::Deliver::Session {
+                    session_ref,
+                    message: got,
+                    mode,
+                    request_key,
+                    expected_turn,
+                    ..
+                }) => {
+                    assert_eq!(session_ref, thread);
+                    assert_eq!(got, message);
+                    assert!(matches!(mode, catalog::DeliveryMode::Start));
+                    assert_eq!(request_key, callback_request_key(key));
+                    assert!(expected_turn.is_none());
+                }
+                _ => panic!("request is not a session deliver"),
+            }
+        }
+    }
+
+    #[test]
+    fn autopilot_callback_outcome_table() {
+        let plain = || CallToolResult::structured(json!({"ok": true}));
+        let refused = || {
+            let mut result = CallToolResult::structured(json!({"code": "refused"}));
+            result.is_error = Some(true);
+            result
+        };
+        let unknown = || {
+            let mut result = CallToolResult::structured(json!({"effect": "unknown"}));
+            result.is_error = Some(true);
+            result
+        };
+        let ok = plain();
+        let no = refused();
+        let maybe = unknown();
+        let cases: [(&str, Option<&CallToolResult>, Result<(), &str>); 4] = [
+            ("no port", None, Err(UNREACHABLE)),
+            ("accepted", Some(&ok), Ok(())),
+            ("refused", Some(&no), Err(REFUSED)),
+            ("may have landed", Some(&maybe), Err(UNKNOWN)),
+        ];
+        for (name, received, expected) in cases {
+            assert_eq!(outcome(received), expected, "{name}");
+        }
+    }
+}

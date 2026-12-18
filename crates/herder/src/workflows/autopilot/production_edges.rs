@@ -2,7 +2,7 @@
 //! function below, and each effect calls an existing function (docs/design/autopilot-glue.md).
 //! Methods whose existing function cannot be reached from a chat step answer with an explicit
 //! error instead of a guess; the executor never resends on those errors.
-use super::{ask_queue::Ask, live::Edges};
+use super::{ask_queue::Ask, live::Edges, production_ask, production_callback};
 use crate::adapters::browser::BrowserSubmitError;
 use crate::adapters::cdp::CdpTargetIdentity;
 use crate::adapters::chatgpt::passive;
@@ -10,10 +10,6 @@ use crate::application::browser_chat_parent::BrowserMcp;
 use crate::workflows::{WorkflowApplication, digest};
 use std::sync::Arc;
 
-pub const NOT_WIRED_ASK: &str =
-    "ask not wired: workflow ask() runs only inside a workflow run, there is no standalone entry";
-pub const NOT_WIRED_CALLBACK: &str =
-    "callback not wired: McpTaskServer::callback_deliver has no handle in the autopilot step";
 pub const NO_TAB: &str = "chat tab is not open; nothing was sent";
 
 /// The open chat that Deliver and Notify write into. Built at the process edge.
@@ -78,8 +74,9 @@ impl Chat {
 }
 
 impl Edges for Production<'_> {
-    async fn enqueue(&self, _ask: &Ask) -> Result<(), String> {
-        Err(NOT_WIRED_ASK.into())
+    /// Effect: admit the ask as a standalone `agent.ask` run, serialized per session.
+    async fn enqueue(&self, ask: &Ask) -> Result<(), String> {
+        production_ask::admit_ask(self.app, ask)
     }
 
     async fn deliver(&self, key: &str, text: &str) -> Result<(), String> {
@@ -90,8 +87,9 @@ impl Edges for Production<'_> {
         self.chat.send(key, text).await
     }
 
-    async fn callback(&self, _key: &str, _thread: &str, _reason: &str) -> Result<(), String> {
-        Err(NOT_WIRED_CALLBACK.into())
+    /// Effect: wake the Claude parent thread through the workflow host's deliver port.
+    async fn callback(&self, key: &str, thread: &str, reason: &str) -> Result<(), String> {
+        production_callback::deliver(self.app, key, thread, reason).await
     }
 
     /// Effect: the existing cancel path for the admitted run of `run_key`. A run that was never
