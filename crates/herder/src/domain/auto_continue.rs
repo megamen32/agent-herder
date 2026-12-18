@@ -270,6 +270,9 @@ pub enum Pending {
     Wait,
     /// It may have arrived: the background reconcile of unknown sends still has time to settle it.
     Settling,
+    /// Still unproven once that time is up. Sending it again is harmless, so the watchdog goes on
+    /// with a warning; its ordinary checks resend only if the page shows no progress.
+    Unproven,
 }
 
 /// Checks (one `POLL` apart) to leave an unconfirmed send to that reconcile before a person is
@@ -296,6 +299,7 @@ pub fn pending(ours: bool, displaced: bool, delivery: Option<&str>, receipt: boo
         match (delivery, receipt) {
             (Some("confirmed" | "admitted"), true) => Delivered,
             (Some("unknown"), false) if waits < SETTLE_CHECKS => Settling,
+            (Some("unknown"), false) => Unproven,
             _ => Ask,
         }
     } else {
@@ -543,9 +547,9 @@ mod tests {
             // Ours with an unknown outcome: left to the reconcile for a while, then a person decides.
             (true, false, Some("unknown"), false, 0, Pending::Settling),
             (true, false, Some("unknown"), false, SETTLE_CHECKS - 1, Pending::Settling),
-            (true, false, Some("unknown"), false, SETTLE_CHECKS, Pending::Ask),
-            (true, false, Some("unknown"), false, u32::MAX, Pending::Ask),
-            // Ours without proof: a person decides, and it is never resent.
+            (true, false, Some("unknown"), false, SETTLE_CHECKS, Pending::Unproven),
+            (true, false, Some("unknown"), false, u32::MAX, Pending::Unproven),
+            // Other doubts about ours still go to a person.
             (true, false, Some("unknown"), true, 0, Pending::Ask),
             (true, false, Some("confirmed"), false, 0, Pending::Ask),
             (true, false, Some("admitted"), false, 0, Pending::Ask),

@@ -176,15 +176,17 @@ pub(super) fn reconcile(
         )
     });
     // Another input took over only when the latest one is neither ours nor the one we watched.
-    match policy::pending(
+    let outcome = policy::pending(
         input.1 == key,
         input.0 != s.input && input.1 != key,
         delivery.as_ref().map(|(_, state)| state.as_str()),
         receipt,
         s.auto.waits,
-    ) {
+    );
+    if outcome == Unproven { warn("continuation_unproven; going on"); }
+    match outcome {
         // The continuation is the latest input now; its history carries over.
-        Delivered => {
+        Delivered | Unproven => {
             s.pending = None;
             s.input = input.0.clone();
             s.auto.attempts = 0;
@@ -224,13 +226,7 @@ pub(super) fn reconcile(
         Ask => {
             if !s.auto.asked {
                 warn("continuation_unconfirmed");
-                record_readiness(
-                    writer,
-                    &turn.session,
-                    &key,
-                    turn.now,
-                    Readiness::GaveUp(NOT_CONFIRMED),
-                );
+                record_readiness(writer, &turn.session, &key, turn.now, Readiness::GaveUp(NOT_CONFIRMED));
             }
             s.auto.asked = true;
             s.due = turn
