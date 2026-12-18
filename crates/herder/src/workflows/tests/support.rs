@@ -177,3 +177,165 @@ pub(super) async fn cancellation_after_stop_response(response: Value) -> JobReco
     wait_for_cancel_attempt(&application, &job.id).await;
     application.jobs.get(&job.id).unwrap().unwrap()
 }
+
+#[cfg(target_os = "linux")]
+pub(super) async fn cancel_native_with_ai_inflight(change_policy: bool) {
+    use crate::application::process_bindings::ProcessRuntimeConfig;
+    use crate::process::ExecutionStore;
+    use native_policy::{NativeExecConfig, NativeExecPolicy};
+
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let runtime: ProcessRuntimeConfig = serde_json::from_value(json!({
+        "version":1,"node_ref":"test-node","worker":std::env::current_exe().unwrap(),
+        "execution_root":directory.path().join("processes"),"administrators":["owner"],
+        "resources":{"storage_id":"test","authority_node":"test-node","root":directory.path().join("resources"),"schema":"v1","route":{"type":"local"}}
+    })).unwrap();
+    let config: NativeExecConfig = serde_json::from_value(json!({
+        "enabled":true,"uid":unsafe{libc::geteuid()},"gid":unsafe{libc::getegid()},
+        "allowed_cwds":[workspace],"default_cwd":workspace,
+        "isolation":{"kind":"trusted_user"}
+    }))
+    .unwrap();
+    let policy = NativeExecPolicy::new(
+        config.clone(),
+        "owner",
+        "test-node",
+        "test-instance",
+        "test-generation",
+        &runtime,
+        vec![directory.path().join("owner.db")],
+    )
+    .unwrap();
+    let executor = Arc::new(NativeExec::new(
+        ExecutionStore::open(&runtime.execution_root, &runtime.node_ref).unwrap(),
+        runtime.worker.clone(),
+        policy,
+        principal(),
+        "test-instance".into(),
+    ));
+    let stops = Arc::new(AtomicUsize::new(0));
+    let port: Arc<dyn ApplicationPort> = Arc::new(CountingDeliver(stops.clone(), None));
+    let Ok(application) = Arc::try_unwrap(hosted(directory.path(), port.clone())) else {
+        panic!("fixture has a unique application");
+    };
+    let mut application = Arc::new(application.with_native_exec(executor.clone()));
+    application.attach_reads(port);
+    let job = application
+        .jobs
+        .start("workflow", "native-ai-cancel", None)
+        .unwrap();
+    let prepared = executor
+        .prepare("owner", &job.id, "0:exec", &json!({"argv":["/bin/true"]}))
+        .unwrap();
+    application.jobs.update(&job.id,|job| {
+        job.state = JobState::Waiting;
+        job.metadata = Some(json!({"owner_principal":"owner","owner_instance_id":"test-instance",
+            "native_exec_policy":executor.policy_generation(),"native_exec_protocol":1}));
+        job.result = Some(json!({"journal":{},"pending":[
+            {"key":"0:exec","kind":"exec","args":{"optionsHash":prepared.options_hash}},
+            {"key":"1:agent.ask","kind":"agent.ask","args":{}}
+        ],"dispatch":{"0:exec":{"nativeExec":prepared},"1:agent.ask":{"session_ref":"session:child"}}}));
+    }).unwrap();
+    let inflight = format!("{}:1:agent.ask", job.id);
+    application
+        .inflight
+        .lock()
+        .unwrap()
+        .insert(inflight.clone(), job.id.clone());
+    application.jobs.cancel(&job.id).unwrap();
+    if change_policy {
+        let policy = NativeExecPolicy::new(config, "owner", "test-node", "test-instance", "rotated-generation", &runtime,
+            vec![directory.path().join("owner.db")]).unwrap().with_authority_check(Arc::new(|| false));
+        let replacement = Arc::new(NativeExec::new(ExecutionStore::from_existing_root(&runtime.execution_root).unwrap(),
+            runtime.worker.clone(), policy, principal(), "test-instance".into()));
+        let Ok(existing) = Arc::try_unwrap(application) else { panic!("fixture owns its engine"); };
+        application = Arc::new(existing.with_native_exec(replacement));
+    }
+    application.cancel(&job.id);
+    let process = ExecutionStore::from_existing_root(&runtime.execution_root)
+        .unwrap()
+        .status(&prepared.execution_id)
+        .unwrap();
+    assert!(
+        process
+            .record
+            .receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.tree_complete && !receipt.process_may_be_running),
+        "AI dispatch must not delay retirement of an owned native execution"
+    );
+    assert_eq!(
+        application.jobs.get(&job.id).unwrap().unwrap().state,
+        JobState::Cancelling
+    );
+    assert_eq!(stops.load(Ordering::SeqCst), 0);
+    application.inflight.lock().unwrap().remove(&inflight);
+    application.cancel(&job.id);
+    assert_eq!(
+        terminal(&application, &job.id).await.state,
+        JobState::Cancelled
+    );
+    assert_eq!(stops.load(Ordering::SeqCst), 1);
+}
+
+/// main holds A, B; `merged` stayed behind; `squashed` carries one commit whose patch was
+/// cherry-picked onto main; `ahead` holds two fresh commits in a worktree; `remote-work`
+/// exists only as a remote-tracking branch.
+pub(super) fn fixture_repository(repo: &Path) {
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let commit = |message: &str| {
+        std::fs::write(repo.join(format!("{message}.txt")), message).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", message]);
+    };
+    std::fs::create_dir_all(repo).unwrap();
+    git(&["init", "-q", "-b", "main"]);
+    commit("a");
+    commit("b");
+    git(&["branch", "merged"]);
+    git(&["switch", "-q", "-c", "squashed"]);
+    commit("c");
+    // main moves on first, so the cherry-pick becomes a separate commit with the same patch.
+    git(&["switch", "-q", "main"]);
+    commit("base-after");
+    git(&["cherry-pick", "squashed"]);
+    git(&["branch", "ahead"]);
+    git(&["worktree", "add", "-q", "../ahead", "ahead"]);
+    for name in ["d", "e"] {
+        std::fs::write(repo.join(format!("../ahead/{name}.txt")), name).unwrap();
+        git(&["-C", "../ahead", "add", "-A"]);
+        git(&["-C", "../ahead", "commit", "-q", "-m", name]);
+    }
+    git(&["switch", "-q", "-c", "remote-work"]);
+    commit("f");
+    git(&["switch", "-q", "main"]);
+    git(&[
+        "update-ref",
+        "refs/remotes/origin/remote-work",
+        "remote-work",
+    ]);
+    git(&["branch", "-q", "-D", "remote-work"]);
+}
