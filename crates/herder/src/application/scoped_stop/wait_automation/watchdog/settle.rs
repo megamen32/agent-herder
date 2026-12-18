@@ -17,13 +17,14 @@ pub(super) fn cutoff(now_secs: u64) -> Option<String> {
     Some(chrono::DateTime::from_timestamp(secs, 0)?.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
-/// Settles the unknown auto-continue intents of one session that are old enough, and the
+/// Settles the unknown intents of one session that are old enough, except those whose key starts
+/// with `keep_prefix` (a create's first send is reconciled by its own task), and the
 /// dispatch phases that keep them in flight. They end as `rejected`, the state a send takes
 /// when no receipt will ever confirm it. Returns how many were settled.
-pub(super) fn stale_unknown(c: &Connection, principal: &str, session: &str, prefix: &str, now_secs: u64) -> rusqlite::Result<usize> {
+pub(super) fn stale_unknown(c: &Connection, principal: &str, session: &str, keep_prefix: &str, now_secs: u64) -> rusqlite::Result<usize> {
     let Some(before) = cutoff(now_secs) else { return Ok(0) };
-    let like = format!("{prefix}%");
-    let stale = "principal=?1 AND target=?2 AND request_key LIKE ?3 AND state='unknown' AND native_receipt IS NULL AND updated_at<?4";
+    let like = format!("{keep_prefix}%");
+    let stale = "principal=?1 AND target=?2 AND request_key NOT LIKE ?3 AND state='unknown' AND native_receipt IS NULL AND updated_at<?4";
     c.execute(
         &format!("UPDATE humanstop_dispatches SET phase='finished', updated_at=?5 WHERE phase IN ('claimed','handing_off') AND intent_id IN (SELECT intent_id FROM intents WHERE {stale})"),
         params![principal, session, like, before, before],
@@ -48,12 +49,13 @@ fn only_old_unknown_continuations_of_the_session_are_settled() {
          INSERT INTO intents VALUES ('fresh','p','s','auto-continue:b','unknown',NULL,'2026-12-18T05:49:40Z');
          INSERT INTO intents VALUES ('receipt','p','s','auto-continue:c','unknown','r','2026-12-18T05:40:00Z');
          INSERT INTO intents VALUES ('other','p','t','auto-continue:d','unknown',NULL,'2026-12-18T05:40:00Z');
+         INSERT INTO intents VALUES ('manual','p','s','e2e-manual:f','unknown',NULL,'2026-12-18T05:40:00Z');
          INSERT INTO intents VALUES ('plain','p','s','create-prompt:e','unknown',NULL,'2026-12-18T05:40:00Z');
          INSERT INTO humanstop_dispatches VALUES ('old','handing_off','2026-12-18T05:40:00Z');
          INSERT INTO humanstop_dispatches VALUES ('fresh','handing_off','2026-12-18T05:49:40Z');",
     )
     .unwrap();
-    assert_eq!(stale_unknown(&c, "p", "s", "auto-continue:", 1_797_573_000).unwrap(), 1);
+    assert_eq!(stale_unknown(&c, "p", "s", "create-prompt:", 1_797_573_000).unwrap(), 2);
     let states: Vec<(String, String)> = c
         .prepare("SELECT intent_id, state FROM intents ORDER BY intent_id")
         .unwrap()
@@ -61,7 +63,7 @@ fn only_old_unknown_continuations_of_the_session_are_settled() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    let want = [("fresh", "unknown"), ("old", "rejected"), ("other", "unknown"), ("plain", "unknown"), ("receipt", "unknown")];
+    let want = [("fresh", "unknown"), ("manual", "rejected"), ("old", "rejected"), ("other", "unknown"), ("plain", "unknown"), ("receipt", "unknown")];
     assert_eq!(states, want.map(|(a, b)| (a.to_owned(), b.to_owned())));
     let phase: String = c.query_row("SELECT phase FROM humanstop_dispatches WHERE intent_id='old'", [], |r| r.get(0)).unwrap();
     assert_eq!(phase, "finished");
