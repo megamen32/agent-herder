@@ -58,8 +58,28 @@ impl From<AhapError> for ReadFailure {
     }
 }
 
+/// Short codes only (never the message): what the owner process answered to a failed read.
+fn remote_line(error: &Value) -> String {
+    let code = |v: &Value| -> String {
+        match v {
+            Value::String(s) => s.chars().filter(|c| !c.is_control()).take(60).collect(),
+            Value::Number(n) => n.to_string(),
+            _ => "-".into(),
+        }
+    };
+    format!("code={} data_error={} stage={}", code(&error["code"]), code(&error["data"]["error"]), code(&error["data"]["stage"]))
+}
+
+#[test]
+fn the_remote_line_carries_codes_and_never_the_message() {
+    let line = remote_line(&json!({"code": -32000, "message": "private text", "data": {"error": "preflight", "stage": "read\nx"}}));
+    assert_eq!(line, "code=-32000 data_error=preflight stage=readx");
+    assert_eq!(remote_line(&json!({})), "code=- data_error=- stage=-");
+}
+
 impl ReadFailure {
     pub(super) fn remote(error: &Value) -> Self {
+        eprintln!("ahap: remote read error {}", remote_line(error));
         match error["data"]["error"].as_str() {
             Some("rate_limited") => Self::RateLimited(error["data"]["retry_after_ms"].as_u64()),
             Some("identity_mismatch") => Self::Identity,
