@@ -1,6 +1,7 @@
 //! Instance-bound AHAP v0.1 JSON-RPC over stdio.
 //! Mutations are never retried: a write, timeout or disconnect can leave an
 //! unknown outcome. Transport errors are not evidence of native non-admission.
+mod env;
 mod shutdown;
 mod read_failure;
 pub use read_failure::ReadFailure;
@@ -387,8 +388,7 @@ impl AhapClient {
         let mut cmd = Command::new(&config.executable);
         cmd.args(&config.args)
             .current_dir(&config.cwd)
-            .env_clear()
-            .envs(config.env.iter().map(|(k, v)| (k, v)))
+            .env_clear().envs(env::forwarded(&config.env, |name| std::env::var(name).ok()))
             .env("AHAP_VERSION", "0.1")
             .env("AHAP_HARNESS", &config.harness)
             .env("AHAP_ROLE", "adapter")
