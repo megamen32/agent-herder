@@ -3,7 +3,7 @@ use reqwest::Method;
 use std::time::Duration;
 
 pub(super) fn prompt(opts: Value) -> Reply {
-    if opts.get("attachments").is_some() {
+    if opts.get("attachments").is_some() || opts["origin"] == "automation" {
         return Err(BAD);
     }
     let o: wire::SendMessageOptions = serde_json::from_value(opts).map_err(|_| BAD)?;
@@ -27,6 +27,36 @@ pub(super) fn prompt(opts: Value) -> Reply {
         body["metadata"] = json!({"agentHerderInputId":key});
     }
     Ok(body)
+}
+
+pub(super) fn automatic(opts: &Value) -> Result<(&str, &str), Fault> {
+    if opts["origin"] != "automation" || opts["queue"] != true || opts["steer"] == true {
+        return Err(BAD);
+    }
+    let mut checked = opts.clone();
+    checked.as_object_mut().ok_or(BAD)?.remove("origin");
+    prompt(checked)?;
+    Ok((opts["inputId"].as_str().ok_or(BAD)?, opts["message"].as_str().ok_or(BAD)?))
+}
+
+pub(super) async fn continue_turn(peer: &OpenCodeConnection, addr: &SessionAddress, opts: &Value) -> Reply {
+    use herder::adapters::opencode::control::OpenCodeSessionControl;
+    use herder::domain::adapter::{DispatchPlan, RequestKey, SendMode, SubmitError};
+    let (key, text) = automatic(opts)?;
+    let plan = DispatchPlan { target: addr.clone(), mode: SendMode::Queue, expected_turn: None };
+    let result = OpenCodeSessionControl::new(peer.clone())
+        .submit_automatic_continuation(plan, text, &RequestKey(key.into())).await;
+    let mut out = json!({"sessionId":addr.native_session_id,"inputId":key,"ok":false});
+    match result {
+        Ok(admission) => {
+            out["ok"] = json!(true);
+            out["admitted"] = json!(true);
+            out["nativeInputMessageId"] = json!(admission.receipt.native_id);
+        }
+        Err(SubmitError::DefinitelyNotSent { .. }) => out["notSubmitted"] = json!(true),
+        Err(_) => out["admissionUnknown"] = json!(true),
+    }
+    Ok(out)
 }
 
 fn message_id(s: &str) -> bool {

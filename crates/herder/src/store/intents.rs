@@ -335,7 +335,7 @@ mod tests {
                 FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
                 |_| Ok(super::super::WRITER_VERSION),
             )?;
-            Ok(Writer { connection })
+            Ok(Writer { connection: connection.into() })
         };
         let mut observer = open()?;
         observer.connection.execute_batch(super::super::SCHEMA)?;
@@ -477,7 +477,7 @@ mod tests {
                 FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
                 |_| Ok(1),
             )?;
-            Ok(Writer { connection })
+            Ok(Writer { connection: connection.into() })
         };
         let mut writer = open()?;
         writer.connection.execute_batch(super::super::SCHEMA)?;

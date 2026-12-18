@@ -7,6 +7,7 @@ pub mod adapters {
     pub mod opencodex_live_quota;
     pub mod openrouter_credits;
     pub mod quota_envelope;
+    pub mod plan_pool;
     pub mod quota_providers;
     pub(crate) use legacy_autopilot::legacy_autopilot_harness;
     pub mod ahap;
@@ -42,6 +43,7 @@ pub mod adapters {
         pub mod create;
         pub mod read;
         mod recovery_quota;
+        pub mod watchdog;
     }
     pub mod chatgpt;
     pub mod deepseek;
@@ -97,6 +99,7 @@ pub mod application {
     pub mod model_quotas;
     pub mod models;
     pub mod plan_accounts;
+    pub mod plan_credentials;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod process_bindings;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -133,11 +136,13 @@ pub mod domain {
     pub mod auto_continue;
     pub mod completion;
     pub mod harness_caps;
+    pub mod lease_holder;
     pub mod recovery;
     pub mod resource;
     pub mod stall_watchdog;
     pub mod transcript;
     pub mod turn_settings;
+    pub mod unobserved;
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -163,6 +168,7 @@ pub mod mcp {
     pub mod await_turn;
     pub mod catalog;
     pub mod lax_int;
+    pub mod limits;
     pub mod transport;
 }
 

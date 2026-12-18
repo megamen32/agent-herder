@@ -7,36 +7,9 @@ use serde_json::{Value, json};
 use std::{io, path::Path};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 const MAX_FRAME: usize = 4 * 1024 * 1024;
-mod methods; mod model; mod watchdog;
+mod error; mod methods; mod model; mod watchdog; mod retry;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RpcError {
-    Invalid,
-    Protocol,
-    Unsupported,
-    Identity,
-    Missing,
-    RateLimited(Option<u64>),
-    Unavailable,
-    TabLimit,
-    TooLarge,
-    Parse,
-}
-impl RpcError {
-    fn frame(self, id: &Value) -> Value {
-        let (code, message) = match self {
-            Self::Parse => (-32700, "invalid JSON"),
-            Self::Protocol => (-32600, "invalid request or adapter initialization sequence"),
-            Self::Unsupported => (-32601, "method is not supported by this browser adapter"),
-            Self::Invalid => (-32602, "invalid browser adapter parameters"),
-            Self::Identity | Self::Missing | Self::RateLimited(_) => return methods::read_error(self, id),
-            Self::Unavailable => (-32000, "scoped browser operation unavailable"),
-            Self::TabLimit => return json!({"jsonrpc":"2.0","id":id,"error":crate::adapters::ahap::tab_limit::error()}),
-            Self::TooLarge => (-32001, "AHAP frame exceeds 4 MiB"),
-        };
-        json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
-    }
-}
+pub(super) use error::RpcError;
 fn capabilities(config: &Config) -> Value {
     let provider = config.provider;
     let transport = if config.extension.is_some() {
@@ -130,7 +103,7 @@ struct Runner {
 }
 
 impl Runner {
-    async fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+    async fn dispatch_once(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
         let config = &self.config;
         if method == "initialize" {
             if self.initialized
@@ -165,7 +138,7 @@ impl Runner {
             return Ok(Value::Null);
         }
         if !self.ready { return Err(RpcError::Protocol); }
-        if method == "watchdogObserve" { return watchdog::observe(config, params).await; }
+        if method == "watchdogObserve" { return watchdog::observe(config, params, self.sessions.as_mut()).await; }
         if method == "listSessions" {
                 let options = params.get("options");
                 if options.is_some_and(|v| !v.is_object()) {
@@ -411,11 +384,10 @@ pub(super) async fn serve(
             let result = runner.dispatch(method, params).await;
             let shutdown = method == "shutdown" && result.is_ok();
             let response = match result {
-                Ok(value) => {
-                    let mut frame = json!({"jsonrpc":"2.0","id":id});
-                    frame["result"] = value;
-                    frame
-                }
+                Ok(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
+                // Legacy callers keep the exact refusal; hint-aware callers decide at the cap.
+                Err(RpcError::TabLimit(_) | RpcError::TabAsk) if !crate::adapters::ahap::tab_limit::hints(method, params) => RpcError::TabLimit([0;8]).frame(id),
+                Err(RpcError::TabAsk) => runner.tab_ask(id).await,
                 Err(error) => error.frame(id),
             };
             write_response(&mut output, id, response).await?;
@@ -593,7 +565,7 @@ mod tests {
         assert_eq!(message_response(json!([]), false).unwrap(), json!([]));
     }
 
-    fn config(provider: Provider) -> Config {
+    pub(super) fn config(provider: Provider) -> Config {
         Config {
             provider,
             endpoint: String::new(),

@@ -109,7 +109,7 @@ pub struct DependencySource {
     principal: PrincipalId,
     grants: Vec<Grant>,
     policy: Arc<dyn FreshSessionGrantPolicy + Send + Sync>,
-    reader: Arc<dyn NativeTurnReader>,
+    pub(super) reader: Arc<dyn NativeTurnReader>,
 }
 impl DependencySource {
     pub(super) fn check_automatic_continuation(&self) -> Option<ContinuationCheck<'_>> {

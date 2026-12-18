@@ -566,6 +566,7 @@ impl Sessions {
         id: &str,
         target: Option<&str>,
     ) -> Result<BrowserActivity, RpcError> {
+        self.release_finished_writer(config).await;
         if let Some((route, page)) = &mut self.writer
             && route == id
         {
@@ -588,8 +589,7 @@ impl Sessions {
                             return Err(error);
                         }
                     };
-                    self.release_writer().await;
-                    self.writer = Some((id.to_owned(), page));
+                    self.cache_writer(config, id, page).await;
                     return Ok(observed);
                 }
                 Ok(false) => page.release().await,
@@ -747,7 +747,7 @@ impl Sessions {
     ) -> Result<Value, RpcError> {
         let deadline = poll_deadline();
         if let SessionId::Draft(key) = config.provider.parse_id(id)? {
-            self.recover_foreign_on_access(config, &key).await;
+            if self.drafts.get(&key).is_ok_and(|d| foreign_draft::receipt_input_matches(d.chatgpt_attempt.as_ref().map(|a| a.input.as_str()), input)) { self.recover_foreign_on_access(config, &key).await; }
         }
         if config.extension.is_some() {
             let Some((remote, _)) = self.bound_route(Provider::ChatGpt, id)? else {

@@ -45,13 +45,19 @@ pub(super) struct Sample<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Selection {
     Skip,
+    Track(u64),
     Defer(u64),
     Inspect,
 }
 
 pub(super) fn select(auto: bool, sample: Sample<'_>, now: u64, interval: u64) -> Selection {
-    if !crate::adapters::ahap_dispatch::manifest::caps(sample.harness).single_turn || sample.held || sample.question {
+    let caps = crate::adapters::ahap_dispatch::manifest::caps(sample.harness);
+    if !(caps.single_turn || caps.idle_continuation) || sample.held || sample.question {
         Selection::Skip
+    } else if caps.idle_continuation && sample.status == Some("running") && sample.continuation {
+        Selection::Track(now.saturating_add(crate::domain::auto_continue::POLL))
+    } else if caps.idle_continuation && (!sample.continuation || sample.status != Some("idle")) {
+        Selection::Defer(now.saturating_add(crate::domain::auto_continue::POLL))
     } else if auto && !sample.pending && sample.status != Some("running") && !sample.continuation {
         Selection::Defer(now.saturating_add(interval))
     } else {
@@ -66,6 +72,27 @@ pub(super) fn batch(mut rows: Vec<String>, after: &str) -> Vec<String> {
     rows.rotate_left(start);
     rows.truncate(4);
     rows
+}
+
+#[test]
+fn watchdog_idle_port_never_enters_interrupt_policy() {
+    for (status, expected) in [
+        ("running", Selection::Track(20)),
+        ("idle", Selection::Inspect),
+        ("unknown", Selection::Defer(20)),
+    ] {
+        for auto in [true, false] {
+            let sample = Sample {
+                harness: "opencode",
+                status: Some(status),
+                held: false,
+                question: false,
+                pending: false,
+                continuation: true,
+            };
+            assert_eq!(select(auto, sample, 10, 20), expected);
+        }
+    }
 }
 
 #[test]

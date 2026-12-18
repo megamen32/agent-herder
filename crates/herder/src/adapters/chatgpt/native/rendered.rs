@@ -1,9 +1,9 @@
-use super::super::throttle;
 #[cfg(test)]
 use super::super::NormalizedMessage;
+use super::super::throttle;
 use super::*;
-use std::fs::File;
 use ChatGptReadError::InvalidResponse;
+use std::fs::File;
 mod attachments;
 mod candidate;
 use candidate::{candidate, witness_intact};
@@ -13,16 +13,8 @@ pub(super) enum Admission {
     Return(Value),
 }
 
-pub(super) fn prepare(args: &mut Value, op: &str, scope: &str, bez: bool) {
-    args["op"] = json!(op);
-    args["scope"] = json!(scope);
-    match op {
-        "baseline" if bez => args["observeBytes"] = json!(super::super::passive::OBSERVE_BYTES),
-        "fill" => args["cdpInput"] = json!(true),
-        "click" if bez => args["cdpClick"] = json!(true),
-        _ => (),
-    }
-}
+mod request;
+pub(super) use request::{prepare, cache_miss};
 
 pub(super) fn validate(result: &Value, scope: &str) -> Result<(), ChatGptReadError> {
     match result["origin"].as_str() {
@@ -59,7 +51,9 @@ pub(super) fn blocked(
 ) -> Result<Option<Value>, ChatGptReadError> {
     let gated = gate.is_some();
     let delay = gate.map(|file| throttle::block(file, result["retryAfter"].as_str()));
-    if r["op"] == "read" && let Some(Ok(ms)) = delay {
+    if r["op"] == "read"
+        && let Some(Ok(ms)) = delay
+    {
         return Err(ChatGptReadError::RateLimited(ms));
     }
     let stored = delay.is_none_or(|result| result.is_ok());
@@ -103,11 +97,9 @@ fn turn(r: &Value, s: &Value) -> Option<Value> {
     let route = s["route"].as_str()?;
     let user = s["user"].as_str()?;
     let answer = s["answer"].as_str()?;
-    let text = s["text"].as_str()?;
     let body = s["body"].as_str()?;
     if ![route, user, answer].into_iter().all(native_id)
         || user == answer
-        || text.is_empty()
         || body.is_empty()
         || s["clicked"].as_u64()? == 0
         || s["scope"] != r["scope"]
@@ -124,6 +116,22 @@ fn turn(r: &Value, s: &Value) -> Option<Value> {
     {
         return None;
     }
+    // A reconciled send may have no prompt passage or synchronous renderedId.
+    // Display the visible answer only; never manufacture a receipt or a user row.
+    if r["op"] == "read"
+        && r["displayOnly"] == true
+        && r["gateDenied"] == true
+        && r["id"] == route
+        && s["busy"] == false
+        && body.len() <= 512 * 1024
+        && (s["renderedId"].is_null() || s["renderedId"] == user)
+        && (s["renderedId"].is_null() || s["text"].as_str().is_none_or(str::is_empty))
+    {
+        return Some(
+            json!({"id":route,"omitted":true,"messages":[{"id":answer,"role":"assistant","text":body}]}),
+        );
+    }
+    let text = s["text"].as_str().filter(|v| !v.is_empty())?;
     if first(r)
         && r["ticket"].as_str()? == s["ticket"]
         && r["before"].as_array()?.is_empty()
@@ -304,7 +312,12 @@ pub(super) async fn admit(
 ) -> Result<Admission, ChatGptReadError> {
     let op = r["op"].as_str().ok_or(InvalidResponse)?;
     let extension = reader.cdp.is_extension();
-    let cache_only = op == "read" && r["watchdogCacheOnly"] == true;
+    if reader.cdp.is_bezbrowser() && request::mounted_followup(r) {
+        return Ok(Admission::Native(None));
+    }
+    let cache_only = op == "read"
+        && (r["watchdogCacheOnly"] == true
+            || (reader.cdp.is_bezbrowser() && r["displayOnly"] == true));
     let gated = !cache_only
         && reader.cdp.is_bezbrowser()
         && throttle::needs_gate(op, !r["recovery"].is_null());
@@ -324,7 +337,8 @@ pub(super) async fn admit(
     if !policy.is_null() {
         let local_only = gated && policy["localOnly"] == true;
         r["cachePolicy"] = policy;
-        let dom_only = r["op"] == "model"; r["gateDenied"] = json!(cache_only || local_only || dom_only || (gated && gate.is_none()));
+        let dom_only = r["op"] == "model";
+        r["gateDenied"] = json!(cache_only || local_only || dom_only || (gated && gate.is_none()));
         return Ok(Admission::Native(gate));
     }
     if extension {
@@ -526,6 +540,40 @@ mod tests {
         assert_eq!(decide(&r, &s, true, 4001), Outcome::Return(pending(&r)));
         s["locals"] = json!([s["local"], "other"]);
         assert_eq!(decide(&r, &s, false, 4001), Outcome::Reject);
+    }
+
+    #[test]
+    fn mounted_answer_without_prompt_passage_is_display_only() {
+        let (_, mut s) = fixture();
+        s.as_object_mut().unwrap().remove("text");
+        s["degraded"] = json!(true);
+        let r = json!({"op":"read","id":"chat","scope":"a","displayOnly":true,"gateDenied":true});
+        let partial = turn(&r, &s).unwrap();
+        assert_eq!(
+            partial["messages"],
+            json!([{"id":"reply","role":"assistant","text":"world"}])
+        );
+        assert_eq!(partial["omitted"], true);
+        for delta in [
+            json!({"route":"other"}),
+            json!({"scope":"other"}),
+            json!({"renderedId":"other"}),
+            json!({"busy":true}),
+            json!({"response":"other"}),
+            json!({"outsideSend":true}),
+        ] {
+            let mut changed = s.clone();
+            changed
+                .as_object_mut()
+                .unwrap()
+                .extend(delta.as_object().unwrap().clone());
+            assert!(turn(&r, &changed).is_none());
+        }
+        for key in ["displayOnly", "gateDenied"] {
+            let mut strict = r.clone();
+            strict[key] = json!(false);
+            assert!(turn(&strict, &s).is_none());
+        }
     }
 
     #[test]

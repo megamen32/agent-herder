@@ -70,7 +70,7 @@ impl ChatGptReader {
             .map_err(ChatGptReadError::Cdp)?;
         rendered::validate(&result, &self.account_scope)?;
         if result["error"] == "cache_miss" && args["cachePolicy"]["mounted"] == true {
-            return rendered::display_turn(self, &args).await;
+            return rendered::cache_miss(self, &args).await;
         }
         if result["warning"] == "chatgpt_baseline_unavailable" {
             eprintln!("warning: chatgpt_baseline_unavailable; first send using text and time receipt");

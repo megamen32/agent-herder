@@ -11,6 +11,42 @@ fn target_failure(previous: Option<Failure>, code: &'static str) -> Option<Failu
     }
 }
 
+/// How long a stall check waits for the shared write gate. A watchdog that only
+/// tries the gate is starved for as long as other work keeps it busy, and the
+/// session it watches is then never looked at. The wait grows with each
+/// consecutive busy tick; the last step is long enough to queue behind the
+/// busiest holders, so a starved check always gets its turn.
+pub(super) fn gate_wait(busy_ticks: u32) -> Duration {
+    const STEPS_MS: [u64; 7] = [150, 300, 600, 1200, 2000, 5000, 10_000];
+    Duration::from_millis(STEPS_MS[(busy_ticks as usize).min(STEPS_MS.len() - 1)])
+}
+
+/// Consecutive stall checks that found the write gate busy.
+#[derive(Default)]
+pub(super) struct GateBusy(std::sync::atomic::AtomicU32);
+
+impl GateBusy {
+    /// Take the gate with the escalating wait. A busy gate counts toward the
+    /// next wait; the result carries how many checks in a row were refused
+    /// before this one, and any outcome but busy starts the count over.
+    pub(super) fn gated<T>(
+        &self,
+        lock: impl FnOnce(Duration) -> std::result::Result<T, GateError>,
+    ) -> std::result::Result<(T, u32), &'static str> {
+        let before = self.0.load(Ordering::Relaxed);
+        match lock(gate_wait(before)) {
+            Err(GateError::Busy) => {
+                self.0.store(before.saturating_add(1), Ordering::Relaxed);
+                Err(gate_failure(GateError::Busy))
+            }
+            other => {
+                self.0.store(0, Ordering::Relaxed);
+                other.map(|held| (held, before)).map_err(gate_failure)
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FailureLog(Option<(Failure, Instant)>);
 
@@ -77,6 +113,7 @@ impl TickLog {
 impl WaitAutomationApplication {
     pub(in super::super) async fn tick_with_watchdog(&self, identity: &ConnectionIdentity) {
         self.reconcile_registered(identity).await;
+        self.reconcile_unknown_sends(identity);
         self.tick_handoffs(identity).await;
         let Some(w) = &self.watchdog else { return };
         let owner = &self.source.instance.instance_id;
@@ -178,4 +215,31 @@ fn watchdog_empty_ticks_are_quiet_between_summaries() {
     for tick in 1..60 {
         assert_eq!(log.line(tick), None);
     }
+}
+
+#[test]
+fn gate_wait_grows_with_consecutive_busy_ticks_and_ends_in_a_real_queue() {
+    for (busy, ms) in [(0, 150), (1, 300), (2, 600), (3, 1200), (4, 2000), (5, 5000), (6, 10_000), (u32::MAX, 10_000)] {
+        assert_eq!(gate_wait(busy), Duration::from_millis(ms));
+    }
+}
+
+#[test]
+fn a_busy_gate_escalates_the_wait_and_any_other_outcome_resets_it() {
+    let gate = GateBusy::default();
+    let waits = std::cell::RefCell::new(Vec::new());
+    let busy = |wait| {
+        waits.borrow_mut().push(wait);
+        Err::<(), _>(GateError::Busy)
+    };
+    for _ in 0..3 {
+        assert_eq!(gate.gated(busy), Err("scope_busy"));
+    }
+    // The check that finally gets the gate learns how long it was starved.
+    assert_eq!(gate.gated(|_| Ok(())), Ok(((), 3)));
+    assert_eq!(gate.gated(busy), Err("scope_busy"));
+    assert_eq!(gate.gated(|_| Err::<(), _>(GateError::Unavailable)), Err("scope_unavailable"));
+    assert_eq!(gate.gated(|_| Ok(())), Ok(((), 0)));
+    let ms: Vec<u128> = waits.borrow().iter().map(|d| d.as_millis()).collect();
+    assert_eq!(ms, [150, 300, 600, 150]);
 }

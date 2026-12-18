@@ -62,6 +62,9 @@ fn query(method: &str, n: u32) -> String {
 }
 
 fn message(row: &Value) -> Reply {
+    if row["type"] == "synthetic" {
+        return Ok(herder::adapters::opencode::watchdog::synthetic(row).unwrap_or(Value::Null));
+    }
     let info = &row["info"];
     let field = |k: &str| row[k].as_str().or_else(|| info[k].as_str()).filter(|s| !s.is_empty());
     let role = match field("type").or_else(|| field("role")) {
@@ -197,6 +200,9 @@ fn session(s: OpenCodeSession) -> Reply {
     } else {
         "idle"
     };
+    if status == "idle" && matches!(s.outcome.as_deref(), Some("failed" | "interrupted")) {
+        meta["continuationBlocked"] = json!(true);
+    }
     let mut out = json!({"id":s.address.native_session_id,"hostId":s.address.instance.node.0,"harness":"opencode","cwd":s.directory,"title":s.title.unwrap_or_default(),"status":status,"lastActivity":updated.to_rfc3339(),"needsPermission":s.needs_permission.unwrap_or(false),"meta":meta});
     if let Some(m) = s.model {
         out["model"] = json!(m)
@@ -364,6 +370,7 @@ async fn invoke(peer: &OpenCodeConnection, c: &Call) -> Reply {
     match method {
         "getParent" | "listChildren" | "forkSession" | "recover" | "renameSession"
         | "getPermissionState" | "respondPermission" | "setPermissions" => lifecycle::run(peer, c, id).await,
+        "sendMessage" if opts["origin"] == "automation" => control::continue_turn(peer, &addr, &opts).await,
         "sendMessage" => control::send(peer, &addr, control::prompt(opts)?).await,
         "stopSession" | "cancelTurn" => Ok(control::stop(peer, id).await),
         "getMessageAdmission" => {
@@ -418,7 +425,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|p| OpenCodeAuth::new(env::var("OPENCODE_SERVER_USERNAME").unwrap_or_else(|_| "opencode".into()), p));
     let peer = OpenCodeConnection::open(instance, &config, auth).await?;
     let profile = Profile::new("opencode", METHODS).map_err(|e| e.message)?.with_local_manifest().with_launcher_caps(&["liveEmptyValid", "liveEmptyComplete", "coldErrorRecovery", "stopFence", "operatorQuestion", "suppressNonpersonalNotice", "quotaFallback", "inventory", "nativeInventory"]);
-    events::serve(profile, peer).await?;
+    events::serve(profile.with_synthetic_queue(peer.api().has_synthetic_queue), peer).await?;
     Ok(())
 }
 

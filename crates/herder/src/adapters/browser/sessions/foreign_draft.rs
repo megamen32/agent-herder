@@ -12,6 +12,7 @@ pub(super) const RESTORE_BUDGET: Duration = Duration::from_secs(8);
 
 #[path = "foreign_draft_plan.rs"]
 mod plan;
+pub(super) use plan::receipt_input_matches;
 use plan::{
     ForeignDraftPlan, foreign_draft_plan, refused_restore, restoration_allowed,
     should_prepare_foreign,
@@ -26,6 +27,26 @@ fn warning(drafts: &DraftStore, key: &str, code: &str, text: Option<&str>) -> Va
             .is_some_and(|copy| text.is_none_or(|t| copy.text == t))
     });
     json!({"code":code,"path":path,"text":text})
+}
+
+fn archive_warning(
+    drafts: &DraftStore,
+    key: &str,
+    copy: &ForeignDraft,
+    warnings: &mut Option<Value>,
+) -> bool {
+    let Ok((path, synced)) = drafts.archive_matching_foreign(key, copy) else {
+        return false;
+    };
+    record_warning(
+        warnings,
+        json!({"code": if synced {
+            "chatgpt_foreign_draft_restore_unverified"
+        } else {
+            "chatgpt_foreign_draft_restore_failed"
+        }, "path":path}),
+    );
+    true
 }
 
 fn record_warning(slot: &mut Option<Value>, value: Value) {
@@ -72,7 +93,7 @@ async fn save_and_clear(
         ForeignDraftPlan::Empty => return Ok(()),
         ForeignDraftPlan::Save(text) => (Some(text), None),
         ForeignDraftPlan::Ask(question, text) => (text, Some(question)),
-        ForeignDraftPlan::ProceedWithWarning(_) => unreachable!(),
+        ForeignDraftPlan::RefuseSaveFailed => unreachable!(),
     };
     if let Some(question) = ask {
         let until = attempt
@@ -98,19 +119,20 @@ async fn save_and_clear(
         }
     }
     if let Some(text) = text {
-        let copy = match drafts.save_foreign(key, text.clone(), attempt.text) {
+        let copy = match drafts.save_foreign(key, text, attempt.text) {
             Ok(copy) => copy,
             Err(_) => {
-                let ForeignDraftPlan::ProceedWithWarning(text) =
-                    foreign_draft_plan(&json!({"status":"save","text":text}), Some(false))
-                else {
-                    unreachable!()
-                };
+                debug_assert_eq!(
+                    foreign_draft_plan(&value, Some(false)),
+                    ForeignDraftPlan::RefuseSaveFailed
+                );
+                // No backup was confirmed for this text. Never advertise
+                // the path of a different (older) recovery record.
                 record_warning(
                     warnings,
-                    warning(drafts, key, "chatgpt_foreign_draft_save_failed", None),
+                    json!({"code":"chatgpt_foreign_draft_save_failed","path":null}),
                 );
-                drafts.foreign_memory(key, text, attempt.text)
+                return Err(Refused(Refusal::ForeignDraftSaveFailed));
             }
         };
         *active = Some(copy);
@@ -259,6 +281,7 @@ pub(super) async fn restore_refused(
     armed: bool,
     result: &Result<(String, String), BrowserSubmitError>,
     active: &mut Option<ForeignDraft>,
+    warnings: &mut Option<Value>,
 ) -> ForeignRefusal {
     if !refused_restore(result) {
         return ForeignRefusal::None;
@@ -278,7 +301,7 @@ pub(super) async fn restore_refused(
     )
     .await
     .is_ok_and(|value| value.is_some_and(|v| v["status"] == "restored"));
-    if restored && drafts.remove_matching_foreign(key, &copy).is_ok() {
+    if restored && archive_warning(drafts, key, &copy, warnings) {
         ForeignRefusal::Restored
     } else {
         *active = Some(copy);
@@ -319,26 +342,24 @@ impl Sessions {
     // Reuse an existing home anchor if available. Otherwise the BezBrowser
     // allocator enforces the shared eight-tab limit, and may refuse creation.
     // No navigation of the sending/receipt tab is needed.
-    async fn restore_in_home(
-        &mut self,
-        config: &Config,
-        copy: &ForeignDraft,
-        prior: Option<&str>,
-    ) -> bool {
+    async fn restore_in_home(&mut self, config: &Config, copy: &ForeignDraft) -> bool {
         let deadline = Instant::now() + RESTORE_BUDGET;
-        timeout_at(deadline, async {
-            let on_home = self
-                .anchor
-                .connection()
-                .href()
-                .await
-                .is_ok_and(|href| href == "https://chatgpt.com/");
-            if on_home {
-                return operation(&mut self.anchor, "restore", Some(&copy.text), prior)
-                    .await
-                    .is_some_and(|value| value["status"] == "restored");
-            }
-            let fresh = if config.bezbrowser.is_some() {
+        let on_home = timeout_at(deadline, self.anchor.connection().href())
+            .await
+            .is_ok_and(|href| href.is_ok_and(|href| href == "https://chatgpt.com/"));
+        // A different home editor has no proof that an equal prompt was
+        // written by the confirmed attempt. Only empty or already-restored
+        // text is eligible here; same-tab refusal has its own proof.
+        if on_home {
+            return timeout_at(
+                deadline,
+                operation(&mut self.anchor, "restore", Some(&copy.text), None),
+            )
+            .await
+            .is_ok_and(|value| value.is_some_and(|v| v["status"] == "restored"));
+        }
+        let fresh = timeout_at(deadline, async {
+            if config.bezbrowser.is_some() {
                 crate::adapters::browser::tab_open::open(
                     config,
                     crate::adapters::browser::tab_choice::Intent::Anchor,
@@ -346,35 +367,34 @@ impl Sessions {
                 .await
             } else {
                 Page::create(config).await
-            };
-            let Ok(mut page) = fresh else {
-                return false;
-            };
-            let restored = operation(&mut page, "restore", Some(&copy.text), prior)
-                .await
-                .is_some_and(|value| value["status"] == "restored");
-            // Keep the restored composer alive in a managed tab. Direct CDP
-            // uses the existing shared home-draft persistence mechanism.
+            }
+        })
+        .await;
+        let Ok(Ok(mut page)) = fresh else {
+            return false;
+        };
+        // Keep ownership outside the timed operation so cancellation of
+        // readback cannot leak an acquired tab/lease.
+        let restored = timeout_at(
+            deadline,
+            operation(&mut page, "restore", Some(&copy.text), None),
+        )
+        .await
+        .is_ok_and(|value| value.is_some_and(|v| v["status"] == "restored"));
+        let _ = timeout_at(Instant::now() + Duration::from_secs(2), async {
             if config.bezbrowser.is_some() {
                 page.release().await;
             } else {
                 page.close_created().await;
             }
-            restored
         })
-        .await
-        .unwrap_or(false)
+        .await;
+        restored
     }
 
-    async fn restore_copy(
-        &mut self,
-        config: &Config,
-        key: &str,
-        copy: ForeignDraft,
-        prior: Option<&str>,
-    ) -> bool {
-        if self.restore_in_home(config, &copy, prior).await
-            && self.drafts.remove_matching_foreign(key, &copy).is_ok()
+    async fn restore_copy(&mut self, config: &Config, key: &str, copy: ForeignDraft) -> bool {
+        if self.restore_in_home(config, &copy).await
+            && archive_warning(&self.drafts, key, &copy, &mut self.foreign_warning)
         {
             true
         } else {
@@ -402,12 +422,15 @@ impl Sessions {
         match self.drafts.load_foreign(key) {
             Ok(None) => Ok(()),
             Ok(Some(copy)) => {
-                self.restore_copy(config, key, copy, None).await;
-                Ok(())
+                if self.restore_copy(config, key, copy).await {
+                    Ok(())
+                } else {
+                    Err(BrowserSubmitError::Refused(Refusal::Recovery))
+                }
             }
             Err(_) => {
                 self.foreign_warning(key, "chatgpt_foreign_draft_restore_failed");
-                Ok(())
+                Err(BrowserSubmitError::Refused(Refusal::Recovery))
             }
         }
     }
@@ -416,7 +439,6 @@ impl Sessions {
         &mut self,
         config: &Config,
         key: &str,
-        prompt: &str,
         result: &Result<String, BrowserSubmitError>,
     ) {
         if self.foreign_copy.is_none()
@@ -439,8 +461,7 @@ impl Sessions {
         match copy {
             Ok(None) => (),
             Ok(Some(copy)) if restoration_allowed(result) => {
-                let prior = (result.is_ok() && copy.matches_prompt(prompt)).then_some(prompt);
-                self.restore_copy(config, key, copy, prior).await;
+                self.restore_copy(config, key, copy).await;
             }
             Ok(Some(copy)) => record_warning(
                 &mut self.foreign_warning,
@@ -469,7 +490,7 @@ impl Sessions {
         };
         match self.drafts.foreign_recovery(key) {
             Ok(ForeignRecovery::Restore) => {
-                self.restore_copy(config, key, copy, None).await;
+                self.restore_copy(config, key, copy).await;
             }
             Ok(ForeignRecovery::RestoreConfirmed) => {
                 let attempt = self
@@ -477,11 +498,14 @@ impl Sessions {
                     .get(key)
                     .ok()
                     .and_then(|draft| draft.chatgpt_attempt);
-                let prior = attempt
+                if attempt
                     .as_ref()
-                    .map(|a| a.text.as_str())
-                    .filter(|text| copy.matches_prompt(text));
-                self.restore_copy(config, key, copy, prior).await;
+                    .is_some_and(|a| copy.matches_prompt(&a.text))
+                {
+                    self.restore_copy(config, key, copy).await;
+                } else {
+                    self.foreign_warning(key, "chatgpt_foreign_draft_restore_failed");
+                }
             }
             Ok(ForeignRecovery::Reconcile) => {
                 // The old process no longer holds the home lease. Preserve the
@@ -506,10 +530,10 @@ impl Sessions {
             return;
         };
         match self.drafts.load_foreign(key) {
-            Ok(Some(copy)) => {
-                let prior = prompt.filter(|text| copy.matches_prompt(text));
-                self.restore_copy(config, key, copy, prior).await;
+            Ok(Some(copy)) if prompt.is_some_and(|text| copy.matches_prompt(text)) => {
+                self.restore_copy(config, key, copy).await;
             }
+            Ok(Some(_)) => self.foreign_warning(key, "chatgpt_foreign_draft_restore_failed"),
             Ok(None) => (),
             Err(_) => self.foreign_warning(key, "chatgpt_foreign_draft_restore_failed"),
         }

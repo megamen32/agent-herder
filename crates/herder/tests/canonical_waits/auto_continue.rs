@@ -15,6 +15,8 @@ struct Browser {
     page: Arc<Page>,
     native: Arc<Native>,
     interrupts: AtomicUsize,
+    /// The page probe reports an input the watchdog cannot correlate.
+    flap: AtomicBool,
 }
 impl BrowserInputInterrupt for Browser {
     fn watchdog_supported(&self) -> bool {
@@ -22,9 +24,14 @@ impl BrowserInputInterrupt for Browser {
     }
     fn watchdog_observe(&self, _: &SessionAddress) -> Option<Value> {
         let key = self.native.last_key.lock().unwrap().clone()?;
+        let input = if self.flap.load(Ordering::SeqCst) {
+            "flap".to_owned()
+        } else {
+            format!("fixture-{key}")
+        };
         Some(
             serde_json::json!({"status":*self.page.status.lock().unwrap(),
-            "assistant":*self.page.answer.lock().unwrap(),"input":format!("fixture-{key}")}),
+            "assistant":*self.page.answer.lock().unwrap(),"input":input}),
         )
     }
     fn input_message_id(&self, id: &str) -> Option<String> {
@@ -84,6 +91,8 @@ enum Case {
     Held,
     /// A finished session nobody watched, as after a rollout, until a new input arrives.
     Resting,
+    /// The page probe never correlates its input; the history read settles the turn.
+    Flaps,
     /// The first delivery fails before any intent exists.
     Retry,
     /// The mode is switched off between that failure and the next check.
@@ -96,6 +105,9 @@ enum Case {
     Progress,
     /// Every delivery fails before any intent exists.
     GivesUp,
+    /// Another holder keeps the write gate busy for the first checks: the watchdog queues
+    /// behind it with a growing wait instead of giving up each tick, and still continues.
+    Starved,
 }
 
 async fn run(case: Case) {
@@ -172,6 +184,7 @@ async fn run(case: Case) {
         page: page.clone(),
         native: o.native.clone(),
         interrupts: AtomicUsize::new(0),
+        flap: AtomicBool::new(case == Case::Flaps),
     });
     let recording = Arc::new(Recording {
         inner: initial.clone(),
@@ -240,9 +253,24 @@ async fn run(case: Case) {
     tick().tick(&identity()).await;
     *page.status.lock().unwrap() = "idle";
     due();
-    tick().tick(&identity()).await;
+    if case == Case::Starved {
+        // One watchdog, three checks while another holder keeps the gate for 900 ms: the
+        // waits (150, 300, 600 ms) add up to more than the hold only when they grow.
+        let (gate, writer) = o.store.authority().lock_bounded(Duration::ZERO).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(900));
+            drop((gate, writer));
+        });
+        let watchdog = tick();
+        for _ in 0..3 {
+            watchdog.tick(&identity()).await;
+        }
+        holder.join().unwrap();
+    } else {
+        tick().tick(&identity()).await;
+    }
     let continuations = match case {
-        Case::Continue | Case::Stalled | Case::Limit | Case::LostAck | Case::Progress => 1,
+        Case::Continue | Case::Stalled | Case::Limit | Case::LostAck | Case::Progress | Case::Starved => 1,
         Case::CloudParent => 1,
         _ => 0,
     };
@@ -438,6 +466,22 @@ async fn run(case: Case) {
             assert_eq!(rows.len(), 1, "{rows:?}");
             assert_eq!(rows[0].1, "stop");
         }
+        // The page probe never correlates: three misses settle the turn from
+        // history, and the completion report becomes one readiness record.
+        Case::Flaps => {
+            *o.native.turn.lock().unwrap() = Some(NativeTurn {
+                turn_id: "fixture-first".into(),
+                status: herder::application::scoped_stop::wait_automation::NativeTurnStatus::Completed,
+                failure: None,
+                last_assistant: Some("ГОТОВО: ✅ всё сделано".into()),
+            });
+            due();
+            tick().tick(&identity()).await;
+            assert_eq!(sent().len(), 0, "nothing continues a completion report");
+            let rows = readiness();
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].1, "stop");
+        }
         _ => {}
     }
     assert_eq!(
@@ -456,8 +500,18 @@ async fn auto_continue_sends_continue_until_the_turn_reports_completion() {
 }
 
 #[tokio::test]
+async fn auto_continue_queues_behind_a_busy_gate_instead_of_missing_every_check() {
+    run(Case::Starved).await;
+}
+
+#[tokio::test]
 async fn auto_continue_continues_a_claude_ai_parents_run() {
     run(Case::CloudParent).await;
+}
+
+#[tokio::test]
+async fn auto_continue_settles_a_flapping_page_probe_from_history() {
+    run(Case::Flaps).await;
 }
 
 #[tokio::test]

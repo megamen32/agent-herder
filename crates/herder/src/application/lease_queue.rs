@@ -10,6 +10,24 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use crate::domain::lease_holder::{HolderInfo, is_orphan};
+fn local_host() -> String {
+    fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|s| s.trim().to_owned())
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_default()
+}
+fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else { return true };
+    // SAFETY: signal 0 only probes for existence.
+    unsafe { libc::kill(pid, 0) == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+}
+fn entry_orphaned(e: &Entry) -> bool {
+    let host = local_host();
+    let alive = e.info.as_ref().and_then(|i| i.pid).is_none_or(pid_alive);
+    is_orphan(e.info.as_ref(), &host, alive)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub queue_id: String,
@@ -24,8 +42,30 @@ pub struct Entry {
     attempts: u8,
     #[serde(default)]
     retry_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info: Option<HolderInfo>,
 }
 impl Entry {
+    /// Entry of a release owner: its harness, host and pid are the holder info.
+    pub fn for_owner(
+        owner: &super::project_release_bridge::ReleaseOwner,
+        id: String,
+        ttl: u64,
+        now: u64,
+    ) -> Self {
+        Self::new(owner.native_session_id.clone(), id, ttl, now).with_info(HolderInfo {
+            purpose: None,
+            harness: Some(owner.harness.clone()),
+            host: Some(owner.host_id.clone()),
+            // No pid: the canonical release claim outlives the process, so a
+            // dead pid must not drop this entry from the queue on its own.
+            pid: None,
+        })
+    }
+    pub fn with_info(mut self, info: HolderInfo) -> Self {
+        self.info = Some(info).filter(|i| !i.is_empty());
+        self
+    }
     pub fn new(session: String, id: String, ttl: u64, now: u64) -> Self {
         Self {
             queue_id: id,
@@ -36,6 +76,7 @@ impl Entry {
             granted_at: None,
             attempts: 0,
             retry_at: None,
+            info: None,
         }
     }
     fn expiry(&self) -> u64 {
@@ -47,7 +88,8 @@ impl Entry {
     fn view(&self, position: usize, now: u64) -> Value {
         json!({"session_id": self.session_id, "queue_id": self.queue_id, "position": position,
             "ahead": position, "ttl": self.ttl, "expires_at": self.expiry(), "heartbeat_at": self.heartbeat_at,
-            "notification_pending": self.retry_at.is_some() && self.attempts < 3, "notification_attempts":self.attempts, "age_seconds": now.saturating_sub(self.granted_at.unwrap_or(self.enqueued_at))})
+            "notification_pending": self.retry_at.is_some() && self.attempts < 3, "notification_attempts":self.attempts, "age_seconds": now.saturating_sub(self.granted_at.unwrap_or(self.enqueued_at)),
+            "holder_info": self.info})
     }
 }
 
@@ -57,6 +99,22 @@ struct Queue {
     waiting: VecDeque<Entry>,
 }
 impl Queue {
+    /// Fail open for dead holders: drop entries whose process is gone instead
+    /// of waiting out the TTL. Returns what was dropped, for the response.
+    fn reap(&mut self, orphaned: &dyn Fn(&Entry) -> bool, now: u64) -> Vec<Value> {
+        let mut reaped = Vec::new();
+        if self.holder.as_ref().is_some_and(orphaned) {
+            reaped.extend(self.holder.take().map(|e| e.view(0, now)));
+        }
+        self.waiting.retain(|e| {
+            let dead = orphaned(e);
+            if dead {
+                reaped.push(e.view(1, now));
+            }
+            !dead
+        });
+        reaped
+    }
     fn advance(&mut self, now: u64) {
         self.holder = self.holder.take().filter(|e| e.expiry() > now);
         let mut ids = HashSet::new();
@@ -93,7 +151,11 @@ impl Queue {
                     .enumerate()
                     .find(|(_, e)| e.session_id == entry.session_id)
                 {
-                    return disposition(e, pos, now);
+                    let mut result = disposition(e, pos, now);
+                    if pos > 0 {
+                        result["held_by"] = json!(self.holder.as_ref().map(|h| h.view(0, now)));
+                    }
+                    return result;
                 }
                 if self.holder.is_none() {
                     entry.granted_at = Some(now);
@@ -101,7 +163,9 @@ impl Queue {
                     self.holder = Some(entry);
                     result
                 } else {
-                    let result = disposition(&entry, self.waiting.len() + 1, now);
+                    let mut result = disposition(&entry, self.waiting.len() + 1, now);
+                    // A refused caller must see who it is waiting for.
+                    result["held_by"] = json!(self.holder.as_ref().map(|e| e.view(0, now)));
                     self.waiting.push_back(entry);
                     result
                 }
@@ -175,6 +239,13 @@ fn disposition(e: &Entry, pos: usize, now: u64) -> Value {
     let mut result = e.view(pos, now);
     result["status"] = json!(if pos == 0 { "granted" } else { "queued" });
     result
+}
+
+/// The queue operation behind `resource_acquire`.
+pub fn acquire_op(holder: &str, ttl: Option<u64>, info: Option<&HolderInfo>, now: std::time::Duration) -> Operation {
+    let id = format!("q-{}-{}", std::process::id(), now.as_nanos());
+    let entry = Entry::new(holder.to_owned(), id, ttl.unwrap_or(300), now.as_secs());
+    Operation::Acquire(info.cloned().map_or(entry.clone(), |i| entry.with_info(i)))
 }
 
 pub enum Operation {
@@ -259,10 +330,11 @@ fn replace<'a>(path: &Path, entries: impl Iterator<Item = &'a Entry>) -> io::Res
     fs::rename(tmp, path)
 }
 pub fn apply(dir: &Path, resource: &str, op: Operation, now: u64) -> Value {
-    apply_with(dir, resource, op, now, |_| true)
+    apply_importing(dir, resource, op, now, None, |_| true, false)
 }
 // The legacy bridge materializes its existing proof while holding the same
 // scheduling lock. A rejected proof or busy canonical claim cannot publish a grant.
+// Bridge acquisitions wait for the lock: a contended fence counter must not fail open.
 pub(super) fn apply_with(
     dir: &Path,
     resource: &str,
@@ -270,7 +342,7 @@ pub(super) fn apply_with(
     now: u64,
     decide: impl FnOnce(&mut Value) -> bool,
 ) -> Value {
-    apply_importing(dir, resource, op, now, None, decide, false)
+    apply_importing(dir, resource, op, now, None, decide, true)
 }
 
 pub(super) fn open_lock(dir: &Path, resource: &str) -> io::Result<fs::File> {
@@ -314,6 +386,13 @@ fn apply_importing(
                 }
             }
         }
+        // A caller that waited for the lock must judge TTLs by the time it got it.
+        let now = if wait_for_lock {
+            let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            now.max(wall.map_or(0, |d| d.as_secs()))
+        } else {
+            now
+        };
         let lease = dir.join(format!("{name}.lease"));
         let queue = dir.join(format!("{name}.queue"));
         let mut holders = read(&lease, &mut warnings)?;
@@ -332,7 +411,11 @@ fn apply_importing(
         if !lease.try_exists()? {
             state.holder = legacy;
         }
+        let reaped = state.reap(&entry_orphaned, now);
         let mut result = state.run(op, now);
+        if !reaped.is_empty() {
+            result["reaped_orphans"] = json!(reaped);
+        }
         if !decide(&mut result) {
             return Ok(result);
         }
@@ -400,6 +483,37 @@ mod tests {
     use super::*;
     fn acquire(id: &str, ttl: u64, now: u64) -> Operation {
         Operation::Acquire(Entry::new(id.into(), format!("q-{id}"), ttl, now))
+    }
+    fn info(host: &str, pid: u32) -> HolderInfo {
+        HolderInfo { purpose: Some("deploy".into()), harness: Some("opencode".into()), host: Some(host.into()), pid: Some(pid) }
+    }
+    #[test]
+    fn orphan_decision_is_pure_and_fails_open() {
+        let i = info("h", 7);
+        assert!(is_orphan(Some(&i), "h", false));
+        assert!(!is_orphan(Some(&i), "h", true));
+        assert!(!is_orphan(Some(&i), "other", false), "remote holder is never reaped");
+        assert!(!is_orphan(None, "h", false));
+        assert!(!is_orphan(Some(&HolderInfo { pid: Some(7), ..Default::default() }), "h", false));
+    }
+    #[test]
+    fn status_shows_who_holds_and_reap_frees_dead_holder() {
+        let mut q = Queue::default();
+        let a = Entry::new("a".into(), "q-a".into(), 600, 1).with_info(info("h", 1));
+        q.run(Operation::Acquire(a), 1);
+        q.run(acquire("b", 600, 2), 2);
+        let st = q.run(Operation::Status, 3);
+        assert_eq!(st["holder"]["holder_info"]["purpose"], "deploy");
+        assert_eq!(st["holder"]["holder_info"]["harness"], "opencode");
+        let queued = q.run(acquire("c", 600, 2), 2);
+        assert_eq!(queued["held_by"]["holder_info"]["harness"], "opencode");
+        let again = q.run(acquire("c", 600, 3), 3);
+        assert_eq!(again["held_by"]["holder_info"]["harness"], "opencode");
+        let reaped = q.reap(&|e| e.session_id == "a", 4);
+        assert_eq!(reaped.len(), 1);
+        assert_eq!(reaped[0]["holder_info"]["pid"], 1);
+        let st = q.run(Operation::Status, 5);
+        assert_eq!(st["holder"]["session_id"], "b");
     }
     #[test]
     fn fifo_release_retries_and_cancel() {
@@ -496,13 +610,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let barrier = std::sync::Barrier::new(8);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let results = std::thread::scope(|scope| {
             let threads: Vec<_> = (0..8)
                 .map(|i| {
                     let barrier = &barrier;
                     scope.spawn(move || {
                         barrier.wait();
-                        apply_importing(dir, "rollout", acquire(&i.to_string(), 100, 0), 0, None, |_| true, true)
+                        apply_importing(dir, "rollout", acquire(&i.to_string(), 100, now), now, None, |_| true, true)
                     })
                 })
                 .collect();

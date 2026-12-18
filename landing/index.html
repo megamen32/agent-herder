@@ -1,6 +1,24 @@
 <!doctype html>
 <html lang="ru">
 <head>
+  <script data-site-id="9">
+  // Keep only the referring origin; the original referrer may contain private data.
+  (() => {
+    try {
+      const siteId = document.currentScript.dataset.siteId;
+      if (!/^\d+$/.test(siteId)) return;
+      const origin = document.referrer ? new URL(document.referrer).origin : '';
+      Object.defineProperty(document, 'referrer', {configurable: true, get: () => origin === 'null' ? '' : origin});
+      const script = document.createElement('script');
+      script.src = `https://rybbit.bezrabotnyi.com/api/script.js?siteId=${siteId}`;
+      script.async = false;
+      document.head.appendChild(script);
+    } catch {
+      // Fail closed rather than send an unsanitized referrer.
+    }
+  })();
+  </script>
+  <script defer src="analytics.js?v=campaign-2"></script>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f4f3ed">
@@ -15,7 +33,7 @@
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="assets/mark.svg">
   <link rel="stylesheet" href="styles.css">
-  <script src="landing.js" defer></script>
+  <script src="landing.js?v=analytics-2" defer></script>
 </head>
 <body>
   <a class="skip" href="#main">К содержанию</a>
@@ -28,7 +46,7 @@
       <a href="#how">Возможности</a><a href="#interface">Интерфейс</a><a href="#start">Установка</a>
     </nav>
     <a class="header-console" href="https://notice.bezrabotnyi.com/admin/" target="_blank" rel="noopener" aria-label="Кабинет — операторская консоль Notice Place"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false"><rect x="1.5" y="1.5" width="5" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="9.5" y="1.5" width="5" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="1.5" y="9.5" width="5" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="9.5" y="9.5" width="5" height="5" rx="1" fill="currentColor"/></svg><span>Кабинет</span></a>
-    <a class="header-github" href="https://github.com/megamen32/agent-herder" target="_blank" rel="noopener">GitHub <span aria-hidden="true">↗</span></a>
+    <a class="header-github" href="https://github.com/megamen32/agent-herder" target="_blank" rel="noopener" data-rybbit-event="gh_click" data-rybbit-prop-target="repo">GitHub <span aria-hidden="true">↗</span></a>
   </header>
 
   <main id="main">
@@ -37,7 +55,7 @@
         <p class="eyebrow"><span class="status-dot" aria-hidden="true"></span> Mesh-система для coding-агентов</p>
         <h1 id="hero-title">Компьютеры разные.<br><span>Сеть агентов одна.</span></h1>
         <p class="hero-description">Codex на сервере. Claude Code на ноутбуке. OpenCode на другой машине. BezHarness объединяет их в mesh-сеть: видеть сессии, передавать задачи и координировать работу из одного интерфейса.</p>
-        <div class="actions"><a class="button primary" href="#start">Установить BezHarness <span aria-hidden="true">↗</span></a><a class="text-link" href="https://github.com/megamen32/agent-herder" target="_blank" rel="noopener">Посмотреть исходники <span aria-hidden="true">↗</span></a></div>
+        <div class="actions"><a class="button primary" href="#start">Установить BezHarness <span aria-hidden="true">↗</span></a><a class="text-link" href="https://github.com/megamen32/agent-herder" target="_blank" rel="noopener" data-rybbit-event="gh_click" data-rybbit-prop-target="repo">Посмотреть исходники <span aria-hidden="true">↗</span></a></div>
         <p class="hero-note">Открытый код · MIT · Ваши компьютеры и серверы</p>
       </div>
       <figure class="hero-product">
@@ -50,7 +68,7 @@
     <section class="compatibility wrap" aria-label="Поддерживаемые среды">
       <p>Работает с вашими агентами</p>
       <div><span>Codex</span><span>Claude Code</span><span>OpenCode</span><span>ZCode</span><span>Qoder</span><span>Fast Agent</span></div>
-      <a href="https://github.com/megamen32/agent-herder#supported-harnesses" target="_blank" rel="noopener">Возможности и настройка каждой среды <span aria-hidden="true">↗</span></a>
+      <a href="https://github.com/megamen32/agent-herder#supported-harnesses" target="_blank" rel="noopener" data-rybbit-event="docs_open">Возможности и настройка каждой среды <span aria-hidden="true">↗</span></a>
     </section>
 
     <section id="how" class="workflow wrap" aria-labelledby="how-title">
@@ -84,7 +102,7 @@
     </section>
 
     <section id="start" class="start-section wrap" aria-labelledby="start-title">
-      <div class="start-copy"><p class="eyebrow">Начать с одной машины</p><h2 id="start-title">Соберите.<br>Запустите.<br><span>Подключите агентов.</span></h2><p>Нужны Git, Rust через rustup, Node.js 22.12+ и установленный coding-агент. Перед запуском создайте отдельный профиль владельца по инструкции и замените путь в команде.</p><a class="text-link" href="https://github.com/megamen32/agent-herder/blob/main/README.ru.md" target="_blank" rel="noopener">Полная инструкция на GitHub <span aria-hidden="true">↗</span></a></div>
+      <div class="start-copy"><p class="eyebrow">Начать с одной машины</p><h2 id="start-title">Соберите.<br>Запустите.<br><span>Подключите агентов.</span></h2><p>Нужны Git, Rust через rustup, Node.js 22.12+ и установленный coding-агент. Перед запуском создайте отдельный профиль владельца по инструкции и замените путь в команде.</p><a class="text-link" href="https://github.com/megamen32/agent-herder/blob/main/README.ru.md" target="_blank" rel="noopener" data-rybbit-event="docs_open">Полная инструкция на GitHub <span aria-hidden="true">↗</span></a></div>
       <div class="start-instructions"><div class="code-block"><div class="code-header"><span>Терминал</span><button type="button" id="copy-install">Скопировать <span aria-hidden="true">⧉</span></button></div><pre><code id="install-code">git clone https://github.com/megamen32/agent-herder.git
 cd agent-herder
 npm ci
@@ -95,13 +113,13 @@ npm start -- --trusted-owner-profile /protected/owner.json --listen 127.0.0.1:18
     <section class="faq wrap" aria-labelledby="faq-title"><div><p class="eyebrow">Перед стартом</p><h2 id="faq-title">Несколько<br>важных деталей.</h2></div><div class="faq-items">
       <details><summary>BezHarness заменяет Codex или Claude Code?<span aria-hidden="true">+</span></summary><p>Он объединяет управление их сессиями. Агент, его модель и привычная среда остаются вашими; BezHarness добавляет наблюдение, переписку и координацию.</p></details>
       <details><summary>Можно работать с одним агентом?<span aria-hidden="true">+</span></summary><p>Да. Подключите только используемую среду. Остальные адаптеры можно отключить в конфигурации.</p></details>
-      <details><summary>Агенты могут быть на разных компьютерах?<span aria-hidden="true">+</span></summary><p>Да. BezHarness — mesh-система: каталог машин и сессий, просмотр работы и адресная передача сообщений между подключёнными узлами. Для подключения и доступных действий учитываются авторизация, состояние машины и возможности конкретной среды. <a href="https://github.com/megamen32/agent-herder/blob/main/docs/harness-mesh.md" target="_blank" rel="noopener">Документация mesh ↗</a></p></details>
+      <details><summary>Агенты могут быть на разных компьютерах?<span aria-hidden="true">+</span></summary><p>Да. BezHarness — mesh-система: каталог машин и сессий, просмотр работы и адресная передача сообщений между подключёнными узлами. Для подключения и доступных действий учитываются авторизация, состояние машины и возможности конкретной среды. <a href="https://github.com/megamen32/agent-herder/blob/main/docs/harness-mesh.md" target="_blank" rel="noopener" data-rybbit-event="docs_open">Документация mesh ↗</a></p></details>
       <details><summary>Что нужно для подключения?<span aria-hidden="true">+</span></summary><p>Установленная и авторизованная среда coding-агента, работающий BezHarness и настройка соответствующего адаптера. Возможности управления различаются между средами — они перечислены в документации.</p></details>
       <details><summary>Нужен ли MCP каждому агенту?<span aria-hidden="true">+</span></summary><p>Для получения сообщения BezHarness использует подключение к среде целевого агента. MCP на стороне агента нужен, когда он сам отправляет сообщения или управляет заметками.</p></details>
       <details><summary>Это бесплатный проект?<span aria-hidden="true">+</span></summary><p>Исходный код BezHarness открыт под MIT. Вы используете собственную инфраструктуру; расходы на модели и подписки coding-агентов зависят от ваших провайдеров.</p></details>
     </div></section>
 
-    <section class="closing wrap"><p class="eyebrow">BezHarness</p><h2>Соберите свои компьютеры<br>в сеть агентов.</h2><div class="actions"><a class="button primary" href="#start">Начать установку <span aria-hidden="true">↗</span></a><a class="text-link" href="https://github.com/megamen32/agent-herder" target="_blank" rel="noopener">GitHub <span aria-hidden="true">↗</span></a></div></section>
+    <section class="closing wrap"><p class="eyebrow">BezHarness</p><h2>Соберите свои компьютеры<br>в сеть агентов.</h2><div class="actions"><a class="button primary" href="#start">Начать установку <span aria-hidden="true">↗</span></a><a class="text-link" href="https://github.com/megamen32/agent-herder" target="_blank" rel="noopener" data-rybbit-event="gh_click" data-rybbit-prop-target="repo">GitHub <span aria-hidden="true">↗</span></a></div></section>
   </main>
 
   <footer class="site-footer wrap"><a class="brand" href="./">BezHarness</a><p>Авторский проект Никиты · <a href="https://bezrabotnyi.com/">Безработный</a></p><a href="https://github.com/megamen32/agent-herder/blob/main/LICENSE" target="_blank" rel="noopener">Open source / MIT ↗</a></footer>

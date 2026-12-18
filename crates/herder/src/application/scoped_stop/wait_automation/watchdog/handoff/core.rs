@@ -132,6 +132,27 @@ pub struct State {
 /// Namespace of this watcher's questions in the chat's question store.
 pub const NAMESPACE: &str = "handoff:";
 
+pub(super) fn passive(mut previous: State, next: &State, effects: &Effects) -> bool {
+    previous.due = next.due;
+    previous == *next && next.key.is_none() && effects.act.is_none() && effects.withdraw.is_empty()
+}
+
+#[test]
+fn only_an_idle_deadline_can_be_volatile() {
+    let mut next = State { due: 10, ..Default::default() };
+    let mut effects = Effects::default();
+    assert!(passive(State::default(), &next, &effects));
+    effects.withdraw.push("old".into());
+    assert!(!passive(State::default(), &next, &effects));
+    effects.withdraw.clear();
+    effects.act = Some(Action::Click { key: "k".into() });
+    assert!(!passive(State::default(), &next, &effects));
+    next.attempts = 1;
+    assert!(!passive(State::default(), &next, &Effects::default()));
+    next.key = Some("k".into());
+    assert!(!passive(next.clone(), &next, &Effects::default()));
+}
+
 /// One human question per chat, handoff episode and wording.
 pub fn question_key(session: &str, key: &str, episode: u64, question: &str) -> String {
     let digest = Sha256::digest(json!([session, key, episode, question]).to_string());

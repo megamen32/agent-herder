@@ -165,7 +165,7 @@ struct OwnerIsolation {
 }
 
 pub const DEFAULT_OWNER_REQUEST_LIMIT: usize = 8;
-pub const MAX_OWNER_REQUEST_LIMIT: usize = 8;
+pub const MAX_OWNER_REQUEST_LIMIT: usize = super::limits::MAX_CONFIGURED_LIMIT;
 
 #[derive(Clone)]
 pub(crate) struct CreateAdmission {

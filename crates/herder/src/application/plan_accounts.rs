@@ -247,14 +247,22 @@ pub fn merge(direct: Value, pool: Option<Value>) -> Value {
         return direct;
     };
     if direct["state"] != "reported" && pool["state"] == "reported" {
+        // Live per-account rows are the freshest per-key facts; keep them on
+        // the reporting snapshot row instead of its own snapshot rows.
+        if direct["accounts"].as_array().is_some_and(|a| !a.is_empty()) {
+            pool["accounts"] = direct["accounts"].clone();
+        }
         pool["plan_api_error"] = direct["error_class"].clone();
         return pool;
     }
     // The plan API's own windows stay as they are; the router's pool
-    // summary rides beside them.
+    // summary rides beside them. Live per-account rows (plan_pool) stay at
+    // the top level: the router's snapshot rows describe the same keys.
     let mut out = direct;
     out["source"] = json!("plan_api");
-    out["accounts"] = pool["accounts"].take();
+    if out["accounts"].as_array().is_none_or(|a| a.is_empty()) {
+        out["accounts"] = pool["accounts"].take();
+    }
     out["pool"] = json!({
         "state": pool["state"], "error_class": pool["error_class"],
         "windows": pool["windows"], "limit_reached": pool["limit_reached"],

@@ -22,14 +22,15 @@ describe("the layout of the panel", () => {
     expect(initialPanelLayout('?from=lhc',true,store)).toEqual({...owner,chatListOpen:false,headerOpen:false,inspectorOpen:false});
     expect(readPanelLayout(store)).toEqual(owner);
     expect(isEmbeddedLhc('?from=lhc',true)).toBe(true);
-    expect(initialPanelLayout('?from=lhc',false,store)).toEqual(owner);
-    expect(initialPanelLayout('',true,store)).toEqual(owner);
+    expect(initialPanelLayout('?from=lhc',false,store)).toEqual({...owner,inspectorOpen:false});
+    expect(initialPanelLayout('',true,store)).toEqual({...owner,inspectorOpen:false});
     expect(isEmbeddedLhc('?from=lhc',false)).toBe(false);
     expect(isEmbeddedLhc('',true)).toBe(false);
   });
   it("folds the header of the session by default", () => {
     const layout = defaultPanelLayout();
     expect(layout.headerOpen).toBe(false);
+    expect(layout.inspectorOpen).toBe(false);
     expect(layout.chatListOpen).toBe(true);
   });
 

@@ -31,7 +31,7 @@ pub enum AhapError {
     OutcomeUnknown,
     Remote,
     BrowserSendUnconfirmed(BrowserSendDiagnostic),
-    ChatGptTabLimit,
+    ChatGptTabLimit(String),
     CodexCreateQuotaNotSubmitted,
     CodexInvalidCreateOptions,
     Protocol,
@@ -319,8 +319,8 @@ fn rpc(
             return Err(
                 if safe_read(method) {
                     AhapError::Read(ReadFailure::remote(&object["error"]))
-                } else if tab_limit::rejected(harness, method, object) {
-                    AhapError::ChatGptTabLimit
+                } else if let Some(reason) = tab_limit::rejected(harness, method, object) {
+                    AhapError::ChatGptTabLimit(reason)
                 } else if object.len() == 3 && codex_create_quota_not_submitted(harness, method, &object["error"]) {
                     AhapError::CodexCreateQuotaNotSubmitted
                 } else if harness == "codex"

@@ -28,6 +28,7 @@ fn partial_reads_keep_healthy_owners_but_never_mask_access_denial() {
         ("owner_read_timeout", true),
         ("owner_read_cooling_down", true),
         ("source_unavailable", true),
+        ("scope_unavailable", true),
         ("unauthorized", false),
         ("invalid_cursor", false),
     ] {

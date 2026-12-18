@@ -667,7 +667,7 @@ fn valid_native_id(v: &str) -> bool {
 }
 
 /// Only the verified native synthetic projection can confirm automatic input.
-fn is_opencode_synthetic_input(row: &Value, session: &str) -> bool {
+pub(crate) fn is_opencode_synthetic_input(row: &Value, session: &str) -> bool {
     if row.get("role").and_then(Value::as_str) != Some("system")
         || row.get("nativeInputType").and_then(Value::as_str) != Some("synthetic")
         || row.get("sessionId").and_then(Value::as_str) != Some(session)
@@ -806,9 +806,7 @@ impl ReceiptReference {
 fn transport_failure(e: AhapError) -> SubmitError {
     match e {
         AhapError::BrowserSendUnconfirmed(diagnostic) => SubmitError::BrowserOutcomeUnknown(diagnostic),
-        AhapError::ChatGptTabLimit => SubmitError::DefinitelyNotSent {
-            reason: "ChatGPT tab limit reached before draft creation".into(),
-        },
+        AhapError::ChatGptTabLimit(reason) => SubmitError::DefinitelyNotSent { reason },
         AhapError::CodexInvalidCreateOptions => SubmitError::DefinitelyNotSent {
             reason: "invalid target directory or Codex settings".into(),
         },
@@ -904,7 +902,7 @@ impl BoundedFreshRootCreate for AhapOpenCode {
         };
         let result = self
             .client
-            .call(method, json!({"options":native}))
+            .call(method, crate::adapters::ahap::tab_limit::params(&self.policy.harness, native))
             .map_err(transport_failure)?;
         let id = result
             .get("id")

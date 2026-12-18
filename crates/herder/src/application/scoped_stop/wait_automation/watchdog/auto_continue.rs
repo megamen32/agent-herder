@@ -7,7 +7,30 @@ use crate::domain::auto_continue::{
 };
 use crate::domain::stall_watchdog::Status;
 
-pub(super) const KEY: &str = "auto-continue:";
+pub(super) use policy::KEY;
+
+pub(super) fn observe_order(
+    history: policy::History,
+    previous: i64,
+    current: i64,
+    initial: Option<i64>,
+) -> policy::History {
+    // Stop and blocked ticks can leave a persisted row without an observed order.
+    policy::History {
+        fresh: policy::fresh_since(history.fresh, previous, current, initial),
+        order: previous.max(current),
+        ..history
+    }
+}
+
+#[test]
+fn watchdog_saved_empty_history_keeps_startup_boundary() {
+    for (previous, current, fresh) in [(0, 11, true), (0, 10, false), (11, 11, false)] {
+        let history = observe_order(policy::History::default(), previous, current, Some(10));
+        assert_eq!((history.fresh, history.order), (fresh, current));
+    }
+}
+
 type Input = (String, String, String, Option<String>);
 
 #[derive(Clone, Copy)]
@@ -74,7 +97,7 @@ fn cloud_parent(c: &rusqlite::Connection, session: &str) -> Result<bool> {
 }
 
 impl Watchdog {
-    /// A single-turn adapter only, and by default only a session created with
+    /// Only a capable adapter, and by default only a session created with
     /// `on_complete=notify_parent` for a parent session.
     pub(super) fn enabled(
         &self,
@@ -83,7 +106,8 @@ impl Watchdog {
         session: &str,
     ) -> Result<bool> {
         use crate::adapters::ahap_dispatch::manifest;
-        if !manifest::caps(harness).single_turn {
+        let caps = manifest::caps(harness);
+        if !(caps.single_turn || caps.idle_continuation) {
             return Ok(false);
         }
         let raw: Option<String> = c
@@ -361,7 +385,12 @@ pub(super) fn retry(turn: &Turn, writer: &Writer, s: &mut State) -> Result<Optio
     Ok(Some(key))
 }
 
-/// Apply the pure plan to a finished answer. `Ok(None)`: saved, nothing to deliver.
+pub(super) fn continuation_key(turn: &Turn, intent: &str) -> String {
+    let id = json!([turn.scope, turn.session, intent, turn.revision]);
+    format!("{KEY}{}", hex(&Sha256::digest(id.to_string())))
+}
+
+/// The caller persists the decision before delivering any continuation.
 pub(super) fn admit(
     turn: &Turn,
     writer: &Writer,
@@ -369,7 +398,8 @@ pub(super) fn admit(
     intent: &str,
     answer: &str,
     held: bool,
-) -> Result<Option<String>> {
+    idle_only: bool,
+) -> Option<String> {
     let (plan, history) = policy::plan(
         Observation {
             status: Status::Idle,
@@ -386,18 +416,13 @@ pub(super) fn admit(
         &turn.session,
         intent,
         turn.now,
-        Readiness::Planned(plan, answer),
+        finished_readiness(plan, answer, idle_only),
     );
     let asked = std::mem::replace(&mut s.auto, history).asked;
     s.due = turn
         .now
         .saturating_add(policy::delay(true, plan == Plan::Continue, turn.interval));
-    let key = format!(
-        "{KEY}{}",
-        hex(&Sha256::digest(
-            json!([turn.scope, turn.session, intent, turn.revision]).to_string()
-        ))
-    );
+    let key = continuation_key(turn, intent);
     // Only a real delivery may enter receipt recovery.
     if plan == Plan::Continue {
         s.pending = Some(key.clone());
@@ -409,16 +434,29 @@ pub(super) fn admit(
     {
         warn("continuation_parent_handoff");
     }
-    save(writer, &turn.scope, &turn.session, s, turn.now)?;
-    Ok((plan == Plan::Continue).then_some(key))
+    (plan == Plan::Continue).then_some(key)
 }
 
 /// Why the run is ready for its parent: the plan for a finished answer, or the
 /// watchdog handing an unresolved continuation back to its parent.
 #[derive(Clone, Copy)]
-enum Readiness<'a> {
+pub(super) enum Readiness<'a> {
     Planned(Plan, &'a str),
     GaveUp(&'a str),
+}
+
+fn finished_readiness(plan: Plan, answer: &str, idle_only: bool) -> Readiness<'_> {
+    // Verified idle is terminal on this port. Settle the callback, not the policy history.
+    if idle_only && plan == Plan::Wait {
+        let detail = if answer.trim().is_empty() {
+            "completed without an assistant response"
+        } else {
+            answer
+        };
+        Readiness::Planned(Plan::Stop, detail)
+    } else {
+        Readiness::Planned(plan, answer)
+    }
 }
 
 /// The callback a readiness asks for: its plan and the text the parent reads.
@@ -437,7 +475,7 @@ fn readiness_callback(readiness: Readiness<'_>) -> Option<(&'static str, String)
 /// The run reached readiness: the parent hears one callback, not one per turn.
 /// The record is a request for the callback scan, which renders and sends it.
 /// Best effort: without a readable parent attribution nothing is recorded.
-fn record_readiness(
+pub(super) fn record_readiness(
     writer: &Writer,
     session: &str,
     event: &str,
@@ -462,18 +500,40 @@ fn record_readiness(
         return;
     }
     let scope = json!(["stall-readiness", session]).to_string();
-    let value = json!({"plan": plan, "detail": detail, "name": record.created_by_label});
+    let value = json!({"plan": plan, "detail": detail, "name": record.created_by_label}).to_string();
+    if writer.get_setting(&scope, event).ok().flatten().as_ref() == Some(&value) {
+        return;
+    }
     // Only the newest run keeps a record; an older one is settled history.
-    let _ = connection.execute(
+    let Ok(tx) = connection.unchecked_transaction() else { return };
+    if tx.execute(
         "DELETE FROM settings WHERE scope=?1 AND setting_key<>?2",
         rusqlite::params![scope, event],
-    );
-    let _ = connection.execute(
+    ).is_err() { return; }
+    if tx.execute(
         "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
          VALUES(?1,?2,?3,1,?4) ON CONFLICT(scope,setting_key) DO UPDATE SET
          value_json=excluded.value_json,revision=revision+1,updated_at=excluded.updated_at",
-        rusqlite::params![scope, event, value.to_string(), now.to_string()],
-    );
+        rusqlite::params![scope, event, value, now.to_string()],
+    ).is_ok() {
+        let _ = tx.commit();
+    }
+}
+
+/// A finished turn settled from the protected history after the live page
+/// probe missed three times: the same read the parent notifier trusts.
+pub(super) fn settled_from_history(
+    reader: &dyn NativeTurnReader,
+    address: &SessionAddress,
+    input: &str,
+) -> Option<Value> {
+    let turn = reader.observed_turn(address, input).ok()?;
+    let turn = turn.filter(|turn| turn.turn_id == input && turn.status.terminal())?;
+    Some(json!({
+        "status": "idle",
+        "input": turn.turn_id,
+        "assistant": turn.last_assistant.unwrap_or_default(),
+    }))
 }
 
 #[cfg(test)]
@@ -495,6 +555,8 @@ mod tests {
             created_by_label: None,
         }
     }
+
+    mod readiness;
 
     #[test]
     fn a_parent_attribution_continues_and_a_muted_or_root_session_does_not() {
@@ -549,3 +611,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod terminal_tests;
