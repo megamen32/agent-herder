@@ -34,7 +34,7 @@ pub(super) fn step(
         s.auto.blind_since = turn.now;
     }
     let blind = unobserved::blind_secs(s.auto.blind_since, turn.now);
-    match unobserved::decide(unobserved::skips(s.failures, busy), observed, actionable, blind, s.auto.continued, turn.max) {
+    match unobserved::decide(unobserved::skips(s.failures, busy), observed, actionable, blind, s.auto.continued, unobserved::blind_budget(turn.max)) {
         Decision::Wait => Ok(Step::Retry),
         Decision::Continue => {
             warn("snapshot_unobserved_continue");
