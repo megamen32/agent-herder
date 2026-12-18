@@ -151,7 +151,7 @@ pub(super) fn reconcile(
     use Reconciled::*;
     use policy::Pending::*;
     let key = s.pending.clone().unwrap_or_default();
-    if super::settle::stale_unknown(writer.connection(), principal, &turn.session, KEY, turn.now).is_ok_and(|n| n > 0) { warn("continuation_unknown_settled"); }
+    if super::settle::stale_unknown(writer.connection(), principal, &turn.session, "create-prompt:", turn.now).is_ok_and(|n| n > 0) { warn("continuation_unknown_settled"); }
     let delivery: Option<(String, String)> = writer
         .connection()
         .query_row(
