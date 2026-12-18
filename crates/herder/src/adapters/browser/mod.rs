@@ -3,12 +3,18 @@
 #[cfg(unix)]
 mod drafts;
 mod extension;
+mod refusal;
+pub use refusal::Refusal;
+#[cfg(unix)]
+mod tab_capacity;
 mod tab_choice;
 #[cfg(unix)]
 #[path = "drafts/tab_memory.rs"]
 mod tab_memory;
 #[cfg(unix)]
 mod tab_open;
+#[cfg(unix)]
+mod tab_room;
 pub(crate) mod page;
 #[cfg(unix)]
 mod port;
@@ -30,6 +36,7 @@ pub const BROWSER_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserSubmitError {
     BeforeSend,
+    Refused(Refusal),
     Unknown,
 }
 
@@ -92,6 +99,26 @@ impl Provider {
             Self::Zai => "https://chat.z.ai",
         }
     }
+}
+
+/// Owner setting read by the ChatGPT adapter (`chatgpt/native/model.rs`).
+pub const CHATGPT_MODEL_ENV: &str = "AGENT_HERDER_CHATGPT_MODEL";
+
+/// Owner settings passed to the browser process. They are not part of the
+/// browser binding, so they are never validated with it.
+const OWNER_ENV: [&str; 1] = [CHATGPT_MODEL_ENV];
+
+/// Whether a profile may pass this variable to a browser child.
+pub fn is_owner_env(name: &str) -> bool {
+    OWNER_ENV.contains(&name)
+}
+
+/// The browser binding alone: owner settings removed before validation.
+fn binding_only(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    env.iter()
+        .filter(|(k, _)| !OWNER_ENV.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 const NATIVE_ENV: [&str; 9] = [
@@ -228,11 +255,12 @@ impl Config {
             Some("zai") => Provider::Zai,
             _ => return Err(USAGE.into()),
         };
-        let env = NATIVE_ENV
+        let env: BTreeMap<String, String> = NATIVE_ENV
             .iter()
+            .chain(OWNER_ENV.iter())
             .filter_map(|&k| std::env::var(k).ok().map(|v| (k.to_owned(), v)))
             .collect();
-        validate_native_browser_env(&env)?;
+        validate_native_browser_env(&binding_only(&env))?;
         let (
             extension,
             browser_id,
@@ -340,6 +368,24 @@ mod tests {
                 "/home/herder/.config/bezbrowser.json".into(),
             ),
         ])
+    }
+
+    #[test]
+    fn owner_settings_are_passed_but_never_part_of_the_binding() {
+        let owner_only = |key: &str| BTreeMap::from([(key.to_owned(), "x".to_owned())]);
+        let table = [
+            (CHATGPT_MODEL_ENV, true),
+            ("AHAP_BROWSER_TRANSPORT", false),
+            ("AHAP_BROWSER_CDP_TARGET_ID", false),
+        ];
+        for (key, owner) in table {
+            assert_eq!(is_owner_env(key), owner, "{key}");
+            assert_eq!(binding_only(&owner_only(key)).is_empty(), owner, "{key}");
+        }
+        let mut env = bezbrowser_env();
+        env.insert(CHATGPT_MODEL_ENV.into(), "6.3 Astra".into());
+        assert!(validate_native_browser_env(&binding_only(&env)).is_ok());
+        assert!(validate_native_browser_env(&env).is_err());
     }
 
     #[test]

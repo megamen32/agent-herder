@@ -1,8 +1,15 @@
-async function chatGptAccount(){
+async function chatGptAccount(cacheOnly=false, usePage=false){
   if(location.origin!=="https://chatgpt.com")return {origin:location.origin};
-  const r=await fetch(new URL('/api/auth/session',location.href).href,{credentials:'same-origin',cache:'no-store'});
-  if(!r.ok)return {origin:location.origin};
-  const s=await r.json();
+  const theme=globalThis.document?.documentElement?.dataset;
+  let s;
+  if(usePage && theme?.themeAccountId && theme.themeUserId) {
+    s={account:{id:theme.themeAccountId},user:{id:theme.themeUserId}};
+  } else {
+    if(cacheOnly)return {origin:location.origin};
+    const r=await fetch(new URL('/api/auth/session',location.href).href,{credentials:'same-origin',cache:'no-store'});
+    if(!r.ok)return {origin:location.origin,status:r.status,retryAfter:r.headers?.get('Retry-After')};
+    s=await r.json();
+  }
   const id=s&&s.account&&s.account.id;
   if(typeof id!=="string"||!id)return {origin:location.origin};
   const hash=async value=>{

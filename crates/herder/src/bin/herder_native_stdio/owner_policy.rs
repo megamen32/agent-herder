@@ -5,7 +5,7 @@
 pub(super) mod models;
 
 use herder::domain::address::{InstanceRef, SessionRef};
-use rusqlite::{Connection, params};
+use rusqlite::{params, Connection};
 /// True only for one consistent native-create or native-registration proof.
 /// Both paths retain the pinned authority, exact principal, immutable mapping
 /// and sealed HumanStop checks; registration is not a native-create claim.
@@ -107,7 +107,7 @@ impl OwnerPolicy {
                 &self.harness,
             );
         }
-        if self.harness != "chatgpt"
+        if !super::owner_enroll::profiles::profile(&self.harness).enroll
             || self.existing_sessions.is_empty()
             || registration::public_provenance_present(
                 db,
@@ -176,6 +176,57 @@ impl OwnerPolicy {
         Ok(self.membership_source(db, session)?.is_some())
     }
 
+    /// Only for a pinned list transaction. Rebuild after native observation.
+    pub(super) fn list_grants<'a>(
+        &'a self,
+        db: &'a Connection,
+        identity: &herder::auth::identity::ConnectionIdentity,
+        instance: &InstanceRef,
+    ) -> Result<
+        impl Fn(&SessionRef) -> Result<Option<herder::auth::identity::Grant>, &'static str> + 'a,
+        &'static str,
+    > {
+        use herder::auth::identity::{Action, Caller};
+        if !matches!(identity.caller(), Caller::Principal(p) if p.id == self.principal)
+            || instance != &self.instance
+        {
+            return Err("unauthorized");
+        }
+        let proofs = super::owner_enroll::profiles::profile(&self.harness).thread_binding
+            .then(|| {
+                herder::application::scoped_stop::registration::ListingProofs::load(
+                    db,
+                    &self.principal.0,
+                    &self.instance,
+                    &self.generation,
+                    &self.harness,
+                )
+            })
+            .transpose()
+            .map_err(|_| "policy_unavailable")?;
+        Ok(move |session: &SessionRef| {
+            let member = match &proofs {
+                Some(index) => index.member(session),
+                None => self.is_member(db, session),
+            }
+            .map_err(|_| "scope_unavailable")?;
+            Ok(member.then(|| self.member_grant(session, Action::Read)))
+        })
+    }
+
+    fn member_grant(
+        &self,
+        session: &SessionRef,
+        action: herder::auth::identity::Action,
+    ) -> herder::auth::identity::Grant {
+        use herder::auth::identity::{Grant, PrivateResource};
+        Grant {
+            principal: self.principal.clone(),
+            resource: PrivateResource::Session(session.clone()),
+            action,
+        }
+    }
+
     fn grant(
         &self,
         principal: &herder::auth::identity::PrincipalId,
@@ -183,17 +234,11 @@ impl OwnerPolicy {
         session: &SessionRef,
         action: herder::auth::identity::Action,
     ) -> Result<Option<herder::auth::identity::Grant>, ()> {
-        use herder::auth::identity::{Grant, PrivateResource};
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::unix::fs::MetadataExt;
         if principal != &self.principal || instance != &self.instance {
             return Ok(None);
         }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.db)
-            .map_err(|_| ())?;
-        let dbm = file.metadata().map_err(|_| ())?;
+        let dbm = std::fs::symlink_metadata(&self.db).map_err(|_| ())?;
         let gm = std::fs::symlink_metadata(&self.gate).map_err(|_| ())?;
         if !dbm.is_file()
             || !gm.is_file()
@@ -204,8 +249,7 @@ impl OwnerPolicy {
         {
             return Err(());
         }
-        let c = Connection::open_with_flags(&self.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|_| ())?;
+        let c = herder::store::Writer::open_read_only(&self.db).map_err(|_| ())?.into_lease();
         c.execute_batch("BEGIN").map_err(|_| ())?;
         let bound:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM humanstop_authority WHERE singleton=1 AND generation=?1 AND gate_device=?2 AND gate_inode=?3 AND database_device=?4 AND database_inode=?5)",params![self.generation,i64::try_from(gm.dev()).map_err(|_|())?,i64::try_from(gm.ino()).map_err(|_|())?,i64::try_from(dbm.dev()).map_err(|_|())?,i64::try_from(dbm.ino()).map_err(|_|())?],|r|r.get(0)).map_err(|_|())?;
         let matches = bound && self.is_member(&c, session).map_err(|_| ())?;
@@ -220,11 +264,7 @@ impl OwnerPolicy {
             return Err(());
         }
         c.execute_batch("COMMIT").map_err(|_| ())?;
-        Ok(matches.then(|| Grant {
-            principal: principal.clone(),
-            resource: PrivateResource::Session(session.clone()),
-            action,
-        }))
+        Ok(matches.then(|| self.member_grant(session, action)))
     }
 }
 impl herder::application::scoped_stop::create_prompt::FreshSessionGrantPolicy for OwnerPolicy {
@@ -249,6 +289,32 @@ impl herder::application::scoped_stop::create_prompt::FreshSessionGrantPolicy fo
 mod tests {
     use super::*;
     use herder::domain::address::NodeRef;
+    #[test]
+    fn member_grants_keep_exact_principal_session_and_action() {
+        use herder::auth::identity::{Action, Grant, PrincipalId, PrivateResource};
+        let policy = OwnerPolicy {
+            principal: PrincipalId("owner".into()),
+            instance: InstanceRef {
+                node: NodeRef("node".into()),
+                instance_id: "instance".into(),
+            },
+            harness: "codex".into(),
+            generation: "generation".into(),
+            db: Default::default(),
+            gate: Default::default(),
+            existing_sessions: vec![],
+        };
+        for (session, action) in [("first", Action::Read), ("second", Action::Write)] {
+            assert_eq!(
+                policy.member_grant(&SessionRef(session.into()), action),
+                Grant {
+                    principal: PrincipalId("owner".into()),
+                    resource: PrivateResource::Session(SessionRef(session.into())),
+                    action,
+                }
+            );
+        }
+    }
     fn setup() -> (Connection, InstanceRef, SessionRef) {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch("CREATE TABLE intents(principal TEXT,target TEXT,state TEXT,payload_hash TEXT,native_receipt TEXT,request_key TEXT); CREATE TABLE session_bindings(session_ref TEXT,node_ref TEXT,instance_id TEXT,native_session_id TEXT); CREATE TABLE humanstop_sessions(session_ref TEXT,authority_generation TEXT); CREATE TABLE lineage(session_ref TEXT,creator_ref TEXT,parent_ref TEXT,sender_ref TEXT); CREATE TABLE humanstop_authority(singleton INTEGER,generation TEXT); CREATE TABLE humanstop_scopes(session_ref TEXT,scope_ref TEXT); INSERT INTO humanstop_authority VALUES(1,'g'); INSERT INTO session_bindings VALUES('s','n','i','native'); INSERT INTO humanstop_sessions VALUES('s','g'); INSERT INTO lineage VALUES('s','owner',NULL,NULL); INSERT INTO humanstop_scopes VALUES('s','global'),('s','session:s');").unwrap();
@@ -268,6 +334,28 @@ mod tests {
         .unwrap();
         (c, i, SessionRef("s".into()))
     }
+    #[test]
+    fn indexed_listing_matches_single_read_membership() {
+        for change in [
+            "SELECT 1",
+            "UPDATE intents SET native_receipt=replace(native_receipt,'\"s\"','\"\\u0073\"')",
+            "INSERT INTO intents SELECT * FROM intents",
+            "UPDATE lineage SET sender_ref='owner-explicit-existing-session'",
+            "UPDATE lineage SET creator_ref='other'",
+            "DELETE FROM humanstop_scopes WHERE scope_ref='global'",
+            "UPDATE humanstop_sessions SET authority_generation='other'",
+            "UPDATE session_bindings SET native_session_id='changed'",
+            "INSERT INTO intents SELECT principal,target,state,'owner-enroll-v1:x',native_receipt,request_key FROM intents",
+        ] {
+            let (db, instance, session) = setup();
+            db.execute_batch(change).unwrap();
+            let indexed = herder::application::scoped_stop::registration::ListingProofs::load(
+                &db, "owner", &instance, "g", "codex",
+            ).unwrap();
+            assert_eq!(indexed.member(&session).unwrap(), is_member(&db,"owner",&instance,"g",&session).unwrap(), "{change}");
+        }
+    }
+
     #[test]
     fn exact_receipt_rejects_other_identity_generation_and_binding() {
         let (c, i, s) = setup();

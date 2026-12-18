@@ -1,4 +1,24 @@
 const useChatGptComposer = (() => {
+const allowClear = (s, text, prior) => typeof prior === 'string' && prior.trim().length > 0 &&
+  text === prior && s.editor && s.form && s.clean && s.settled && s.account && s.focused && s.selected;
+const waitForComposer = (home, {editor, busy}) => !editor || (home && busy), insertCommand = text => text.includes('\n') ? {command: 'insertHTML', value: text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>')} : {command: 'insertText', value: text};
+const pressedMode = selected => selected.length === 0 ? 'chat' : selected.length !== 1 ? null : /^(Chat|Чат)$/i.test(selected[0]) ? 'chat' : /^(Work|Работа)$/i.test(selected[0]) ? 'work' : null;
+const chatToggle = candidates => candidates.find(item => item.visible && /^(Chat|Чат)$/i.test(item.text.trim())) ?? null;
+// Accounts without the Chat/Work switch send as is; a present one must say Chat.
+const chatModeDecision = ({present, mode, pin}) => !present || mode === 'chat' ? 'proceed' : mode === 'work' && pin ? 'switch' : 'refuse';
+const baselineBlocker = (available, empty, clean, unsettled) =>
+  !available ? 'editor_unavailable' : !empty ? 'draft_present' :
+  !clean ? 'attachments_pending' : unsettled ? 'attempt_pending' : null;
+const draft = editor => {
+  if (typeof editor.value === 'string') return editor.value;
+  // CDP inserts one paragraph per line; innerText adds paragraph spacing.
+  const lines = Array.from(editor.childNodes || []);
+  const autoLink = el => el.tagName === 'SPAN' && el.hasAttribute('data-rich-text-generated-autolink') &&
+    el.textContent && el.innerText === el.textContent && el.getAttribute('text-link-href') === el.textContent;
+  const plain = p => p.tagName === 'P' && (Array.from(p.children).every(autoLink) ||
+    (!p.textContent && p.children.length === 1 && p.children[0].tagName === 'BR'));
+  return lines.length > 1 && lines.every(plain) ? lines.map(p => p.textContent).join('\n') : editor.innerText;
+};
 const attachmentPreflightDecision = ({sameAttempt, outsideSend, contextValid, ready, expired}) => {
   if (sameAttempt !== true) return 'refuse';
   if (outsideSend === true) return 'unknown';
@@ -13,13 +33,23 @@ const uploadReservationDecision = ({sameAttempt, outsideSend, definiteFailure, s
   return definiteFailure === true && sameReservation === true && contextReady === true &&
     captured === false && changed === false && hasFiles === false && hasPreview === false ? 'release' : 'keep';
 };
-
-return Object.assign(async function useChatGptComposer(request, {list, activity, conversation, newestFirst, messageText, readFailedBoundary, filesOf, validId, exact, surface, visible, sameAccount, fail}) {
+const firstSendWitnessRoute = ({ticketMatches, scopeMatches, targetMatches, target, clicked,
+  interrupted, route, knownRoute, locationMatches}) =>
+  ticketMatches && scopeMatches && targetMatches && target === null && clicked &&
+  !interrupted && route && knownRoute === false && locationMatches ? route : null;
+const firstSendBound = ({target, route, known, interrupted, outsideSend}) =>
+  !interrupted && !outsideSend && route === target && known === false;
+const firstSendReceiptFresh = ({conversationCreated, messageCreated, clickedMs, allowanceMs}) => {
+  const conversationMs = typeof conversationCreated === 'string' ? Date.parse(conversationCreated) :
+    Number.isFinite(conversationCreated) ? conversationCreated * 1000 : NaN;
+  return Number.isFinite(messageCreated) && Number.isFinite(clickedMs) &&
+    [conversationMs, messageCreated * 1000].every(time => Number.isFinite(time) && Math.abs(time - clickedMs) <= allowanceMs);
+};
+return Object.assign(async function useChatGptComposer(request, {list, firstInventory, activity, conversation, newestFirst, messageText, readFailedBoundary, filesOf, validId, exact, surface, visible, sameAccount, fail}) {
   const {id, text} = request;
   const witnessKey = Symbol.for('agent-herder.chatgpt.submission');
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const renderedMessage = () => document.querySelector('[data-message-author-role],[data-user-message-bubble]');
-  const draft = editor => typeof editor.value === 'string' ? editor.value : editor.innerText;
   const empty = editor => !(typeof editor.value === 'string' ? editor.value : editor.textContent);
   const inputs = () => [...document.querySelectorAll('input[type="file"]')];
   const remove = '[data-testid*="remove-file"],[aria-label^="Remove file" i],[aria-label^="Remove attachment" i],' +
@@ -57,8 +87,7 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     const {input, transfer} = batch;
     input.files = transfer.files;
     const change = new Event('change', {bubbles: true});
-    // A second file selection or removal invalidates this transaction even
-    // if its replacement happens to have the same filename.
+    // Reselection invalidates the transaction even with the same filename.
     const options = {capture: true, signal: listeners.signal};
     document.addEventListener('change', event => {
       if (event !== change && event.target.matches?.('input[type="file"]')) batch.changed = true;
@@ -71,8 +100,7 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   };
   const chipHasName = (chip, form, name) => {
     let box = chip;
-    // Some versions expose only the remove control. Its single-file wrapper
-    // contains the filename in a title, an image alt or a line of text.
+    // Some versions expose the filename only in the remove control's wrapper.
     const labelled = node => [node, ...node.querySelectorAll('[title],[alt],[data-file-name],[data-filename]')].some(el =>
       ['title', 'alt', 'data-file-name', 'data-filename'].some(key => el.getAttribute(key) === name));
     while (box && box !== form) {
@@ -124,7 +152,6 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     const [button] = candidates;
     return {editor, form, button: button && !button.disabled && button.getAttribute('aria-disabled') !== 'true' ? button : null};
   };
-  // The mode switch label is localized: English and Russian UIs are known.
   const SWITCH_LABEL = /^(?:Switch mode, current mode|Переключить режим, текущий режим):\s*(.*)$/i;
   const modeControl = () => {
     const buttons = [...document.querySelectorAll('button')].filter(visible);
@@ -150,35 +177,23 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
       const selected = [...document.querySelectorAll('button[aria-pressed="true"]')].filter(visible)
         .map(b => (b.innerText || '').trim()).filter(t => /^(Chat|Work|Чат|Работа)$/i.test(t));
       // Inside a conversation the home toggles are absent: the switch label alone names Chat.
-      if (selected.length === 0) return 'chat';
-      return selected.length === 1 && /^(Chat|Чат)$/i.test(selected[0]) ? 'chat' : null;
+      return pressedMode(selected);
     }
     if (/\bChat\b|Чат/i.test(value)) return 'chat';
     return null;
   };
-  // After Send the site first shows an optimistic /c/local-chatgpt:<uuid> route,
-  // then replaces it with the real chat ID. The local route is not a chat yet.
+  // The optimistic /c/local-chatgpt:<uuid> route is not a real chat yet.
   const localRoute = path => /^\/c\/local-chatgpt(?::|%3A)[0-9a-f-]{36}$/i.test(path);
-  const visibleRoute = () => {
-    const route = location.pathname.startsWith('/c/') ? location.pathname.slice(3) : null;
-    return validId(route) ? route : null;
-  };
   const ensureChatMode = async pin => {
-    let current = null;
-    for (let i = 0; i < 120 && !current; ++i) {
-      current = modeName();
-      if (!current) await pause(100);
+    const decision = chatModeDecision({present: Boolean(modeControl()), mode: modeName(), pin});
+    if (decision !== 'switch') return decision === 'proceed';
+    let chat = chatToggle([...document.querySelectorAll('button[aria-pressed]')].map(element => ({element, visible: visible(element), text: element.innerText || ''})))?.element;
+    if (!chat) {
+      modeControl().click(); await pause(100);
+      chat = [...document.querySelectorAll('button,[role="menuitem"]')].find(element => visible(element) && /^(Chat|Чат)$/i.test((element.innerText || element.getAttribute('aria-label') || '').trim()));
     }
-    if (current === 'chat') return true;
-    if (current !== 'work' || !pin) return false;
-    const control = modeControl();
-    control.click();
-    await pause(100);
-    const chat = [...document.querySelectorAll('button,[role="menuitem"]')].find(element =>
-      visible(element) && /^(Chat|Чат)$/i.test((element.innerText || element.getAttribute('aria-label') || '').trim()));
     if (!chat) return false;
-    chat.click();
-    await pause(100);
+    chat.click(); await pause(100);
     return modeName() === 'chat';
   };
   // Keep the ordered user IDs even for messages that have no visible text.
@@ -204,10 +219,10 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     return users.reverse();
   };
   const inventory = async () => {
-    const {items, total} = await list(0, 100);
+    const {items} = await list(0, 100);
     const rows = new Map(items.map(row => [row?.id, row]));
     if (items.length > 100 || rows.size !== items.length || [...rows.keys()].some(key => !validId(key))) fail('invalid');
-    return {rows, complete: Number.isSafeInteger(total) ? total === items.length : items.length < 100};
+    return rows;
   };
   const unsettled = (target, editor) => {
     const previous = globalThis[witnessKey];
@@ -228,42 +243,66 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   // The site keeps the home composer draft across tabs, and a Send from a
   // background tab can leave it behind. Clear it only when it is exactly the
   // text Herder just sent, so a person's own draft is never touched.
-  if (request.op === 'clearDraft') {
-    for (let i = 0; i < 120 && exact(null) && !surface().editor; ++i) await pause(100);
-    const {editor} = controls(null);
-    if (!editor || typeof text !== 'string' || !text.trim() || draft(editor) !== text) return false;
+  const clearDraft = async (editor, form, prior) => {
+    if (!editor || !form) return false;
+    const unchanged = (account, focused = true, selected = true) => {
+      const current = controls(null);
+      return allowClear({editor: current.editor === editor, form: current.form === form,
+        clean: clean(form), settled: !unsettled(null, editor), account, focused, selected}, draft(editor), prior);
+    };
+    if (!unchanged(true)) return false;
+    // Explicit cleanup already passed native session validation; only baseline reuses old evidence.
+    const account = request.op === 'clearDraft' || await sameAccount();
+    if (!unchanged(account)) return false;
     editor.focus();
-    document.execCommand('selectAll');
+    if (!unchanged(account, document.activeElement === editor)) return false;
+    let selected;
+    if (typeof editor.select === 'function') {
+      editor.select();
+      selected = editor.selectionStart === 0 && editor.selectionEnd === prior.length;
+    } else {
+      const selection = getSelection();
+      selection.selectAllChildren(editor);
+      selected = selection.rangeCount === 1 && selection.anchorNode === editor && selection.anchorOffset === 0 &&
+          selection.focusNode === editor && selection.focusOffset === editor.childNodes.length;
+    }
+    if (!unchanged(account, document.activeElement === editor, selected)) return false;
+    if (request.op === 'baseline' && !(Date.now() < request.clearBefore)) return false;
     document.execCommand('delete');
     if (!empty(editor)) return false;
     // The site persists the draft asynchronously; keep the page alive for it.
     await pause(2000);
-    return true;
+    return request.op === 'clearDraft' || (controls(null).editor === editor && empty(editor) && clean(form));
+  };
+  if (request.op === 'clearDraft') {
+    for (let i = 0; i < 120 && exact(null) && !surface().editor; ++i) await pause(100);
+    const {editor, form} = controls(null);
+    return clearDraft(editor, form, text);
   }
   if (request.op === 'open' || request.op === 'baseline') {
     const target = request.op === 'open' ? null : id;
-    // A background-created target may still be hydrating its composer.
-    for (let i = 0; i < 120 && exact(target) && !surface().editor; ++i) await pause(100);
+    for (let i = 0; i < 120 && exact(target) && waitForComposer(target === null, surface()); ++i) await pause(100);
     const {editor, form} = controls(target);
-    // Opening navigates a Herder tab and sends nothing. The site keeps a home
-    // text draft across navigation, so leftover text must not block it;
-    // pending attachments would be lost and still do.
     if (request.op === 'open') {
       if (!editor || !clean(form) || unsettled(target, editor)) fail('preflight');
       location.assign('/c/' + encodeURIComponent(id));
       return true;
     }
-    if (!editor || !empty(editor) || !clean(form) || unsettled(target, editor)) fail('preflight');
-    if (!await ensureChatMode(target === null)) fail('preflight');
-    if (recovery && !await recoveryMatches()) fail('preflight');
+    if (target === null && editor && !empty(editor)) { const prior = (request.priorHomes || []).find(text => text === draft(editor));
+      if (prior === undefined) fail('preflight', 'draft_foreign'); if (!await clearDraft(editor, form, prior)) fail('preflight', 'draft_present'); }
+    const blocker = baselineBlocker(Boolean(editor), editor && empty(editor),
+      editor && clean(form), editor && unsettled(target, editor));
+    if (blocker) fail('preflight', blocker);
+    if (!await ensureChatMode(target === null)) fail('preflight', 'mode_unavailable');
+    if (recovery && !await recoveryMatches()) fail('preflight', 'recovery_changed');
     const users = id === null ? [] : await userTail(id);
-    const before = id === null ? await inventory() : null;
+    const before = id === null ? await firstInventory(inventory) : null;
     if (controls(id).editor !== editor || !empty(editor) || !clean(form) || unsettled(id, editor) ||
-        (id === null && !globalThis.navigation)) fail('preflight');
+        (id === null && !globalThis.navigation)) fail('preflight', 'context_changed');
     globalThis[witnessKey]?.navigation?.abort();
     globalThis[witnessKey]?.listeners?.abort();
     globalThis[witnessKey] = {ticket: request.ticket, editor, target: id, scope: request.scope,
-      known: before && new Set(before.rows.keys()), complete: before?.complete, route: null};
+      known: new Set(before?.keys()), degraded: id === null && !before, route: null};
     return users.map(user => user.id);
   }
   const witness = globalThis[witnessKey];
@@ -400,7 +439,7 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
       let accepted = false;
       const input = () => { accepted = true; };
       editor.addEventListener('input', input);
-      try { document.execCommand('insertText', false, text); }
+      try { const {command, value} = insertCommand(text); document.execCommand(command, false, value); }
       finally { editor.removeEventListener('input', input); }
       if (witness.outsideSend) return 'unknown';
       if (!accepted) return false;
@@ -433,7 +472,20 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
   if (request.op === 'click') {
     if (witness?.ticket === request.ticket && witness?.outsideSend) return 'unknown';
     if (recovery) {
-      const matches = await recoveryMatches().catch(() => false);
+      let limited;
+      const matches = !request.gateDenied && await recoveryMatches().catch(error => {
+        if (error?.status === 429) limited = error;
+        return false;
+      });
+      if (limited || request.gateDenied) {
+        const {editor} = controls(id);
+        const owned = prepared(editor) && !witness.outsideSend && !witness.interrupted &&
+          !witness.draftChanged && draft(editor) === text;
+        if (owned && document.activeElement === editor) document.execCommand('undo');
+        const beforeClick = !!owned && !witness.outsideSend && !witness.clicked && !witness.interrupted;
+        if (limited) throw Object.assign(limited, {beforeClick});
+        return beforeClick ? false : 'unknown';
+      }
       if (witness?.ticket === request.ticket && witness?.outsideSend) return 'unknown';
       const {editor} = controls(id);
       if (!matches || witness?.draftChanged) {
@@ -459,7 +511,10 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
         const next = url.pathname.slice(3);
         if (witness.route === null && localRoute(url.pathname) && url.origin === location.origin &&
             !url.search && !url.hash && !event.userInitiated && event.navigationType !== 'traverse' &&
-            !event.sourceElement?.closest('a')) return;
+            !event.sourceElement?.closest('a')) {
+          (witness.locals ??= []).push(decodeURIComponent(next));
+          return;
+        }
         if (event.userInitiated || event.navigationType === 'traverse' || event.sourceElement?.closest('a') ||
             url.origin !== location.origin || url.search || url.hash) witness.interrupted = true;
         if (url.pathname !== '/' || witness.route !== null) {
@@ -479,10 +534,12 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     return true;
   }
   if (request.op === 'witness') {
-    const route = witness?.route ?? visibleRoute();
-    if (!witness?.clicked || witness.ticket !== request.ticket || witness.target !== id || witness.scope !== request.scope ||
-        witness.interrupted || id !== null || !route || !witness.complete ||
-        witness.known.has(route) || location.pathname !== '/c/' + route) return null;
+    const candidate = witness?.route;
+    const route = firstSendWitnessRoute({ticketMatches: witness?.ticket === request.ticket,
+      scopeMatches: witness?.scope === request.scope, targetMatches: witness?.target === id, target: id,
+      clicked: witness?.clicked, interrupted: witness?.interrupted, route: candidate, knownRoute: witness?.known?.has(candidate),
+      locationMatches: location.pathname === '/c/' + candidate});
+    if (route === null) return null;
     witness.route = route;
     return {route};
   }
@@ -498,8 +555,8 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     const bound = () => validId(target) && exact(target) &&
       (!request.observedId || request.observedId === target) &&
       globalThis[witnessKey] === witness &&
-      (id !== null || (!witness.interrupted && (witness.route ?? visibleRoute()) === target &&
-        !witness.known.has(target)));
+      (id !== null || firstSendBound({target, route: witness.route, known: witness.known?.has(target),
+        interrupted: witness.interrupted, outsideSend: witness.outsideSend}));
     if (!bound()) fail('preflight');
     let users;
     try { users = await userTail(target, witness.expected); }
@@ -514,29 +571,27 @@ return Object.assign(async function useChatGptComposer(request, {list, activity,
     if (anchor !== undefined && position === -1) fail('preflight');
     const after = users.slice(position + 1);
     if (after.length > 1 || after.some(m => before.includes(m.id) || !m.matches)) fail('preflight');
-    if (id === null && after.length) {
+    if (id === null && after.length && witness.degraded) {
+      const age = Math.abs(after[0].created * 1000 - witness.clicked);
+      if (!Number.isFinite(after[0].created) || !(age <= 180_000)) fail('preflight');
+    } else if (id === null && after.length) {
       const now = await inventory();
       if (!bound()) fail('preflight');
-      const row = now.rows.get(target);
+      const row = now.get(target);
       if (!row) return {id: target, messageId: null}; // History can arrive ahead of the new inventory entry.
       if (row.is_archived || row.is_temporary_chat) fail('preflight');
-      if (witness.complete && now.complete) {
-        if (now.rows.size !== witness.known.size + 1 || [...witness.known].some(key => !now.rows.has(key))) fail('preflight');
-      } else {
-        // An old chat outside the first inventory page can move to the front.
-        // With partial coverage only native creation times can prove freshness.
-        const created = typeof row.create_time === 'string' ? Date.parse(row.create_time) : row.create_time * 1000;
-        if (!(created >= witness.clicked && Number.isFinite(after[0].created) &&
-              after[0].created * 1000 >= witness.clicked)) fail('preflight');
-      }
+      if (!firstSendReceiptFresh({conversationCreated: row.create_time, messageCreated: after[0].created,
+        clickedMs: witness.clicked, allowanceMs: 180_000})) fail('preflight');
     }
     if (after.length) {
       if (!await sameAccount() || !bound()) fail('preflight');
+      if (id === null && Array.from(globalThis.document?.querySelectorAll('main [data-accepted-prompt-id]') ?? [])
+        .some(node => node.getAttribute('data-accepted-prompt-id') !== after[0].id)) fail('preflight');
       witness.confirmed = true;
     }
     return {id: target, messageId: after[0]?.id ?? null};
   } finally {
     if (witness.confirmed || witness.interrupted) witness.navigation?.abort();
   }
-}, {attachmentPreflightDecision, uploadReservationDecision});
+}, {draft, allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendBound, firstSendReceiptFresh, insertCommand, pressedMode, chatToggle, chatModeDecision});
 })();

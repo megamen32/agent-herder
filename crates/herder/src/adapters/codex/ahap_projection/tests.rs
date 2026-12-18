@@ -19,7 +19,18 @@ fn lifecycle_profile_is_partial() {
         assert!(METHODS.contains(&method), "{method}");
     }
     assert!(!METHODS.contains(&"cancelTurn"));
-    Profile::new("codex", METHODS).unwrap();
+    let init = profile(METHODS).initialize_result();
+    let caps = crate::domain::harness_caps::HarnessCaps::from_init(&init).unwrap();
+    assert!(caps.quota_wait && caps.quota_retry_429);
+    assert!(!caps.quota_fallback && !caps.quota_operator);
+    assert_eq!(caps.stop_hook_ingress.as_deref(), Some("codex-stop-hook-v1"));
+    assert!(!caps.single_turn);
+    assert!(caps.quick_snapshot_or_native && caps.full_list && caps.quick_skip_models);
+    assert!(caps.native_parent && caps.cold_capacity_recovery && caps.cold_interrupted_recovery && caps.cold_busy_queue);
+    assert!(!caps.quick_snapshot && !caps.cold_transport_recovery);
+    assert!(caps.stop_fence && caps.stop_check_idle && caps.observe_held && caps.adopt_running && caps.retry_busy_writer);
+    assert!(caps.semantic_recovery && caps.inventory && caps.native_inventory && caps.reconcile_inventory && caps.settle_completed);
+    assert!(!caps.quota_fallback && !caps.resume_loaded && !caps.fleet_bypass && !caps.operator_question);
 }
 
 #[test]

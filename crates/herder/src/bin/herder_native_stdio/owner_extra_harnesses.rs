@@ -20,28 +20,29 @@ impl Mounted {
         use std::{path::PathBuf, process::Command};
         let home = &owner.code_home;
         let timeout = Duration::from_secs(10);
-        let profile = match owner.kind.as_str() {
-            "qoder" => Profile::QoderArchive {
+        use super::owner_enroll::profiles::{Reader as Binding, profile};
+        let profile = match profile(&owner.kind).reader {
+            Binding::Archive => Profile::QoderArchive {
                 directory: home.join(".qoder"),
             },
-            "fast-agent" => Profile::FastAgent {
+            Binding::Yaml => Profile::FastAgent {
                 home: owner
                     .ahap_env
                     .get("FAST_AGENT_HOME")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| home.join(".fast-agent")),
             },
-            "minimax" | "minimax-code" => Profile::MiniMaxStore {
+            Binding::Store => Profile::MiniMaxStore {
                 sessions: home.join(".minimax/v2/sessions"),
             },
-            "hermes" | "acp" => {
+            reader @ (Binding::Mcp | Binding::Acp) => {
                 let mut command = Command::new(&owner.executable);
                 command
                     .current_dir(&owner.cwd)
                     .env_clear()
                     .env("HOME", home)
                     .env("PATH", "/usr/local/bin:/usr/bin:/bin");
-                if owner.kind == "hermes" {
+                if reader == Binding::Mcp {
                     command
                         .env("HERMES_HOME", home.join(".hermes"))
                         .args(["mcp", "serve"]);
@@ -54,7 +55,7 @@ impl Mounted {
                     }
                 }
             }
-            "external" | "external-ahap" => Profile::External(herder::adapters::ahap::AhapConfig {
+            Binding::External => Profile::External(herder::adapters::ahap::AhapConfig {
                 instance_id: instance.instance_id.clone(),
                 harness: owner
                     .ahap_env

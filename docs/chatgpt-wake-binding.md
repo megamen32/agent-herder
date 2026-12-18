@@ -1,7 +1,7 @@
 # ChatGPT wake and callback from an MCP chat
 
 This document states exactly what is and is not possible when the caller is a
-ChatGPT chat that reaches Agent Herder through MCP (ChatGPT -> GPTAdmin Hub ->
+ChatGPT chat that reaches BezHarness through MCP (ChatGPT -> BezHands Hub ->
 Herder).
 
 ## Verified transport facts (2026-10-31)
@@ -31,7 +31,7 @@ Herder).
   automatic self-resume (`wait_register` without `session_ref`) are **not available
   for ChatGPT callers**. They fail closed; they never guess a chat.
 - ChatGPT chats still receive Herder results over the channels that already
-  work: the GPTAdmin Hub session (this conversation) and the Herder
+  work: the BezHands Hub session (this conversation) and the BezHarness
   coordination board. A background result is delivered as a message, not as an
   automatic wake of the originating chat.
 
@@ -80,6 +80,6 @@ directory, `chatgpt-wake-bindings.json`), mode `0600`, containing digests only.
   the page-driven send path already exists as `send_message` for the owned
   page, and it needs no binding.
 - OpenAI MCP Events (`events/subscribe` with a verified callback URL) is the
-  documented push mechanism for Work/Cloud chats. The GPTAdmin Hub does not
+  documented push mechanism for Work/Cloud chats. The BezHands Hub does not
   expose `events/list`, `events/subscribe` and `events/unsubscribe` today, so
   this path is not available without extending that hub.

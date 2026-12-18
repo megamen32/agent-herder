@@ -1,4 +1,4 @@
 {
-  "description": "Agent Herder Codex autopilot: judge each Stop and either continue the same turn or notify the user.",
+  "description": "BezHarness Codex autopilot: judge each Stop and either continue the same turn or notify the user.",
   "hooks": {}
 }

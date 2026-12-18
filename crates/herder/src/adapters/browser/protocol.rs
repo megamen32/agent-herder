@@ -6,48 +6,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{io, path::Path};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-
 const MAX_FRAME: usize = 4 * 1024 * 1024;
-const METHODS: [&str; 9] = [
-    "init",
-    "listSessions",
-    "getSession",
-    "getSessionMessages",
-    "getRecoveryBoundary",
-    "createSession",
-    "sendMessage",
-    "cancelTurn",
-    "getMessageAttachment",
-];
+mod error; mod methods; mod model; mod watchdog; mod retry;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RpcError {
-    Invalid,
-    Protocol,
-    Unsupported,
-    Identity,
-    Missing,
-    Unavailable,
-    TooLarge,
-    Parse,
-}
-
-impl RpcError {
-    fn frame(self, id: &Value) -> Value {
-        let (code, message) = match self {
-            Self::Parse => (-32700, "invalid JSON"),
-            Self::Protocol => (-32600, "invalid request or adapter initialization sequence"),
-            Self::Unsupported => (-32601, "method is not supported by this browser adapter"),
-            Self::Invalid => (-32602, "invalid browser adapter parameters"),
-            Self::Identity => (-32000, "provider, account or target identity mismatch"),
-            Self::Missing => (-32000, "browser session not found"),
-            Self::Unavailable => (-32000, "scoped browser operation unavailable"),
-            Self::TooLarge => (-32001, "AHAP frame exceeds 4 MiB"),
-        };
-        json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
-    }
-}
-
+pub(super) use error::RpcError;
 fn capabilities(config: &Config) -> Value {
     let provider = config.provider;
     let transport = if config.extension.is_some() {
@@ -57,54 +19,25 @@ fn capabilities(config: &Config) -> Value {
     } else {
         "direct-cdp"
     };
-    json!({"harness":provider.name(),"name":match provider { Provider::ChatGpt => "ChatGPT", Provider::DeepSeek => "DeepSeek", Provider::Zai => "Z.ai" },
-        "capabilities":{"nativeProtocol":transport,"methods":METHODS,"deliveryModes":["queue"],
+    let methods = methods::available(provider, transport == "bezbrowser");
+    crate::adapters::ahap_dispatch::manifest::browser_init(json!({"harness":provider.name(),"name":match provider { Provider::ChatGpt => "ChatGPT", Provider::DeepSeek => "DeepSeek", Provider::Zai => "Z.ai" },
+        "capabilities":{"singleTurn":false,"liveEmptyValid":matches!(provider, Provider::ChatGpt | Provider::Zai),"liveCache":matches!(provider, Provider::ChatGpt | Provider::Zai),"noSessionConvert":matches!(provider, Provider::ChatGpt | Provider::Zai),"quotaFallback":true,"nativeProtocol":transport,"methods":methods,"deliveryModes":["queue"],
         "controlCapabilities":{"cancelTurn":true,"permissionReply":false,"steer":false},
-        "browserFeatures":{"projects":false,"modelSwitch":false,"attachments":true,
+        "browserFeatures":{"projects":false,"modelSwitch":matches!(provider, Provider::ChatGpt),"attachments":true,
+            "accountArchiveViaCdp":methods.contains(&"archiveSession"),
             "guardedRecovery":provider.supports_guarded_recovery(),
             "attachmentCaptionRequired":provider.requires_attachment_caption(),
-            "maxAttachments":crate::domain::attachment::MAX_ATTACHMENTS,"maxAttachmentBytes":super::MAX_ATTACHMENT_BYTES}}})
+            "maxAttachments":crate::domain::attachment::MAX_ATTACHMENTS,"maxAttachmentBytes":super::MAX_ATTACHMENT_BYTES}}}))
 }
 
-fn limit(value: Option<&Value>, default: usize, cap: usize) -> Result<usize, RpcError> {
-    match value {
-        None => Ok(default),
-        Some(v) => v
-            .as_u64()
-            .filter(|n| *n > 0)
-            .map(|n| n.min(cap as u64) as usize)
-            .ok_or(RpcError::Invalid),
-    }
-}
+use methods::{limit, message_response};
+pub(super) use methods::stored_error;
 
-fn session_id(params: &Value) -> Result<&str, RpcError> {
+pub(super) fn session_id(params: &Value) -> Result<&str, RpcError> {
     params["id"]
         .as_str()
         .filter(|id| !id.is_empty() && id.len() <= 512)
         .ok_or(RpcError::Invalid)
-}
-
-/// Legacy AHAP callers receive the same message array. The owner explicitly
-/// opts into a separate evidence envelope used only for indexing.
-fn message_response(mut messages: Value, include_observation: bool) -> Result<Value, RpcError> {
-    let rows = messages.as_array_mut().ok_or(RpcError::Unavailable)?;
-    let mut evidence = Vec::new();
-    for row in rows {
-        if let Some(row) = row.as_object_mut() {
-            let metadata = row.remove("_herder_index");
-            if include_observation
-                && let (Some(id), Some(metadata)) =
-                    (row.get("id").and_then(Value::as_str), metadata)
-            {
-                evidence.push(json!({"id":id,"metadata":metadata}));
-            }
-        }
-    }
-    if include_observation {
-        Ok(json!({"messages":messages,"index_observations":evidence}))
-    } else {
-        Ok(messages)
-    }
 }
 
 fn native_id<'a>(params: &'a Value, key: &str) -> Result<&'a str, RpcError> {
@@ -122,7 +55,7 @@ fn send_options(
     if options.keys().any(|key| {
         !matches!(
             key.as_str(),
-            "message" | "attachments" | "inputId" | "queue" | "activeTurnOnly" | "steer" | "start"
+            "message" | "attachments" | "inputId" | "queue" | "activeTurnOnly" | "steer" | "start" | "model"
         )
     }) || ["activeTurnOnly", "start", "steer"].iter().any(|key| {
         options
@@ -145,7 +78,7 @@ fn send_options(
         .get("message")
         .and_then(Value::as_str)
         .filter(|s| {
-            s.len() <= 8_000
+            s.len() <= 16_000
                 && match provider {
                     Provider::Zai => crate::domain::attachment::has_browser_caption(s),
                     Provider::ChatGpt | Provider::DeepSeek => {
@@ -165,11 +98,12 @@ fn send_options(
 struct Runner {
     config: Config,
     initialized: bool,
+    ready: bool,
     sessions: Option<Sessions>,
 }
 
 impl Runner {
-    async fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+    async fn dispatch_once(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
         let config = &self.config;
         if method == "initialize" {
             if self.initialized
@@ -190,19 +124,22 @@ impl Runner {
             }
             return Ok(Value::Null);
         }
-        if !METHODS.contains(&method) {
+        if !methods::available(config.provider, config.bezbrowser.is_some()).contains(&method) {
             return Err(RpcError::Unsupported);
         }
         if method == "init" {
-            if self.sessions.is_some() {
+            if self.ready {
                 return Err(RpcError::Protocol);
             }
-            self.sessions = Some(Sessions::open(config).await?);
+            if config.provider != Provider::ChatGpt || config.bezbrowser.is_none() {
+                self.sessions = Some(Sessions::open(config).await?);
+            }
+            self.ready = true;
             return Ok(Value::Null);
         }
-        let sessions = self.sessions.as_mut().ok_or(RpcError::Protocol)?;
-        match method {
-            "listSessions" => {
+        if !self.ready { return Err(RpcError::Protocol); }
+        if method == "watchdogObserve" { return watchdog::observe(config, params, self.sessions.as_mut()).await; }
+        if method == "listSessions" {
                 let options = params.get("options");
                 if options.is_some_and(|v| !v.is_object()) {
                     return Err(RpcError::Invalid);
@@ -217,8 +154,34 @@ impl Runner {
                     }
                 }
                 let limit = limit(options.and_then(|v| v.get("limit")), 100, 100)?;
-                sessions.list(config, limit).await
+                if self.sessions.is_none() {
+                    match Sessions::open_read_only(config).await {
+                        Ok(sessions) => self.sessions = Some(sessions),
+                        Err(RpcError::Unavailable | RpcError::Missing) => return Sessions::listing(config, limit, Vec::new()),
+                        Err(error) => return Err(error),
+                    }
+                }
+                return self.sessions.as_mut().ok_or(RpcError::Protocol)?.list(config, limit).await;
+        }
+        if self.sessions.is_none() && method != "createSession" {
+            self.sessions = Some(match Sessions::for_request(config, session_id(params)?, method == "sendMessage").await {
+                Err(RpcError::Missing) if method == "getSession" => return Ok(Value::Null),
+                Err(RpcError::Missing | RpcError::Unavailable | RpcError::Identity) if method == "sendMessage" => return methods::cold_refusal(config.provider, params),
+                result => result?,
+            });
+        }
+        if method == "createSession" {
+            let options = &params["options"];
+            let title = options["name"].as_str().filter(|s| !s.trim().is_empty()).ok_or(RpcError::Invalid)?;
+            if !options["cwd"].as_str().is_some_and(|s| Path::new(s).is_absolute()) {
+                return Err(RpcError::Invalid);
             }
+            if self.sessions.is_none() { self.sessions = Some(Sessions::open(config).await?); }
+            return self.sessions.as_mut().ok_or(RpcError::Protocol)?.create(config, title).await;
+        }
+        let sessions = self.sessions.as_mut().ok_or(RpcError::Protocol)?;
+        match method {
+            "chatgptBinding" => sessions.binding(config, session_id(params)?, params).await, "archiveSession" => sessions.archive(config, session_id(params)?).await,
             "getSession" => match sessions.get(config, session_id(params)?).await {
                 Err(RpcError::Missing) => Ok(Value::Null),
                 result => result,
@@ -259,20 +222,6 @@ impl Runner {
                     .recovery_boundary(config, session_id(params)?)
                     .await
             }
-            "createSession" => {
-                let options = &params["options"];
-                let title = options["name"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or(RpcError::Invalid)?;
-                if !options["cwd"]
-                    .as_str()
-                    .is_some_and(|s| Path::new(s).is_absolute())
-                {
-                    return Err(RpcError::Invalid);
-                }
-                sessions.create(config, title).await
-            }
             "cancelTurn" => {
                 let id = session_id(params)?;
                 let input = native_id(params, "inputMessageId")?;
@@ -306,7 +255,7 @@ impl Runner {
                 let mut result =
                     json!({"inputId":key,"sessionId":id,"harness":config.provider.name()});
                 let admission = match sessions
-                    .send(config, id, key, text, &files, recovery.as_ref())
+                    .send(config, id, key, text, &files, recovery.as_ref(), model::send_model(&params["options"])?)
                     .await
                 {
                     Ok(native) => {
@@ -315,7 +264,8 @@ impl Runner {
                         result["admitted"] = Value::Bool(true);
                         "accepted"
                     }
-                    Err(BrowserSubmitError::BeforeSend) => {
+                    Err(error @ (BrowserSubmitError::BeforeSend | BrowserSubmitError::Refused(_))) => {
+                        result["reason"] = json!(error.refusal_reason());
                         result["ok"] = Value::Bool(false);
                         result["notSubmitted"] = Value::Bool(true);
                         "not_submitted"
@@ -327,10 +277,10 @@ impl Runner {
                         "unknown"
                     }
                 };
-                result["admission"] = json!(admission);
+                result["admission"] = json!(admission); if let Some(warning) = sessions.take_foreign_warning() { result["warning"] = warning; }
                 Ok(result)
             }
-            _ => Err(RpcError::Unsupported),
+            _ => super::sessions::handoff::dispatch(sessions, config, method, params).await,
         }
     }
 }
@@ -372,6 +322,7 @@ pub(super) async fn serve(
     let mut runner = Runner {
         config,
         initialized: false,
+        ready: false,
         sessions: None,
     };
     let mut line = Vec::new();
@@ -433,11 +384,10 @@ pub(super) async fn serve(
             let result = runner.dispatch(method, params).await;
             let shutdown = method == "shutdown" && result.is_ok();
             let response = match result {
-                Ok(value) => {
-                    let mut frame = json!({"jsonrpc":"2.0","id":id});
-                    frame["result"] = value;
-                    frame
-                }
+                Ok(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
+                // Legacy callers keep the exact refusal; hint-aware callers decide at the cap.
+                Err(RpcError::TabLimit(_) | RpcError::TabAsk) if !crate::adapters::ahap::tab_limit::hints(method, params) => RpcError::TabLimit([0;8]).frame(id),
+                Err(RpcError::TabAsk) => runner.tab_ask(id).await,
                 Err(error) => error.frame(id),
             };
             write_response(&mut output, id, response).await?;
@@ -494,8 +444,7 @@ mod tests {
                 fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
                     self.calls.lock().unwrap().push(tool.to_owned());
                     let value = match tool {
-                        "browser_tabs" if args["action"] == "create" =>
-                            json!({"tab":{"tabId":1},"lease":{"leaseId":"lease-1"}}),
+                        "browser_tabs" if args["action"] == "create" => json!({"tab":{"tabId":1},"lease":{"leaseId":"lease-1"}}),
                         "browser_tabs" | "browser_tab_release" => if args["action"] == "list" { json!({"tabs":[],"leases":[]}) } else { Value::Null },
                         "browser_tab_claim" => json!({"lease":{"leaseId":"lease-1"}}),
                         "browser_status" => json!({"browsers":[{"browserId":"fixture","userScripts":"available"}]}),
@@ -506,7 +455,7 @@ mod tests {
                         }
                         "browser_cdp" if args["method"] == "Runtime.evaluate" => {
                             let expression = args["params"]["expression"].as_str().unwrap();
-                            let observed = if expression.contains("herder.answer_ready.observe") {
+                            let observed = if expression.contains("herder.reserved") { json!(true) } else if expression.contains("herder.answer_ready.observe") {
                                 assert_eq!(args["browserId"], "fixture");
                                 assert_eq!(args["tabId"], 1);
                                 assert_eq!(args["leaseId"], "lease-1");
@@ -522,6 +471,9 @@ mod tests {
                                 let options: Value = serde_json::from_str(expression.rsplit_once(").stop(").unwrap().1.strip_suffix(')').unwrap()).unwrap();
                                 json!({"owner":options["owner"],"documentId":options["documentId"],
                                     "deadlineMs":options["deadlineMs"],"stopped":true,"settled":true})
+                            } else if expression.contains("herder.chatgpt.archive") {
+                                assert_eq!(args["leaseId"], "lease-1");
+                                json!({"origin":"https://chatgpt.com","scope":"0".repeat(64),"id":REMOTE,"state":"archived"})
                             } else if expression.contains("herder.chatgpt.activity") {
                                 json!({"origin":"https://chatgpt.com","scope":"0".repeat(64),
                                     "value":{"id":REMOTE,"activity":"busy"}})
@@ -530,8 +482,7 @@ mod tests {
                                 json!({"origin":"https://chatgpt.com","scope":"0".repeat(64),
                                     "value":{"id":REMOTE,"inputMessageId":"input","stopped":true}})
                             } else if expression.contains("location.pathname") {
-                                json!({"origin":"https://chatgpt.com","path":format!("/c/{REMOTE}"),
-                                    "href":format!("https://chatgpt.com/c/{REMOTE}")})
+                                json!({"origin":"https://chatgpt.com","path":format!("/c/{REMOTE}"),"href":format!("https://chatgpt.com/c/{REMOTE}")})
                             } else {
                                 json!({"origin":"https://chatgpt.com","scope":"0".repeat(64)})
                             };
@@ -559,6 +510,8 @@ mod tests {
             for (id, method, params) in [
                 (1, "initialize", json!({"harness":"chatgpt","ahapVersion":"0.1"})),
                 (2, "init", json!({})),
+                (7, "createSession", json!({"options":{"name":"fixture","cwd":"/fixture"}})),
+                (6, "archiveSession", json!({"id":REMOTE})),
                 (3, "getSession", json!({"id":REMOTE})),
             ] {
                 let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
@@ -571,10 +524,12 @@ mod tests {
                 "params":{"id":REMOTE,"inputMessageId":"input"}});
             write.write_all(format!("{cancel}\n").as_bytes()).await.unwrap();
             let mut lines = BufReader::new(read).lines();
+            let mut archived = Value::Null;
             let response = timeout(Duration::from_secs(5), async {
                 loop {
                     let line = lines.next_line().await.unwrap().expect("AHAP reply");
                     let value: Value = serde_json::from_str(&line).unwrap();
+                    if value["id"] == 6 { archived = value["result"].clone(); }
                     if value["id"] == 4 { break value; }
                 }
             }).await;
@@ -584,6 +539,7 @@ mod tests {
             write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
             let finished = timeout(Duration::from_secs(5), serving).await;
             assert!(entered.is_ok(), "fixture never reached the optional poll");
+            assert_eq!(archived, json!({"ok":true,"sessionId":REMOTE}));
             let response = response.expect("cancel must finish while the optional poll is held");
             assert_eq!(response["result"]["cancelled"], true);
             assert!(browser.cancelled_before_release.load(Ordering::SeqCst));
@@ -609,7 +565,7 @@ mod tests {
         assert_eq!(message_response(json!([]), false).unwrap(), json!([]));
     }
 
-    fn config(provider: Provider) -> Config {
+    pub(super) fn config(provider: Provider) -> Config {
         Config {
             provider,
             endpoint: String::new(),
@@ -659,13 +615,13 @@ mod tests {
                 .await
                 .unwrap();
             let frames: Vec<Value> = serde_json::Deserializer::from_slice(&output)
-                .into_iter()
-                .collect::<Result<_, _>>()
-                .unwrap();
+                .into_iter().collect::<Result<_, _>>().unwrap();
             assert_eq!(frames.len(), 6);
             assert_eq!(frames[0]["error"]["code"], -32001);
             assert_eq!(frames[1]["error"]["code"], -32600);
             assert_eq!(frames[2]["result"]["harness"], provider.name());
+            let caps = crate::domain::harness_caps::HarnessCaps::from_init(&frames[2]["result"]).unwrap();
+            assert_eq!(caps.single_turn, matches!(provider, Provider::ChatGpt));
             assert_eq!(frames[3]["error"]["code"], -32600);
             assert_eq!(frames[4]["error"]["code"], -32601);
             assert_eq!(frames[5]["result"], Value::Null);

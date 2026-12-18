@@ -172,11 +172,9 @@ pub fn callback_message_prefix() -> String {
         .unwrap_or_default()
 }
 
-/// OpenChamber sessions are OpenCode sessions: the sender names the app, the
-/// binding names the adapter.
 pub fn harness_serves(binding_harness: &str, parent_harness: &str) -> bool {
     binding_harness == parent_harness
-        || (parent_harness == "openchamber" && binding_harness == "opencode")
+        || crate::adapters::ahap_dispatch::manifest::caps(binding_harness).callback_alias.as_deref() == Some(parent_harness)
 }
 
 pub fn callback_route(

@@ -54,6 +54,27 @@ fn mode_name(mode: SendMode) -> &'static str {
 
 pub(crate) fn safe_refusal_reason(reason: &str) -> Option<&'static str> {
     match reason {
+        "native adapter reports no admission" | "native_not_submitted" => Some("native_not_submitted"),
+        "browser_before_send" => Some("browser_before_send"),
+        "browser_scope_check_failed" => Some("browser_scope_check_failed"),
+        "browser_page_unavailable" => Some("browser_page_unavailable"),
+        "chatgpt_composer_preflight" => Some("chatgpt_composer_preflight"),
+        "chatgpt_editor_unavailable" => Some("chatgpt_editor_unavailable"),
+        "chatgpt_draft_present" => Some("chatgpt_draft_present"),
+        "chatgpt_draft_foreign" => Some("chatgpt_draft_foreign"),
+        "chatgpt_draft_foreign_attachments" => Some("chatgpt_draft_foreign_attachments"),
+        "chatgpt_foreign_draft_save_failed" => Some("chatgpt_foreign_draft_save_failed"),
+        "chatgpt_foreign_draft_cancelled" => Some("chatgpt_foreign_draft_cancelled"),
+        "chatgpt_foreign_draft_confirmation_pending" => Some("chatgpt_foreign_draft_confirmation_pending"),
+        "chatgpt_foreign_draft_confirmation_unavailable" => Some("chatgpt_foreign_draft_confirmation_unavailable"),
+        "chatgpt_attachments_pending" => Some("chatgpt_attachments_pending"),
+        "chatgpt_attempt_pending" => Some("chatgpt_attempt_pending"),
+        "chatgpt_mode_unavailable" => Some("chatgpt_mode_unavailable"),
+        "chatgpt_recovery_changed" => Some("chatgpt_recovery_changed"),
+        "chatgpt_context_changed" => Some("chatgpt_context_changed"),
+        "chatgpt_baseline_unavailable" => Some("chatgpt_baseline_unavailable"),
+        "chatgpt_fill_refused" => Some("chatgpt_fill_refused"),
+        "chatgpt_click_refused" => Some("chatgpt_click_refused"),
         "unsupported_harness" => Some("unsupported_harness"),
         "unsupported_transport" => Some("unsupported_transport"),
         "missing_init" => Some("missing_init"),
@@ -76,6 +97,18 @@ pub(crate) fn safe_refusal_reason(reason: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod refusal_reason_tests {
     use super::*;
+
+    #[test]
+    fn browser_refusal_survives_receipt_projection() {
+        for (raw, expected) in [
+            ("native adapter reports no admission", Some("native_not_submitted")),
+            ("browser_before_send", Some("browser_before_send")),
+            ("chatgpt_composer_preflight", Some("chatgpt_composer_preflight")),
+            ("chatgpt_composer_preflight: private text", None),
+        ] {
+            assert_eq!(safe_refusal_reason(raw), expected);
+        }
+    }
 
     #[test]
     fn refusal_diagnostics_only_expose_known_rules() {

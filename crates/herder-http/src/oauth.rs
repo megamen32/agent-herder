@@ -871,7 +871,7 @@ async fn authorize(
     let (reason, response) = match service.begin(query, &headers).await {
         Ok(transaction) => {
             let response = Html(format!(
-            "<html><body><h1>Connect Agent Herder</h1><form method=\"post\" action=\"/oauth/consent\"><input type=\"hidden\" name=\"transaction\" value=\"{transaction}\"><input type=\"hidden\" name=\"client_id\" value=\"{}\"><input type=\"hidden\" name=\"redirect_uri\" value=\"{}\"><input type=\"hidden\" name=\"state\" value=\"{}\"><button>Allow</button></form></body></html>",
+            "<html><body><h1>Connect BezHarness</h1><form method=\"post\" action=\"/oauth/consent\"><input type=\"hidden\" name=\"transaction\" value=\"{transaction}\"><input type=\"hidden\" name=\"client_id\" value=\"{}\"><input type=\"hidden\" name=\"redirect_uri\" value=\"{}\"><input type=\"hidden\" name=\"state\" value=\"{}\"><button>Allow</button></form></body></html>",
             html_escape(&client_id),
             html_escape(&redirect_uri),
             html_escape(&state_value),
@@ -1487,10 +1487,10 @@ mod tests {
             }
             assert_eq!(page.status(), StatusCode::OK);
             let html = page.text().await.unwrap();
+            assert!(html.contains("<h1>Connect BezHarness</h1>"));
             let transaction = html
-                .split("name=\"transaction\" value=\"")
-                .nth(1)
-                .and_then(|rest| rest.split('"').next())
+                .split_once("name=\"transaction\" value=\"")
+                .and_then(|(_, rest)| rest.split('"').next())
                 .unwrap()
                 .to_owned();
             let form = [

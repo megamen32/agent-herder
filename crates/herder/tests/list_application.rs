@@ -115,7 +115,7 @@ fn req(cursor: Option<String>) -> Request {
         archived: None,
         parent: None,
         limit: None,
-        status: None,
+        status: None, panel_snapshot: false,
     })
 }
 
@@ -222,7 +222,7 @@ async fn missing_one_exact_grant_denies_without_partial_leaks() {
         archived: None,
         parent: None,
         limit: None,
-        status: None,
+        status: None, panel_snapshot: false,
     });
     let result = app
         .call(&ConnectionIdentity::new(principal("alice"), None), filtered)
@@ -255,7 +255,7 @@ async fn isolated_empty_offline_and_missing_have_distinct_truthful_coverage() {
             archived: None,
             parent: None,
             limit: None,
-            status: None,
+            status: None, panel_snapshot: false,
         });
         let result = app
             .call(&alice, request)

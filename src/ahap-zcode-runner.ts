@@ -66,7 +66,7 @@ export async function serveZcodeAhap(
       initialized = true;
       write({ jsonrpc: "2.0", id, result: {
         harness: "zcode", name: "ZCode legacy adapter via AHAP",
-        capabilities: { deliveryModes: ["queue", "sync", "steer"],
+        capabilities: { deliveryModes: ["queue", "sync", "steer"], quotaWait: true, quotaFallback: true,
           nativeAutomaticContinuation: coldQueueSupported() ? ZCODE_COLD_CONTINUATION : "unsupported-no-idle-admission-v1",
           methods: [...new Set([...METHODS, ...legacyReadMethods(adapter), ...(typeof adapter.archiveSession === "function" ? ["archiveSession"] : []),
             ...(coldQueueSupported() ? ["getQueuedContinuationState"] : [])])], controlCapabilities: CONTROL_CAPABILITIES },

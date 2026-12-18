@@ -9,7 +9,7 @@ use std::{
 
 const TAB_PREFIX: &str = "extension-tab-";
 const BEZBROWSER_TAB_PREFIX: &str = "bezbrowser-tab-";
-const BEZBROWSER_OWNER: &str = "herder-chatgpt";
+pub(crate) const BEZBROWSER_OWNER: &str = "herder-chatgpt";
 const CHATGPT_INPUT: &str = include_str!("../chatgpt/input.js");
 const LEASE_TTL: Duration = Duration::from_secs(5 * 60);
 const LEASE_RENEWAL_WINDOW: Duration = Duration::from_secs(60);
@@ -524,15 +524,13 @@ impl PageConnection {
         }
     }
 
+    pub(super) async fn close_idle(&mut self, expected: u64) -> Result<(), CdpError> {
+        let Self::Bezbrowser { mcp, browser_id, tab, lease, .. } = self else { return Err(CdpError::Protocol) };
+        if *tab != expected { return Err(CdpError::Protocol); }
+        call_mcp_blocking(mcp.clone(), "browser_tabs", json!({"action":"close", "browserId":browser_id,"tabId":tab,"leaseId":lease.id})).await.map(|_| ())
+    }
     async fn command(&mut self, method: &str, params: Value) -> Result<Value, CdpError> {
-        let Self::Bezbrowser {
-            mcp,
-            browser_id,
-            session_id: lease_session_id,
-            tab,
-            lease,
-            ..
-        } = self
+        let Self::Bezbrowser { mcp, browser_id, session_id: lease_session_id, tab, lease, .. } = self
         else {
             return Err(CdpError::Protocol);
         };
@@ -568,16 +566,7 @@ async fn call_mcp_blocking(
     call_mcp(mcp, tool, args).await
 }
 
-fn map_mcp_error(error: crate::application::completion::ParentSinkError) -> CdpError {
-    if error.code == "browser_chat_tool_error" && error.message == "ROUTE_MISMATCH" { return CdpError::InvalidIdentity; }
-    match error.code {
-        "browser_chat_transport_unknown" | "browser_chat_timeout" => {
-            CdpError::OutcomeUnknown { request_id: 0 }
-        }
-        "browser_chat_unreachable" => CdpError::Connect,
-        _ => CdpError::Protocol,
-    }
-}
+use super::refusal::map_mcp_error;
 
 async fn renew_lease(
     mcp: &Arc<dyn BrowserMcp + Send + Sync>,

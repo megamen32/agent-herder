@@ -1,5 +1,6 @@
 //! Pure discovery and admission state. No automation is registered here.
 #![allow(dead_code)]
+mod edge; mod off; mod roles; mod discovery; mod backoff; mod ask_queue; mod tick;
 
 use crate::adapters::chatgpt::{
     NormalizedMessage, Role,
@@ -36,6 +37,30 @@ pub struct ChatRecord {
     pub last_answer: Option<NormalizedMessage>,
     pub active: Option<Active>,
     pub queue: Vec<Start>,
+    #[serde(default)]
+    pub roles: Option<roles::Reservation>,
+    #[serde(default)]
+    pub runtime: tick::Runtime,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CasToken {
+    pub revision: u64,
+    pub existed: bool,
+    pub lifetime: Option<u64>,
+}
+
+fn retry_matches(metadata: &serde_json::Value, args: &serde_json::Value, lifetime: Option<u64>) -> bool {
+    let same_lifetime = match lifetime {
+        None => metadata["definition_lifetime"].is_null(),
+        Some(deleted) => metadata["definition_lifetime"].as_u64() == Some(deleted)
+            || metadata["definition_revision"].as_u64().is_some_and(|revision| revision > deleted),
+    };
+    same_lifetime && metadata["args"] == *args && metadata["requested_cpu_limit_ms"].is_null()
+}
+
+pub fn cas_decision(expected: CasToken, current: CasToken) -> Option<u64> {
+    (expected == current).then(|| current.revision.checked_add(1)).flatten()
 }
 
 impl ChatRecord {
@@ -48,6 +73,8 @@ impl ChatRecord {
             last_answer: None,
             active: None,
             queue: Vec::new(),
+            roles: None,
+            runtime: Default::default(),
         }
     }
 }
@@ -75,7 +102,7 @@ pub fn previous_answer(
         .ok_or(MISSING_ANSWER)
 }
 
-pub fn apply_messages(
+fn apply_messages(
     record: &ChatRecord,
     messages: &[NormalizedMessage],
     own_ids: &HashSet<String>,
@@ -121,8 +148,36 @@ pub fn apply_messages(
     Ok(next)
 }
 
+/// A reader must positively establish that no visible message was omitted.
+pub fn apply_complete_messages(
+    record: &ChatRecord,
+    messages: &[NormalizedMessage],
+    own_ids: &HashSet<String>,
+    complete: bool,
+) -> Result<ChatRecord, DetectionError> {
+    if record.cursor.is_some() && !complete {
+        return Err(DetectionError::BoundaryLost);
+    }
+    apply_messages(record, messages, own_ids)
+}
+
+pub fn apply_complete_snapshot(
+    record: &ChatRecord,
+    snapshot: &crate::adapters::chatgpt::passive::ConversationSnapshot,
+    own_ids: &HashSet<String>,
+) -> Result<ChatRecord, DetectionError> {
+    let complete = crate::adapters::chatgpt::passive::snapshot_complete(snapshot.omitted, snapshot.contiguous_tail_start.as_deref(), record.cursor.as_deref(), &snapshot.messages);
+    let mut next = apply_complete_messages(record, &snapshot.messages, own_ids, complete)?;
+    if snapshot.omitted != Some(false) && record.cursor.is_some() {
+        for start in next.queue.iter_mut().filter(|start| !record.queue.iter().any(|old| old.manual_key == start.manual_key)) {
+            start.blocked_reason = Some("Предыдущая история переписки усечена".into());
+        }
+    }
+    Ok(next)
+}
+
 pub fn claim_next(record: &ChatRecord) -> Option<ChatRecord> {
-    if record.active.is_some() || record.queue.is_empty() {
+    if record.active.is_some() || record.queue.first().is_none_or(|start| start.blocked_reason.is_some()) {
         return None;
     }
     let mut next = record.clone();
@@ -139,11 +194,11 @@ pub fn claim_next(record: &ChatRecord) -> Option<ChatRecord> {
 /// atomically and reuse the exact saved start arguments on admission retries.
 pub trait DiscoveryEdge {
     type Error;
-    fn load(&self, profile: &str, chat: &str) -> Result<Option<ChatRecord>, Self::Error>;
+    fn load(&self, profile: &str, chat: &str) -> Result<(ChatRecord, CasToken), Self::Error>;
     fn compare_and_set(
         &self,
         record: &ChatRecord,
-        expected_version: u64,
+        expected_version: CasToken,
     ) -> Result<bool, Self::Error>;
     fn admit(&self, start: &Start) -> Result<String, Self::Error>;
 }

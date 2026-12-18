@@ -45,7 +45,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-
+#[path = "canonical_waits/stall_watchdog.rs"] mod stall_watchdog; #[path = "canonical_waits/handoff.rs"] mod handoff;
 fn identity() -> ConnectionIdentity {
     ConnectionIdentity::new(
         Caller::Principal(VerifiedPrincipal {
@@ -297,12 +297,10 @@ impl BoundedNativeHandoff for Native {
                 reason: "lost fixture ACK".into(),
             });
         }
-        Ok(Admission {
-            receipt: NativeReceipt {
-                target: plan.target,
-                native_id: "exact-wake-receipt".into(),
-            },
-        })
+        Ok(Admission::from(NativeReceipt {
+            target: plan.target,
+            native_id: format!("fixture-{}", key.0),
+        }))
     }
 }
 struct Owner {

@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use crate::domain::harness_caps::HarnessCaps;
 
 #[test]
 fn launcher_settings_legacy_and_explicit_false_round_trip() {
@@ -26,6 +27,7 @@ fn launcher_settings_legacy_and_explicit_false_round_trip() {
 #[test]
 fn launcher_settings_priority_quota_and_aliases() {
     let mut settings = Defaults::default().settings();
+    let caps = HarnessCaps { quota_fallback: true, ..Default::default() };
     settings
         .set_harness("zcode", false, "2026-01-01T00:00:00Z")
         .unwrap();
@@ -36,11 +38,11 @@ fn launcher_settings_priority_quota_and_aliases() {
         .set_session("zcode", "s", "/new", false, "2026-01-02T00:00:00Z")
         .unwrap();
     settings
-        .set_harness_quota("zcode", Some(true), Some(true), "2026-01-01T00:00:00Z")
+        .set_harness_quota(&caps, "zcode", Some(true), Some(true), "2026-01-01T00:00:00Z")
         .unwrap();
     settings
         .set_session_quota(
-            "zcode",
+            &caps, "zcode",
             "s",
             "/new",
             Some(false),
@@ -48,7 +50,7 @@ fn launcher_settings_priority_quota_and_aliases() {
             "2026-01-01T00:00:00Z",
         )
         .unwrap();
-    let effective = settings.effective("zcode", "s", "/new", true).unwrap();
+    let effective = settings.effective(&caps, "zcode", "s", "/new", true).unwrap();
     assert_eq!(
         (effective.enabled, effective.source),
         (false, Source::Session)
@@ -62,11 +64,11 @@ fn launcher_settings_priority_quota_and_aliases() {
         (false, false, Source::Session)
     );
     settings
-        .set_session_quota("zcode", "s", "/new", None, None, "2026-01-01T00:00:00Z")
+        .set_session_quota(&caps, "zcode", "s", "/new", None, None, "2026-01-01T00:00:00Z")
         .unwrap();
     assert!(
         settings
-            .effective("zcode", "s", "/new", true)
+            .effective(&caps, "zcode", "s", "/new", true)
             .unwrap()
             .fallback_for_quota
     );
@@ -78,12 +80,12 @@ fn launcher_settings_priority_quota_and_aliases() {
 fn launcher_settings_codex_fallback_and_validation() {
     let mut settings = Defaults::default().settings();
     assert!(settings
-        .set_harness_quota("codex", Some(true), Some(true), "2026-01-01T00:00:00Z")
+        .set_harness_quota(&HarnessCaps::default(), "codex", Some(true), Some(true), "2026-01-01T00:00:00Z")
         .is_err());
     settings.fallback_for_quota = true;
     assert!(
         !settings
-            .effective("codex", "s", "/a", false)
+            .effective(&HarnessCaps::default(), "codex", "s", "/a", false)
             .unwrap()
             .fallback_for_quota
     );

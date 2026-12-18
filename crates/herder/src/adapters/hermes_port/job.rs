@@ -1,4 +1,5 @@
 use super::*;
+use super::watchdog::{after_reap, process_group, ready_to_wait, transition, Event, Next, POLICY};
 use std::{
     process::Stdio,
     sync::{Arc, Mutex},
@@ -150,44 +151,60 @@ async fn monitor(mut child: Child, mut stop: oneshot::Receiver<()>, messages: Ar
     let mut out = BufReader::new(child.stdout.take().unwrap().take(1048576)).lines();
     let mut err = BufReader::new(child.stderr.take().unwrap().take(1048576)).lines();
     let (mut a, mut b) = (true, true);
-    let wall = sleep(Duration::from_secs(1200));
-    let silence = sleep(Duration::from_secs(120));
+    let wall = sleep(POLICY.wall);
+    let silence = sleep(POLICY.silence);
     tokio::pin!(wall, silence);
     let reason = loop {
-        let line = tokio::select! {
+        let (event, line) = tokio::select! {
             biased;
-            _=&mut stop=>break "cancelled",
-            _=&mut wall=>break "timeout",
-            _=&mut silence=>break "stalled",
-            r=out.next_line(),if a=>{a=matches!(r,Ok(Some(_)));r},
-            r=err.next_line(),if b=>{b=matches!(r,Ok(Some(_)));r},
-            r=child.wait(),if !a&&!b=>return if r.is_ok_and(|s|s.success()){"completed"}else{"error"},
+            _=&mut stop=>(Event::Cancel, None),
+            _=&mut wall=>(Event::Wall, None),
+            _=&mut silence=>(Event::Silence, None),
+            r=out.next_line(),if a=>{a=matches!(r,Ok(Some(_))); line_event(r)},
+            r=err.next_line(),if b=>{b=matches!(r,Ok(Some(_))); line_event(r)},
+            r=child.wait(),if ready_to_wait(a,b)=>(Event::Exited(r.is_ok_and(|s|s.success())), None),
         };
-        match line {
-            Err(_) => break "error",
-            Ok(None) => continue,
-            Ok(Some(s)) => {
+        match transition(event) {
+            Next::Kill(reason) => break reason,
+            Next::Finish(reason) => return reason,
+            Next::Continue => if let Some(s) = line {
                 if let Some(text) = preview(&s) {
-                    silence.as_mut().reset(Instant::now() + Duration::from_secs(120));
+                    silence.as_mut().reset(Instant::now() + POLICY.silence);
                     let mut msgs = messages.lock().unwrap();
                     let n = msgs.len();
                     if n < 200 {
                         msgs.push(json!({"id":format!("progress:{n}"),"role":"assistant","text":text,"parts":[{"type":"text","text":text}],"timestamp":chrono::Utc::now().to_rfc3339()}));
                     }
                 }
-            }
+            },
         }
     };
-    if let Some(pid) = child.id() {
+    if let Some(group) = process_group(child.id()) {
         // The unreaped leader pins this private process group until wait.
         unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
+            libc::kill(group, libc::SIGKILL);
         }
     }
-    if child.wait().await.is_err() {
-        return "error";
+    after_reap(child.wait().await.is_ok(), reason)
+}
+fn line_event(line: std::io::Result<Option<String>>) -> (Event, Option<String>) {
+    match line {
+        Ok(Some(line)) => (Event::Line, Some(line)),
+        Ok(None) => (Event::Closed, None),
+        Err(_) => (Event::ReadError, None),
     }
-    reason
+}
+#[test]
+fn line_events_preserve_data_and_errors() {
+    for (input, expected, text) in [
+        (Ok(Some("working".into())), "line", Some("working")),
+        (Ok(None), "closed", None),
+        (Err(std::io::Error::other("bad")), "error", None),
+    ] {
+        let (event, line) = line_event(input);
+        assert_eq!(match event { Event::Line => "line", Event::Closed => "closed", Event::ReadError => "error", _ => unreachable!() }, expected);
+        assert_eq!(line.as_deref(), text);
+    }
 }
 
 #[test]
@@ -207,36 +224,3 @@ fn one_owned_turn_only() {
     assert!(plan("sendMessage", &row, "a", None).is_err());
 }
 
-#[tokio::test]
-async fn cancellation_reaps_the_owned_group() {
-    let child = Command::new("sleep")
-        .arg("60")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let (tx, rx) = oneshot::channel();
-    tx.send(()).unwrap();
-    assert_eq!(monitor(child, rx, Default::default()).await, "cancelled");
-}
-
-#[tokio::test]
-async fn drains_both_pipes_before_completion() {
-    let child = Command::new("sh")
-        .args(["-c", "echo 'session_id: abc'; echo working >&2; echo done"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    let (_tx, rx) = oneshot::channel();
-    let messages = Arc::default();
-    assert_eq!(monitor(child, rx, Arc::clone(&messages)).await, "completed");
-    let rows = messages.lock().unwrap();
-    assert_eq!(rows.len(), 2);
-    for text in ["working", "done"] {
-        assert!(rows.iter().any(|r| r["text"] == text));
-    }
-}

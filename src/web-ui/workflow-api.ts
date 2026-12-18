@@ -203,7 +203,7 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
       ]);
       if ("error" in graph) return { ...definitionView(definition.workflow), graphError: graph.error };
       if (graph.value.graph.revision !== definition.workflow.revision) return { ...definitionView(definition.workflow), graphError: "Graph revision does not match definition" };
-      return { ...definitionView(definition.workflow), graph: graph.value.graph.nodes.map((node) => ({ id: node.id, kind: operationKind(node.operation ?? node.kind), label: node.operation ?? node.label ?? node.kind, status: "unknown" })) };
+      return { ...definitionView(definition.workflow), graph: graph.value.graph.nodes.map((node) => ({ id: node.id, kind: operationKind(node.operation ?? node.kind), label: node.label ?? node.operation ?? node.kind, status: "unknown" })) };
     },
     createDefinition: async (input) => {
       requireAddressableName(input.name);

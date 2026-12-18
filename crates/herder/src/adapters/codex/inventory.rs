@@ -255,6 +255,30 @@ pub fn archived_state(home: &Path, id: &str) -> Result<Option<bool>, String> {
         .map_err(|_| "inventory_read_failed".into())
 }
 
+/// One SQLite read transaction per list, including a single busy timeout.
+pub fn archived_states<'a>(
+    home: &Path,
+    ids: impl Iterator<Item = &'a str>,
+) -> Result<HashMap<String, bool>, String> {
+    let db = open_state(home)?;
+    db.execute_batch("BEGIN")
+        .map_err(|_| "inventory_read_failed")?;
+    let mut statement = db
+        .prepare("SELECT archived FROM threads WHERE id=?")
+        .map_err(|_| "inventory_schema_unavailable")?;
+    let mut states = HashMap::new();
+    for id in ids {
+        if let Some(state) = statement
+            .query_row([id], |row| row.get(0))
+            .optional()
+            .map_err(|_| "inventory_read_failed")?
+        {
+            states.insert(id.to_owned(), state);
+        }
+    }
+    Ok(states)
+}
+
 /// Filter a live controller snapshot through the same DB without opening rollout files.
 pub fn unindexed_ids(home: &Path, ids: &[String]) -> Result<Vec<String>, String> {
     if ids.is_empty() {
@@ -312,6 +336,11 @@ mod tests {
         let db = fixture.database("state_5.sqlite");
         db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,archived INTEGER,cwd TEXT,source TEXT,model_provider TEXT,updated_at INTEGER,updated_at_ms INTEGER);
           INSERT INTO threads VALUES('c',0,'/a','vscode','one',1,1500),('b',1,'/a','cli','two',1700000000000,NULL),('a',0,'/b','exec','three',3,NULL);").unwrap();
+        let states = archived_states(&fixture.0, ["b", "c", "absent"].into_iter()).unwrap();
+        assert_eq!(
+            states,
+            HashMap::from([("b".into(), true), ("c".into(), false)])
+        );
         let first = list_metadata(&fixture.0, None, 1, None, None, None).unwrap();
         assert_eq!(first["sessions"][0]["native_session_id"], "c");
         assert_eq!(first["sessions"][0]["updated_at_ms"], 1500);

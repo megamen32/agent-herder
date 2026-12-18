@@ -1,7 +1,7 @@
 {
   "name": "agent-herder",
   "version": "0.2.2",
-  "description": "Coordinate and supervise parent/child sessions across Claude, Codex, OpenCode, ZCode, Fast Agent, Hermes, and Qoder with MCP messaging, TTL coordination notes, session inspection, and autopilot.",
+  "description": "BezHarness (formerly Agent Herder) coordinates parent/child sessions across Claude, Codex, OpenCode, ZCode, Fast Agent, Hermes, and Qoder with MCP messaging, TTL coordination notes, session inspection, and autopilot.",
   "type": "module",
   "main": "dist/index.js",
   "workspaces": [
@@ -58,6 +58,8 @@
     "integrations/zcode/agent-herder-autopilot/README.md",
     "docs/assets/agent-herder-animated.svg",
     "docs/autopilot.md",
+    "docs/dev-instance.md",
+    "docs/rust-http-auth.md",
     "docs/codex-hooks.json",
     "README.md",
     "README.ru.md",

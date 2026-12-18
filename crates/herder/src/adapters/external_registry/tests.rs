@@ -1,6 +1,63 @@
 use super::*;
 use serde_json::json;
 
+#[test]
+fn browser_extensions_are_scoped_to_bezbrowser() {
+    let mut caps = json!({"nativeProtocol":"bezbrowser","methods":["init","getRecoveryBoundary","getMessageAttachment"]});
+    for harness in ["chatgpt", "zai"] {
+        assert!(
+            admit(
+                harness,
+                &caps,
+                &["getRecoveryBoundary", "getMessageAttachment"]
+            )
+            .is_ok()
+        );
+    }
+    assert!(admit("codex", &caps, &[]).is_err());
+    caps["nativeProtocol"] = json!("direct-cdp");
+    assert!(admit("zai", &caps, &[]).is_err());
+}
+
+#[test]
+fn browser_backend_defaults_to_ts_and_requires_explicit_rust() {
+    let registry = Registry::parse(None).unwrap();
+    for harness in ["chatgpt", "zai"] {
+        let route = |backend| registry.resolve(harness, "profile", backend, Path::new("/"));
+        assert!(matches!(route(None), Ok(Route::Ts)));
+        assert!(matches!(route(Some(Backend::Ts)), Ok(Route::Ts)));
+        assert!(matches!(
+            route(Some(Backend::Rust)),
+            Err(AhapError::InvalidConfig)
+        ));
+    }
+}
+
+#[test]
+fn claude_sdk_lifecycle_never_substitutes_cli_for_sdk() {
+    for (flag, cli) in [
+        (None, false),
+        (Some("true"), false),
+        (Some(""), false),
+        (Some("typo"), false),
+        (Some("0"), true),
+        (Some("false"), true),
+        (Some("no"), true),
+    ] {
+        let env = flag.map_or(json!({}), |v| json!({"ENABLE_CLAUDE_SDK":v}));
+        let raw = json!([{"harness":"claude","command":"/bin/herder_claude_ahap","env":env}]);
+        let registry = Registry::parse(Some(&raw.to_string())).unwrap();
+        let resolve = |backend| registry.resolve("claude", "local", backend, Path::new("/"));
+        assert!(matches!(resolve(None), Ok(Route::Existing)));
+        assert!(matches!(resolve(Some(Backend::Ts)), Ok(Route::Ts)));
+        assert_eq!(
+            matches!(resolve(Some(Backend::Rust)), Ok(Route::Rust(_))),
+            cli,
+            "{flag:?}"
+        );
+    }
+}
+
 const CONFIG: &str = r#"[{"harness":"opencode","command":" /bin/stub ","args":["serve"],"env":{"A":"b"},"requestTimeoutMs":250}]"#;
 
 #[test]
@@ -119,6 +176,32 @@ fn startup_failure_and_process_death_do_not_restore_a_builtin() {
     };
     assert!(connect(&dir.path().join("missing")).is_err());
     let adapter = connect(&node).unwrap();
+    let caps = adapter.harness_caps().unwrap();
+    assert!(!caps.stop_fence);
+    assert!(caps.quota_fallback);
+    let call = crate::application::launcher_mutation::Call {
+        provider: "chatgpt",
+        caps: &caps,
+        id: "s1",
+        human: false,
+        message: "",
+        input_id: None,
+        expected_cwd: None,
+        requested_at: None,
+        autopilot: false,
+    };
+    assert_eq!(
+        crate::application::launcher_mutation::plan(
+            call,
+            crate::application::launcher_mutation::Op::Stop
+        ),
+        [
+            crate::application::launcher_mutation::Step::RequireAdapter,
+            crate::application::launcher_mutation::Step::Native(
+                crate::application::launcher_mutation::Op::Stop
+            )
+        ]
+    );
     for method in ["init", "findNamedSessions"] {
         assert!(matches!(
             adapter.call(method, json!({})),

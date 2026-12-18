@@ -1,0 +1,132 @@
+use serde_json::Value;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Dispatch {
+    Now,
+    Event,
+    Step,
+    Artifact,
+    External,
+    Immediate,
+    Timer,
+    Ignore,
+}
+
+pub(super) fn dispatch(kind: &str, args: &Value) -> Dispatch {
+    match kind {
+        "now" => Dispatch::Now,
+        "log" | "phase" | "report" => Dispatch::Event,
+        "step" => Dispatch::Step,
+        "artifact" => Dispatch::Artifact,
+        "mcp" | "deliver" | "callback" | "git" | "herder" => Dispatch::External,
+        "http" | "browser" | "state.get" | "state.list" | "state.set" | "state.delete" => {
+            Dispatch::Immediate
+        }
+        "sleep" => Dispatch::Timer,
+        "wait" if args["kind"] == "timer" => Dispatch::Timer,
+        _ => Dispatch::Ignore,
+    }
+}
+
+pub(super) fn timer_due(kind: &str, args: &Value, now: u64) -> u64 {
+    let field = if kind == "sleep" { "value" } else { "delayMs" };
+    now.saturating_add(args[field].as_u64().unwrap_or(0))
+}
+
+pub(super) fn guarded(kind: &str) -> bool {
+    matches!(kind, "http" | "browser" | "state.set" | "state.delete")
+}
+
+pub(super) fn checkpoint(kind: &str, stable: bool, before: usize, after: usize) -> bool {
+    dispatch(kind, &Value::Null) == Dispatch::External || stable && before != after
+}
+
+pub(super) fn retry_limit_reached(retries: usize, limit: usize) -> bool {
+    retries >= limit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn dispatch_table() {
+        for (kind, args, expected) in [
+            ("now", json!({}), Dispatch::Now),
+            ("log", json!({}), Dispatch::Event),
+            ("phase", json!({}), Dispatch::Event),
+            ("report", json!({}), Dispatch::Event),
+            ("step", json!({}), Dispatch::Step),
+            ("artifact", json!({}), Dispatch::Artifact),
+            ("mcp", json!({}), Dispatch::External),
+            ("deliver", json!({}), Dispatch::External),
+            ("callback", json!({}), Dispatch::External),
+            ("git", json!({}), Dispatch::External),
+            ("herder", json!({}), Dispatch::External),
+            ("http", json!({}), Dispatch::Immediate),
+            ("browser", json!({}), Dispatch::Immediate),
+            ("state.get", json!({}), Dispatch::Immediate),
+            ("state.list", json!({}), Dispatch::Immediate),
+            ("state.set", json!({}), Dispatch::Immediate),
+            ("state.delete", json!({}), Dispatch::Immediate),
+            ("sleep", json!({}), Dispatch::Timer),
+            ("wait", json!({"kind":"timer"}), Dispatch::Timer),
+            ("wait", json!({"kind":"mcpResource"}), Dispatch::Ignore),
+            ("unknown", json!({}), Dispatch::Ignore),
+        ] {
+            assert_eq!(dispatch(kind, &args), expected, "{kind}");
+        }
+    }
+
+    #[test]
+    fn timer_table() {
+        for (kind, args, now, expected) in [
+            ("sleep", json!({"value":5}), 10, 15),
+            ("wait", json!({"delayMs":5}), 10, 15),
+            ("sleep", json!({"value":-1}), 10, 10),
+            ("wait", json!({}), 10, 10),
+            ("sleep", json!({"value":5}), u64::MAX, u64::MAX),
+        ] {
+            assert_eq!(timer_due(kind, &args, now), expected);
+        }
+    }
+
+    #[test]
+    fn guarded_table() {
+        for (kind, expected) in [
+            ("http", true),
+            ("browser", true),
+            ("state.set", true),
+            ("state.delete", true),
+            ("state.get", false),
+            ("state.list", false),
+        ] {
+            assert_eq!(guarded(kind), expected);
+        }
+    }
+
+    #[test]
+    fn checkpoint_table() {
+        for (kind, stable, before, after, expected) in [
+            ("mcp", false, 1, 1, true),
+            ("now", true, 1, 2, true),
+            ("now", true, 1, 1, false),
+            ("now", false, 1, 2, false),
+        ] {
+            assert_eq!(checkpoint(kind, stable, before, after), expected);
+        }
+    }
+
+    #[test]
+    fn retry_table() {
+        for (retries, limit, expected) in [
+            (0, 50, false),
+            (49, 50, false),
+            (50, 50, true),
+            (51, 50, true),
+        ] {
+            assert_eq!(retry_limit_reached(retries, limit), expected);
+        }
+    }
+}

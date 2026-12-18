@@ -47,7 +47,7 @@ export const DELIVERY_MODE_PINNED_STORAGE_KEY = "agent-herder.delivery-mode-pinn
 export const OUTBOX_STORAGE_KEY = "agent-herder.outbox";
 const OUTBOX_MAX_ENTRIES = 50;
 const OUTBOX_TERMINAL_TTL_MS = 24 * 60 * 60 * 1000;
-const TERMINAL_STATUSES: ReadonlySet<OutboxStatus> = new Set(["delivered", "failed"]);
+const canExpire = (entry: OutboxEntry) => entry.status === 'delivered' || (entry.status === 'failed' && Boolean(entry.hostId));
 // accepted — не подтверждённая terminal-доставка: такие строки тоже досматриваются до исхода
 const UNFINISHED_STATUSES: ReadonlySet<OutboxStatus> = new Set(["ready", "sending", "accepted", "deferred", "pending", "unknown"]);
 const STATUS_VALUES: ReadonlySet<string> = new Set(["ready", "sending", "accepted", "delivered", "deferred", "pending", "unknown", "failed"]);
@@ -131,11 +131,11 @@ export const deliveryConnectionFailure = (error: unknown): OutboxStatusPatch => 
 // Лимит применяется только к завершённым строкам: незавершённые (включая accepted/deferred/pending)
 // сохраняются все — молчаливая потеря недоставленного сообщения запрещена.
 const capOutbox = (entries: OutboxEntry[]): OutboxEntry[] => {
-  let kept = entries.filter(entry => TERMINAL_STATUSES.has(entry.status)).length;
+  let kept = entries.filter(canExpire).length;
   if (kept <= OUTBOX_MAX_ENTRIES) return entries;
   const drop = new Set<number>();
   for (let index = 0; index < entries.length && kept > OUTBOX_MAX_ENTRIES; index++) {
-    if (TERMINAL_STATUSES.has(entries[index].status)) {
+    if (canExpire(entries[index])) {
       drop.add(index);
       kept -= 1;
     }
@@ -144,7 +144,7 @@ const capOutbox = (entries: OutboxEntry[]): OutboxEntry[] => {
 };
 
 export const pruneOutbox = (entries: OutboxEntry[], now: number): OutboxEntry[] =>
-  capOutbox(entries.filter((entry) => !(TERMINAL_STATUSES.has(entry.status) && now - entry.createdAt > OUTBOX_TERMINAL_TTL_MS)));
+  capOutbox(entries.filter((entry) => !(canExpire(entry) && now - entry.createdAt > OUTBOX_TERMINAL_TTL_MS)));
 
 // Добавление по inputId; повтор запроса того же inputId обновляет существующую строку на месте и не создаёт вторую.
 export const appendOutboxEntry = (entries: OutboxEntry[], entry: OutboxEntry): OutboxEntry[] => {

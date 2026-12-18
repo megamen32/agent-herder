@@ -27,6 +27,11 @@ const BAD: Fault = Fault {
 };
 type Reply = Result<Value, Fault>;
 
+fn profile() -> Profile<'static> {
+    Profile::new("zcode", METHODS).expect("known AHAP methods")
+        .with_launcher_caps(&["quickSnapshot", "quickDirectFirst", "noSessionConvert", "coldTransportRecovery", "stopFence", "stopCheckIdle", "observeHeld", "resumeLoaded", "fleetBypass", "semanticRecovery", "quotaFallback", "inventory", "nativeInventory", "reconcileInventory"])
+}
+
 fn status(
     raw: &str,
     task: i64,
@@ -218,7 +223,7 @@ fn summary(
 
 impl Observer {
     pub fn serve(&self, lifecycle: impl Fn(&str) -> Option<(AgentStatus, i64)>) -> io::Result<()> {
-        let profile = Profile::new("zcode", METHODS).expect("known AHAP methods");
+        let profile = profile();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;

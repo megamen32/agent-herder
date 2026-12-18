@@ -25,9 +25,9 @@ afterEach(async () => { while (directories.length) await rm(directories.pop()!, 
 describe("MiniMax Herder CLI execution policy", () => {
   it("labels the configured CLI policy separately from unknown native session mode", () => {
     expect(inspectorSource).toContain("Текущий native режим</span><strong>неизвестен");
-    expect(inspectorSource).toContain("Для новых запусков через Herder");
+    expect(inspectorSource).toContain("Для новых запусков через BezHarness");
     expect(inspectorSource).toContain("Политика применяется только к точному MiniMax CLI fallback");
-    expect(inspectorSource).toContain("Herder не переключает транспорт молча");
+    expect(inspectorSource).toContain("BezHarness не переключает транспорт молча");
   });
 
   it("keeps native mode separate and uses an exact target with CAS revisions", async () => {

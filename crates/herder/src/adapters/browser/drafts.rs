@@ -1,6 +1,7 @@
 //! The TypeScript browser runners and native runners share one JSON file per draft.
-//! Native writers lock the stable account directory across read, transition, rename
-//! and directory fsync. No lock is held while a browser operation is in flight.
+//! Native writers lock the account directory from read through rename and fsync, never during browser I/O.
+mod home; pub(super) mod foreign;
+mod approval;
 use super::{Provider, valid_route};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -145,7 +146,7 @@ fn uuid(s: &str) -> bool {
         })
 }
 
-fn new_uuid() -> io::Result<String> {
+pub(super) fn new_uuid() -> io::Result<String> {
     let mut bytes = [0u8; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -690,24 +691,24 @@ impl DraftStore {
     }
 
     pub(super) fn create(&self, title: &str) -> io::Result<Draft> {
+        self.create_reserved(title, new_uuid()?)
+    }
+
+    pub(super) fn create_reserved(&self, title: &str, id: String) -> io::Result<Draft> {
         let (provider, dir, guard) = self.directory(true)?;
         guard.lock()?;
         // Count under the same lock as the rename. A damaged record still occupies its slot.
         let mut count = 0;
         for entry in fs::read_dir(&dir)? {
-            if entry?
-                .file_name()
-                .to_str()
-                .and_then(|s| s.strip_suffix(".json"))
-                .is_some_and(uuid)
-            {
+            let name = entry?.file_name();
+            if name.to_str().and_then(|s| s.strip_suffix(".json")).is_some_and(uuid) {
                 count += 1;
                 if count >= MAX_DRAFTS {
                     return Err(io::Error::other("browser account has 100 drafts"));
                 }
             }
         }
-        let record = Record::pending(provider, title, new_uuid()?, SystemTime::now());
+        let record = Record::pending(provider, title, id, SystemTime::now());
         match fs::symlink_metadata(dir.join(filename(&record.id)?)) {
             Ok(_) => return Err(conflict()),
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
@@ -745,7 +746,7 @@ impl DraftStore {
         {
             return Ok(());
         }
-        save(&dir, &guard, &record.transition(provider, change)?)
+        home::save_transition(&dir, &guard, provider, record, change)
     }
 
     pub(super) fn begin(&self, id: &str) -> io::Result<()> {
@@ -838,9 +839,7 @@ impl DraftStore {
     /// a later owner process attaches to it for status and sends.
     pub(super) fn retarget(&self, id: &str, expected: &str, target_id: &str) -> io::Result<()> {
         let (provider, dir, guard) = self.directory(false)?;
-        guard
-            .try_lock()
-            .map_err(io::Error::from)?;
+        guard.try_lock().map_err(io::Error::from)?;
         let record = read_record(&dir, provider, id)?;
         if record.target_id.as_deref() != Some(expected)
             || !record.target_binding.as_deref().is_some_and(|binding| {
@@ -864,6 +863,9 @@ impl DraftStore {
         native_message: &str,
         target_id: &str,
     ) -> io::Result<()> {
+        self.bind_checked(id,remote,native_message,target_id,None)
+    }
+    pub(super) fn bind_checked(&self,id:&str,remote:&str,native_message:&str,target_id:&str,approval:Option<&str>)->io::Result<()> {
         let (provider, dir, guard) = self.directory(false)?;
         guard.lock()?;
         let record = read_record(&dir, provider, id)?;
@@ -899,19 +901,14 @@ impl DraftStore {
         if record.state == DraftState::Admitted
             && attempt_matches
             && record.raw_remote(provider) == Some(remote)
-            && record
-                .native_input_message_id
-                .as_deref()
-                .or(record.native_message_id.as_deref())
-                == Some(native_message)
+            && record.native_input_message_id.as_deref().or(record.native_message_id.as_deref()) == Some(native_message)
             && record.target_id.as_deref() == Some(target_id)
             && record.target_binding.as_deref() == Some(binding.as_str())
         {
             return Ok(());
         }
-        let updated = record.transition(
-            provider,
-            Transition::Confirm {
+        if record.extra.get("bindingApproval").and_then(|v|v.as_str()) != approval {return Err(conflict())}
+        let updated = record.transition(provider, Transition::Confirm {
                 remote,
                 message: native_message,
                 target: target_id,
@@ -1262,10 +1259,12 @@ mod tests {
         store.bind(&id, REMOTE, "chatgpt-message", "tab-1").unwrap();
         store.bind(&id, REMOTE, "chatgpt-message", "tab-1").unwrap();
         assert_eq!(store.get(&id).unwrap().state, DraftState::Admitted);
-        assert_eq!(
-            home.disk("chatgpt", &id)["nativeMessageId"],
-            "chatgpt-message"
-        );
+        assert_eq!(home.disk("chatgpt", &id)["nativeMessageId"], "chatgpt-message");
+        let other = store.create("approval").unwrap().id;
+        store.begin(&other).unwrap();
+        store.arm_chatgpt(&other,"input-2","text","ticket-2","tab-2",vec![]).unwrap();
+        store.uncertain(&other).unwrap();
+        approval::check_restart(&home.store("chatgpt"), &other, REMOTE);
     }
 
     #[test]

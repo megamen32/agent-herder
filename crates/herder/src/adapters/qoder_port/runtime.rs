@@ -115,7 +115,7 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
         methods.extend(["listModels", "changeModel", "resumeSession"]);
         ("qoder", "QODER_DIR", "QODER_BIN", "qodercli")
     };
-    let profile = Profile::new(harness, &methods).unwrap();
+    let profile = Profile::new(harness, &methods).unwrap().with_launcher_caps(if claude { &["quotaFallback"] } else { &["noSessionConvert", "quotaFallback"] });
     let mut conn = Connection::new(Delivery::Push);
     let home = env::var_os("HOME").map(|h| PathBuf::from(h).join(format!(".{harness}")));
     let mut state = State {

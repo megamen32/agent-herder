@@ -1,16 +1,12 @@
 #![cfg(target_os = "linux")]
 #![allow(dead_code)]
+mod owner_enroll { pub use herder::adapters::profiles; } // scoped_profile.rs expects the binary's re-export
 #[path = "../src/bin/herder_native_stdio/scoped_profile.rs"]
 mod scoped_profile;
 use herder::{application::target_gate::acquire_pinned, store::Writer};
 use rusqlite::{Connection, functions::FunctionFlags};
-use std::{
-    fs::{self, OpenOptions},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::PathBuf,
-    process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs::{self, OpenOptions}, os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt}, path::PathBuf};
+use std::{process::{Command, Stdio}, time::{SystemTime, UNIX_EPOCH}};
 
 struct Fixture {
     root: PathBuf,

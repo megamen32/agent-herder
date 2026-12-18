@@ -371,13 +371,12 @@ pub trait Delivery {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{NativeOwner, SessionProof};
     use super::*;
 
-    #[test]
-    fn canonical_snapshot_preserves_cas_and_stop_generation() {
-        let rule = WaitRule {
+    pub(in super::super) fn timer() -> WaitRule {
+        WaitRule {
             version: 1,
             rule_ref: "timer".into(),
             principal: "p".into(),
@@ -406,7 +405,12 @@ mod tests {
                 native_turn: None,
             },
             dependencies: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn canonical_snapshot_preserves_cas_and_stop_generation() {
+        let rule = timer();
         let mut state = WaitState::new(&rule);
         assert!(Wait::snapshot(&rule, &state).ready(1));
         let mut attempt = state.clone();

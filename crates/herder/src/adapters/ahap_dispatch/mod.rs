@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub mod connection;
+pub(crate) mod manifest;
 mod decode;
 pub mod stdio;
 
@@ -39,6 +40,11 @@ pub enum Phase {
 }
 
 pub struct Profile<'a> {
+    synthetic_queue: bool,
+    local_manifest: bool,
+    stop_hook: Option<&'a str>,
+    launcher_caps: &'a [&'a str],
+    quota_retry_429: bool,
     harness: &'a str,
     methods: Vec<&'static MethodSpec>,
 }
@@ -56,7 +62,61 @@ impl<'a> Profile<'a> {
             }
             methods.push(spec);
         }
-        Ok(Self { harness, methods })
+        Ok(Self {
+            synthetic_queue: false,
+            local_manifest: false,
+            harness,
+            methods,
+            stop_hook: None,
+            launcher_caps: &[],
+            quota_retry_429: false,
+        })
+    }
+
+    pub(crate) fn with_stop_hook(mut self, ingress: &'a str) -> Self {
+        self.stop_hook = Some(ingress);
+        self
+    }
+
+    pub fn with_synthetic_queue(mut self, supported: bool) -> Self {
+        self.synthetic_queue = supported;
+        self
+    }
+
+    pub fn with_local_manifest(mut self) -> Self {
+        self.local_manifest = true;
+        self
+    }
+
+    pub fn with_launcher_caps(mut self, caps: &'a [&'a str]) -> Self {
+        self.launcher_caps = caps;
+        self
+    }
+
+    pub(crate) fn with_quota_retry_429(mut self) -> Self {
+        self.quota_retry_429 = true;
+        self
+    }
+
+    pub(crate) fn initialize_result(&self) -> Value {
+        let mut caps = if self.local_manifest { manifest::declarations(self.harness) } else { json!({}) };
+        caps["methods"] = json!(self.methods.iter().map(|m| m.name).collect::<Vec<_>>());
+        if self.synthetic_queue {
+            caps["nativeProtocol"] = json!("v2");
+            caps["nativeAutomaticContinuation"] = json!("synthetic-queue-v1");
+            caps["deliveryModes"] = json!(["queue", "steer"]);
+        }
+        for name in self.launcher_caps {
+            caps[*name] = json!(true);
+        }
+        if let Some(id) = self.stop_hook {
+            caps["stopHook"] = json!({"ingressId":id});
+        }
+        if self.quota_retry_429 {
+            caps["quotaWait"] = json!(true);
+            caps["quotaRetry429"] = json!(true);
+        }
+        json!({"harness":self.harness,"name":self.harness,"capabilities":caps})
     }
 
     fn call(&self, name: &str, params: Value) -> Result<Call, Fault> {
@@ -81,10 +141,7 @@ impl<'a> Profile<'a> {
             {
                 Err(PARAMS)
             }
-            "initialize" => Ok(Action::Initialized(
-                json!({"harness":self.harness,"name":self.harness,
-                "capabilities":{"methods":self.methods.iter().map(|m| m.name).collect::<Vec<_>>()}}),
-            )),
+            "initialize" => Ok(Action::Initialized(self.initialize_result())),
             _ if phase == Phase::New => Err(INVALID),
             "shutdown" if params == json!({}) => Ok(Action::Shutdown),
             "shutdown" => Err(PARAMS),
@@ -154,7 +211,7 @@ pub enum Action {
     Shutdown,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Call {
     spec: &'static MethodSpec,
     pub params: Params,

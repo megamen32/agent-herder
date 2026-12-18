@@ -6,6 +6,24 @@ use std::path::Path;
 pub struct Store(Connection);
 
 impl Store {
+    pub(crate) fn resumed_for_key(&self,scope:&Scope,key:&str)->Result<bool>{
+        let namespace=serde_json::to_string(scope).map_err(|_|"invalid_scope")?;
+        self.0.query_row("SELECT EXISTS(SELECT 1 FROM requests WHERE scope=?1 AND creation_key=?2 AND receipt IS NOT NULL AND resolution IS NOT NULL)",params![namespace,key],|r|r.get(0)).map_err(|_|"store_unavailable")
+    }
+    pub fn pending(&self, scope:&Scope)->Result<Record>{
+        let namespace=serde_json::to_string(scope).map_err(|_|"invalid_scope")?;
+        let id:String=self.0.query_row(
+            "SELECT id FROM requests WHERE scope=?1 AND receipt IS NULL AND NOT EXISTS
+             (SELECT 1 FROM request_waits WHERE request_id=id AND timed_out=1) ORDER BY rowid LIMIT 1",
+            [namespace],|r|r.get(0)).optional().map_err(|_|"store_unavailable")?.ok_or("request_not_found")?;
+        self.get(scope,&id)
+    }
+    pub fn has_outstanding(&self, scope: &Scope) -> Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM requests r WHERE json_extract(r.scope,'$.generation')=?1 AND json_extract(r.scope,'$.instance')=?2 AND json_extract(r.scope,'$.session_ref')=?3 AND json_extract(r.scope,'$.native_session_id')=?4 AND r.receipt IS NULL AND NOT EXISTS(SELECT 1 FROM request_waits w WHERE w.request_id=r.id AND w.timed_out=1))",
+            params![scope.generation, scope.instance, scope.session_ref, scope.native_session_id], |r| r.get(0),
+        ).map_err(|_| "human_request_store_unavailable")
+    }
     /// Independent package database alongside the protected owner authority.
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path).map_err(|_| "human_request_store_unavailable")?;
@@ -22,6 +40,14 @@ impl Store {
     }
 
     pub fn create(&self, scope: &Scope, key: &str, question: &Question) -> Result<Record> {
+        self.create_replacing(scope,key,question,None)
+    }
+
+    pub fn supersede(&self,scope:&Scope,old:&str,key:&str,question:&Question)->Result<Record>{
+        self.create_replacing(scope,key,question,Some(old))
+    }
+
+    fn create_replacing(&self,scope:&Scope,key:&str,question:&Question,old:Option<&str>)->Result<Record>{
         if key.is_empty()
             || key.len() > 4096
             || question.question.trim().is_empty()
@@ -47,6 +73,12 @@ impl Store {
             .optional()
             .map_err(|_| "store_unavailable")?
             .ok_or("idempotency_conflict")?;
+        if let Some(old)=old {
+            let receipt=serde_json::json!({"bound":false,"superseded_by":id});
+            let changed=tx.execute("UPDATE requests SET receipt=?3 WHERE scope=?1 AND id=?2 AND id!=?4 AND resolution IS NOT NULL AND receipt IS NULL",
+                params![namespace,old,receipt.to_string(),id]).map_err(|_|"store_unavailable")?;
+            if changed!=1 {return Err("resolution_changed");}
+        }
         tx.commit().map_err(|_| "store_unavailable")?;
         self.get(scope, &id)
     }
@@ -86,7 +118,7 @@ impl Store {
         Ok(Record {
             request_id: id.into(),
             question: serde_json::from_str(&body).map_err(|_| "store_unavailable")?,
-            status: if expired {
+            status: if expired || receipt.as_deref().is_some_and(|raw| raw.contains(r#""withdrawn":true"#)) {
                 "cancelled"
             } else if receipt.is_some() {
                 "resumed"
@@ -169,6 +201,39 @@ impl Store {
         Ok(won)
     }
 
+    /// Creation keys of the chat's questions that still wait for a human and were
+    /// created under `prefix` (an automation's namespace).
+    pub fn open_keys(&self, scope: &Scope, prefix: &str) -> Result<Vec<String>> {
+        let namespace = serde_json::to_string(scope).map_err(|_| "invalid_scope")?;
+        let mut stmt = self
+            .0
+            .prepare(
+                "SELECT creation_key FROM requests WHERE scope=?1 AND receipt IS NULL AND resolution IS NULL
+                 AND substr(creation_key,1,length(?2))=?2 ORDER BY rowid",
+            )
+            .map_err(|_| "store_unavailable")?;
+        let keys = stmt
+            .query_map(params![namespace, prefix], |row| row.get::<_, String>(0))
+            .map_err(|_| "store_unavailable")?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| "store_unavailable")?;
+        Ok(keys)
+    }
+
+    /// The automation that asked no longer needs an answer (the chat moved on
+    /// without it). Only a question nobody has answered yet is withdrawn.
+    pub fn withdraw(&self, scope: &Scope, key: &str) -> Result<bool> {
+        let namespace = serde_json::to_string(scope).map_err(|_| "invalid_scope")?;
+        let changed = self
+            .0
+            .execute(
+                "UPDATE requests SET receipt=?3 WHERE scope=?1 AND creation_key=?2 AND receipt IS NULL AND resolution IS NULL",
+                params![namespace, key, r#"{"withdrawn":true}"#],
+            )
+            .map_err(|_| "store_unavailable")?;
+        Ok(changed == 1)
+    }
+
     pub fn confirm(&self, scope: &Scope, id: &str, receipt: &Value) -> Result<Record> {
         let namespace = serde_json::to_string(scope).map_err(|_| "invalid_scope")?;
         self.0.execute("UPDATE requests SET receipt=?3 WHERE scope=?1 AND id=?2 AND resolution IS NOT NULL AND receipt IS NULL",
@@ -182,6 +247,55 @@ mod tests {
     use super::*;
     use crate::application::human_request::Kind;
     use serde_json::json;
+    #[test]
+    fn withdraw_closes_only_an_unanswered_question_of_that_chat() {
+        let temp = |label: &str| {
+            std::env::temp_dir().join(format!(
+                "herder-human-request-withdraw-{label}-{}-{}.sqlite",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ))
+        };
+        let scope = Scope {
+            principal: "alice".into(),
+            generation: "g".into(),
+            instance: "i".into(),
+            session_ref: "session:a".into(),
+            native_session_id: "native-a".into(),
+        };
+        let question = Question {
+            kind: Kind::User,
+            question: "Нажать кнопку?".into(),
+            incident_ref: None,
+        };
+
+        let path = temp("open");
+        let store = Store::open(&path).unwrap();
+        let record = store.create(&scope, "handoff:1", &question).unwrap();
+        assert!(!store.withdraw(&scope, "handoff:other").unwrap());
+        assert!(store.has_outstanding(&scope).unwrap(), "another key leaves the question open");
+        assert_eq!(store.open_keys(&scope, "handoff:").unwrap(), vec!["handoff:1".to_owned()], "only this automation's open questions");
+        assert!(store.open_keys(&scope, "stall:").unwrap().is_empty());
+        assert!(store.withdraw(&scope, "handoff:1").unwrap());
+        assert!(!store.has_outstanding(&scope).unwrap());
+        assert_eq!(store.get(&scope, &record.request_id).unwrap().status, "cancelled", "a withdrawn question never reads as resumed");
+        assert!(!store.withdraw(&scope, "handoff:1").unwrap(), "nothing left to withdraw");
+        assert!(store.open_keys(&scope, "handoff:").unwrap().is_empty());
+        drop(store);
+
+        let path_answered = temp("answered");
+        let store = Store::open(&path_answered).unwrap();
+        let record = store.create(&scope, "handoff:2", &question).unwrap();
+        store.admit(&scope, &record.request_id, "answer-in-flight").unwrap();
+        assert!(!store.withdraw(&scope, "handoff:2").unwrap(), "an admitted answer is still delivered");
+        assert!(store.open_keys(&scope, "handoff:").unwrap().is_empty(), "an admitted answer is no longer an open question");
+        assert!(store.has_outstanding(&scope).unwrap());
+        drop(store);
+        let _ = (std::fs::remove_file(&path), std::fs::remove_file(&path_answered));
+    }
     #[test]
     fn first_answer_and_exact_receipt_survive_restart_and_foreign_reads() {
         let path = std::env::temp_dir().join(format!(
@@ -206,6 +320,8 @@ mod tests {
         };
         let store = Store::open(&path).unwrap();
         let id = store.create(&scope, "key", &question).unwrap().request_id;
+        assert_eq!(store.pending(&scope).unwrap().request_id,id);
+        assert!(store.pending(&Scope{principal:"other".into(),..scope.clone()}).is_err());
         assert_eq!(
             store.create(&scope, "key", &question).unwrap().request_id,
             id
@@ -248,9 +364,19 @@ mod tests {
         );
         let pending = store.admit(&scope, &id, "different").unwrap();
         assert_eq!(pending.status, "resuming");
+        assert!(!store.resumed_for_key(&scope,"key").unwrap());
         assert_eq!(pending.resolution_ref.as_deref(), Some(canonical));
         let receipt = json!({"native_id":"native-input","target":"n"});
         store.confirm(&scope, &id, &receipt).unwrap();
+        assert!(store.resumed_for_key(&scope,"key").unwrap());
+        assert!(!store.resumed_for_key(&foreign,"key").unwrap());
+        assert!(store.supersede(&scope,&id,"orphan",&changed).is_err());
+        assert!(store.pending(&scope).is_err());
+        let old=store.create(&scope,"old",&question).unwrap();
+        store.admit(&scope,&old.request_id,"answer").unwrap();
+        let next=store.supersede(&scope,&old.request_id,"new",&changed).unwrap();
+        assert_eq!(store.pending(&scope).unwrap().request_id,next.request_id);
+        assert_eq!(store.get(&scope,&old.request_id).unwrap().receipt.unwrap()["superseded_by"],next.request_id);
         drop(store);
         let final_record = Store::open(&path).unwrap().get(&scope, &id).unwrap();
         assert_eq!(final_record.status, "resumed");

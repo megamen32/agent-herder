@@ -9,7 +9,11 @@ use axum::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use herder::local_owner;
 mod access;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod adapter_profile;
 mod auth_trace;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod drain;
 mod hooks;
 mod oauth;
 mod oidc;
@@ -17,6 +21,10 @@ mod oidc;
 mod operator;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod panel;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod preflight;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod production;
 use herder_http::fleet_api;
 use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::{
@@ -60,10 +68,36 @@ fn main() -> Result<(), &'static str> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if herder::process::worker_cli::is_local_worker_invocation() {
+        herder::process::worker_cli::worker_main();
+        return Ok(());
+    }
+    let mut ownership = production::Ownership::default();
+    // Drop the runtime (including blocking native calls) before releasing leases.
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run(&mut ownership));
+    ownership.drain.phase("runtime");
+    drop(runtime);
+    ownership.drain.phase("owner cleanup");
+    ownership.finish()?;
+    result
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::error::Error>> {
     let mut addr: SocketAddr = "127.0.0.1:8787".parse()?;
     let raw_args: Vec<String> = std::env::args().collect();
+    if let [_, flag, path] = raw_args.as_slice()
+        && matches!(
+            flag.as_str(),
+            "--isolated-adapter-profile" | "--production-adapter-profile"
+        )
+    {
+        return Ok(
+            adapter_profile::serve(Path::new(path), flag == "--production-adapter-profile").await?,
+        );
+    }
     if let [_, flag, path] = raw_args.as_slice()
         && flag == "--check-workflow-store"
     {
@@ -73,7 +107,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if raw_args.len() == 2 && raw_args[1] == "--named-lease" {
         let request: herder::application::lease_queue::CompatibilityRequest =
             serde_json::from_reader(std::io::stdin().lock())?;
-        println!("{}", herder::application::lease_queue::compatibility(request));
+        println!(
+            "{}",
+            herder::application::lease_queue::compatibility(request)
+        );
         return Ok(());
     }
     let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
@@ -181,6 +218,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("OAuth token written to {}", path.display());
         return Ok(());
     }
+    if matches!(&cfg, access::Config::OAuth { .. } | access::Config::Oidc(_)) {
+        for profile in &mut profiles {
+            profile.enable_service_account_exec();
+        }
+    }
+    ownership.claim(&mut profiles)?;
+    let owner = profiles[0].owner.clone();
     if profiles.len() == 1 {
         let profile = profiles.pop().ok_or("--trusted-owner-profile required")?;
         let (server, _callback_bindings) = local_owner::server(profile).await?;
@@ -196,12 +240,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             accepts_opencode_caller,
             server.clone(),
             server,
+            vec![],
+            ownership,
             oauth.clone(),
         )
         .await;
     }
 
-    let (handler, server) = local_owner::owner_multi::build_http(profiles).await?;
+    let (handler, server, readers) = local_owner::owner_multi::build_http(profiles).await?;
     serve_http(
         listener,
         address,
@@ -213,6 +259,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         accepts_opencode_caller,
         handler,
         server,
+        readers,
+        ownership,
         oauth,
     )
     .await
@@ -244,7 +292,7 @@ mod caller_profile_tests {
     }
 
     #[test]
-    fn owner_request_limit_defaults_to_node_capacity_and_rejects_invalid_values() {
+    fn owner_request_limit_defaults_and_clamps_invalid_values() {
         use serde_json::json;
         let mut profile = json!({"kind":"codex","node":"local","principal":"owner","instance":"codex",
             "executable":"/fixture/runner","code_home":"/fixture","cwd":"/fixture"});
@@ -261,9 +309,21 @@ mod caller_profile_tests {
                 .request_limit,
             2
         );
-        for invalid in [json!(0), json!(9), json!("4"), json!(-1), json!(null)] {
-            profile["request_limit"] = invalid;
-            assert!(serde_json::from_value::<OwnerProfile>(profile.clone()).is_err());
+        for (value, expected) in [
+            (json!(0), 8),
+            (json!(9), 9),
+            (json!(999), 64),
+            (json!("4"), 8),
+            (json!(-1), 8),
+            (json!(null), 8),
+        ] {
+            profile["request_limit"] = value;
+            assert_eq!(
+                serde_json::from_value::<OwnerProfile>(profile.clone())
+                    .unwrap()
+                    .request_limit,
+                expected
+            );
         }
     }
 
@@ -319,6 +379,8 @@ async fn serve_http<H: ServerHandler + 'static>(
     accepts_opencode_caller: bool,
     backend: Arc<H>,
     server: Arc<herder::application::scoped_stop::mcp_task_server::ScopedTaskServer>,
+    readers: Vec<preflight::Reader>,
+    ownership: &mut production::Ownership,
     oauth: Arc<oauth::OAuthService>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let auth_mode = cfg.mode();
@@ -377,8 +439,18 @@ async fn serve_http<H: ServerHandler + 'static>(
         sender,
         peers,
     });
+    let sources = if readers.is_empty() {
+        vec![panel::Source::new(&fleet.profile, &node, &harness, server.clone())]
+    } else {
+        readers.iter().map(|(host, id, kind, reader)| {
+            panel::Source::new(id, host, kind, Arc::new(reader.clone()))
+        }).collect()
+    };
+    let production = ownership.bind(&fleet.peers[0], &readers).await?;
+    let guard_sessions = auth_mode == "oauth" || (auth_mode == "none" && sources.len() > 1);
     let mut routes = Router::new()
         .nest_service("/mcp", service)
+        .merge(preflight::routes(fleet.clone(), readers, production))
         .merge(fleet_api::cabinet(fleet))
         .merge(operator::routes(
             home,
@@ -388,11 +460,13 @@ async fn serve_http<H: ServerHandler + 'static>(
         ))
         .merge(panel::routes(
             panel::Panel {
+                sources: Arc::new(sources),
                 server: server.clone(),
                 harness,
                 host: node,
             },
             workflow_sso,
+            guard_sessions,
         ));
     if let Some(root) = web {
         if !root.join("index.html").is_file() {
@@ -465,6 +539,14 @@ async fn serve_http<H: ServerHandler + 'static>(
                 }
             }
         }));
+    let protected = if address.ip().is_loopback() {
+        protected.route(
+            "/health",
+            axum::routing::get(|| async { axum::Json(serde_json::json!({"ok":true})) }),
+        )
+    } else {
+        protected
+    };
     let app = protected
         .merge(oauth.routes())
         .merge(hooks::router(hooks::HookState {
@@ -477,14 +559,9 @@ async fn serve_http<H: ServerHandler + 'static>(
                 .map(Arc::new),
         }))
         .layer(middleware::from_fn(auth_trace::request_id));
+    let shutdown = production::shutdown(ownership.enabled())?;
+    ownership.activate()?;
     eprintln!("herder-http: listening on {address}");
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await?;
+    ownership.drain.serve(listener, app, shutdown).await?;
     Ok(())
 }

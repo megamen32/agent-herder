@@ -55,7 +55,7 @@ export const CONNECTION_PURPOSE = "noticeplace.health-analysis";
 export function connectionStateText(connection: ConnectionRecord | null): string {
   if (!connection) return "Подключение к центру уведомлений не настроено.";
   if (connection.state === "revoked") {
-    return `Подключение отозвано${connection.revokedAt ? ` ${connection.revokedAt}` : ""}. Herder больше не проверяет связь с центром.`;
+    return `Подключение отозвано${connection.revokedAt ? ` ${connection.revokedAt}` : ""}. BezHarness больше не проверяет связь с центром.`;
   }
   return `Подключено к ${connection.centerUrl ?? "центру уведомлений"}, цель — ${connection.purpose ?? "не названа"}.`;
 }

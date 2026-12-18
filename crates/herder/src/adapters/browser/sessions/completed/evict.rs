@@ -1,0 +1,206 @@
+//! Close one herder tab under its lease. The verdicts are pure and are the
+//! safety net: a page that is not what herder's records say is kept.
+use super::*;
+use crate::adapters::browser::page::call_mcp;
+use crate::adapters::browser::tab_capacity::{Lease, Slot};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+
+/// One line per close decision, beside the draft store: a vetoed eviction is
+/// otherwise invisible (the runner's stderr goes nowhere).
+fn note(config: &Config, message: &str) {
+    let path = config.home.join("tab-capacity.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path) {
+        let _ = writeln!(file, "{} {message}", chrono::Utc::now().to_rfc3339());
+    }
+}
+
+/// Nothing generating and no files attached.
+fn settled(v: &Value) -> bool {
+    !super::observation::busy(v) && v["files"] == 0
+}
+
+/// Nobody is typing in the composer.
+fn empty_composer(v: &Value) -> bool {
+    v["editors"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty() && a.iter().all(|n| n == 0))
+}
+
+/// Herder's orphaned draft (its marker is set and no record is left) or an untouched home page.
+fn home(v: &Value) -> bool {
+    settled(v)
+        && v["href"] == "https://chatgpt.com/"
+        && (v["marker"].is_string() || empty_composer(v))
+}
+
+/// Herder created the conversation, it is still the page herder's record names, and nobody typed since.
+fn conversation_page(v: &Value, remote: &str) -> bool {
+    settled(v)
+        && empty_composer(v)
+        && v["href"] == format!("https://chatgpt.com/c/{remote}")
+        && v["marker"].as_str().is_some_and(|marker| marker.starts_with("draft:"))
+}
+
+/// `last` is the conversation's last message as read now (`None` inside: unreadable).
+/// The answer must be the one herder already read (`expected`), or any final
+/// answer when herder read none; an unreadable conversation is trusted only
+/// on the strength of herder's own earlier read.
+fn answered(expected: Option<&str>, last: Option<Option<&str>>) -> bool {
+    match (expected, last) {
+        (Some(answer), Some(last)) => last == Some(answer),
+        (Some(_), None) => true,
+        (None, last) => last.is_some_and(|last| last.is_some()),
+    }
+}
+
+/// The final answer herder recorded for this conversation, when it read one.
+fn expected_answer(memory: &TabMemory, remote: &str) -> Option<String> {
+    memory.snapshot().ok()?.into_iter().find_map(|(key, _)| {
+        key.strip_prefix(&format!("idle:{remote}:"))
+            .filter(|answer| valid_route(answer))
+            .map(str::to_owned)
+    })
+}
+
+/// Give herder's own lease back before the close claims the tab: a claim refuses
+/// a tab that still holds another lease id. `false` when the release was refused.
+async fn release_own_lease(config: &Config, slot: &Slot) -> bool {
+    let (Some(mcp), Some(browser_id), Some(lease_id)) =
+        (config.bezbrowser.clone(), config.browser_id.clone(), slot.lease_id.clone())
+    else {
+        return false;
+    };
+    call_mcp(mcp, "browser_tab_release", json!({"browserId": browser_id, "tabId": slot.id, "leaseId": lease_id}))
+        .await
+        .is_ok()
+}
+
+/// Close `slot`'s tab under a lease. `Ok(false)` keeps it: another holder has
+/// it now, or the page changed since herder last looked.
+pub(in crate::adapters::browser) async fn one(
+    config: &Config,
+    memory: &TabMemory,
+    slot: &Slot,
+) -> Result<bool, RpcError> {
+    let target = format!("bezbrowser-tab-{}", slot.id);
+    if slot.lease == Lease::Herder && !release_own_lease(config, slot).await {
+        note(config, &format!("kept {} (lease release refused)", slot.id));
+        return Ok(false);
+    }
+    let Ok(mut page) = Page::attach(config, &target).await else {
+        return Ok(false);
+    };
+    let remote = slot.remote().map(str::to_owned);
+    let expected = remote.as_deref().and_then(|remote| expected_answer(memory, remote));
+    let probe: Result<(bool, Value), RpcError> = async {
+        let v = page.connection().evaluate(super::observation::READ).await.map_err(|_| RpcError::Unavailable)?;
+        let Some(remote) = remote.as_deref() else {
+            return Ok((home(&v), v));
+        };
+        if !conversation_page(&v, remote) {
+            return Ok((false, v));
+        }
+        let last = page.messages(remote, "tab-capacity", 1).await.ok().and_then(|rows| super::final_answer(&rows).map(str::to_owned));
+        Ok((answered(expected.as_deref(), last.as_deref().map(Some)), v))
+    }
+    .await;
+    let (verdict, v) = match probe {
+        Ok(pair) => pair,
+        Err(error) => {
+            note(config, &format!("probe {target} failed: {error:?}"));
+            (false, Value::Null)
+        }
+    };
+    if !verdict {
+        let (id, used, href, marker, busy, editors, files, expected_read) =
+            (slot.id, &slot.used, v["href"].as_str().unwrap_or("?"), v["marker"].is_string(), super::observation::busy(&v), v["editors"].as_array(), v["files"].as_i64(), expected.is_some());
+        note(config, &format!("kept {id} ({used:?}) remote={remote:?} href={href:?} marker={marker} busy={busy:?} editors={editors:?} files={files:?} expected_read={expected_read}"));
+        page.release().await;
+        return Ok(false);
+    }
+    if let Some(remote) = remote.as_deref() {
+        memory
+            .remember_tab(&format!("evicted:{remote}"), slot.id)
+            .map_err(stored_error)?;
+    }
+    note(config, &format!("close {target} ({:?})", slot.used));
+    let closed = page.connection().close_idle(slot.id).await;
+    page.release().await;
+    closed.map_err(|_| RpcError::Unavailable)?;
+    if let (Some(remote), Some(answer)) = (remote.as_deref(), expected.as_deref()) {
+        let _ = memory.forget_tab(&format!("idle:{remote}:{answer}"));
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REMOTE: &str = "c0010000-0000-4000-8000-000000000001";
+
+    fn probe(href: &str) -> Value {
+        json!({"href": href, "marker": "draft:one", "user": false, "role": "assistant", "id": "answer",
+            "editors": [0], "files": 0, "stop": []})
+    }
+
+    #[test]
+    fn table_home_closes_only_an_untouched_or_orphaned_page() {
+        let home = "https://chatgpt.com/";
+        for (change, expected) in [
+            (json!({}), true),
+            (json!({"marker": null}), true),
+            (json!({"marker": "draft:one", "editors": [6135]}), true),
+            (json!({"marker": null, "editors": [12]}), false),
+            (json!({"stop": [true]}), false),
+            (json!({"stop": [false]}), true),
+            (json!({"files": 1}), false),
+            (json!({"marker": null, "editors": []}), false),
+            (json!({"href": format!("https://chatgpt.com/c/{REMOTE}")}), false),
+            (json!({"href": "https://chatgpt.com/?model=x"}), false),
+            (json!({"href": "https://example.org/"}), false),
+        ] {
+            let mut v = probe(home);
+            v.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            assert_eq!(super::home(&v), expected, "{change}");
+        }
+    }
+
+    #[test]
+    fn table_conversation_closes_only_herder_s_finished_and_unchanged_page() {
+        let href = format!("https://chatgpt.com/c/{REMOTE}");
+        for (change, closes) in [
+            (json!({}), true),
+            (json!({"marker": null}), false),
+            (json!({"marker": "someone"}), false),
+            (json!({"stop": [true]}), false),
+            (json!({"stop": [false]}), true),
+            (json!({"editors": [3]}), false),
+            (json!({"files": 2}), false),
+            (json!({"editors": []}), false),
+            (json!({"href": "https://chatgpt.com/c/other"}), false),
+        ] {
+            let mut v = probe(&href);
+            v.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            assert_eq!(conversation_page(&v, REMOTE), closes, "{change}");
+        }
+    }
+
+    #[test]
+    fn table_answer_must_match_what_herder_read_unless_the_page_cannot_be_read() {
+        let (same, newer, pending, unreadable) = (Some(Some("answer")), Some(Some("newer")), Some(None), None);
+        for (expected, last, closes) in [
+            (None, same, true),
+            (Some("answer"), same, true),
+            (None, newer, true),
+            (Some("answer"), newer, false),
+            (None, pending, false),
+            (Some("answer"), pending, false),
+            (None, unreadable, false),
+            (Some("answer"), unreadable, true),
+        ] {
+            assert_eq!(answered(expected, last), closes, "{expected:?} {last:?}");
+        }
+    }
+}

@@ -19,7 +19,9 @@ pub enum Phase {
     Stopping,
     Stopped,
     Starting,
+    Reading,
     Active,
+    PanelActive,
     Failed,
 }
 
@@ -31,13 +33,37 @@ pub struct Journal {
     pub owner: Backend,
     pub phase: Phase,
     pub cursor: u64,
+    #[serde(default)]
+    pub delivered: BTreeMap<String, std::collections::BTreeSet<String>>,
     pub aliases: BTreeMap<String, String>,
     pub sessions: BTreeMap<String, String>,
     pub receipts: BTreeMap<String, String>,
     pub pending: Option<String>,
 }
 
+pub fn session_owner(j: &Journal, session: &str, generation: u64) -> Option<Backend> {
+    (j.phase == Phase::Active
+        && j.generation == generation
+        && j.pending.is_none()
+        && j.aliases.contains_key(session))
+    .then_some(j.owner)
+}
+
 pub enum Step {
+    /// Trusted in-process binding, not a standalone single-session AHAP reader.
+    PanelBound,
+    /// The HTTP runtime, background tasks and native handles have exited.
+    PanelExited,
+    Delivered {
+        native: String,
+        message: String,
+    },
+    FreshReader,
+    ReaderExited,
+    RejectedReaderExited,
+    ExactRead {
+        native: String,
+    },
     /// Native history has definitively excluded delivery, not merely timed out.
     ConfirmedAbsent {
         input: String,
@@ -112,11 +138,42 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
         return Err(denied());
     }
     match (current.phase, action) {
+        (Phase::Starting, Observe(PanelBound)) if current.owner == Backend::Rust => {
+            next.phase = Phase::PanelActive;
+        }
+        (Phase::Starting | Phase::PanelActive, Observe(PanelExited)) if current.owner == Backend::Rust => {
+            next.phase = Phase::Stopped;
+        }
+        (Phase::Active, Observe(Delivered { native, message }))
+            if current.aliases.get(&native) == Some(&native) && !message.trim().is_empty() =>
+        {
+            if !next.delivered.entry(native).or_default().insert(message) {
+                return Err(denied());
+            }
+            next.cursor = current.cursor.checked_add(1).ok_or_else(denied)?;
+        }
+        (Phase::Draining, Observe(FreshReader)) if current.generation == 0 && current.revision == 0 => {
+            next.phase = Phase::Stopped;
+        }
+        (Phase::Reading, Observe(ReaderExited)) => next.phase = Phase::Stopped,
+        (Phase::Starting, Observe(RejectedReaderExited)) => next.phase = Phase::Stopped,
         (
-            Phase::Active | Phase::Starting | Phase::Stopping | Phase::Draining | Phase::Failed,
+            Phase::Active
+            | Phase::PanelActive
+            | Phase::Reading
+            | Phase::Starting
+            | Phase::Stopping
+            | Phase::Draining
+            | Phase::Failed,
             Lifecycle,
         ) => return Ok(current.clone()),
-        (Phase::Active | Phase::Failed | Phase::Starting, Observe(Drain)) => {
+        (Phase::Starting, Observe(ExactRead { native }))
+            if !native.trim().is_empty() && current.aliases.get(&native).is_none_or(|id| id == &native) =>
+        {
+            next.aliases.insert(native.clone(), native);
+            next.phase = Phase::Reading;
+        }
+        (Phase::Active | Phase::Reading | Phase::Failed | Phase::Starting, Observe(Drain)) => {
             next.phase = Phase::Draining
         }
         (
@@ -156,18 +213,10 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
         (Phase::Starting, Observe(Checked { .. } | Failed)) | (Phase::Active, Observe(Failed)) => {
             next.phase = Phase::Failed
         }
-        (
-            Phase::Active,
-            Observe(Bind {
-                native,
-                mut aliases,
-            }),
-        ) if !native.trim().is_empty() => {
+        (Phase::Active, Observe(Bind { native, mut aliases })) if !native.trim().is_empty() => {
             aliases.push(native.clone());
             for alias in aliases {
-                if alias.trim().is_empty()
-                    || next.aliases.get(&alias).is_some_and(|old| old != &native)
-                {
+                if alias.trim().is_empty() || next.aliases.get(&alias).is_some_and(|old| old != &native) {
                     return Err(denied());
                 }
                 next.aliases.insert(alias, native.clone());
@@ -218,6 +267,7 @@ impl Store {
                 owner: Backend::Ts,
                 phase: Phase::Draining,
                 cursor: 0,
+                delivered: BTreeMap::new(),
                 pending: None,
                 aliases: BTreeMap::new(),
                 sessions: BTreeMap::new(),
@@ -317,11 +367,7 @@ impl Store {
         })
     }
 
-    pub fn event(
-        &self,
-        expected: &Journal,
-        deliver: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<()> {
+    pub fn event(&self, expected: &Journal, deliver: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         self.locked(|old| {
             decide(&old, expected, Action::Event)?;
             deliver()

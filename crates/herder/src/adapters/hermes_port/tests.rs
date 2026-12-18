@@ -90,3 +90,4 @@ fn noise_does_not_extend_watchdog() {
     assert_eq!(preview(" tool running ").as_deref(), Some("tool running"));
     assert!(!preview("Authorization: Bearer secret").unwrap().contains("secret"));
 }
+

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{env, io, path::PathBuf, time::Duration};
 mod job;
+mod watchdog;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use job::Job;
 const ERR: Fault = Fault {
@@ -227,7 +228,7 @@ pub fn serve() -> io::Result<()> {
         }
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
-    let profile = Profile::new("hermes", &names).unwrap();
+    let profile = Profile::new("hermes", &names).unwrap().with_launcher_caps(&["externalReceipts", "noSessionConvert", "observedCliOutput", "quotaFallback"]);
     let mut job = Job::default();
     let handle = rt.handle().clone();
     rt.block_on(async move {

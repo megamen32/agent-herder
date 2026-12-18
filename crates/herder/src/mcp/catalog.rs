@@ -196,7 +196,7 @@ pub const FLAT: &[Flat] = &[
         name: "session_list",
         tool: "sessions",
         action: Some("list"),
-        description: "List registered sessions for an owner instance.",
+        description: "List registered sessions. Your children: pass parent = your own native session ID (a claude.ai thread: its session_… ID); each row then carries activity (state, ageSeconds, doing) and the result a children summary of the returned page (follow next_cursor for more).",
         read_only: true,
     },
     Flat {
@@ -819,7 +819,7 @@ pub const FLAT: &[Flat] = &[
         name: "human_request_get",
         tool: "human_request",
         action: Some("get"),
-        description: "Read a durable human request and optional answer.",
+        description: "Read a durable human request and optional answer. Use request_id=pending to discover the oldest outstanding request and its exact ID for this session.",
         read_only: true,
     },
     Flat {
@@ -1628,7 +1628,7 @@ actions!(Sessions {
     },
     List {
         project_ref: Option<String>, node_ref: Option<String>, instance_ref: Option<String>, cursor: Option<String>, scope: Option<String>, archived: Option<bool>, parent: Option<String>,
-        /// Keep only the newest N rows (by last activity). Omit for all rows.
+        #[serde(skip)] panel_snapshot: bool,
         limit: Option<u32>,
         /// Keep only rows with this status, e.g. running, idle, completed, failed.
         status: Option<String>,
@@ -2246,7 +2246,7 @@ pub enum Declaration {
     },
 }
 actions!(Resource {
-    Acquire { resource_ref: ResourceRef, holder: String, ttl: Option<u64> },
+    Acquire { resource_ref: ResourceRef, holder: String, ttl: Option<u64>, info: Option<crate::domain::lease_holder::HolderInfo> },
     Heartbeat { resource_ref: ResourceRef, holder: String },
     LeaseRelease { resource_ref: ResourceRef, holder: String },
     Status { resource_ref: ResourceRef },

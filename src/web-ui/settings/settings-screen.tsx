@@ -96,8 +96,8 @@ export function SettingsScreen({
     <section className="herder-settings-page" aria-label="Настройки herder">
       <header className="herder-settings-header">
         <div>
-          <h1>{tab === "projects" ? "Проекты" : tab === "hooks" ? "Хуки" : tab === "harnesses" ? "Харнессы" : "Настройки Herder"}</h1>
-          <p>{tab === "projects" ? "Среды, разрешённые модели и маршруты запуска для каждого проекта." : tab === "hooks" ? "Подключение событий агентских сред к Herder." : tab === "harnesses" ? "Настройки каждого харнесса: запросы к сайтам (пуллинг), опрос диалогов ChatGPT, прогрев истории и хуки." : "Настройки Herder: значения, применение, журнал изменений и откат."}</p>
+          <h1>{tab === "projects" ? "Проекты" : tab === "hooks" ? "Хуки" : tab === "harnesses" ? "Харнессы" : "Настройки BezHarness"}</h1>
+          <p>{tab === "projects" ? "Среды, разрешённые модели и маршруты запуска для каждого проекта." : tab === "hooks" ? "Подключение событий агентских сред к BezHarness." : tab === "harnesses" ? "Настройки каждого харнесса: запросы к сайтам (пуллинг), опрос диалогов ChatGPT, прогрев истории и хуки." : "Настройки BezHarness: значения, применение, журнал изменений и откат."}</p>
         </div>
         <div className="herder-settings-tabs" role="tablist" aria-label="Разделы настроек">
           <button
@@ -433,7 +433,7 @@ export function HerderSettings({ onOpenLaunchSettings }: { onOpenLaunchSettings:
                             <code>{route.profileId}</code>{" "}
                             {/* The profile lives in the herder: the link opens
                                 it here instead of editing it in two places. */}
-                            <a href="#herder-projects">Открыть профиль в Herder</a>
+                            <a href="#herder-projects">Открыть профиль в BezHarness</a>
                           </>
                         ) : (
                           <span>профиль не назван</span>

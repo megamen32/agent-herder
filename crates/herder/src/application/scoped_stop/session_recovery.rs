@@ -131,7 +131,7 @@ impl OmniRouteQuota {
 impl RecoveryProfile {
     pub fn valid_for(&self, harness: &str) -> bool {
         self.valid()
-            && (harness == "codex"
+            && (crate::adapters::ahap_dispatch::manifest::caps(harness).scan_workspaces
                 || self.runner == RecoveryRunner::Mcp
                     && self
                         .legacy_handoff
@@ -181,8 +181,8 @@ impl RecoveryProfile {
         self.legacy_handoff
             .as_ref()
             .is_some_and(|handoff| handoff.held(harness, native_id))
-            || (harness == "opencode"
-                && notice_attempt_held(&self.autopilot_state_dir.join("sessions.json"), native_id))
+            || (crate::adapters::ahap_dispatch::manifest::caps(harness).notice_hold
+                && notice_attempt_held(&self.autopilot_state_dir.join("sessions.json"), harness, native_id))
     }
 
     fn automation_disarmed(&self, harness: &str, boundary: &RecoveryBoundary) -> bool {

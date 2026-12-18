@@ -15,6 +15,11 @@ pub(super) enum Page {
     Zai(ZaiReader),
 }
 
+#[test]
+fn cold_account_limit_still_uses_the_not_submitted_refusal() {
+    assert_eq!(RpcError::from(ChatGptReadError::ProviderStatus(429)), RpcError::Unavailable);
+}
+
 impl From<ChatGptReadError> for RpcError {
     fn from(value: ChatGptReadError) -> Self {
         match value {
@@ -141,6 +146,9 @@ impl Page {
     }
 
     pub(super) async fn create(config: &Config) -> Result<Self, RpcError> {
+        if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
+            return Err(RpcError::Unavailable);
+        }
         if let Some(link) = &config.extension {
             return Self::verified_extension(config, link, None).await;
         }
@@ -186,6 +194,12 @@ impl Page {
                 .await?,
             ),
         })
+    }
+
+    pub(super) fn set_model(&mut self, model: Option<&str>) {
+        if let Self::ChatGpt(page) = self {
+            page.model = model.map(str::to_owned);
+        }
     }
 
     pub(super) fn target(&self) -> &str {
@@ -332,6 +346,17 @@ impl Page {
         }
     }
 
+    /// Read-only: the GenUI handoff button of the last assistant turn, if any.
+    pub(super) async fn handoff(
+        &mut self,
+        id: &str,
+    ) -> Result<Option<crate::adapters::chatgpt::Handoff>, RpcError> {
+        match self {
+            Self::ChatGpt(page) => Ok(page.pending_handoff(id).await?),
+            _ => Ok(None),
+        }
+    }
+
     pub(super) async fn activity(&mut self, id: &str) -> Result<BrowserActivity, RpcError> {
         match self {
             Self::ChatGpt(page) => Ok(page.session_activity(id).await?),
@@ -379,7 +404,11 @@ impl Page {
     ) -> Result<Value, RpcError> {
         let rows = match self {
             Self::ChatGpt(page) => {
-                let rows = page.read_conversation(remote).await?;
+                let rows = page.read_conversation(remote).await.map_err(|error| match error {
+                    ChatGptReadError::ProviderStatus(429) => RpcError::RateLimited(None),
+                    ChatGptReadError::RateLimited(ms) => RpcError::RateLimited(Some(ms)),
+                    other => RpcError::from(other),
+                })?;
                 let skip = rows.len().saturating_sub(limit);
                 rows.into_iter()
                     .skip(skip)
@@ -479,6 +508,7 @@ impl Page {
         text: &str,
         files: &[BrowserAttachment],
         input: &str,
+        prior_home: Option<(Vec<String>, i64)>,
         arm_attempt: F,
     ) -> Result<(String, String), BrowserSubmitError>
     where
@@ -493,6 +523,7 @@ impl Page {
                     files,
                     None,
                     Some(input),
+                    prior_home,
                     Some(&mut arm_attempt),
                 )
                 .await

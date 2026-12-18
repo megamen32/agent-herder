@@ -2,6 +2,207 @@ use super::*;
 use crate::adapters::chatgpt::{NormalizedMessage, Role};
 use std::collections::HashSet;
 
+#[test]
+fn autopilot_truncated_preceding_history_blocks_start() {
+    use crate::adapters::chatgpt::passive::ConversationSnapshot;
+    let initial = apply(&record(), &[user("boundary", "hi")]);
+    let snapshot = ConversationSnapshot { messages: vec![user("boundary", "hi"), user("next", "/autopilot")], omitted: Some(true), contiguous_tail_start: Some("boundary".into()) };
+    let next = apply_complete_snapshot(&initial, &snapshot, &HashSet::new()).unwrap();
+    assert_eq!(next.cursor.as_deref(), Some("next"));
+    assert_eq!(next.queue[0].blocked_reason.as_deref(), Some("Предыдущая история переписки усечена"));
+}
+
+#[test]
+fn autopilot_blocked_head_stays_queued() {
+    let initial = apply(&record(), &[user("boundary", "hi")]);
+    let blocked = apply(&initial, &[user("boundary", "hi"), user("first", "/autopilot"), user("second", "/autopilot")]);
+    assert!(blocked.queue[0].blocked_reason.is_some());
+    assert_eq!(claim_next(&blocked), None);
+    let mut unblocked = blocked.clone();
+    unblocked.queue[0].blocked_reason = None;
+    let claimed = claim_next(&unblocked).unwrap();
+    assert_eq!(claimed.active.unwrap().start.command_id, "first");
+    assert_eq!(claimed.queue.len(), 1);
+}
+
+#[test]
+fn autopilot_role_reservation_is_atomic_with_chat_cas() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = crate::workflows::WorkflowRepository::open(tmp.path().join("workflows.json")).unwrap();
+    let reserve = |chat: &str, worker: &str| {
+        let (mut record, token) = edge::load_chat(&repo, "autopilot", "p", chat, None).unwrap();
+        let start = Start { command_id: "a".into(), manual_key: manual_key("p", chat, "a"), hint: None, preceding: vec![], previous_answer: None, blocked_reason: None };
+        record.active = Some(Active { start, off_requested: false, run_id: None });
+        record.roles = Some(roles::Reservation { worker: worker.into(), summarizer: "s".into(), leader: "l".into() });
+        record.version += 1;
+        (record, token)
+    };
+    let (a, a_token) = reserve("a", "w");
+    let (b, b_token) = reserve("b", "w");
+    assert!(edge::save_chat(&repo, "autopilot", &a, a_token, None).unwrap());
+    assert!(!edge::save_chat(&repo, "autopilot", &b, b_token, None).unwrap());
+    assert!(edge::load_chat(&repo, "autopilot", "p", "b", None).unwrap().0.roles.is_none());
+    let mut released = a.clone();
+    released.roles = None;
+    released.active = None;
+    released.version += 1;
+    let (_, token) = edge::load_chat(&repo, "autopilot", "p", "a", None).unwrap();
+    assert!(edge::save_chat(&repo, "autopilot", &released, token, None).unwrap());
+    assert!(edge::save_chat(&repo, "autopilot", &b, b_token, None).unwrap());
+}
+
+#[test]
+fn autopilot_snapshot_completeness_requires_flag_and_cursor() {
+    use crate::adapters::chatgpt::passive::{ConversationSnapshot, snapshot_complete};
+    let messages = vec![user("boundary", "hi"), user("next", "/autopilot")];
+    for (omitted, tail, cursor, expected) in [
+        (Some(false), None, Some("boundary"), true),
+        (Some(true), Some("boundary"), Some("boundary"), true),
+        (Some(true), Some("next"), Some("boundary"), false),
+        (Some(true), None, Some("boundary"), false),
+        (None, Some("boundary"), Some("boundary"), false),
+        (Some(false), None, Some("missing"), false),
+        (Some(true), Some("boundary"), Some(""), false),
+    ] {
+        assert_eq!(snapshot_complete(omitted, tail, cursor, &messages), expected);
+    }
+    let snapshot = ConversationSnapshot { messages, omitted: Some(false), contiguous_tail_start: None };
+    let initial = apply(&record(), &[user("boundary", "hi")]);
+    assert!(apply_complete_snapshot(&initial, &snapshot, &HashSet::new()).is_ok());
+    let incomplete = ConversationSnapshot { omitted: Some(true), ..snapshot };
+    assert!(apply_complete_snapshot(&initial, &incomplete, &HashSet::new()).is_err());
+    assert!(apply_complete_snapshot(&record(), &incomplete, &HashSet::new()).is_ok());
+}
+
+#[test]
+fn autopilot_retry_decision_checks_lifetime_not_derived_leader() {
+    let args = serde_json::json!({"x":1});
+    let meta = serde_json::json!({"args":args,"requested_cpu_limit_ms":null,"leader":{"session_ref":"derived"},"definition_revision":1,"definition_lifetime":null});
+    assert!(retry_matches(&meta, &args, None));
+    assert!(!retry_matches(&meta, &args, Some(1)));
+    assert!(!retry_matches(&meta, &serde_json::json!({"x":2}), None));
+}
+
+#[tokio::test]
+async fn autopilot_retry_with_source_leader_and_deleted_workflow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = crate::workflows::WorkflowApplication::open(&tmp.path().join("owner.db")).unwrap();
+    let source = "export const leader = { session_ref: 'test-leader' }; export default async function main() { return 1; }";
+    let selected = app.workflows.save_source("sample", source, Some(0)).unwrap();
+    let edge = edge::WorkflowEdge { application: &app, selected: selected.clone(), profile: "p", chat: "c" };
+    let start = apply(&apply(&record(), &[user("boundary", "hi")]), &[user("boundary", "hi"), user("a", "/autopilot")]).queue.remove(0);
+    let first = edge.admit(&start).unwrap();
+    assert_eq!(edge.admit(&start).unwrap(), first);
+    app.workflows.delete("sample", selected.revision).unwrap();
+    let successor = app.workflows.save_source("sample", source, Some(0)).unwrap();
+    assert!(edge.admit(&start).is_err());
+    let next = edge::WorkflowEdge { application: &app, selected: successor, profile: "p", chat: "c" };
+    assert!(next.admit(&start).is_err());
+    let mut new_start = start.clone();
+    new_start.command_id = "new".into();
+    new_start.manual_key = manual_key("p", "c", "new");
+    next.admit(&new_start).unwrap();
+    assert!(edge.admit(&new_start).is_err());
+}
+
+#[test]
+fn autopilot_cas_token_distinguishes_deletion_and_workflow_lifetime() {
+    let live = CasToken { revision: 4, existed: true, lifetime: None };
+    let deleted = CasToken { existed: false, ..live };
+    assert_eq!(cas_decision(live, deleted), None);
+    assert_eq!(cas_decision(deleted, deleted), Some(5));
+    assert_eq!(cas_decision(live, CasToken { revision: 5, ..live }), None);
+    assert_eq!(cas_decision(live, CasToken { lifetime: Some(3), ..live }), None);
+}
+
+#[tokio::test]
+async fn autopilot_retry_after_definition_change_returns_same_job() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = crate::workflows::WorkflowApplication::open(&tmp.path().join("owner.db")).unwrap();
+    let selected = app.workflows.save_source("sample", "async function main() { return 1; }", Some(0)).unwrap();
+    let edge = edge::WorkflowEdge { application: &app, selected: selected.clone(), profile: "p", chat: "c" };
+    let start = apply(&apply(&record(), &[user("boundary", "hi")]), &[user("boundary", "hi"), user("a", "/autopilot")]).queue.remove(0);
+    let first = edge.admit(&start).unwrap();
+    app.workflows.save_source("sample", "async function main() { return 2; }", Some(selected.revision)).unwrap();
+    assert_eq!(edge.admit(&start).unwrap(), first);
+    let mut other = start.clone(); other.command_id = "other".into(); other.manual_key = manual_key("p", "c", "other");
+    assert!(edge.admit(&other).is_err());
+}
+
+#[test]
+fn autopilot_incomplete_tail_never_advances_past_a_possible_off() {
+    let first = apply(&record(), &[user("boundary", "hi")]);
+    let tail = [user("boundary", "hi"), user("b", "/autopilot")];
+    assert!(apply_complete_messages(&first, &tail, &HashSet::new(), false).is_err());
+    assert_eq!(first.cursor.as_deref(), Some("boundary"));
+    let next = apply_complete_messages(&first, &tail, &HashSet::new(), true).unwrap();
+    assert_eq!(next.cursor.as_deref(), Some("b"));
+}
+
+#[test]
+fn autopilot_repository_cas_rejects_stale_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repository = crate::workflows::WorkflowRepository::open(tmp.path().join("workflows.json")).unwrap();
+    let mut record = record();
+    record.version = 1;
+    let (_, token) = edge::load_chat(&repository, "autopilot", "p", "c", None).unwrap();
+    assert!(edge::save_chat(&repository, "autopilot", &record, token, None).unwrap());
+    assert!(!edge::save_chat(&repository, "autopilot", &record, token, None).unwrap());
+    assert_eq!(edge::load_chat(&repository, "autopilot", "p", "c", None).unwrap().0, record);
+}
+
+#[test]
+fn autopilot_recreate_deleted_chat_preserves_revision_fence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = crate::workflows::WorkflowRepository::open(tmp.path().join("workflows.json")).unwrap();
+    let first = apply(&record(), &[user("old", "hello")]);
+    let (_, initial) = edge::load_chat(&repo, "autopilot", "p", "c", None).unwrap();
+    assert!(edge::save_chat(&repo, "autopilot", &first, initial, None).unwrap());
+    let (_, stale) = edge::load_chat(&repo, "autopilot", "p", "c", None).unwrap();
+    let key = repo.list_state("autopilot").unwrap()[0].key.clone();
+    repo.delete_state("autopilot", &key, first.version).unwrap();
+    let (fresh, absent) = edge::load_chat(&repo, "autopilot", "p", "c", None).unwrap();
+    assert_eq!(fresh.version, first.version);
+    assert!(fresh.cursor.is_none());
+    let recreated = apply(&fresh, &[user("new", "hello")]);
+    assert!(!edge::save_chat(&repo, "autopilot", &recreated, stale, None).unwrap());
+    assert!(edge::save_chat(&repo, "autopilot", &recreated, absent, None).unwrap());
+    assert_eq!(edge::load_chat(&repo, "autopilot", "p", "c", None).unwrap().0, recreated);
+    assert!(!edge::save_chat(&repo, "autopilot", &first, initial, None).unwrap());
+}
+
+#[test]
+fn autopilot_deleted_workflow_state_is_not_inherited() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = crate::workflows::WorkflowRepository::open(tmp.path().join("workflows.json")).unwrap();
+    let selected = repo.save_source("sample", "async function main() { return 1; }", Some(0)).unwrap();
+    let (_, initial) = edge::load_chat(&repo, "sample", "p", "c", Some(selected.revision)).unwrap();
+    let old = apply(&record(), &[user("old", "secret")]);
+    assert!(edge::save_chat(&repo, "sample", &old, initial, Some(selected.revision)).unwrap());
+    let (_, stale) = edge::load_chat(&repo, "sample", "p", "c", Some(selected.revision)).unwrap();
+    repo.delete("sample", selected.revision).unwrap();
+    let successor = repo.save_source("sample", "async function main() { return 1; }", Some(0)).unwrap();
+    assert!(edge::load_chat(&repo, "sample", "p", "c", Some(selected.revision)).is_err());
+    let (fresh, token) = edge::load_chat(&repo, "sample", "p", "c", Some(successor.revision)).unwrap();
+    assert!(fresh.cursor.is_none());
+    assert_ne!(stale.lifetime, token.lifetime);
+    let next = apply(&fresh, &[user("new", "hello")]);
+    assert!(!edge::save_chat(&repo, "sample", &next, stale, Some(successor.revision)).unwrap());
+    assert!(edge::save_chat(&repo, "sample", &next, token, Some(successor.revision)).unwrap());
+}
+
+#[test]
+fn autopilot_admission_rejects_changed_definition() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = crate::workflows::WorkflowApplication::open(&tmp.path().join("owner.db")).unwrap();
+    let selected = app.workflows.save_source("sample", "async function main() { return 1; }", Some(0)).unwrap();
+    app.workflows.save_source("sample", "async function main() { return 2; }", Some(selected.revision)).unwrap();
+    let edge = edge::WorkflowEdge { application: &app, selected, profile: "p", chat: "c" };
+    let start = apply(&apply(&record(), &[user("boundary", "hi")]), &[user("boundary", "hi"), user("a", "/autopilot")]).queue.remove(0);
+    assert!(edge.admit(&start).is_err());
+    assert!(app.jobs.list().unwrap().is_empty());
+}
+
 fn msg(id: &str, role: Role, text: &str) -> NormalizedMessage {
     NormalizedMessage {
         id: id.into(),
@@ -45,7 +246,7 @@ fn autopilot_first_boundary_and_two_ticks() {
 #[test]
 fn autopilot_off_cancels_only_earlier_starts() {
     let first = apply(&record(), &[user("boundary", "hi")]);
-    let mut active = apply(&first, &[user("boundary", "hi"), user("a", "/autopilot")]);
+    let mut active = apply(&first, &[user("boundary", "hi"), answer("answer"), user("a", "/autopilot")]);
     active = claim_next(&active).unwrap();
     let after = apply(
         &active,
@@ -57,6 +258,9 @@ fn autopilot_off_cancels_only_earlier_starts() {
     );
     assert!(after.active.as_ref().unwrap().off_requested);
     assert_eq!(after.queue.len(), 1);
+    let active_key = after.active.as_ref().unwrap().start.manual_key.clone();
+    let (_, action) = off::deliver_off(&after, crate::adapters::chatgpt::autopilot_loop::State::new(active_key, 0));
+    assert!(matches!(action, crate::adapters::chatgpt::autopilot_loop::Action::Stop { .. }));
     let after = apply(
         &after,
         &[user("b", "/autopilot"), user("off2", "/autopilot off")],
@@ -103,7 +307,7 @@ fn autopilot_boundary_loss_and_own_delivery() {
 fn autopilot_admission_retry_keeps_key_and_arguments() {
     let r = apply(
         &apply(&record(), &[user("x", "hi")]),
-        &[user("x", "hi"), user("a", "/autopilot test")],
+        &[user("x", "hi"), answer("answer"), user("a", "/autopilot test")],
     );
     let claimed = claim_next(&r).unwrap();
     assert_eq!(claim_next(&claimed), None);

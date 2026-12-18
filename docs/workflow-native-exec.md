@@ -1,7 +1,7 @@
 # Native workflow processes
 
 `exec()` runs a local program through Herder's existing Rust process runtime.
-It does not create an AI session, call a model, contact GPTAdmin, or fall back to
+It does not create an AI session, call a model, contact BezHands, or fall back to
 an agent. Use `mcp()` for external tools and `ask()` / `agent()` for model work.
 The first version supports local execution on Linux; the workflow stays on its
 own owner node.
@@ -59,7 +59,7 @@ These are different from a program that starts and exits unsuccessfully.
 
 | Code | Meaning |
 | --- | --- |
-| `exec_not_authorized` | Missing capability, wrong owner, revoked authority or changed policy generation |
+| `exec_not_authorized` | The request is not owned by the active owner, or its authority/policy changed |
 | `exec_invalid_arguments` | Invalid `argv`, environment, stdin or requested limit |
 | `exec_invalid_cwd` | Workspace is outside the configured canonical roots |
 | `exec_isolation_unavailable` | Required process isolation cannot be established |
@@ -70,11 +70,23 @@ These are different from a program that starts and exits unsuccessfully.
 
 ## Trusted configuration and isolation
 
-The capability is disabled by default. It is enabled in the protected owner
-profile's `native_exec` configuration, together with the existing
-`ProcessRuntimeConfig`. A workflow author cannot enable it with TypeScript,
-workflow arguments or a request metadata claim. The runtime's principal grant,
-owner node, owner instance and authority generation must agree.
+On Linux, the authenticated owner can use `exec()` by default, without an
+additional BezHarness grant, a separate process installation, a model or
+BezHands. The normal owner boundary still applies: the trusted local stdio
+launcher and the HTTP listener with owner OAuth/OIDC can use this default.
+HTTP without that authentication does not gain a shell by default.
+
+The command runs under BezHarness's existing Linux service account, retaining
+its UID, GID, supplementary groups and service restrictions. The default does
+not run as root and is **not a filesystem sandbox**. Configure the systemd
+service's Linux user for different OS permissions. Commands start in the
+profile's normal working directory unless given another accessible directory.
+The inherited service environment is not passed wholesale to commands.
+
+An existing explicit `native_exec` entry retains its previous behavior,
+including an explicit opt-out or a Bubblewrap sandbox. For this optional mode,
+configure the protected owner profile and the existing shared
+`ProcessRuntimeConfig` as before:
 
 ```json
 {

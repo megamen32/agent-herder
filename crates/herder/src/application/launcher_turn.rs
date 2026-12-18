@@ -1,10 +1,12 @@
 //! Turn projection of one exact registry record. The caller owns persistence,
 //! admission gates and native reads. All times are epoch milliseconds.
 use super::launcher_identity::{NativeIdentity, cold_failure, normalize, reboot_input};
+use crate::domain::harness_caps::HarnessCaps;
 
 #[derive(Clone, Copy)]
 pub struct Snapshot<'a> {
     pub harness: &'a str,
+    pub caps: &'a HarnessCaps,
     pub session: &'a str,
     pub cwd: &'a str,
     pub turn: &'a str,
@@ -27,7 +29,7 @@ pub fn adopt(
         || turn.is_empty()
         || listed.session != fresh.session
         || ![listed, fresh].iter().all(|s| {
-            s.harness == "codex"
+            s.caps.adopt_running
                 && s.running
                 && !s.permission
                 && normalize(s.cwd) == cwd

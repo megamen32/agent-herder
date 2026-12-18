@@ -1,4 +1,5 @@
 //! SEP-2663 bridge around the ordinary NativeServer; no independent task store.
+pub mod node_list_slots;
 use crate::{
     application::scoped_stop::ScopedAuthority,
     auth::identity::{ConnectionIdentity, Grant},
@@ -19,7 +20,6 @@ use rmcp::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{borrow::Cow, sync::Arc};
-
 #[derive(Clone)]
 pub struct ScopedTaskServer {
     inner: NativeServer,
@@ -138,30 +138,29 @@ impl ScopedTaskServer {
     /// Read-only routing lookup. A multi-instance ingress must select exactly
     /// one owner before invoking reconciliation; this method performs no native I/O.
     pub fn has_task(&self, id: &str) -> Result<bool, ()> {
-        match self
-            .authority
-            .current_task_read_grants(
-                &self.identity,
-                &self.grants,
-                id,
-                self.create_policy.as_deref(),
-            )
-            .map_err(|_| ())?
-        {
-            Some(grants) => self
+        match self.authority.current_task_read_grants(
+            &self.identity,
+            &self.grants,
+            id,
+            self.create_policy.as_deref(),
+        ) {
+            // A task of another owner's session is simply not routed here; only
+            // its exact instance grant names this owner. A shared store can
+            // hold a task for every owner, so a denial is not a store error.
+            Err(super::GateError::Invalid) => Ok(false),
+            Err(_) => Err(()),
+            Ok(Some(grants)) => self
                 .authority
                 .get_delivery_task(&self.identity, &grants, id)
                 .map(|task| task.is_some())
                 .map_err(|_| ()),
-            None => match self.authority.get_create_task_with_policy(
+            Ok(None) => match self.authority.get_create_task_with_policy(
                 &self.identity,
                 &self.grants,
                 id,
                 self.create_policy.as_deref(),
             ) {
                 Ok(task) => Ok(task.is_some()),
-                // A shared store can contain a task for a different owner. Only
-                // its exact instance grant may match during fleet routing.
                 Err(super::GateError::Invalid) => Ok(false),
                 Err(_) => Err(()),
             },

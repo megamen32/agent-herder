@@ -823,7 +823,7 @@ export function incidentModelIssue(value: string): string | undefined {
   const issue = modelValueIssue(value);
   if (issue) return issue;
   if (value.trim() !== INCIDENT_EXECUTION.model) {
-    return "Локальный маршрут Herder закреплён за " + INCIDENT_EXECUTION.model + ". Измените только настройки общей политики запуска.";
+    return "Локальный маршрут BezHarness закреплён за " + INCIDENT_EXECUTION.model + ". Измените только настройки общей политики запуска.";
   }
   return undefined;
 }
@@ -888,24 +888,24 @@ export function LaunchPolicySettings({ onOpenProjects }: { onOpenProjects?: () =
 
   return <section className="global-autopilot-card launch-policy-settings" aria-label="Запуск новых сессий">
     <div className="global-autopilot-head">
-      <div><span className="eyebrow">НОВЫЕ СЕССИИ</span><h3>Запуск новых сессий</h3><p>Выберите, где Herder может создавать новые сессии и какая среда основная. Текущие сессии и автопродолжение это не затрагивает.</p></div>
+      <div><span className="eyebrow">НОВЫЕ СЕССИИ</span><h3>Запуск новых сессий</h3><p>Выберите, где BezHarness может создавать новые сессии и какая среда основная. Текущие сессии и автопродолжение это не затрагивает.</p></div>
     </div>
     {loading ? <p className="settings-loading" role="status">Загружаем настройки запуска…</p> : <>
       {needsSetup && <p className="launch-policy-notice" role="status">Настройки запуска ещё не сохранены. До сохранения автоматический запуск новых сессий запрещён.</p>}
       {draft.phase === "invalid" && <p className="autopilot-error" role="alert">Политика запуска повреждена, поэтому сохранить её из формы нельзя: {loadError}. Файл политики на сервере нужно исправить вручную.</p>}
       {draft.phase === "error" && <p className="autopilot-error" role="alert">Не удалось загрузить настройки запуска: {loadError}. Обновите страницу и повторите.</p>}
-      <details className="settings-advanced"><summary>Дополнительно: локальный маршрут инцидентов Herder</summary>
+      <details className="settings-advanced"><summary>Дополнительно: локальный маршрут инцидентов BezHarness</summary>
       <fieldset className="settings-group" disabled={saving || Boolean(loadError)}>
-        <legend>Локальный маршрут инцидентов Herder</legend>
-        <p>Модель инцидентов задаётся в политике Herder. Notice Place отображает и меняет эти настройки через необязательное подключение к Herder.</p>
-        <label className="launch-policy-field"><span>Среда локального маршрута Herder</span>
-          <select aria-label="Среда локального маршрута Herder" value={policy.incidentExecution?.runtime ?? ""} onChange={() => {
+        <legend>Локальный маршрут инцидентов BezHarness</legend>
+        <p>Модель инцидентов задаётся в политике BezHarness. Notice Place отображает и меняет эти настройки через необязательное подключение к BezHarness.</p>
+        <label className="launch-policy-field"><span>Среда локального маршрута BezHarness</span>
+          <select aria-label="Среда локального маршрута BezHarness" value={policy.incidentExecution?.runtime ?? ""} onChange={() => {
             draft.edit({ ...policy, incidentExecution: { ...INCIDENT_EXECUTION } }, "incidentExecution");
           }}><option value="" disabled>Выберите среду</option><option value="opencode">OpenCode</option></select>
         </label>
-        <label className="launch-policy-field"><span>Модель локального маршрута Herder</span>
+        <label className="launch-policy-field"><span>Модель локального маршрута BezHarness</span>
           <input type="text" maxLength={256} list={INCIDENT_MODEL_LIST_ID} value={policy.incidentExecution?.model ?? ""}
-            placeholder={INCIDENT_EXECUTION.model} aria-label="Модель локального маршрута Herder" aria-invalid={Boolean(incidentIssue)}
+            placeholder={INCIDENT_EXECUTION.model} aria-label="Модель локального маршрута BezHarness" aria-invalid={Boolean(incidentIssue)}
             onChange={(event) => {
               draft.edit({ ...policy, incidentExecution: updateIncidentModel(policy.incidentExecution ?? INCIDENT_EXECUTION, event.target.value) }, "incidentExecution");
             }} />

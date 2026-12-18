@@ -1,64 +1,31 @@
-# Agent Herder
+# BezHarness
 
-[English](README.md) | [Русский](README.ru.md) | **中文**
+[English](README.md) · [Русский](README.ru.md)
 
-Agent Herder 是一个 MCP 服务器，通过统一接口监控和管理 OpenCode、Claude Code、Codex CLI 与 ZCode 会话。
+原名 **Agent Herder**。仓库名和命令行工具名仍为 `agent-herder`。
 
-![Agent Herder 开发工作台](docs/assets/readme-hero.png)
+在一个网页控制台或 MCP 客户端中查看编程代理的进度，找出等待回复的会话。源码构建需要 Git、Rust（通过 rustup 安装）、Node.js 22.12+ 和 npm。
 
-## 快速开始
-
-在本地 checkout 中用一条命令安装依赖并构建服务器：
-
-```bash
-npm ci && npm run build
+```mermaid
+flowchart LR
+  A["编程会话"] --> B["BezHarness"] --> C["网页控制台或 MCP"]
 ```
 
-构建后的 stdio 入口是 `dist/index.js`。在 Claude Code 中注册当前 checkout：
+## 安装
 
-```bash
-claude mcp add agent-herder -- node "$PWD/dist/index.js"
+```sh
+git clone https://github.com/megamen32/agent-herder.git
+cd agent-herder
+npm ci
+npm run build
 ```
 
-在 Cursor、OpenCode 或其他 MCP 客户端中，也请在配置里使用 `dist/index.js` 的绝对路径。启用 OpenCode 适配器时，请先运行 `opencode serve`。
+## 首次使用
 
-## 功能
+按照[隔离配置指南](docs/dev-instance.md)创建独立的所有者配置、状态目录和租约目录。将示例路径替换为受保护的配置路径。
 
-- 列出会话及其状态、模型、费用和最近活动；
-- 向 agent 发送消息、恢复会话或停止运行中的 agent；
-- 处理权限请求并修改 permissions；
-- 切换模型并生成会话摘要。
-
-## 要求与配置
-
-需要 Node.js、npm，以及至少一个受支持的 CLI：`opencode`、`claude`、`codex` 或 ZCode。使用 Codex 时请设置 `OPENAI_API_KEY`。
-
-常用环境变量：
-
-| 变量 | 作用 |
-|---|---|
-| `ENABLE_OPENCODE`、`ENABLE_CLAUDE`、`ENABLE_CODEX`、`ENABLE_ZCODE` | 启用适配器，默认均为 `true` |
-| `OPENCODE_URL` | OpenCode 地址，默认 `http://127.0.0.1:4096` |
-| `CLAUDE_BIN`、`CODEX_BIN` | CLI 可执行文件路径 |
-| `CODEX_DATA_DIR` | Codex 数据目录，默认 `~/.codex` |
-| `ZCODE_CWD` | ZCode 工作区，默认当前目录 |
-| `ZCODE_SERVER_NODE`、`ZCODE_SERVER_ENTRY` | ZCode 本地 stdio app-server 的 runtime 与入口 |
-| `SUMMARIZER_API_KEY` | `summarize_session` 工具使用的密钥 |
-
-完整的环境变量表、客户端配置、架构和各 harness 的说明请参阅[英文 README](README.md)。
-
-## MCP 工具
-
-`list_agents`、`agent_info`、`create_session`、`new_or_resume`、`send_message`、`resume_agent`、`stop_agent`、`respond_permission`、`set_permissions`、`summarize_session`、`change_model` 和 `list_models`。
-
-## 开发
-
-```bash
-npm run dev      # TypeScript watch mode
-npm run build    # 编译
-npm run inspect  # MCP Inspector
+```sh
+npm start -- --trusted-owner-profile /protected/owner.json --listen 127.0.0.1:18787 --web-root dist/web-static
 ```
 
-## 许可证
-
-MIT
+打开 `http://127.0.0.1:18787/` 查看会话。新配置的列表可能为空。将 MCP 客户端连接到同一地址下的 `/mcp`，请求 `tools/list`。[HTTP 身份验证](docs/rust-http-auth.md) · [自动驾驶](docs/autopilot.md)

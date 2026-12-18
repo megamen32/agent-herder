@@ -1,6 +1,15 @@
 //! Shared building blocks for the Herder daemon.
 pub mod pr_patch;
 pub mod adapters {
+    mod legacy_autopilot;
+    pub mod omniroute_credits;
+    pub mod opencode_auth;
+    pub mod opencodex_live_quota;
+    pub mod openrouter_credits;
+    pub mod quota_envelope;
+    pub mod plan_pool;
+    pub mod quota_providers;
+    pub(crate) use legacy_autopilot::legacy_autopilot_harness;
     pub mod ahap;
     pub mod ahap_contract;
     pub mod ahap_dispatch;
@@ -8,20 +17,22 @@ pub mod adapters {
     pub mod browser;
     pub mod cdp;
     pub mod claude;
-    pub mod qoder;
     pub mod fast_agent;
     pub mod fast_agent_port;
+    pub mod profiles;
+    pub mod qoder;
     pub mod minimax_code {
         pub mod read;
     }
-    pub mod qoder_port;
+    pub mod acp_port;
     pub mod hermes_port;
+    pub mod qoder_port;
     pub mod codex {
+        pub mod ahap_projection;
         pub mod connection;
         pub mod control;
         pub mod create;
         pub mod inventory;
-        pub mod ahap_projection;
         #[cfg(target_os = "linux")]
         pub mod isolated_worker;
         pub mod read;
@@ -32,10 +43,12 @@ pub mod adapters {
         pub mod create;
         pub mod read;
         mod recovery_quota;
+        pub mod watchdog;
     }
     pub mod chatgpt;
     pub mod deepseek;
     pub mod external_registry;
+    pub mod legacy_launcher;
     pub mod zai;
     pub mod zcode {
         pub mod ahap_projection;
@@ -66,6 +79,7 @@ pub mod application {
     pub mod human_request;
     pub mod interface_quota;
     pub mod launcher_admission;
+    pub mod launcher_cold;
     pub mod launcher_context;
     pub mod launcher_facade;
     pub mod launcher_identity;
@@ -84,6 +98,8 @@ pub mod application {
     pub mod list;
     pub mod model_quotas;
     pub mod models;
+    pub mod plan_accounts;
+    pub mod plan_credentials;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod process_bindings;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -102,6 +118,7 @@ pub mod application {
     pub mod router_quota;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod scoped_stop;
+    pub mod session_children;
     pub mod settings;
     pub mod target;
     pub mod target_gate;
@@ -116,11 +133,16 @@ pub mod domain {
     pub mod adapter;
     pub mod address;
     pub mod attachment;
+    pub mod auto_continue;
     pub mod completion;
+    pub mod harness_caps;
+    pub mod lease_holder;
     pub mod recovery;
     pub mod resource;
+    pub mod stall_watchdog;
     pub mod transcript;
     pub mod turn_settings;
+    pub mod unobserved;
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -146,6 +168,7 @@ pub mod mcp {
     pub mod await_turn;
     pub mod catalog;
     pub mod lax_int;
+    pub mod limits;
     pub mod transport;
 }
 

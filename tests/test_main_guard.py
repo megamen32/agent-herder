@@ -104,15 +104,26 @@ class MainGuardTests(unittest.TestCase):
         with self.assertRaises(guard.MainGuardError):
             guard.check_deployable(self.base, self.b, feature)
 
-    def test_config_symlink_process_mismatch_is_an_error_with_hint(self):
+    def test_witness_drift_is_advisory_and_running_witness_still_guards_ancestry(self):
+        # Drift between witnesses no longer vetoes a rollout...
         guard.reconcile_live("a" * 40, "a" * 40, "a" * 40)
-        with self.assertRaises(guard.MainGuardError) as caught:
-            guard.reconcile_live("a" * 40, "b" * 40, None)
-        self.assertIn("node-config.json", str(caught.exception))
-        self.assertIn("restart the unit", str(caught.exception))
-        with self.assertRaises(guard.MainGuardError):
-            guard.reconcile_live("a" * 40, "a" * 40, "c" * 40)
+        drift = guard.reconcile_live("a" * 40, "b" * 40, None)
+        self.assertEqual(drift, {"node-config sourceSha": "a" * 40, "current symlink": "b" * 40})
+        drift = guard.reconcile_live("a" * 40, "a" * 40, "c" * 40)
+        self.assertEqual(drift["running process"], "c" * 40)
         self.assertEqual(guard.sha_of_release_path("node /x/releases/" + "d" * 40 + "/dist/index.js"), "d" * 40)
+        # ...but the ancestry of every real live witness is still enforced.
+        running = self.side_branch("hotfix-running", self.b, "running hotfix")
+        self.git("checkout", "-q", "main")
+        plain = self.commit("plain candidate")
+        self.git("push", "-q", "origin", "main")
+        with self.assertRaises(guard.MainGuardError) as caught:
+            guard.check_deployable(self.base, self.b, plain, extra_live_shas=[running])
+        self.assertIn("release_candidate_would_discard_live_commits", str(caught.exception))
+        self.git("merge", "-q", "--no-edit", running)
+        self.git("push", "-q", "origin", "main")
+        merged = self.git("rev-parse", "HEAD")
+        guard.check_deployable(self.base, self.b, merged, extra_live_shas=[running])
 
     def test_release_gate_enforces_the_same_rules(self):
         gate_spec = importlib.util.spec_from_file_location("release_gate", ROOT / "deploy/fleet/release_gate.py")

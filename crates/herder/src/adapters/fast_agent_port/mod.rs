@@ -181,6 +181,6 @@ pub fn serve() -> io::Result<()> {
     }
     let bin = if enabled { Some(PathBuf::from(env::var_os("FAST_AGENT_BIN").ok_or(io::ErrorKind::NotFound)?).canonicalize()?) } else { None };
     let mut state = State { home, bin, host: env::var("HERDER_HOST_ID").unwrap_or("local".into()), cwd: env::current_dir()?, jobs: HashMap::new() };
-    let profile = Profile::new("fast-agent", &methods(enabled)).unwrap();
+    let profile = Profile::new("fast-agent", &methods(enabled)).unwrap().with_launcher_caps(&["noSessionConvert", "inventory", "quotaFallback"]);
     stdio::serve(&profile, io::stdin().lock(), io::stdout().lock(), |c| state.invoke(c))
 }

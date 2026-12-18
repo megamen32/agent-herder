@@ -93,16 +93,13 @@ class SameRevisionTransaction(unittest.TestCase):
                  mock.patch.object(rollout, 'process_digest', return_value=binary_hash), \
                  mock.patch.object(rollout.subprocess, 'run', side_effect=run):
                 with self.assertRaisesRegex(RuntimeError, 'same_revision_cleanup_incomplete'):
-                    rollout.same_revision(args, lease)
+                    rollout.same_revision(args)
             self.assertEqual(calls.count(['restart']), 0 if before_restart else 1)
             self.assertIn(b'/new', dropin.read_bytes())
             receipt = json.loads((root / 'rollback/config-failure/cleanup-receipt.json').read_text())
             self.assertEqual(receipt['state'], 'cleanup_incomplete')
             self.assertEqual(receipt['observedHashes'], [rollout.bytes_digest(value) for value in
                              (config.read_bytes(), dropin.read_bytes(), os.readlink(current).encode())])
-
-    def test_cleanup_fails_closed_when_lease_lost(self):
-        self.check_cleanup_refuses_new_owner(True)
 
     def test_cleanup_fails_closed_when_generation_changed(self):
         self.check_cleanup_refuses_new_owner(False)
@@ -150,13 +147,13 @@ class SameRevisionTransaction(unittest.TestCase):
                  mock.patch.object(rollout, 'process_digest', return_value=binary_hash), \
                  mock.patch.object(rollout, 'mcp_ready', return_value=True), \
                  mock.patch.object(rollout.subprocess, 'run', side_effect=run):
-                result = rollout.same_revision(args, lease)
+                result = rollout.same_revision(args)
                 self.assertEqual(result['state'], 'completed')
                 self.assertIn(b'/new', dropin.read_bytes())
                 args.restore_config = True
                 args.expected_config_sha256, args.expected_dropin_sha256, args.expected_link_sha256 = result['afterHashes']
                 args.expected_invocation = generation[1]
-                restored = rollout.same_revision(args, lease)
+                restored = rollout.same_revision(args)
                 self.assertEqual(restored['state'], 'restored')
                 self.assertEqual((config.read_bytes(), dropin.read_bytes(), os.readlink(current).encode()), original)
                 args.restore_config = False
@@ -172,13 +169,13 @@ class SameRevisionTransaction(unittest.TestCase):
                     run(command, **kwargs)
                 with mock.patch.object(rollout.subprocess, 'run', side_effect=fail_once):
                     with self.assertRaisesRegex(RuntimeError, 'restart failed'):
-                        rollout.same_revision(args, lease)
+                        rollout.same_revision(args)
                 self.assertEqual(calls[0], 2)
                 self.assertEqual((config.read_bytes(), dropin.read_bytes(), os.readlink(current).encode()), original)
                 args.operation_id = 'cas'
                 args.expected_invocation = 'f' * 32
                 with self.assertRaisesRegex(ValueError, 'same_revision_cas_changed'):
-                    rollout.same_revision(args, lease)
+                    rollout.same_revision(args)
                 self.assertFalse((root / 'rollback' / 'config-cas').exists())
 
 

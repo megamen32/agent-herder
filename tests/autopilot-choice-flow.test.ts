@@ -23,7 +23,7 @@ describe("autopilot choice flow", () => {
     const core = createAutopilotCore({
       judge: {
         decide: vi.fn(async () => ({
-          kind: "choice",
+          kind: "choice", risk: "permission",
           choices: [
             { choiceId: "inspect", label: "Inspect failed unit", nextGoal: "Inspect the failed unit and report the concrete error." },
             { choiceId: "correlate", label: "Correlate failure timing", nextGoal: "Correlate the failure timing with shared dependencies." },
@@ -100,7 +100,7 @@ describe("autopilot choice flow", () => {
     const core = createAutopilotCore({
       judge: {
         decide: vi.fn(async () => ({
-          kind: "choice",
+          kind: "choice", risk: "permission",
           choices: [
             { choiceId: "inspect", label: "Проверить состояние", nextGoal: "Inspect safely." },
             { choiceId: "verify", label: "Проверить результат", nextGoal: "Verify safely." },
@@ -127,7 +127,7 @@ describe("autopilot choice flow", () => {
     const core = createAutopilotCore({
       harness: "hermes",
       judge: { decide: vi.fn(async () => ({
-        kind: "choice",
+        kind: "choice", risk: "permission",
         choices: [
           { choiceId: "inspect", label: "Проверить", nextGoal: "Проверь." },
           { choiceId: "retry", label: "Повторить", nextGoal: "Повтори." },
@@ -154,7 +154,7 @@ describe("autopilot choice flow", () => {
     const core = createAutopilotCore({
       judge: {
         decide: vi.fn(async () => ({
-          kind: "choice",
+          kind: "choice", risk: "permission",
           choices: [
             { choiceId: "inspect", label: "Inspect", nextGoal: "Inspect safely." },
             { choiceId: "verify", label: "Verify", nextGoal: "Verify safely." },
@@ -184,7 +184,7 @@ describe("autopilot choice flow", () => {
     const core = createAutopilotCore({
       harness: "opencode",
       judge: { decide: vi.fn(async () => ({
-        kind: "choice",
+        kind: "choice", risk: "permission",
         choices: [
           { choiceId: "inspect", label: "Проверить логи", nextGoal: "Проверь логи." },
           { choiceId: "retry", label: "Повторить проверку", nextGoal: "Повтори проверку." },

@@ -1,3 +1,4 @@
+use super::dispatch_decide::{self, Dispatch};
 use super::*;
 
 impl WorkflowApplication {
@@ -83,6 +84,8 @@ impl WorkflowApplication {
             if self.is_cancelling(&id) {
                 abort.store(true, Ordering::Relaxed);
             }
+            #[cfg(test)]
+            let synchronous_test_gate = self.synchronous_test_gate.clone();
             let (step, elapsed) = tokio::task::spawn_blocking(move || {
                 let started = Instant::now();
                 let step = run_step_interruptible(
@@ -93,6 +96,8 @@ impl WorkflowApplication {
                     abort,
                     Some((used, step_limit)),
                     Some(native_loader),
+                    #[cfg(test)]
+                    synchronous_test_gate,
                 );
                 (
                     step,
@@ -180,8 +185,8 @@ impl WorkflowApplication {
                     let mut changed = false;
                     for call in &pending {
                         let before = journal.len();
-                        match call.kind.as_str() {
-                            "now" => {
+                        match dispatch_decide::dispatch(&call.kind, &call.args) {
+                            Dispatch::Now => {
                                 stamp_journal(
                                     &mut journal,
                                     call,
@@ -194,7 +199,7 @@ impl WorkflowApplication {
                                 );
                                 changed = true;
                             }
-                            "log" | "phase" | "report" => {
+                            Dispatch::Event => {
                                 events.push(json!({
                                     "key": call.key,
                                     "kind": call.kind,
@@ -212,7 +217,7 @@ impl WorkflowApplication {
                                 );
                                 changed = true;
                             }
-                            "step" => {
+                            Dispatch::Step => {
                                 stamp_journal(
                                     &mut journal,
                                     call,
@@ -229,7 +234,7 @@ impl WorkflowApplication {
                                 );
                                 changed = true;
                             }
-                            "artifact" => {
+                            Dispatch::Artifact => {
                                 let outcome = self.store_artifact(&id, call);
                                 let value = match outcome {
                                     Ok(_) => JournalValue::Ok {
@@ -248,7 +253,7 @@ impl WorkflowApplication {
                                 stamp_journal(&mut journal, call, value);
                                 changed = true;
                             }
-                            "mcp" | "deliver" | "callback" | "git" | "herder" => {
+                            Dispatch::External => {
                                 if self.is_cancelling(&id) {
                                     self.cancel(&id);
                                     return;
@@ -308,16 +313,12 @@ impl WorkflowApplication {
                                 stamp_journal(&mut journal, call, value);
                                 changed = true;
                             }
-                            "http" | "browser" | "state.get" | "state.list" | "state.set"
-                            | "state.delete" => {
+                            Dispatch::Immediate => {
                                 if self.is_cancelling(&id) {
                                     self.cancel(&id);
                                     return;
                                 }
-                                let guarded = matches!(
-                                    call.kind.as_str(),
-                                    "http" | "browser" | "state.set" | "state.delete"
-                                );
+                                let guarded = dispatch_decide::guarded(&call.kind);
                                 let mut immediate_claim = None;
                                 if guarded {
                                     let (mut result, metadata) = self.snapshot(
@@ -422,25 +423,25 @@ impl WorkflowApplication {
                                 }
                                 changed = true;
                             }
-                            "sleep" => {
-                                let delay = call.args["value"].as_u64().unwrap_or(0);
-                                due_at = Some(unix_ms().saturating_add(delay));
+                            Dispatch::Timer => {
+                                due_at = Some(dispatch_decide::timer_due(
+                                    &call.kind,
+                                    &call.args,
+                                    unix_ms(),
+                                ));
                             }
-                            "wait" if call.args["kind"] == "timer" => {
-                                let delay = call.args["delayMs"].as_u64().unwrap_or(0);
-                                due_at = Some(unix_ms().saturating_add(delay));
-                            }
-                            _ => {}
+                            Dispatch::Ignore => {}
                         }
                         // Publish every external reply before running guest
                         // code again, even for an old unsequenced journal.
                         // Otherwise an unrelated CPU checkpoint can consume a
                         // failure while the external intent remains unresolved.
-                        let external_reply = matches!(
-                            call.kind.as_str(),
-                            "mcp" | "deliver" | "callback" | "git" | "herder"
-                        );
-                        if external_reply || stable_exec_order && journal.len() != before {
+                        if dispatch_decide::checkpoint(
+                            &call.kind,
+                            stable_exec_order,
+                            before,
+                            journal.len(),
+                        ) {
                             if stable_exec_order {
                                 sequence_journal(&mut journal);
                             }
@@ -474,7 +475,7 @@ impl WorkflowApplication {
                                     return;
                                 }
                                 retries += 1;
-                                if retries >= 50 {
+                                if dispatch_decide::retry_limit_reached(retries, 50) {
                                     // The pre-effect intent is durable. A later
                                     // tick may replay either this answer or an
                                     // unconfirmed receipt, never the external call.

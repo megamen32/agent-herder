@@ -2,8 +2,8 @@
 //! This module owns no ledger; the scoped authority persists intents/receipts.
 #[path = "zcode/recovery.rs"]
 mod admission_readback;
-mod browser_interrupt;
-
+mod browser_interrupt; mod model_switch;
+pub(crate) mod chatgpt_callback;
 use crate::{
     adapters::{
         ahap::{AhapClient, AhapError},
@@ -302,15 +302,15 @@ impl AhapOpenCode {
             && self.mutation_ready()
     }
 
-    /// Invoke only a method advertised by the existing TypeScript port.
-    /// No retries, inferred completeness, or native protocol implementation.
+    pub fn owner_read(&self, method: &str, params: Value) -> Result<Value, AhapError> {
+        self.client.call(method, params)
+    }
+
     pub fn raw_call(&self, method: &str, params: Value) -> Result<Value, ReadError> {
-        if !self.client.supports(method) {
-            return Err(ReadError(format!("AHAP method not advertised: {method}")));
-        }
-        self.client
-            .call(method, params)
-            .map_err(|_| ReadError(format!("AHAP {method} unavailable")))
+        self.owner_read(method, params).map_err(|err| match err {
+            AhapError::Unsupported => ReadError(format!("AHAP method not advertised: {method}")),
+            _ => ReadError(format!("AHAP {method} unavailable")),
+        })
     }
 
     pub fn list_sessions(&self, options: Value) -> Result<Value, ReadError> {
@@ -585,6 +585,9 @@ impl crate::application::scoped_stop::wait_automation::NativeTurnReader for Ahap
         if !self.matches(target) || !valid_native_id(turn_id) {
             return Ok(None);
         }
+        if self.policy.harness == "chatgpt" {
+            return chatgpt_callback::read(self, &target.native_session_id, turn_id);
+        }
         let session = self.raw_call("getSession", json!({"id":target.native_session_id}))?;
         Ok(
             exact_native_turn(&session, &target.native_session_id, &self.policy.harness)
@@ -664,7 +667,7 @@ fn valid_native_id(v: &str) -> bool {
 }
 
 /// Only the verified native synthetic projection can confirm automatic input.
-fn is_opencode_synthetic_input(row: &Value, session: &str) -> bool {
+pub(crate) fn is_opencode_synthetic_input(row: &Value, session: &str) -> bool {
     if row.get("role").and_then(Value::as_str) != Some("system")
         || row.get("nativeInputType").and_then(Value::as_str) != Some("synthetic")
         || row.get("sessionId").and_then(Value::as_str) != Some(session)
@@ -802,17 +805,15 @@ impl ReceiptReference {
 }
 fn transport_failure(e: AhapError) -> SubmitError {
     match e {
-        AhapError::BrowserSendUnconfirmed(diagnostic) => {
-            SubmitError::BrowserOutcomeUnknown(diagnostic)
-        }
+        AhapError::BrowserSendUnconfirmed(diagnostic) => SubmitError::BrowserOutcomeUnknown(diagnostic),
+        AhapError::ChatGptTabLimit(reason) => SubmitError::DefinitelyNotSent { reason },
         AhapError::CodexInvalidCreateOptions => SubmitError::DefinitelyNotSent {
             reason: "invalid target directory or Codex settings".into(),
         },
         AhapError::CodexCreateQuotaNotSubmitted => SubmitError::DefinitelyNotSent {
             reason: "Codex quota guard rejected thread/start before native submission".into(),
         },
-        AhapError::BeforeSend
-        | AhapError::Unavailable
+        AhapError::BeforeSend | AhapError::Unavailable
         | AhapError::Unsupported
         | AhapError::InvalidConfig => SubmitError::DefinitelyNotSent {
             reason: "AHAP request not sent".into(),
@@ -901,7 +902,7 @@ impl BoundedFreshRootCreate for AhapOpenCode {
         };
         let result = self
             .client
-            .call(method, json!({"options":native}))
+            .call(method, crate::adapters::ahap::tab_limit::params(&self.policy.harness, native))
             .map_err(transport_failure)?;
         let id = result
             .get("id")
@@ -930,6 +931,7 @@ impl BoundedNativeHandoff for AhapOpenCode {
     fn codex_turn_settings(&self) -> bool {
         self.policy.harness == "codex" && self.mutation_ready()
     }
+    fn model_switch(&self) -> bool { model_switch::declared(self.capabilities()) && self.mutation_ready() }
     fn current_turn_settings(
         &self,
         address: &SessionAddress,
@@ -1091,9 +1093,8 @@ impl BoundedNativeHandoff for AhapOpenCode {
                 options["serviceTier"] = json!(tier);
             }
         }
-        if let Some(turn) = &plan.expected_turn {
-            options["expectedTurnId"] = json!(turn);
-        }
+        if options.get("model").is_none() && let Some(model) = model_switch::requested_model(self.capabilities(), payload.settings) { options["model"] = json!(model); }
+        if let Some(turn) = &plan.expected_turn { options["expectedTurnId"] = json!(turn); }
         if self.automatic_delivery {
             options["origin"] = json!("automation");
         }
@@ -1143,7 +1144,7 @@ impl AhapOpenCode {
                 || result.get("admission").and_then(Value::as_str) == Some("not_submitted"))
         {
             return Err(SubmitError::DefinitelyNotSent {
-                reason: "native adapter reports no admission".into(),
+                reason: result["reason"].as_str().and_then(crate::error::safe_refusal_reason).unwrap_or("native_not_submitted").into(),
             });
         }
         let id = result
@@ -1183,7 +1184,7 @@ impl AhapOpenCode {
                 reason: "native input receipt unavailable or invalid".into(),
             });
         }
-        Ok(Admission {
+        Ok(Admission { warning: crate::domain::adapter::foreign_draft_warning(self.capabilities()["foreignDraftWarnings"] == true, &self.policy.harness, &key.0, &target.native_session_id, &result),
             receipt: NativeReceipt {
                 target,
                 native_id: id.unwrap(),
@@ -1192,9 +1193,9 @@ impl AhapOpenCode {
     }
 }
 impl NativeSessionReader for AhapOpenCode {
-    async fn snapshot(&self, target: &SessionAddress) -> Result<SessionSnapshot, ReadError> {
-        self.read_snapshot(target)
-    }
+    async fn snapshot(&self, target: &SessionAddress) -> Result<SessionSnapshot, ReadError> { self.read_snapshot(target) }
+    fn chatgpt_binding(&self, target:&SessionAddress, input:&str, confirm:Option<&str>) -> Option<Value> {
+        chatgpt_callback::binding(self,target,input,confirm) }
     async fn recover_admission(
         &self,
         target: &SessionAddress,
@@ -1418,15 +1419,8 @@ mod tests {
                 .is_err()
         );
     }
-    struct Temp(PathBuf);
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    fn setup(mode: &str) -> (Temp, AhapOpenCode) {
-        setup_with_policy(mode, "opencode", SendMode::Start, "sesABC").unwrap()
-    }
+    include!("ahap_opencode/test_support.rs");
+    include!("ahap_opencode/chatgpt_callback_test.rs");
     fn setup_with_policy(
         mode: &str,
         harness: &str,
@@ -1486,6 +1480,7 @@ for line in sys.stdin:
   v=[{'id':native_id,'role':'user','text':'hi','inputId':'key'}]
   if os.environ['MODE']=='recovery' or os.environ['MODE']=='zcode_eof' and os.path.exists(os.environ['TRACE']+'.wire'):v=[{'id':native_id,'nativeMessageId':native_id,'role':'user','sourceCommandId':'queue_agent-herder:auto:key','sessionId':session}]
   if os.environ['MODE']=='duplicate':v.append({'id':native_id,'role':'assistant','text':'ambiguous'})
+  if os.environ['MODE']=='callback' and p.get('includeIndexObservation') and p['id']==session:v=json.load(open('history'))
   if automatic:v=[{'id':native_id,'nativeMessageId':native_id,'role':'system','nativeInputType':'synthetic','inputId':'key','sessionId':session}]
  else:raise Exception(m)
  if m=='initialize' and os.environ['MODE']=='owner-options':v['capabilities']['methods'].append('createSessionWithOptions')

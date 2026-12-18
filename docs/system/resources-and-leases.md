@@ -4,13 +4,13 @@
 
 ## Что система делает сейчас
 
-Agent Herder хранит описания ресурсов и текущие claims в настроенной authority. Ресурс имеет тип и scope; claim связывает ресурс с владельцем, сроком, ревизией и execution binding. Acquire использует request key, обновление descriptor — CAS по revision. Advisory declaration worktree сообщает о работе, но не захватывает ресурс.
+BezHarness хранит описания ресурсов и текущие claims в настроенной authority. Ресурс имеет тип и scope; claim связывает ресурс с владельцем, сроком, ревизией и execution binding. Acquire использует request key, обновление descriptor — CAS по revision. Advisory declaration worktree сообщает о работе, но не захватывает ресурс.
 
 Supervised process может получить существующие claims как bindings. Worker продлевает аренды; терминальная квитанция сообщает результат процесса отдельно от доказательства освобождения ресурса. При неопределённом состоянии occupancy остаётся зарезервированным для reconciliation. Отдельная опциональная release occupancy capability по текущему контракту выключена по умолчанию; это описание исходников, не подтверждение конфигурации установленного runtime.
 
 Scope проекта проверяется по канонической project identity и журналу намерения. Он ограничивает эффект границами проекта, а не просто путём, переданным вызывающим. Сопоставление release-ресурса с deployment target явное; aliases должны вести к одной authority и одному target.
 
-S21 в Herder представлен только read-only статусом аренды на server-100. Сам телефон не является узлом Herder, API не предлагает claim/renew/release или управление устройством. Ошибка чтения означает unavailable, а не free.
+Для S21 в BezHarness доступен только просмотр статуса аренды. Сам телефон не является узлом BezHarness, API не предлагает claim/renew/release или управление устройством. Ошибка чтения означает unavailable, а не free.
 
 ## Проблема
 
@@ -44,7 +44,7 @@ Execution scope выводится из зарегистрированного �
 - **Информационные:** canonical resource ref, descriptor revision, claim ID/generation, principal, request key, execution ref, project identity, fencing token, boot ID и process start ticks.
 - **Временные:** срок claim, deadline процесса и подтверждённый момент завершения; TTL сам по себе не доказывает прекращение эффекта.
 - **Избыточные:** project aliases и advisory declarations полезны для навигации, но не создают authority.
-- **Связанный ресурс S21:** внешний источник аренды на server-100; Herder получает ограниченное наблюдение и не владеет устройством.
+- **Связанный ресурс S21:** статус аренды поступает из внешнего источника; BezHarness не управляет устройством.
 
 ## Спецификация
 

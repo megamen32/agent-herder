@@ -11,6 +11,24 @@ use serde_json::json;
 
 /// An instance-bound browser port. The receipt codec belongs to the adapter.
 pub trait BrowserInputInterrupt: Send + Sync {
+    fn watchdog_supported(&self) -> bool {
+        false
+    }
+    fn watchdog_observe(&self, _address: &SessionAddress) -> Option<serde_json::Value> {
+        None
+    }
+    /// The pending GenUI handoff of the last assistant turn, read from a tab
+    /// that already shows the chat: `{id, status, handoff}`.
+    fn handoff_observe(&self, _address: &SessionAddress) -> Option<serde_json::Value> {
+        None
+    }
+    /// Click one exact pending handoff button: `{id, key, clicked, confirmed}`.
+    fn handoff_click(&self, _address: &SessionAddress, _key: &str) -> Option<serde_json::Value> {
+        None
+    }
+    fn handoff_click_supported(&self) -> bool {
+        false
+    }
     fn input_message_id(&self, stored_native_id: &str) -> Option<String>;
     fn interrupt_input(&self, address: &SessionAddress, input_message_id: &str)
     -> InterruptAttempt;
@@ -19,6 +37,7 @@ pub trait BrowserInputInterrupt: Send + Sync {
 pub(super) enum BrowserStop {
     Recorded(InterruptDisposition),
     Reserved { intent: String, input: String },
+    Automatic { key: String, input: String },
 }
 
 /// Called inside the hold transaction under the pinned handoff gate.
@@ -32,36 +51,18 @@ pub(super) fn reserve(
     stop_key: &str,
     now: &str,
     expected_delivery_key: Option<&str>,
+    manual: bool,
 ) -> Result<BrowserStop, GateError> {
     use BrowserStop::Recorded;
     use InterruptDisposition::*;
 
-    // Dispatch claims for a session are serialized. Reconciliation can update an
-    // older intent long after a later handoff. Only receipt-only legacy deliveries
-    // need intent insertion order as a fallback. A newer possible handoff with no
-    // usable receipt (including another principal's input) blocks older receipts.
-    let latest: Option<(String, String, String, Option<String>)> = tx
-        .query_row(
-            "WITH candidates AS (
-            SELECT i.intent_id,i.request_key,i.principal,i.rowid AS intent_order,
-                   d.scope_generation,d.rowid AS dispatch_order
-            FROM intents i LEFT JOIN humanstop_dispatches d ON d.intent_id=i.intent_id
-            WHERE i.target=?1 AND i.state IN ('dispatching','admitted','confirmed','unknown')
-              AND (d.phase IN ('handing_off','finished')
-                   OR (d.intent_id IS NULL AND i.payload_hash LIKE 'sha256-dispatch-v1:%'))
-         )
-         SELECT intent_id,request_key,principal,scope_generation FROM candidates
-         WHERE dispatch_order IS NULL OR dispatch_order=(SELECT max(dispatch_order) FROM candidates)
-         ORDER BY intent_order DESC LIMIT 1",
-            [session],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()
-        .map_err(|_| GateError::Store)?;
+    let latest = latest_input(tx, session)?;
     // A workflow's automatic cleanup must not select a different input
     // even if the same session is now running another delivery.
     if let Some(expected) = expected_delivery_key
-        && latest.as_ref().is_some_and(|(_, key, _, _)| key != expected)
+        && latest
+            .as_ref()
+            .is_some_and(|(_, key, _, _)| key != expected)
     {
         return Ok(Recorded(InterruptUnknown));
     }
@@ -140,6 +141,9 @@ pub(super) fn reserve(
         .optional()
         .map_err(|_| GateError::Store)?;
     if let Some((previous_session, previous_input, state)) = previous {
+        if !manual {
+            return Ok(Recorded(InterruptUnknown));
+        }
         return Ok(Recorded(match state.as_str() {
             "acknowledged" if previous_session == session && previous_input == input => {
                 InterruptAcknowledged
@@ -150,6 +154,32 @@ pub(super) fn reserve(
             _ => InterruptUnknown,
         }));
     }
+    // Manual evidence is immutable. Automatic attempts must leave a proven
+    // no-effect input available to the human, but never replay an unknown ACK.
+    let prior: Option<(String, String)> = tx
+        .query_row(
+            "SELECT setting_key,json_extract(value_json,'$.state') FROM settings
+         WHERE scope='stall:interrupt' AND (json_extract(value_json,'$.intent')=?1 OR
+         (json_extract(value_json,'$.session')=?2 AND json_extract(value_json,'$.input')=?3))
+         ORDER BY revision ASC,rowid DESC LIMIT 1",
+            params![intent, session, input],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| GateError::Store)?;
+    if let Some((key, state)) = prior
+        && let Some(result) = prior_interrupt(&state, manual, key == stop_key)
+    {
+        return Ok(Recorded(result));
+    }
+    if !manual {
+        let record = json!({"intent":intent,"session":session,"input":input,"state":"dispatching"});
+        tx.execute("INSERT INTO settings(scope,setting_key,value_json,revision,updated_at) VALUES('stall:interrupt',?1,?2,1,?3)",params![stop_key,record.to_string(),now]).map_err(|_|GateError::Store)?;
+        return Ok(BrowserStop::Automatic {
+            key: stop_key.into(),
+            input,
+        });
+    }
     tx.execute(
         "INSERT INTO humanstop_interrupts(intent_id,session_ref,native_turn_id,state,updated_at)
          VALUES(?1,?2,?3,'dispatching',?4)",
@@ -157,6 +187,35 @@ pub(super) fn reserve(
     )
     .map_err(|_| GateError::Store)?;
     Ok(BrowserStop::Reserved { intent, input })
+}
+
+fn prior_interrupt(state: &str, manual: bool, same_key: bool) -> Option<InterruptDisposition> {
+    use InterruptDisposition::*;
+    match state {
+        "acknowledged" if manual || same_key => Some(InterruptAcknowledged),
+        "not_sent" if manual || !same_key => None,
+        "not_sent" => Some(InterruptNotSent),
+        _ => Some(InterruptUnknown),
+    }
+}
+
+#[test]
+fn watchdog_prior_interrupt_table() {
+    use InterruptDisposition::*;
+    for (state, manual, same, expected) in [
+        ("acknowledged", true, false, Some(InterruptAcknowledged)),
+        ("acknowledged", false, true, Some(InterruptAcknowledged)),
+        ("acknowledged", false, false, Some(InterruptUnknown)),
+        ("not_sent", true, false, None),
+        ("not_sent", false, true, Some(InterruptNotSent)),
+        ("not_sent", false, false, None),
+        ("unknown", true, false, Some(InterruptUnknown)),
+        ("unknown", false, true, Some(InterruptUnknown)),
+        ("dispatching", true, true, Some(InterruptUnknown)),
+        ("dispatching", false, false, Some(InterruptUnknown)),
+    ] {
+        assert_eq!(prior_interrupt(state, manual, same), expected);
+    }
 }
 
 impl BrowserStop {
@@ -167,9 +226,10 @@ impl BrowserStop {
         address: &SessionAddress,
         now: &str,
     ) -> Result<InterruptDisposition, GateError> {
-        let (intent, input) = match self {
+        let (intent, input, automatic) = match self {
             Self::Recorded(disposition) => return Ok(disposition),
-            Self::Reserved { intent, input } => (intent, input),
+            Self::Reserved { intent, input } => (intent, input, false),
+            Self::Automatic { key, input } => (key, input, true),
         };
         let (state, disposition) = match control.interrupt_input(address, &input) {
             InterruptAttempt::Interrupted => {
@@ -180,8 +240,10 @@ impl BrowserStop {
             }
             InterruptAttempt::OutcomeUnknown => ("unknown", InterruptDisposition::InterruptUnknown),
         };
-        let updated = db.execute(
-            "UPDATE humanstop_interrupts SET state=?2,updated_at=?3 WHERE intent_id=?1 AND state='dispatching'",
+        let updated = db.execute(if automatic {
+            "UPDATE settings SET value_json=json_set(value_json,'$.state',?2),revision=revision+1,updated_at=?3
+             WHERE scope='stall:interrupt' AND setting_key=?1 AND json_extract(value_json,'$.state')='dispatching'"
+        } else {"UPDATE humanstop_interrupts SET state=?2,updated_at=?3 WHERE intent_id=?1 AND state='dispatching'"},
             params![intent, state, now],
         ).map_err(|_| GateError::Store)?;
         if updated != 1 {
@@ -189,4 +251,29 @@ impl BrowserStop {
         }
         Ok(disposition)
     }
+}
+
+pub(crate) type Input = (String, String, String, Option<String>);
+pub(crate) fn latest_input(tx: &Connection, session: &str) -> Result<Option<Input>, GateError> {
+    // Dispatch claims for a session are serialized. Reconciliation can update an
+    // older intent long after a later handoff. Only receipt-only legacy deliveries
+    // need intent insertion order as a fallback. A newer possible handoff with no
+    // usable receipt (including another principal's input) blocks older receipts.
+    tx.query_row(
+        "WITH candidates AS (
+            SELECT i.intent_id,i.request_key,i.principal,i.rowid AS intent_order,
+                   d.scope_generation,d.rowid AS dispatch_order
+            FROM intents i LEFT JOIN humanstop_dispatches d ON d.intent_id=i.intent_id
+            WHERE i.target=?1 AND i.state IN ('dispatching','admitted','confirmed','unknown')
+              AND (d.phase IN ('handing_off','finished')
+                   OR (d.intent_id IS NULL AND i.payload_hash LIKE 'sha256-dispatch-v1:%'))
+         )
+         SELECT intent_id,request_key,principal,scope_generation FROM candidates
+         WHERE dispatch_order IS NULL OR dispatch_order=(SELECT max(dispatch_order) FROM candidates)
+         ORDER BY intent_order DESC LIMIT 1",
+        [session],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )
+    .optional()
+    .map_err(|_| GateError::Store)
 }

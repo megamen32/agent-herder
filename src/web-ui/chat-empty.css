@@ -1,0 +1,21 @@
+.empty-chat-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: .5rem; padding: 1rem 0 0; }
+.empty-chat-mobile-actions { display: none; }
+.chat-filter-summary .session-period-chip { margin-inline-end: .3rem; }
+@media (max-width: 900px) {
+  .mobile-sessions-active .empty-chat-mobile-actions { display: block; padding: 0 .75rem .75rem; }
+}
+/* Dedicated tools reuse the navigation rail, not the chat sidebar. */
+.section-only > .fleet-overlay {
+  position: relative; inset: auto; z-index: auto; min-width: 0; min-height: 0;
+  display: block; padding: 0; background: var(--surface); backdrop-filter: none;
+  overflow: auto;
+}
+.section-only > .fleet-overlay > .fleet-overlay-panel {
+  width: 100%; max-height: none; min-height: 100%;
+  border-radius: 0; border: 0; box-shadow: none; overflow: visible;
+}
+@media (min-width: 901px) {
+  .section-only > :is(.chat-pane, .rag-search-page, .herder-settings-page, .fleet-overlay) {
+    grid-column: 3; grid-row: 1; min-width: 0; min-height: 0;
+  }
+}

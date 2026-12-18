@@ -1,4 +1,5 @@
 //! Pure launcher decisions on an already resolved project and native catalog snapshot.
+use crate::domain::harness_caps::HarnessCaps;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -27,12 +28,20 @@ fn reference(model: &str, bare: bool) -> bool {
         && (ROUTE.is_match(model) || bare && CODEX.is_match(model))
 }
 
-pub fn candidates<'a>(fallbacks: &[&'a str], current: &[&'a str], mode: Mode) -> Vec<&'a str> {
+pub fn candidates<'a>(
+    fallbacks: &[&'a str],
+    current: &[&'a str],
+    mode: Mode,
+    continuation_prefix: Option<&str>,
+) -> Vec<&'a str> {
     if mode == Mode::Continuation {
         return current
             .first()
             .copied()
-            .filter(|m| m.starts_with("omniroute/") && fallbacks.iter().any(|f| trim(f) == *m))
+            .filter(|m| {
+                continuation_prefix.is_some_and(|prefix| m.starts_with(prefix))
+                    && fallbacks.iter().any(|f| trim(f) == *m)
+            })
             .into_iter()
             .collect();
     }
@@ -49,13 +58,6 @@ pub fn candidates<'a>(fallbacks: &[&'a str], current: &[&'a str], mode: Mode) ->
     result
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Provider {
-    Glm,
-    MiniMax,
-    Codex,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Unknown,
@@ -64,33 +66,15 @@ pub enum State {
 }
 
 pub struct Snapshot<'a> {
-    pub provider: Provider,
+    pub matches_model: bool,
     pub checked_ms: i64,
     pub valid_until: Option<i64>,
     pub state: State,
     pub resets: &'a [i64],
 }
 
-fn provider(model: &str) -> Option<Provider> {
-    let model = model.to_ascii_lowercase();
-    if model.starts_with("codex/") || model.starts_with("gpt-") {
-        return Some(Provider::Codex);
-    }
-    let route = model
-        .strip_prefix("account:")
-        .or_else(|| model.strip_prefix("omniroute/"))
-        .unwrap_or(&model);
-    match route.split_once('/')?.0 {
-        "glm" | "zai" | "z-ai" | "zai-individual-coding-plan" | "zai-coding-plan" => {
-            Some(Provider::Glm)
-        }
-        "minimax-coding-plan" => Some(Provider::MiniMax),
-        _ => None,
-    }
-}
-
-pub fn probe(model: &str, q: &Snapshot<'_>, now_ms: i64) -> (State, Option<i64>) {
-    if provider(model) != Some(q.provider)
+pub fn probe(q: &Snapshot<'_>, now_ms: i64) -> (State, Option<i64>) {
+    if !q.matches_model
         || q.state == State::Unknown
         || !(-5000..=300_000).contains(&now_ms.saturating_sub(q.checked_ms))
         || q.valid_until.is_some_and(|end| end <= now_ms)
@@ -201,21 +185,25 @@ pub fn route_allows(model: &str, allowed: &[&str], denied: &[&str]) -> bool {
 }
 
 pub struct Resolution<'a> {
-    pub harness: &'a str,
+    pub caps: &'a HarnessCaps,
     pub model: &'a str,
     pub leaves: &'a [(&'a str, &'a str)],
+    pub restricted_pattern: &'a str,
 }
 
 fn restricted_allowed(model: &str, resolution: &Resolution<'_>) -> bool {
-    static CLOSED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(^|[^a-z0-9])(gpt|codex|claude|anthropic)([^a-z]|$)").unwrap()
-    });
-    resolution.harness == "opencode"
+    let Some(closed) = (!resolution.restricted_pattern.is_empty())
+        .then(|| Regex::new(resolution.restricted_pattern).ok())
+        .flatten()
+    else {
+        return false;
+    };
+    resolution.caps.quota_operator
         && resolution.model == model
         && !resolution.leaves.is_empty()
         && resolution.leaves.iter().all(|(p, m)| {
             let (p, m) = (trim(p), trim(m));
-            !p.is_empty() && !m.is_empty() && !CLOSED.is_match(&format!("{p}/{m}").to_lowercase())
+            !p.is_empty() && !m.is_empty() && !closed.is_match(&format!("{p}/{m}").to_lowercase())
         })
 }
 
@@ -238,7 +226,7 @@ pub enum Project<'a> {
 }
 
 pub struct Selection<'a> {
-    pub harness: &'a str,
+    pub caps: &'a HarnessCaps,
     pub original: &'a str,
     pub session_model: &'a str,
     pub catalog: &'a [&'a str],
@@ -262,21 +250,30 @@ pub fn select(s: &Selection<'_>, mode: Mode, model: &str) -> Decision {
     }
     let operator = matches!(mode, Mode::Cohort | Mode::Continuation);
     let unavailable = mode == Mode::ProviderFailure;
-    if (operator || unavailable) && s.harness != "opencode" {
+    if (operator || unavailable) && !s.caps.quota_operator {
         return Hold;
     }
     let prior = model == s.original || model == s.session_model;
     if unavailable && prior
-        || mode == Mode::Continuation && (model != s.original || !model.starts_with("omniroute/"))
+        || mode == Mode::Continuation
+            && (model != s.original
+                || !s
+                    .caps
+                    .quota_continuation_prefix
+                    .as_deref()
+                    .is_some_and(|p| model.starts_with(p)))
     {
         return Hold;
     }
-    let wait = !operator && !unavailable && s.wait_enabled && model == s.original;
-    if s.harness == "codex" {
+    let wait =
+        !operator && !unavailable && s.caps.quota_wait && s.wait_enabled && model == s.original;
+    if !operator && !unavailable && s.caps.quota_retry_429 && !s.caps.quota_fallback {
         return if wait { Probe } else { Hold };
     }
-    if !matches!(s.harness, "opencode" | "zcode")
-        || !(wait || (operator || s.fallback_enabled) && s.fallbacks.contains(&model))
+    if !(s.caps.quota_wait || s.caps.quota_fallback || operator && s.caps.quota_operator)
+        || !(wait
+            || (operator || s.caps.quota_fallback && s.fallback_enabled)
+                && s.fallbacks.contains(&model))
     {
         return Hold;
     }
@@ -319,6 +316,32 @@ mod tests {
     const OLD: &str = "account:zai-individual-coding-plan/GLM-5.3-Flash$high";
 
     #[test]
+    fn operator_can_coexist_with_retry_without_fallback() {
+        let caps = HarnessCaps {
+            quota_operator: true,
+            quota_retry_429: true,
+            quota_continuation_prefix: Some("omniroute/".into()),
+            ..Default::default()
+        };
+        let s = Selection {
+            caps: &caps,
+            original: A,
+            session_model: A,
+            catalog: &[A, B],
+            fallbacks: &[A, B],
+            fallback_enabled: false,
+            wait_enabled: false,
+            project: Project::Valid {
+                model_allowed: true,
+                recovery_models: &[A, B],
+                operator: OperatorGate::OrdinaryAllowed,
+            },
+        };
+        assert_eq!(select(&s, Mode::Cohort, B), Decision::Probe);
+        assert_eq!(select(&s, Mode::Continuation, A), Decision::Probe);
+    }
+
+    #[test]
     fn policy_applies_even_to_wait_and_operator() {
         assert_eq!(
             project_models(&[A, B], None, true, &["OMNI*test/*"], &["*/a"]),
@@ -327,8 +350,20 @@ mod tests {
         assert!(project_models(&[A], Some(&[]), true, &[], &[]).is_empty());
         assert!(!route_allows(A, &["test/*"], &[]));
         use Decision::*;
+        let full = HarnessCaps {
+            quota_wait: true,
+            quota_fallback: true,
+            quota_operator: true,
+            quota_continuation_prefix: Some("omniroute/".into()),
+            ..Default::default()
+        };
+        let retry = HarnessCaps {
+            quota_wait: true,
+            quota_retry_429: true,
+            ..Default::default()
+        };
         let mut s = Selection {
-            harness: "opencode",
+            caps: &full,
             original: A,
             session_model: A,
             catalog: &[A, B],
@@ -356,23 +391,32 @@ mod tests {
             (&[("glm", "flash")][..], Probe),
         ] {
             let r = Resolution {
-                harness: "opencode",
+                caps: &full,
                 model: A,
                 leaves,
+                restricted_pattern: "(^|[^a-z0-9])(gpt|codex|claude|anthropic)([^a-z]|$)",
             };
             assert!(!restricted_allowed(B, &r));
+            let missing_policy = Resolution {
+                restricted_pattern: "",
+                ..r
+            };
+            assert!(!restricted_allowed(A, &missing_policy));
             let selection = Selection {
                 project: Project::Valid {
                     model_allowed: true,
                     recovery_models: &[A],
-                    operator: OperatorGate::Restricted(Some(r)),
+                    operator: OperatorGate::Restricted(Some(Resolution {
+                        restricted_pattern: "(^|[^a-z0-9])(gpt|codex|claude|anthropic)([^a-z]|$)",
+                        ..missing_policy
+                    })),
                 },
                 ..s
             };
             assert_eq!(select(&selection, Mode::Continuation, A), expected);
             assert_eq!(select(&selection, Mode::Cohort, B), Hold);
         }
-        s.harness = "codex";
+        s.caps = &retry;
         s.original = "gpt-6.1-sol";
         s.catalog = &["gpt-6.1-sol", B];
         assert_eq!(select(&s, Mode::Wait, s.original), Probe);
@@ -393,19 +437,20 @@ mod tests {
         let alias = "omniroute/test/a ";
         let list = &["a b", "a//b", "a/\\b", alias, A, OLD, B, "gpt-5"];
         assert_eq!(
-            candidates(list, &[OLD], Mode::Wait),
+            candidates(list, &[OLD], Mode::Wait, None),
             ["omniroute/test/a", B, "gpt-5", OLD]
         );
         assert_eq!(
-            candidates(list, &[OLD, B], Mode::Cohort),
+            candidates(list, &[OLD, B], Mode::Cohort, None),
             ["omniroute/test/a", "gpt-5"]
         );
-        assert_eq!(candidates(&[A, B], &[A], Mode::ProviderFailure), [B]);
+        assert_eq!(candidates(&[A, B], &[A], Mode::ProviderFailure, None), [B]);
         assert_eq!(
             candidates(
                 &["a", "b", "c", "d", "e", "f", "g", "h", "i"],
                 &[OLD],
-                Mode::Wait
+                Mode::Wait,
+                None
             )
             .len(),
             9
@@ -417,7 +462,7 @@ mod tests {
     fn continuation_requires_exact_prior_route() {
         for (model, expected) in [(A, vec![A]), ("omniroute/test/a", vec![]), (OLD, vec![])] {
             assert_eq!(
-                candidates(&[A, OLD], &[model], Mode::Continuation),
+                candidates(&[A, OLD], &[model], Mode::Continuation, Some("omniroute/")),
                 expected
             );
         }
@@ -458,29 +503,25 @@ mod tests {
     #[test]
     fn reset_is_only_a_hint() {
         let mut q = Snapshot {
-            provider: Provider::Glm,
+            matches_model: true,
             checked_ms: 0,
             valid_until: None,
             state: State::Exhausted,
             resets: &[1],
         };
-        assert_eq!(probe(OLD, &q, 100), (State::Exhausted, None));
+        assert_eq!(probe(&q, 100), (State::Exhausted, None));
         q.state = State::Available;
-        assert_eq!(probe("omniroute/glm/GLM-5.3", &q, 100).0, State::Available);
-        q.provider = Provider::MiniMax;
-        let mini = "minimax-coding-plan/MiniMax-M3.1-Flash";
-        for (model, now) in [
-            (OLD, 0),
-            ("omniroute/minimax-combo-m3.1", 0),
-            (mini, 301000),
-            (mini, -5001),
-        ] {
-            assert_eq!(probe(model, &q, now).0, State::Unknown);
+        assert_eq!(probe(&q, 100).0, State::Available);
+        q.matches_model = false;
+        assert_eq!(probe(&q, 0).0, State::Unknown);
+        q.matches_model = true;
+        for now in [301000, -5001] {
+            assert_eq!(probe(&q, now).0, State::Unknown);
         }
         q.valid_until = Some(100);
-        assert_eq!(probe(mini, &q, 0), (State::Available, Some(1)));
-        assert_eq!(probe(mini, &q, 100).0, State::Unknown);
+        assert_eq!(probe(&q, 0), (State::Available, Some(1)));
+        assert_eq!(probe(&q, 100).0, State::Unknown);
         q.state = State::Unknown;
-        assert_eq!(probe(mini, &q, 0), (State::Unknown, None));
+        assert_eq!(probe(&q, 0), (State::Unknown, None));
     }
 }

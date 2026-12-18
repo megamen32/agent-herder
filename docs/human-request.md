@@ -1,6 +1,6 @@
 # Human Request Boundary
 
-Agent Herder is a session orchestration layer, not a secret store or a phone-policy owner. It already knows how to work with harness sessions, but Ask Secret itself is not implemented here.
+BezHarness is a session orchestration layer, not a secret store or a phone-policy owner. It already knows how to work with harness sessions, but Ask Secret itself is not implemented here.
 
 ## Current code-backed behavior
 
@@ -12,7 +12,7 @@ Agent Herder is a session orchestration layer, not a secret store or a phone-pol
 
 ## Proposed orchestration responsibility
 
-If Agent Herder becomes the boundary for Ask Secret / Ask User, its job should be limited to orchestration:
+If BezHarness becomes the boundary for Ask Secret / Ask User, its job should be limited to orchestration:
 
 - create and correlate a `HumanRequest`
 - bind `request_id` to an authorized session
@@ -22,7 +22,7 @@ If Agent Herder becomes the boundary for Ask Secret / Ask User, its job should b
 
 ## Explicit non-responsibilities
 
-Agent Herder should not own:
+BezHarness should not own:
 
 - secret plaintext
 - secret storage or provisioning
@@ -38,4 +38,4 @@ Treat this file as the operational contract for future work:
 
 - current behavior is what the code already proves
 - proposed behavior is what future Ask Secret / Ask User integration may delegate here
-- any new implementation must keep secrets and policy outside Agent Herder unless this document is updated first
+- any new implementation must keep secrets and policy outside BezHarness unless this document is updated first
