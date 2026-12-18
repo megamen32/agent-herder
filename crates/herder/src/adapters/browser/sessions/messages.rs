@@ -33,10 +33,17 @@ impl Sessions {
                     return self.messages_for_remote(config, remote, id, limit).await;
                 }
                 self.anchor.verify_scope(config).await?;
-                match draft.state {
-                    DraftState::Pending => Ok(json!([])),
-                    _ => Err(RpcError::Unavailable),
+                if draft.state == DraftState::Pending {
+                    return Ok(json!([]));
                 }
+                // An uncertain send may have been bound by the page since; read it from there.
+                if draft.state == DraftState::Uncertain && self.bind_if_clean(config, &key).await {
+                    let bound = self.drafts.get(&key).map_err(stored_error)?;
+                    if let Some(remote) = &bound.remote_id {
+                        return self.messages_for_remote(config, remote, id, limit).await;
+                    }
+                }
+                Err(RpcError::Unavailable)
             }
         }
     }

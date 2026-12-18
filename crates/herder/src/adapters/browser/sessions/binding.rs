@@ -78,6 +78,77 @@ fn only_a_recoverable_unseen_page_skips_the_question() {
     assert!(unseen_needs_question(true, true, true));
 }
 
+
+/// A read may bind a send whose receipt never arrived only when the page proves it by itself:
+/// a clean candidate (our ticket and click, no foreign navigation) for a draft nobody has asked
+/// the owner about yet. Anything else stays as it was; reading never creates a question.
+fn bind_without_question(state: DraftState, clean: bool, question_pending: bool) -> bool {
+    plan(state, None, Some("candidate"), clean && !question_pending) == Plan::Bind
+}
+
+#[test]
+fn only_a_clean_unasked_candidate_binds_on_read() {
+    use DraftState::*;
+    for (state, clean, pending, expected) in [
+        (Uncertain, true, false, true),
+        (Uncertain, true, true, false),
+        (Uncertain, false, false, false),
+        (Admitted, true, false, false),
+        (Pending, true, false, false),
+    ] {
+        assert_eq!(bind_without_question(state, clean, pending), expected, "{state:?} {clean} {pending}");
+    }
+}
+
+impl Sessions {
+    /// One read of the page the attempt was sent from.
+    async fn observe_candidate(
+        &mut self,
+        config: &Config,
+        target: &str,
+        ticket: &str,
+        text: &str,
+    ) -> Result<(Option<(String, String, bool)>, bool), RpcError> {
+        let mut attached = None;
+        let page = if self.anchor.target() == target {
+            &mut self.anchor
+        } else if let Some((_, page)) = self
+            .writer
+            .as_mut()
+            .filter(|(_, page)| page.target() == target)
+        {
+            page
+        } else {
+            attached.insert(Page::attach(config, target).await?)
+        };
+        let Page::ChatGpt(reader) = page else {
+            return Err(RpcError::Identity);
+        };
+        let result = reader.binding_candidate(ticket, text).await;
+        if let Some(page) = attached {
+            page.release().await;
+        }
+        result.map_err(|_| RpcError::Unavailable)
+    }
+
+    /// Reading an unbound draft whose send was left uncertain: bind it when the page shows its
+    /// own clean candidate. Fail open: any doubt leaves the draft exactly as it was.
+    pub(in crate::adapters::browser) async fn bind_if_clean(&mut self, config: &Config, key: &str) -> bool {
+        let Ok(draft) = self.drafts.approval_draft(key) else { return false };
+        let Some(a) = draft.chatgpt_attempt.as_ref() else { return false };
+        let Some(ticket) = a.ticket.as_deref() else { return false };
+        let pending = self.drafts.approval_pending(key).unwrap_or(true);
+        let Ok((Some((route, message, clean)), _)) =
+            self.observe_candidate(config, &a.target, ticket, &a.text).await
+        else {
+            return false;
+        };
+        bind_without_question(draft.state, clean, pending)
+            && valid_route(&route)
+            && self.drafts.bind_checked(key, &route, &message, &a.target, None).is_ok()
+    }
+}
+
 impl Sessions {
     pub(in crate::adapters::browser) async fn binding(
         &mut self,
@@ -103,29 +174,7 @@ impl Sessions {
                 false,
             ),
             Plan::Observe => {
-                let observed = async {
-                    let mut attached = None;
-                    let page = if self.anchor.target() == a.target {
-                        &mut self.anchor
-                    } else if let Some((_, page)) = self
-                        .writer
-                        .as_mut()
-                        .filter(|(_, page)| page.target() == a.target)
-                    {
-                        page
-                    } else {
-                        attached.insert(Page::attach(config, &a.target).await?)
-                    };
-                    let Page::ChatGpt(reader) = page else {
-                        return Err(RpcError::Identity);
-                    };
-                    let result = reader.binding_candidate(ticket, &a.text).await;
-                    if let Some(page) = attached {
-                        page.release().await;
-                    }
-                    result.map_err(|_| RpcError::Unavailable)
-                }
-                .await;
+                let observed = self.observe_candidate(config, &a.target, ticket, &a.text).await;
                 let recoverable = observed.as_ref().map_or(true, |(_, intact)| *intact);
                 let pending = self.drafts.approval_pending(&key).map_err(stored_error)?;
                 match observed {
