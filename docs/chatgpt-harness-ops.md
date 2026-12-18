@@ -108,6 +108,8 @@ After rollout, verify that every running runner matches the built binary:
 The check must report `current` for every instance; `OLD` indicates a mismatch.
 See [dev-release](dev-release.md) for the full rollout procedure.
 
+Проверка: все четыре экземпляра (maha, pro100, maha-srv, pro100-srv) должны показать current.
+
 ## Operator checklist
 
 | Symptom | Safe next step |
