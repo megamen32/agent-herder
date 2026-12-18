@@ -5,11 +5,4 @@ pub(crate) fn unix_ms() -> u64 {
         .as_millis() as u64
 }
 
-pub(crate) fn digest(value: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-
-    Sha256::digest(value)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
+pub(crate) use workflows_core::digest::digest;
