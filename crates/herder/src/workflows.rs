@@ -7747,2020 +7747,26 @@ impl ApplicationPort for WorkflowApplication {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::auth::identity::{PrincipalId, VerifiedPrincipal};
+
     use std::sync::atomic::{AtomicUsize, Ordering};
+    mod support;
+    mod resume_journal;
+    mod artifacts_and_definitions;
+    mod admission_and_cron;
+    mod cron_state_receipts;
+    use support::*;
 
     include!("workflows/tests/baseline.rs");
 
     include!("workflows/tests/receipts.rs");
 
-    #[test]
-    fn review3_immediate_intent_kind_keeps_state_receipts_replayable() {
-        for (kind, expected) in [("state.set", false), ("state.delete", false), ("http", true), ("browser", true)] {
-            let mut job = review3_record();
-            job.result = Some(json!({"journal":{},"pending":[],
-                "dispatch":{"original":{"immediate_intent":true,"immediate_kind":kind}}}));
-            assert_eq!(immediate_requires_reconciliation(&job), expected, "{kind}");
-        }
-        // Older external intents remain closed even if pending was already lost.
-        let mut legacy = review3_record();
-        legacy.result = Some(json!({"journal":{},"pending":[],"dispatch":{"old":{"immediate_intent":true}}}));
-        assert!(immediate_requires_reconciliation(&legacy));
-    }
-
-
-    fn add(journal: &mut Journal, key: &str, value: Value) {
-        journal.insert(
-            key.into(),
-            JournalValue::Ok {
-                ok: true,
-                value,
-                rev: 0,
-                issued_rev: 0,
-            },
-        );
-    }
-
-    fn revised_ok(value: Value, rev: u64, issued_rev: u64) -> JournalValue {
-        JournalValue::Ok {
-            ok: true,
-            value,
-            rev,
-            issued_rev,
-        }
-    }
-
-    fn revised_err(error: &str, rev: u64, issued_rev: u64) -> JournalValue {
-        JournalValue::Err {
-            ok: false,
-            error: error.into(),
-            rev,
-            issued_rev,
-        }
-    }
-
-    fn native_resume_receipt(error: Option<&str>, rev: u64, issued_rev: u64) -> JournalValue {
-        JournalValue::Exec {
-            native_exec: serde_json::from_value(json!({
-                "optionsHash":"synthetic-options-hash",
-                "error":error.map(|code| json!({"code":code,"message":"synthetic failure"}))
-            })).unwrap(),
-            rev,
-            issued_rev,
-        }
-    }
-
-    #[test]
-    fn native_main_integration_resume_retains_every_native_receipt() {
-        let mut journal = Journal::from([
-            ("0:mcp".into(), revised_err("failed", 1, 0)),
-            ("1:exec".into(), native_resume_receipt(None, 2, 1)),
-            ("2:exec".into(), native_resume_receipt(Some("exec_spawn_failed"), 3, 2)),
-        ]);
-        sequence_journal(&mut journal);
-        let resumed = native_resume_journal(&journal, true, false, &[]).unwrap();
-        assert_eq!(resumed.keys().cloned().collect::<Vec<_>>(), ["0:mcp", "1:exec", "2:exec"]);
-        assert_eq!(resumed["1:exec"], journal["1:exec"]);
-        assert_eq!(resumed["2:exec"], journal["2:exec"]);
-    }
-
-    #[test]
-    fn native_main_integration_resume_fences_changed_source_and_uncertainty() {
-        for (used_native, changed, rerun, expected) in [
-            (true, false, vec![], Ok(())),
-            (true, true, vec![], Err("exec_idempotency_conflict")),
-            (true, false, vec!["build".to_owned()], Err("exec_idempotency_conflict")),
-            (false, true, vec!["build".to_owned()], Ok(())),
-        ] {
-            assert_eq!(native_resume_journal(&Journal::new(), used_native, changed, &rerun).map(|_| ()), expected);
-        }
-        let mut journal = Journal::from([("0:exec".into(), native_resume_receipt(Some("exec_reconcile_required"), 1, 0))]);
-        sequence_journal(&mut journal);
-        assert_eq!(native_resume_journal(&journal, true, false, &[]), Err("exec_reconcile_required"));
-    }
-
-    #[test]
-    fn native_main_integration_revisioned_errors_survive_sequence_wrapper() {
-        let mut journal = Journal::from([
-            ("0:mcp".into(), revised_ok(json!("paid"), 1, 0)),
-            ("1:mcp".into(), revised_err("failed", 2, 1)),
-            ("2:mcp".into(), revised_ok(json!("after failure"), 3, 2)),
-        ]);
-        sequence_journal(&mut journal);
-        assert_eq!(resume_journal(&journal, false, &[]).keys().cloned().collect::<Vec<_>>(), ["0:mcp"]);
-    }
-
-    #[test]
-    fn native_main_integration_named_step_exposes_exec_with_a_stable_scoped_key() {
-        let source = r#"async function main() {
-            return await step("build", async s => s.exec({argv:["synthetic-tool", "literal ; argument"]}));
-        }"#;
-        let StepResult::Suspended(pending) = run_step(source, &Journal::new(), &Value::Null) else {
-            panic!("a scoped native command must suspend without invoking another facade");
-        };
-        assert_eq!(pending, [PendingCall {
-            key: "step:build#1@-/0:exec".into(), kind: "exec".into(),
-            args: json!({"argv":["synthetic-tool", "literal ; argument"]}), issued_rev: 0,
-        }]);
-    }
-
-    #[test]
-    fn native_main_integration_completed_named_steps_keep_mixed_completion_order() {
-        let source = r#"async function main() {
-            return await Promise.all([
-                (async () => { await step("slow", async s => s.log("slow")); return await exec({argv:["slow"]}); })(),
-                (async () => { await step("fast", async s => s.log("fast")); return await exec({argv:["fast"]}); })()
-            ]);
-        }"#;
-        let mut journal = Journal::from([("step:fast#1@-".into(), revised_ok(Value::Null, 1, 0))]);
-        sequence_journal(&mut journal);
-        journal.insert("step:slow#1@-".into(), revised_ok(Value::Null, 2, 0));
-        sequence_journal(&mut journal);
-        let StepResult::Suspended(pending) = run_step(source, &journal, &Value::Null) else {
-            panic!("native continuations must retain their recorded order");
-        };
-        assert_eq!(pending.iter().map(|call| (call.key.as_str(), call.args["argv"][0].as_str())).collect::<Vec<_>>(),
-                   [("0:exec", Some("fast")), ("1:exec", Some("slow"))]);
-    }
-
-    #[test]
-    fn native_main_integration_preserves_legacy_named_step_microtask_order() {
-        let source = r#"async function main() {
-            return await Promise.all([
-                (async () => { await step("saved", async s => s.log("never")); return mcp("from-step", "read", {}); })(),
-                (async () => { await Promise.resolve(); return mcp("microtask", "read", {}); })()
-            ]);
-        }"#;
-        let journal = Journal::from([("step:saved#1@-".into(), revised_ok(Value::Null, 1, 0))]);
-        let StepResult::Suspended(pending) = run_step(source, &journal, &Value::Null) else {
-            panic!("legacy continuations remain suspended at their original MCP keys");
-        };
-        assert_eq!(pending.iter().map(|call| (call.key.as_str(), call.args["target"].as_str())).collect::<Vec<_>>(),
-                   [("0:mcp", Some("from-step")), ("1:mcp", Some("microtask"))]);
-    }
-
-    #[test]
-    fn resume_journal_keeps_paid_promise_all_siblings() {
-        let journal = Journal::from([
-            ("0:agent.ask".into(), revised_ok(json!("a"), 1, 0)),
-            ("1:agent.ask".into(), revised_err("failed", 2, 0)),
-            ("2:agent.ask".into(), revised_ok(json!("c"), 3, 0)),
-        ]);
-        let resumed = resume_journal(&journal, false, &[]);
-        assert_eq!(
-            resumed.keys().cloned().collect::<Vec<_>>(),
-            ["0:agent.ask", "2:agent.ask"]
-        );
-    }
-
-    #[test]
-    fn resume_journal_drops_calls_issued_after_failure_and_retry_fallback() {
-        let journal = Journal::from([
-            ("0:agent.ask".into(), revised_ok(json!("a"), 1, 0)),
-            ("1:mcp".into(), revised_err("failed", 2, 1)),
-            ("2:mcp".into(), revised_ok(json!("branched"), 3, 2)),
-            ("3:agent.ask:0:2".into(), revised_ok(json!("retry"), 4, 2)),
-        ]);
-        assert_eq!(
-            resume_journal(&journal, false, &[])
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>(),
-            ["0:agent.ask"]
-        );
-    }
-
-    #[test]
-    fn resume_journal_handles_failed_steps_source_changes_reruns_and_loops() {
-        let journal = Journal::from([
-            ("0:mcp".into(), revised_ok(json!("top"), 1, 0)),
-            (
-                "step:build#1@hash/0:mcp".into(),
-                revised_ok(json!("inner"), 2, 1),
-            ),
-            ("step:build#1@hash".into(), revised_ok(json!("built"), 3, 2)),
-            ("step:review#1@a/0:mcp".into(), revised_ok(json!(1), 4, 3)),
-            ("step:review#1@a".into(), revised_ok(json!(1), 5, 4)),
-            ("step:review#2@b/0:mcp".into(), revised_err("failed", 6, 5)),
-            (
-                "step:review#2@b/1:mcp".into(),
-                revised_ok(json!("late"), 7, 6),
-            ),
-        ]);
-        let normal = resume_journal(&journal, false, &[]);
-        assert!(normal.contains_key("step:review#1@a"));
-        assert!(!normal.contains_key("step:review#2@b/0:mcp"));
-        assert!(!normal.contains_key("step:review#2@b/1:mcp"));
-        let latest = resume_journal(&journal, true, &[]);
-        assert!(!latest.contains_key("0:mcp"));
-        assert!(latest.contains_key("step:build#1@hash/0:mcp"));
-        let rerun = resume_journal(&journal, false, &["review".into()]);
-        assert!(rerun.keys().all(|key| !key.starts_with("step:review#")));
-        assert!(rerun.contains_key("step:build#1@hash"));
-    }
-
-    #[test]
-    fn legacy_resume_drops_first_error_and_higher_positions() {
-        let journal = Journal::from([
-            ("0:mcp".into(), revised_ok(json!(0), 0, 0)),
-            ("2:mcp".into(), revised_err("old", 0, 0)),
-            ("3:mcp".into(), revised_ok(json!(3), 0, 0)),
-            ("9:mcp".into(), revised_ok(json!(9), 0, 0)),
-            ("10:mcp".into(), revised_err("later", 0, 0)),
-        ]);
-        assert_eq!(
-            resume_journal(&journal, false, &[])
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>(),
-            ["0:mcp"]
-        );
-    }
-
-    #[test]
-    fn rerun_completed_step_dispatches_it_and_completed_downstream_steps_again() {
-        let source = r#"async function main() {
-            const a = await step("a", async s => s.ask("a"));
-            const b = await step("b", { deps: { a } }, async s => s.ask("b"));
-            return step("c", { deps: { b } }, async s => s.ask("c"));
-        }"#;
-        let mut journal = Journal::new();
-        for answer in [
-            json!("A"),
-            json!("A"),
-            json!("B"),
-            json!("B"),
-            json!("C"),
-            json!("C"),
-        ] {
-            let StepResult::Suspended(calls) = run_step(source, &journal, &Value::Null) else {
-                panic!("step must dispatch before completion")
-            };
-            add(&mut journal, &calls[0].key, answer);
-        }
-        assert!(matches!(
-            run_step(source, &journal, &Value::Null),
-            StepResult::Completed(_)
-        ));
-
-        let mut resumed = resume_journal(&journal, false, &["b".into()]);
-        let StepResult::Suspended(b) = run_step(source, &resumed, &Value::Null) else {
-            panic!("b must dispatch again")
-        };
-        assert!(b[0].key.starts_with("step:b#1@"));
-        add(&mut resumed, &b[0].key, json!("B2"));
-        let StepResult::Suspended(b_done) = run_step(source, &resumed, &Value::Null) else {
-            panic!("b completion must be journaled again")
-        };
-        add(&mut resumed, &b_done[0].key, json!("B2"));
-        let StepResult::Suspended(c) = run_step(source, &resumed, &Value::Null) else {
-            panic!("c must dispatch again")
-        };
-        assert!(c[0].key.starts_with("step:c#1@"));
-    }
-
-    #[test]
-    fn resumed_step_engine_reuses_a_and_b_then_dispatches_c_or_changed_b() {
-        let source = r#"async function main(args) {
-            const a = await step("a", async s => s.ask("a"));
-            const b = await step("b", { deps: { a, version: args.version } }, async s => s.ask("b"));
-            return step("c", { deps: { b } }, async s => s.ask("c"));
-        }"#;
-        let mut journal = Journal::new();
-        for answer in [json!("A"), json!("A"), json!("B"), json!("B")] {
-            let StepResult::Suspended(calls) = run_step(source, &journal, &json!({"version":1}))
-            else {
-                panic!()
-            };
-            add(&mut journal, &calls[0].key, answer);
-        }
-        let StepResult::Suspended(c) = run_step(source, &journal, &json!({"version":1})) else {
-            panic!()
-        };
-        assert!(c[0].key.starts_with("step:c#1@"));
-        let resumed = resume_journal(&journal, false, &[]);
-        let StepResult::Suspended(c_again) = run_step(source, &resumed, &json!({"version":1}))
-        else {
-            panic!()
-        };
-        assert_eq!(c_again[0].key, c[0].key);
-        let StepResult::Suspended(changed_b) = run_step(source, &resumed, &json!({"version":2}))
-        else {
-            panic!()
-        };
-        assert!(changed_b[0].key.starts_with("step:b#1@"));
-    }
-
-    #[tokio::test]
-    async fn workflow_resume_action_keeps_completed_steps_and_reissues_failed_c() {
-        let source = r#"async function main() {
-            const a = await step("a", async s => s.ask("a"));
-            const b = await step("b", { deps: { a } }, async s => s.ask("b"));
-            return step("c", { deps: { b } }, async s => s.ask("c"));
-        }"#;
-        let mut journal = Journal::new();
-        for answer in [json!("A"), json!("A"), json!("B"), json!("B")] {
-            let StepResult::Suspended(calls) = run_step(source, &journal, &Value::Null) else {
-                panic!()
-            };
-            add(&mut journal, &calls[0].key, answer);
-        }
-        let StepResult::Suspended(c) = run_step(source, &journal, &Value::Null) else {
-            panic!()
-        };
-        journal.insert(c[0].key.clone(), revised_err("c failed", 5, 4));
-
-        let directory = tempfile::tempdir().unwrap();
-        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let job = application
-            .jobs
-            .start("workflow", "resume-action", None)
-            .unwrap();
-        application.jobs.update(&job.id, |job| {
-            job.state = JobState::Failed;
-            job.result = Some(json!({"source":"user-result","journal":{"bogus":revised_ok(json!(1), 99, 0)}}));
-            job.metadata = Some(json!({"workflow_name":"resume-action","args":null,"source":source,"journal":journal,"dispatch":{},"events":[]}));
-        }).unwrap();
-        application
-            .call(
-                &principal(),
-                catalog::Request::Workflow(catalog::Workflow::Resume {
-                    instance_ref: None,
-                    run_id: job.id.clone(),
-                    source: Some(catalog::WorkflowResumeSource::Same),
-                    rerun: vec![],
-                    reconciliation: None,
-                }),
-            )
-            .await
-            .unwrap();
-        for _ in 0..100 {
-            let resumed = application.jobs.get(&job.id).unwrap().unwrap();
-            if resumed.state == JobState::Waiting {
-                let pending = resumed.result.unwrap()["pending"]
-                    .as_array()
-                    .unwrap()
-                    .clone();
-                assert_eq!(pending.len(), 1);
-                assert_eq!(pending[0]["key"], c[0].key);
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!(
-            "resumed workflow did not suspend at c: {:?}",
-            application.jobs.get(&job.id).unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn workflow_resume_blocks_unknown_deepseek_reconciliation() {
-        let directory = tempfile::tempdir().unwrap();
-        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let job = application
-            .jobs
-            .start("workflow", "deepseek-reconcile", None)
-            .unwrap();
-        let key = "0:agent.ask";
-        application
-            .jobs
-            .update(&job.id, |job| {
-                job.state = JobState::Failed;
-                job.metadata = Some(json!({
-                    "source":"async function main() {}",
-                    "journal":{(key):revised_err("UNKNOWN", 1, 0)},
-                    "dispatch":{(key):{"stage":"reconcile"}},
-                }));
-            })
-            .unwrap();
-        assert_eq!(
-            application
-                .resume_run(&job.id, catalog::WorkflowResumeSource::Same, &[])
-                .await,
-            Err("workflow_resume_requires_reconciliation")
-        );
-    }
-
-    #[tokio::test]
-    async fn named_step_completes_through_the_application() {
-        let directory = tempfile::tempdir().unwrap();
-        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let job = application
-            .start_run(
-                "named-step".into(),
-                "async function main() { return step('arch', async () => 42); }".into(),
-                Value::Null,
-            )
-            .unwrap();
-        let done = terminal(&application, &job.id).await;
-        assert_eq!(done.state, JobState::Completed, "{done:?}");
-        assert_eq!(done.result, Some(json!(42)));
-    }
-
-    #[test]
-    fn named_step_replays_without_running_its_body() {
-        let source = r#"async function main() {
-            return step("arch", async s => s.mcp("target", "inspect", {}));
-        }"#;
-        let StepResult::Suspended(calls) = run_step(source, &Journal::new(), &Value::Null) else {
-            panic!("step must suspend on its scoped call");
-        };
-        assert_eq!(calls[0].key, "step:arch#1@-/0:mcp");
-        let mut journal = Journal::new();
-        add(&mut journal, &calls[0].key, json!({"answer": 7}));
-        let StepResult::Suspended(completed) = run_step(source, &journal, &Value::Null) else {
-            panic!("step completion must be journaled");
-        };
-        assert_eq!(completed[0].key, "step:arch#1@-");
-        add(&mut journal, &completed[0].key, json!({"answer": 7}));
-        assert_eq!(
-            run_step(source, &journal, &Value::Null),
-            StepResult::Completed(json!({"answer": 7}))
-        );
-    }
-
-    #[test]
-    fn step_occurrences_and_changed_dependencies_have_distinct_keys() {
-        let source = r#"async function main(args) {
-            const first = await step("review", { deps: { round: args.round } }, async s => s.now());
-            return step("review", { deps: { round: args.round + 1 } }, async s => s.now());
-        }"#;
-        let StepResult::Suspended(first) = run_step(source, &Journal::new(), &json!({"round": 1}))
-        else {
-            panic!()
-        };
-        assert!(first[0].key.starts_with("step:review#1@"));
-        let first_key = first[0].key.clone();
-        let mut journal = Journal::new();
-        add(&mut journal, &first_key, json!(1));
-        let StepResult::Suspended(done) = run_step(source, &journal, &json!({"round": 1})) else {
-            panic!()
-        };
-        let step_key = done[0].key.clone();
-        add(&mut journal, &step_key, json!(1));
-        let StepResult::Suspended(second) = run_step(source, &journal, &json!({"round": 1})) else {
-            panic!()
-        };
-        assert!(second[0].key.starts_with("step:review#2@"));
-        assert_ne!(first_key.split('/').next(), second[0].key.split('/').next());
-        let StepResult::Suspended(changed) =
-            run_step(source, &Journal::new(), &json!({"round": 2}))
-        else {
-            panic!()
-        };
-        assert_ne!(first_key, changed[0].key);
-    }
-
-    #[test]
-    fn nested_step_keys_are_scoped_by_their_parent() {
-        let source = r#"async function main() {
-            await step("left", async s => s.step("check", async n => n.now()));
-            return step("right", async s => s.step("check", async n => n.now()));
-        }"#;
-        let StepResult::Suspended(left) = run_step(source, &Journal::new(), &Value::Null) else {
-            panic!()
-        };
-        assert!(left[0].key.starts_with("step:left#1@-/step:check#1@-"));
-        let mut journal = Journal::new();
-        add(&mut journal, &left[0].key, json!(1));
-        let StepResult::Suspended(left_inner_done) = run_step(source, &journal, &Value::Null)
-        else {
-            panic!()
-        };
-        add(&mut journal, &left_inner_done[0].key, json!(1));
-        let StepResult::Suspended(left_done) = run_step(source, &journal, &Value::Null) else {
-            panic!()
-        };
-        add(&mut journal, &left_done[0].key, json!(1));
-        let StepResult::Suspended(right) = run_step(source, &journal, &Value::Null) else {
-            panic!()
-        };
-        assert!(right[0].key.starts_with("step:right#1@-/step:check#1@-"));
-    }
-
-    #[test]
-    fn save_rejects_bare_facade_calls_inside_step_body() {
-        for (call, expected) in [("ask(\"wrong\")", "use s.ask()"), ("exec({argv:[\"true\"]})", "use s.exec()") ] {
-            let error = validate_source(&format!(
-                "export default async function main() {{ return step(\"bad\", async s => {call}); }}"
-            )).unwrap_err().to_string();
-            assert!(error.contains(expected), "{error}");
-        }
-        validate_source(r#"export default async function main() {
-            return step("build", async s => s.exec({argv:["true"]}));
-        }"#).unwrap();
-    }
-
-    #[test]
-    fn save_allows_a_local_function_named_step() {
-        validate_source(
-            r#"export default async function main() {
-                const step = (_name: string, fn: () => unknown) => fn();
-                return step("local", async () => log("allowed outside facade step"));
-            }"#,
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn artifact_helper_suspends_through_run_step() {
-        let StepResult::Suspended(calls) = run_step(
-            r##"async function main() { await artifact("report", "# Ready", {title:"Report", kind:"markdown", primary:true}); }"##,
-            &Journal::new(),
-            &Value::Null,
-        ) else {
-            panic!("artifact must be a durable call");
-        };
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].kind, "artifact");
-        assert_eq!(calls[0].args["id"], "report");
-    }
-
-    #[tokio::test]
-    async fn workflow_artifacts_are_listed_read_and_spilled_when_large() {
-        let directory = tempfile::tempdir().unwrap();
-        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let job = application
-            .jobs
-            .start("workflow", "artifact-test", None)
-            .unwrap();
-        application
-            .jobs
-            .update(&job.id, |job| {
-                job.state = JobState::Running;
-                job.result = Some(json!({}));
-            })
-            .unwrap();
-        let small = PendingCall {
-            key: "0:artifact".into(),
-            kind: "artifact".into(),
-            args: json!({"id":"summary","content":"# Ready","options":{"title":"Summary","kind":"markdown","primary":true}}),
-            issued_rev: 0,
-        };
-        application.store_artifact(&job.id, &small).unwrap();
-        let large_content = "x".repeat(WorkflowApplication::INLINE_ARTIFACT_BYTES + 1);
-        let large = PendingCall {
-            key: "1:artifact".into(),
-            kind: "artifact".into(),
-            args: json!({"id":"details","content":large_content,"options":{"title":"Details","description":"full","kind":"markdown"}}),
-            issued_rev: 0,
-        };
-        let descriptor = application.store_artifact(&job.id, &large).unwrap();
-        assert!(
-            descriptor["path"]
-                .as_str()
-                .is_some_and(|path| Path::new(path).is_file())
-        );
-
-        let status = application
-            .call(
-                &principal(),
-                catalog::Request::Workflow(catalog::Workflow::Status {
-                    instance_ref: None,
-                    run_id: job.id.clone(),
-                }),
-            )
-            .await
-            .unwrap()
-            .structured_content
-            .unwrap();
-        assert_eq!(status["run"]["artifacts"].as_array().unwrap().len(), 2);
-        let old_path = descriptor["path"].as_str().unwrap().to_owned();
-        let replacement = PendingCall {
-            args: json!({"id":"details","content":"y".repeat(WorkflowApplication::INLINE_ARTIFACT_BYTES + 2),"options":{"title":"New details","kind":"markdown"}}),
-            ..large.clone()
-        };
-        let replacement = application.store_artifact(&job.id, &replacement).unwrap();
-        assert_ne!(replacement["path"], descriptor["path"]);
-        assert!(!Path::new(&old_path).exists());
-        let fetched = application
-            .call(
-                &principal(),
-                catalog::Request::Workflow(catalog::Workflow::Artifact {
-                    instance_ref: None,
-                    run_id: job.id,
-                    id: "details".into(),
-                }),
-            )
-            .await
-            .unwrap()
-            .structured_content
-            .unwrap();
-        assert_eq!(
-            fetched["artifact"]["content"].as_str().unwrap().len(),
-            WorkflowApplication::INLINE_ARTIFACT_BYTES + 2
-        );
-    }
-
-    #[test]
-    fn cancelled_workflow_rejects_and_removes_a_spilled_artifact() {
-        let directory = tempfile::tempdir().unwrap();
-        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let job = application
-            .jobs
-            .start("workflow", "cancelled-artifact", None)
-            .unwrap();
-        application
-            .jobs
-            .update(&job.id, |job| job.state = JobState::Cancelled)
-            .unwrap();
-        let call = PendingCall {
-            key: "0:artifact".into(),
-            kind: "artifact".into(),
-            args: json!({"id":"orphan","content":"x".repeat(WorkflowApplication::INLINE_ARTIFACT_BYTES + 1),"options":{"title":"Orphan","kind":"markdown"}}),
-            issued_rev: 0,
-        };
-        assert!(application.store_artifact(&job.id, &call).is_err());
-        let run_directory = application.run_directory.join(&job.id);
-        assert!(fs::read_dir(run_directory).unwrap().next().is_none());
-    }
-
-    #[test]
-    fn workflow_artifact_rejects_forged_result_and_outside_spill_paths() {
-        let directory = tempfile::tempdir().unwrap();
-        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let job = application
-            .jobs
-            .start("workflow", "forged-artifact", None)
-            .unwrap();
-        let outside = directory.path().join("outside.md");
-        fs::write(&outside, "secret").unwrap();
-        application
-            .jobs
-            .update(&job.id, |job| {
-                job.result = Some(json!({"artifacts":{"forged":{"path":outside}}}));
-            })
-            .unwrap();
-        assert_eq!(
-            application.artifact_content(&job.id, "forged"),
-            Err("workflow_artifact_not_found")
-        );
-        application
-            .jobs
-            .update(&job.id, |job| {
-                job.metadata = Some(json!({"artifacts":{"forged":{"path":outside}}}));
-            })
-            .unwrap();
-        assert_eq!(
-            application.artifact_content(&job.id, "forged"),
-            Err("workflow_artifact_unavailable")
-        );
-    }
-
-    #[test]
-    fn replays_three_sequential_calls_and_parallel_calls() {
-        let source = r#"async function main() {
-            const a = await now();
-            const b = await mcp("target", "one", {});
-            const c = await sleep(10);
-            const [d, e] = await Promise.all([mcp("target", "two", {}), mcp("target", "three", {})]);
-            return [a, b, c, d, e];
-        }"#;
-        let mut journal = Journal::new();
-        assert_eq!(
-            run_step(source, &journal, &Value::Null),
-            StepResult::Suspended(vec![PendingCall {
-                key: "0:now".into(),
-                kind: "now".into(),
-                args: json!({}),
-                issued_rev: 0,
-            },])
-        );
-        add(&mut journal, "0:now", json!(1));
-        assert_eq!(
-            run_step(source, &journal, &Value::Null),
-            StepResult::Suspended(vec![PendingCall {
-                key: "1:mcp".into(),
-                kind: "mcp".into(),
-                args: json!({"target":"target","tool":"one","args":{}}),
-                issued_rev: 0,
-            },])
-        );
-        add(&mut journal, "1:mcp", json!(2));
-        assert_eq!(
-            run_step(source, &journal, &Value::Null),
-            StepResult::Suspended(vec![PendingCall {
-                key: "2:sleep".into(),
-                kind: "sleep".into(),
-                args: json!({"value":10}),
-                issued_rev: 0,
-            },])
-        );
-        add(&mut journal, "2:sleep", Value::Null);
-        assert_eq!(
-            run_step(source, &journal, &Value::Null),
-            StepResult::Suspended(vec![
-                PendingCall {
-                    key: "3:mcp".into(),
-                    kind: "mcp".into(),
-                    args: json!({"target":"target","tool":"two","args":{}}),
-                    issued_rev: 0,
-                },
-                PendingCall {
-                    key: "4:mcp".into(),
-                    kind: "mcp".into(),
-                    args: json!({"target":"target","tool":"three","args":{}}),
-                    issued_rev: 0,
-                },
-            ])
-        );
-        add(&mut journal, "3:mcp", json!(4));
-        add(&mut journal, "4:mcp", json!(5));
-        assert_eq!(
-            run_step(source, &journal, &Value::Null),
-            StepResult::Completed(json!([1, 2, null, 4, 5]))
-        );
-    }
-
-    #[test]
-    fn question_and_leader_parsing_is_tolerant_and_typed() {
-        let question = parse_question(
-            "Hmm, I am stuck.\n```json\n{\"question\":\"red or blue?\",\"options\":[\"red\",\"blue\"]}\n```",
-        )
-        .unwrap();
-        assert_eq!(question.question, "red or blue?");
-        assert_eq!(question.options, vec!["red", "blue"]);
-        assert_eq!(
-            parse_question("{\"question\":\"go?\"}").unwrap().options,
-            Vec::<String>::new()
-        );
-        // Not a question: no question field, empty question, or no JSON.
-        assert_eq!(parse_question("{\"answer\":\"red\"}"), None);
-        assert_eq!(parse_question("{\"question\":\"  \"}"), None);
-        assert_eq!(parse_question("plain prose without braces"), None);
-        assert_eq!(parse_question("{"), None);
-        let reply = parse_leader_answer("Noise around {\"answer\":\"blue\"} the verdict.").unwrap();
-        assert_eq!(reply, LeaderAnswer::Reply("blue".into()));
-        assert_eq!(
-            parse_leader_answer("{\"escalate\":\"need a human\"}").unwrap(),
-            LeaderAnswer::Escalate("need a human".into())
-        );
-        assert_eq!(parse_leader_answer("{\"answer\":42}"), None);
-        assert_eq!(parse_leader_answer("no json"), None);
-    }
-    #[test]
-    fn leader_is_declared_by_run_arg_or_source_export() {
-        assert_eq!(
-            leader_from_run(Some(&json!({"session_ref": "lead"})), "")
-                .unwrap()
-                .unwrap()["session_ref"],
-            json!("lead")
-        );
-        let from_source = leader_from_run(
-            None,
-            "export const leader = { prompt: 'decide', model: 'gpt-6.1-terra' };\nexport default async function main() {}",
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(from_source["prompt"], json!("decide"));
-        assert!(
-            leader_from_run(None, "export default async function main() {}")
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            leader_from_run(Some(&json!("not-an-object")), ""),
-            Err("workflow_leader_invalid")
-        );
-        assert_eq!(
-            leader_from_run(Some(&json!({"model": "m"})), ""),
-            Err("workflow_leader_invalid")
-        );
-        // The shared source-object reader keeps the trigger contract.
-        assert!(
-            workflow_triggers_from_source("export const on = { resource: { target: 'x' } };")
-                .is_none()
-        );
-    }
-    #[test]
-    fn resource_source_contract_is_exposed_without_enabling_it() {
-        let source = "export const on = { resource: { target: 'bezbrowser', uri: 'bezbrowser://chat/inbox/browser' } }; export default async function main() { return await wait({ kind: 'mcpResource', target: 'bezbrowser', uri: 'bezbrowser://chat/inbox/browser' }); }";
-        let trigger = workflow_triggers_from_source(source).unwrap();
-        assert_eq!(
-            serde_json::to_value(&trigger[0]).unwrap()["resource"]["target"],
-            "bezbrowser"
-        );
-        assert_eq!(
-            serde_json::to_value(&trigger[0]).unwrap()["resource"]["uri"],
-            "bezbrowser://chat/inbox/browser"
-        );
-        assert!(
-            workflow_triggers_from_source("export const on = { resource: { target: 'x' } };")
-                .is_none()
-        );
-        validate_source(source).unwrap();
-        assert!(validate_source("export default async function main() { const request: WorkflowResourceWait = { kind: 'mcpResource', target: 1, uri: 'x' }; return wait(request); }").is_err());
-        let dir = tempfile::tempdir().unwrap();
-        let blocks = BlockRepository::open(dir.path().join("blocks.json"))
-            .unwrap()
-            .list()
-            .unwrap();
-        for name in ["resource.wait", "bezbrowser.waitInbox"] {
-            let block = blocks.iter().find(|block| block.name == name).unwrap();
-            validate_fragment(&block_declaration(&block.signature).unwrap(), &block.source)
-                .unwrap();
-        }
-        let generic = blocks
-            .iter()
-            .find(|block| block.name == "resource.wait")
-            .unwrap();
-        assert!(generic.source.contains("mcpResource"));
-        let example = builtin_workflows()
-            .into_iter()
-            .find(|workflow| workflow.name == "example.bezbrowser-inbox")
-            .unwrap();
-        validate_source(&compose_source(&blocks, &example.source)).unwrap();
-        let schema = schemars::schema_for!(catalog::WorkflowTrigger);
-        let schema = serde_json::to_value(schema).unwrap();
-        assert!(schema.to_string().contains("WorkflowResourceTrigger"));
-        assert!(
-            builtin_workflows()
-                .iter()
-                .any(|workflow| workflow.name == "example.bezbrowser-inbox"
-                    && workflow.triggers.is_none())
-        );
-    }
-    #[test]
-    fn extracts_exported_webhook_trigger_metadata() {
-        let source = r#"
-            export const on = {
-                webhook: {
-                    source: "github",
-                    event: "check_suite",
-                    match: { conclusion: "failure" }
-                }
-            };
-            export default async function main() { return await now(); }
-        "#;
-        assert_eq!(
-            workflow_triggers_from_source(source),
-            Some(vec![catalog::WorkflowTrigger {
-                webhook: Some(json!({
-                    "source": "github",
-                    "event": "check_suite",
-                    "match": {"conclusion": "failure"}
-                })),
-                cron: None,
-                resource: None,
-            }])
-        );
-    }
-
-    #[test]
-    fn definition_crud_keeps_exact_revisions_and_separate_automations() {
-        let directory = tempfile::tempdir().unwrap();
-        let repository = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
-        let first_source = "export const on = { webhook: { source: 'github', event: 'push' } };\nexport default async function main() { return '  exact  '; }\n";
-        let first = repository
-            .save_source("release", first_source, None)
-            .unwrap();
-        assert_eq!(first.source, first_source);
-        assert_eq!(first.revision, 1);
-        let automation = repository
-            .list_automations(Some("release"))
-            .unwrap()
-            .remove(0);
-        assert!(automation.enabled);
-        assert_eq!(automation.workflow, "release");
-
-        repository
-            .set_automation(&automation.automation_ref, automation.revision, false)
-            .unwrap();
-        let second_source = "export default async function main() { return 'changed'; }\n";
-        let second = repository
-            .save_source("release", second_source, Some(first.revision))
-            .unwrap();
-        assert_eq!(second.revision, 2);
-        assert_eq!(repository.revisions("release").unwrap().len(), 2);
-        assert_eq!(
-            repository
-                .save_source("release", second_source, Some(second.revision))
-                .unwrap()
-                .revision,
-            second.revision
-        );
-        assert_eq!(repository.revisions("release").unwrap().len(), 2);
-        assert!(
-            repository
-                .list_automations(Some("release"))
-                .unwrap()
-                .is_empty()
-        );
-        assert!(repository.save_source("release", "bad", Some(1)).is_err());
-
-        repository.delete("release", second.revision).unwrap();
-        assert!(repository.get("release").unwrap().is_none());
-        assert_eq!(
-            repository.revisions("release").unwrap()[0].source,
-            first_source
-        );
-    }
-
-    #[test]
-    fn cron_automation_claim_survives_restart_and_fires_once() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("workflows.json");
-        let repository = WorkflowRepository::open(&path).unwrap();
-        repository
-            .save_source(
-                "scheduled",
-                "export const on = { cron: '* * * * *' };\nexport default async function main() { return 'ok'; }",
-                None,
-            )
-            .unwrap();
-        let automation = repository
-            .list_automations(Some("scheduled"))
-            .unwrap()
-            .remove(0);
-        let due = automation.next_fire_at_ms.unwrap();
-        drop(repository);
-
-        let reopened = WorkflowRepository::open(path).unwrap();
-        let claimed = reopened.claim_due_cron(due).unwrap();
-        assert_eq!(claimed.len(), 1);
-        let occurrence = &claimed[0];
-        assert_eq!(occurrence.automation_ref, automation.automation_ref);
-        assert_eq!(occurrence.scheduled_at_ms, due);
-        let jobs = JobRegistry::open(directory.path().join("jobs.json")).unwrap();
-        reopened.admit_cron(occurrence, &jobs, |_| Some(cron_test_run(occurrence))).unwrap();
-        assert!(reopened.claim_due_cron(due).unwrap().is_empty());
-    }
-
-    #[test]
-    fn legacy_typescript_array_migrates_and_probe_leaves_store_unchanged() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("owner.workflows.json");
-        let legacy = br#"[{"name":"demo","source":"export default async function main() {}","updatedAt":"2026-12-10T00:00:00.000Z"}]"#;
-        fs::write(&path, legacy).unwrap();
-        WorkflowRepository::check_store(&path).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), legacy);
-        assert!(!path.with_extension("workflows.lock").exists());
-
-        let repository = WorkflowRepository::open(&path).unwrap();
-        let definition = repository.get("demo").unwrap().unwrap();
-        assert_eq!(definition.updated_at_ms, 1796860800000);
-        let migrated = fs::read(&path).unwrap();
-        assert!(serde_json::from_slice::<Vec<serde_json::Value>>(&migrated).is_err());
-        WorkflowRepository::check_store(&path).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), migrated);
-    }
-
-    #[test]
-    fn upgraded_store_refuses_legacy_rust_writers() {
-        #[derive(Deserialize)]
-        struct LegacyFile {
-            #[serde(default)]
-            workflows: Vec<WorkflowDefinition>,
-        }
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("owner.workflows.json");
-        fs::write(&path, br#"{"workflows":[],"state_revisions":{"demo":3}}"#).unwrap();
-        let repository = WorkflowRepository::open(&path).unwrap();
-        let legacy = serde_json::from_slice::<LegacyFile>(&fs::read(&path).unwrap());
-        assert!(legacy.map(|file| file.workflows).is_err());
-        assert_eq!(repository.read().unwrap().state_revisions.get("demo"), Some(&3));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn workflow_store_and_lock_are_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("owner.workflows.json");
-        let lock = path.with_extension("workflows.lock");
-        fs::write(&path, br#"{"workflows":[]}"#).unwrap();
-        fs::write(&lock, []).unwrap();
-        for file in [&path, &lock] {
-            fs::set_permissions(file, fs::Permissions::from_mode(0o666)).unwrap();
-        }
-        let repository = WorkflowRepository::open(&path).unwrap();
-        repository.save_source("demo", "export default async function main() {}", None).unwrap();
-        for file in [&path, &lock] {
-            assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
-        }
-    }
-
-    #[test]
-    fn reordering_triggers_preserves_the_disabled_schedule() {
-        let directory = tempfile::tempdir().unwrap();
-        let repo = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
-        let source = "export default async function main() { return 1; }";
-        let triggers = |first, second| serde_json::from_value(json!([{"cron":first}, {"cron":second}])).unwrap();
-        let first = repo.save_source_with_triggers("sample", source, None, Some(triggers("1 * * * *", "2 * * * *"))).unwrap();
-        let old = repo.list_automations(Some("sample")).unwrap().into_iter().find(|row| row.trigger.cron.as_deref() == Some("1 * * * *")).unwrap();
-        repo.set_automation(&old.automation_ref, old.revision, false).unwrap();
-        repo.save_source_with_triggers("sample", source, Some(first.revision), Some(triggers("2 * * * *", "1 * * * *"))).unwrap();
-        let rows = repo.list_automations(Some("sample")).unwrap();
-        assert_eq!(rows.len(), 2);
-        for row in rows {
-            assert_eq!(row.enabled, row.trigger.cron.as_deref() == Some("2 * * * *"));
-        }
-    }
-
-    #[test]
-    fn legacy_cron_requires_explicit_activation() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("workflows.json");
-        fs::write(&path, json!({"workflows":[{
-            "name":"sample", "source":"export const on = {cron: '* * * * *'}; export default async function main() {}", "builtin":false
-        }]}).to_string()).unwrap();
-        let repo = WorkflowRepository::open(path).unwrap();
-        let row = repo.list_automations(Some("sample")).unwrap().remove(0);
-        assert!(!row.enabled);
-        assert_eq!(row.next_fire_at_ms, None);
-        assert!(repo.set_automation(&row.automation_ref, row.revision, true).unwrap().next_fire_at_ms.is_some());
-    }
-
-    #[test]
-    fn legacy_mixed_trigger_keeps_webhook_without_arming_cron() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("workflows.json");
-        fs::write(&path, json!({"workflows":[{
-            "name":"sample", "source":"export const on = {cron: '* * * * *', webhook: {provider: 'github', event: 'push'}}; async function main() {}", "builtin":false
-        }]}).to_string()).unwrap();
-        let repo = WorkflowRepository::open(path.clone()).unwrap();
-        let row = repo.list_automations(Some("sample")).unwrap().remove(0);
-        assert!(row.trigger.webhook.is_some());
-        assert!(row.enabled);
-        assert_eq!(row.next_fire_at_ms, None);
-        assert_eq!(repo.webhook_workflows(&json!({"source":"github","event":"push"})).unwrap().len(), 1);
-        let repo = WorkflowRepository::open(path).unwrap();
-        assert_eq!(repo.list_automations(Some("sample")).unwrap(), vec![row.clone()]);
-        let definition = repo.get("sample").unwrap().unwrap();
-        repo.save_source("sample", &definition.source.replace("* * * * *", "*/5 * * * *"), Some(definition.revision)).unwrap();
-        let edited = repo.list_automations(Some("sample")).unwrap().remove(0);
-        assert_eq!(edited.next_fire_at_ms, None);
-        assert!(repo.set_automation(&edited.automation_ref, edited.revision, true).unwrap().next_fire_at_ms.is_some());
-    }
-
-    #[tokio::test]
-    async fn cron_and_manual_admissions_are_disjoint() {
-        let directory = tempfile::tempdir().unwrap();
-        let app = hosted(directory.path(), Arc::new(FakeChild(Arc::new(AtomicUsize::new(0)))));
-        let source = "export const on = {cron: '* * * * *'}; async function main() { return 42; }";
-        app.workflows.save_source("sample", source, Some(0)).unwrap();
-        let mut file = app.workflows.read().unwrap();
-        let due = unix_ms();
-        file.automations[0].next_fire_at_ms = Some(due);
-        app.workflows.write(&file).unwrap();
-        let occurrence = app.workflows.claim_due_cron(due).unwrap().remove(0);
-        let event = occurrence.event();
-        let manual = app.admit_workflow_run("sample".into(), source.into(), event.clone(), None, None, None).unwrap();
-        app.tick_cron_automations();
-        let automation = app.workflows.list_automations(Some("sample")).unwrap().remove(0);
-        let cron_id = automation.last_run_id.unwrap();
-        assert_ne!(cron_id, manual.id);
-        assert_eq!(app.admit_workflow_run("sample".into(), source.into(), event, None, None, None).unwrap().id, manual.id);
-        assert_eq!(terminal(&app, &cron_id).await.result, Some(json!(42)));
-        assert_eq!(terminal(&app, &manual.id).await.result, Some(json!(42)));
-    }
-
-    #[test]
-    fn legacy_definition_is_migrated_to_revision_and_automation_records() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("workflows.json");
-        fs::write(
-            &path,
-            serde_json::to_vec(&json!({"workflows":[{
-                "name":"legacy-hook",
-                "source":"export const on = { webhook: { source: 'test', event: 'push' } };\nexport default async function main() { return 'ok'; }",
-                "triggers":[{"webhook":{"source":"test","event":"push"},"cron":null}],
-                "builtin":false
-            }]}))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let repository = WorkflowRepository::open(path).unwrap();
-        assert_eq!(repository.revisions("legacy-hook").unwrap().len(), 1);
-        assert_eq!(
-            repository
-                .list_automations(Some("legacy-hook"))
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn state_is_revisioned_idempotent_and_redacted_after_reopen() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("workflows.json");
-        let repository = WorkflowRepository::open(&path).unwrap();
-        let first = repository
-            .set_state(
-                "release",
-                "cursor",
-                json!({"sha":"abc"}),
-                false,
-                Some(json!({"source":"github"})),
-                None,
-                Some("run-1"),
-                "run-1:0:state.set",
-            )
-            .unwrap();
-        let replay = repository
-            .set_state(
-                "release",
-                "cursor",
-                json!({"sha":"abc"}),
-                false,
-                Some(json!({"source":"github"})),
-                None,
-                Some("run-1"),
-                "run-1:0:state.set",
-            )
-            .unwrap();
-        assert_eq!(replay.revision, first.revision);
-        repository
-            .set_state(
-                "release",
-                "token",
-                json!("never-return-this"),
-                true,
-                None,
-                None,
-                Some("run-2"),
-                "run-2:0:state.set",
-            )
-            .unwrap();
-
-        let reopened = WorkflowRepository::open(path).unwrap();
-        let state = reopened.list_state("release").unwrap();
-        assert_eq!(state[0].value, Some(json!({"sha":"abc"})));
-        assert_eq!(state[0].last_writer_run.as_deref(), Some("run-1"));
-        assert_eq!(state[1].value, None);
-        assert!(state[1].redacted);
-        assert!(state[1].secret_ref.is_some());
-        assert!(
-            !serde_json::to_string(&state)
-                .unwrap()
-                .contains("never-return-this")
-        );
-    }
-
-    #[tokio::test]
-    async fn invalid_cron_is_not_reported_as_revision_conflict() {
-        let directory = tempfile::tempdir().unwrap();
-        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let response = app.call(&principal(), catalog::Request::Workflow(catalog::Workflow::Save { instance_ref:None, name:"invalid".into(), source:"export const on = {cron:'invalid'}; async function main() {}".into(), triggers:None, expected_revision:Some(0) })).await.unwrap();
-        assert_eq!(response.structured_content.unwrap()["code"], "workflow_invalid_definition");
-    }
-
-    #[tokio::test]
-    async fn manual_run_attempts_are_distinct_but_retries_are_idempotent() {
-        let directory = tempfile::tempdir().unwrap();
-        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let source = "async function main() { return 1; }";
-        let first = app.start_run_with_request_key("sample".into(), source.into(), json!({}), None, Some("attempt-1".into())).unwrap();
-        let retry = app.start_run_with_request_key("sample".into(), source.into(), json!({}), None, Some("attempt-1".into())).unwrap();
-        let next = app.start_run_with_request_key("sample".into(), source.into(), json!({}), None, Some("attempt-2".into())).unwrap();
-        assert_eq!(first.id, retry.id);
-        assert_ne!(first.id, next.id);
-        assert!(app.start_run_with_request_key("sample".into(), source.into(), json!({"changed":true}), None, Some("attempt-1".into())).is_err());
-        let with_leader = |leader| app.admit_workflow_run_with_leader("sample".into(), source.into(), json!({}), None, Some("leader-attempt".into()), None, Some(json!({"session_ref": leader})));
-        let run = with_leader("one").unwrap();
-        assert_eq!(with_leader("one").unwrap().id, run.id);
-        assert!(with_leader("two").is_err());
-    }
-
-    #[tokio::test]
-    async fn webhook_uses_one_definition_and_trigger_snapshot() {
-        let directory = tempfile::tempdir().unwrap();
-        let repo = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
-        let source = "export const on = {webhook:{source:'test',event:'push'}}; async function main() { return 'old'; }";
-        let first = repo.save_source("sample", source, Some(0)).unwrap();
-        let snapshot = repo.webhook_workflows(&json!({"source":"test","event":"push"})).unwrap();
-        repo.save_source("sample", "export const on = {webhook:{source:'test',event:'release'}}; async function main() { return 'new'; }", Some(first.revision)).unwrap();
-        assert_eq!(snapshot.len(), 1);
-        assert_eq!(snapshot[0].source, source);
-        assert!(repo.webhook_workflows(&json!({"source":"test","event":"push"})).unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn admitted_workflow_without_snapshot_recovers_after_restart() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = directory.path().join("owner.db");
-        let app = WorkflowApplication::open(&database).unwrap();
-        let source = compile_workflow("async function main() { return 42; }").unwrap();
-        let run = app.jobs.admit("workflow", "admitted", None, Some(json!({"workflow":"sample","source":source,"args":null,"stable_ask_keys":true})), |_| false).unwrap().0;
-        drop(app);
-        let reopened = WorkflowApplication::open(&database).unwrap();
-        reopened.tick();
-        let result = terminal(&reopened, &run.id).await;
-        assert_eq!(result.state, JobState::Completed);
-        assert_eq!(result.result, Some(json!(42)));
-    }
-
-    #[tokio::test]
-    async fn redaction_handles_many_occurrences_with_absent_patterns() {
-        let text = "a".repeat(262_144);
-        let result = response_redactor(&["a".into(), "not-present".into()])(text);
-        assert!(result.len() <= HTTP_RESPONSE_LIMIT);
-        assert!(!result.contains('a'));
-    }
-
-    #[tokio::test]
-    async fn decoded_json_never_exposes_escaped_secret() {
-        let directory = tempfile::tempdir().unwrap();
-        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let run = app.jobs.admit("workflow", "escaped", None, Some(json!({"workflow":"sample"})), |_| false).unwrap().0;
-        let response = RawHttpResponse { status:200, headers:BTreeMap::new(), cookies:vec![], text:r#"{"echo":"\u0073ecret"}"#.into(), secrets:vec!["secret".into()] };
-        assert!(!app.project_http_response(&run.id, "0:http", None, response).unwrap().to_string().contains("secret"));
-    }
-
-    #[tokio::test]
-    async fn recreated_automation_rejects_stale_revision() {
-        let directory = tempfile::tempdir().unwrap();
-        let repo = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
-        let source = "export const on = {cron: '* * * * *'}; async function main() {}";
-        let first = repo.save_source("sample", source, Some(0)).unwrap();
-        let automation = repo.list_automations(Some("sample")).unwrap().remove(0);
-        repo.delete("sample", first.revision).unwrap();
-        repo.save_source("sample", source, Some(0)).unwrap();
-        assert!(repo.set_automation(&automation.automation_ref, automation.revision, false).is_err());
-    }
-
-    #[tokio::test]
-    async fn deleted_state_revision_and_receipt_survive_restart() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = directory.path().join("owner.db");
-        let app = WorkflowApplication::open(&database).unwrap();
-        let run = app.jobs.admit("workflow", "deletion", None, Some(json!({"workflow":"sample"})), |_| false).unwrap().0;
-        let first = app.workflows.set_state("sample", "cursor", json!(1), false, None, Some(0), None, "set-1").unwrap();
-        let call = PendingCall { key:"0:state.delete".into(), kind:"state.delete".into(), args:json!({"key":"cursor","revision":first.revision}), issued_rev: 0 };
-        assert_eq!(app.execute_state(&run.id, &call).unwrap(), Value::Null);
-        drop(app);
-        let reopened = WorkflowApplication::open(&database).unwrap();
-        assert_eq!(reopened.execute_state(&run.id, &call).unwrap(), Value::Null);
-        let next = reopened.workflows.set_state("sample", "cursor", json!(2), false, None, Some(0), None, "set-2").unwrap();
-        assert!(next.revision > first.revision);
-        assert!(reopened.workflows.delete_state("sample", "cursor", first.revision).is_err());
-        assert!(reopened.workflows.delete_state("sample", "absent", 1).is_err());
-    }
-
-    #[tokio::test]
-    async fn credentials_require_https_before_dispatch() {
-        for field in ["headers", "cookies", "body", "query"] {
-            let mut input = json!({"url":"http://example.com/"});
-            input[field] = match field {
-                "headers" => json!({"authorization":"bearer"}),
-                "cookies" => json!({"sid":"cookie"}),
-                "body" => json!({"secretRef":"test"}),
-                _ => json!({"key":{"secretRef":"test"}}),
-            };
-            let request = serde_json::from_value(input).unwrap();
-            assert!(materialize_http_request(request, |_| Ok("secret".into()), false).is_err(), "{field}");
-        }
-    }
-
-    #[tokio::test]
-    async fn safe_http_retries_timeout_but_mutation_does_not() {
-        for (method, expected) in [("GET", 2), ("POST", 1)] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move {
-                let mut sockets = Vec::new();
-                while let Ok(Ok((socket, _))) = tokio::time::timeout(Duration::from_millis(250), listener.accept()).await { sockets.push(socket); }
-                sockets.len()
-            });
-            let request = serde_json::from_value(json!({"url":format!("http://{address}/"),"method":method,"retries":1,"timeoutMs":50})).unwrap();
-            let _ = execute_http_request(request, |_| Err("unused".into()), true).await;
-            assert_eq!(server.await.unwrap(), expected, "{method}");
-        }
-    }
-
-    #[test]
-    fn workflow_local_state_name_does_not_collide_with_facade() {
-        let compiled = compile_workflow("const state = 17; export default async function main() { return state; }").unwrap();
-        assert_eq!(run_step(&compiled, &Journal::new(), &Value::Null), StepResult::Completed(json!(17)));
-        let compiled = compile_workflow("export default async function main() { return await state.get('key'); }").unwrap();
-        assert!(matches!(run_step(&compiled, &Journal::new(), &Value::Null), StepResult::Suspended(_)));
-    }
-
-    #[test]
-    fn completed_execution_graph_uses_engine_journal() {
-        let run = JobRecord { id:"run".into(), kind:"workflow".into(), request_key:"key".into(), state:JobState::Completed, created_at_ms:1, updated_at_ms:2, owner_session_id:None, progress:100, status_message:None, result:Some(json!({"journal":{}})), metadata:Some(json!({"journal":{"0:http":{"ok":true,"value":null},"1:http":{"ok":false,"error":"HTTP transport failed"}},"workflow":"sample"})), error:None };
-        assert_eq!(execution_graph(&run)["nodes"][0]["kind"], "http");
-        assert_eq!(execution_graph(&run)["nodes"][1]["status"], "failed");
-    }
-
-    #[test]
-    fn automation_schedule_decisions_keep_webhook_and_diagnostics_independent() {
-        let cases = [
-            (true, false, None, Ok(Some(10)), Ok(AutomationScheduleDecision { enabled: true, next_fire_at_ms: Some(10), diagnostic: None })),
-            (true, true, None, Ok(None), Ok(AutomationScheduleDecision { enabled: true, next_fire_at_ms: None, diagnostic: None })),
-            (true, true, Some("invalid_cron"), Err("invalid_cron".into()), Ok(AutomationScheduleDecision { enabled: true, next_fire_at_ms: None, diagnostic: Some("invalid_cron".into()) })),
-            (true, false, Some("invalid_cron"), Err("invalid_cron".into()), Err("invalid_cron".into())),
-            (false, true, Some("invalid_cron"), Err("invalid_cron".into()), Ok(AutomationScheduleDecision { enabled: false, next_fire_at_ms: None, diagnostic: Some("invalid_cron".into()) })),
-            (true, false, Some("old"), Ok(Some(20)), Ok(AutomationScheduleDecision { enabled: true, next_fire_at_ms: Some(20), diagnostic: None })),
-        ];
-        for (enabled, webhook, previous, next, expected) in cases {
-            assert_eq!(automation_schedule_decision(enabled, webhook, previous, next), expected);
-        }
-    }
-
-    #[test]
-    fn admitted_cron_receipt_does_not_depend_on_the_next_schedule() {
-        for (next, expected_next, diagnostic) in [
-            (Ok(Some(20)), Some(20), None),
-            (Ok(None), None, None),
-            (Err("invalid_cron".into()), None, Some("invalid_cron")),
-        ] {
-            assert_eq!(cron_admission_receipt(10, "run", next), CronAdmissionReceipt {
-                scheduled_at_ms: 10, run_id: "run".into(), next_fire_at_ms: expected_next,
-                diagnostic: diagnostic.map(str::to_owned),
-            });
-        }
-    }
-
-    #[test]
-    fn selected_admission_decisions_distinguish_manual_and_webhook() {
-        use SelectedAdmissionDecision::*;
-        for (definition_matches, event, expected) in [
-            (true, None, Admit), (true, Some(true), Admit),
-            (true, Some(false), SkipDisabledWebhook),
-            (false, None, DefinitionChanged), (false, Some(true), DefinitionChanged),
-            (false, Some(false), DefinitionChanged),
-        ] {
-            assert_eq!(selected_admission_decision(definition_matches, event), expected);
-        }
-        let automation = WorkflowAutomation {
-            automation_ref: "a".into(), workflow: "sample".into(),
-            trigger: catalog::WorkflowTrigger { cron: None, webhook: Some(json!({"source":"test","event":"push"})), resource: None },
-            enabled: true, revision: 1, created_at_ms: 1, updated_at_ms: 1,
-            next_fire_at_ms: None, last_fired_at_ms: None, last_run_id: None, diagnostic: None,
-        };
-        for (enabled, workflow, event, expected) in [
-            (true, "sample", json!({"source":"test","event":"push"}), true),
-            (false, "sample", json!({"source":"test","event":"push"}), false),
-            (true, "other", json!({"source":"test","event":"push"}), false),
-            (true, "sample", json!({"source":"test","event":"release"}), false),
-        ] {
-            let item = WorkflowAutomation { enabled, ..automation.clone() };
-            assert_eq!(has_enabled_webhook(&[item], workflow, &event), expected);
-        }
-    }
-
-    #[test]
-    fn legacy_invalid_cron_webhook_can_be_reenabled() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("workflows.json");
-        fs::write(&path, json!({"workflows":[{
-            "name":"legacy", "source":"async function main() {}", "builtin":false,
-            "triggers":[{"cron":"invalid","webhook":{"source":"test","event":"push"}}]
-        }]}).to_string()).unwrap();
-        let repo = WorkflowRepository::open(&path).unwrap();
-        let original = repo.list_automations(Some("legacy")).unwrap().remove(0);
-        assert!(original.enabled);
-        let disabled = repo.set_automation(&original.automation_ref, original.revision, false).unwrap();
-        let enabled = repo.set_automation(&disabled.automation_ref, disabled.revision, true).unwrap();
-        assert!(enabled.enabled);
-        assert_eq!(enabled.next_fire_at_ms, None);
-        assert_eq!(enabled.diagnostic, original.diagnostic);
-        assert_eq!(repo.webhook_workflows(&json!({"source":"test","event":"push"})).unwrap().len(), 1);
-        let reopened = WorkflowRepository::open(path).unwrap();
-        assert_eq!(reopened.list_automations(Some("legacy")).unwrap(), vec![enabled]);
-    }
-
-    #[test]
-    fn cron_receipt_is_persisted_even_if_next_schedule_fails() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("workflows.json");
-        let repo = WorkflowRepository::open(&path).unwrap();
-        repo.save_source("sample", "export const on = {cron: '* * * * *'}; async function main() {}", Some(0)).unwrap();
-        let due = repo.list_automations(Some("sample")).unwrap()[0].next_fire_at_ms.unwrap();
-        let occurrence = repo.claim_due_cron(due).unwrap().remove(0);
-        let jobs = JobRegistry::open(directory.path().join("jobs.json")).unwrap();
-        let admissions = std::cell::Cell::new(0);
-        repo.admit_cron_with_next_fire(&occurrence, &jobs, |_| {
-            admissions.set(admissions.get() + 1);
-            Some(cron_test_run(&occurrence))
-        }, |_, _| Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid_cron"))).unwrap();
-        let saved = repo.list_automations(Some("sample")).unwrap().remove(0);
-        assert_eq!(saved.last_fired_at_ms, Some(due));
-        assert_eq!(saved.last_run_id.as_deref(), Some("run"));
-        assert_eq!(saved.next_fire_at_ms, None);
-        assert_eq!(saved.diagnostic.as_deref(), Some("invalid_cron"));
-        repo.admit_cron_with_next_fire(&occurrence, &jobs,
-            |_| panic!("already acknowledged occurrence was admitted again"),
-            |_, _| panic!("already acknowledged occurrence was rescheduled")).unwrap();
-        assert_eq!(admissions.get(), 1);
-        drop(repo);
-        let reopened = WorkflowRepository::open(path).unwrap();
-        let saved = reopened.list_automations(Some("sample")).unwrap().remove(0);
-        assert_eq!((saved.last_fired_at_ms, saved.last_run_id.as_deref()), (Some(due), Some("run")));
-        assert!(reopened.claim_due_cron(due).unwrap().is_empty());
-    }
-
-    #[test]
-    fn selected_webhook_is_rechecked_before_fake_admission() {
-        let directory = tempfile::tempdir().unwrap();
-        let repo = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
-        repo.save_source("sample", "export const on = {webhook:{source:'test',event:'push'}}; async function main() {}", Some(0)).unwrap();
-        let event = json!({"source":"test","event":"push"});
-        let selected = repo.webhook_workflows(&event).unwrap().remove(0);
-        let automation = repo.list_automations(Some("sample")).unwrap().remove(0);
-        repo.set_automation(&automation.automation_ref, automation.revision, false).unwrap();
-        let calls = std::cell::Cell::new(0);
-        let admitted = repo.admit_selected(selected.clone(), Some(&event), |_| {
-            calls.set(calls.get() + 1);
-            Ok(7)
-        }).unwrap();
-        assert_eq!(admitted, None);
-        assert_eq!(calls.get(), 0);
-        // Manual Run remains independent of the automation switch.
-        assert_eq!(repo.admit_selected(selected, None, |_| Ok(9)).unwrap(), Some(9));
-    }
-
-    #[test]
-    fn workflow_cron_boundary_rejects_leap_only_intervals_explicitly() {
-        let at = |date: &str| u64::try_from(chrono::DateTime::parse_from_rfc3339(date).unwrap().timestamp_millis()).unwrap();
-        let trigger = |cron: &str| catalog::WorkflowTrigger {
-            cron: Some(cron.into()), webhook: None, resource: None,
-        };
-        let january_2028 = at("2028-01-01T00:00:00Z");
-        let error = next_workflow_cron(&trigger("0 0 29 2 *"), january_2028).unwrap_err();
-        assert_eq!(error.to_string(), "workflow_cron_interval_unsupported");
-        assert_eq!(next_workflow_cron(&trigger("0 0 28 2 *"), january_2028).unwrap(),
-                   Some(at("2028-02-28T00:00:00Z")));
-        assert_eq!(next_workflow_cron(&trigger("0 0 31 1 *"), at("2028-01-31T00:00:00Z")).unwrap(),
-                   Some(at("2029-01-31T00:00:00Z")));
-        assert_eq!(next_workflow_cron(&trigger("* * * * *"), 1000).unwrap(), Some(60_000));
-        let syntax_error = crate::application::scoped_stop::wait_automation::parse_cron("invalid").err().unwrap();
-        assert_eq!(next_workflow_cron(&trigger("invalid"), january_2028).unwrap_err().to_string(), syntax_error);
-    }
-
-    #[tokio::test]
-    async fn legacy_invalid_cron_does_not_prevent_owner_startup() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("workflows.json");
-        fs::write(&path, serde_json::to_vec(&json!({"workflows":[{"name":"legacy","source":"async function main() {}","triggers":[{"cron":"invalid","webhook":null}],"revision":1,"updated_at_ms":1,"builtin":false}]})).unwrap()).unwrap();
-        let repository = WorkflowRepository::open(path).unwrap();
-        assert!(repository.get("legacy").unwrap().is_some());
-        let automation = &repository.list_automations(Some("legacy")).unwrap()[0];
-        assert!(!automation.enabled);
-        assert!(automation.next_fire_at_ms.is_none());
-        assert!(automation.diagnostic.as_deref().is_some_and(|message| message.contains("cron")));
-    }
-
-    #[tokio::test]
-    async fn cron_due_is_not_lost_before_run_admission() {
-        let directory = tempfile::tempdir().unwrap();
-        let repo = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
-        let source = "export const on = {cron: '* * * * *'}; async function main() {}";
-        repo.save_source("sample", source, Some(0)).unwrap();
-        let scheduled = repo.list_automations(Some("sample")).unwrap()[0].next_fire_at_ms.unwrap();
-        assert_eq!(repo.claim_due_cron(scheduled).unwrap().len(), 1);
-        assert_eq!(repo.claim_due_cron(scheduled).unwrap().len(), 1);
-    }
-
-    fn cron_test_run(occurrence: &CronOccurrence) -> JobRecord {
-        JobRecord {
-            id: "run".into(),
-            kind: "workflow".into(),
-            request_key: "key".into(),
-            state: JobState::Completed,
-            created_at_ms: 1,
-            updated_at_ms: 1,
-            owner_session_id: None,
-            progress: 100,
-            status_message: None,
-            result: None,
-            metadata: Some(json!({
-                "args": occurrence.event(),
-                "definition_revision": occurrence.definition_revision,
-                "cron_automation_revision": occurrence.automation_revision,
-            })),
-            error: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn cron_tick_admits_and_acknowledges_the_same_occurrence_once() {
-        let directory = tempfile::tempdir().unwrap();
-        let app = hosted(directory.path(), Arc::new(FakeChild(Arc::new(AtomicUsize::new(0)))));
-        let source = "export const on = {cron: '* * * * *'}; async function main() { return 42; }";
-        app.workflows.save_source("sample", source, Some(0)).unwrap();
-        let mut file = app.workflows.read().unwrap();
-        let due = unix_ms();
-        file.automations[0].next_fire_at_ms = Some(due);
-        app.workflows.write(&file).unwrap();
-
-        app.tick_cron_automations();
-        app.tick_cron_automations();
-        let jobs = app.jobs.list().unwrap();
-        assert_eq!(jobs.len(), 1);
-        let automation = app.workflows.list_automations(Some("sample")).unwrap().remove(0);
-        assert_eq!(automation.last_fired_at_ms, Some(due));
-        assert_eq!(automation.last_run_id.as_deref(), Some(jobs[0].id.as_str()));
-        assert_eq!(terminal(&app, &jobs[0].id).await.result, Some(json!(42)));
-    }
-
-    #[test]
-    fn cron_claim_is_fenced_against_concurrent_definition_edit() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("workflows.json");
-        let repo = WorkflowRepository::open(path.clone()).unwrap();
-        let source = "export const on = {cron: '* * * * *'}; async function main() {}";
-        let definition = repo.save_source("sample", source, Some(0)).unwrap();
-        let due = repo.list_automations(Some("sample")).unwrap()[0].next_fire_at_ms.unwrap();
-        let (claimed, edited) = std::sync::mpsc::sync_channel(0);
-        let writer = std::thread::spawn(move || {
-            edited.recv().unwrap();
-            WorkflowRepository::open(path).unwrap()
-                .save_source("sample", &format!("{source}\n// edited"), Some(definition.revision))
-                .unwrap();
-        });
-        let occurrence = repo.claim_due_cron(due).unwrap().remove(0);
-        claimed.send(()).unwrap();
-        writer.join().unwrap();
-        let jobs = JobRegistry::open(directory.path().join("jobs.json")).unwrap();
-        repo.admit_cron(&occurrence, &jobs, |_| panic!("admitted edited source")).unwrap();
-        let edited_occurrence = repo.claim_due_cron(due).unwrap().remove(0);
-        repo.admit_cron(&edited_occurrence, &jobs, |_| Some(cron_test_run(&occurrence))).unwrap();
-        assert_eq!(repo.list_automations(Some("sample")).unwrap()[0].last_run_id, None);
-
-        let path = repo.path.clone();
-        let (claimed, disabled) = std::sync::mpsc::sync_channel(0);
-        let writer = std::thread::spawn(move || {
-            let (automation_ref, revision): (String, u64) = disabled.recv().unwrap();
-            WorkflowRepository::open(path).unwrap()
-                .set_automation(&automation_ref, revision, false).unwrap();
-        });
-        claimed.send((edited_occurrence.automation_ref.clone(), edited_occurrence.automation_revision)).unwrap();
-        writer.join().unwrap();
-        repo.admit_cron(&edited_occurrence, &jobs, |_| panic!("admitted disabled automation")).unwrap();
-        assert_eq!(repo.list_automations(Some("sample")).unwrap()[0].last_run_id, None);
-    }
-
-    #[tokio::test]
-    async fn tick_recovers_durable_queued_run_once() {
-        let directory = tempfile::tempdir().unwrap();
-        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let source = compile_workflow("export default async function main() { return 42; }").unwrap();
-        let run = app.jobs.admit("workflow", "queued-fixture", None, Some(json!({
-            "workflow": "sample", "args": null, "source": source,
-        })), |_| false).unwrap().0;
-        app.tick();
-        app.tick();
-        assert_eq!(terminal(&app, &run.id).await.result, Some(json!(42)));
-        assert_eq!(app.jobs.list().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn state_receipt_rejects_changed_payload_after_reopen() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("owner.db");
-        let app = WorkflowApplication::open(&path).unwrap();
-        let original = app.workflows.set_state("sample", "cursor", json!(1), false, None, None, None, "key").unwrap();
-        drop(app);
-        let app = WorkflowApplication::open(&path).unwrap();
-        assert_eq!(app.workflows.set_state("sample", "cursor", json!(1), false, None, None, None, "key").unwrap().revision, original.revision);
-        let changed = app.workflows.set_state("sample", "cursor", json!(2), false, None, None, None, "key");
-        assert_eq!(changed.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-    }
-
-    #[test]
-    fn state_receipt_without_fingerprint_is_a_conflict() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("owner.db");
-        let app = WorkflowApplication::open(&path).unwrap();
-        app.workflows.set_state("sample", "cursor", json!(1), false, None, None, None, "key").unwrap();
-        let mut file = app.workflows.read().unwrap();
-        file.state_receipt_fingerprints.clear();
-        app.workflows.write(&file).unwrap();
-        drop(app);
-        let app = WorkflowApplication::open(&path).unwrap();
-        let replay = app.workflows.set_state("sample", "cursor", json!(2), false, None, None, None, "key");
-        assert_eq!(replay.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-    }
-
     include!("workflows/tests/cron_restart.rs");
 
-    #[test]
-    fn cron_explicit_triggers_survive_source_edits_and_restart() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("workflows.json");
-        let repo = WorkflowRepository::open(path.clone()).unwrap();
-        let source = "export const on = {cron: '* * * * *'}; async function main() {}";
-        let triggers = workflow_triggers_from_source(source);
-        let definition = repo.save_source_with_triggers("sample", source, Some(0), triggers.clone()).unwrap();
-        let before = repo.list_automations(Some("sample")).unwrap();
-        drop(repo);
+    include!("workflow_question_race_test.rs");
 
-        let repo = WorkflowRepository::open(path).unwrap();
-        let edited = repo.save_source("sample", "async function main() { return 42; }", Some(definition.revision)).unwrap();
-        assert_eq!(edited.triggers, triggers);
-        assert_eq!(repo.list_automations(Some("sample")).unwrap(), before);
-        let cleared = repo.save_source_with_triggers("sample", source, Some(edited.revision), Some(vec![])).unwrap();
-        repo.save_source("sample", &format!("{source}\n// edit"), Some(cleared.revision)).unwrap();
-        assert!(repo.list_automations(Some("sample")).unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn immediate_effect_retries_failed_intent_and_receipt_writes_without_redispatch() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let attempts = Arc::clone(&writes);
-        app.immediate_test_write = Some(Arc::new(move || !matches!(attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 0 | 2)));
-        let effects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let count = Arc::clone(&effects);
-        app.immediate_test_effect = Some(Arc::new(move || { count.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }));
-        let source = "async function main() { return await http({url:'https://example.com'}); }";
-        let run = app.start_run("test".into(), source.into(), Value::Null).unwrap();
-        let done = terminal(&app, &run.id).await;
-        assert_eq!(done.state, JobState::Completed);
-        assert_eq!(effects.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 4);
-    }
-
-    #[tokio::test]
-    async fn save_preserves_explicit_mcp_triggers() {
-        let directory = tempfile::tempdir().unwrap();
-        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let trigger = catalog::WorkflowTrigger { cron: Some("0 9 * * *".into()), webhook: None, resource: None };
-        let response = app.call(&principal(), catalog::Request::Workflow(catalog::Workflow::Save { instance_ref: None, name: "explicit".into(), source: "async function main() {}".into(), triggers: Some(vec![trigger.clone()]), expected_revision: Some(0) })).await.unwrap();
-        assert_ne!(response.is_error, Some(true));
-        assert_eq!(app.workflows.get("explicit").unwrap().unwrap().triggers, Some(vec![trigger]));
-        assert_eq!(app.workflows.list_automations(Some("explicit")).unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn http_cookie_response_value_is_redacted_from_body_and_headers() {
-        let directory = tempfile::tempdir().unwrap();
-        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let run = app.jobs.admit("workflow", "cookie-test", None, Some(json!({"workflow":"sample"})), |_| false).unwrap().0;
-        let response = RawHttpResponse { status: 200, headers: BTreeMap::from([("x-echo".into(), vec!["cookie-secret".into()])]), cookies: vec![("sid".into(), "cookie-secret".into())], text: "{\"cookie\":\"cookie-secret\"}".into(), secrets: vec![] };
-        let projected = app.project_http_response(&run.id, "0:http", None, response).unwrap();
-        assert!(!projected.to_string().contains("cookie-secret"));
-        assert_eq!(projected["cookies"], json!([]));
-        assert!(app.workflows.list_state("sample").unwrap().is_empty());
-    }
-
-    #[test]
-    fn http_grant_uses_the_existing_mcp_state_dto() {
-        let request = catalog::dispatch("workflow_state_set", json!({
-            "name":"sample", "key":"auth", "value":"credential", "secret":true,
-            "metadata":{"httpOrigin":"https://example.com"},
-        })).unwrap();
-        let catalog::Request::Workflow(catalog::Workflow::StateSet { name, key, value, secret, metadata, .. }) = request.request else {
-            panic!("expected workflow state set");
-        };
-        let directory = tempfile::tempdir().unwrap();
-        let repo = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
-        let state = repo.set_state(&name, &key, value, secret, metadata, None, None, "grant").unwrap();
-        assert!(state.value.is_none());
-        let reference = state.secret_ref.unwrap();
-        assert_eq!(repo.resolve_secret(&name, "https://example.com", &reference, 1).unwrap().as_deref(), Some("credential"));
-        assert!(repo.resolve_secret(&name, "https://example.com:8443", &reference, 1).unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn http_cookies_are_isolated_by_run() {
-        let directory = tempfile::tempdir().unwrap();
-        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let definition = app.workflows.save_source("sample", "async function main() {}", Some(0)).unwrap();
-        let origin = "https://example.com";
-        let mut refs = Vec::new();
-        for value in ["first", "second"] {
-            let run = app.jobs.admit("workflow", value, None, Some(json!({"workflow":"sample","definition_revision":definition.revision})), |_| false).unwrap().0;
-            let response = RawHttpResponse { status: 200, headers: BTreeMap::new(), cookies: vec![("sid".into(), value.into())], text: String::new(), secrets: vec![] };
-            refs.push(app.project_http_response(&run.id, "0:http", Some(origin), response).unwrap()["cookies"][0]["value"]["secretRef"].as_str().unwrap().to_owned());
-        }
-        assert_ne!(refs[0], refs[1]);
-        let identity = ("sample".into(), definition.revision);
-        assert_eq!(app.resolve_secret_ref(&identity, origin, &refs[0]).unwrap(), "first");
-        assert_eq!(app.resolve_secret_ref(&identity, origin, &refs[1]).unwrap(), "second");
-        assert!(app.resolve_secret_ref(&("other".into(), definition.revision), origin, &refs[0]).is_err());
-        assert!(app.resolve_secret_ref(&identity, "https://other.example", &refs[0]).is_err());
-        assert!(app.resolve_secret_ref(&identity, origin, "env:PATH").is_err());
-        app.workflows.delete("sample", definition.revision).unwrap();
-        assert!(app.resolve_secret_ref(&identity, origin, &refs[0]).is_err());
-    }
-
-    #[tokio::test]
-    async fn state_set_rejects_invalid_expected_revision() {
-        let directory = tempfile::tempdir().unwrap();
-        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let run = app.jobs.admit("workflow", "revision-test", None, Some(json!({"workflow":"sample"})), |_| false).unwrap().0;
-        let call = PendingCall { key: "0:state.set".into(), kind: "state.set".into(), args: json!({"key":"cursor","value":1,"expectedRevision":-1}), issued_rev: 0 };
-        assert!(app.execute_state(&run.id, &call).is_err());
-        assert!(app.workflows.list_state("sample").unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn deleted_workflow_recreation_never_reuses_revision() {
-        let directory = tempfile::tempdir().unwrap();
-        let repo = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
-        let first = repo.save_source("sample", "async function main() {}", Some(0)).unwrap();
-        repo.delete("sample", first.revision).unwrap();
-        let next = repo.save_source("sample", "async function main() {}", Some(0)).unwrap();
-        assert!(next.revision > first.revision);
-        assert!(repo.delete("sample", first.revision).is_err());
-    }
-
-    #[tokio::test]
-    async fn selected_workflow_cannot_admit_after_same_source_recreation() {
-        let directory = tempfile::tempdir().unwrap();
-        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let source = "async function main() { return 42; }";
-        let selected = app.workflows.save_source("sample", source, Some(0)).unwrap();
-        app.workflows.delete("sample", selected.revision).unwrap();
-        let current = app.workflows.save_source("sample", source, Some(0)).unwrap();
-        assert!(app.start_selected_workflow(selected, Value::Null, None, None).is_err());
-        assert!(app.jobs.list().unwrap().is_empty());
-        let run = app.start_selected_workflow(current, Value::Null, None, None).unwrap();
-        assert_eq!(terminal(&app, &run.id).await.state, JobState::Completed);
-    }
-    #[test]
-    fn state_receipt_survives_later_write_and_restart() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("workflows.json");
-        let repo = WorkflowRepository::open(&path).unwrap();
-        let first = repo.set_state("sample", "cursor", json!(1), false, None, None, None, "request-1").unwrap();
-        repo.set_state("sample", "cursor", json!(2), false, None, None, None, "request-2").unwrap();
-        let repo = WorkflowRepository::open(&path).unwrap();
-        let replay = repo.set_state("sample", "cursor", json!(1), false, None, None, None, "request-1").unwrap();
-        assert_eq!(replay, first);
-        assert_eq!(repo.list_state("sample").unwrap()[0].value, Some(json!(2)));
-    }
-    #[test]
-    fn recreated_workflow_does_not_inherit_state() {
-        let directory = tempfile::tempdir().unwrap();
-        let repo = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
-        let first = repo.save_source("sample", "async function main() {}", Some(0)).unwrap();
-        repo.set_state("sample", "cursor", json!(1), false, None, None, None, "request-1").unwrap();
-        repo.delete("sample", first.revision).unwrap();
-        repo.save_source("sample", "async function main() {}", Some(0)).unwrap();
-        assert!(repo.list_state("sample").unwrap().is_empty());
-        repo.set_state("sample", "cursor", json!(2), false, None, None, None, "request-1").unwrap();
-        assert!(repo.set_state_for_revision("sample", "cursor", json!(3), false, None, None, Some("old"), "old-write", Some(first.revision), true).is_err());
-        let current = repo.list_state("sample").unwrap()[0].revision;
-        assert!(repo.delete_state_for_revision("sample", "cursor", current, Some("old-delete"), Some(first.revision)).is_err());
-        assert_eq!(repo.list_state("sample").unwrap()[0].value, Some(json!(2)));
-    }
-
-    #[test]
-    fn resumed_http_credential_lookup_requires_the_original_definition_lifetime() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = directory.path().join("owner.db");
-        let app = WorkflowApplication::open(&database).unwrap();
-        let origin = "https://example.com";
-        let source = "async function main() {}";
-        let original = app.workflows.save_source("sample", source, Some(0)).unwrap();
-        let grant = |value| {
-            app.workflows.set_state("sample", "credential", json!(value), true,
-                Some(json!({"httpOrigin":origin})), None, None, value).unwrap().secret_ref.unwrap()
-        };
-        let reference = grant("fake-original");
-        app.workflows.delete("sample", original.revision).unwrap();
-        let replacement = app.workflows.save_source("sample", source, Some(0)).unwrap();
-        assert_eq!(grant("fake-replacement"), reference);
-        let admit = |key, metadata| {
-            app.jobs.admit("workflow", key, None, Some(metadata), |_| false).unwrap().0.id
-        };
-        let old = admit("old", json!({"workflow":"sample","definition_revision":original.revision}));
-        let legacy = admit("legacy", json!({"workflow":"sample"}));
-        let current = admit("current", json!({"workflow":"sample","definition_revision":replacement.revision}));
-        drop(app);
-        let app = WorkflowApplication::open(&database).unwrap();
-        let resolve = |id: &str| {
-            let identity = app.workflow_identity_for_run(id)?;
-            app.resolve_secret_ref(&identity, origin, &reference)
-        };
-        assert!(resolve(&old).is_err());
-        assert!(resolve(&legacy).is_err());
-        assert_eq!(resolve(&current).unwrap(), "fake-replacement");
-    }
-
-    #[test]
-    fn resumed_state_reads_require_the_original_definition_lifetime() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = directory.path().join("owner.db");
-        let app = WorkflowApplication::open(&database).unwrap();
-        let source = "async function main() {}";
-        let original = app.workflows.save_source("sample", source, Some(0)).unwrap();
-        let admit = |key, metadata| {
-            app.jobs.admit("workflow", key, None, Some(metadata), |_| false).unwrap().0.id
-        };
-        let old = admit("old", json!({"workflow":"sample","definition_revision":original.revision}));
-        let legacy = admit("legacy", json!({"workflow":"sample"}));
-        app.workflows.delete("sample", original.revision).unwrap();
-        let replacement = app.workflows.save_source("sample", source, Some(0)).unwrap();
-        let current = admit("current", json!({"workflow":"sample","definition_revision":replacement.revision}));
-        app.workflows.save_source("sample", source, Some(replacement.revision)).unwrap();
-        app.workflows.set_state("sample", "cursor", json!(42), false, None, None, None, "fake-write").unwrap();
-        drop(app);
-        let app = WorkflowApplication::open(&database).unwrap();
-        for kind in ["state.get", "state.list"] {
-            let call = PendingCall { key: format!("0:{kind}"), kind: kind.into(), args: json!({"key":"cursor"}), issued_rev: 0 };
-            assert!(app.execute_state(&old, &call).is_err(), "{kind} accepted a deleted lifetime");
-            assert!(app.execute_state(&legacy, &call).is_err(), "{kind} accepted a legacy run");
-            assert!(!app.execute_state(&current, &call).unwrap().is_null());
-        }
-    }
-
-    #[tokio::test]
-    async fn state_replay_keeps_the_original_write_key_after_restart() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = directory.path().join("owner.db");
-        let mut app = WorkflowApplication::open(&database).unwrap();
-        let raw_source = "async function main() { const key = await state.get('pointer'); await state.set(String(key), 42); }";
-        let definition = app.workflows.save_source("sample", raw_source, Some(0)).unwrap();
-        let source = compile_workflow(raw_source).unwrap();
-        let pointer = |app: &WorkflowApplication, key: &str| {
-            app.workflows.set_state("sample", "pointer", json!(key), false, None, None, None, key).unwrap();
-        };
-        pointer(&app, "original");
-        app.immediate_test_effect = Some(Arc::new(|| panic!("simulated crash after state write")));
-        let run = app.jobs.admit("workflow", "state-replay", None, Some(json!({"workflow":"sample", "source":source, "definition_revision":definition.revision})), |_| false).unwrap().0;
-        app.jobs.update(&run.id, |job| job.state = JobState::Running).unwrap();
-        let task_app = app.clone_for_task();
-        let id = run.id.clone();
-        assert!(tokio::spawn(async move { task_app.advance(id, source, Journal::new()).await }).await.is_err());
-        assert_eq!(app.workflows.state_value("sample", "original", definition.revision).unwrap(), Some(json!(42)));
-        drop(app);
-        let reopened = WorkflowApplication::open(&database).unwrap();
-        pointer(&reopened, "replacement");
-        reopened.tick();
-        assert_eq!(terminal(&reopened, &run.id).await.state, JobState::Completed);
-        assert_eq!(reopened.workflows.state_value("sample", "replacement", definition.revision).unwrap(), None);
-    }
-
-    #[test]
-    fn cookie_capture_overflow_preserves_the_entire_store() {
-        let directory = tempfile::tempdir().unwrap();
-        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let definition = app.workflows.save_source("sample", "async function main() {}", Some(0)).unwrap();
-        let origin = "https://example.com";
-        let run = app.jobs.admit("workflow", "cookie-overflow", None, Some(json!({
-            "workflow": "sample", "definition_revision": definition.revision,
-        })), |_| false).unwrap().0;
-        for index in 0..63 {
-            app.workflows.set_state("sample", &format!("__http_cookie/fixture/{index}"), json!("existing"), true,
-                Some(json!({"httpOrigin": origin, "definitionRevision": definition.revision})), None, None, "fixture").unwrap();
-        }
-        let before = fs::read(&app.workflows.path).unwrap();
-        let response = RawHttpResponse { status: 200, headers: Default::default(), text: String::new(), secrets: Vec::new(),
-            cookies: vec![("first".into(), "one".into()), ("second".into(), "two".into())] };
-        assert!(app.project_http_response(&run.id, "call", Some(origin), response).is_err());
-        assert_eq!(fs::read(&app.workflows.path).unwrap(), before);
-    }
-
-    #[test]
-    fn immediate_admission_decisions_are_data_only() {
-        use ImmediateAdmissionDecision::*;
-        for (state, busy, intent, expected) in [
-            (JobState::Running, false, false, Dispatch),
-            (JobState::Running, true, true, Busy),
-            (JobState::Running, false, true, Unconfirmed),
-            (JobState::Cancelling, false, false, Stopped),
-            (JobState::Cancelling, false, true, Stopped),
-            (JobState::Cancelled, false, false, Stopped),
-            (JobState::Interrupted, false, true, Stopped),
-            (JobState::Failed, false, false, Stopped),
-        ] {
-            assert_eq!(immediate_admission_decision(&state, busy, intent), expected);
-        }
-    }
-
-    #[test]
-    fn immediate_reconciliation_keeps_unknown_outcomes_out_of_cancelled() {
-        for (intent, answer, expected) in [
-            (false, None, JobState::Cancelled),
-            (true, None, JobState::Failed),
-            (true, Some(json!({"ok":true,"value":null})), JobState::Cancelled),
-            (true, Some(json!({"ok":false,"error":"known refusal"})), JobState::Cancelled),
-            (true, Some(json!({"ok":false,"error":UNCONFIRMED_EXTERNAL_EFFECT})), JobState::Failed),
-        ] {
-            let mut journal = serde_json::Map::new();
-            if let Some(answer) = answer { journal.insert("call".into(), answer); }
-            let mut job = JobRecord {
-                id:"run".into(), kind:"workflow".into(), request_key:"key".into(),
-                state:JobState::Cancelling, created_at_ms:1, updated_at_ms:2, owner_session_id:None,
-                progress:0, status_message:None, metadata:None, error:None,
-                result:Some(json!({"journal":journal,"pending":[{"key":"call","kind":"browser","args":{}}],
-                    "dispatch":{"call":{"immediate_intent":intent}}})),
-            };
-            if immediate_requires_reconciliation(&job) {
-                mark_immediate_reconciliation(&mut job);
-                assert!(finalization_drains_ai(&job));
-                // A repeated explicit STOP may erase the first marker; durable
-                // intent/receipt evidence must still choose Failed at the end.
-                job.metadata.as_mut().unwrap().as_object_mut().unwrap().remove("native_finalization");
-                assert!(immediate_requires_reconciliation(&job));
-                mark_immediate_reconciliation(&mut job);
-            }
-            native_exec::finish_cancellation(&mut job);
-            assert_eq!(job.state, expected);
-            if expected == JobState::Failed {
-                assert_eq!(job.error.as_deref(), Some(UNCONFIRMED_EXTERNAL_EFFECT));
-            }
-        }
-    }
-
-    #[test]
-    fn browser_error_mapping_uses_the_shared_host_barrier() {
-        use crate::application::fleet::relay::RelayCallFailure::*;
-        for (failure, expected) in [
-            (BeforeAdmission("gptadmin_context_missing"), "gptadmin_context_missing"),
-            (BeforeAdmission("gptadmin_deadline"), "gptadmin_deadline"),
-            (OutcomeUnknown("gptadmin_deadline"), UNCONFIRMED_EXTERNAL_EFFECT),
-            (OutcomeUnknown("gptadmin_rpc_failed"), UNCONFIRMED_EXTERNAL_EFFECT),
-        ] {
-            assert_eq!(browser_relay_outcome(Err(failure)), Err(expected.to_owned()));
-        }
-        assert_eq!(browser_relay_outcome(Ok(json!({"receipt":"confirmed"}))), Ok(json!({"receipt":"confirmed"})));
-    }
-
-    #[test]
-    fn immediate_admission_and_receipt_preserve_integrated_observations() {
-        for stable_exec_order in [false, true] {
-            let call = PendingCall {
-                key: "browser".into(), kind: "browser".into(), args: json!({"tool":"effect"}), issued_rev: 0,
-            };
-            let mut child = JournalValue::Ok {
-                ok: true, value: json!("durable child"), rev: 7, issued_rev: 3,
-            };
-            if stable_exec_order {
-                child = JournalValue::Sequenced {
-                    settlement: JournalSettlement { order: 4, result: Box::new(child) },
-                };
-            }
-            let current = json!({
-                "source":"compiled", "journal":{"child":child},
-                "pending":[
-                    {"key":"child","kind":"agent.run","args":{"prompt":"durable"},"issued_rev":2},
-                    {"key":"browser","kind":"browser","args":{"tool":"effect"},"issued_rev":5}
-                ],
-                "dispatch":{"child":{"session_ref":"durable-session","delivery_key":"exact-delivery"}},
-                "artifacts":{"proof":"keep"}, "generations":{"child":4},
-                "stable_exec_order":stable_exec_order,
-            });
-            let snapshot = json!({
-                "source":"compiled", "journal":{
-                    "child":{"ok":true,"value":"stale child","rev":1,"issued_rev":0},
-                    "local":{"ok":true,"value":"local report","rev":6,"issued_rev":3}
-                },
-                "pending":[call],
-                "dispatch":{"child":{"session_ref":"stale-session","delivery_key":"stale-delivery"},
-                    "browser":{"immediate_intent":true}},
-                "artifacts":{}, "generations":{}, "stable_exec_order":stable_exec_order,
-            });
-            let mut admitted = immediate_intent_snapshot(Some(&current), &snapshot, &call.key, stable_exec_order).unwrap();
-            for field in ["artifacts", "generations"] {
-                assert_eq!(admitted[field], current[field]);
-            }
-            assert_eq!(admitted["dispatch"]["child"], current["dispatch"]["child"]);
-            assert_eq!(admitted["pending"], current["pending"]);
-            assert_eq!(admitted["journal"]["child"], current["journal"]["child"]);
-            let mut journal: Journal = serde_json::from_value(admitted["journal"].clone()).unwrap();
-            assert_eq!(journal["local"].revision(), 8);
-            assert_eq!(journal["local"].issued_revision(), 3);
-            let mut fresh_current = current.clone();
-            fresh_current["pending"].as_array_mut().unwrap().remove(1);
-            let mut fresh_snapshot = snapshot.clone();
-            fresh_snapshot["pending"][0]["issued_rev"] = json!(6);
-            let rebased = immediate_intent_snapshot(Some(&fresh_current), &fresh_snapshot, &call.key, stable_exec_order).unwrap();
-            assert_eq!(rebased["pending"][1]["issued_rev"], 8);
-            assert_eq!(rebased["pending"][0], current["pending"][0]);
-            // A sibling receipt can arrive after admission and before this
-            // effect's receipt. Its identity and settlement must remain exact.
-            let mut concurrent = JournalValue::Ok {
-                ok: true, value: json!("new sibling"), rev: 20, issued_rev: 4,
-            };
-            if stable_exec_order {
-                concurrent = JournalValue::Sequenced {
-                    settlement: JournalSettlement { order: 10, result: Box::new(concurrent) },
-                };
-            }
-            journal.insert("concurrent".into(), concurrent.clone());
-            admitted["journal"] = json!(journal);
-            admitted["dispatch"]["child"]["last_message_id"] = json!("new observation");
-            let answer = JournalValue::Ok { ok: true, value: json!("receipt"), rev: 0, issued_rev: 0 };
-            let saved = immediate_receipt_journal(&admitted, &call, &answer, stable_exec_order).unwrap();
-            assert_eq!(saved["child"], child);
-            assert_eq!(saved["concurrent"], concurrent);
-            assert_eq!(saved["local"], journal["local"]);
-            assert_eq!(saved["browser"].revision(), 21);
-            assert_eq!(saved["browser"].issued_revision(), 5);
-            assert_eq!(matches!(saved["browser"], JournalValue::Sequenced { .. }), stable_exec_order);
-            if let JournalValue::Sequenced { settlement } = &saved["browser"] {
-                assert_eq!(settlement.order, 11);
-            }
-            admitted["journal"] = json!(saved);
-            let repeated = JournalValue::Err {
-                ok: false, error: UNCONFIRMED_EXTERNAL_EFFECT.into(), rev: 0, issued_rev: 0,
-            };
-            assert_eq!(immediate_receipt_journal(&admitted, &call, &repeated, stable_exec_order), Some(saved));
-            assert_eq!(admitted["dispatch"]["child"]["last_message_id"], "new observation");
-            let mut conflict = snapshot.clone();
-            conflict["pending"][0]["args"] = json!({"tool":"different effect"});
-            assert!(immediate_intent_snapshot(Some(&current), &conflict, &call.key, stable_exec_order).is_none());
-        }
-    }
+    include!("workflows/tests/synchronous.rs");
 
     fn immediate_fixture(app: &WorkflowApplication, key: &str, source: &str) -> (JobRecord, String) {
         let compiled = compile_workflow(source).unwrap();
@@ -10765,6 +8771,7 @@ mod tests {
         assert_eq!(saved.state, JobState::Completed);
         assert_eq!(saved.result, Some(json!("ready")));
     }
+
     #[tokio::test]
     async fn resource_disconnect_reconciles_and_cancel_closes_stream() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10847,6 +8854,7 @@ mod tests {
         }
         assert!(second_tx.is_closed());
     }
+
     #[tokio::test]
     async fn disabled_resource_wait_returns_an_error_without_a_deadline() {
         let dir = tempfile::tempdir().unwrap();
@@ -10947,6 +8955,7 @@ mod tests {
             "resource wait deadline exceeded"
         );
     }
+
     #[tokio::test]
     async fn resource_journal_answer_survives_restart_before_continuation() {
         let directory = tempfile::tempdir().unwrap();
@@ -10973,6 +8982,7 @@ mod tests {
         assert_eq!(saved.state, JobState::Completed);
         assert_eq!(saved.result, Some(json!("saved")));
     }
+
     #[tokio::test]
     async fn workflow_run_persists_waiting_sleep_state() {
         let directory = tempfile::tempdir().unwrap();
@@ -11418,6 +9428,7 @@ mod tests {
     struct SlowCompletion;
 
     struct HeldCompletion(Arc<AtomicBool>, Arc<AtomicBool>);
+
     impl WorkflowCompletionReader for HeldCompletion {
         fn completion(
             &self,
@@ -11831,9 +9842,10 @@ mod tests {
         child_question: String,
         child_final: String,
     }
-    include!("workflow_question_race_test.rs");
+
     /// Scripted leader and child sessions with recorded deliveries.
     struct QuestionFixture(Mutex<QuestionFixtureState>);
+
     impl QuestionFixture {
         fn new(leader_verdicts: &[&str], child_question: &str, child_final: &str) -> Arc<Self> {
             Arc::new(Self(Mutex::new(QuestionFixtureState {
@@ -11851,12 +9863,14 @@ mod tests {
             self.0.lock().unwrap().requests.clone()
         }
     }
+
     fn fixture_key(native_or_session: &str) -> String {
         native_or_session
             .trim_end_matches("-native")
             .trim_end_matches("-session")
             .to_owned()
     }
+
     impl ApplicationPort for QuestionFixture {
         fn call<'a>(
             &'a self,
@@ -11901,6 +9915,7 @@ mod tests {
             })
         }
     }
+
     impl WorkflowCompletionReader for QuestionFixture {
         fn completion(
             &self,
@@ -11937,6 +9952,7 @@ mod tests {
             Ok(None)
         }
     }
+
     fn question_host(directory: &Path, fixture: Arc<QuestionFixture>) -> Arc<WorkflowApplication> {
         Arc::new(
             WorkflowApplication::open(&directory.join("owner.db"))
@@ -11955,6 +9971,7 @@ mod tests {
                 }),
         )
     }
+
     async fn wait_until(application: &Arc<WorkflowApplication>, check: impl Fn() -> bool) {
         for _ in 0..1000 {
             application.tick();
@@ -11965,6 +9982,7 @@ mod tests {
         }
         panic!("condition was not reached");
     }
+
     fn deliveries(requests: &[Value]) -> Vec<Value> {
         requests
             .iter()
@@ -11972,6 +9990,7 @@ mod tests {
             .cloned()
             .collect()
     }
+
     #[tokio::test]
     async fn leader_answers_child_question_in_the_same_session() {
         let directory = tempfile::tempdir().unwrap();
@@ -12056,6 +10075,7 @@ mod tests {
                 .contains("Answer from the workflow leader: blue")
         );
     }
+
     #[tokio::test]
     async fn escalated_question_resolves_through_workflow_answer() {
         let directory = tempfile::tempdir().unwrap();
@@ -12149,6 +10169,7 @@ mod tests {
                     .contains("eu-west")
         }));
     }
+
     #[tokio::test]
     async fn question_without_leader_waits_for_the_human() {
         let directory = tempfile::tempdir().unwrap();
@@ -12199,6 +10220,7 @@ mod tests {
         assert_eq!(done.state, JobState::Completed, "{done:?}");
         assert_eq!(done.result.unwrap(), json!("Proceeded."));
     }
+
     #[tokio::test]
     async fn two_questions_to_one_leader_are_serialized() {
         let directory = tempfile::tempdir().unwrap();
@@ -12251,6 +10273,7 @@ mod tests {
         let second_answer = deliveries.iter().position(|delivery| delivery["request_key"].as_str().is_some_and(|key| key.contains(":q2") && key.starts_with("wf-answer:"))).expect("second answer never reached the child");
         assert!((first_ask < first_answer && first_answer < second_ask && second_ask < second_answer) || (second_ask < second_answer && second_answer < first_ask && first_ask < first_answer), "leader questions overlapped");
     }
+
     #[tokio::test]
     async fn non_codex_dispatch_omits_unsupported_create_options() {
         let directory = tempfile::tempdir().unwrap();
@@ -12822,6 +10845,7 @@ mod tests {
             .unwrap();
         assert_eq!(status["run"]["last_report"], json!({"count": 2}));
     }
+
     #[test]
     fn report_helper_suspends_through_run_step() {
         let StepResult::Suspended(pending) = run_step(
@@ -12910,6 +10934,7 @@ mod tests {
             JobState::Cancelling
         );
     }
+
     #[tokio::test]
     async fn main_without_return_completes_with_null() {
         let directory = tempfile::tempdir().unwrap();
@@ -12997,6 +11022,7 @@ mod tests {
         assert_eq!(done.state, JobState::Failed);
         assert!(done.error.unwrap().starts_with("cpu_budget_exceeded:"));
     }
+
     #[tokio::test]
     async fn manual_retry_uses_requested_cpu_budget() {
         let directory = tempfile::tempdir().unwrap();
@@ -13011,6 +11037,7 @@ mod tests {
         assert_eq!(start(None).unwrap().id, job.id);
         assert_eq!(start(Some(30)).unwrap_err(), "workflow_request_key_conflict");
     }
+
     #[tokio::test]
     async fn exported_cpu_budget_stops_spinning_workflow() {
         let directory = tempfile::tempdir().unwrap();
@@ -13020,6 +11047,7 @@ mod tests {
         assert_eq!(done.state, JobState::Failed);
         assert!(done.error.unwrap().starts_with("cpu_budget_exceeded:"));
     }
+
     #[tokio::test]
     async fn exported_cpu_budget_interrupts_top_level_loop() {
         let directory = tempfile::tempdir().unwrap();
@@ -13029,6 +11057,7 @@ mod tests {
         assert_eq!(done.state, JobState::Failed);
         assert!(done.error.unwrap().starts_with("cpu_budget_exceeded:"));
     }
+
     #[tokio::test]
     async fn cpu_budget_does_not_count_time_spent_waiting() {
         let directory = tempfile::tempdir().unwrap();
@@ -13983,6 +12012,7 @@ mod tests {
         assert!(!poll_matches(&after, &call.key, &dispatch));
         assert_eq!(after.result.unwrap()["journal"], json!({}));
     }
+
     #[tokio::test]
     async fn spinner_status_and_cancel_remain_responsive() {
         let directory = tempfile::tempdir().unwrap();
@@ -14059,8 +12089,6 @@ mod tests {
             start.elapsed()
         );
     }
-
-    include!("workflows/tests/synchronous.rs");
 
     #[tokio::test]
     async fn waiting_workflow_without_snapshot_fails() {
@@ -17495,6 +15523,7 @@ mod tests {
         jobs: Arc<JobRegistry>,
         calls: Arc<AtomicUsize>,
     }
+
     impl WorkflowCallback for ReviewPostCallCheckpoint {
         fn send(&self, _: &str, _: &str, _: &str) -> Result<Value, String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
