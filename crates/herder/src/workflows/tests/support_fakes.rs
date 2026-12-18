@@ -339,3 +339,81 @@ impl WorkflowCompletionReader for QuestionFixture {
         Ok(None)
     }
 }
+
+/// Answers shaped like the live `sessions list` and `session status` of herder.
+pub(super) struct FakeReads;
+
+impl ApplicationPort for FakeReads {
+    fn call<'a>(
+        &'a self,
+        _: &'a ConnectionIdentity,
+        request: catalog::Request,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            let now = unix_ms() as i64;
+            let hour = 3_600_000;
+            match request {
+                catalog::Request::Sessions(catalog::Sessions::List { .. }) => {
+                    let row = |session_ref: &str, title: &str| json!({"session_ref": session_ref, "title": title, "model": "m", "lastActivity": null});
+                    Some(CallToolResult::structured(json!({
+                        "complete": true,
+                        "sessions": [
+                            row("session:stuck", "Stuck"),
+                            row("session:fresh", "Fresh"),
+                            row("session:failed", "Failed"),
+                            row("session:answered", "Answered"),
+                            row("session:silent", "Silent"),
+                            row("session:idle", "Never started"),
+                            row("session:closed", "Closed")
+                        ]
+                    })))
+                }
+                catalog::Request::Session(catalog::Session::Status { session_ref }) => {
+                    let status = |status: &str,
+                                  ago: i64,
+                                  assistant: Option<&str>,
+                                  failure: Value| {
+                        Some(CallToolResult::structured(json!({
+                            "status": status,
+                            "event": status,
+                            "lastActivityAt": now - ago,
+                            "finishedAt": if status == "running" { Value::Null } else { json!(now) },
+                            "assistant": assistant,
+                            "failure": failure,
+                            "model": "m",
+                            "counts": {"errors": 0, "messages": 3, "toolCalls": 5}
+                        })))
+                    };
+                    match session_ref.as_str() {
+                        "session:stuck" => {
+                            status("running", 2 * hour, Some("working"), Value::Null)
+                        }
+                        "session:fresh" => {
+                            status("running", 60_000, Some("working"), Value::Null)
+                        }
+                        "session:failed" => status(
+                            "completed",
+                            hour,
+                            Some("partial"),
+                            json!({"code": "provider_error"}),
+                        ),
+                        "session:answered" => {
+                            status("completed", hour, Some("done"), Value::Null)
+                        }
+                        "session:silent" => status("completed", hour, None, Value::Null),
+                        // Created but never given a turn: not a session that ended.
+                        "session:idle" => status("notLoaded", 0, None, Value::Null),
+                        "session:closed" => Some(CallToolResult::structured_error(
+                            json!({"code": "unauthorized", "host": "node"}),
+                        )),
+                        other => panic!("unexpected status read {other}"),
+                    }
+                }
+                catalog::Request::Search(catalog::Search::Search { .. }) => {
+                    Some(CallToolResult::structured(json!({"hits":[]})))
+                }
+                other => panic!("unexpected read {other:?}"),
+            }
+        })
+    }
+}
