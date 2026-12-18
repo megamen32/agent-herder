@@ -18,3 +18,4 @@ pub mod journal;
 pub mod resume;
 pub mod store_model;
 pub mod graph;
+pub mod schedule;
