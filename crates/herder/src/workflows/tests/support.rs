@@ -339,3 +339,72 @@ pub(super) fn fixture_repository(repo: &Path) {
     ]);
     git(&["branch", "-q", "-D", "remote-work"]);
 }
+
+pub(super) fn retry_host(
+    directory: &Path,
+    child: &Arc<RetryingChild>,
+    reader: Arc<dyn WorkflowCompletionReader>,
+) -> WorkflowApplication {
+    WorkflowApplication::open(&directory.join("owner.db"))
+        .unwrap()
+        .with_host(WorkflowHost {
+            identity: principal(),
+            create: child.clone(),
+            create_resolver: None,
+            deliver: child.clone(),
+            mcp: None,
+            callback: None,
+            reader,
+            instance_ref: "test-instance".into(),
+            cwd: directory.to_string_lossy().into_owned(),
+            reads: OnceLock::new(),
+        })
+}
+
+pub(super) fn first_dispatch(application: &WorkflowApplication, id: &str) -> Value {
+    application
+        .jobs
+        .get(id)
+        .unwrap()
+        .unwrap()
+        .result
+        .unwrap_or_default()["dispatch"]["0:agent.ask"]
+        .clone()
+}
+
+pub(super) async fn wait_for_dispatch(application: &WorkflowApplication, id: &str, field: &str) {
+    for _ in 0..100 {
+        if first_dispatch(application, id)[field] == true {
+            return;
+        }
+        application.tick();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "dispatch did not set {field}: {:?}",
+        first_dispatch(application, id)
+    );
+}
+
+pub(super) async fn workflow_retry_case(error: &'static str, route: &str) -> (JobRecord, Vec<Value>) {
+    let directory = tempfile::tempdir().unwrap();
+    let child = Arc::new(RetryingChild::default());
+    let application = retry_host(
+        directory.path(),
+        &child,
+        Arc::new(RetryObservation {
+            events: child.clone(),
+            error,
+            terminal: true,
+        }),
+    );
+    let source = format!(
+        "async function main() {{ return await ask('original prompt', {{ route: {route} }}); }}"
+    );
+    let run = application
+        .start_run("workflow-retry".into(), source, Value::Null)
+        .unwrap();
+    let done = terminal_with_ticks(&application, &run.id).await;
+    let events = child.0.lock().unwrap().clone();
+    (done, events)
+}
