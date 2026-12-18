@@ -1,0 +1,35 @@
+use super::*;
+use crate::auth::identity::{PrincipalId, VerifiedPrincipal};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+mod support;
+mod support_fakes;
+mod resume_journal;
+mod artifacts_and_definitions;
+mod admission_and_cron;
+mod cron_state_receipts;
+mod immediate_effects;
+mod http_repository_blocks;
+mod resource_waits;
+mod native_capacity;
+mod question_leader;
+mod dispatch_correction;
+mod report_cpu_cancel;
+mod cancel_create_recovery;
+mod cancel_native_poll;
+mod builtin_git_diff;
+mod builtin_lead_reads;
+mod effort_review_schema;
+mod retry_keys_lost_ack;
+mod retry_catalog_fallback;
+mod timeouts_failures;
+mod native_exec_access;
+mod review_effect_barriers;
+use support::*;
+use support_fakes::*;
+
+include!("baseline.rs");
+include!("receipts.rs");
+include!("cron_restart.rs");
+include!("../../workflow_question_race_test.rs");
+include!("synchronous.rs");
