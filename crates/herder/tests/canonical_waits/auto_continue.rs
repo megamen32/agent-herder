@@ -116,6 +116,8 @@ enum Case {
     /// The turn starts and finishes between two checks: the watchdog never sees it run, but
     /// the input is newer than anything it knew at its start.
     Missed,
+    /// The acknowledgement of the continuation is lost for good, then the page moves on.
+    Unproven,
     /// No snapshot at all: the watchdog waits for a long enough run, then continues once with
     /// a warning instead of asking a person.
     Blind,
@@ -208,7 +210,7 @@ async fn run(case: Case) {
             _ => 0,
         }),
     });
-    if case == Case::LostAck {
+    if matches!(case, Case::LostAck | Case::Unproven) {
         o.native.lost_ack.store(true, Ordering::SeqCst);
     }
     // The operator may switch the mode between two checks.
@@ -323,7 +325,7 @@ async fn run(case: Case) {
         tick().tick(&identity()).await;
     }
     let continuations = match case {
-        Case::Continue | Case::Stalled | Case::Limit | Case::LostAck | Case::Progress | Case::Starved => 1,
+        Case::Continue | Case::Stalled | Case::Limit | Case::LostAck | Case::Progress | Case::Starved | Case::Unproven => 1,
         Case::CloudParent => 1,
         _ => 0,
     };
@@ -341,7 +343,7 @@ async fn run(case: Case) {
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
     };
-    if continuations == 1 && case != Case::LostAck && case != Case::GivesUp {
+    if continuations == 1 && !matches!(case, Case::LostAck | Case::Unproven | Case::GivesUp) {
         // An interim turn records no readiness: the run is going on.
         assert!(readiness().is_empty(), "{case:?}");
     }
@@ -487,6 +489,33 @@ async fn run(case: Case) {
             assert!(requests().is_empty());
             assert_eq!(sent().len(), 1);
         }
+        // The acknowledgement is lost for good: the continuation stays unproven.
+        Case::Unproven => {
+            due();
+            tick().tick(&identity()).await;
+            // The lost acknowledgement never gets a receipt. Once the settling window is over the
+            // watchdog goes on, binds the page to the message it shows, and the next answer is
+            // continued by the ordinary path: no question to a person, one more «продолжай».
+            for _ in 0..13 {
+                due();
+                tick().tick(&identity()).await;
+            }
+            answer("шаг два");
+            due();
+            tick().tick(&identity()).await;
+            let c = Connection::open(&o.store.db).unwrap();
+            let state: String = c
+                .query_row(
+                    "SELECT value_json FROM settings WHERE scope LIKE '%stall%' AND setting_key='session-auto'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let auto = &serde_json::from_str::<Value>(&state).unwrap()["auto"];
+            // A new answer after the unproven continuation was continued: the page moved on.
+            assert_eq!((auto["continued"].as_u64(), auto["asked"].as_bool()), (Some(2), Some(false)), "{state}");
+            assert!(requests().is_empty());
+        }
         // A new input that finishes between two checks is still watched.
         Case::Resting => {
             assert!(requests().is_empty());
@@ -537,11 +566,14 @@ async fn run(case: Case) {
         }
         _ => {}
     }
-    assert_eq!(
-        o.native.submits.load(Ordering::SeqCst),
-        usize::from(case == Case::Resting) + 1 + sent().len(),
-        "{case:?}"
-    );
+    // A lost acknowledgement is resubmitted under the same key, which the adapter does not count.
+    if case != Case::Unproven {
+        assert_eq!(
+            o.native.submits.load(Ordering::SeqCst),
+            usize::from(case == Case::Resting) + 1 + sent().len(),
+            "{case:?}"
+        );
+    }
     // A finished turn is never interrupted.
     assert_eq!(browser.interrupts.load(Ordering::SeqCst), 0, "{case:?}");
 }
@@ -565,6 +597,11 @@ async fn auto_continue_continues_a_turn_that_finished_between_two_checks() {
 #[tokio::test]
 async fn auto_continue_continues_once_after_a_long_run_without_a_snapshot() {
     run(Case::Blind).await;
+}
+
+#[tokio::test]
+async fn auto_continue_goes_on_after_an_unproven_continuation_when_the_page_moves() {
+    run(Case::Unproven).await;
 }
 
 #[tokio::test]
