@@ -54,9 +54,20 @@ class RunnerPlan(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'duplicate'):
             runners.plan(self.docs, self.new)
         del self.docs[Path('/authority/duplicate')]
-        del self.docs[Path('/authority/chatgpt-maha')]
+        del self.docs[Path('/authority/chatgpt-maha-srv')]
         with self.assertRaisesRegex(ValueError, 'missing'):
             runners.plan(self.docs, self.new)
+
+    def test_the_aliases_without_srv_may_be_dropped_from_the_launch(self):
+        for alias in ('chatgpt-maha', 'chatgpt-pro100'):
+            del self.docs[Path('/authority') / alias]
+        plan = runners.plan(self.docs, self.new)
+        self.assertEqual({p.name for p in plan}, runners.REQUIRED)
+        expected = {name: (str(self.new), 'new') for name in runners.REQUIRED}
+        rows = [(name, 1, str(self.new), 'new') for name in sorted(runners.REQUIRED)]
+        self.assertEqual(set(runners.verify(rows, expected)), runners.REQUIRED)
+        with self.assertRaisesRegex(ValueError, 'missing'):
+            runners.verify(rows[:1], expected)
 
     def test_wrong_live_hash_missing_or_duplicate_child_fails_acceptance(self):
         expected = {name: (str(self.new), 'correct') for name in runners.NAMES}

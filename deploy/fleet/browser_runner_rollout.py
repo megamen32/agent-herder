@@ -7,6 +7,9 @@ import stat
 import sys
 
 NAMES = {'chatgpt-maha', 'chatgpt-pro100', 'chatgpt-maha-srv', 'chatgpt-pro100-srv'}
+# The two runners that must always be launched; the aliases without -srv share their Chrome profiles
+# and may be dropped from the launch, after which a rollout covers only what is launched.
+REQUIRED = {'chatgpt-maha-srv', 'chatgpt-pro100-srv'}
 
 
 def select_profiles(explicit, active, paired, defaults):
@@ -30,8 +33,8 @@ def plan(docs, executable):
         changes[path] = json.dumps(profile, separators=(',', ':'), ensure_ascii=False).encode()
         if len(changes[path]) > 16384:
             raise ValueError(f'oversized profile: {name}')
-    if seen != NAMES:
-        raise ValueError(f'missing ChatGPT profiles: {sorted(NAMES - seen)}')
+    if not REQUIRED <= seen:
+        raise ValueError(f'missing ChatGPT profiles: {sorted(REQUIRED - seen)}')
     return changes
 
 
@@ -57,7 +60,7 @@ def verify(rows, expected, expect_missing=None):
         if name in found or expected.get(name) != (path, digest):
             raise ValueError(f'unexpected or duplicate runner: {name} pid={pid} {path} sha256={digest}')
         found[name] = {'pid': pid, 'sha256': digest, 'path': path}
-    missing = sorted(NAMES - found.keys() - allowed)
+    missing = sorted((REQUIRED | set(expected) & NAMES) - found.keys() - allowed)
     if missing:
         hint = '' if expect_missing is None else '; if expected, add ' + ' '.join(
             f'--expect-missing {name}' for name in missing)
@@ -133,7 +136,7 @@ def stage(paths, runner, previous_hash, new_hash, backup, pid, digest, write, ex
         if digest(executable) != previous_hash:
             raise ValueError(f'rollback runner changed: {executable}')
     live = verify(children(pid, digest), old, expect_missing)
-    for name in sorted(NAMES - live.keys()):
+    for name in sorted(set(old) - live.keys()):
         print(f'{name}: expected missing before promotion; required after restart', file=sys.stderr)
     selected = dict.fromkeys(paths)
     for path, data in changes.items():
@@ -150,7 +153,7 @@ def stage(paths, runner, previous_hash, new_hash, backup, pid, digest, write, ex
         selected[path] = target
     if any(path.read_bytes() != data for path, data in docs.items()):
         raise ValueError('profile changed during staging')
-    return [selected[p] or p for p in paths], {name: (str(runner), new_hash) for name in NAMES}
+    return [selected[p] or p for p in paths], {json.loads(data)['owner']['instance']: (str(runner), new_hash) for data in changes.values()}
 
 
 def prepare(args, launch, backup, pid, digest, write):
