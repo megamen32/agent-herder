@@ -63,8 +63,9 @@ async function useForeignDraft(request, {exact, surface, sameAccount}) {
     const clean = !!editor && !!form && !form.querySelector(preview) &&
       ![...document.querySelectorAll('input[type="file"]')].some(input => input.files?.length) &&
       !editor.querySelector('img,video,audio,canvas,svg,[contenteditable="false"]');
-    const settled = w?.scope !== request.scope || w.target !== null ||
-      !(w.outsideSend || (w.clicked && !w.confirmed) || (w.editor === editor && w.batch && !w.batch.changed));
+    const settled = w?.scope !== request.scope || w.target !== null || !useChatGptComposer.submissionUnsettled({
+      outsideSend: w.outsideSend, clicked: w.clicked, confirmed: w.confirmed, nowMs: Date.now(),
+      batchPending: w.editor === editor && w.batch && !w.batch.changed});
     const text = available ? readableForeignDraft(editor) : null;
     const decision = foreignDraftPlan({available, clean, settled, readable: text !== null,
       text, action: request.action, saved: request.text, prior: request.prior});
