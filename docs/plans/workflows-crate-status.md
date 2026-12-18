@@ -5,7 +5,7 @@
 ## Сделано
 - A01–A16 (#407–#432): журнал, resume, квитанции, компилятор, граф, блоки, состояние, schedule/cron, QuickJS-гость, HTTP-запросы.
 - Разбиение корня `workflows.rs` до ~110 строк и вынос тестов (#645–#685).
-- C02–C04: provider_error, model/digest/retry/timers, exec_receipt.
+- C02–C05: provider_error, model/digest/retry/timers, exec_receipt, journal (JournalValue, settlement, replay-ответы).
 - C01: пустой крейт `crates/workflows-core` (отдельный `[workspace]`, как `herder-http`), подключён зависимостью к `herder`.
 
 ## Осталось
@@ -16,7 +16,7 @@
 ## Порядок C04–C08 (зависимости)
 Журнал зависит от `ExecJournal`/`ExecError`/`PreparedExec` (из `native_receipt`) и `JournalSettlement`, поэтому:
 1. C04: `native_receipt` → `workflows_core::exec_receipt` (чистый, serde+sha2). Сделано.
-2. C05: `JournalValue`, `JournalSettlement`, `Journal`, чистые части `journal.rs` (`sequence_journal`, `stamp_journal`, `journal_revision`, `should_read_receipt`); `native_exec::ReplayLoader` остаётся в хосте, в ядро идёт через параметр-функцию.
+2. C05: `JournalValue`, `JournalSettlement`, `Journal`, чистые части `journal.rs` (`sequence_journal`, `stamp_journal`, `journal_revision`, `should_read_receipt`); `native_exec::ReplayLoader` остаётся в хосте, в ядро идёт через параметр-функцию. Сделано.
 3. C06: `resume` (чистая логика поверх `Journal`), `state`, `schedule` (чистые вычисления), `graph`, `definition`.
 4. C07: порты хоста (трейты ask/exec/wait/state) и модель эффектов.
 5. C08: редьюсер `step` и барьеры квитанций (B01–B05).

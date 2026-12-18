@@ -2,7 +2,7 @@ use super::*;
 
 pub use workflows_core::model::{PendingCall, StepResult};
 
-pub type Journal = BTreeMap<String, JournalValue>;
+pub use super::journal::Journal;
 
 pub(crate) const UNCONFIRMED_EXTERNAL_EFFECT: &str =
     "workflow_effect_unconfirmed: external call requires reconciliation after interrupted receipt";

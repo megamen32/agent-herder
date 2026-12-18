@@ -145,7 +145,7 @@ pub fn principal(identity: &ConnectionIdentity) -> Option<&str> {
     }
 }
 
-pub type ReplayLoader = Arc<dyn Fn(&ExecJournal) -> Result<Value, ExecError> + Send + Sync>;
+pub use super::journal::ReplayLoader;
 
 pub enum ExecCancellation {
     Pending(Value),
