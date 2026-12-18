@@ -228,3 +228,114 @@ impl ApplicationPort for RefusingSchemaCorrectionChild {
         })
     }
 }
+
+pub(super) struct QuestionFixtureState {
+    pub(super) requests: Vec<Value>,
+    pub(super) reads: BTreeMap<String, (bool, bool)>,
+    pub(super) leader_verdicts: std::collections::VecDeque<String>,
+    pub(super) child_question: String,
+    pub(super) child_final: String,
+}
+
+/// Scripted leader and child sessions with recorded deliveries.
+pub(super) struct QuestionFixture(pub(super) Mutex<QuestionFixtureState>);
+
+impl QuestionFixture {
+    pub(super) fn new(leader_verdicts: &[&str], child_question: &str, child_final: &str) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(QuestionFixtureState {
+            requests: Vec::new(),
+            reads: BTreeMap::new(),
+            leader_verdicts: leader_verdicts
+                .iter()
+                .map(|verdict| (*verdict).to_owned())
+                .collect(),
+            child_question: child_question.to_owned(),
+            child_final: child_final.to_owned(),
+        })))
+    }
+    pub(super) fn requests(&self) -> Vec<Value> {
+        self.0.lock().unwrap().requests.clone()
+    }
+}
+
+impl ApplicationPort for QuestionFixture {
+    fn call<'a>(
+        &'a self,
+        _: &'a ConnectionIdentity,
+        request: catalog::Request,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            let mut state = self.0.lock().unwrap();
+            match request {
+                catalog::Request::Create(catalog::Create::Named { name, .. }) => {
+                    state.requests.push(json!({"kind": "create", "name": name}));
+                    Some(CallToolResult::structured(json!({
+                        "session_ref": format!("{name}-session"),
+                        "native_session_id": format!("{name}-native"),
+                    })))
+                }
+                catalog::Request::Deliver(catalog::Deliver::Session {
+                    session_ref,
+                    request_key,
+                    message,
+                    ..
+                }) => {
+                    if request_key.starts_with("wf-answer:") {
+                        if let Some(read) = state.reads.get_mut(&fixture_key(&session_ref)) {
+                            read.1 = true;
+                        }
+                    }
+                    state.requests.push(json!({
+                        "kind": "deliver",
+                        "session_ref": session_ref,
+                        "request_key": request_key,
+                        "message": message,
+                    }));
+                    let receipt = format!("turn-{}", state.requests.len());
+                    Some(CallToolResult::structured(json!({
+                        "outcome": "confirmed",
+                        "native_receipt_id": receipt,
+                    })))
+                }
+                _ => Some(CallToolResult::structured(json!({"outcome": "confirmed"}))),
+            }
+        })
+    }
+}
+
+impl WorkflowCompletionReader for QuestionFixture {
+    fn completion(
+        &self,
+        native: &str,
+        _: Option<&str>,
+    ) -> Result<Option<WorkflowCompletion>, String> {
+        let mut state = self.0.lock().unwrap();
+        if native.contains("leader") {
+            return Ok(state
+                .leader_verdicts
+                .pop_front()
+                .map(|text| WorkflowCompletion {
+                    message_id: format!("leader-{}", state.requests.len()),
+                    text,
+                }));
+        }
+        let read = state
+            .reads
+            .entry(fixture_key(native))
+            .or_insert((false, false));
+        if !read.0 {
+            read.0 = true;
+            return Ok(Some(WorkflowCompletion {
+                message_id: "child-question".into(),
+                text: state.child_question.clone(),
+            }));
+        }
+        if read.1 {
+            return Ok(Some(WorkflowCompletion {
+                message_id: format!("child-final-{}", fixture_key(native)),
+                text: state.child_final.clone(),
+            }));
+        }
+        Ok(None)
+    }
+}
