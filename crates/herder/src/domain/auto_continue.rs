@@ -268,14 +268,21 @@ pub enum Pending {
     HandingOff,
     /// Still queued, or not the latest input yet.
     Wait,
+    /// It may have arrived: the background reconcile of unknown sends still has time to settle it.
+    Settling,
 }
+
+/// Checks (one `POLL` apart) to leave an unconfirmed send to that reconcile before a person is
+/// asked. The reconcile starts only after its own grace of 30 s and retries every 30 s, so this
+/// outlasts both; asking earlier reports a delivery that is merely not recorded yet.
+pub const SETTLE_CHECKS: u32 = 12;
 
 /// Reconcile a continuation sent on an earlier tick. `ours` says it is the
 /// latest input, `displaced` that another input took over; `delivery` is the
 /// stored state of its intent and `receipt` that its native receipt is stored.
 /// A delivery that may have reached the adapter without a receipt is never
 /// resent: a person decides.
-pub fn pending(ours: bool, displaced: bool, delivery: Option<&str>, receipt: bool) -> Pending {
+pub fn pending(ours: bool, displaced: bool, delivery: Option<&str>, receipt: bool, waits: u32) -> Pending {
     use Pending::*;
     if displaced {
         Displaced
@@ -288,6 +295,7 @@ pub fn pending(ours: bool, displaced: bool, delivery: Option<&str>, receipt: boo
     } else if ours {
         match (delivery, receipt) {
             (Some("confirmed" | "admitted"), true) => Delivered,
+            (Some("unknown"), false) if waits < SETTLE_CHECKS => Settling,
             _ => Ask,
         }
     } else {
@@ -520,28 +528,32 @@ mod tests {
         ] {
             assert_eq!(retry_due(enabled, 1000, 1800, failures), expected, "failures={failures}");
         }
-        for (ours, displaced, delivery, receipt, expected) in [
-            (true, false, Some("confirmed"), true, Pending::Delivered),
-            (true, false, Some("admitted"), true, Pending::Delivered),
-            (true, true, Some("admitted"), true, Pending::Displaced),
-            (false, false, None, false, Pending::NotSent),
-            (false, true, None, false, Pending::Displaced),
-            (false, true, Some("prepared"), false, Pending::Displaced),
-            (false, true, Some("rejected"), false, Pending::Displaced),
-            (false, false, Some("rejected"), false, Pending::Ask),
-            (false, false, Some("prepared"), false, Pending::NotSent),
-            (false, false, Some("unknown"), false, Pending::Wait),
-            (false, false, Some("confirmed"), false, Pending::Wait),
+        for (ours, displaced, delivery, receipt, waits, expected) in [
+            (true, false, Some("confirmed"), true, 0, Pending::Delivered),
+            (true, false, Some("admitted"), true, 0, Pending::Delivered),
+            (true, true, Some("admitted"), true, 0, Pending::Displaced),
+            (false, false, None, false, 0, Pending::NotSent),
+            (false, true, None, false, 0, Pending::Displaced),
+            (false, true, Some("prepared"), false, 0, Pending::Displaced),
+            (false, true, Some("rejected"), false, 0, Pending::Displaced),
+            (false, false, Some("rejected"), false, 0, Pending::Ask),
+            (false, false, Some("prepared"), false, 0, Pending::NotSent),
+            (false, false, Some("unknown"), false, 0, Pending::Wait),
+            (false, false, Some("confirmed"), false, 0, Pending::Wait),
+            // Ours with an unknown outcome: left to the reconcile for a while, then a person decides.
+            (true, false, Some("unknown"), false, 0, Pending::Settling),
+            (true, false, Some("unknown"), false, SETTLE_CHECKS - 1, Pending::Settling),
+            (true, false, Some("unknown"), false, SETTLE_CHECKS, Pending::Ask),
+            (true, false, Some("unknown"), false, u32::MAX, Pending::Ask),
             // Ours without proof: a person decides, and it is never resent.
-            (true, false, Some("unknown"), false, Pending::Ask),
-            (true, false, Some("unknown"), true, Pending::Ask),
-            (true, false, Some("confirmed"), false, Pending::Ask),
-            (true, false, Some("admitted"), false, Pending::Ask),
+            (true, false, Some("unknown"), true, 0, Pending::Ask),
+            (true, false, Some("confirmed"), false, 0, Pending::Ask),
+            (true, false, Some("admitted"), false, 0, Pending::Ask),
             // Still handing off, with or without us: watched for a bounded time.
-            (true, false, Some("dispatching"), false, Pending::HandingOff),
-            (true, false, Some("dispatching"), true, Pending::HandingOff),
+            (true, false, Some("dispatching"), false, 0, Pending::HandingOff),
+            (true, false, Some("dispatching"), true, 0, Pending::HandingOff),
         ] {
-            assert_eq!(pending(ours, displaced, delivery, receipt), expected, "{ours} {displaced} {delivery:?} {receipt}");
+            assert_eq!(pending(ours, displaced, delivery, receipt, waits), expected, "{ours} {displaced} {delivery:?} {receipt} {waits}");
         }
         assert!(!waited_out(MAX_HANDOFF_CHECKS - 1));
         assert!(waited_out(MAX_HANDOFF_CHECKS));
