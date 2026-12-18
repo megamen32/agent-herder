@@ -29,6 +29,8 @@ pub(crate) fn open_workflow_host(
             cwd: workspace.to_string_lossy().into_owned(),
             reads: std::sync::OnceLock::new(),
         });
+    // Registers the minute autopilot cron only when its flag is on; otherwise nothing is written.
+    application.register_autopilot_discovery()?;
     Ok(Arc::new(match native_exec {
         Some(native) => application.with_native_exec(native),
         None => application,

@@ -112,6 +112,9 @@ impl WorkflowApplication {
                     None => Err("git op is required".to_owned()),
                 }
             }
+            "autopilot.tick" => {
+                super::autopilot::tick_edge::run_native(self, super::util::unix_ms()).await
+            }
             "herder" => {
                 let tool = call.args["tool"]
                     .as_str()

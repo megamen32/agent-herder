@@ -53,6 +53,8 @@ declare function deliver(value: { session_ref: string; message: string } | { ses
 declare function callback(sessionId: string, text: string): Promise<null>;
 /** Current time in milliseconds since the Unix epoch; journaled, so a replay sees the same value. */
 declare function now(): Promise<number>;
+// Cron body of the autopilot discovery workflow; the host returns before any read when the flag is off.
+declare function autopilot(): Promise<unknown>;
 /** Append `value` to the run's event list. */
 declare function log(value: unknown): Promise<null>;
 /** Record an intermediate structured result; status exposes the latest report. */

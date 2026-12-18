@@ -145,6 +145,7 @@ const makeFacade = call => {
   facade.deliver = value => call("deliver", value);
   facade.callback = (sessionId, text) => call("callback", { sessionId, text });
   facade.now = () => call("now", {});
+  facade.autopilot = () => call("autopilot.tick", {});
   facade.log = value => call("log", { value });
   facade.report = value => call("report", { value });
   facade.phase = value => call("phase", { value });
@@ -172,7 +173,7 @@ const __step = async (parentCall, name, options, fn) => {
   return scopedCall("step", { value }, stepKey).then(() => value);
 };
 const __global = makeFacade(__c);
-const { agent, sleep, wait, mcp, exec, git, herder, http, browser, state, deliver, callback, now, log, report, phase, artifact, ask } = __global;
+const { agent, sleep, wait, mcp, exec, git, herder, http, browser, state, deliver, callback, now, log, report, phase, artifact, ask, autopilot } = __global;
 const step = (name, options, fn) => __step(__c, name, options, fn);
 const mergeReviews = reviews => {
   const findings = reviews.flatMap(review => review.findings || []);

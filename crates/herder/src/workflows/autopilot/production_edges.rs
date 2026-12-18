@@ -53,23 +53,64 @@ pub fn is_run_job(kind: &str, request_key: &str, workflow: &str, run_key: &str) 
 
 impl Chat {
     /// Effect: one guarded send into the already open tab. `observe` never creates a tab,
-    /// so a missing tab is reported and nothing is opened.
+    /// so a missing tab is reported and nothing is opened. The send future of the chat adapter
+    /// is not `Send`, so it runs on its own thread with its own runtime; this future only awaits
+    /// the outcome, which keeps the job that calls it spawnable.
     pub async fn send(&self, key: &str, text: &str) -> Result<(), String> {
-        let observed = passive::observe(
-            self.mcp.clone(),
-            self.identity.clone(),
-            &self.profile,
-            &self.chat,
-            &self.account,
-        )
-        .await
-        .map_err(|error| format!("chat tab unavailable: {error:?}"))?;
-        let Some(mut reader) = observed else {
-            return Err(NO_TAB.into());
+        let job = ChatSend {
+            mcp: self.mcp.clone(),
+            identity: self.identity.clone(),
+            profile: self.profile.clone(),
+            account: self.account.clone(),
+            chat: self.chat.clone(),
+            key: key.to_owned(),
+            text: text.to_owned(),
         };
-        let result = reader.send_guarded(text, key).await;
-        reader.close().await;
-        send_outcome(result.map(|_| ()))
+        let (outcome, received) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("autopilot-send".into())
+            .spawn(move || {
+                let _ = outcome.send(job.run());
+            })
+            .map_err(|error| error.to_string())?;
+        received.await.map_err(|_| "chat send ended without an outcome".to_owned())?
+    }
+}
+
+/// Owned inputs of one send, so the thread that performs it is `'static` and `Send`.
+struct ChatSend {
+    mcp: Arc<dyn BrowserMcp + Send + Sync>,
+    identity: CdpTargetIdentity,
+    profile: String,
+    account: String,
+    chat: String,
+    key: String,
+    text: String,
+}
+
+impl ChatSend {
+    fn run(self) -> Result<(), String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
+        runtime.block_on(async {
+            let observed = passive::observe(
+                self.mcp.clone(),
+                self.identity.clone(),
+                &self.profile,
+                &self.chat,
+                &self.account,
+            )
+            .await
+            .map_err(|error| format!("chat tab unavailable: {error:?}"))?;
+            let Some(mut reader) = observed else {
+                return Err(NO_TAB.into());
+            };
+            let result = reader.send_guarded(&self.text, &self.key).await;
+            reader.close().await;
+            send_outcome(result.map(|_| ()))
+        })
     }
 }
 
