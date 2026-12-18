@@ -116,13 +116,19 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
     const nodes = Array.from(document.querySelectorAll('main [data-message-author-role], main [data-accepted-prompt-id], main [data-response-body]'));
     watchdog_nodes = [];
     let remaining = budget;
-    for (const node of nodes.slice(-32).reverse()) {
+    // Walk back only to the latest prompt: the turn it opened is all the watchdog binds. A long
+    // tool-using turn has far more than 32 nodes, and one large answer used to stop the walk
+    // before the prompt, which read as a blind page for the whole turn. Over-budget text is
+    // cut to its tail (the part that grows) instead of dropping the prompt.
+    for (const node of nodes.slice(-400).reverse()) {
       const role = node.getAttribute('data-message-author-role');
       const response = !!node.matches?.('[data-response-body]');
-      const text = role === 'assistant' || response ? node.innerText?.trim() ?? '' : '';
+      const accepted = node.getAttribute('data-accepted-prompt-id');
+      const full = role === 'assistant' || response ? node.innerText?.trim() ?? '' : '';
+      const text = bytes.encode(full).length > Math.max(remaining, 0) ? full.slice(-(Math.max(remaining, 0) >> 2)) : full;
       remaining -= bytes.encode(text).length;
-      if (remaining < 0) break;
-      watchdog_nodes.unshift({role, response, text, accepted:node.getAttribute('data-accepted-prompt-id'),id:node.getAttribute('data-message-id')});
+      watchdog_nodes.unshift({role, response, text, accepted, id:node.getAttribute('data-message-id')});
+      if (role === 'user' || accepted) break;
     }
   }
   if (!await sameAccount()) fail('account');
