@@ -47,6 +47,27 @@ pub(super) fn page(op: &str, result: &serde_json::Value) -> Option<String> {
     Some(line)
 }
 
+fn kind(value: &serde_json::Value, key: &str) -> &'static str {
+    match value.get(key) {
+        None => "absent",
+        Some(serde_json::Value::Null) => "null",
+        Some(serde_json::Value::String(_)) => "id",
+        Some(_) => "other",
+    }
+}
+
+/// The shape (never the ids) of one first-send receipt read, for the steps that did not end the wait.
+pub(super) fn receipt(attempt: u64, read: Option<&serde_json::Value>) -> String {
+    match read {
+        None => format!("chatgpt native op=receipt attempt={attempt} read=failed"),
+        Some(value) => format!(
+            "chatgpt native op=receipt attempt={attempt} id={} messageId={}",
+            kind(value, "id"),
+            kind(value, "messageId")
+        ),
+    }
+}
+
 /// The line for a failed CDP call.
 pub(super) fn cdp(op: &str, error: &dyn std::fmt::Debug) -> Option<String> {
     send_step(op).then(|| format!("chatgpt native op={} cdp_error={}", clean(op), clean(&format!("{error:?}"))))
@@ -69,6 +90,14 @@ fn only_codes_and_short_messages_reach_the_journal() {
         (json!({"error": "bad\nline"}), Some("chatgpt native op=baseline error=badline")),
     ] {
         assert_eq!(page("baseline", &result).as_deref(), expected, "{result}");
+    }
+    use serde_json::json;
+    for (attempt, read, expected) in [
+        (0, None, "chatgpt native op=receipt attempt=0 read=failed"),
+        (3, Some(json!({"id": "6b256d3b-1174-83ed-b31b-c0432ea0e6ac", "messageId": null})), "chatgpt native op=receipt attempt=3 id=id messageId=null"),
+        (5, Some(json!({"id": null})), "chatgpt native op=receipt attempt=5 id=null messageId=absent"),
+    ] {
+        assert_eq!(receipt(attempt, read.as_ref()), expected);
     }
     let long = "x".repeat(500);
     assert!(cdp("click", &long).is_some_and(|line| line.len() < 220));
