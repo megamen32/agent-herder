@@ -67,8 +67,8 @@ impl ChatGptReader {
             .cdp
             .site(op, args.clone(), expression)
             .await
-            .map_err(|error| { if let Some(line) = diag::cdp(op, &error) { eprintln!("{line}"); } ChatGptReadError::Cdp(error) })?;
-        if let Some(line) = diag::page(op, &result) { eprintln!("{line}"); }
+            .map_err(|error| { if let Some(line) = diag::cdp(op, &error) { diag::emit(&line); } ChatGptReadError::Cdp(error) })?;
+        if let Some(line) = diag::page(op, &result) { diag::emit(&line); }
         rendered::validate(&result, &self.account_scope)?;
         if result["error"] == "cache_miss" && args["cachePolicy"]["mounted"] == true {
             return rendered::cache_miss(self, &args).await;
