@@ -1,0 +1,185 @@
+use super::*;
+
+impl Sessions {
+    pub(in crate::adapters::browser) async fn attachment(
+        &mut self,
+        config: &Config,
+        id: &str,
+        message: &str,
+        file: &str,
+    ) -> Result<BrowserAttachment, RpcError> {
+        let (remote, _) = self
+            .bound_route(config.provider, id)?
+            .ok_or(RpcError::Missing)?;
+        self.anchor.attachment(&remote, message, file).await
+    }
+
+    pub(in crate::adapters::browser) async fn cancel(
+        &mut self,
+        config: &Config,
+        id: &str,
+        input: &str,
+    ) -> Result<bool, RpcError> {
+        self.anchor.verify_scope(config).await?;
+        let Some((remote, saved_target)) = self.bound_route(config.provider, id)? else {
+            return Ok(false);
+        };
+        if let Some(hint) = &self.answer_ready
+            && hint.binding.conversation == remote
+            && let Some(active) = &hint.active
+        {
+            active.stop();
+        }
+        if let Some((route, page)) = &mut self.writer
+            && route == &remote
+        {
+            match page.on_route(config.provider, &remote).await {
+                Ok(true) => return page.cancel(&remote, input).await,
+                Ok(false) | Err(RpcError::Unavailable) => self.release_writer().await,
+                Err(error) => return Err(error),
+            }
+        }
+        if self.anchor.on_route(config.provider, &remote).await? {
+            return self.anchor.cancel(&remote, input).await;
+        }
+        if let Some(target) = saved_target.filter(|t| t != self.anchor.target())
+            && let Ok(mut page) = Page::attach(config, &target).await
+        {
+            match page.on_route(config.provider, &remote).await {
+                Ok(true) => {
+                    let result = page.cancel(&remote, input).await;
+                    page.release().await;
+                    return result;
+                }
+                Ok(false) => page.release().await,
+                Err(error) => {
+                    page.release().await;
+                    return Err(error);
+                }
+            }
+        }
+        let target = self.anchor.existing_target(config, &remote).await?;
+        let mut page = Page::attach(config, &target).await?;
+        let result = page.cancel(&remote, input).await;
+        page.release().await;
+        result
+    }
+
+    /// Never navigate a pinned or reattached tab. Only a newly created private
+    /// working tab can be opened on an off-screen conversation.
+    pub(super) async fn writer_for(
+        &mut self,
+        config: &Config,
+        remote: &str,
+        target: Option<&str>,
+    ) -> Result<&mut Page, RpcError> {
+        if let Some((route, page)) = &mut self.writer
+            && route == remote
+        {
+            match page.on_route(config.provider, remote).await {
+                Ok(true) => {
+                    return self
+                        .writer
+                        .as_mut()
+                        .map(|(_, page)| page)
+                        .ok_or(RpcError::Unavailable);
+                }
+                Ok(false) | Err(RpcError::Unavailable) => self.release_writer().await,
+                Err(error) => return Err(error),
+            }
+        }
+        if self.anchor.on_route(config.provider, remote).await? {
+            return Ok(&mut self.anchor);
+        }
+        let mut page = None;
+        let bound = self.saved_target(config, remote)?;
+        let target = target.or(bound.as_deref());
+        if let Some(target) = target.filter(|t| *t != self.anchor.target())
+            && let Ok(mut attached) = Page::attach(config, target).await
+        {
+            match attached.on_route(config.provider, remote).await {
+                Ok(true) => page = Some(attached),
+                Ok(false) => attached.release().await,
+                Err(error) => {
+                    attached.release().await;
+                    return Err(error);
+                }
+            }
+        }
+        let page = match page {
+            Some(page) => page,
+            None if config.bezbrowser.is_some() && config.provider == Provider::ChatGpt => {
+                match completed::reopen(config, &self.drafts, remote).await? {
+                    Some(page) => page,
+                    None => super::super::tab_open::open(config, super::super::tab_choice::Intent::Conversation(remote)).await?,
+                }
+            }
+            None => {
+                let mut fresh = Page::create(config).await?;
+                if let Err(error) = fresh.open_conversation(remote).await {
+                    fresh.close_created().await;
+                    return Err(error);
+                }
+                fresh
+            }
+        };
+        self.release_writer().await;
+        Ok(&mut self.writer.insert((remote.to_owned(), page)).1)
+    }
+
+    pub(in crate::adapters::browser) async fn send(
+        &mut self,
+        config: &Config,
+        id: &str,
+        input: &str,
+        text: &str,
+        files: &[BrowserAttachment],
+        recovery: Option<&RecoveryInput>, model: Option<&str>,
+    ) -> Result<String, BrowserSubmitError> {
+        use BrowserSubmitError::{BeforeSend, Unknown};
+        self.model = model.map(str::to_owned); self.foreign_warning = None;
+        self.foreign_copy = None;
+        let normalized = (config.provider == Provider::ChatGpt).then(|| normalize::normalize(text));
+        let text = normalized.as_deref().unwrap_or(text);
+        let deadline = poll_deadline();
+        if recovery.is_some() && !config.provider.supports_guarded_recovery() {
+            return Err(BeforeSend);
+        }
+        let session = config.provider.parse_id(id).map_err(|_| BeforeSend)?;
+        self.anchor
+            .verify_scope(config)
+            .await
+            .map_err(|_| BrowserSubmitError::Refused(super::super::Refusal::Scope))?;
+        let draft;
+        let (remote, target) = match session {
+            SessionId::Remote(remote) => (remote, None),
+            SessionId::Draft(key) => {
+                if config.provider == Provider::ChatGpt && self.drafts.get(&key).is_ok_and(|draft| draft.state != DraftState::Pending) {
+                    self.recover_foreign_on_access(config, &key).await;
+                }
+                draft = self.drafts.get(&key).map_err(|_| BeforeSend)?;
+                match (&draft.state, draft.remote_id.as_deref()) {
+                    (DraftState::Pending, None) if recovery.is_none() => {
+                        self.restore_if_needed(config, &key).await.map_err(|_| BeforeSend)?;
+                        return self.first(config, deadline, &key, input, text, files).await;
+                    }
+                    (DraftState::Admitted, Some(remote)) => (remote, draft.target_id.as_deref()),
+                    _ if recovery.is_some() => return Err(BeforeSend),
+                    _ => return Err(Unknown),
+                }
+            }
+        };
+        let writer = self
+            .writer_for(config, remote, target)
+            .await
+            .map_err(|_| BeforeSend)?;
+        completed::invalidate(config, remote).map_err(|_| BeforeSend)?;
+        writer.set_model(model); let (confirmed, message) = writer
+            .submit(Some(remote), text, files, recovery, input)
+            .await?;
+        if confirmed != remote || !super::super::valid_label(&message) {
+            return Err(Unknown);
+        }
+        observed::record(config, remote, BrowserActivity::Busy, observed::Kind::Sent); Ok(message)
+    }
+}

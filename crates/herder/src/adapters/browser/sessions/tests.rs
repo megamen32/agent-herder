@@ -1,0 +1,352 @@
+use super::*;
+use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+const TEST_REMOTE: &str = "c0010000-0000-4000-8000-000000000001";
+
+struct ActivityBrowser {
+    calls: Mutex<Vec<(String, Value)>>,
+    activities: Mutex<std::collections::VecDeque<&'static str>>,
+    available: bool,
+    matched: bool,
+    parallel_calls: bool,
+    hint_tab: u64,
+    next_tab: std::sync::atomic::AtomicU64,
+    anchor_activity_error: bool,
+    release_gate: Option<Arc<ReleaseGate>>,
+}
+
+fn hint_options(expression: &str, operation: &str) -> Value {
+    let marker = format!(").{operation}(");
+    serde_json::from_str(
+        expression
+            .rsplit_once(&marker)
+            .unwrap()
+            .1
+            .strip_suffix(')')
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+impl BrowserMcp for ActivityBrowser {
+    fn supports_parallel_calls(&self) -> bool {
+        self.parallel_calls
+    }
+
+    fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+        self.calls.lock().unwrap().push((tool.into(), args.clone()));
+        match tool { "browser_tabs" if args["action"] == "list" => Ok(json!({"tabs":[],"leases":[]})),
+            "browser_tabs" if args["action"] == "create" => {
+                let tab=self.next_tab.fetch_add(1,Ordering::SeqCst);
+                Ok(json!({"tab":{"tabId":tab},"lease":{"leaseId":format!("lease-{tab}")}}))
+            }
+            "browser_tab_release" => {
+                if args["tabId"]==2 && let Some(gate)=&self.release_gate { gate.hold(); }
+                Ok(Value::Null)
+            }
+            "browser_tabs" => Ok(Value::Null),
+            "browser_tab_claim" => Ok(json!({"lease":{"leaseId":"lease-2"}})),
+            "browser_cdp" if args["method"] == "Runtime.evaluate" => {
+                let expression = args["params"]["expression"].as_str().unwrap();
+                let value = if expression.contains("herder.answer_ready.probe") {
+                    json!({"clockMs":1000,"documentId":"fixture-document",
+                        "origin":"https://chatgpt.com","route":if self.available {Some(TEST_REMOTE)} else {None}})
+                } else if expression.contains("herder.answer_ready.observe") {
+                    assert_eq!(args["browserId"], "fixture");
+                    assert_eq!(args["tabId"], self.hint_tab);
+                    assert_eq!(args["leaseId"], format!("lease-{}",self.hint_tab));
+                    let options = hint_options(expression, "observe");
+                    let events = if self.matched {
+                        json!([{"seq":1,"script":"herder-chatgpt-answer-ready","name":"answer-ready",
+                            "data":{"conversationId":TEST_REMOTE,"messageId":"assistant-1","ts":1}}])
+                    } else {
+                        json!([])
+                    };
+                    json!({"owner":options["owner"],"documentId":options["documentId"],
+                        "deadlineMs":options["deadlineMs"],"available":true,"cleaned":true,
+                        "next":1,"events":events,"state":null})
+                } else if expression.contains("herder.chatgpt.activity") {
+                    if self.anchor_activity_error && args["tabId"]==1 {
+                        return Err(ParentSinkError::unknown("fixture_anchor_activity_failed"));
+                    }
+                    let activity = self.activities.lock().unwrap().pop_front().unwrap();
+                    if activity == "fixture_error" {
+                        return Err(ParentSinkError::unknown("fixture_native_recheck_failed"));
+                    }
+                    json!({"origin":"https://chatgpt.com", "scope":"a".repeat(64), "value":{"id":TEST_REMOTE,"activity":activity}})
+                } else {
+                    json!({"origin":"https://chatgpt.com", "scope":"a".repeat(64)})
+                };
+                Ok(json!({"result":{"value":value}}))
+            }
+            "browser_cdp" => Ok(json!({})),
+            _ => panic!("unexpected operation: {tool}"),
+        }
+    }
+}
+
+fn activity_config(home:&std::path::Path,browser:Arc<ActivityBrowser>)->Config {
+    Config {
+        provider: Provider::ChatGpt,
+        identity: crate::adapters::cdp::CdpTargetIdentity {
+            node_id: "node".into(),
+            instance_id: "instance".into(),
+            browser_context_id: "fixture".into(),
+            target_id: "bezbrowser-anchor".into(),
+        },
+        endpoint: "https://chatgpt.com".into(),
+        scope: "a".repeat(64),
+        origin_port: None,
+        extension: None,
+        browser_id: Some("fixture".into()),
+        bezbrowser_namespace: Some("fixture".into()),
+        bezbrowser_legacy_namespace: None,
+        bezbrowser: Some(browser.clone()),
+        home: home.into(),
+        cwd: home.into(),
+    }
+}
+
+async fn activity_fixture(
+    available: bool,
+    matched: bool,
+    activities: &[&'static str],
+) -> (Vec<BrowserActivity>, Vec<(String, Value)>) {
+    activity_fixture_with_parallel_calls(available, matched, activities, true).await
+}
+
+async fn activity_fixture_with_parallel_calls(
+    available: bool,
+    matched: bool,
+    activities: &[&'static str],
+    parallel_calls: bool,
+) -> (Vec<BrowserActivity>, Vec<(String, Value)>) {
+    let home = tempfile::tempdir().unwrap();
+    let browser = Arc::new(ActivityBrowser {
+        calls: Mutex::new(vec![]),
+        activities: Mutex::new(activities.iter().copied().collect()),
+        available,
+        matched,
+        parallel_calls,
+        hint_tab:1, next_tab:std::sync::atomic::AtomicU64::new(1),
+        anchor_activity_error:false, release_gate:None,
+    });
+    let config = activity_config(home.path(),browser.clone());
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let mut result = Vec::new();
+    while !browser.activities.lock().unwrap().is_empty() {
+        result.push(sessions.activity(&config, TEST_REMOTE, None).await.unwrap());
+        // The test waits for its fake receipt; the public get/cancel path
+        // must never wait for an unfinished hint (covered in protocol.rs).
+        if let Some(hint) = &mut sessions.answer_ready
+            && let Some(active) = &mut hint.active
+        {
+            active.refresh(true).await;
+        }
+    }
+    if activities == ["busy", "busy", "fixture_error"] { assert_eq!(observed::get(&config, TEST_REMOTE).unwrap().activity, BrowserActivity::Busy); }
+    sessions.prepare_close().await.unwrap();
+    sessions.close().await;
+    let calls = browser.calls.lock().unwrap().clone();
+    (result, calls)
+}
+
+#[tokio::test]
+async fn serialized_transport_uses_native_activity_without_optional_hint() {
+    let (values, calls) = activity_fixture_with_parallel_calls(
+        true, false, &["busy", "busy"], false,
+    ).await;
+    assert_eq!(values, [BrowserActivity::Busy, BrowserActivity::Busy]);
+    assert!(!calls.iter().any(|(_, args)| args["params"]["expression"].as_str()
+        .is_some_and(|expression| expression.contains("herder.answer_ready."))));
+}
+
+#[test]
+fn optional_recheck_keeps_a_confirmed_native_observation_on_error() {
+    use BrowserActivity::{Busy, Idle, Unknown};
+    for (initial, rechecked, expected) in [
+        (Busy, None, Busy), (Busy, Some(Idle), Idle),
+        (Busy, Some(Busy), Busy), (Busy, Some(Unknown), Unknown),
+        (Idle, None, Idle), (Unknown, None, Unknown),
+    ] {
+        assert_eq!(native_hint_recheck_status(initial, rechecked), expected);
+    }
+}
+
+#[tokio::test]
+async fn failed_hint_recheck_preserves_the_first_native_busy() {
+    let (values, _) = activity_fixture(true, true, &["busy", "busy", "fixture_error"]).await;
+    assert_eq!(values, [BrowserActivity::Busy, BrowserActivity::Busy]);
+    let (values, _) = activity_fixture(true, true, &["busy", "busy", "idle"]).await;
+    assert_eq!(values, [BrowserActivity::Busy, BrowserActivity::Idle]);
+}
+
+#[tokio::test]
+async fn owned_answer_hint_rechecks_native_state_and_unavailable_is_cached() {
+    let (values, calls) = activity_fixture(true, true, &["busy", "busy", "idle"]).await;
+    assert_eq!(values, [BrowserActivity::Busy, BrowserActivity::Idle]);
+    assert!(
+        !calls
+            .iter()
+            .any(|(tool, _)| tool.starts_with("browser_script_"))
+    );
+    let probes = |calls: &[(String, Value)]| {
+        calls
+            .iter()
+            .filter(|(_, args)| {
+                args["params"]["expression"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("herder.answer_ready.probe"))
+            })
+            .count()
+    };
+    assert_eq!(probes(&calls), 1);
+
+    let (values, calls) = activity_fixture(false, false, &["busy", "busy", "busy"]).await;
+    assert_eq!(
+        values,
+        [
+            BrowserActivity::Busy,
+            BrowserActivity::Busy,
+            BrowserActivity::Busy
+        ]
+    );
+    assert_eq!(probes(&calls), 1, "cache the unavailable bound target");
+    assert!(!calls.iter().any(|(_, args)| {
+        args["params"]["expression"]
+            .as_str()
+            .is_some_and(|s| s.contains("herder.answer_ready.observe"))
+    }));
+
+    let (values, _) = activity_fixture(true, false, &["busy", "busy"]).await;
+    assert_eq!(
+        values,
+        [BrowserActivity::Busy, BrowserActivity::Busy],
+        "an empty hint cannot manufacture Idle or an extra native read"
+    );
+}
+
+#[derive(Default)]
+struct StopBrowser {
+    calls: Mutex<Vec<(String, Value)>>,
+    uncertain: AtomicBool,
+}
+
+impl BrowserMcp for StopBrowser {
+    fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+        self.calls.lock().unwrap().push((tool.into(), args.clone()));
+        let result = match tool { "browser_tabs" if args["action"] == "list" => json!({"tabs":[],"leases":[]}),
+            "browser_tabs" if args["action"] == "create" => json!({
+                "tab": {"tabId": 1}, "lease": {"leaseId": "lease-1"}
+            }),
+            "browser_tab_claim" => json!({"lease": {"leaseId": "lease-2"}}),
+            "browser_tab_release" => Value::Null,
+            "browser_cdp" if args["method"] == "Runtime.evaluate" => {
+                let expression = args["params"]["expression"].as_str().unwrap();
+                let tab = args["tabId"].as_u64().unwrap();
+                let value = if expression.contains("herder.chatgpt.cancel") {
+                    if self.uncertain.load(Ordering::SeqCst) {
+                        json!({"origin":"https://chatgpt.com", "scope":"a".repeat(64), "error":"unconfirmed"})
+                    } else {
+                        json!({"origin":"https://chatgpt.com", "scope":"a".repeat(64),
+                            "value":{"id":TEST_REMOTE, "inputMessageId":"input", "stopped":tab == 1}})
+                    }
+                } else if expression.contains("location.pathname") {
+                    json!({"origin":"https://chatgpt.com", "path":format!("/c/{TEST_REMOTE}"), "href":format!("https://chatgpt.com/c/{TEST_REMOTE}")})
+                } else {
+                    json!({"origin":"https://chatgpt.com", "scope":"a".repeat(64)})
+                };
+                json!({"result":{"value":value}})
+            }
+            "browser_cdp" => json!({}),
+            _ => panic!("unexpected fake browser operation: {tool}"),
+        };
+        Ok(result)
+    }
+}
+
+#[tokio::test]
+async fn stop_uses_sending_anchor_once_with_two_targets() {
+    let home = tempfile::tempdir().unwrap();
+    let browser = Arc::new(StopBrowser::default());
+    let config = Config {
+        provider: Provider::ChatGpt,
+        identity: crate::adapters::cdp::CdpTargetIdentity {
+            node_id: "node".into(),
+            instance_id: "instance".into(),
+            browser_context_id: "fixture".into(),
+            target_id: "bezbrowser-anchor".into(),
+        },
+        endpoint: "https://chatgpt.com".into(),
+        scope: "a".repeat(64),
+        origin_port: None,
+        extension: None,
+        browser_id: Some("fixture".into()),
+        bezbrowser_namespace: Some("fixture".into()),
+        bezbrowser_legacy_namespace: None,
+        bezbrowser: Some(browser.clone()),
+        home: home.path().into(),
+        cwd: home.path().into(),
+    };
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let id = sessions.drafts.create("fixture").unwrap().id;
+    sessions.drafts.begin(&id).unwrap();
+    sessions
+        .drafts
+        .bind(&id, TEST_REMOTE, "input", "bezbrowser-tab-2")
+        .unwrap();
+    assert!(sessions.cancel(&config, &id, "input").await.unwrap());
+    browser.uncertain.store(true, Ordering::SeqCst);
+    assert!(sessions.cancel(&config, &id, "input").await.is_err());
+    let calls = browser.calls.lock().unwrap();
+    let stops: Vec<_> = calls
+        .iter()
+        .filter(|(tool, args)| {
+            tool == "browser_cdp"
+                && args["params"]["expression"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("herder.chatgpt.cancel"))
+        })
+        .map(|(_, args)| args["tabId"].as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        stops,
+        [1, 1],
+        "each stop must target the sending tab exactly once"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|(tool, args)| tool == "browser_tab_claim" && args["tabId"] == 2)
+    );
+}
+
+
+#[cfg(test)]
+mod recovery;
+
+#[derive(Default)]
+struct ReleaseGate {
+    entered: tokio::sync::Notify,
+    armed: AtomicBool,
+    released: Mutex<bool>,
+    release: std::sync::Condvar,
+}
+
+impl ReleaseGate {
+    fn hold(&self) {
+        if !self.armed.load(Ordering::SeqCst) { return; }
+        self.entered.notify_one();
+        let mut released=self.released.lock().unwrap();
+        while !*released { released=self.release.wait(released).unwrap(); }
+    }
+
+    fn open(&self) {
+        *self.released.lock().unwrap()=true;
+        self.release.notify_all();
+    }
+}
+

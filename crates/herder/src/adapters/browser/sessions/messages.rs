@@ -1,0 +1,334 @@
+use super::*;
+
+impl Sessions {
+    pub(in crate::adapters::browser) async fn get(&mut self, config: &Config, id: &str) -> Result<Value, RpcError> {
+        match config.provider.parse_id(id)? {
+            SessionId::Remote(remote) => {
+                let activity = self.activity(config, remote, None).await?;
+                Ok(session(config, id, remote, activity, Some(remote)))
+            }
+            SessionId::Draft(key) => {
+                self.anchor.verify_scope(config).await?;
+                let draft = self.drafts.get(&key).map_err(stored_error)?;
+                let activity = match &draft.remote_id {
+                    Some(remote) => self.activity(config, remote, draft.target_id.as_deref()).await?,
+                    None => local_activity(&draft),
+                };
+                Ok(session(config, id, &draft.title, activity, draft.remote_id.as_deref()))
+            }
+        }
+    }
+
+    pub(in crate::adapters::browser) async fn messages(
+        &mut self,
+        config: &Config,
+        id: &str,
+        limit: usize,
+    ) -> Result<Value, RpcError> {
+        match config.provider.parse_id(id)? {
+            SessionId::Remote(remote) => self.messages_for_remote(config, remote, id, limit).await,
+            SessionId::Draft(key) => {
+                let draft = self.drafts.get(&key).map_err(stored_error)?;
+                if let Some(remote) = &draft.remote_id {
+                    return self.messages_for_remote(config, remote, id, limit).await;
+                }
+                self.anchor.verify_scope(config).await?;
+                match draft.state {
+                    DraftState::Pending => Ok(json!([])),
+                    _ => Err(RpcError::Unavailable),
+                }
+            }
+        }
+    }
+
+    pub(in crate::adapters::browser) async fn recovery_boundary(
+        &mut self,
+        config: &Config,
+        id: &str,
+    ) -> Result<Value, RpcError> {
+        let draft;
+        let remote = match config.provider.parse_id(id)? {
+            SessionId::Remote(remote) => remote,
+            SessionId::Draft(key) => {
+                self.anchor.verify_scope(config).await?;
+                draft = self.drafts.get(&key).map_err(stored_error)?;
+                let (DraftState::Admitted, Some(remote)) =
+                    (draft.state, draft.remote_id.as_deref())
+                else {
+                    return Ok(Value::Null);
+                };
+                remote
+            }
+        };
+        let mut value = self.anchor.recovery_boundary(remote).await?;
+        if value.is_null() {
+            return Ok(value);
+        }
+        let messages = self.anchor.messages(remote, id, 200).await?;
+        let input = value["inputItemId"].as_str().ok_or(RpcError::Unavailable)?;
+        let exact_parent = messages.as_array().is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row["id"].as_str() == Some(input) && row["role"].as_str() == Some("user")
+            })
+        });
+        if !exact_parent {
+            return Err(RpcError::Unavailable);
+        }
+        value["id"] = json!(id);
+        Ok(value)
+    }
+
+    /// Only the first send has a private tab, a pre-click ticket and a reserved
+    /// draft. Check the requested key before attaching to that tab.
+    pub(in crate::adapters::browser) async fn zai_receipt_messages(
+        &mut self,
+        config: &Config,
+        id: &str,
+        input: &str,
+        limit: usize,
+    ) -> Result<Value, RpcError> {
+        let SessionId::Draft(key) = config.provider.parse_id(id)? else {
+            return Ok(json!([]));
+        };
+        let draft = self.drafts.get(&key).map_err(stored_error)?;
+        let Some(attempt) = draft.zai_attempt.filter(|a| a.matches(input)) else {
+            return Ok(json!([]));
+        };
+        self.anchor.verify_scope(config).await?;
+        let (remote, message) = match (draft.remote_id, draft.first_message) {
+            (Some(remote), Some(message)) => (remote, message),
+            (None, None) if matches!(draft.state, DraftState::Sending | DraftState::Uncertain) => {
+                let mut page = Page::attach(config, &attempt.target).await?;
+                if !matches!(page, Page::Zai(_)) {
+                    page.release().await;
+                    return Err(RpcError::Identity);
+                }
+                let submission = match &mut page {
+                    Page::Zai(reader) => reader
+                        .read_submission(None, &attempt.ticket)
+                        .await
+                        .map_err(RpcError::from),
+                    Page::ChatGpt(_) => unreachable!(),
+                    Page::DeepSeek(_) => unreachable!(),
+                };
+                page.release().await;
+                let Some((remote, message)) = submission? else {
+                    return Ok(json!([]));
+                };
+                self.drafts
+                    .bind(&key, &remote, &message, &attempt.target)
+                    .map_err(stored_error)?;
+                (remote, message)
+            }
+            _ => return Err(RpcError::Unavailable),
+        };
+        let mut rows = self.anchor.messages(&remote, id, limit).await?;
+        let matched = rows.as_array_mut().ok_or(RpcError::Unavailable)?;
+        matched.retain(|row| {
+            row["role"] == "user"
+                && row["sessionId"] == id
+                && row["id"] == message
+                && row["nativeMessageId"] == message
+        });
+        if let [row] = matched.as_mut_slice() {
+            row["inputId"] = json!(input);
+        } else {
+            matched.clear();
+        }
+        Ok(rows)
+    }
+
+    pub(in crate::adapters::browser) async fn chatgpt_receipt_messages(
+        &mut self,
+        config: &Config,
+        id: &str,
+        input: &str,
+    ) -> Result<Value, RpcError> {
+        let deadline = poll_deadline();
+        if let SessionId::Draft(key) = config.provider.parse_id(id)? {
+            if self.drafts.get(&key).is_ok_and(|d| foreign_draft::receipt_input_matches(d.chatgpt_attempt.as_ref().map(|a| a.input.as_str()), input)) { self.recover_foreign_on_access(config, &key).await; }
+        }
+        if config.extension.is_some() {
+            let Some((remote, _)) = self.bound_route(Provider::ChatGpt, id)? else {
+                return Ok(json!([]));
+            };
+            let Page::ChatGpt(page) = &mut self.anchor else {
+                return Err(RpcError::Identity);
+            };
+            let Some(message) = page.recovery_receipt(&remote, input).await? else {
+                return Ok(json!([]));
+            };
+            return Ok(
+                json!([{"id":message,"nativeMessageId":message,"role":"user",
+                "sessionId":id,"inputId":input}]),
+            );
+        }
+
+        let SessionId::Draft(key) = config.provider.parse_id(id)? else {
+            return Ok(json!([]));
+        };
+        let draft = self.drafts.get(&key).map_err(stored_error)?;
+        if draft.state == DraftState::Admitted
+            && draft
+                .chatgpt_attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.input == input)
+            && let (Some(_remote), Some(message), Some(_target)) = (
+                draft.remote_id.as_deref(),
+                draft.first_message.as_deref(),
+                draft.target_id.as_deref(),
+            )
+        {
+            return Ok(
+                json!([{"id":message,"nativeMessageId":message,"role":"user",
+                "sessionId":id,"inputId":input}]),
+            );
+        }
+        if draft.state != DraftState::Uncertain {
+            return Ok(json!([]));
+        }
+        let Some(attempt) = Self::recovery_attempt(&draft, input).cloned() else {
+            return Ok(json!([]));
+        };
+        let Some(ticket) = attempt.ticket.as_deref() else { return Ok(json!([])) };
+        let target = attempt.target.clone();
+        let mut remote = attempt.remote.clone();
+        timeout_at(deadline + CLEANUP_BUDGET, async {
+            for _ in 0..60 {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                if remote.is_none()
+                    && let Ok(Ok(mut page)) =
+                        timeout_at(deadline, Page::attach(config, &target)).await
+                {
+                    if let Ok(Some(route)) = page.first_send_route(ticket, deadline).await
+                        && valid_route(&route)
+                    {
+                        self.drafts
+                            .uncertain_chatgpt(&key, &route)
+                            .map_err(stored_error)?;
+                        remote = Some(route);
+                    }
+                    page.release().await;
+                }
+                if let Some(route) = remote.as_deref()
+                    && let Ok(Ok(rows)) = timeout_at(
+                        deadline,
+                        self.chatgpt_attempt_messages(config, route, id, &attempt, ticket),
+                    )
+                    .await
+                    && let Some(mut row) =
+                        Self::exact_chatgpt_row(&rows, &attempt.text, &attempt.boundary)
+                {
+                    let message = row["id"].as_str().ok_or(RpcError::Unavailable)?;
+                    self.drafts
+                        .bind(&key, route, message, &target)
+                        .map_err(stored_error)?;
+                    self.restore_confirmed_foreign(config, &key, Some(&attempt.text)).await;
+                    row["inputId"] = json!(input);
+                    return Ok(json!([row]));
+                }
+                sleep(Duration::from_millis(500)).await;
+            }
+            Ok(json!([]))
+        })
+        .await
+        .unwrap_or_else(|_| Ok(json!([])))
+    }
+
+    pub(super) fn recovery_attempt<'a>(draft: &'a Draft, input: &str) -> Option<&'a ChatGptAttempt> {
+        (draft.state == DraftState::Uncertain)
+            .then_some(draft.chatgpt_attempt.as_ref())
+            .flatten()
+            .filter(|attempt| attempt.input == input)
+    }
+
+    pub(super) fn exact_chatgpt_row(rows: &Value, text: &str, boundary: &[String]) -> Option<Value> {
+        let expected = text.trim();
+        rows.as_array()?
+            .iter()
+            .rev()
+            .find(|row| {
+                row["role"] == "user"
+                    && Self::chatgpt_text_matches(row, expected)
+                    && row["id"]
+                        .as_str()
+                        .is_some_and(|id| !boundary.iter().any(|before| before == id))
+            })
+            .cloned()
+    }
+
+    pub(super) fn chatgpt_text_matches(row: &Value, expected: &str) -> bool {
+        let Some(observed) = row["text"].as_str().map(str::trim) else {
+            return false;
+        };
+        observed == expected
+            || (expected.is_empty()
+                && observed == "[Изображение]"
+                && row["attachments"]
+                    .as_array()
+                    .is_some_and(|files| files.iter().any(|file| file["image"] == true)))
+    }
+
+    pub(super) async fn chatgpt_attempt_messages(
+        &mut self,
+        config: &Config,
+        remote: &str,
+        id: &str,
+        attempt: &ChatGptAttempt,
+        ticket: &str,
+    ) -> Result<Value, RpcError> {
+        let target = attempt.target.as_str();
+        if self.anchor.target() == target && self.anchor.on_route(config.provider, remote).await? {
+            return Self::confirmed_history(&mut self.anchor, remote, id, attempt, ticket).await;
+        }
+        if let Some((route, page)) = self.writer.as_mut()
+            && route == remote
+            && page.target() == target
+            && page.on_route(config.provider, remote).await?
+        {
+            return Self::confirmed_history(page, remote, id, attempt, ticket).await;
+        }
+        let mut page = Page::attach(config, target).await?;
+        let result = match page.on_route(config.provider, remote).await {
+            Ok(true) => Self::confirmed_history(&mut page, remote, id, attempt, ticket).await,
+            Ok(false) => Err(RpcError::Identity),
+            Err(error) => Err(error),
+        };
+        page.release().await;
+        result
+    }
+
+    pub(super) async fn confirmed_history(
+        page: &mut Page, remote: &str, session: &str, attempt: &ChatGptAttempt, ticket: &str,
+    ) -> Result<Value, RpcError> {
+        let Page::ChatGpt(reader) = page else { return Err(RpcError::Identity) };
+        let (_, message) = reader.confirm_submission(None, Some(remote), ticket, &attempt.text, &attempt.boundary)
+            .await.map_err(|_| RpcError::Unavailable)?;
+        let mut rows = page.messages(remote, session, 200).await?;
+        rows.as_array_mut().ok_or(RpcError::Unavailable)?.retain(|row| row["id"] == message);
+        Ok(rows)
+    }
+
+    /// A pending draft has no provider conversation. An unsettled draft cannot
+    /// be inferred from the current tab, even when it happens to be busy.
+    pub(super) fn bound_route(
+        &self,
+        provider: Provider,
+        id: &str,
+    ) -> Result<Option<(String, Option<String>)>, RpcError> {
+        match provider.parse_id(id)? {
+            SessionId::Remote(remote) => Ok(Some((remote.to_owned(), None))),
+            SessionId::Draft(key) => {
+                let draft = self.drafts.get(&key).map_err(stored_error)?;
+                match (draft.state, draft.remote_id) {
+                    (DraftState::Pending, None) => Ok(None),
+                    (DraftState::Admitted, Some(remote)) => Ok(Some((remote, draft.target_id))),
+                    _ => Err(RpcError::Unavailable),
+                }
+            }
+        }
+    }
+
+}

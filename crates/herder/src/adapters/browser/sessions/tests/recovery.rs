@@ -1,0 +1,241 @@
+use super::*;
+use std::sync::{Arc, Mutex, atomic::Ordering};
+
+#[test]
+fn chatgpt_recovery_accepts_all_provider_draft_id_forms() {
+    let suffix = "11111111-1111-4111-8111-111111111111";
+    for id in [
+        format!("chatgpt::draft%3A{suffix}"),
+        format!("draft:{suffix}"),
+        format!("chatgpt::draft:{suffix}"),
+    ] {
+        assert!(matches!(
+            Provider::ChatGpt.parse_id(&id).unwrap(),
+            SessionId::Draft(key) if key == format!("draft:{suffix}")
+        ));
+    }
+}
+
+#[test]
+fn chatgpt_recovery_without_an_attempt_is_empty() {
+    let draft = Draft {
+        id: "draft:11111111-1111-4111-8111-111111111111".into(),
+        title: "test".into(),
+        state: DraftState::Uncertain,
+        remote_id: None,
+        target_id: None,
+        first_message: None,
+        zai_attempt: None,
+        chatgpt_attempt: None,
+    };
+    assert!(Sessions::recovery_attempt(&draft, "input").is_none());
+}
+
+#[test]
+fn chatgpt_recovery_requires_the_exact_attempt_input() {
+    let draft = Draft {
+        id: "draft:11111111-1111-4111-8111-111111111111".into(),
+        title: "test".into(),
+        state: DraftState::Uncertain,
+        remote_id: None,
+        target_id: None,
+        first_message: None,
+        zai_attempt: None,
+        chatgpt_attempt: Some(ChatGptAttempt {
+            input: "input-1".into(),
+            text: "same text".into(),
+            ticket: Some("ticket-1".into()),
+            remote: Some("11111111-1111-4111-8111-111111111111".into()),
+            target: "bezbrowser-tab-1".into(),
+            boundary: vec!["before-message".into()],
+            binding: "a".repeat(64),
+        }),
+    };
+    assert!(Sessions::recovery_attempt(&draft, "input-1").is_some());
+    assert!(Sessions::recovery_attempt(&draft, "input-2").is_none());
+}
+
+#[test]
+fn chatgpt_recovery_keeps_target_and_witness_ticket_without_a_route() {
+    let draft = Draft {
+        id: "draft:11111111-1111-4111-8111-111111111111".into(),
+        title: "late route".into(),
+        state: DraftState::Uncertain,
+        remote_id: None,
+        target_id: None,
+        first_message: None,
+        zai_attempt: None,
+        chatgpt_attempt: Some(ChatGptAttempt {
+            input: "input-1".into(),
+            text: "same text".into(),
+            ticket: Some("ticket-1".into()),
+            remote: None,
+            target: "bezbrowser-tab-1".into(),
+            boundary: vec![],
+            binding: "a".repeat(64),
+        }),
+    };
+    let attempt = Sessions::recovery_attempt(&draft, "input-1").unwrap();
+    assert_eq!(attempt.target, "bezbrowser-tab-1");
+    assert_eq!(attempt.ticket.as_deref(), Some("ticket-1"));
+    assert_eq!(attempt.remote, None);
+}
+
+#[test]
+fn chatgpt_recovery_rejects_historical_duplicate_by_boundary() {
+    let rows = json!([
+        {"id":"old","role":"user","text":"same"},
+        {"id":"assistant","role":"assistant","text":"answer"},
+        {"id":"new","role":"user","text":"same"}
+    ]);
+    assert_eq!(
+        Sessions::exact_chatgpt_row(&rows, "same", &["old".into()]).unwrap()["id"],
+        "new"
+    );
+    assert!(
+        Sessions::exact_chatgpt_row(
+            &json!([{"id":"old","role":"user","text":"same"}]),
+            "same",
+            &["old".into()]
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn chatgpt_recovery_keeps_polling_after_a_stale_successful_read() {
+    let boundary = vec!["old".into()];
+    let stale = json!([{"id":"old","role":"user","text":"same"}]);
+    let present = json!([
+        {"id":"old","role":"user","text":"same"},
+        {"id":"new","role":"user","text":"same"}
+    ]);
+    assert!(Sessions::exact_chatgpt_row(&stale, "same", &boundary).is_none());
+    assert_eq!(
+        Sessions::exact_chatgpt_row(&present, "same", &boundary).unwrap()["id"],
+        "new"
+    );
+}
+
+#[test]
+fn chatgpt_recovery_normalizes_readback_and_accepts_image_only_rows() {
+    let boundary = Vec::new();
+    let rows = json!([
+        {"id":"text","role":"user","text":"  same  "},
+        {"id":"image","role":"user","text":"[Изображение]",
+         "attachments":[{"id":"file","image":true}]}
+    ]);
+    assert_eq!(
+        Sessions::exact_chatgpt_row(&rows, "same\n", &boundary).unwrap()["id"],
+        "text"
+    );
+    assert_eq!(
+        Sessions::exact_chatgpt_row(&rows, "", &boundary).unwrap()["id"],
+        "image"
+    );
+}
+
+#[test]
+fn unknown_cleanup_closes_chatgpt_but_keeps_zai_target() {
+    assert!(should_close_unknown_target(Provider::ChatGpt));
+    assert!(!should_close_unknown_target(Provider::Zai));
+}
+
+#[test]
+fn uncertain_first_send_releases_the_previous_writer_before_replacement() {
+    let source = include_str!("../first_send.rs");
+    assert!(source.contains(
+        "timeout_at(deadline + CLEANUP_BUDGET, self.release_writer()).await;\n                    self.writer = Some((remote, fresh));"
+    ));
+}
+
+#[test]
+fn message_reads_follow_the_bound_writer_route() {
+    assert!(writer_owns_route(Some("chat"), "chat"));
+    assert!(!writer_owns_route(Some("other"), "chat"));
+    assert!(!writer_owns_route(None, "chat"));
+}
+fn writer_activity_browser(
+    activities: &[&'static str],
+    matched: bool,
+    anchor_activity_error: bool,
+    release_gate: Option<Arc<ReleaseGate>>,
+) -> Arc<ActivityBrowser> {
+    Arc::new(ActivityBrowser {
+        calls: Mutex::new(Vec::new()),
+        activities: Mutex::new(activities.iter().copied().collect()),
+        available:true, matched, parallel_calls:true, hint_tab:2,
+        next_tab:std::sync::atomic::AtomicU64::new(1),
+        anchor_activity_error, release_gate,
+    })
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn retired_hint_release_does_not_hold_native_activity_and_close_is_bounded() {
+    let home=tempfile::tempdir().unwrap();
+    let gate=Arc::new(ReleaseGate::default());
+    let browser=writer_activity_browser(&["busy","busy"],false,false,Some(gate.clone()));
+    let config=activity_config(home.path(),browser.clone());
+    let mut sessions=Sessions::open(&config).await.unwrap();
+    let writer=crate::adapters::browser::tab_open::open(&config, crate::adapters::browser::tab_choice::Intent::Fresh).await.unwrap();
+    sessions.writer=Some((TEST_REMOTE.into(),writer));
+    let first=sessions.activity(&config,TEST_REMOTE,None).await.unwrap();
+    sessions.answer_ready.as_mut().unwrap().active.as_mut().unwrap().refresh(true).await;
+    sessions.release_writer().await;
+    gate.armed.store(true,Ordering::SeqCst);
+
+    let foreground=tokio::spawn(async move {
+        let observed=sessions.activity(&config,TEST_REMOTE,None).await;
+        (sessions,observed)
+    });
+    let entered=tokio::time::timeout(Duration::from_secs(5),gate.entered.notified()).await.is_ok();
+    // On this current-thread test runtime, a release spawned by the query
+    // cannot enter until that query has returned from its non-yielding tail.
+    let returned_before_release=foreground.is_finished();
+    if !returned_before_release { gate.open(); }
+    let (mut sessions,observed)=foreground.await.unwrap();
+    let tracked=sessions.retired_releases.len();
+    let bounded=sessions.wait_retired_releases(Instant::now()).await.is_err();
+    // Release the private fake even on the old, blocking production path.
+    gate.open();
+    let drained=sessions.wait_retired_releases(Instant::now()+Duration::from_secs(5)).await;
+    sessions.prepare_close().await.unwrap();
+    sessions.close().await;
+    assert_eq!(first,BrowserActivity::Busy);
+    assert_eq!(observed.unwrap(),BrowserActivity::Busy);
+    assert!(entered);
+    assert!(returned_before_release,"native activity must return while the old tab release is held");
+    assert_eq!(tracked,1);
+    assert!(bounded,"explicit close must retain a still-running release after its budget");
+    assert!(drained.is_ok());
+    assert_eq!(browser.calls.lock().unwrap().iter().filter(|(tool,args)|tool=="browser_tab_release"&&args["tabId"]==2).count(),1);
+}
+
+#[tokio::test]
+async fn failed_optional_recheck_keeps_the_same_writer_for_the_next_request() {
+    let home=tempfile::tempdir().unwrap();
+    let browser=writer_activity_browser(&["busy","busy","fixture_error","busy"],true,true,None);
+    let config=activity_config(home.path(),browser.clone());
+    let mut sessions=Sessions::open(&config).await.unwrap();
+    let writer=crate::adapters::browser::tab_open::open(&config, crate::adapters::browser::tab_choice::Intent::Fresh).await.unwrap();
+    let target=writer.target().to_owned();
+    sessions.writer=Some((TEST_REMOTE.into(),writer));
+    let first=sessions.activity(&config,TEST_REMOTE,None).await;
+    sessions.answer_ready.as_mut().unwrap().active.as_mut().unwrap().refresh(true).await;
+    let second=sessions.activity(&config,TEST_REMOTE,None).await;
+    let retained=sessions.writer.as_ref().is_some_and(|(route,page)|route==TEST_REMOTE&&page.target()==target.as_str());
+    let third=sessions.activity(&config,TEST_REMOTE,None).await;
+    let native_tabs=browser.calls.lock().unwrap().iter().filter(|(_,args)|args["params"]["expression"].as_str()
+        .is_some_and(|expression|expression.contains("herder.chatgpt.activity")))
+        .map(|(_,args)|args["tabId"].clone()).collect::<Vec<_>>();
+    if let Some(active)=sessions.answer_ready.as_mut().and_then(|hint|hint.active.as_mut()) {
+        active.refresh(true).await;
+    }
+    sessions.prepare_close().await.unwrap();
+    sessions.close().await;
+    assert!(matches!(first,Ok(BrowserActivity::Busy)));
+    assert!(matches!(second,Ok(BrowserActivity::Busy)));
+    assert!(retained,"an optional read error cannot evict the successful writer");
+    assert!(matches!(third,Ok(BrowserActivity::Busy)));
+    assert_eq!(native_tabs,vec![json!(2),json!(2),json!(2),json!(2)]);
+}
