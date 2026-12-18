@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 import sys
 sys.path.insert(0, str(ROOT / "deploy/fleet"))
 import fcntl
-import main_guard
+import main_guard, web_static_build
 import http_process_pair as pair
 import browser_runner_rollout as runners
 CHECK = runpy.run_path(str(Path(__file__).with_name("check-rust-http.py")))
@@ -727,7 +727,7 @@ def main() -> int:
                                         fetch=False)
         config_sha, link_sha, _ = observe_live_revision(catalog, args.unit, running_sha=running_sha)
         main_guard.reconcile_live(config_sha, link_sha, running_sha)
-        result = same_revision(args) if args.same_revision_config else apply(args, lock)
+        result = web_static_build.attach(same_revision(args) if args.same_revision_config else apply(args, lock), args, ROOT)
         print(json.dumps(result, sort_keys=True))
     return 0
 
