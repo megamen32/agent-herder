@@ -47,7 +47,7 @@ const LEVEL_KEYS = ["level", "severity", "lvl"];
 const COMPONENT_KEYS = ["component", "target", "module", "logger"];
 const SESSION_KEY = /(^|_)(session|thread|turn|owner|instance|child|parent|harness)(_id|_ref)?$/i;
 const SESSION_TEXT = /\b(?:session[:_][0-9a-zA-Z]{6,}|ses_[0-9A-Za-z]{6,}|chatgpt-[a-z0-9]+(?:-[a-z0-9]+)*)\b/g;
-const KEY_VALUE = /(^|\s)([A-Za-z_][\w.-]*)=("(?:[^"\\]|\\.)*"|\S+)/g;
+const KEY_VALUE = /(^|\s)([A-Za-z_][\w.-]*)=("(?:[^"\\]|\\.)*"|\S+?)[;,]?(?=\s|$)/g;
 
 function fieldValue(value: unknown): string {
   if (typeof value === "string") return value;
@@ -66,7 +66,11 @@ function jsonObject(text: string): Record<string, unknown> | null {
 }
 
 export function normalizeComponent(prefix: string): string {
-  const trimmed = prefix.trim().replace(/^(?:herder-http|herder)[\s:]+(?=\S)/, "").replace(/^herder-http$/, "herder");
+  const trimmed = prefix
+    .trim()
+    .replace(/^(?:herder-http|herder)[\s:]+(?=\S)/, "")
+    .replace(/^herder-http$/, "herder")
+    .replace(/^(?:warn(?:ing)?|info|error|debug|trace)\s+(?=\S)/i, "");
   return trimmed.replace(/^herder_/, "").replace(/_/g, " ").toLowerCase();
 }
 
