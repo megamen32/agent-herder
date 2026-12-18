@@ -449,3 +449,13 @@ fn autopilot_tick_missing_answer_and_role_conflicts() {
         assert_eq!(c.queue.len(), usize::from(!ok));
     }
 }
+
+#[test]
+fn autopilot_manual_input_outside_pause_resets_progress_clock() {
+    let state = autopilot_loop::State::new("rk".into(), 100);
+    let mut paused = state.clone();
+    paused.pause_started_at = Some(500);
+    for (state, at, expected) in [(state.clone(), 1200, 1200), (paused, 1200, 100)] {
+        assert_eq!(human_input_progress(&state, at), expected);
+    }
+}
