@@ -151,6 +151,7 @@ pub(super) fn reconcile(
     use Reconciled::*;
     use policy::Pending::*;
     let key = s.pending.clone().unwrap_or_default();
+    if super::settle::stale_unknown(writer.connection(), principal, &turn.session, KEY, turn.now).is_ok_and(|n| n > 0) { warn("continuation_unknown_settled"); }
     let delivery: Option<(String, String)> = writer
         .connection()
         .query_row(
@@ -208,13 +209,7 @@ pub(super) fn reconcile(
                 if !s.auto.asked {
                     warn("handoff_unconfirmed");
                 }
-                record_readiness(
-                    writer,
-                    &turn.session,
-                    &key,
-                    turn.now,
-                    Readiness::GaveUp(NOT_CONFIRMED),
-                );
+                record_readiness(writer, &turn.session, &key, turn.now, Readiness::GaveUp(NOT_CONFIRMED));
                 s.auto.asked = true;
                 s.due = turn
                     .now

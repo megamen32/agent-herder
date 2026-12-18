@@ -495,6 +495,9 @@ async fn run(case: Case) {
             // A new answer after the unproven continuation was continued: the page moved on.
             assert_eq!((auto["continued"].as_u64(), auto["asked"].as_bool()), (Some(2), Some(false)), "{auto}");
             assert!(requests().is_empty());
+            // An unknown send older than the settling window no longer blocks the session.
+            o.store.change("UPDATE intents SET updated_at='2000-01-01T00:00:00Z' WHERE state='unknown'"); due(); tick().tick(&identity()).await;
+            assert!(Connection::open(&o.store.db).unwrap().query_row("SELECT COUNT(*) FROM intents WHERE state='rejected' AND request_key LIKE 'auto-continue:%'", [], |r| r.get::<_, i64>(0)).unwrap() >= 1);
         }
         // A new input that finishes between two checks is still watched.
         Case::Resting => {
@@ -532,7 +535,6 @@ async fn run(case: Case) {
         }
         _ => {}
     }
-    // A lost acknowledgement is resubmitted under the same key, which the adapter does not count.
     let submits = o.native.submits.load(Ordering::SeqCst);
     assert!(case == Case::Unproven || submits == usize::from(case == Case::Resting) + 1 + sent().len(), "{case:?}");
     // A finished turn is never interrupted.
