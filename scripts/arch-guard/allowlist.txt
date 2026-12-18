@@ -36,10 +36,11 @@ generated/*
 # data bin/herder_ahap_opencode/main.rs: let profile = Profile::new("opencode", METHODS).map_err(|e| e.message)?.with_local_manifest().with_launcher_caps(&["liveEmptyValid", "liveEmptyComplete", "coldErrorRecovery", "stopFence", "operatorQuestion", "suppressNonpersonalNotice", "quotaFallback", "inventory", "nativeInventory"]);
 # data bin/herder_codex.rs: json!({"adapter":"rust-codex","harness":"codex","readOnly":false,"protocol":"app-server","capabilities":{"create":true,"deliver":true,"read":true,"interrupt":true,"files":true}}),
 # data bin/herder_native_stdio/claude_web_sessions.rs: "harness": "claude",
-# data bin/herder_native_stdio/owner_native_opencode.rs: "opencode"
+# data bin/herder_native_stdio/owner_native_opencode/native_control.rs: "opencode"
+# data bin/herder_native_stdio/owner_native_opencode/native_reader.rs: "opencode"
 # data bin/herder_native_stdio/owner_native_opencode.rs: "opencode".into(),
 # data bin/herder_native_stdio/owner_native_opencode.rs: .unwrap_or_else(|| "opencode".into());
-# data bin/herder_native_stdio/owner_native_opencode.rs: harness: "opencode",
+# data bin/herder_native_stdio/owner_native_opencode/owner_app.rs: harness: "opencode",
 # data bin/herder_native_stdio/owner_native_opencode.rs: harness: "opencode".into(),
 # data bin/herder_opencode.rs: json!({"adapter":"rust-opencode","harness":"opencode","readOnly":false,"protocol":"v2","routes":{"sessionList":api.has_session_list,"sessionCreate":api.has_session_create,"eventStream":api.has_event_stream,"interrupt":true}}),
 # data bin/herder_opencode_read.rs: json!({"adapter":"rust-opencode-read","harness":"opencode","readOnly":true,"protocol":"v2","routes":{"sessionList":api.has_session_list,"sessionCreate":false,"eventStream":false}}),
