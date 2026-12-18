@@ -1,4 +1,4 @@
-mod rendered; mod foreign_draft; mod model; mod model_step;
+mod rendered; mod foreign_draft; mod model; mod model_step; mod receipt_step;
 use std::{collections::HashSet, hash::{BuildHasher, RandomState}, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -492,24 +492,13 @@ impl ChatGptReader {
                 if attempt != 0 {
                     sleep(Duration::from_millis(200 * attempt)).await;
                 }
-                let value = self.native("receipt", json!({
+                let read = self.native("receipt", json!({
                     "id": conversation_id, "observedId": observed, "before": before, "text": text, "ticket": ticket,
-                })).await.map_err(|_| Unknown)?;
-                match value.get("id") {
-                    Some(Value::String(id))
-                        if native_id(id) && observed.as_ref().is_none_or(|old| old == id) =>
-                    {
-                        observed = Some(id.clone());
-                    }
-                    Some(Value::Null) if observed.is_none() => {}
-                    _ => return Err(Unknown),
-                }
-                match value.get("messageId") {
-                    Some(Value::String(id)) if native_id(id) && !before.contains(id) => {
-                        return Ok((observed.ok_or(Unknown)?, id.clone()));
-                    }
-                    Some(Value::Null) => {}
-                    _ => return Err(Unknown),
+                })).await.ok();
+                match receipt_step::step(read.as_ref(), &mut observed, before) {
+                    receipt_step::Step::Retry => {}
+                    receipt_step::Step::Done(route, message) => return Ok((route, message)),
+                    receipt_step::Step::Unknown => return Err(Unknown),
                 }
             }
             Err(Unknown)
