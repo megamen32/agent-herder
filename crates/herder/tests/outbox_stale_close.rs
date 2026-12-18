@@ -1,10 +1,15 @@
 //! Closing stale callback outbox rows on a real tempdir database: a dry run
-//! writes nothing, `apply` closes exactly the stale rows, and a rerun is a no-op.
+//! writes nothing, `apply` closes exactly the stale rows, a row bumped by a
+//! concurrent writer between plan and apply is still closed on its new revision,
+//! and a rerun is a no-op.
 use herder::{
-    application::completion::{StalePolicy, apply_plan, plan_stale, read_rows, stale_report},
+    application::completion::{
+        ApplyPolicy, StalePolicy, apply_plan, plan_stale, read_rows, stale_report,
+    },
     store::Writer,
 };
 use serde_json::{Value, json};
+use std::time::Duration;
 
 const SCOPE: &str = "completion-outbox-v1";
 const DAY: u64 = 24 * 60 * 60 * 1000;
@@ -83,9 +88,21 @@ fn dry_run_then_apply_closes_only_stale_rows_and_rerun_is_a_noop() {
         false,
     );
     seed(&mut writer, "delivered", Some(NOW - 9 * DAY), 1, None, true);
+    seed(
+        &mut writer,
+        "raced",
+        Some(NOW - 4 * DAY),
+        3,
+        Some("cloud_send_failed"),
+        false,
+    );
     let policy = StalePolicy::default();
+    let apply_policy = ApplyPolicy {
+        max_attempts: 5,
+        backoff: Duration::ZERO,
+    };
 
-    // Dry run: the plan names three rows and nothing is written.
+    // Dry run: the plan names four rows and nothing is written.
     let rows = read_rows(&writer).unwrap();
     let plan = plan_stale(&rows, NOW, &policy);
     let dry = stale_report(&plan, None);
@@ -96,15 +113,40 @@ fn dry_run_then_apply_closes_only_stale_rows_and_rerun_is_a_noop() {
             dry["kept"].as_u64(),
             dry["stale"].as_u64()
         ),
-        (Some(5), Some(2), Some(3))
+        (Some(6), Some(2), Some(4))
     );
     assert_eq!(dry["closed"], 0);
     let before = read_rows(&writer).unwrap();
-    assert_eq!(plan_stale(&before, NOW, &policy).closes.len(), 3);
+    assert_eq!(plan_stale(&before, NOW, &policy).closes.len(), 4);
 
-    // Apply: exactly the three stale rows become finished with a stale receipt.
-    let applied = apply_plan(&mut writer, &plan, NOW);
-    assert_eq!(applied, 3);
+    // A concurrent writer bumps the revision of a planned row once, between plan and apply.
+    let raced_revision = rows
+        .iter()
+        .find(|row| row.key == "raced")
+        .map(|row| row.revision)
+        .unwrap();
+    let raced_raw = rows
+        .iter()
+        .find(|row| row.key == "raced")
+        .map(|row| row.raw.clone())
+        .unwrap();
+    assert!(
+        writer
+            .compare_and_set_setting(SCOPE, "raced", raced_revision, &raced_raw, "2")
+            .unwrap()
+    );
+
+    // Apply: the raced row loses its first compare-and-set, is re-read and closed
+    // on the new revision. All four stale rows become finished with a stale receipt.
+    let applied = apply_plan(&mut writer, &plan, NOW, &policy, &apply_policy);
+    assert_eq!(applied.closed, 4);
+    assert_eq!(applied.skipped_changed, 0);
+    assert_eq!(applied.conflict_exhausted, 0);
+    assert_eq!(applied.errors, 0);
+    let raced: Value =
+        serde_json::from_str(&writer.get_setting(SCOPE, "raced").unwrap().unwrap()).unwrap();
+    assert_eq!(raced["finished"], true);
+    assert_eq!(raced["receipt"]["reason"], "stale");
     let closed: Value =
         serde_json::from_str(&writer.get_setting(SCOPE, "probe").unwrap().unwrap()).unwrap();
     assert_eq!(closed["finished"], true);
@@ -121,5 +163,8 @@ fn dry_run_then_apply_closes_only_stale_rows_and_rerun_is_a_noop() {
     // Rerun: nothing left to close, and applying the empty plan changes nothing.
     let rerun = plan_stale(&read_rows(&writer).unwrap(), NOW, &policy);
     assert_eq!(stale_report(&rerun, None)["stale"], 0);
-    assert_eq!(apply_plan(&mut writer, &rerun, NOW), 0);
+    assert_eq!(
+        apply_plan(&mut writer, &rerun, NOW, &policy, &apply_policy).closed,
+        0
+    );
 }

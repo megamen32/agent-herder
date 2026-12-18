@@ -117,12 +117,13 @@ fn upgrade_search(_profile: &Path) -> Result<serde_json::Value, &'static str> {
 }
 
 /// Dry-run by default. `--apply` closes stale callback outbox rows under the
-/// write gate, through the settings writer and its compare-and-set. Rerunning
-/// finds nothing new to close.
+/// write gate, through the settings writer and its compare-and-set. A row that a
+/// concurrent writer changed is re-read and re-decided, not skipped blindly.
+/// Rerunning finds nothing new to close.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn close_stale_outbox(profile: &Path, apply: bool) -> Result<serde_json::Value, &'static str> {
     use herder::application::{
-        completion::{StalePolicy, apply_plan, plan_stale, read_rows, stale_report},
+        completion::{ApplyPolicy, StalePolicy, apply_plan, plan_stale, read_rows, stale_report},
         scoped_stop::ScopedAuthority,
     };
     use std::{
@@ -141,6 +142,7 @@ fn close_stale_outbox(profile: &Path, apply: bool) -> Result<serde_json::Value, 
     )
     .map_err(|_| "clock_unavailable")?;
     let policy = StalePolicy::default();
+    let apply_policy = ApplyPolicy::default();
     let authority =
         ScopedAuthority::new(profile.database.clone(), profile.gate, profile.generation)
             .map_err(|_| "invalid_authority")?;
@@ -150,8 +152,8 @@ fn close_stale_outbox(profile: &Path, apply: bool) -> Result<serde_json::Value, 
             .map_err(|_| "authority_unavailable")?;
         let rows = read_rows(&writer).map_err(|_| "outbox_unavailable")?;
         let plan = plan_stale(&rows, now, &policy);
-        let closed = apply_plan(&mut writer, &plan, now);
-        Ok(stale_report(&plan, Some(closed)))
+        let tally = apply_plan(&mut writer, &plan, now, &policy, &apply_policy);
+        Ok(stale_report(&plan, Some(&tally)))
     } else {
         let writer = authority
             .read_snapshot()

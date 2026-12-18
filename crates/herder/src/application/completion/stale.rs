@@ -1,6 +1,7 @@
 //! Closes outbox rows that no delivery can finish. `decide_stale`, `plan_stale`
 //! and `stale_report` are pure. `read_rows` and `apply_plan` are the store edge
 //! and go through the same settings writer that delivery uses.
+use super::stale_apply::ApplyTally;
 use super::*;
 use std::collections::BTreeMap;
 
@@ -112,12 +113,36 @@ pub struct StaleRow {
 
 /// A planned closure. `value` is the full replacement row, written only if
 /// the row still holds `revision`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StaleClose {
     pub key: String,
     pub revision: u64,
     pub value: String,
     pub reason: StaleReason,
+}
+
+/// The verdict on one row. Planning and the re-read before a retry share it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RowReview {
+    Keep,
+    Unreadable,
+    Close(StaleClose),
+}
+
+/// Pure review of one row at `now_ms`. Unreadable rows are not closed.
+pub(super) fn review_row(row: &StaleRow, now_ms: u64, policy: &StalePolicy) -> RowReview {
+    match serde_json::from_str::<Record>(&row.raw) {
+        Err(_) => RowReview::Unreadable,
+        Ok(record) => match decide_stale(&record, now_ms, policy) {
+            StaleDecision::Keep => RowReview::Keep,
+            StaleDecision::CloseStale { reason } => RowReview::Close(StaleClose {
+                key: row.key.clone(),
+                revision: row.revision,
+                value: serde_json::to_string(&close_record(record, reason)).unwrap_or_default(),
+                reason,
+            }),
+        },
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -136,26 +161,19 @@ pub fn plan_stale(rows: &[StaleRow], now_ms: u64, policy: &StalePolicy) -> Stale
             ..Default::default()
         },
         |mut plan, row| {
-            match serde_json::from_str::<Record>(&row.raw) {
-                Err(_) => plan.unreadable += 1,
-                Ok(record) => match decide_stale(&record, now_ms, policy) {
-                    StaleDecision::Keep => plan.kept += 1,
-                    StaleDecision::CloseStale { reason } => plan.closes.push(StaleClose {
-                        key: row.key.clone(),
-                        revision: row.revision,
-                        value: serde_json::to_string(&close_record(record, reason))
-                            .unwrap_or_default(),
-                        reason,
-                    }),
-                },
+            match review_row(row, now_ms, policy) {
+                RowReview::Keep => plan.kept += 1,
+                RowReview::Unreadable => plan.unreadable += 1,
+                RowReview::Close(close) => plan.closes.push(close),
             }
             plan
         },
     )
 }
 
-/// The operator report. It carries counts and reasons only, never message text or payloads.
-pub fn stale_report(plan: &StalePlan, applied: Option<usize>) -> Value {
+/// The operator report. It carries counts, reasons and error classes only, never
+/// message text or payloads. Fields are only ever added to this shape.
+pub fn stale_report(plan: &StalePlan, applied: Option<&ApplyTally>) -> Value {
     let mut by_reason: BTreeMap<&'static str, usize> = BTreeMap::new();
     for close in &plan.closes {
         *by_reason.entry(close.reason.label()).or_default() += 1;
@@ -165,6 +183,7 @@ pub fn stale_report(plan: &StalePlan, applied: Option<usize>) -> Value {
     } else {
         "dry-run"
     };
+    let closed = applied.map_or(0, |tally| tally.closed);
     json!({
         "mode": mode,
         "rows": plan.rows,
@@ -172,8 +191,12 @@ pub fn stale_report(plan: &StalePlan, applied: Option<usize>) -> Value {
         "unreadable": plan.unreadable,
         "stale": plan.closes.len(),
         "stale_by_reason": by_reason,
-        "closed": applied.unwrap_or(0),
-        "not_closed": applied.map_or(0, |closed| plan.closes.len().saturating_sub(closed)),
+        "closed": closed,
+        "not_closed": applied.map_or(0, |_| plan.closes.len().saturating_sub(closed)),
+        "skipped_changed": applied.map_or(0, |tally| tally.skipped_changed),
+        "conflict_exhausted": applied.map_or(0, |tally| tally.conflict_exhausted),
+        "errors": applied.map_or(0, |tally| tally.errors),
+        "error_classes": applied.map(|tally| tally.error_classes.clone()).unwrap_or_default(),
     })
 }
 
@@ -183,36 +206,22 @@ pub fn read_rows(writer: &Writer) -> Result<Vec<StaleRow>, OutboxError> {
         .list_settings(SCOPE, "")
         .map_err(|_| OutboxError::StoreUnavailable)?
         .into_iter()
-        .map(|(key, _)| {
-            let (revision, raw) = writer
-                .get_setting_versioned(SCOPE, &key)
-                .map_err(|_| OutboxError::StoreUnavailable)?
-                .ok_or(OutboxError::StoreUnavailable)?;
-            Ok(StaleRow { key, revision, raw })
-        })
+        .map(|(key, _)| read_row(writer, &key)?.ok_or(OutboxError::StoreUnavailable))
         .collect()
 }
 
-/// Edge: writes each planned closure by compare-and-set on the planned revision.
-/// A row that changed after planning is left alone. A rerun finds nothing to close,
-/// because a closed row is finished. Returns the number of rows closed.
-pub fn apply_plan(writer: &mut Writer, plan: &StalePlan, now_ms: u64) -> usize {
-    let mut closed = 0;
-    for close in &plan.closes {
-        if writer
-            .compare_and_set_setting(
-                SCOPE,
-                &close.key,
-                close.revision,
-                &close.value,
-                &now_ms.to_string(),
-            )
-            .unwrap_or(false)
-        {
-            closed += 1;
-        }
-    }
-    closed
+/// Edge: reads one row with its current revision. `None` when the row is gone.
+pub(super) fn read_row(writer: &Writer, key: &str) -> Result<Option<StaleRow>, OutboxError> {
+    writer
+        .get_setting_versioned(SCOPE, key)
+        .map(|found| {
+            found.map(|(revision, raw)| StaleRow {
+                key: key.to_owned(),
+                revision,
+                raw,
+            })
+        })
+        .map_err(|_| OutboxError::StoreUnavailable)
 }
 
 #[cfg(test)]
@@ -413,9 +422,18 @@ mod tests {
         assert_eq!(dry["stale_by_reason"]["no_created_at"], 2);
         assert_eq!(dry["stale_by_reason"]["older_than_max_age"], 1);
         assert!(!dry.to_string().contains("message"));
-        let applied = stale_report(&plan, Some(2));
+        let tally = ApplyTally {
+            closed: 2,
+            skipped_changed: 1,
+            ..Default::default()
+        };
+        let applied = stale_report(&plan, Some(&tally));
         assert_eq!(applied["mode"], "apply");
         assert_eq!(applied["closed"], 2);
         assert_eq!(applied["not_closed"], 1);
+        assert_eq!(applied["skipped_changed"], 1);
+        assert_eq!(applied["conflict_exhausted"], 0);
+        assert_eq!(applied["errors"], 0);
+        assert_eq!(applied["error_classes"], json!({}));
     }
 }
