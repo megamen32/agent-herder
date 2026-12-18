@@ -1,0 +1,46 @@
+use super::*;
+
+/// Trusted composition supplies a reader for exactly the selected instance.
+pub trait ScopedMessageReader: Send {
+    fn read_messages(&mut self, address: &SessionAddress) -> Result<Value, ()>;
+    /// Optional completion metadata must respect the shared absolute deadline.
+    /// It is never added to public message pages and may be skipped entirely.
+    fn read_index_observation(
+        &mut self,
+        _address: &SessionAddress,
+        _deadline: Instant,
+    ) -> Result<Option<Value>, ()> {
+        Ok(None)
+    }
+    fn supports_native_pagination(&self) -> bool {
+        false
+    }
+    fn read_native_page(
+        &mut self,
+        _address: &SessionAddress,
+        _cursor: &str,
+    ) -> Result<Option<Value>, ()> {
+        Ok(None)
+    }
+    fn read_message_snapshot(
+        &mut self,
+        _address: &SessionAddress,
+    ) -> Result<Option<Vec<Value>>, ()> {
+        Ok(None)
+    }
+    fn read_workflow_turn(
+        &mut self,
+        _address: &SessionAddress,
+        _expected_turn: Option<&str>,
+    ) -> Result<Option<Value>, crate::workflows::WorkflowReadError> {
+        Ok(None)
+    }
+    fn read_attachment(
+        &mut self,
+        _address: &SessionAddress,
+        _message: &str,
+        _file: &str,
+    ) -> Result<crate::domain::attachment::InlineAttachment, ()> {
+        Err(())
+    }
+}
