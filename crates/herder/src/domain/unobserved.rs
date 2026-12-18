@@ -1,36 +1,48 @@
 //! Pure decision for a stall check whose page snapshot stays unavailable.
-//! Without a snapshot the watchdog cannot read the answer. It continues a
-//! finished turn it watched, with a warning, or asks a person once. Callers
-//! keep the continuation budget and the debounce fences.
+//! Without a snapshot the watchdog cannot read the answer. Project policy is to
+//! warn and go on, not to ask a person: after a long enough run of checks without
+//! one it sends a single continuation with a warning, and asks only once the
+//! continuation budget is spent. Callers keep the budget and the debounce fences.
 use super::stall_watchdog::Status;
 
 /// Checks in a row without a usable snapshot before the watchdog stops waiting for one.
-pub const LIMIT: u32 = 3;
+pub const LIMIT: u32 = 6;
+
+/// How long a run of checks must have gone without a snapshot before the watchdog acts.
+/// A turn of the adapters we watch lasts seconds to a couple of minutes; acting sooner
+/// would hit a turn that is still going.
+pub const MIN_BLIND_SECS: u64 = 180;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     /// Look again on the ordinary backoff.
     Wait,
-    /// The turn finished and is ours: send the next step, with a warning.
+    /// Send the next step, with a warning in the log.
     Continue,
-    /// A person decides, once: the state is unknown or the budget is spent.
+    /// A person decides, once: the continuation budget is spent.
     Ask,
 }
 
 /// `skips` counts the checks in a row without a usable snapshot, this one included.
 /// `status` is the activity the browser still reported. `actionable` says the
 /// session is ours to continue: enabled, watched since its input, nothing pending.
+/// `blind_secs` is how long the run of checks without a snapshot has lasted.
 /// `continued` counts the continuations already sent, `max` is the limit.
-pub fn decide(skips: u32, status: Status, actionable: bool, continued: u32, max: u32) -> Decision {
+pub fn decide(skips: u32, status: Status, actionable: bool, blind_secs: u64, continued: u32, max: u32) -> Decision {
     use Decision::*;
-    if skips < LIMIT || !actionable {
+    if skips < LIMIT || blind_secs < MIN_BLIND_SECS || !actionable {
         return Wait;
     }
     match status {
         Status::Working => Wait,
-        Status::Idle if continued < max => Continue,
+        Status::Idle | Status::Done | Status::Unknown if continued < max => Continue,
         Status::Idle | Status::Done | Status::Unknown => Ask,
     }
+}
+
+/// Seconds since a run of blind checks began; `since` is 0 when none has begun.
+pub fn blind_secs(since: u64, now: u64) -> u64 {
+    if since == 0 { 0 } else { now.saturating_sub(since) }
 }
 
 /// Checks in a row that could not read a snapshot: those that did reach the
@@ -58,39 +70,45 @@ mod tests {
     #[test]
     fn decide_covers_every_branch() {
         const MAX: u32 = 20;
-        for (skips, status, actionable, continued, expected) in [
-            // Fewer than the limit in a row: always the ordinary backoff.
-            (0, Status::Idle, true, 0, Decision::Wait),
-            (LIMIT - 1, Status::Idle, true, 0, Decision::Wait),
-            (LIMIT - 1, Status::Unknown, true, 0, Decision::Wait),
+        const LATE: u64 = MIN_BLIND_SECS;
+        for (skips, status, actionable, blind, continued, expected) in [
+            // Too few checks in a row, or too soon after the run began: wait.
+            (0, Status::Idle, true, LATE, 0, Decision::Wait),
+            (LIMIT - 1, Status::Unknown, true, LATE, 0, Decision::Wait),
+            (LIMIT, Status::Unknown, true, LATE - 1, 0, Decision::Wait),
+            (LIMIT, Status::Unknown, true, 0, 0, Decision::Wait),
             // Not ours (disabled, unwatched, or a continuation is pending): never acts.
-            (LIMIT, Status::Idle, false, 0, Decision::Wait),
-            (LIMIT + 5, Status::Unknown, false, 0, Decision::Wait),
+            (LIMIT, Status::Idle, false, LATE, 0, Decision::Wait),
+            (LIMIT + 4, Status::Unknown, false, LATE * 9, 0, Decision::Wait),
             // Still running: the stall rules own it, no continuation.
-            (LIMIT, Status::Working, true, 0, Decision::Wait),
-            // Finished and under budget: continue at the limit.
-            (LIMIT, Status::Idle, true, 0, Decision::Continue),
-            (LIMIT, Status::Idle, true, MAX - 1, Decision::Continue),
-            (LIMIT + 7, Status::Idle, true, 3, Decision::Continue),
-            // Budget spent: a person decides.
-            (LIMIT, Status::Idle, true, MAX, Decision::Ask),
-            (LIMIT, Status::Idle, true, MAX + 1, Decision::Ask),
-            // State unknown: never send blind, ask once.
-            (LIMIT, Status::Unknown, true, 0, Decision::Ask),
-            (LIMIT, Status::Done, true, 0, Decision::Ask),
+            (LIMIT, Status::Working, true, LATE, 0, Decision::Wait),
+            // Long enough blind, whatever the state: continue with a warning, not ask.
+            (LIMIT, Status::Idle, true, LATE, 0, Decision::Continue),
+            (LIMIT, Status::Unknown, true, LATE, 0, Decision::Continue),
+            (LIMIT + 3, Status::Done, true, LATE * 2, MAX - 1, Decision::Continue),
+            // Budget spent: only then a person decides.
+            (LIMIT, Status::Idle, true, LATE, MAX, Decision::Ask),
+            (LIMIT, Status::Unknown, true, LATE, MAX + 1, Decision::Ask),
         ] {
             assert_eq!(
-                decide(skips, status, actionable, continued, MAX),
+                decide(skips, status, actionable, blind, continued, MAX),
                 expected,
-                "skips={skips} {status:?} actionable={actionable} continued={continued}"
+                "skips={skips} {status:?} actionable={actionable} blind={blind} continued={continued}"
             );
+        }
+    }
+
+    #[test]
+    fn blind_run_length_is_measured_from_its_first_check() {
+        for (since, now, expected) in [(0, 500, 0), (100, 100, 0), (100, 280, 180), (500, 100, 0)] {
+            assert_eq!(blind_secs(since, now), expected, "{since}->{now}");
         }
     }
 
     #[test]
     fn limit_stays_below_the_failure_cap() {
         // The caller caps its skip counter at 10; the limit must be reachable.
-        assert!(LIMIT >= 1 && LIMIT < 10);
+        assert!(LIMIT >= 1 && LIMIT < CAP);
     }
 
     #[test]
@@ -113,7 +131,7 @@ mod tests {
             assert_eq!(skips(unavailable, busy), expected, "{unavailable}+{busy}");
         }
         // A gate starved for LIMIT ticks counts as an unavailable snapshot on its own.
-        assert_eq!(decide(skips(0, LIMIT), Status::Idle, true, 0, 20), Decision::Continue);
-        assert_eq!(decide(skips(1, LIMIT - 2), Status::Idle, true, 0, 20), Decision::Wait);
+        assert_eq!(decide(skips(0, LIMIT), Status::Idle, true, MIN_BLIND_SECS, 0, 20), Decision::Continue);
+        assert_eq!(decide(skips(1, LIMIT - 2), Status::Idle, true, MIN_BLIND_SECS, 0, 20), Decision::Wait);
     }
 }
