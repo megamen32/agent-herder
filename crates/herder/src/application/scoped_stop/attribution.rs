@@ -183,7 +183,11 @@ impl ScopedAuthority {
         }
         let record = create_record(caller, explicit_sender, fallback_label, callback_disabled);
         let scope = scope_key(session_ref);
-        let (_gate, mut writer) = self.lock().map_err(|_| ())?;
+        // The creator record decides whether the watchdog may continue the session at all, and the
+        // caller drops this result: a gate that is merely busy right after a restart must not lose it.
+        let (_gate, mut writer) = self.lock_bounded(ENROLL_WAIT).map_err(|_| {
+            eprintln!("create attribution: the write gate stayed busy for {ENROLL_WAIT:?}");
+        })?;
         let old: Option<String> = writer
             .connection()
             .query_row(

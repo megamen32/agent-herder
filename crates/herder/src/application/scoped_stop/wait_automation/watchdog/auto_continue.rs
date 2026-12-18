@@ -124,7 +124,7 @@ impl Watchdog {
         let cloud = cloud_parent(c, session)?;
         Ok(policy::enabled(
             self.auto.mode,
-            record.as_ref().map(|record| notify_parent(record, cloud)),
+            super::parent::to_notify(record.as_ref().map(|record| notify_parent(record, cloud)), cloud),
         ))
     }
 }
