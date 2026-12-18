@@ -45,104 +45,14 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 mod coderabbit;
 mod dispatch; mod dispatch_decide; mod autopilot; mod immediate_host; mod receipts; use immediate_host::*; use receipts::*; mod journal; mod resume; pub use journal::{JournalValue, JournalSettlement}; use journal::{sequence_journal, journal_response, journal_revision, stamp_journal}; pub use resume::resume_journal; use resume::native_resume_journal;
 
-/// Verify a GitHub webhook signature without retaining the webhook secret.
-/// The comparison is constant-time and accepts only the documented sha256
-/// prefix.
-pub fn verify_github_signature(secret: &[u8], body: &[u8], header: &str) -> bool {
-    let Some(encoded) = header.strip_prefix("sha256=") else {
-        return false;
-    };
-    let expected = hmac_sha256(secret, body);
-    let Ok(actual) = hex_bytes(encoded) else {
-        return false;
-    };
-    actual.len() == expected.len()
-        && actual
-            .iter()
-            .zip(expected.iter())
-            .fold(0u8, |difference, (left, right)| difference | (left ^ right))
-            == 0
-}
-
-fn hmac_sha256(secret: &[u8], body: &[u8]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-
-    let mut key = [0u8; 64];
-    if secret.len() > key.len() {
-        key[..32].copy_from_slice(&Sha256::digest(secret));
-    } else {
-        key[..secret.len()].copy_from_slice(secret);
-    }
-    let mut inner = [0u8; 64];
-    let mut outer = [0u8; 64];
-    for index in 0..64 {
-        inner[index] = key[index] ^ 0x36;
-        outer[index] = key[index] ^ 0x5c;
-    }
-    let mut digest = Sha256::new();
-    digest.update(inner);
-    digest.update(body);
-    let inner_digest = digest.finalize();
-    let mut digest = Sha256::new();
-    digest.update(outer);
-    digest.update(inner_digest);
-    digest.finalize().into()
-}
-
-fn hex_bytes(value: &str) -> Result<Vec<u8>, ()> {
-    if !value.len().is_multiple_of(2) {
-        return Err(());
-    }
-    (0..value.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(&value[index..index + 2], 16).map_err(|_| ()))
-        .collect()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingCall {
-    pub key: String,
-    pub kind: String,
-    pub args: Value,
-    #[serde(default)]
-    pub issued_rev: u64,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum StepResult {
-    Completed(Value),
-    Failed(String),
-    Suspended(Vec<PendingCall>),
-}
-
-pub type Journal = BTreeMap<String, JournalValue>;
-
-const UNCONFIRMED_EXTERNAL_EFFECT: &str =
-    "workflow_effect_unconfirmed: external call requires reconciliation after interrupted receipt";
-
-struct ImmediateEffectClaim {
-    inflight: Arc<Mutex<BTreeMap<String, String>>>,
-    key: String,
-}
-impl Drop for ImmediateEffectClaim {
-    fn drop(&mut self) {
-        self.inflight.lock().expect("workflow dispatch state is not poisoned").remove(&self.key);
-    }
-}
-enum ImmediateStart {
-    Claimed(ImmediateEffectClaim),
-    NotAdmitted,
-    Reconcile,
-}
-fn last_report(events: &[Value]) -> Value {
-    events
-        .iter()
-        .rev()
-        .find(|event| event["kind"] == "report")
-        .and_then(|event| event.get("value"))
-        .cloned()
-        .unwrap_or(Value::Null)
-}
+mod webhook;
+pub use webhook::*;
+mod core_types;
+pub use core_types::*;
+mod read_error;
+pub use read_error::*;
+mod callbacks;
+pub use callbacks::*;
 
 pub type ResourceFuture<'a, T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'a>>;
@@ -273,7 +183,6 @@ pub struct WorkflowRepository {
     path: PathBuf,
     lock: Arc<Mutex<()>>,
 }
-
 
 fn lock_error<T>(_: std::sync::PoisonError<T>) -> io::Error {
     io::Error::other("workflow store unavailable")
@@ -588,10 +497,15 @@ fn parse_structured_with_constraint(
 #[path = "workflow_event_merge.rs"] mod event_merge;
 #[path = "workflow_immediate_receipts.rs"] mod immediate_receipts;
 const HTTP_REQUEST_LIMIT: usize = 1024 * 1024;
+
 const HTTP_RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
+
 const HTTP_RETRY_LIMIT: u64 = 3;
+
 const HTTP_REDIRECT_LIMIT: u64 = 10;
+
 const HTTP_TIMEOUT_LIMIT_MS: u64 = 120_000;
+
 struct RawHttpResponse {
     status: u16,
     headers: BTreeMap<String, Vec<String>>,
@@ -740,11 +654,13 @@ async fn execute_http_attempt(
     }
     Err("HTTP redirect limit reached".into())
 }
+
 fn same_origin(left: &reqwest::Url, right: &reqwest::Url) -> bool {
     left.scheme() == right.scheme()
         && left.host_str() == right.host_str()
         && left.port_or_known_default() == right.port_or_known_default()
 }
+
 fn parse_set_cookie(header: &str) -> Option<(String, String)> {
     let pair = header.split(';').next()?;
     let (name, value) = pair.split_once('=')?;
@@ -851,220 +767,9 @@ pub struct WorkflowApplication {
     isolated_repair: Option<Arc<coderabbit::OwnerRepair>>,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct AskObservation {
-    pub activity: Option<String>,
-    pub last_assistant: Option<String>,
-    pub terminal_turn: bool,
-    pub outcome: Result<Option<WorkflowCompletion>, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub read_error: Option<WorkflowReadError>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkflowReadError {
-    ConnectionUnavailable,
-    Timeout,
-    RateLimited,
-    ServiceUnavailable,
-    Unauthorized,
-    InvalidResponse,
-    RequestRejected,
-    SessionMissing,
-}
-
-impl WorkflowReadError {
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::ConnectionUnavailable => "source_unavailable",
-            Self::Timeout => "owner_read_timeout",
-            Self::RateLimited => "rate_limited",
-            Self::ServiceUnavailable => "service_unavailable",
-            Self::Unauthorized => "unauthorized",
-            Self::InvalidResponse => "invalid_response",
-            Self::RequestRejected => "request_rejected",
-            Self::SessionMissing => "session_missing",
-        }
-    }
-
-    pub fn summary(self) -> &'static str {
-        match self {
-            Self::ConnectionUnavailable => "Codex read connection unavailable",
-            Self::Timeout => "Codex read timed out",
-            Self::RateLimited => "Codex read rate limited (429)",
-            Self::ServiceUnavailable => "Codex read service unavailable",
-            Self::Unauthorized => "Codex read unauthorized",
-            Self::InvalidResponse => "Codex read returned an invalid response",
-            Self::RequestRejected => "Codex read request was rejected",
-            Self::SessionMissing => "Codex thread not found",
-        }
-    }
-
-    fn retryable(self) -> bool {
-        matches!(
-            self,
-            Self::ConnectionUnavailable
-                | Self::Timeout
-                | Self::RateLimited
-                | Self::ServiceUnavailable
-        )
-    }
-}
-
-fn workflow_read_error_code(code: Option<&str>) -> Option<WorkflowReadError> {
-    match code {
-        Some("owner_read_timeout" | "owner_read_cooling_down") => Some(WorkflowReadError::Timeout),
-        Some("source_unavailable" | "owner_busy" | "owner_execution_unavailable") => {
-            Some(WorkflowReadError::ConnectionUnavailable)
-        }
-        Some("rate_limited") => Some(WorkflowReadError::RateLimited),
-        Some("service_unavailable") => Some(WorkflowReadError::ServiceUnavailable),
-        Some("unauthorized") => Some(WorkflowReadError::Unauthorized),
-        Some("invalid_response") => Some(WorkflowReadError::InvalidResponse),
-        Some("request_rejected") => Some(WorkflowReadError::RequestRejected),
-        Some("session_missing") => Some(WorkflowReadError::SessionMissing),
-        _ => None,
-    }
-}
-
-pub fn workflow_read_error(error: impl Into<WorkflowReadError>) -> WorkflowReadError {
-    error.into()
-}
-
-impl From<crate::domain::adapter::ReadError> for WorkflowReadError {
-    fn from(error: crate::domain::adapter::ReadError) -> Self {
-        match error
-            .0
-            .strip_prefix("OpenCode message history returned HTTP ")
-            .and_then(|code| code.parse::<u16>().ok())
-        {
-            Some(401 | 403) => Self::Unauthorized,
-            Some(404 | 410) => Self::SessionMissing,
-            Some(429) => Self::RateLimited,
-            Some(500..=599) => Self::ServiceUnavailable,
-            Some(_) => Self::RequestRejected,
-            None if error.0.contains("rejected the configured identity") => Self::Unauthorized,
-            None if error.0.contains("timed out") => Self::Timeout,
-            None if error.0.contains("decoding response body") => Self::InvalidResponse,
-            None => Self::ConnectionUnavailable,
-        }
-    }
-}
-
-impl From<crate::adapters::codex::read::CodexReadError> for WorkflowReadError {
-    fn from(error: crate::adapters::codex::read::CodexReadError) -> Self {
-        use crate::adapters::codex::{
-            connection::{OpenError, RpcError},
-            read::CodexReadError,
-        };
-
-        match error {
-            CodexReadError::Rpc(RpcError::Timeout { .. }) | CodexReadError::ReceiptDeadline => {
-                WorkflowReadError::Timeout
-            }
-            CodexReadError::Rpc(RpcError::Remote { code, message, .. }) => match code {
-                Some(401 | 403) => WorkflowReadError::Unauthorized,
-                Some(404 | 410) => WorkflowReadError::SessionMissing,
-                Some(429) => WorkflowReadError::RateLimited,
-                Some(500..=599) => WorkflowReadError::ServiceUnavailable,
-                Some(-32600 | -32602)
-                    if message.starts_with("thread not found:")
-                        || message.starts_with("thread is archived:") =>
-                {
-                    WorkflowReadError::SessionMissing
-                }
-                _ => WorkflowReadError::RequestRejected,
-            },
-            CodexReadError::Rpc(
-                RpcError::NotRunning
-                | RpcError::Process(_)
-                | RpcError::Disconnected { .. }
-                | RpcError::Read { .. }
-                | RpcError::Write { .. }
-                | RpcError::NotificationWrite { .. },
-            )
-            | CodexReadError::Open(
-                OpenError::Socket { .. }
-                | OpenError::Proxy(_)
-                | OpenError::Spawn(_)
-                | OpenError::PipeUnavailable(_),
-            ) => WorkflowReadError::ConnectionUnavailable,
-            _ => WorkflowReadError::InvalidResponse,
-        }
-    }
-}
-
-impl Default for AskObservation {
-    fn default() -> Self {
-        Self {
-            activity: None,
-            last_assistant: None,
-            terminal_turn: false,
-            outcome: Ok(None),
-            read_error: None,
-        }
-    }
-}
-
-pub trait WorkflowCompletionReader: Send + Sync {
-    fn harness(&self) -> &'static str {
-        manifest::DEFAULT
-    }
-
-    fn observe(
-        &self,
-        native_session_id: &str,
-        _turn_id: Option<&str>,
-        last_message_id: Option<&str>,
-    ) -> AskObservation {
-        AskObservation {
-            outcome: self.completion(native_session_id, last_message_id),
-            ..AskObservation::default()
-        }
-    }
-
-    fn completion(
-        &self,
-        native_session_id: &str,
-        last_message_id: Option<&str>,
-    ) -> Result<Option<WorkflowCompletion>, String>;
-    fn mutation_finished(&self, native_session_id: &str, _request_key: &str) -> bool {
-        matches!(self.completion(native_session_id, None), Ok(Some(_)))
-    }
-}
-
-pub trait WorkflowCallback: Send + Sync {
-    fn send(&self, session_id: &str, text: &str, input_id: &str) -> Result<Value, String>;
-}
-
-pub struct CloudWorkflowCallback;
-
-impl WorkflowCallback for CloudWorkflowCallback {
-    fn send(&self, session_id: &str, text: &str, input_id: &str) -> Result<Value, String> {
-        use crate::application::claude_web_parent::CloudSessionSender;
-
-        crate::application::browser_chat_parent::CloudCallbackSender::default()
-            .send_message(session_id, text, input_id)
-            .map_err(|error| error.message)
-    }
-}
-
-pub trait WorkflowCreateResolver: Send + Sync {
-    fn resolve_create<'a>(&'a self, task_id: &'a str) -> ApplicationFuture<'a>;
-}
-
-/// Reaches every owner instance of this process, so an `ask` route step can
-/// run on another harness (for example a Codex workflow falling back to
-/// OpenCode). Set once by the multi-owner server; a single-owner process has none.
-static FLEET: OnceLock<Arc<dyn ApplicationPort>> = OnceLock::new();
-
-pub fn attach_fleet(port: Arc<dyn ApplicationPort>) -> bool {
-    FLEET.set(port).is_ok()
-}
-
 /// How often a step on another instance is polled for its answer.
 const REMOTE_POLL_MS: u64 = 5_000;
+
 pub const WORKFLOW_TURN_CURSOR: &str = "workflow-turn";
 
 async fn read_remote_workflow_messages<F>(
@@ -1387,6 +1092,7 @@ pub(crate) fn normalize_workflow_args(args: Value) -> Value {
 fn poll_matches(job: &JobRecord, key: &str, expected: &Value) -> bool {
     job.state == JobState::Waiting && questions::pending_matches(job, key, expected)
 }
+
 fn child_title(workflow: &str, phase: Option<&str>, prompt: &str) -> String {
     let strip_ids = |text: &str| {
         text.split_whitespace()
@@ -1436,7 +1142,6 @@ pub(crate) fn workflow_job_access_allowed(
         && workflow_caller_allowed(caller, recorded_owner.or(host_owner))
         && (!native_enabled || instance_matches)
 }
-
 
 pub struct WorkflowHost {
     pub identity: ConnectionIdentity,
@@ -1664,6 +1369,7 @@ impl WorkflowApplication {
         });
         child_title(workflow, phase, args["prompt"].as_str().unwrap_or_default())
     }
+
     /// Let `herder()` reads run through the owner's own application under the host identity.
     pub fn attach_reads(&self, reads: Arc<dyn ApplicationPort>) -> bool {
         self.host
@@ -1732,6 +1438,7 @@ impl WorkflowApplication {
         self.host = Some(Arc::new(host));
         self
     }
+
     /// Trusted launch-profile configuration; workflow source cannot enable this capability.
     pub fn with_native_exec(mut self, executor: Arc<NativeExec>) -> Self {
         self.native_exec = Some(executor);
@@ -1855,6 +1562,7 @@ impl WorkflowApplication {
     ) -> Result<JobRecord, &'static str> {
         self.start_run_with_limit(name, source, args, None, None)
     }
+
     #[cfg(test)]
     fn start_run_with_limit(
         &self,
@@ -1866,6 +1574,7 @@ impl WorkflowApplication {
     ) -> Result<JobRecord, &'static str> {
         self.admit_workflow_run_with_leader(name, source, args, cpu_limit, None, None, leader)
     }
+
     fn start_run_with_request_key(
         &self,
         name: String,
@@ -2863,6 +2572,7 @@ impl WorkflowApplication {
     fn tick_cron_automations(&self) {
         self.tick_cron_automations_at(unix_ms());
     }
+
     fn tick_cron_automations_at(&self, now: u64) {
         if self.host.is_none() { return; }
         let due = match self.workflows.claim_due_cron(now) {
@@ -6491,10 +6201,14 @@ fn digest(value: &[u8]) -> String {
 
 /// One sandbox `git()` call is bounded in time; every git argument is assembled by the host.
 const GIT_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// One sandbox `herder()` read is bounded in time like an MCP read of the same tool.
 const HERDER_READ_TIMEOUT: Duration = Duration::from_secs(20);
+
 const GIT_OUTPUT_LIMIT: usize = 64 * 1024;
+
 const GIT_DIFF_DEFAULT_LIMIT: usize = 120_000;
+
 // Ref and worktree listings grow with the repository; the herder checkout needs tens of KiB.
 const GIT_LISTING_LIMIT: usize = 1024 * 1024;
 
@@ -7127,6 +6841,7 @@ fn create_error_text(content: &Value) -> Option<String> {
 fn signed_finding(job: &JobRecord) -> bool {
     job.kind == "workflow" && job.request_key.starts_with("coderabbit-fix:github:")
 }
+
 fn unstarted_finding(job: &JobRecord) -> bool {
     let metadata = job.metadata.as_ref().unwrap_or(&Value::Null);
     signed_finding(job)
@@ -7134,6 +6849,7 @@ fn unstarted_finding(job: &JobRecord) -> bool {
             || (metadata["isolated_policy"].is_string()
                 && metadata["native_repair_started"] != true))
 }
+
 fn publication_pending(job: &JobRecord) -> bool {
     job.metadata
         .as_ref()
