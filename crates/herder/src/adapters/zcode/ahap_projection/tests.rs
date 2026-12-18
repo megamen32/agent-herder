@@ -1,4 +1,5 @@
 use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
 
 #[test]
 fn zcode_launcher_caps_match_its_initialize_handshake() {
@@ -139,4 +140,59 @@ fn existing_runtime_only() {
     obs["available"] = json!(true);
     obs["sessionId"] = json!("foreign");
     assert!(active(row, &obs).is_err());
+}
+
+#[test]
+fn stdio_serves_native_transcript_and_refuses_out_of_range_limit() {
+    let reference = serde_json::from_value(json!({"node":"local","instance_id":"test"})).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.sqlite");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        r#"create table session(id, revert, time_deleted, directory);
+        insert into session values('task',null,null,'/repo');
+        create table message(id,session_id,data,sequence,time_created,time_updated);
+        insert into message values('m1','task','{"role":"user","messageId":"m1"}',1,10,11);
+        create table part(id,session_id,message_id,data,sequence,time_created,time_updated);
+        insert into part values('p1','task','m1','{"type":"text","text":"hi"}',1,10,11);"#,
+    )
+    .unwrap();
+    drop(db);
+    let observer = Observer {
+        instance: ZcodeInstance::new(reference, dir.path().into()).unwrap(),
+        tasks: path.clone(),
+        native: path,
+        window_ms: 300000,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let input = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"harness":"zcode","ahapVersion":"0.1"}}
+{"jsonrpc":"2.0","id":2,"method":"init","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"getRawTranscript","params":{"id":"task"}}
+{"jsonrpc":"2.0","id":4,"method":"getSessionMessages","params":{"id":"task","limit":201}}
+"#;
+    let mut out = vec![];
+    stdio::serve(
+        &Profile::new("zcode", METHODS).unwrap(),
+        &input[..],
+        &mut out,
+        |call| rt.block_on(observer.invoke(call, &|_| None)),
+    )
+    .unwrap();
+    let replies: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let export = &replies[2]["result"];
+    assert_eq!(export["complete"], true);
+    assert_eq!(export["timestampCoverage"], "native");
+    let bytes = STANDARD
+        .decode(export["bytes_base64"].as_str().unwrap())
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(doc["schema"], native_transcript::SCHEMA);
+    assert_eq!(doc["messages"][0]["parts"][0]["text"], "hi");
+    assert_eq!(replies[3]["error"]["code"], -32602);
 }
