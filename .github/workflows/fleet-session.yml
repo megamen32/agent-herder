@@ -172,6 +172,8 @@ jobs:
         run: cargo test --locked --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core --bin herder-http
       - name: CD updater core unit and contract tests
         run: cargo test --locked --manifest-path crates/cd-updater-core/Cargo.toml --target-dir target-rust-core
+      - name: workflows-core unit tests
+        run: cargo test --locked --manifest-path crates/workflows-core/Cargo.toml --target-dir target-rust-core
       - name: herder library tests and focused integration tests
         env:
           AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
