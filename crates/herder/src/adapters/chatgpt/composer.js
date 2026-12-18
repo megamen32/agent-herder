@@ -1,7 +1,8 @@
 const useChatGptComposer = (() => {
 const allowClear = (s, text, prior) => typeof prior === 'string' && prior.trim().length > 0 &&
   text === prior && s.editor && s.form && s.clean && s.settled && s.account && s.focused && s.selected;
-const waitForComposer = (home, {editor, busy}) => !editor || (home && busy), insertCommand = text => text.includes('\n') ? {command: 'insertHTML', value: text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>')} : {command: 'insertText', value: text};
+// A home page whose editor is in the DOM but not yet usable (no form, disabled while it hydrates) still waits.
+const waitForComposer = (home, {editor, busy}, usable = true) => !editor || (home && (busy || !usable)), insertCommand = text => text.includes('\n') ? {command: 'insertHTML', value: text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>')} : {command: 'insertText', value: text};
 const pressedMode = selected => selected.length === 0 ? 'chat' : selected.length !== 1 ? null : /^(Chat|Чат)$/i.test(selected[0]) ? 'chat' : /^(Work|Работа)$/i.test(selected[0]) ? 'work' : null;
 const chatToggle = candidates => candidates.find(item => item.visible && /^(Chat|Чат)$/i.test(item.text.trim())) ?? null;
 // Accounts without the Chat/Work switch send as is; a present one must say Chat.
@@ -289,7 +290,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
   }
   if (request.op === 'open' || request.op === 'baseline') {
     const target = request.op === 'open' ? null : id;
-    for (let i = 0; i < 120 && exact(target) && waitForComposer(target === null, surface()); ++i) await pause(100);
+    for (let i = 0; i < 120 && exact(target) && waitForComposer(target === null, surface(), !!controls(target).editor); ++i) await pause(100);
     const {editor, form} = controls(target);
     if (request.op === 'open') {
       if (!editor || !clean(form) || unsettled(target, editor)) fail('preflight');

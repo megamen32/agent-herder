@@ -184,6 +184,17 @@ test('a fresh home editor can appear before its busy control settles', () => {
   ]) assert.equal(composer.waitForComposer(home, {editor, busy}), wait);
 });
 
+test('a fresh home editor that is in the DOM but not yet usable is still waited for', () => {
+  // [home, editor, busy, usable, wait]: usable = controls(target).editor exists (form present, not disabled).
+  for (const [home, editor, busy, usable, wait] of [
+    [true, true, false, false, true],   // hydrating: editor visible, no form or still disabled
+    [true, true, false, true, false],   // settled
+    [true, false, false, true, true],   // no editor yet
+    [false, true, false, false, false], // an existing conversation keeps its old, immediate decision
+    [true, true, true, true, true],
+  ]) assert.equal(composer.waitForComposer(home, {editor, busy}, usable), wait, JSON.stringify({home, editor, busy, usable}));
+});
+
 test('baseline identifies the first blocker without exposing composer content', () => {
   for (const [facts, expected] of [
     [[false, false, false, false], 'editor_unavailable'],
