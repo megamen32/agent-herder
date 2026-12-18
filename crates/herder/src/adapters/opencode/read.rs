@@ -12,6 +12,7 @@ use crate::{
 };
 
 use super::connection::{OpenCodeConnection, OpenCodeConnectionError};
+mod active;
 mod message_serialize;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -279,72 +280,6 @@ impl OpenCodeSessionReader {
                 .is_ok_and(|error| {
                     error["_tag"] == "SessionNotFoundError" && error["sessionID"] == id
                 })
-    }
-
-    /// Read the native first page (OpenCode defaults to newest 50 sessions).
-    /// Any returned cursor remains opaque and is passed through unchanged.
-    pub async fn list_sessions(
-        &self,
-        request_id: impl Into<String>,
-    ) -> Result<OpenCodeSessionPage, ReadError> {
-        self.session_page(request_id, "/api/session").await
-    }
-
-    pub async fn list_recent_sessions(
-        &self,
-        request_id: impl Into<String>,
-        cursor: Option<&str>,
-        limit: u32,
-    ) -> Result<OpenCodeSessionPage, ReadError> {
-        let mut url = self.connection.endpoint().clone();
-        {
-            let mut query = url.query_pairs_mut();
-            query.append_pair("limit", &limit.to_string());
-            if let Some(cursor) = cursor {
-                query.append_pair("cursor", cursor);
-            } else {
-                query
-                    .append_pair("order", "desc")
-                    .append_pair("archived", "false");
-            }
-        }
-        let path = format!("/api/session?{}", url.query().unwrap_or_default());
-        self.session_page(request_id, &path).await
-    }
-
-    async fn session_page(
-        &self,
-        request_id: impl Into<String>,
-        path: &str,
-    ) -> Result<OpenCodeSessionPage, ReadError> {
-        let request = self
-            .connection
-            .request(request_id, Method::GET, path)
-            .map_err(map_connection_error)?;
-        // HTTP errors (especially 401) must never qualify for stale fallback.
-        let response = request.send().await.map_err(|_| ReadError("session_list_transport".into()))?;
-        if response.status() == StatusCode::UNAUTHORIZED {
-            return Err(ReadError(
-                "OpenCode session list rejected the configured identity".into(),
-            ));
-        }
-        if !response.status().is_success() {
-            return Err(ReadError(format!(
-                "OpenCode session list returned HTTP {}",
-                response.status().as_u16()
-            )));
-        }
-        let bytes = response.bytes().await.map_err(|_| ReadError("session_list_transport".into()))?;
-        let wire: SessionListWire = serde_json::from_slice(&bytes).map_err(|e| ReadError(e.to_string()))?;
-        let mut sessions = Vec::with_capacity(wire.data.len());
-        for session in wire.data {
-            sessions.push(self.project_session(session)?);
-        }
-        Ok(OpenCodeSessionPage {
-            sessions,
-            previous: wire.cursor.previous,
-            next: wire.cursor.next,
-        })
     }
 
     /// Read one exact session through the v2 session resource route.

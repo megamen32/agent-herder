@@ -7,10 +7,7 @@
 use super::{GateError, ScopedAuthority};
 use crate::{
     auth::identity::{Action, Caller, ConnectionIdentity, Grant, PrivateResource},
-    domain::{
-        adapter::SessionSnapshot,
-        address::{InstanceRef, SessionAddress, SessionRef},
-    },
+    domain::address::{InstanceRef, SessionAddress, SessionRef},
 };
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -26,14 +23,8 @@ pub use crate::mcp::catalog::SessionWorkspace as WorkspaceDeclaration;
 const WORKSPACE_KEY: &str = "session.workspace.v1";
 const RETAIN_FOREVER: &str = "9999-12-31T23:59:59Z";
 
-/// Implemented by trusted per-instance composition, never from MCP metadata.
-/// A successful observation must already verify the configured provider and
-/// account. The application additionally checks the full returned address.
-pub trait BoundedSessionProbe {
-    fn instance(&self) -> &InstanceRef;
-    fn harness(&self) -> &str;
-    fn probe_session(&self, native_session_id: &str) -> Result<SessionSnapshot, ()>;
-}
+pub mod discovery;
+pub use discovery::BoundedSessionProbe;
 
 pub struct RegistrationRequest<'a> {
     pub native_session_id: &'a str,
@@ -909,7 +900,7 @@ impl ScopedAuthority {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         application::{
@@ -919,7 +910,7 @@ mod tests {
         },
         auth::identity::{PrincipalId, VerifiedPrincipal},
         domain::{
-            adapter::{SessionActivity, SubmitError},
+            adapter::{SessionActivity, SessionSnapshot, SubmitError},
             address::NodeRef,
         },
         store::Writer,
@@ -933,7 +924,7 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    struct Fixture {
+    pub(super) struct Fixture {
         root: PathBuf,
         db: PathBuf,
         gate: PathBuf,
@@ -944,7 +935,7 @@ mod tests {
         }
     }
     impl Fixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let root = std::env::temp_dir().join(format!(
                 "herder-registration-{}-{}",
                 std::process::id(),
@@ -995,7 +986,7 @@ mod tests {
             drop(file);
             Self { root, db, gate }
         }
-        fn authority(&self) -> ScopedAuthority {
+        pub(super) fn authority(&self) -> ScopedAuthority {
             ScopedAuthority::new(self.db.clone(), self.gate.clone(), "authority".into()).unwrap()
         }
         fn register(
@@ -1019,7 +1010,7 @@ mod tests {
         fn db(&self) -> Writer {
             Writer::open_file(&self.db).unwrap()
         }
-        fn count(&self, table: &str) -> i64 {
+        pub(super) fn count(&self, table: &str) -> i64 {
             self.db()
                 .connection()
                 .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
@@ -1042,7 +1033,7 @@ mod tests {
             instance_id: profile.into(),
         }
     }
-    fn identity(owner: &str) -> ConnectionIdentity {
+    pub(super) fn identity(owner: &str) -> ConnectionIdentity {
         ConnectionIdentity::new(
             Caller::Principal(VerifiedPrincipal {
                 id: PrincipalId(owner.into()),
@@ -1050,7 +1041,7 @@ mod tests {
             None,
         )
     }
-    fn instance_grants(owner: &str, instance: &InstanceRef) -> Vec<Grant> {
+    pub(super) fn instance_grants(owner: &str, instance: &InstanceRef) -> Vec<Grant> {
         vec![Grant {
             principal: PrincipalId(owner.into()),
             resource: PrivateResource::Resource(format!(
@@ -1078,16 +1069,16 @@ mod tests {
             purpose: Some("implementation".into()),
         }
     }
-    struct Probe {
+    pub(super) struct Probe {
         configured: InstanceRef,
         returned: InstanceRef,
-        calls: Cell<u32>,
-        fail: bool,
+        pub(super) calls: Cell<u32>,
+        pub(super) fail: bool,
         stopped: bool,
-        harness: &'static str,
+        pub(super) harness: &'static str,
     }
     impl Probe {
-        fn new(profile: &str) -> Self {
+        pub(super) fn new(profile: &str) -> Self {
             Self {
                 configured: instance(profile),
                 returned: instance(profile),

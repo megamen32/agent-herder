@@ -3,6 +3,9 @@
 #[path = "owner_native_opencode/inbox.rs"]
 mod inbox;
 
+#[path = "owner_native_opencode/inventory.rs"]
+mod inventory;
+
 use super::{
     owner_launch::open_workflow_host, owner_opencode::BoundOwner, owner_policy::OwnerPolicy,
     scoped_profile::OpenedOwner,
@@ -28,7 +31,7 @@ use herder::{
             mcp_stop::ScopedStopApplication,
             mcp_task_server::{ScopedCreateResolver, ScopedTaskServer},
             registration::BoundedSessionProbe,
-            session_recovery::{RecoveryDiscovery, RecoveryListing, RecoveryPage, SessionRecovery},
+            session_recovery::{RecoveryDiscovery, SessionRecovery},
             task_reconcile::ScopedReceiptReconciler,
             wait_automation::{DependencyRegistry, DependencySource, WaitAutomationApplication},
         },
@@ -202,31 +205,6 @@ impl BoundedSessionProbe for NativeControl {
             reader.snapshot(&target).await
         })
         .map_err(|_| ())
-    }
-}
-
-impl RecoveryListing for NativeControl {
-    fn confirms_absence(&self, native_id: &str) -> bool {
-        let reader = OpenCodeSessionReader::new(self.control.connection().clone());
-        let native_id = native_id.to_owned();
-        thread_block_on(async move { reader.confirms_missing_session(&native_id).await })
-    }
-
-    fn list_recent(&self, cursor: Option<&str>, limit: u32) -> Result<RecoveryPage, ReadError> {
-        let reader = OpenCodeSessionReader::new(self.control.connection().clone());
-        let page =
-            self.block(reader.list_recent_sessions("herder-owner-recovery-list", cursor, limit))?;
-        Ok(RecoveryPage {
-            sessions: page
-                .sessions
-                .into_iter()
-                .filter(|s| {
-                    s.time.archived.is_none() && s.time.updated.is_finite() && s.time.updated > 0.
-                })
-                .map(|s| (s.address.native_session_id, s.time.updated as u64))
-                .collect(),
-            next_cursor: page.next,
-        })
     }
 }
 
@@ -1292,6 +1270,7 @@ impl ApplicationPort for OwnerApp {
                 &request,
                 &self.policy,
                 OpenCodeSessionReader::new(self.interrupt.control.connection().clone()),
+                |known| self.sync_native_inventory(identity.clone(), known),
             )
             .await
             {
