@@ -1,0 +1,577 @@
+use super::*;
+
+pub(in super::super) fn handle<E: Into<ReadFailure>>(
+    identity: &ConnectionIdentity,
+    caller_session: Option<&DeliveryPeer>,
+    request: &catalog::Request,
+    policy: &OwnerPolicy,
+    instance: &InstanceRef,
+    workspace: &std::path::Path,
+    native: &impl Fn(&str, Value) -> Result<Value, E>,
+) -> Option<CallToolResult> {
+    use catalog::{Discover, Export, ExportFormat, Request, Search, Session, Sessions};
+    if let Some(result) = indexed_call(identity, request, policy, instance) {
+        return Some(result);
+    }
+    if !matches!(
+        request,
+        Request::Sessions(Sessions::List { .. })
+            | Request::Export(_)
+            | Request::Search(_)
+            | Request::Session(
+                Session::Recent { .. } | Session::Context { .. } | Session::Messages { .. }
+            )
+            | Request::Discover(Discover::Projects { .. })
+    ) {
+        return None;
+    }
+    let Caller::Principal(principal) = identity.caller() else {
+        return Some(error("unauthorized"));
+    };
+    if principal.id != policy.principal || instance != &policy.instance {
+        return Some(error("unauthorized"));
+    }
+    let result: ReadResult<Value> = (|| match request {
+        Request::Export(Export::Export {
+            session_ref,
+            format,
+            options,
+        }) => {
+            super::super::transcript_archive::validate(options)?;
+            if options
+                .host_id
+                .as_deref()
+                .is_some_and(|host| host != instance.node.0)
+            {
+                return Err("owner_profile_mismatch");
+            }
+            let (canonical, address, _) =
+                authorize_reference(identity, policy, instance, session_ref)?;
+            if *format == ExportFormat::Common {
+                // A raw native blob is not a normalized, provenance-bearing transcript.
+                return Err("unsupported_format");
+            }
+            if options.observation_only && super::super::owner_enroll::profiles::profile(&policy.harness).cached_status {
+                let id = &address.native_session_id;
+                let read = native("watchdogObserve", json!({"id":id,"statusOnly":true})).map_err(Into::into);
+                return Ok(owner_status::snapshot(&policy.harness, &instance.instance_id, id, read));
+            }
+            let revision = observation_revision(identity, policy, &canonical).ok();
+            let mut raw = native("getRawTranscript", json!({"id":address.native_session_id}))
+                .map_err(|_| "source_unavailable")?;
+            validate_raw(&raw)?;
+            raw["lineage"] = export_lineage(identity, policy, &canonical)?;
+            let bytes = STANDARD
+                .decode(
+                    raw["bytes_base64"]
+                        .as_str()
+                        .ok_or("invalid_source_response")?,
+                )
+                .map_err(|_| "invalid_source_response")?;
+            let mut exported = super::super::transcript_archive::Archive {
+                workspace,
+                harness: &policy.harness,
+                host: &instance.node.0,
+                id: &address.native_session_id,
+                session_ref: &canonical.0,
+            }
+            .save(
+                &bytes,
+                &raw,
+                raw["status"].as_str().unwrap_or("unknown"),
+                options,
+            )?;
+            if options.observation_only {
+                return Ok(callback_status::observe(policy, &canonical.0, exported));
+            }
+            exported["indexing"] = match ingest(
+                identity,
+                policy,
+                instance,
+                &canonical,
+                &raw,
+                revision.as_ref(),
+            ) {
+                Ok(truncated) => json!({"status":"indexed","content_truncated":truncated}),
+                Err(code) => json!({"status":"not_indexed","code":code}),
+            };
+            Ok(exported)
+        }
+        Request::Session(
+            Session::Messages {
+                session_ref,
+                cursor,
+            }
+            | Session::Recent {
+                session_ref,
+                cursor,
+            },
+        ) => {
+            let (canonical, address, native_reference) =
+                authorize_reference(identity, policy, instance, session_ref)?;
+            if cursor.is_some() {
+                return Err("unsupported_cursor");
+            }
+            let revision = observation_revision(identity, policy, &canonical).ok();
+            let include_observation = super::super::owner_enroll::profiles::profile(&policy.harness).observe_messages;
+            let mut params = json!({"id":address.native_session_id,"limit":200});
+            if include_observation {
+                params["includeIndexObservation"] = json!(true);
+            }
+            let messages = match native("getSessionMessages", params) {
+                Ok(messages) => messages,
+                Err(e) => return Ok(e.into().diagnostic(&instance.instance_id)),
+            };
+            let (messages, rows) = native_messages_with_observation(messages, include_observation)?;
+            if let Some(expected) = &revision {
+                observe_messages_at(identity, policy, &canonical, &rows, false, expected);
+            }
+            Ok(json!({"session_ref":canonical.0,"requested_reference":session_ref,
+                    "reference_kind":if native_reference{"native_session_id"}else{"session_ref"},
+                    "native_session_id":address.native_session_id,
+                    "page":{"messages":messages,"next_cursor":null,
+                    "complete":false,"limitations":["Показаны последние сообщения. Прежний API не предоставляет курсор для проверки полноты истории."]}}))
+        }
+        Request::Session(Session::Context { session_ref }) => {
+            let (session, address, native_reference) = match session_ref {
+                Some(reference) => authorize_reference(identity, policy, instance, reference)?,
+                None => {
+                    let session = identity
+                        .require_self(None)
+                        .map_err(|_| "self_binding_required")?
+                        .clone();
+                    let address = authorize(identity, policy, instance, &session)?;
+                    (session, address, false)
+                }
+            };
+            let db = read_store(policy)?;
+            let source = policy
+                .membership_source(&db, &session)
+                .map_err(|_| "scope_unavailable")?
+                .ok_or("unauthorized")?;
+            let workspace =
+                registration::read_workspace(&db, &session).map_err(|_| "scope_unavailable")?;
+            let is_self = identity.require_self(Some(&session)).is_ok();
+            let grant = session_read_grant(identity, policy, instance, &session)?;
+            let authority = ScopedAuthority::new(
+                policy.db.clone(),
+                policy.gate.clone(),
+                policy.generation.clone(),
+            )
+            .map_err(|_| "scope_unavailable")?;
+            let held = authority
+                .human_stop_held(identity, &[grant], &session, instance)
+                .map_err(|_| "scope_unavailable")?;
+            Ok(json!({"session_ref":session.0,"address":address,
+                "requested_reference":session_ref,
+                "reference_kind":if native_reference{"native_session_id"}else{"session_ref"},
+                "instance_ref":instance.instance_id,"node_ref":instance.node.0,
+                "principal_ref":principal.id.0,"is_self":is_self,
+                "identity_source":if is_self {"verified_connection_binding"} else {"authorized_explicit_session_ref"},
+                "workspace":workspace.workspace,"workspace_revision":workspace.revision,
+                "workspace_updated_at":workspace.updated_at,"workspace_source":"session_declaration",
+                "human_stop":{"held":held},
+                "message_target":{"tool":"deliver_message","session_ref":session.0},
+                "lineage":{"parent_ref":null,"source":source,
+                    "native_ancestry_known":source=="verified_fresh_root_receipt",
+                    "parent_verified":source=="verified_fresh_root_receipt"}}))
+        }
+        Request::Sessions(Sessions::List {
+            project_ref,
+            node_ref,
+            instance_ref,
+            cursor,
+            scope,
+            archived: _,
+            parent,
+            ..
+        }) => registered_listing(
+            identity,
+            caller_session,
+            policy,
+            instance,
+            project_ref.as_deref(),
+            node_ref.as_deref(),
+            instance_ref.as_deref(),
+            None,
+            scope.as_deref(),
+            parent.as_deref(),
+            CORPUS_LIMIT,
+            |corpus| observe(corpus, native),
+        )
+        .and_then(|value| {
+            paginate_listing(
+                value,
+                identity,
+                caller_session,
+                instance,
+                request,
+                cursor.as_deref(),
+            )
+        }),
+        Request::Search(search) => {
+            let (query, project_ref, cursor, rag) = match search {
+                Search::Search {
+                    query,
+                    project_ref,
+                    cursor,
+                } => (query, project_ref, cursor.as_ref(), None),
+                Search::Indexed(input) => (&input.query, &input.project, None, Some(input)),
+            };
+            let started = std::time::Instant::now();
+            if query.trim().is_empty() || query.len() > 4096 {
+                return Err("invalid_query");
+            }
+            let corpus = registered_corpus(identity, policy, instance)?;
+            let version: i64 = read_store(policy)?
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .map_err(|_| "scope_unavailable")?;
+            if !matches!(version, 4 | 5) {
+                return Err("search_index_unavailable");
+            }
+            let observed = if project_ref.is_some() || rag.is_none() {
+                observe(&corpus, native)?
+            } else {
+                BTreeMap::new()
+            };
+            let db = read_store(policy)?;
+            let allowed_rows: Vec<_> = corpus
+                .sessions
+                .iter()
+                .filter(|(session, a)| {
+                    rag.is_none_or(|r| {
+                        r.harnesses
+                            .as_ref()
+                            .is_none_or(|h| h.is_empty() || h.contains(&policy.harness))
+                    }) && project_ref.as_deref().is_none_or(|p| {
+                        let workspace = registration::read_workspace(&db, session).ok();
+                        registration::nested_project_matches(
+                            p,
+                            workspace
+                                .as_ref()
+                                .and_then(|workspace| workspace.workspace.as_ref()),
+                            observed.get(&a.native_session_id).and_then(project),
+                        )
+                    })
+                })
+                .collect();
+            drop(db); // Never retain a read transaction across the guarded index write.
+            let mut refreshed = 0usize;
+            let mut partial_snapshot = false;
+            let mut failures = Vec::new();
+            for (session, address) in allowed_rows.iter().take(REFRESH_LIMIT) {
+                // Recheck before each exact read, even though enumeration already
+                // authorized this immutable binding. No discovery ID is granted.
+                let outcome = (|| {
+                    let current = authorize(identity, policy, instance, session)?;
+                    if &current != address {
+                        return Err("scope_unavailable");
+                    }
+                    let revision = observation_revision(identity, policy, session)?;
+                    let raw = native("getRawTranscript", json!({"id":address.native_session_id}))
+                        .map_err(|_| "source_unavailable")?;
+                    ingest(identity, policy, instance, session, &raw, Some(&revision))
+                })();
+                match outcome {
+                    Ok(truncated) => {
+                        refreshed += 1;
+                        partial_snapshot |= truncated;
+                    }
+                    Err(code) => failures.push(json!({"session_ref":session.0,"code":code})),
+                }
+            }
+            let stage_start = std::time::Instant::now();
+            let stages = rag
+                .map(|input| {
+                    super::super::owner_rag::Stages::fetch(
+                        input,
+                        &policy.harness,
+                        allowed_rows
+                            .iter()
+                            .map(|(_, a)| a.native_session_id.as_str())
+                            .collect(),
+                    )
+                })
+                .transpose()?;
+            let semantic_ms = stage_start.elapsed().as_millis();
+            let db = read_store(policy)?;
+            let version: i64 = db
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .map_err(|_| "scope_unavailable")?;
+            if !matches!(version, 4 | 5) {
+                return Err("search_index_unavailable");
+            }
+            // Refresh may outlive a membership revocation. Bind the final ACL
+            // and exact addresses to THIS read transaction: search_page retains
+            // it for both count and excerpts. A second policy/authority open
+            // here would observe a different snapshot and restore the race.
+            let mut allowed = Vec::new();
+            for (session, address) in &allowed_rows {
+                if !policy
+                    .is_member(&db, session)
+                    .map_err(|_| "scope_unavailable")?
+                {
+                    continue;
+                }
+                let exact: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_bindings WHERE session_ref=?1 AND node_ref=?2 AND instance_id=?3 AND native_session_id=?4)",
+                    params![session.0, instance.node.0, instance.instance_id, address.native_session_id],
+                    |r| r.get(0),
+                ).map_err(|_| "scope_unavailable")?;
+                if exact {
+                    allowed.push(address.clone());
+                }
+            }
+            let fresh_complete = !corpus.truncated
+                && failures.is_empty()
+                && refreshed == allowed.len()
+                && (rag.is_some()
+                    || allowed
+                        .iter()
+                        .all(|address| observed.contains_key(&address.native_session_id)))
+                && !partial_snapshot;
+            let literal;
+            let fts = if rag.is_some() {
+                literal = format!("\"{}\"", query.replace('"', "\"\""));
+                &literal
+            } else {
+                query
+            };
+            let page = index::search_page(
+                &db,
+                fts,
+                &allowed,
+                fresh_complete,
+                0,
+                NonZeroUsize::new(rag.and_then(|r| r.limit).unwrap_or(if rag.is_some() {
+                    12
+                } else {
+                    CORPUS_LIMIT
+                }))
+                .unwrap(),
+            )
+            .or_else(|error| {
+                if !search_failure_policy(rag.is_some(), &error).retry_literal {
+                    return Err(error);
+                }
+                let literal = format!("\"{}\"", query.replace('"', "\"\""));
+                index::search_page(
+                    &db,
+                    &literal,
+                    &allowed,
+                    fresh_complete,
+                    0,
+                    NonZeroUsize::new(CORPUS_LIMIT).unwrap(),
+                )
+            })
+            .map_err(|error| search_failure_policy(rag.is_some(), &error).code)?;
+            let dated = rag.filter(|r| r.from.is_some() || r.to.is_some());
+            let mut hits = Vec::new();
+            for hit in &page.hits {
+                let Some((reference, _)) = corpus.sessions.iter().find(|(_, a)| a == &hit.session)
+                else {
+                    continue;
+                };
+                let excerpt = if let Some(input) = dated {
+                    let key =
+                        serde_json::to_string(&hit.session).map_err(|_| "scope_unavailable")?;
+                    let excerpt = if version == 5 {
+                        super::super::owner_rag::indexed_dated_excerpt(
+                            &db,
+                            &key,
+                            query,
+                            input.from.as_deref(),
+                            input.to.as_deref(),
+                        )
+                        .map_err(|_| "search_index_unavailable")?
+                    } else {
+                        let content: String = db
+                            .query_row(
+                                "SELECT content FROM session_search_fts WHERE session_ref=?1",
+                                [key],
+                                |row| row.get(0),
+                            )
+                            .map_err(|_| "search_index_unavailable")?;
+                        super::super::owner_rag::dated_excerpt(
+                            &content,
+                            query,
+                            input.from.as_deref(),
+                            input.to.as_deref(),
+                        )
+                    };
+                    let Some(excerpt) = excerpt else {
+                        continue;
+                    };
+                    excerpt
+                } else {
+                    hit.excerpt.clone()
+                };
+                hits.push(json!({"session_ref":reference.0,"excerpt":excerpt}));
+            }
+            if rag.is_none() {
+                let needle = query.to_lowercase();
+                for (reference, address) in &allowed_rows {
+                    if !allowed.contains(address)
+                        || hits.iter().any(|hit| hit["session_ref"] == reference.0)
+                    {
+                        continue;
+                    }
+                    let metadata = observed.get(&address.native_session_id);
+                    let matches = address.native_session_id.to_lowercase().contains(&needle)
+                        || metadata.is_some_and(|row| {
+                            ["title", "name", "cwd"].iter().any(|field| {
+                                row[*field]
+                                    .as_str()
+                                    .is_some_and(|value| value.to_lowercase().contains(&needle))
+                            })
+                        });
+                    if matches {
+                        hits.push(
+                            json!({"session_ref":reference.0,"excerpt":"", "match":"metadata"}),
+                        );
+                    }
+                }
+                let mut revisions = Vec::new();
+                for address in &allowed {
+                    let key = serde_json::to_string(address).map_err(|_| "scope_unavailable")?;
+                    let revision: Option<(String, bool)> = db.query_row(
+                        "SELECT snapshot_id, content_truncated FROM session_search_state WHERE session_ref=?1",
+                        [key], |row| Ok((row.get(0)?, row.get(1)?))
+                    ).optional().map_err(|_| "scope_unavailable")?;
+                    revisions.push(revision);
+                }
+                let allowed_metadata: Vec<_> = allowed
+                    .iter()
+                    .map(|address| observed.get(&address.native_session_id))
+                    .collect();
+                let snapshot = URL_SAFE_NO_PAD.encode(Sha256::digest(
+                    json!([
+                        &principal.id.0,
+                        instance,
+                        query,
+                        project_ref,
+                        &allowed,
+                        &hits,
+                        &revisions,
+                        &allowed_metadata,
+                        page.coverage,
+                        corpus.truncated
+                    ])
+                    .to_string()
+                    .as_bytes(),
+                ));
+                let offset = if let Some(cursor) = cursor {
+                    if cursor.len() > 4096 {
+                        return Err("unsupported_cursor");
+                    }
+                    let bytes = URL_SAFE_NO_PAD
+                        .decode(cursor)
+                        .map_err(|_| "unsupported_cursor")?;
+                    let (saved, offset): (String, usize) =
+                        serde_json::from_slice(&bytes).map_err(|_| "unsupported_cursor")?;
+                    if saved != snapshot
+                        || offset == 0
+                        || offset >= hits.len()
+                        || offset % PAGE_SIZE != 0
+                    {
+                        return Err("unsupported_cursor");
+                    }
+                    offset
+                } else {
+                    0
+                };
+                let total = hits.len();
+                let end = offset.saturating_add(PAGE_SIZE).min(total);
+                let next = (end < total)
+                    .then(|| URL_SAFE_NO_PAD.encode(json!([snapshot, end]).to_string()));
+                return Ok(
+                    json!({"hits":&hits[offset..end],"total_hits":total,"coverage":page.coverage,
+                    "complete":page.coverage==index::SearchCoverage::Complete && next.is_none(),
+                    "has_more":next.is_some(),"next_cursor":next,"source":"existing_session_search_index",
+                    "authorized_sessions":allowed.len(),"registry_truncated":corpus.truncated,
+                    "refresh":{"indexed":refreshed,"limit":REFRESH_LIMIT,"failures":failures},
+                    "limitations":["At most four authorized raw snapshots are refreshed; failed, truncated or remaining snapshots make coverage partial."]}),
+                );
+            }
+            let mut result = json!({"hits":hits,"total_hits":page.total_hits,"coverage":page.coverage,
+                "complete":page.coverage==index::SearchCoverage::Complete && page.next_offset.is_none(),
+                "has_more":page.next_offset.is_some(),"next_cursor":null,"source":"existing_session_search_index",
+                "authorized_sessions":allowed.len(),"registry_truncated":corpus.truncated,
+                "refresh":{"indexed":refreshed,"limit":REFRESH_LIMIT,"failures":failures},
+                "limitations":["At most four authorized raw snapshots are refreshed; failed, truncated or remaining snapshots make coverage partial.",
+                    "Only the first 50 matches are returned; snapshot-bound pagination is not available."]});
+            if dated.is_some() {
+                result["coverage"] = json!("partial");
+                result["complete"] = json!(false);
+                result["total_hits"] = json!(hits.len());
+            }
+            if let Some(stages) = stages {
+                let bindings = allowed_rows
+                    .iter()
+                    .filter(|(_, address)| allowed.contains(address))
+                    .map(|(reference, address)| {
+                        (address.native_session_id.as_str(), reference.0.as_str())
+                    })
+                    .collect();
+                stages.combine(
+                    &mut result,
+                    bindings,
+                    &policy.harness,
+                    started.elapsed().as_millis() - semantic_ms,
+                    semantic_ms,
+                    |id, row| {
+                        allowed
+                            .iter()
+                            .find(|address| address.native_session_id == id)
+                            .is_some_and(|address| {
+                                super::super::owner_rag::scoped_payload(&db, address, row)
+                            })
+                    },
+                );
+            }
+            Ok(result)
+        }
+        Request::Discover(Discover::Projects { instance_ref }) => {
+            if instance_ref
+                .as_ref()
+                .is_some_and(|v| v != &instance.instance_id)
+            {
+                return Err("invalid_instance");
+            }
+            let corpus = registered_corpus(identity, policy, instance)?;
+            let observed = observe(&corpus, native)?;
+            let mut paths = Vec::new();
+            for path in observed.values().filter_map(project) {
+                if let Some(path) = registration::canonical_nested_workspace_path(path)
+                    && !paths.contains(&path)
+                {
+                    paths.push(path);
+                }
+            }
+            paths.sort();
+            if paths.is_empty() {
+                return Ok(
+                    json!({"projects":[],"complete":false,"scope":"authorized_registered_sessions",
+                    "limitations":["No native project observed for the authorized registered corpus."]}),
+                );
+            }
+            let inventory = native("listProjects", json!({})).ok();
+            let projects = observed_projects(&paths, inventory.as_ref());
+            Ok(
+                json!({"projects":projects,"complete":false,"scope":"authorized_registered_sessions",
+                "limitations":["Only projects observed in authorized registered sessions are exposed; inventory is not globally exhaustive."]}),
+            )
+        }
+        _ => unreachable!("request ownership checked above"),
+    })();
+    Some(match result {
+        Ok(v) if v.get("code").is_some() => CallToolResult::structured_error(v),
+        Ok(v) => CallToolResult::structured(v),
+        Err("source_unavailable") if matches!(request, Request::Export(_)) => {
+            CallToolResult::structured_error(
+                json!({"code":"source_unavailable","host":instance.node.0}),
+            )
+        }
+        Err(code) => error(code),
+    })
+}

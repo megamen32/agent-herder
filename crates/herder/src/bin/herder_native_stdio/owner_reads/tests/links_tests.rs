@@ -1,0 +1,111 @@
+use super::*;
+
+    #[test]
+    fn session_links_preserve_harness_and_host_constraints() {
+        let mut f = Fixture::new();
+        f.policy.harness = "codex".into();
+        f.own();
+        let resolve = |value: &str| {
+            authorize_reference(&identity("alice"), &f.policy, &f.policy.instance, value)
+        };
+        assert!(resolve("codex://threads/native-owned?hostId=node").is_ok());
+        assert!(resolve("codex://threads/native-owned?hostId=other").is_err());
+        assert!(
+            resolve("https://agent.bezrabotnyi.com/#/session/opencode%3Anative-owned").is_err()
+        );
+        assert!(resolve("https://not-herder.example/#/session/codex%3Anative-owned").is_err());
+        assert!(
+            authorize_reference(
+                &identity("bob"),
+                &f.policy,
+                &f.policy.instance,
+                "codex:native-owned"
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn opaque_native_ids_are_not_percent_decoded() {
+        let f = Fixture::new();
+        f.create("alice", "percent-owned", &f.policy.instance, "native%id");
+        assert!(
+            authorize_reference(
+                &identity("alice"),
+                &f.policy,
+                &f.policy.instance,
+                "native%id"
+            )
+            .is_ok()
+        );
+    }
+    #[test]
+    fn messages_resolve_an_exact_registered_native_session_id_without_adoption() {
+        let f = Fixture::new();
+        f.own();
+        f.create(
+            "alice",
+            "owned-ses",
+            &f.policy.instance,
+            "ses_e24e15569ffeFe7Jwln5mtFqu3",
+        );
+        let request = catalog::Request::Session(catalog::Session::Messages {
+            session_ref: "ses_e24e15569ffeFe7Jwln5mtFqu3".into(),
+            cursor: None,
+        });
+        let result = payload(f.invoke(request, |method, params| {
+            assert_eq!(method, "getSessionMessages");
+            assert_eq!(
+                params,
+                json!({"id": "ses_e24e15569ffeFe7Jwln5mtFqu3", "limit": 200})
+            );
+            Ok(json!([{"id":"message-1","role":"user","text":"native read"}]))
+        }));
+        assert_eq!(result["session_ref"], "owned-ses");
+        assert_eq!(
+            result["requested_reference"],
+            "ses_e24e15569ffeFe7Jwln5mtFqu3"
+        );
+        assert_eq!(result["reference_kind"], "native_session_id");
+        assert_eq!(
+            result["native_session_id"],
+            "ses_e24e15569ffeFe7Jwln5mtFqu3"
+        );
+        assert_eq!(result["page"]["messages"][0]["text"], "native read");
+    }
+    #[test]
+    fn incomplete_or_malformed_export_is_not_silently_repaired() {
+        for s in ["", "AA==", "AAA=", "/wAB", "YWJj"] {
+            assert!(valid_base64(s), "{s}");
+        }
+        for s in ["A", "A===", "AB==", "AAB=", "AA=A", "====", "éé", "AA\n="] {
+            assert!(!valid_base64(s), "{s}");
+        }
+        let mut bad = raw();
+        bad.as_object_mut().unwrap().remove("complete");
+        assert_eq!(validate_raw(&bad).unwrap_err(), "invalid_source_response");
+        assert_eq!(
+            validate_raw(&Value::Null).unwrap_err(),
+            "source_unavailable"
+        );
+    }
+    #[test]
+    fn empty_registry_and_unsupported_cursor_never_fetch_native() {
+        let f = Fixture::new();
+        assert_eq!(payload(f.invoke(sessions(), never))["sessions"], json!([]));
+        assert_eq!(
+            payload(f.invoke(
+                catalog::Request::Discover(catalog::Discover::Projects { instance_ref: None }),
+                never
+            ))["projects"],
+            json!([])
+        );
+        f.own();
+        let request = catalog::Request::Session(catalog::Session::Recent {
+            session_ref: "owned".into(),
+            cursor: Some("foreign-cursor".into()),
+        });
+        assert_eq!(
+            payload(f.invoke(request, never))["code"],
+            "unsupported_cursor"
+        );
+    }
