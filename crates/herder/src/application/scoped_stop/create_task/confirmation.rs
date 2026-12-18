@@ -68,9 +68,15 @@ fn tab_limit_ask(details: &Value) -> Value {
         details["manual_tabs"].as_u64().unwrap_or_default(),
     );
     let question = if oldest.is_null() {
-        format!("Лимит вкладок ChatGPT: занято {open} из {limit}, herder-вкладок для освобождения нет. Закрыть одну из ваших вкладок в этом профиле ({manual}) и повторить создание? Ответьте «Да» или «Нет».")
+        format!(
+            "Лимит вкладок ChatGPT: занято {open} из {limit}, herder-вкладок для освобождения нет. Закрыть одну из ваших вкладок в этом профиле ({manual}) и повторить создание? Ответьте «Да» или «Нет»."
+        )
     } else {
-        format!("Лимит вкладок ChatGPT: занято {open} из {limit}, свободной herder-вкладки нет (ждали {waited} с). Закрыть самую старую herder-вкладку «{}» (https://chatgpt.com{}), чтобы создать новый чат? Ответьте «Да» или «Нет».", field("title"), field("route"))
+        format!(
+            "Лимит вкладок ChatGPT: занято {open} из {limit}, свободной herder-вкладки нет (ждали {waited} с). Закрыть самую старую herder-вкладку «{}» (https://chatgpt.com{}), чтобы создать новый чат? Ответьте «Да» или «Нет».",
+            field("title"),
+            field("route")
+        )
     };
     json!({
         "code": "chatgpt_tab_limit",
@@ -96,13 +102,21 @@ fn tab_limit_ask(details: &Value) -> Value {
 fn table_tab_limit_asks_the_owner_instead_of_refusing() {
     let blocker = json!({"tab_id": 7, "title": "Ревью PR", "route": "/c/abc", "state": "leased"});
     for (details, expected) in [
-        (json!({"limit": 8, "open": 8, "waited_seconds": 60, "manual_tabs": 1, "oldest": blocker, "blockers": [blocker]}),
-         "Закрыть самую старую herder-вкладку «Ревью PR» (https://chatgpt.com/c/abc)"),
-        (json!({"limit": 8, "open": 8, "waited_seconds": 60, "manual_tabs": 3, "oldest": null, "blockers": []}),
-         "Закрыть одну из ваших вкладок в этом профиле (3)"),
+        (
+            json!({"limit": 8, "open": 8, "waited_seconds": 60, "manual_tabs": 1, "oldest": blocker, "blockers": [blocker]}),
+            "Закрыть самую старую herder-вкладку «Ревью PR» (https://chatgpt.com/c/abc)",
+        ),
+        (
+            json!({"limit": 8, "open": 8, "waited_seconds": 60, "manual_tabs": 3, "oldest": null, "blockers": []}),
+            "Закрыть одну из ваших вкладок в этом профиле (3)",
+        ),
     ] {
         let reason = format!("ChatGPT tab limit reached before draft creation; ask={details}");
-        let ask = explain_limit(Some(&reason), &json!({"code": "create_not_sent", "leased_idle_candidates": [1]})).unwrap();
+        let ask = explain_limit(
+            Some(&reason),
+            &json!({"code": "create_not_sent", "leased_idle_candidates": [1]}),
+        )
+        .unwrap();
         assert_eq!(ask["code"], "chatgpt_tab_limit");
         assert_eq!(ask["create"]["effect"], "none");
         assert!(ask.get("leased_idle_candidates").is_none());
@@ -110,11 +124,26 @@ fn table_tab_limit_asks_the_owner_instead_of_refusing() {
         assert_eq!(request["status"], "pending");
         assert_eq!(request["oldest_tab"], details["oldest"]);
         assert_eq!(request["manual_tabs"], details["manual_tabs"]);
-        assert!(request["request_id"].as_str().unwrap().starts_with("chatgpt-tab-limit:"));
+        assert!(
+            request["request_id"]
+                .as_str()
+                .unwrap()
+                .starts_with("chatgpt-tab-limit:")
+        );
         let question = request["question"].as_str().unwrap();
-        assert!(question.contains("Лимит вкладок ChatGPT") && question.contains("занято 8 из 8") && question.contains("Ответьте «Да» или «Нет»."), "{question}");
+        assert!(
+            question.contains("Лимит вкладок ChatGPT")
+                && question.contains("занято 8 из 8")
+                && question.contains("Ответьте «Да» или «Нет»."),
+            "{question}"
+        );
         assert!(question.contains(expected), "{question}");
-        assert!(request["on_yes"].as_str().unwrap().contains("новым request_key"));
+        assert!(
+            request["on_yes"]
+                .as_str()
+                .unwrap()
+                .contains("новым request_key")
+        );
     }
 }
 
