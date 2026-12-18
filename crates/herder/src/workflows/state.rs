@@ -3,16 +3,7 @@ use super::*;
 #[path = "state_tests.rs"]
 mod tests;
 
-pub(super) fn validate_state_key(workflow: &str, key: &str) -> io::Result<()> {
-    if workflow.is_empty() || workflow.len() > 128 || key.is_empty() || key.len() > 256 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid workflow state key",
-        ));
-    }
-    Ok(())
-}
-
+pub(super) use workflows_core::store_model::validate_state_key;
 
 pub(super) enum StateWritePlan {
     Replay(WorkflowStateView),
