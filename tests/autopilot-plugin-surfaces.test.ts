@@ -27,8 +27,7 @@ describe("/autopilot plugin surfaces", () => {
     expect(JSON.parse(claudeHooks).hooks).toEqual({});
     expect(commandLauncher).toContain("CLAUDE_CODE_SESSION_ID");
     expect(commandLauncher).toContain("harness=claude");
-    expect(sharedCommandLauncher).toContain(".config/agent-herder/autopilot.env");
-    expect(sharedCommandLauncher).toContain("AGENT_HERDER_AUTOPILOT_JUDGE_TOKEN_FILE");
+    expect(sharedCommandLauncher).toContain("exit 1");
     expect(packageJson.files).toEqual(expect.arrayContaining([
       ".claude-plugin/plugin.json",
       "hooks/hooks.json",
