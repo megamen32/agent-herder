@@ -323,3 +323,17 @@ test('partial-inventory first-send receipt allows clock skew in either direction
     ['non-finite click time', {clickedMs: Infinity}, false],
   ]) assert.equal(composer.firstSendReceiptFresh({...facts, ...overrides}), expected, name);
 });
+test('an unconfirmed click blocks the tab only until it is old enough', () => {
+  const clicked = 1_000_000, old = clicked + 120_000;
+  for (const [state, expected] of [
+    [{}, false],
+    [{outsideSend: true, nowMs: old * 9}, true],
+    [{batchPending: true, nowMs: old * 9}, true],
+    [{clicked, confirmed: true, nowMs: clicked + 1}, false],
+    [{clicked, nowMs: clicked + 1}, true],
+    [{clicked, nowMs: old - 1}, true],
+    [{clicked, nowMs: old}, false],
+    [{clicked, nowMs: old * 9}, false],
+    [{clicked: true, nowMs: old * 9}, true],
+  ]) assert.equal(composer.submissionUnsettled(state), expected, JSON.stringify(state));
+});
