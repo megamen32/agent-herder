@@ -48,6 +48,9 @@ struct Document {
     changed_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    /// Sections owned by other writers (the `autopilot` section) survive a read-modify-write.
+    #[serde(flatten)]
+    other: BTreeMap<String, Value>,
 }
 fn unavailable() -> Error {
     error(
@@ -70,6 +73,7 @@ fn read(path: &Path) -> Result<Document, Error> {
                 changed_at: None,
                 changed_by: None,
                 reason: None,
+                other: BTreeMap::new(),
             });
         }
         Err(_) => return Err(unavailable()),

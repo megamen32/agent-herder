@@ -70,7 +70,7 @@ Cron и запуск обрабатывают команды строго по �
 | ключ доставки | `autopilot_loop::delivery_key(run_key, result_id)` | не использовать `application/delivery_keys.rs`: это ключи совместимости, он не отправляет |
 | цикл `off` и ручной ввод | `tick.rs` (`apply_messages`, `HumanInput`), `autopilot_loop::advance` | сброс `last_progress_at` на время ввода вне паузы: `tick::human_input_progress` |
 
-Cron-обнаружение управляется флагом `executor::discovery_enabled` (по умолчанию выключено).
+Cron-обнаружение управляется настройкой `autopilot.enabled` (по умолчанию выключено); см. ниже.
 
 ## Один шаг запуска
 
@@ -170,13 +170,21 @@ off при позднем вердикте и отсутствие активн�
   `callback:<sha256(ключ эпизода)>`, что у `McpTaskServer::callback_deliver`, но через
   `WorkflowHost.deliver` (процесс владельца не нужен). Режим `Start`. Неоднозначный исход — ошибка без повтора.
 
-Смонтировано в `workflows/autopilot/tick_edge.rs` (включается `AGENT_HERDER_AUTOPILOT_DISCOVERY=1`):
-- Cron `autopilot-discovery` (`* * * * *`) регистрируется при старте владельца только при включённом
-  флаге (`register`). При выключенном флаге ничего не пишется и задание каждую минуту не создаётся.
-  Тело — TypeScript-заглушка с одним вызовом `autopilot()`, это native-вид `autopilot.tick`
-  (`dispatch_decide` External, `app_immediate` -> `tick_edge::run_native`). Флаг проверяется первым.
-- `run_native`: аккаунты и candidate-роли из `AGENT_HERDER_AUTOPILOT_ACCOUNTS` (JSON-массив
-  `{profile, account, worker, summarizer, leader, callback?}`), bezbrowser из `AHAP_BEZBROWSER_CONFIG`.
+Смонтировано в `workflows/autopilot/tick_edge.rs`. Настройки читаются из секции `autopilot` файла
+runtime-настроек (`harness-runtime-settings.json`, тот же, что пишет оператор) через
+`workflows/autopilot/settings.rs`; переменных окружения для автопилота нет:
+- Секция `autopilot`: `enabled` (по умолчанию `false`) и `accounts[]` с полями
+  `{profile, account, worker, summarizer, leader, callback?}`. Неизвестные поля дают предупреждение и
+  не отключают аккаунт; аккаунт без обязательного поля или с повторяющимся профилем пропускается с
+  предупреждением. Предупреждения возвращаются в результате тика.
+- Cron `autopilot-discovery` (`* * * * *`) регистрируется при старте владельца только при
+  `autopilot.enabled` (`register`). При выключенной настройке ничего не пишется и задание каждую минуту
+  не создаётся. Регистрация вызывается из `open_workflow_host` при старте обоих владельцев
+  (`register_autopilot_discovery_at_startup`). Перечитки настройки в рантайме для регистрации нет:
+  включение `autopilot.enabled` вступает в силу после перезапуска владельца. Нечитаемый документ
+  настроек пишет предупреждение в stderr и не мешает запуску владельца. Тело — TypeScript-заглушка с одним вызовом `autopilot()`, это native-вид `autopilot.tick`
+  (`dispatch_decide` External, `app_immediate` -> `tick_edge::run_native`). Настройка проверяется первой.
+- `run_native`: аккаунты из секции; bezbrowser из `AHAP_BEZBROWSER_CONFIG`.
   Один `cron::tick` (обнаружение только открытых вкладок, 429 -> backoff), затем на каждый найденный
   чат `live_run::run_once` с наблюдением `tick_loop::observe` (чистая функция).
 - `WorkflowEdge` — CAS-хранилище записи чата; квитанция асков — `tick_loop::pick_receipt` поверх
@@ -185,9 +193,11 @@ off при позднем вердикте и отсутствие активн�
 - `Chat::send` выполняет отправку на отдельном потоке со своим runtime: future адаптера ChatGPT
   не `Send`, а job, вызывающий тик, должен оставаться spawn-able.
 
+- Допуск запуска: после тика шаг `Step::Admit` (`live.rs` -> `live_admit.rs`) вызывает
+  `DiscoveryEdge::admit` для захваченного старта без `run_id` и CAS-записывает `Active.run_id`.
+  Повтор безопасен: `admit` идемпотентен по ключу старта.
+
 Не смонтировано:
-- Запуск пользовательского старта чата: `DiscoveryEdge::admit` и `Active.run_id` без вызывающего
-  (нет шага `Admit` в `live::Step`). Ask-очередь работает, но сам запуск чата не получает job-записи.
 - Идентичность CDP для bezbrowser выводится из `host.instance_ref` и имени браузера; placeholder
   `target_id` заполняется при захвате вкладки. Проверено только тестами, живой проверки не было.
-- Аккаунты и роли пока задаются переменной окружения; постоянная настройка чата не сделана.
+- Аккаунты и роли задаются секцией `autopilot` runtime-настроек; настройка через `config_set` не сделана.
