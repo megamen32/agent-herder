@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import lockfile from "proper-lockfile";
 import { cacheWindowFor } from "../cache-handoff.js";
-import type { UnfinishedSessionNotice } from "../autopilot/unfinished-session-launcher.js";
+type UnfinishedSessionNotice = Record<string, unknown>;
 import type { AgentSession, ControlResult, HarnessAdapter, HarnessEvent } from "../types/index.js";
 import { automationDisarmDecision, sessionWorkKey, AutomationDisarmStore } from "../automation-disarm/index.js";
 

@@ -12,9 +12,7 @@
     "agent-herder-release-admin": "dist/project-release-admin.js",
     "agent-herder-autopilot-hook": "dist/autopilot-hook.js",
     "agent-herder-claude-autopilot-hook": "dist/claude-autopilot-hook.js",
-    "agent-herder-autopilot": "dist/autopilot-runner.js",
-    "agent-herder-browserclaw-worker": "dist/browserclaw-worker-main.js",
-    "agent-herder-cdp-chat-browserclaw": "dist/cdp-chat-browserclaw-main.js"
+    "agent-herder-autopilot": "dist/autopilot-runner.js"
   },
   "scripts": {
     "build:codex-history": "rustup target add wasm32-wasip1 && cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/codex-rollout-page/Cargo.toml --target-dir crates/codex-rollout-page/target && mkdir -p dist/codex-history && cp crates/codex-rollout-page/target/wasm32-wasip1/release/codex-rollout-page.wasm scripts/codex-rollout-page.mjs dist/codex-history/",

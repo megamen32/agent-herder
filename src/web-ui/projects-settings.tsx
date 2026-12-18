@@ -313,7 +313,7 @@ const MODEL_PROVIDER_NAMES: Record<string, string> = {
 };
 
 const MODEL_WORD_NAMES: Record<string, string> = {
-  gpt: "GPT", minimax: "MiniMax", m3: "M3", "m4": "M4", m2: "M2", "m2.5": "M2.5",
+  gpt: "GPT", minimax: "MiniMax", m3: "M3", "m4": "M4", m2: "M2", "m3.1": "M3.1", "m2.5": "M2.5",
   claude: "Claude", sonnet: "Sonnet", opus: "Opus", haiku: "Haiku", gemini: "Gemini",
   qwen: "Qwen", glm: "GLM", kimi: "Kimi", deepseek: "DeepSeek", combo: "Combo",
   flash: "Flash", pro: "Pro", mini: "Mini", nano: "Nano", turbo: "Turbo", sol: "Sol",
