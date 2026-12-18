@@ -1,4 +1,4 @@
-//! Claude Stop hook: tell the process-owned autopilot that a turn ended, never block the stop.
+//! Stop hook (harness name is the first argument): tell the process-owned autopilot that a turn ended, never block the stop.
 //! Fail open: any error or timeout prints `{}` and exits 0.
 #[path = "herder_claude_stop_hook/core.rs"]
 mod core;
@@ -29,11 +29,12 @@ async fn notify(payload: serde_json::Value) {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    let harness = env::args().nth(1).unwrap_or_default();
     let mut raw = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw);
-    if let Some(input) = core::parse_input(&raw) {
+    if let (false, Some(input)) = (harness.is_empty(), core::parse_input(&raw)) {
         let ctx = input.transcript_path.as_deref().and_then(read_tail).map(|t| core::transcript_context(&t)).unwrap_or_default();
-        if let Some(payload) = core::stop_payload(&input, &ctx) {
+        if let Some(payload) = core::stop_payload(&harness, &input, &ctx) {
             notify(payload).await;
         }
     }

@@ -24,7 +24,7 @@ export AGENT_HERDER_AUTOPILOT_NOTIFY_RECIPIENT=${AGENT_HERDER_AUTOPILOT_NOTIFY_R
 
 rust_hook=${AGENT_HERDER_CLAUDE_STOP_HOOK_BIN:-"${plugin_root}/crates/herder/target/release/herder_claude_stop_hook"}
 if [ -x "$rust_hook" ]; then
-  exec "$rust_hook"
+  exec "$rust_hook" claude
 fi
 
 node_bin=${AGENT_HERDER_NODE_BIN:-/usr/local/bin/node}

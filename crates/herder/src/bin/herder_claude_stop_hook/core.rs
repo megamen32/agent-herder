@@ -93,25 +93,25 @@ pub fn is_control_turn(message: Option<&str>) -> bool {
         })
 }
 
-pub fn turn_id(session_id: &str, last_user_id: Option<&str>, last_assistant: Option<&str>) -> String {
+pub fn turn_id(harness: &str, session_id: &str, last_user_id: Option<&str>, last_assistant: Option<&str>) -> String {
     if let Some(id) = last_user_id {
-        return format!("claude:{id}");
+        return format!("{harness}:{id}");
     }
     let digest = Sha256::digest(format!("{session_id}\n{}", last_assistant.unwrap_or("")));
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    format!("claude:{}", &hex[..24])
+    format!("{harness}:{}", &hex[..24])
 }
 
 /// The body posted to `/api/autopilot/stop`. `None` = nothing to notify (control turn).
-pub fn stop_payload(input: &StopInput, ctx: &TranscriptContext) -> Option<Value> {
+pub fn stop_payload(harness: &str, input: &StopInput, ctx: &TranscriptContext) -> Option<Value> {
     if is_control_turn(ctx.last_user_message.as_deref()) {
         return None;
     }
     let assistant = input.last_assistant_message.clone().or_else(|| ctx.last_assistant_message.clone());
     Some(json!({
-        "command": "stop", "harness": "claude",
+        "command": "stop", "harness": harness,
         "sessionId": input.session_id, "cwd": input.cwd,
-        "turnId": turn_id(&input.session_id, ctx.last_user_id.as_deref(), assistant.as_deref()),
+        "turnId": turn_id(harness, &input.session_id, ctx.last_user_id.as_deref(), assistant.as_deref()),
         "lastUserMessage": ctx.last_user_message, "lastAssistantMessage": assistant,
         "transcriptPath": input.transcript_path, "stopHookActive": input.stop_hook_active,
     }))
@@ -182,22 +182,22 @@ mod tests {
 
     #[test]
     fn turn_id_prefers_user_id_else_stable_hash() {
-        assert_eq!(turn_id("s", Some("u1"), Some("a")), "claude:u1");
-        let a = turn_id("s", None, Some("a"));
+        assert_eq!(turn_id("claude", "s", Some("u1"), Some("a")), "claude:u1");
+        let a = turn_id("claude", "s", None, Some("a"));
         assert_eq!(a.len(), "claude:".len() + 24);
-        assert_eq!(a, turn_id("s", None, Some("a")));
-        assert_ne!(a, turn_id("s", None, Some("b")));
-        assert_ne!(a, turn_id("t", None, Some("a")));
+        assert_eq!(a, turn_id("claude", "s", None, Some("a")));
+        assert_ne!(a, turn_id("claude", "s", None, Some("b")));
+        assert_ne!(a, turn_id("claude", "t", None, Some("a")));
     }
 
     #[test]
     fn payload_skips_control_turns_and_prefers_hook_assistant_text() {
         let input = StopInput { session_id: "s".into(), cwd: "/w".into(), last_assistant_message: Some("from hook".into()), ..Default::default() };
         let ctx = TranscriptContext { last_user_message: Some("hi".into()), last_user_id: Some("u".into()), last_assistant_message: Some("from file".into()) };
-        let p = stop_payload(&input, &ctx).unwrap();
+        let p = stop_payload("claude", &input, &ctx).unwrap();
         assert_eq!((p["lastAssistantMessage"].as_str(), p["turnId"].as_str(), p["command"].as_str()), (Some("from hook"), Some("claude:u"), Some("stop")));
         let control = TranscriptContext { last_user_message: Some("/autopilot off".into()), ..ctx };
-        assert!(stop_payload(&input, &control).is_none());
+        assert!(stop_payload("claude", &input, &control).is_none());
     }
 
     #[test]
