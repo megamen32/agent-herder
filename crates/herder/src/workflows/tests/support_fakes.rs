@@ -417,3 +417,90 @@ impl ApplicationPort for FakeReads {
         })
     }
 }
+
+#[derive(Default)]
+pub(super) struct RetryingChild(pub(super) Mutex<Vec<Value>>, pub(super) Duration, pub(super) bool);
+
+impl ApplicationPort for RetryingChild {
+    fn call<'a>(
+        &'a self,
+        _: &'a ConnectionIdentity,
+        request: catalog::Request,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            if matches!(request, catalog::Request::Create(_)) && !self.1.is_zero() {
+                tokio::time::sleep(self.1).await;
+            }
+            let mut events = self.0.lock().unwrap();
+            let result = match request {
+                catalog::Request::Create(catalog::Create::Named { model, cwd, .. }) => {
+                    let count = events
+                        .iter()
+                        .filter(|event| event["op"] == "create")
+                        .count();
+                    events.push(json!({"op":"create","model":model,"cwd":cwd}));
+                    json!({"session_ref":format!("child-{count}"),"native_session_id":format!("native-{count}")})
+                }
+                catalog::Request::Deliver(catalog::Deliver::Session {
+                    session_ref,
+                    message,
+                    request_key,
+                    ..
+                }) => {
+                    let busy = self.2 && !events.iter().any(|event| event["op"] == "deliver");
+                    events.push(json!({"op":"deliver","ref":session_ref,"text":message,"key":request_key}));
+                    if busy {
+                        return Some(CallToolResult::structured_error(json!(
+                            crate::error::Diagnostic::scope_busy()
+                        )));
+                    }
+                    json!({"outcome":"confirmed","native_receipt_id":"fixture-turn"})
+                }
+                catalog::Request::Stop(catalog::Stop::Stop { session_ref, .. }) => {
+                    events.push(json!({"op":"stop","ref":session_ref}));
+                    json!({"native_interrupt":"acknowledged"})
+                }
+                _ => return None,
+            };
+            Some(CallToolResult::structured(result))
+        })
+    }
+}
+
+pub(super) struct RetryObservation {
+    pub(super) events: Arc<RetryingChild>,
+    pub(super) error: &'static str,
+    pub(super) terminal: bool,
+}
+
+impl WorkflowCompletionReader for RetryObservation {
+    fn completion(
+        &self,
+        native: &str,
+        _: Option<&str>,
+    ) -> Result<Option<WorkflowCompletion>, String> {
+        self.observe(native, None, None).outcome
+    }
+
+    fn observe(&self, native: &str, turn: Option<&str>, _: Option<&str>) -> AskObservation {
+        let mut events = self.events.0.lock().unwrap();
+        let first = !events.iter().any(|event| event["op"] == "observe");
+        events.push(json!({"op":"observe","native":native,"turn":turn}));
+        AskObservation {
+            activity: Some(if first { "failed" } else { "completed" }.into()),
+            last_assistant: Some("left a commit".into()),
+            terminal_turn: !first || self.terminal,
+            read_error: (first && !self.terminal).then_some(WorkflowReadError::Timeout),
+            outcome: if first && !self.terminal {
+                Ok(None)
+            } else if first {
+                Err(self.error.into())
+            } else {
+                Ok(Some(WorkflowCompletion {
+                    message_id: "final".into(),
+                    text: "done".into(),
+                }))
+            },
+        }
+    }
+}
