@@ -114,7 +114,7 @@ jobs:
     if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
     # The deployed binary is herder-http; nothing else in this workflow built it,
     # so a broken release build reached the server. This job must stay green.
-    name: Rust core builds and unit tests (herder-http, herder)
+    name: Rust core release build and external door (herder-http)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -124,35 +124,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - uses: actions/cache@v4
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target-rust-core
-          key: rust-core-${{ runner.os }}-${{ hashFiles('crates/*/Cargo.lock', 'deploy/fleet/owner-bootstrap/Cargo.lock', 'rust-toolchain.toml') }}
-      - name: TypeScript for the workflow compiler tests
-        run: npm install --prefix "$RUNNER_TEMP/ts" --no-save --no-audit --no-fund typescript@5.9.3
+          workspaces: |
+            crates/herder-http -> ../../target-rust-core
+            deploy/fleet/owner-bootstrap -> ../../../target-rust-core
+          shared-key: rust-core-release
       - name: Release build of the deployed binary
         run: cargo build --locked --release --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core
-      - name: herder-http unit tests
-        env:
-          AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
-        run: cargo test --locked --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core --bin herder-http
-      - name: CD updater core unit and contract tests
-        run: cargo test --locked --manifest-path crates/cd-updater-core/Cargo.toml --target-dir target-rust-core
-      - name: herder library tests
-        env:
-          AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
-        run: cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core --lib
-      - name: Verify default Bash over the trusted native owner entrypoint
-        env:
-          AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
-        run: cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core --test workflow_native_mcp native_mcp_bash_defaults_to_service_user_without_exec_configuration
-      - name: Verify durable receipt reconciliation against the scoped store
-        run: cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core --test scoped_receipt_recovery
-      - name: Project release bridge integration tests
-        run: cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core --test project_release_bridge
       - name: Build the isolated owner bootstrap
         run: cargo build --locked --release --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml --target-dir target-rust-core
       - name: Verify the external MCP door on the built binary
@@ -162,6 +141,48 @@ jobs:
             --binary target-rust-core/release/herder-http \
             --bootstrap target-rust-core/release/ahap-owner-bootstrap \
             --report "$RUNNER_TEMP/mcp-external-blackbox.json"
+
+  rust-core-tests:
+    # Debug unit and integration tests run in parallel with the release build above.
+    # One cargo invocation per crate builds the lib test binary and the integration tests together,
+    # so dependencies compile once and linking overlaps.
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    name: Rust core tests (herder-http, herder, cd-updater)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/herder -> ../../target-rust-core
+            crates/herder-http -> ../../target-rust-core
+            crates/cd-updater-core -> ../../target-rust-core
+          shared-key: rust-core-tests
+      - name: TypeScript for the workflow compiler tests
+        run: npm install --prefix "$RUNNER_TEMP/ts" --no-save --no-audit --no-fund typescript@5.9.3
+      - name: herder-http unit tests
+        env:
+          AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
+        run: cargo test --locked --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core --bin herder-http
+      - name: CD updater core unit and contract tests
+        run: cargo test --locked --manifest-path crates/cd-updater-core/Cargo.toml --target-dir target-rust-core
+      - name: herder library tests and focused integration tests
+        env:
+          AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
+        run: |
+          cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core \
+            --lib --test scoped_receipt_recovery --test project_release_bridge
+          cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core \
+            --test workflow_native_mcp native_mcp_bash_defaults_to_service_user_without_exec_configuration
 
   rust-fast:
     # Fast tier for PRs: debug check + unit tests only for crates the diff touches
