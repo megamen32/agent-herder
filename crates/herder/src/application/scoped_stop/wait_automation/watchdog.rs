@@ -3,6 +3,7 @@ mod advance;
 mod anchor;
 mod settle;
 mod sample;
+mod refusal;
 mod auto_continue;
 mod fail_open;
 mod pending;
