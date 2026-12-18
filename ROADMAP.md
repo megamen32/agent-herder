@@ -37,6 +37,8 @@
 
 ## Proposed
 
+- [ ] Auto-continue: после явного финала («ГОТОВО», «Готово.», pull request link, см. `DONE` в `domain/auto_continue.rs`) сторож иногда шлёт ещё одно «продолжай» (живая проверка на maha-srv). Вероятная причина: слепой путь `domain/unobserved.rs::decide` (`snapshot_unobserved_continue`) не знает, что последний прочитанный ответ уже финальный, потому что решает только по `skips/status/actionable/blind_secs/continued`. Исправление: запомнить в состоянии сессии факт «последний наблюдавшийся ответ финальный» (флаг рядом с `blind_since`, файл `domain/auto_continue.rs` сейчас ровно на пределе, поэтому сначала вынести часть History в отдельный модуль), передавать его в `decide` и возвращать `Wait`; fail open: без наблюдавшегося финала поведение прежнее. TDD: интеграционный сценарий в `tests/canonical_waits/auto_continue.rs` («финальный ответ, затем слепое окно → не продолжать») и строки таблицы в `unobserved.rs`.
+
 - [ ] При переносе TS launcher передать в Rust launcher реальные capabilities из initialize адаптеров.
 
 - [ ] Review the existing npm dependency audit findings reported by `npm ci` (5 moderate, 11 high, 2 critical) and update affected dependencies after assessing impact.
