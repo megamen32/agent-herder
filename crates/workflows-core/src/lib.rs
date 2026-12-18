@@ -7,3 +7,5 @@
 //!
 //! C01 only creates the crate; code moves in later, one module per change,
 //! with no behaviour change for `herder::workflows`.
+
+pub mod provider_error;
