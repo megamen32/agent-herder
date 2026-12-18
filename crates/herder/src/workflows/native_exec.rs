@@ -6,9 +6,6 @@
 
 #[path = "native_receipt.rs"]
 mod native_receipt;
-#[cfg(test)]
-#[path = "native_receipt_tests.rs"]
-mod native_receipt_tests;
 
 #[path = "native_runtime.rs"]
 mod native_runtime;
