@@ -3,17 +3,7 @@ use super::*;
 #[path = "receipts_tests.rs"]
 mod tests;
 
-pub(super) fn unconfirmed_external_effect(value: &JournalValue) -> bool {
-    match value {
-        JournalValue::Sequenced { settlement } => unconfirmed_external_effect(&settlement.result),
-        JournalValue::Err { error, .. } => error == UNCONFIRMED_EXTERNAL_EFFECT,
-        _ => false,
-    }
-}
-
-pub(super) fn journal_has_unconfirmed_effect(journal: &Journal) -> bool {
-    journal.values().any(unconfirmed_external_effect)
-}
+pub(super) use workflows_core::journal::{journal_has_unconfirmed_effect, unconfirmed_external_effect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ImmediateAdmissionDecision {

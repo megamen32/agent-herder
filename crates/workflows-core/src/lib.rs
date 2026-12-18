@@ -15,3 +15,4 @@ pub mod retry;
 pub mod timers;
 pub mod exec_receipt;
 pub mod journal;
+pub mod resume;

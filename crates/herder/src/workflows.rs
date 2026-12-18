@@ -39,7 +39,7 @@ pub mod native_exec; mod guest; pub use guest::run_step; use guest::run_step_int
 pub mod native_policy; mod definition; mod builtins; mod trigger_bridge; pub use definition::{WorkflowDefinition, WorkflowRevision, WorkflowAutomation, BlockDefinition}; use definition::validate_definition; use builtins::{BUILTIN_PREFIX, builtin_workflows}; use trigger_bridge::{source_export_object, workflow_triggers_from_source};
 #[cfg(test)]
 use crate::auth::identity::Caller;
-use native_exec::{ExecJournal, NativeExec};
+use native_exec::NativeExec;
 use tokio::io::{AsyncRead, AsyncReadExt};
 #[cfg(target_os = "linux")]
 mod coderabbit;
