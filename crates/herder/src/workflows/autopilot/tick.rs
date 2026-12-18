@@ -243,6 +243,7 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
             run.human.extend(human.iter().map(|m| m.text.clone()));
             run.expected_user = Some(last.id.clone());
             run.progress = None;
+            run.state.last_progress_at = human_input_progress(&run.state, at);
             chat.runtime.pending.clear();
             apply(chat, Event::HumanInput { at });
         } else if let Some(i) = chat.runtime.pending.iter().position(|p| p.receipt.is_some()) {
@@ -485,6 +486,16 @@ fn receive(chat: &mut ChatRecord, effect: Effect, body: String, at: u64) -> Opti
             None
         }
         _ => None,
+    }
+}
+
+/// Manual input outside a pause is progress at the input time. During a pause the
+/// loop's `HumanInput` transition shifts the clock itself, so the stored value stays.
+pub fn human_input_progress(state: &State, at: u64) -> u64 {
+    if state.pause_started_at.is_some() {
+        state.last_progress_at
+    } else {
+        at
     }
 }
 

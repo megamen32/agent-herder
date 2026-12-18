@@ -51,6 +51,27 @@ Cron и запуск обрабатывают команды строго по �
 - Обрабатывать заблокированную голову очереди так, чтобы она не останавливала корректные последующие команды.
 - Восстанавливать либо освобождать резерв без задания после обрыва между CAS и допуском.
 
+## Таблица переиспользования: эффект -> существующая функция
+
+Аудит main (после #694). Эффекты из `workflows/autopilot/tick.rs`; шаг исполнителя из
+`workflows/autopilot/executor.rs` (чистая функция `step`, эффектов нет). Новое только там, где
+существующего аналога нет.
+
+| Эффект | Существующая функция | Что добавить |
+|---|---|---|
+| `AskSummarizer` / `AskLeader` | `workflows/autopilot/ask_queue.rs` (`enqueue`, `next`, `complete`) — очередь на сессию; `workflows/app_tick.rs` и `app_ask_poll.rs` — штатный `agent.ask` | адресный вызов `agent.ask` по `session_ref` из очереди; ключ шага = ключ намерения. Шаг: `executor::step` -> `Enqueue`, владелец хода: `executor::owns_turn` |
+| `SendCorrection { delivery_key }` | `adapters/chatgpt/native.rs` `submit_guarded(_with_attempt)` с `request_key`; сверка неоднозначного исхода — `confirm_submission`; ключ — `autopilot_loop::delivery_key` | передать `delivery_key` как `request_key`; вкладку брать только из уже открытой через `passive/lease.rs` (`borrow_for`), без новой вкладки |
+| `NotifyPaused(reason)` | тот же путь `submit_guarded` в рабочий чат; текст — `executor::pause_text` | ключ `intent.key` (квитанция на эпизод паузы) |
+| `CallbackClaude { thread }` | `application/scoped_stop/mcp_task_server/server.rs` `callback_deliver` (стабильный ключ `callback:<sha256>`) | ключ = ключ эпизода паузы (`intent.key`), не ключ тика |
+| `StopRun { run_key }` | `workflows/native_stop.rs` `cancel`, `workflows/app_cancel.rs` `cancel` | сопоставление по `run_key` = `manual_key` активного запуска |
+| `Backoff { until }` | `workflows/autopilot/backoff.rs` (`rate_limited`, `poll`, `success`) | `executor::gate` — фоновый запрос только после `Poll::Now`; 429 -> `rate_limited` с экспоненциальной задержкой |
+| чтение хода | `adapters/chatgpt/passive.rs` `observe`, `observe_cached`, `read_conversation_snapshot`, `snapshot_complete` (не создают вкладку) | ничего: только уже открытые вкладки; `observe` -> `None` значит «ждать», не открывать |
+| срок ожидания хода | `adapters/chatgpt/autopilot_turn.rs` `classify_turn` с `last_progress_at` | ничего; `domain/stall_watchdog.rs` относится к wait-automation и не используется для чата |
+| ключ доставки | `autopilot_loop::delivery_key(run_key, result_id)` | не использовать `application/delivery_keys.rs`: это ключи совместимости, он не отправляет |
+| цикл `off` и ручной ввод | `tick.rs` (`apply_messages`, `HumanInput`), `autopilot_loop::advance` | сброс `last_progress_at` на время ввода вне паузы: `tick::human_input_progress` |
+
+Cron-обнаружение управляется флагом `executor::discovery_enabled` (по умолчанию выключено).
+
 ## Один шаг запуска
 
 В журнале хранить `State` либо восстанавливать его по событиям с исходным временем в секундах.
