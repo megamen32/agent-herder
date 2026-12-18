@@ -1,0 +1,249 @@
+//! Browser RPC runner: per-connection state and method dispatch.
+
+use super::super::{BrowserSubmitError, Config, Provider, RecoveryInput, sessions::Sessions};
+use super::capabilities::*;
+use super::options::*;
+use super::*;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::Path;
+
+pub(super) struct Runner {
+    pub(super) config: Config,
+    pub(super) initialized: bool,
+    pub(super) ready: bool,
+    pub(super) sessions: Option<Sessions>,
+}
+
+impl Runner {
+    pub(super) async fn dispatch_once(
+        &mut self,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, RpcError> {
+        let config = &self.config;
+        if method == "initialize" {
+            if self.initialized
+                || params["ahapVersion"] != "0.1"
+                || params["harness"] != config.provider.name()
+            {
+                return Err(RpcError::Protocol);
+            }
+            self.initialized = true;
+            return Ok(capabilities(config));
+        }
+        if !self.initialized {
+            return Err(RpcError::Protocol);
+        }
+        if method == "shutdown" {
+            if let Some(sessions) = &mut self.sessions {
+                sessions.prepare_close().await?;
+            }
+            return Ok(Value::Null);
+        }
+        if !methods::available(config.provider, config.bezbrowser.is_some()).contains(&method) {
+            return Err(RpcError::Unsupported);
+        }
+        if method == "init" {
+            if self.ready {
+                return Err(RpcError::Protocol);
+            }
+            if config.provider != Provider::ChatGpt || config.bezbrowser.is_none() {
+                self.sessions = Some(Sessions::open(config).await?);
+            }
+            self.ready = true;
+            return Ok(Value::Null);
+        }
+        if !self.ready {
+            return Err(RpcError::Protocol);
+        }
+        if method == "watchdogObserve" {
+            return watchdog::observe(config, params, self.sessions.as_mut()).await;
+        }
+        if method == "listSessions" {
+            let options = params.get("options");
+            if options.is_some_and(|v| !v.is_object()) {
+                return Err(RpcError::Invalid);
+            }
+            if let Some(cwd) = options.and_then(|o| o.get("cwd")) {
+                let path = Path::new(cwd.as_str().ok_or(RpcError::Invalid)?);
+                if !path.is_absolute() {
+                    return Err(RpcError::Invalid);
+                }
+                if path != config.cwd {
+                    return Ok(json!([]));
+                }
+            }
+            let limit = limit(options.and_then(|v| v.get("limit")), 100, 100)?;
+            if self.sessions.is_none() {
+                match Sessions::open_read_only(config).await {
+                    Ok(sessions) => self.sessions = Some(sessions),
+                    Err(RpcError::Unavailable | RpcError::Missing) => {
+                        return Sessions::listing(config, limit, Vec::new());
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            return self
+                .sessions
+                .as_mut()
+                .ok_or(RpcError::Protocol)?
+                .list(config, limit)
+                .await;
+        }
+        if self.sessions.is_none() && method != "createSession" {
+            self.sessions = Some(
+                match Sessions::for_request(config, session_id(params)?, method == "sendMessage")
+                    .await
+                {
+                    Err(RpcError::Missing) if method == "getSession" => return Ok(Value::Null),
+                    Err(RpcError::Missing | RpcError::Unavailable | RpcError::Identity)
+                        if method == "sendMessage" =>
+                    {
+                        return methods::cold_refusal(config.provider, params);
+                    }
+                    result => result?,
+                },
+            );
+        }
+        if method == "createSession" {
+            let options = &params["options"];
+            let title = options["name"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(RpcError::Invalid)?;
+            if !options["cwd"]
+                .as_str()
+                .is_some_and(|s| Path::new(s).is_absolute())
+            {
+                return Err(RpcError::Invalid);
+            }
+            if self.sessions.is_none() {
+                self.sessions = Some(Sessions::open(config).await?);
+            }
+            return self
+                .sessions
+                .as_mut()
+                .ok_or(RpcError::Protocol)?
+                .create(config, title)
+                .await;
+        }
+        let sessions = self.sessions.as_mut().ok_or(RpcError::Protocol)?;
+        match method {
+            "chatgptBinding" => sessions.binding(config, session_id(params)?, params).await,
+            "archiveSession" => sessions.archive(config, session_id(params)?).await,
+            "getSession" => match sessions.get(config, session_id(params)?).await {
+                Err(RpcError::Missing) => Ok(Value::Null),
+                result => result,
+            },
+            "getSessionMessages" => {
+                let include_observation = match params.get("includeIndexObservation") {
+                    None => false,
+                    Some(value) => value.as_bool().ok_or(RpcError::Invalid)?,
+                };
+                if params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > 200)
+                {
+                    return Err(RpcError::Invalid);
+                }
+                let size = limit(params.get("limit"), 100, 200)?;
+                if let Some(key) = params.get("recoverInputId") {
+                    let key = key
+                        .as_str()
+                        .filter(|s| !s.is_empty() && s.len() <= 4096)
+                        .ok_or(RpcError::Invalid)?;
+                    let id = session_id(params)?;
+                    let messages = match config.provider {
+                        Provider::Zai => sessions.zai_receipt_messages(config, id, key, size).await,
+                        Provider::DeepSeek => Ok(json!([])),
+                        Provider::ChatGpt => {
+                            sessions.chatgpt_receipt_messages(config, id, key).await
+                        }
+                    }?;
+                    return message_response(messages, include_observation);
+                }
+                let messages = sessions.messages(config, session_id(params)?, size).await?;
+                message_response(messages, include_observation)
+            }
+            "getRecoveryBoundary" => {
+                sessions
+                    .recovery_boundary(config, session_id(params)?)
+                    .await
+            }
+            "cancelTurn" => {
+                let id = session_id(params)?;
+                let input = native_id(params, "inputMessageId")?;
+                let cancelled = sessions.cancel(config, id, input).await?;
+                Ok(json!({"sessionId":id,"inputMessageId":input,"cancelled":cancelled}))
+            }
+            "getMessageAttachment" => {
+                let id = session_id(params)?;
+                let message = native_id(params, "messageId")?;
+                let file = native_id(params, "attachmentId")?;
+                let data = sessions.attachment(config, id, message, file).await?;
+                data.validate().map_err(|_| RpcError::Unavailable)?;
+                Ok(
+                    json!({"sessionId":id,"messageId":message,"attachmentId":file,
+                    "name":data.name,"mime_type":data.mime_type,"data_base64":data.data_base64}),
+                )
+            }
+            "sendMessage" => {
+                let id = session_id(params)?;
+                let (text, key, files) = send_options(config.provider, &params["options"])?;
+                let recovery = params
+                    .get("expectedRecovery")
+                    .map(|value| RecoveryInput::deserialize(value).map_err(|_| RpcError::Invalid))
+                    .transpose()?;
+                if recovery
+                    .as_ref()
+                    .is_some_and(|input| !input.valid() || !files.is_empty())
+                {
+                    return Err(RpcError::Invalid);
+                }
+                let mut result =
+                    json!({"inputId":key,"sessionId":id,"harness":config.provider.name()});
+                let admission = match sessions
+                    .send(
+                        config,
+                        id,
+                        key,
+                        text,
+                        &files,
+                        recovery.as_ref(),
+                        model::send_model(&params["options"])?,
+                    )
+                    .await
+                {
+                    Ok(native) => {
+                        result["nativeInputMessageId"] = Value::String(native);
+                        result["ok"] = Value::Bool(true);
+                        result["admitted"] = Value::Bool(true);
+                        "accepted"
+                    }
+                    Err(
+                        error @ (BrowserSubmitError::BeforeSend | BrowserSubmitError::Refused(_)),
+                    ) => {
+                        result["reason"] = json!(error.refusal_reason());
+                        result["ok"] = Value::Bool(false);
+                        result["notSubmitted"] = Value::Bool(true);
+                        "not_submitted"
+                    }
+                    Err(BrowserSubmitError::Unknown) => {
+                        result["ok"] = Value::Bool(false);
+                        result["admissionUnknown"] = Value::Bool(true);
+                        result["retryable"] = Value::Bool(false);
+                        "unknown"
+                    }
+                };
+                result["admission"] = json!(admission);
+                if let Some(warning) = sessions.take_foreign_warning() {
+                    result["warning"] = warning;
+                }
+                Ok(result)
+            }
+            _ => super::super::sessions::handoff::dispatch(sessions, config, method, params).await,
+        }
+    }
+}
