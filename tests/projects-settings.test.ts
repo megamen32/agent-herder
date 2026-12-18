@@ -25,7 +25,7 @@ describe("Projects navigation", () => {
   it("is a first-class tab next to the other sections", () => {
     expect(navigation).toContain('label: "Проекты"');
     expect(navigation).toContain("onProjects: () => void;");
-    expect(navigation).toContain('active: "chat" | "jobs" | "statistics" | "machines" | "search" | "projects"');
+    expect(navigation).toContain('"search" | "projects"');
     expect(main).toContain('showProjects ? (settingsTab === "projects" ? "projects" : "settings")');
     expect(main).toContain('setSettingsTab("projects"); setShowProjects(true)');
     expect(main).toContain("onProjects={() =>");

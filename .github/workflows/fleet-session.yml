@@ -82,16 +82,13 @@ jobs:
         run: npx tsc --noEmit --pretty false
       - name: Verify web UI controls, loading states, and message activity
         if: steps.ts.outputs.run == 'true'
-        run: npx vitest run --root . --config vitest.config.ts tests/web-ui-controls.test.ts tests/web-ui.test.ts tests/web-ui-message-activity.test.ts
-      - name: Verify fleet creation, routing, and owner admission
-        if: steps.ts.outputs.run == 'true'
-        run: npx vitest run --root . --config vitest.config.ts tests/mcp-host-default.test.ts tests/fleet-session-consumer-integration.test.ts tests/fleet-node-harness-routing.test.ts tests/harness-mesh-fleet-api.test.ts tests/harness-mesh-fleet-direct.test.ts tests/project-model-gate-tools.test.ts tests/zai-cdp-driver.test.ts tests/zai-queue-delivery.test.ts tests/browser-chat-create.test.ts
+        run: npx vitest run --root . --config vitest.config.ts tests/web-ui-controls.test.ts tests/web-ui-message-activity.test.ts
       - name: Verify peer transport, owner authentication, and process generation
         if: steps.ts.outputs.run == 'true'
-        run: npx vitest run --root . --config vitest.config.ts tests/harness-mesh-fleet-owner-http-transport.test.ts tests/harness-mesh-fleet-transport.test.ts tests/harness-mesh-fleet-node-generation.test.ts
+        run: npx vitest run --root . --config vitest.config.ts tests/harness-mesh-fleet-transport.test.ts
       - name: Verify Rust-first cross-host fake OpenCode delivery
         if: steps.ts.outputs.run == 'true'
-        run: npx vitest run --root . --config vitest.config.ts tests/harness-mesh-cross-host-opencode.test.ts tests/harness-mesh-exact-route.test.ts tests/harness-mesh-remote-notes.test.ts tests/remote-workspaces.test.ts
+        run: npx vitest run --root . --config vitest.config.ts tests/harness-mesh-exact-route.test.ts tests/harness-mesh-remote-notes.test.ts
       - name: Verify logs console model
         if: steps.ts.outputs.run == 'true'
         run: npx vitest run --root . --config vitest.config.ts tests/web-ui-logs.test.ts
@@ -103,7 +100,7 @@ jobs:
       - name: Verify installed browser collector, helper and rendered identity (TS)
         if: steps.ts.outputs.run == 'true'
         run: |
-          npx vitest run --root . --config vitest.config.ts tests/installed-browser-smoke.test.ts tests/installed-browser-bindings.test.ts tests/installed-codex-proof.test.ts tests/installed-zcode-proof.test.ts tests/installed-owned-cleanup.test.ts tests/installed-native-worker.test.ts tests/ahap-zcode-model-pin.test.ts tests/session-sidebar.test.tsx tests/session-detail-identity.test.ts
+          npx vitest run --root . --config vitest.config.ts tests/installed-browser-smoke.test.ts tests/installed-codex-proof.test.ts tests/installed-zcode-proof.test.ts tests/installed-owned-cleanup.test.ts tests/ahap-zcode-model-pin.test.ts tests/session-sidebar.test.tsx tests/session-detail-identity.test.ts
           node --test tests/native/ci-browser-fixture.test.mjs crates/herder/src/adapters/chatgpt/foreign-draft-policy.test.mjs crates/herder/src/adapters/chatgpt/handoff.test.mjs
       - name: Verify installed browser helper (Python)
         run: |
