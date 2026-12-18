@@ -35,6 +35,18 @@ struct Entry {
     request_timeout_ms: Option<u64>,
 }
 
+impl Backend {
+    /// Backend used when a profile does not choose one. ZCode, the browser
+    /// harnesses and the unimportant Hermes/Qoder stay on TypeScript until
+    /// their Rust runners are ready.
+    pub fn default_for(harness: &str) -> Self {
+        match harness {
+            "codex" | "claude" | "opencode" | "minimax-code" | "fast-agent" | "acp" => Self::Rust,
+            _ => Self::Ts,
+        }
+    }
+}
+
 pub struct Registry(Vec<Entry>);
 
 pub enum Route {
@@ -117,6 +129,13 @@ impl Registry {
     ) -> Result<Route, AhapError> {
         match adapter_backend {
             None if matches!(harness, "chatgpt" | "zai") => return Ok(Route::Ts),
+            // Rust by default. Fail open: without a usable Rust candidate the
+            // existing route keeps serving instead of refusing.
+            None if Backend::default_for(harness) == Backend::Rust => {
+                return Ok(self
+                    .candidate(harness, instance_id, Backend::Rust, default_cwd)
+                    .map_or(Route::Existing, Route::Rust));
+            }
             None => return Ok(Route::Existing),
             Some(Backend::Ts) => return Ok(Route::Ts),
             Some(Backend::Rust) => (),

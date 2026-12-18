@@ -230,8 +230,9 @@ fn production_owner(
     owner: Option<&str>,
     action: &str,
 ) -> Result<&'static str, &'static str> {
-    if flag != Some("rust") {
-        return Err("isolated profile required or set AGENT_HERDER_PRODUCTION_OWNER=rust");
+    // Rust owns the launcher by default; only an explicit other value refuses.
+    if flag.is_some_and(|f| f != "rust") {
+        return Err("AGENT_HERDER_PRODUCTION_OWNER must be rust or unset");
     }
     let desired = if action == "rollback" { "ts" } else { "rust" };
     if owner.is_some_and(|o| o != desired) {
