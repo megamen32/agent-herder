@@ -837,7 +837,7 @@ where
                             eprintln!("[deliver {}] refused: {error:?}", session.0);
                             refusal_reason(&error)
                         }
-                        Ok(_) => "blocked",
+                        Ok(other) => super::blocked_reason::log_blocked(&session.0, &other),
                     }),
                 }
             }).await;
