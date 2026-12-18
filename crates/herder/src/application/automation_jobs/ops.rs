@@ -1,0 +1,292 @@
+use super::{registry::JobRegistry, types::{JobRecord, JobState}, helpers::{lock_error, now_ms}};
+use std::{fs::TryLockError, io};
+
+impl JobRegistry {
+    /// Release a continuation lease only after its task has stopped. A later
+    /// tick may then reconcile the visible journal rather than leave Running
+    /// pinned to an owner whose checkpoint write failed.
+    pub(crate) fn release_unconfirmed_claim(&self, id: &str) {
+        if let Ok(mut owned) = self.owned.lock() {
+            owned.remove(id);
+        }
+    }
+
+    pub fn get(&self, id: &str) -> io::Result<Option<JobRecord>> {
+        let (_guard, store) = self.load()?;
+        Ok(store.jobs.iter().find(|job| job.id == id).cloned())
+    }
+
+    /// Check peer jobs and claim an effect-free queued job in one transaction.
+    pub(crate) fn claim_queued(
+        &self,
+        id: &str,
+        conflicts: impl Fn(&JobRecord) -> bool,
+        activate: impl FnOnce(&mut JobRecord),
+    ) -> io::Result<bool> {
+        let (_guard, mut store) = self.load()?;
+        let Some(index) = store.jobs.iter().position(|job| job.id == id) else {
+            return Ok(false);
+        };
+        if store.jobs[index].state != JobState::Queued
+            || store.jobs.iter().any(|job| job.id != id && conflicts(job))
+        {
+            return Ok(false);
+        }
+        let mut owned = self.owned.lock().map_err(lock_error)?;
+        if !owned.contains_key(id) {
+            let owner = self.owner_file(id)?;
+            match owner.try_lock() {
+                Ok(()) => {
+                    owned.insert(id.to_owned(), owner);
+                }
+                Err(TryLockError::WouldBlock) => return Ok(false),
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        }
+        let job = &mut store.jobs[index];
+        job.state = JobState::Running;
+        job.updated_at_ms = now_ms();
+        activate(job);
+        self.persist(&store)?;
+        Ok(true)
+    }
+
+    pub fn list(&self) -> io::Result<Vec<JobRecord>> {
+        let (_guard, store) = self.load()?;
+        Ok(store.jobs.clone())
+    }
+
+    /// Claim a journaled workflow continuation before starting any guest code.
+    /// `activate` only changes the durable snapshot. A failed publication releases
+    /// the owner lease because this continuation is proven not to have started.
+    pub(crate) fn claim_workflow(
+        &self,
+        id: &str,
+        activate: impl FnOnce(&mut JobRecord) -> bool,
+    ) -> io::Result<bool> {
+        let (_guard, mut store) = self.load()?;
+        let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
+            return Ok(false);
+        };
+        if job.kind != "workflow"
+            || !matches!(job.state, JobState::Queued | JobState::Waiting | JobState::Interrupted)
+        {
+            return Ok(false);
+        }
+        let mut owned = self.owned.lock().map_err(lock_error)?;
+        let acquired = if owned.contains_key(id) {
+            false
+        } else {
+            let owner = self.owner_file(id)?;
+            match owner.try_lock() {
+                Ok(()) => { owned.insert(id.to_owned(), owner); true }
+                Err(TryLockError::WouldBlock) => return Ok(false),
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        };
+        if !activate(job) {
+            if acquired { owned.remove(id); }
+            return Ok(false);
+        }
+        job.state = JobState::Running;
+        job.updated_at_ms = now_ms();
+        job.error = None;
+        if let Err(error) = self.persist(&store) {
+            owned.remove(id);
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// Reconcile an abandoned claim through the existing owner-file lease. A
+    /// visible Running record alone is not evidence that a guest was started.
+    /// Live owners, including another registry in this process, are never taken
+    /// over. The workflow engine must replay its saved journal before effects.
+    pub(crate) fn recover_unowned_running(&self, id: &str) -> io::Result<Option<JobRecord>> {
+        let (_guard, mut store) = self.load()?;
+        let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
+            return Ok(None);
+        };
+        if job.kind != "workflow" || job.state != JobState::Running {
+            return Ok(None);
+        }
+        let mut owned = self.owned.lock().map_err(lock_error)?;
+        if owned.contains_key(id) { return Ok(None); }
+        let owner = self.owner_file(id)?;
+        match owner.try_lock() {
+            Ok(()) => (),
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        job.state = JobState::Interrupted;
+        job.updated_at_ms = now_ms();
+        job.error = Some("workflow claim has no active owner; recovering its saved journal".into());
+        let result = job.clone();
+        self.persist(&store)?;
+        owned.insert(id.to_owned(), owner);
+        Ok(Some(result))
+    }
+
+    /// Record external completion evidence without reopening the job or changing its terminal time.
+    pub(crate) fn reconcile_metadata(
+        &self,
+        id: &str,
+        reconcile: impl FnOnce(&mut serde_json::Value) -> bool,
+    ) -> io::Result<()> {
+        let (_guard, mut store) = self.load()?;
+        if let Some(metadata) = store
+            .jobs
+            .iter_mut()
+            .find(|job| job.id == id)
+            .and_then(|job| job.metadata.as_mut())
+            && reconcile(metadata)
+        {
+            self.persist(&store)?;
+        }
+        Ok(())
+    }
+
+    pub fn cancel(&self, id: &str) -> io::Result<Option<JobRecord>> {
+        self.update_allow_interrupted(id, |job| {
+            if !job.state.terminal() || job.state == JobState::Interrupted {
+                job.state = JobState::Cancelling;
+                job.status_message = Some("cancellation requested".into());
+                // An explicit STOP takes precedence over a workflow that is
+                // draining native children before publishing its own outcome.
+                if let Some(metadata) = job
+                    .metadata
+                    .as_mut()
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    metadata.remove("native_finalization");
+                }
+            }
+        })
+    }
+
+    pub fn update<F>(&self, id: &str, change: F) -> io::Result<Option<JobRecord>>
+    where
+        F: FnOnce(&mut JobRecord),
+    {
+        #[cfg(test)]
+        if self.fail_next_update_load.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::other("injected registry load failure"));
+        }
+        let (_guard, mut store) = self.load()?;
+        let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
+            return Ok(None);
+        };
+        if job.state.terminal() {
+            return Ok(Some(job.clone()));
+        }
+        change(job);
+        job.updated_at_ms = now_ms();
+        let result = job.clone();
+        self.persist(&store)?;
+        if result.state.terminal() {
+            self.owned.lock().map_err(lock_error)?.remove(id);
+        }
+        Ok(Some(result))
+    }
+
+    /// Serialize an effect's dispatch with STOP. The caller must durably record
+    /// its intent first and release this lock before waiting for the effect.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn while_running<T>(
+        &self,
+        id: &str,
+        dispatch: impl FnOnce() -> T,
+    ) -> io::Result<Option<T>> {
+        let (_guard, store) = self.load()?;
+        Ok(store
+            .jobs
+            .iter()
+            .any(|job| job.id == id && job.state == JobState::Running)
+            .then(dispatch))
+    }
+
+    /// Reopen a job whose owner process exited before it completed. Callers
+    /// must have their own idempotent recovery protocol before using this.
+    pub fn resume_interrupted(&self, id: &str) -> io::Result<Option<JobRecord>> {
+        self.update_allow_interrupted(id, |job| {
+            if job.state == JobState::Interrupted {
+                job.state = JobState::Waiting;
+                job.status_message = Some("job resumed after owner restart".into());
+            }
+        })
+    }
+
+    /// Reopen a terminal job only after its owning subsystem has validated a durable resume plan.
+    pub(crate) fn reopen<F>(&self, id: &str, change: F) -> io::Result<Option<JobRecord>>
+    where
+        F: FnOnce(&mut JobRecord),
+    {
+        let (_guard, mut store) = self.load()?;
+        let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
+            return Ok(None);
+        };
+        change(job);
+        job.updated_at_ms = now_ms();
+        let result = job.clone();
+        let mut acquired = false;
+        if !result.state.terminal() {
+            let mut owned = self.owned.lock().map_err(lock_error)?;
+            if !owned.contains_key(id) {
+                let owner = self.owner_file(id)?;
+                match owner.try_lock() {
+                    Ok(()) => {
+                        owned.insert(id.to_owned(), owner);
+                        acquired = true;
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        return Err(io::Error::new(io::ErrorKind::WouldBlock, "job is owned"));
+                    }
+                    Err(TryLockError::Error(error)) => return Err(error),
+                }
+            }
+        }
+        if let Err(error) = self.persist(&store) {
+            if acquired {
+                self.owned.lock().map_err(lock_error)?.remove(id);
+            }
+            return Err(error);
+        }
+        Ok(Some(result))
+    }
+
+    pub(super) fn update_allow_interrupted<F>(&self, id: &str, change: F) -> io::Result<Option<JobRecord>>
+    where
+        F: FnOnce(&mut JobRecord),
+    {
+        let (_guard, mut store) = self.load()?;
+        let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
+            return Ok(None);
+        };
+        if job.state.terminal() && job.state != JobState::Interrupted {
+            return Ok(Some(job.clone()));
+        }
+        change(job);
+        job.updated_at_ms = now_ms();
+        let result = job.clone();
+        self.persist(&store)?;
+        Ok(Some(result))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_update_load(&self) {
+        self.fail_next_update_load.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_directory_sync(&self) {
+        self.fail_next_directory_sync
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_failed_publication(&self, id: &str) -> Option<JobRecord> {
+        self.last_failed_publication.lock().unwrap().as_ref()?
+            .jobs.iter().find(|job| job.id == id).cloned()
+    }
+
+}
