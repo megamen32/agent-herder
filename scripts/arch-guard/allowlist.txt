@@ -23,7 +23,7 @@ generated/*
 # OAuth auth_mode protocol value
 # data application/scoped_stop/codex_cloud_provision.rs: if auth["auth_mode"] != "chatgpt" {
 # Cloud parent address
-# data application/scoped_stop/wait_automation.rs: owner.harness = "claude".into();
+# data application/scoped_stop/wait_automation/access.rs: owner.harness = "claude".into();
 # Quota report keys
 # data application/scoped_stop/watchlist.rs: for provider in ["glm", "minimax", "codex"] {
 # data application/scoped_stop/watchlist.rs: let codex = &report["quotas"]["codex"];
