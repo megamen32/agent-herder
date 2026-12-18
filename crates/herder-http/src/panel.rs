@@ -7,6 +7,7 @@ mod listing_integration;
 pub use listing::Source;
 mod events;
 mod rag;
+mod readiness;
 mod workflows;
 
 use axum::{
@@ -432,6 +433,7 @@ pub fn routes(
     panel: Panel,
     workflow_sso: Option<Arc<crate::oauth::OAuthService>>,
     guard_sessions: bool,
+    service_grants: bool,
 ) -> Router {
     let sessions = Router::new()
         .route("/api/events", get(events::list))
@@ -454,7 +456,7 @@ pub fn routes(
         sessions
     };
     let readiness = Router::new().route(
-        "/api/rag/qdrant-ready",
+        readiness::PATH,
         get(|| async {
             if herder::rag::qdrant_ready().await {
                 (StatusCode::OK, Json(json!({"ready":true})))
@@ -467,7 +469,7 @@ pub fn routes(
         }),
     );
     let readiness = if let Some(oauth) = workflow_sso.clone() {
-        readiness.route_layer(middleware::from_fn_with_state(oauth, workflow_owner))
+        readiness.route_layer(middleware::from_fn_with_state((oauth, service_grants), readiness::guard))
     } else {
         readiness
     };
