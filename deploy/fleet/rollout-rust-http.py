@@ -21,10 +21,9 @@ ROOT = Path(__file__).resolve().parents[2]
 import sys
 sys.path.insert(0, str(ROOT / "deploy/fleet"))
 import fcntl
-import main_guard
+import main_guard, web_static_build
 import http_process_pair as pair
 import browser_runner_rollout as runners
-import web_static_build
 CHECK = runpy.run_path(str(Path(__file__).with_name("check-rust-http.py")))
 release_state, require_unchanged = CHECK["release_state"], CHECK["require_unchanged"]
 
@@ -728,12 +727,7 @@ def main() -> int:
                                         fetch=False)
         config_sha, link_sha, _ = observe_live_revision(catalog, args.unit, running_sha=running_sha)
         main_guard.reconcile_live(config_sha, link_sha, running_sha)
-        result = same_revision(args) if args.same_revision_config else apply(args, lock)
-        if not (args.rollback or args.same_revision_config) and result.get("state") == "completed":
-            # Fail open: a UI that could not be rebuilt warns, it never fails the release.
-            result["web_static"] = web_static_build.build_web_static(ROOT, args.web_root, args.sha)
-            if result["web_static"].get("warning"):
-                print(result["web_static"]["warning"], file=sys.stderr)
+        result = web_static_build.attach(same_revision(args) if args.same_revision_config else apply(args, lock), args, ROOT)
         print(json.dumps(result, sort_keys=True))
     return 0
 

@@ -78,3 +78,14 @@ def build_web_static(root: Path, web_root: Path, sha: str, *,
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         shutil.rmtree(stage, ignore_errors=True)
         return {"state": "warning", "warning": f"web static not rebuilt: {error}"}
+
+
+def attach(result: dict, args, root: Path) -> dict:
+    """Add the web-static outcome to a completed promote; rollbacks and config-only runs are left alone."""
+    if getattr(args, "rollback", False) or getattr(args, "same_revision_config", False) or result.get("state") != "completed":
+        return result
+    outcome = build_web_static(root, args.web_root, args.sha)
+    if outcome.get("warning"):
+        import sys
+        print(outcome["warning"], file=sys.stderr)
+    return {**result, "web_static": outcome}

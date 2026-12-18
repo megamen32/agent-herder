@@ -78,5 +78,17 @@ class Build(unittest.TestCase):
             self.assertEqual(result["state"], "skipped")
 
 
+class Attach(unittest.TestCase):
+    def args(self, **kw):
+        from argparse import Namespace
+        return Namespace(rollback=False, same_revision_config=False, sha=SHA, web_root=Path("/nonexistent/web-static"), **kw)
+
+    def test_rollback_and_incomplete_results_are_untouched(self):
+        from argparse import Namespace
+        rollback = Namespace(rollback=True, same_revision_config=False, sha=SHA, web_root=Path("/x"))
+        self.assertEqual(w.attach({"state": "completed"}, rollback, Path("/x")), {"state": "completed"})
+        self.assertEqual(w.attach({"state": "failed"}, self.args(), Path("/x")), {"state": "failed"})
+
+
 if __name__ == "__main__":
     unittest.main()
