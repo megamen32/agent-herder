@@ -51,10 +51,8 @@ import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-# The flat inventory lives in these row files (split out of catalog.rs).
-CATALOG_SOURCES = (
-    REPO_ROOT / "crates/herder/src/mcp/catalog/flat_rows_a.rs",
-    REPO_ROOT / "crates/herder/src/mcp/catalog/flat_rows_b.rs",
+CATALOG_SOURCES = tuple(  # the flat inventory rows, split out of catalog.rs
+    REPO_ROOT / f"crates/herder/src/mcp/catalog/flat_rows_{part}.rs" for part in "ab"
 )
 
 OWNER_SCOPE = "agent-herder:owner"
