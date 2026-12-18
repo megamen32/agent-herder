@@ -251,6 +251,16 @@ async fn run(case: Case) {
         o.store.change("UPDATE settings SET value_json=json_set(value_json,'$.due',0) WHERE setting_key='session-auto' AND scope LIKE '%\"stall\"%'")
     };
     let answer = |text: &str| *page.answer.lock().unwrap() = text.to_owned();
+    // A second input of the session, newer than anything the watchdog knew at its start.
+    macro_rules! deliver {
+        ($message:expr) => {
+            initial.call(&identity(), catalog::Request::Deliver(catalog::Deliver::Session { settings: None, attachments: None, session_ref: o.session.clone(), message: $message.into(), mode: catalog::DeliveryMode::Start, request_key: "second".into(), sender: None, expected_turn: None })).await
+        };
+    }
+    let auto_state = || -> Value {
+        let state: String = Connection::open(&o.store.db).unwrap().query_row("SELECT value_json FROM settings WHERE scope LIKE '%stall%' AND setting_key='session-auto'", [], |r| r.get(0)).unwrap();
+        serde_json::from_str::<Value>(&state).unwrap()["auto"].clone()
+    };
     if case == Case::Held {
         o.store
             .authority()
@@ -265,21 +275,7 @@ async fn run(case: Case) {
     }
     if matches!(case, Case::Missed | Case::Blind) {
         let watchdog = tick();
-        initial
-            .call(
-                &identity(),
-                catalog::Request::Deliver(catalog::Deliver::Session {
-                    settings: None,
-                    attachments: None,
-                    session_ref: o.session.clone(),
-                    message: "second".into(),
-                    mode: catalog::DeliveryMode::Start,
-                    request_key: "second".into(),
-                    sender: None,
-                    expected_turn: None,
-                }),
-            )
-            .await;
+        deliver!("second");
         if case == Case::Blind {
             // Six checks in a row without a snapshot, but only seconds into the run: wait.
             for _ in 0..6 {
@@ -420,15 +416,7 @@ async fn run(case: Case) {
             assert_eq!(sent().len(), 2);
             assert_ne!(sent()[1].0, refused[0]);
             assert!(requests().is_empty());
-            let c = Connection::open(&o.store.db).unwrap();
-            let state: String = c
-                .query_row(
-                    "SELECT value_json FROM settings WHERE scope LIKE '%stall%' AND setting_key='session-auto'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            let auto = &serde_json::from_str::<Value>(&state).unwrap()["auto"];
+            let auto = &auto_state();
             // The stored digest is the digest of the known answer, computed once for "шаг один".
             assert_eq!(
                 auto,
@@ -503,37 +491,15 @@ async fn run(case: Case) {
             answer("шаг два");
             due();
             tick().tick(&identity()).await;
-            let c = Connection::open(&o.store.db).unwrap();
-            let state: String = c
-                .query_row(
-                    "SELECT value_json FROM settings WHERE scope LIKE '%stall%' AND setting_key='session-auto'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            let auto = &serde_json::from_str::<Value>(&state).unwrap()["auto"];
+            let auto = &auto_state();
             // A new answer after the unproven continuation was continued: the page moved on.
-            assert_eq!((auto["continued"].as_u64(), auto["asked"].as_bool()), (Some(2), Some(false)), "{state}");
+            assert_eq!((auto["continued"].as_u64(), auto["asked"].as_bool()), (Some(2), Some(false)), "{auto}");
             assert!(requests().is_empty());
         }
         // A new input that finishes between two checks is still watched.
         Case::Resting => {
             assert!(requests().is_empty());
-            initial
-                .call(
-                    &identity(),
-                    catalog::Request::Deliver(catalog::Deliver::Session {
-                        settings: None,
-                        attachments: None,
-                        session_ref: o.session.clone(),
-                        message: "next".into(),
-                        mode: catalog::DeliveryMode::Start,
-                        request_key: "second".into(),
-                        sender: None,
-                        expected_turn: None,
-                    }),
-                )
-                .await;
+            deliver!("next");
             due();
             tick().tick(&identity()).await;
             assert_eq!(sent().len(), 1);
@@ -567,13 +533,8 @@ async fn run(case: Case) {
         _ => {}
     }
     // A lost acknowledgement is resubmitted under the same key, which the adapter does not count.
-    if case != Case::Unproven {
-        assert_eq!(
-            o.native.submits.load(Ordering::SeqCst),
-            usize::from(case == Case::Resting) + 1 + sent().len(),
-            "{case:?}"
-        );
-    }
+    let submits = o.native.submits.load(Ordering::SeqCst);
+    assert!(case == Case::Unproven || submits == usize::from(case == Case::Resting) + 1 + sent().len(), "{case:?}");
     // A finished turn is never interrupted.
     assert_eq!(browser.interrupts.load(Ordering::SeqCst), 0, "{case:?}");
 }
