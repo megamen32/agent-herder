@@ -139,6 +139,8 @@ fn plan_covers_every_outcome() {
         ("earlier offer does not mask a question", idle("Могу продолжить после выбора. Какую ветку использовать?"), "b", &first, 20,
             (Plan::Ask(Ask::Question), History { answer: Some("b".into()), asked: true, ..first.clone() })),
         ("done wins over a question", idle("ГОТОВО: ✅\nНужны ещё правки?"), "d", &first, 20, (Plan::Stop, History::default())),
+        ("done keeps the answered input's order", idle("Готово. Все шаги выполнены."), "e", &History { order: 7, ..once.clone() }, 20,
+            (Plan::Stop, History { order: 7, ..History::default() })),
     ] {
         let actual = plan(current, digest, history, max);
         assert_eq!(actual, expected, "{name}");
@@ -226,5 +228,20 @@ fn cadence_pending_and_question() {
         assert!(text.ends_with("Последнее сообщение:\nпоследнее сообщение"), "{text}");
         let long = question(reason, &"я".repeat(10_000));
         assert!(long.len() <= 4096 && !long.is_empty());
+    }
+}
+
+#[test]
+fn a_finished_input_is_not_fresh_again_after_its_report() {
+    // The history `plan` leaves after a completion report, read again on the next ticks (also when
+    // the page cannot be read): the same input never becomes fresh, a newer one does.
+    let (_, after) = plan(
+        Observation { status: Status::Idle, answer: "ГОТОВО: ✅", human_stop: false, human_question: false },
+        "x",
+        &History { fresh: true, order: 7, ..History::default() },
+        20,
+    );
+    for (current, initial, expected) in [(7, Some(3), false), (7, None, false), (8, Some(3), true)] {
+        assert_eq!(fresh_since(after.fresh, after.order, current, initial), expected, "{current} {initial:?}");
     }
 }
