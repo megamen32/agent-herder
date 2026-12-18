@@ -9923,7 +9923,7 @@ mod tests {
             let database = directory.path().join("owner.db");
             let mut app = WorkflowApplication::open(&database).unwrap();
             let source = if kind == "http" { "async function main() { await http({url:'https://example.com'}); }" } else { "async function main() { await browser('test','effect',{}); }" };
-            let compiled = compile_workflow(source).unwrap();
+            let compiled = source.to_owned(); // plain JS: no TypeScript toolchain, so no AGENT_HERDER_TYPESCRIPT_MODULE dependency
             let StepResult::Suspended(pending) = run_step(&compiled, &Journal::new(), &Value::Null) else { panic!("expected call") };
             let key = pending[0].key.clone();
             let effects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
