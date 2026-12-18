@@ -24,7 +24,7 @@ pub mod message_index;
 pub mod migration_quarantine;
 pub mod process_automation;
 pub mod recovery_handoff;
-mod recovery_omniroute; mod turn_settings_gate;
+mod recovery_omniroute; mod turn_settings_gate; mod blocked_reason;
 pub mod registration;
 mod list_read;
 pub mod session_autopilot;
