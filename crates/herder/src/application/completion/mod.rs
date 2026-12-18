@@ -1,0 +1,35 @@
+//! One durable outbox row per child and turn. The row is inserted before I/O.
+//! A versioned lease separates a bounded send from its durable acknowledgment.
+use crate::{
+    domain::{address::SessionRef, completion::ChildCompletion},
+    store::{Writer, intents::SettingAdmission},
+};
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+mod decide;
+mod deliver;
+mod engine;
+mod lease;
+mod routes;
+mod types;
+
+#[cfg(test)]
+mod delivery_tests;
+#[cfg(test)]
+mod tests;
+
+pub use decide::outbox_key;
+pub use deliver::{OutboxStore, deliver_due, deliver_due_if, outbox_for_child, outbox_status};
+pub use routes::{
+    CallbackRoute, callback_descriptor, callback_message_prefix, callback_route,
+    configure_callback_delivery, harness_serves, pending,
+};
+pub use types::{
+    Admission, CompletionCore, Lease, OutboxError, OutboxItem, ParentSink, ParentSinkError,
+};
+
+use decide::*;
+use types::*;

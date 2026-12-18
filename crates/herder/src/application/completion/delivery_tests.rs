@@ -1,0 +1,307 @@
+use super::*;
+use std::cell::Cell;
+
+struct Store(std::path::PathBuf);
+impl OutboxStore for Store {
+    fn read<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
+        let writer = Writer::open_file(&self.0).map_err(|_| "unavailable")?;
+        Ok(f(writer))
+    }
+    fn settle<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
+        let writer = Writer::open_file(&self.0).map_err(|_| "unavailable")?;
+        Ok(f(writer))
+    }
+}
+
+#[test]
+fn denied_admission_preserves_outbox_then_delivers_once() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let path = temp.path().join("outbox.sqlite");
+    drop(Writer::create_file(&path).unwrap());
+    let now = Cell::new(100);
+    let open = || CompletionCore::new(Writer::open_file(&path).unwrap(), || now.get());
+    let event = ChildCompletion {
+        event_id: "admission-fixture".into(),
+        child: SessionRef("cloud-delivery:fixture".into()),
+        parent: Some(SessionRef("claude-web:session_fixture".into())),
+        confirmed: true,
+        parent_stopped: false,
+    };
+    assert_eq!(
+        open()
+            .accept_delivery(
+                &event,
+                json!({"kind": "explicit_cloud_delivery", "message": "fixture"}),
+            )
+            .unwrap(),
+        Admission::Accepted
+    );
+    let snapshot = || {
+        let (revision, record) = open().load(&key(&event)).unwrap().unwrap();
+        (revision, serde_json::to_value(record).unwrap())
+    };
+    let before = snapshot();
+    let store = Store(path.clone());
+    let sends = Cell::new(0);
+    let mut send = |_: &OutboxItem| -> Result<Option<Value>, ParentSinkError> {
+        sends.set(sends.get() + 1);
+        Ok(Some(json!({"native_receipt_id": "fixture-receipt"})))
+    };
+    assert_eq!(
+        deliver_due_if(&store, || now.get(), |_, _| false, &mut send, |_| {}),
+        0
+    );
+    assert_eq!(sends.get(), 0);
+    assert_eq!(snapshot(), before);
+    assert_eq!(
+        deliver_due_if(&store, || now.get(), |_, _| true, &mut send, |_| {}),
+        1
+    );
+    assert_eq!(sends.get(), 1);
+    let (_, finished) = snapshot();
+    assert_eq!(finished["attempts"], 1);
+    assert_eq!(finished["finished"], true);
+    assert_eq!(finished["receipt"]["native_receipt_id"], "fixture-receipt");
+    assert_eq!(
+        deliver_due_if(&store, || now.get(), |_, _| true, &mut send, |_| {}),
+        0
+    );
+    assert_eq!(sends.get(), 1);
+}
+
+#[test]
+fn each_due_row_is_sent_once_and_a_retry_after_backoff_never_duplicates() {
+    let path = std::env::temp_dir().join(format!(
+        "herder-outbox-worker-{}-{}.sqlite",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    drop(Writer::create_file(&path).unwrap());
+    let now = Cell::new(100);
+    let open = || CompletionCore::new(Writer::open_file(&path).unwrap(), || now.get());
+    let event = |turn: &str| ChildCompletion {
+        event_id: turn.into(),
+        child: SessionRef("child".into()),
+        parent: Some(SessionRef("callback-parent:openchamber:h:ses_1".into())),
+        confirmed: true,
+        parent_stopped: false,
+    };
+    let lost = event("lost");
+    let refused = event("refused");
+    let unroutable = event("unroutable");
+    let mut core = open();
+    core.accept_payload(&lost, json!({"message":"a"})).unwrap();
+    core.accept_payload(&refused, json!({"message":"b"}))
+        .unwrap();
+    core.accept_payload(&unroutable, json!({"message":"c"}))
+        .unwrap();
+    let queued = outbox_status(core.writer.connection(), &outbox_key("child", "lost")).unwrap();
+    assert_eq!(queued["state"], "queued");
+    let store = Store(path.clone());
+    let sends = Cell::new(0);
+    let mut send = |item: &OutboxItem| match item.event_id.as_str() {
+        // The first answer is lost after the parent accepted the message.
+        "lost" if sends.get() == 0 => {
+            sends.set(sends.get() + 1);
+            Err(ParentSinkError::unknown("delivery_unconfirmed"))
+        }
+        "lost" => {
+            // A retry meets the stored intent of the same key: no second submit.
+            Ok(Some(
+                json!({"outcome":"confirmed","native_receipt_id":"msg_1"}),
+            ))
+        }
+        "refused" => {
+            sends.set(sends.get() + 1);
+            Ok(Some(
+                json!({"outcome":"confirmed","native_receipt_id":"msg_2"}),
+            ))
+        }
+        _ => Err(ParentSinkError::unknown("no_callback_route")),
+    };
+    let mut notes = Vec::new();
+    assert_eq!(
+        deliver_due(&store, || now.get(), &mut send, |line| notes.push(line)),
+        1
+    );
+    let status = |turn: &str| {
+        let core = open();
+        let (key, record) = core.load(&outbox_key("child", turn)).unwrap().unwrap();
+        (key, record.finished, record.receipt.clone())
+    };
+    // "lost": released with back-off, nothing finished; "refused": delivered once.
+    assert!(!status("lost").1);
+    assert_eq!(status("lost").2, None);
+    let failed = outbox_status(core.writer.connection(), &outbox_key("child", "lost")).unwrap();
+    assert_eq!(failed["state"], "queued");
+    assert_eq!(failed["last_error"], "delivery_unconfirmed");
+    assert_eq!(failed["last_attempt_at"], 100);
+    assert_eq!(status("refused").2.unwrap()["native_receipt_id"], "msg_2");
+    let acked = outbox_status(core.writer.connection(), &outbox_key("child", "refused")).unwrap();
+    assert_eq!(acked["state"], "acked");
+    // A route can return after a temporary outage, so retain the row.
+    let unroutable = status("unroutable");
+    assert!(!unroutable.1);
+    let failed =
+        outbox_status(core.writer.connection(), &outbox_key("child", "unroutable")).unwrap();
+    assert_eq!(failed["state"], "queued");
+    assert_eq!(failed["last_error"], "no_callback_route");
+    assert!(
+        notes
+            .iter()
+            .any(|line| line.contains("unconfirmed: delivery_unconfirmed"))
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|line| line.contains("unconfirmed: no_callback_route"))
+    );
+    // Before the back-off elapses nothing is sent.
+    assert_eq!(deliver_due(&store, || now.get(), &mut send, |_| {}), 0);
+    assert_eq!(sends.get(), 2);
+    now.set(100_000);
+    assert_eq!(deliver_due(&store, || now.get(), &mut send, |_| {}), 1);
+    assert!(status("lost").1);
+    // Every row is closed: a further pass touches nothing.
+    assert_eq!(deliver_due(&store, || now.get(), &mut send, |_| {}), 0);
+    assert_eq!(sends.get(), 2);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn openchamber_sender_is_served_by_the_opencode_binding_of_its_host() {
+    let peer = |harness: &str, host: &str| crate::mcp::catalog::DeliveryPeer {
+        host_id: host.into(),
+        harness: harness.into(),
+        native_session_id: "ses_1".into(),
+    };
+    configure_callback_delivery(
+        vec![
+            CallbackRoute {
+                host: "h".into(),
+                harness: "opencode".into(),
+            },
+            CallbackRoute {
+                host: "h".into(),
+                harness: "codex".into(),
+            },
+        ],
+        None,
+    );
+    assert_eq!(
+        callback_route(&peer("openchamber", "h")).unwrap().harness,
+        "opencode"
+    );
+    assert_eq!(
+        callback_route(&peer("opencode", "h")).unwrap().harness,
+        "opencode"
+    );
+    assert_eq!(
+        callback_route(&peer("codex", "h")).unwrap().harness,
+        "codex"
+    );
+    assert_eq!(
+        callback_route(&peer("claude", "h")),
+        Err("no_callback_route")
+    );
+    assert_eq!(
+        callback_route(&peer("openchamber", "other")),
+        Err("no_callback_route")
+    );
+    assert_eq!(callback_message_prefix(), "");
+}
+
+#[test]
+fn descriptor_reports_the_callback_of_a_child_from_the_ledger() {
+    configure_callback_delivery(
+        vec![CallbackRoute {
+            host: "h".into(),
+            harness: "opencode".into(),
+        }],
+        None,
+    );
+    let path = std::env::temp_dir().join(format!(
+        "herder-callback-descriptor-{}-{}.sqlite",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    let mut writer = Writer::create_file(&path).unwrap();
+    let parent = json!({"callback_disabled":false,"created_by_session":{"hostId":"h","harness":"openchamber","nativeSessionId":"ses_1"},"parent_session":null,"first_delivered_by_session":null,"created_by_label":null});
+    writer.connection_mut().execute("INSERT INTO settings(scope,setting_key,value_json,revision,updated_at) VALUES (?1,'created_by',?2,1,'1')", rusqlite::params![json!(["attribution","session:c"]).to_string(), parent.to_string()]).unwrap();
+    writer.connection_mut().execute("INSERT INTO tasks(task_id,principal,status,created_at,updated_at) VALUES ('create-prompt-task:t','owner','prepared','n','n')", []).unwrap();
+    writer.connection_mut().execute("INSERT INTO intents(intent_id,task_id,principal,target,request_key,payload_hash,state,native_receipt,created_at,updated_at,retain_until) VALUES ('create-prompt-intent:t','create-prompt-task:t','owner','session:c','create-prompt:t','sha','admitted',?1,'n','n','9999')", rusqlite::params![json!({"native_id":"turn-1"}).to_string()]).unwrap();
+    let none = json!({"callback_disabled":false,"created_by_session":null,"parent_session":null,"first_delivered_by_session":null,"created_by_label":null});
+    writer.connection_mut().execute("INSERT INTO settings(scope,setting_key,value_json,revision,updated_at) VALUES (?1,'created_by',?2,1,'1')", rusqlite::params![json!(["attribution","session:none"]).to_string(), none.to_string()]).unwrap();
+    let connection = writer.connection();
+    let callback =
+        callback_descriptor(connection, "session:c", Some("create-prompt-task:t")).unwrap();
+    assert_eq!(callback["state"], "enrolled");
+    assert_eq!(callback["key"], outbox_key("session:c", "turn-1"));
+    assert_eq!(callback["parent"]["harness"], "openchamber");
+    // The prompt is not admitted yet: no key, still enrolled.
+    assert!(
+        callback_descriptor(connection, "session:c", None)
+            .unwrap()
+            .get("key")
+            .is_none()
+    );
+    // No parent named: the caller learns it instead of waiting for a message.
+    assert_eq!(
+        callback_descriptor(connection, "session:none", None).unwrap()["reason"],
+        "no_parent"
+    );
+    drop(writer);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn restart_and_unknown_preserve_the_original_wake_and_fence_stale_ack() {
+    let path = std::env::temp_dir().join(format!(
+        "herder-callback-{}-{}.sqlite",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    drop(Writer::create_file(&path).unwrap());
+    let now = Cell::new(100);
+    let open = || CompletionCore::new(Writer::open_file(&path).unwrap(), || now.get());
+    let event = ChildCompletion {
+        event_id: "turn".into(),
+        child: SessionRef("child".into()),
+        parent: Some(SessionRef("parent".into())),
+        confirmed: true,
+        parent_stopped: false,
+    };
+    let mut core = open();
+    assert_eq!(
+        core.accept_payload(&event, json!({"message":"first"}))
+            .unwrap(),
+        Admission::Accepted
+    );
+    let stale = core.acquire_lease(&event, 2000).unwrap();
+    drop(core);
+    let mut core = open();
+    assert!(core.acquire_lease(&event, 2000).is_err());
+    now.set(2101);
+    let retry = core.acquire_lease(&event, 2000).unwrap();
+    assert_eq!(stale.item.request_key, retry.item.request_key);
+    assert!(!core.complete(&event, stale, None).unwrap());
+    assert!(
+        core.release(&event, retry, &ParentSinkError::unknown("test"))
+            .unwrap()
+    );
+    assert!(core.acquire_lease(&event, 2000).is_err());
+    now.set(5000);
+    assert_eq!(
+        core.accept_payload(&event, json!({"message":"renamed"}))
+            .unwrap(),
+        Admission::Duplicate
+    );
+    let retry = core.acquire_lease(&event, 2000).unwrap();
+    assert_eq!(retry.item.payload["message"], "first");
+    assert!(
+        core.complete(&event, retry, Some(json!("native receipt")))
+            .unwrap()
+    );
+    assert!(open().acquire_lease(&event, 2000).is_err());
+    std::fs::remove_file(path).unwrap();
+}

@@ -1,0 +1,138 @@
+use super::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallbackRoute {
+    pub host: String,
+    pub harness: String,
+}
+
+pub(super) static CALLBACK_ROUTES: std::sync::RwLock<Vec<CallbackRoute>> =
+    std::sync::RwLock::new(Vec::new());
+pub(super) static CALLBACK_PREFIX: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// The composition registers its bindings and the owner's message prefix
+/// once, so create can say whether a named parent can be served.
+pub fn configure_callback_delivery(routes: Vec<CallbackRoute>, message_prefix: Option<String>) {
+    *CALLBACK_ROUTES.write().expect("callback routes lock") = routes;
+    *CALLBACK_PREFIX.write().expect("callback prefix lock") = message_prefix;
+}
+
+pub fn callback_message_prefix() -> String {
+    CALLBACK_PREFIX
+        .read()
+        .expect("callback prefix lock")
+        .clone()
+        .unwrap_or_default()
+}
+
+pub fn harness_serves(binding_harness: &str, parent_harness: &str) -> bool {
+    binding_harness == parent_harness
+        || crate::adapters::ahap_dispatch::manifest::caps(binding_harness)
+            .callback_alias
+            .as_deref()
+            == Some(parent_harness)
+}
+
+pub fn callback_route(
+    parent: &crate::mcp::catalog::DeliveryPeer,
+) -> Result<CallbackRoute, &'static str> {
+    CALLBACK_ROUTES
+        .read()
+        .expect("callback routes lock")
+        .iter()
+        .find(|route| {
+            route.host == parent.host_id && harness_serves(&route.harness, &parent.harness)
+        })
+        .cloned()
+        .ok_or("no_callback_route")
+}
+
+/// What happens to a child's completion notification, read from the ledger.
+pub fn callback_descriptor(
+    connection: &rusqlite::Connection,
+    child: &str,
+    delivery_task: Option<&str>,
+) -> Option<Value> {
+    use crate::application::scoped_stop::attribution::AttributionRecord;
+    use rusqlite::{OptionalExtension, params};
+    let setting = |scope: String, key: &str| -> Option<String> {
+        connection
+            .query_row(
+                "SELECT value_json FROM settings WHERE scope=?1 AND setting_key=?2",
+                params![scope, key],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    };
+    let enrolled: Option<String> = connection
+        .query_row(
+            "SELECT value_json FROM settings WHERE scope=?1 LIMIT 1",
+            params![json!(["cloud-completion", child]).to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if enrolled.is_some() {
+        return Some(json!({"state":"enrolled","transport":"claude_web"}));
+    }
+    let record: AttributionRecord =
+        setting(json!(["attribution", child]).to_string(), "created_by")
+            .and_then(|raw| serde_json::from_str(&raw).ok())?;
+    if record.callback_disabled {
+        return Some(json!({"state":"disabled"}));
+    }
+    // The explicit sender of create, or the caller session of a stdio owner.
+    let Some(parent) = record.created_by_session.or(record.parent_session) else {
+        return Some(json!({"state":"unsupported","reason":"no_parent"}));
+    };
+    let turn = delivery_task.and_then(|task| {
+        connection
+            .query_row(
+                "SELECT json_extract(native_receipt,'$.native_id') FROM intents WHERE task_id=?1 AND state IN ('admitted','confirmed')",
+                params![task],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+            .filter(|turn| !turn.is_empty())
+    });
+    // The key names the stored notification in either state, so the caller
+    // can read what happened to it.
+    let mut value = match callback_route(&parent) {
+        Ok(route) => {
+            json!({"state":"enrolled","transport":route.harness,"parent":parent})
+        }
+        Err(reason) => json!({"state":"unsupported","reason":reason,"parent":parent}),
+    };
+    if let Some(turn) = turn {
+        value["key"] = json!(outbox_key(child, &turn));
+    }
+    Some(value)
+}
+
+/// Unfinished rows whose back-off has elapsed, in storage order.
+pub fn pending(
+    connection: &rusqlite::Connection,
+    now: u64,
+) -> Result<Vec<OutboxItem>, OutboxError> {
+    let mut statement = connection
+        .prepare("SELECT value_json FROM settings WHERE scope=?1")
+        .map_err(|_| OutboxError::StoreUnavailable)?;
+    let rows = statement
+        .query_map([SCOPE], |row| row.get::<_, String>(0))
+        .map_err(|_| OutboxError::StoreUnavailable)?;
+    let mut pending = Vec::new();
+    for row in rows {
+        let record: Record = serde_json::from_str(&row.map_err(|_| OutboxError::StoreUnavailable)?)
+            .map_err(|_| OutboxError::StoreUnavailable)?;
+        if !record.finished && now >= record.ready_at {
+            pending.push(record.item);
+        }
+    }
+    Ok(pending)
+}

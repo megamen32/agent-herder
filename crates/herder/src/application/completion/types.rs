@@ -1,0 +1,79 @@
+use super::*;
+
+pub trait ParentSink {
+    fn send(&self, item: &OutboxItem) -> Result<Option<Value>, ParentSinkError>;
+}
+#[derive(Debug)]
+pub struct ParentSinkError {
+    pub code: &'static str,
+    pub retry_at: Option<u64>,
+    pub message: String,
+}
+impl ParentSinkError {
+    pub fn unknown(code: &'static str) -> Self {
+        Self {
+            code,
+            retry_at: None,
+            message: code.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OutboxItem {
+    pub child: SessionRef,
+    pub parent: SessionRef,
+    pub event_id: String,
+    pub request_key: String,
+    pub payload: Value,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admission {
+    Accepted,
+    Duplicate,
+    Conflict,
+    Invalid,
+    TooLarge,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Record {
+    pub(super) item: OutboxItem,
+    #[serde(default)]
+    pub(super) created_at: Option<u64>,
+    pub(super) attempts: u64,
+    pub(super) ready_at: u64,
+    pub(super) finished: bool,
+    #[serde(default)]
+    pub(super) cloud_dispatch_unsettled: Option<bool>,
+    pub(super) receipt: Option<Value>,
+    #[serde(default)]
+    pub(super) attempt_log: Vec<AttemptRecord>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct AttemptRecord {
+    pub(super) attempt: u64,
+    pub(super) started_at: u64,
+    pub(super) finished_at: Option<u64>,
+    pub(super) outcome: String,
+    pub(super) error: Option<String>,
+}
+pub struct Lease {
+    pub item: OutboxItem,
+    pub(super) revision: u64,
+    pub(super) record: Record,
+}
+pub struct CompletionCore<F> {
+    pub(super) writer: Writer,
+    pub(super) clock: F,
+}
+#[derive(Debug)]
+pub enum OutboxError {
+    StoreUnavailable,
+    LeaseUnavailable,
+}
+
+pub(super) const SCOPE: &str = "completion-outbox-v1";
+pub(super) const LEGACY_CLOUD_LEASE_MS: u64 = 600_000;
+/// The newest attempts kept on a row; older ones are dropped.
+pub(super) const ATTEMPT_LOG_LIMIT: usize = 16;
