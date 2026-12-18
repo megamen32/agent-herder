@@ -115,6 +115,14 @@ jobs:
             --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
             --phase ask_manual --phase ask_wait \
             --output "$RUNNER_TEMP/browser-tabs-ask"
+      - name: Stall watchdog observation without a tab snapshot (fake bezbrowser)
+        shell: bash
+        run: |
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/index.mjs"
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/herder-playwright-browsers"
+          /usr/bin/python3 -uB tests/native/bezbrowser_watchdog_smoke.py \
+            --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
+            --output "$RUNNER_TEMP/browser-tabs-watchdog"
       - name: Keep fixture receipts for diagnosis
         if: always()
         uses: actions/upload-artifact@v4
