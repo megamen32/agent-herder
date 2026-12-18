@@ -2493,6 +2493,7 @@ name = "workflows-core"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "schemars",
  "serde",
  "serde_json",
  "sha2",

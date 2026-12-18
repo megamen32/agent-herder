@@ -18,76 +18,7 @@ pub trait WorkflowResourceTransport: Send + Sync {
     ) -> ResourceFuture<'a, ResourceSubscription<'a>>;
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WorkflowStateView {
-    pub workflow: String,
-    pub key: String,
-    pub value: Option<Value>,
-    pub metadata: Option<Value>,
-    pub secret: bool,
-    pub redacted: bool,
-    pub secret_ref: Option<String>,
-    pub revision: u64,
-    pub last_writer_run: Option<String>,
-    pub last_writer_at_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct WorkflowStateEntry {
-    pub(crate) workflow: String,
-    pub(crate) key: String,
-    pub(crate) value: Value,
-    pub(crate) metadata: Option<Value>,
-    pub(crate) secret: bool,
-    pub(crate) secret_ref: Option<String>,
-    pub(crate) revision: u64,
-    pub(crate) last_writer_run: Option<String>,
-    pub(crate) last_writer_at_ms: u64,
-    pub(crate) last_writer_key: String,
-}
-
-impl WorkflowStateEntry {
-    pub(crate) fn view(&self) -> WorkflowStateView {
-        WorkflowStateView {
-            workflow: self.workflow.clone(),
-            key: self.key.clone(),
-            value: (!self.secret).then(|| self.value.clone()),
-            metadata: self.metadata.clone(),
-            secret: self.secret,
-            redacted: self.secret,
-            secret_ref: self.secret_ref.clone(),
-            revision: self.revision,
-            last_writer_run: self.last_writer_run.clone(),
-            last_writer_at_ms: self.last_writer_at_ms,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct WorkflowFile {
-    pub(crate) workflows: Vec<WorkflowDefinition>,
-    #[serde(default)]
-    pub(crate) explicit_triggers: std::collections::BTreeSet<String>,
-    #[serde(default)]
-    pub(crate) revisions: Vec<WorkflowRevision>,
-    #[serde(default)]
-    pub(crate) automations: Vec<WorkflowAutomation>,
-    #[serde(default)]
-    pub(crate) state: Vec<WorkflowStateEntry>,
-    #[serde(default)]
-    pub(crate) state_revisions: BTreeMap<String, u64>,
-    #[serde(default)]
-    pub(crate) state_deletions: std::collections::BTreeSet<String>,
-    #[serde(default)]
-    pub(crate) state_receipts: BTreeMap<String, WorkflowStateView>,
-    #[serde(default)]
-    pub(crate) state_receipt_fingerprints: BTreeMap<String, String>,
-    #[serde(default)]
-    pub(crate) deleted_workflow_revisions: BTreeMap<String, u64>,
-    #[serde(default)]
-    pub(crate) automation_revisions: BTreeMap<String, u64>,
-}
+pub use workflows_core::store_model::{WorkflowFile, WorkflowStateEntry, WorkflowStateView};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -113,14 +44,7 @@ pub(crate) struct LegacyTypeScriptWorkflow {
     pub(crate) updated_at: String,
 }
 
-pub(crate) fn check_state_lifetime(file: &WorkflowFile, workflow: &str, revision: Option<u64>) -> io::Result<()> {
-    if let Some(revision) = revision
-        && file.deleted_workflow_revisions.get(workflow).is_some_and(|deleted| revision <= *deleted)
-    {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "workflow lifetime changed"));
-    }
-    Ok(())
-}
+pub(crate) use workflows_core::store_model::check_state_lifetime;
 
 /// Durable workflow source storage. The file is replaced atomically so a
 /// restart observes either the previous definition or the complete new one.

@@ -57,20 +57,7 @@ pub enum TimerTrigger {
     Slot { at_ms: u64, grace_ms: Option<u64> },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct WorkflowTrigger {
-    pub webhook: Option<serde_json::Value>,
-    pub cron: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resource: Option<WorkflowResourceTrigger>,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct WorkflowResourceTrigger {
-    pub target: String,
-    pub uri: String,
-}
+pub use workflows_core::store_model::{WorkflowResourceTrigger, WorkflowTrigger};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
