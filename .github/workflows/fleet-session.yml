@@ -128,18 +128,21 @@ jobs:
         with:
           workspaces: |
             crates/herder-http -> ../../target-rust-core
-            deploy/fleet/owner-bootstrap -> ../../../target-rust-core
+            deploy/fleet/owner-bootstrap -> ../../../target-rust-bootstrap
           shared-key: rust-core-release
-      - name: Release build of the deployed binary
-        run: cargo build --locked --release --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core
-      - name: Build the isolated owner bootstrap
-        run: cargo build --locked --release --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml --target-dir target-rust-core
+      - name: Release builds of herder-http and the owner bootstrap (in parallel, separate target dirs)
+        run: |
+          # Two target dirs: cargo serializes builds that share one (file lock on the build directory).
+          cargo build --locked --release --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml --target-dir target-rust-bootstrap &
+          bootstrap=$!
+          cargo build --locked --release --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core
+          wait "$bootstrap"
       - name: Verify the external MCP door on the built binary
         shell: bash
         run: |
           /usr/bin/python3 -uB tests/native/mcp_external_blackbox.py \
             --binary target-rust-core/release/herder-http \
-            --bootstrap target-rust-core/release/ahap-owner-bootstrap \
+            --bootstrap target-rust-bootstrap/release/ahap-owner-bootstrap \
             --report "$RUNNER_TEMP/mcp-external-blackbox.json"
 
   rust-core-tests:
