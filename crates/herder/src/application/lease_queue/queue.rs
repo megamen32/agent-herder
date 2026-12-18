@@ -1,0 +1,210 @@
+//! Pure FIFO queue decisions over lease entries (no I/O).
+
+use super::types::*;
+use crate::domain::lease_holder::HolderInfo;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+impl Entry {
+    /// Entry of a release owner: its harness, host and pid are the holder info.
+    pub fn for_owner(
+        owner: &super::super::project_release_bridge::ReleaseOwner,
+        id: String,
+        ttl: u64,
+        now: u64,
+    ) -> Self {
+        Self::new(owner.native_session_id.clone(), id, ttl, now).with_info(HolderInfo {
+            purpose: None,
+            harness: Some(owner.harness.clone()),
+            host: Some(owner.host_id.clone()),
+            // No pid: the canonical release claim outlives the process, so a
+            // dead pid must not drop this entry from the queue on its own.
+            pid: None,
+        })
+    }
+    pub fn with_info(mut self, info: HolderInfo) -> Self {
+        self.info = Some(info).filter(|i| !i.is_empty());
+        self
+    }
+    pub fn new(session: String, id: String, ttl: u64, now: u64) -> Self {
+        Self {
+            queue_id: id,
+            session_id: session,
+            enqueued_at: now,
+            ttl,
+            heartbeat_at: None,
+            granted_at: None,
+            attempts: 0,
+            retry_at: None,
+            info: None,
+        }
+    }
+    pub(super) fn expiry(&self) -> u64 {
+        self.heartbeat_at
+            .or(self.granted_at)
+            .unwrap_or(self.enqueued_at)
+            .saturating_add(self.ttl)
+    }
+    pub(super) fn view(&self, position: usize, now: u64) -> Value {
+        json!({"session_id": self.session_id, "queue_id": self.queue_id, "position": position,
+            "ahead": position, "ttl": self.ttl, "expires_at": self.expiry(), "heartbeat_at": self.heartbeat_at,
+            "notification_pending": self.retry_at.is_some() && self.attempts < 3, "notification_attempts":self.attempts, "age_seconds": now.saturating_sub(self.granted_at.unwrap_or(self.enqueued_at)),
+            "holder_info": self.info})
+    }
+}
+
+impl Queue {
+    /// Fail open for dead holders: drop entries whose process is gone instead
+    /// of waiting out the TTL. Returns what was dropped, for the response.
+    pub(super) fn reap(&mut self, orphaned: &dyn Fn(&Entry) -> bool, now: u64) -> Vec<Value> {
+        let mut reaped = Vec::new();
+        if self.holder.as_ref().is_some_and(orphaned) {
+            reaped.extend(self.holder.take().map(|e| e.view(0, now)));
+        }
+        self.waiting.retain(|e| {
+            let dead = orphaned(e);
+            if dead {
+                reaped.push(e.view(1, now));
+            }
+            !dead
+        });
+        reaped
+    }
+    pub(super) fn advance(&mut self, now: u64) {
+        self.holder = self.holder.take().filter(|e| e.expiry() > now);
+        let mut ids = HashSet::new();
+        let mut sessions = HashSet::new();
+        if let Some(e) = &self.holder {
+            ids.insert(e.queue_id.clone());
+            sessions.insert(e.session_id.clone());
+        }
+        self.waiting.retain(|e| {
+            e.expiry() > now
+                && ids.insert(e.queue_id.clone())
+                && sessions.insert(e.session_id.clone())
+        });
+        if self.holder.is_none()
+            && let Some(mut e) = self.waiting.pop_front()
+        {
+            e.granted_at = Some(now);
+            e.heartbeat_at = Some(now);
+            e.retry_at = Some(now);
+            self.holder = Some(e);
+        }
+    }
+    pub(super) fn run(&mut self, op: Operation, now: u64) -> Value {
+        self.advance(now);
+        match op {
+            Operation::Acquire(mut entry) => {
+                if entry.ttl == 0 || entry.session_id.is_empty() || entry.queue_id.is_empty() {
+                    return json!({"error":"invalid_lease_request"});
+                }
+                if let Some((pos, e)) = self
+                    .holder
+                    .iter()
+                    .chain(&self.waiting)
+                    .enumerate()
+                    .find(|(_, e)| e.session_id == entry.session_id)
+                {
+                    let mut result = disposition(e, pos, now);
+                    if pos > 0 {
+                        result["held_by"] = json!(self.holder.as_ref().map(|h| h.view(0, now)));
+                    }
+                    return result;
+                }
+                if self.holder.is_none() {
+                    entry.granted_at = Some(now);
+                    let result = disposition(&entry, 0, now);
+                    self.holder = Some(entry);
+                    result
+                } else {
+                    let mut result = disposition(&entry, self.waiting.len() + 1, now);
+                    // A refused caller must see who it is waiting for.
+                    result["held_by"] = json!(self.holder.as_ref().map(|e| e.view(0, now)));
+                    self.waiting.push_back(entry);
+                    result
+                }
+            }
+            Operation::Release(session) => {
+                if self
+                    .holder
+                    .as_ref()
+                    .is_some_and(|e| e.session_id == session)
+                {
+                    self.holder = None;
+                    self.advance(now);
+                }
+                json!({"status":"released"})
+            }
+            Operation::Renew(session, ttl) => {
+                if let Some(e) = &mut self.holder
+                    && e.session_id == session
+                {
+                    e.ttl = ttl;
+                    e.heartbeat_at = Some(now);
+                    disposition(e, 0, now)
+                } else {
+                    json!({"status":"absent"})
+                }
+            }
+            Operation::Heartbeat(session) => {
+                if let Some((pos, e)) = self
+                    .holder
+                    .iter_mut()
+                    .chain(&mut self.waiting)
+                    .enumerate()
+                    .find(|(_, e)| e.session_id == session)
+                {
+                    e.heartbeat_at = Some(now);
+                    disposition(e, pos, now)
+                } else {
+                    json!({"status":"absent"})
+                }
+            }
+            Operation::Cancel(id) => {
+                self.waiting.retain(|e| e.queue_id != id);
+                json!({"status":"cancelled"})
+            }
+            Operation::Status => json!({"holder":self.holder.as_ref().map(|e|e.view(0,now)),
+                "queue":self.waiting.iter().enumerate().map(|(i,e)| e.view(i+1,now)).collect::<Vec<_>>() }),
+            Operation::TakeNotification(id) => {
+                if let Some(e) = &mut self.holder
+                    && e.queue_id == id
+                    && e.retry_at.is_some_and(|t| t <= now)
+                    && e.attempts < 3
+                {
+                    e.attempts += 1;
+                    e.retry_at = Some(now.saturating_add(30));
+                    return json!({"grant":e});
+                }
+                Value::Null
+            }
+            Operation::Confirm(id) => {
+                if let Some(e) = &mut self.holder
+                    && e.queue_id == id
+                {
+                    e.retry_at = None;
+                }
+                Value::Null
+            }
+        }
+    }
+}
+
+pub(super) fn disposition(e: &Entry, pos: usize, now: u64) -> Value {
+    let mut result = e.view(pos, now);
+    result["status"] = json!(if pos == 0 { "granted" } else { "queued" });
+    result
+}
+
+/// The queue operation behind `resource_acquire`.
+pub fn acquire_op(
+    holder: &str,
+    ttl: Option<u64>,
+    info: Option<&HolderInfo>,
+    now: std::time::Duration,
+) -> Operation {
+    let id = format!("q-{}-{}", std::process::id(), now.as_nanos());
+    let entry = Entry::new(holder.to_owned(), id, ttl.unwrap_or(300), now.as_secs());
+    Operation::Acquire(info.cloned().map_or(entry.clone(), |i| entry.with_info(i)))
+}
