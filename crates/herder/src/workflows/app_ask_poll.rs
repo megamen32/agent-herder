@@ -1,0 +1,325 @@
+use super::*;
+
+impl WorkflowApplication {
+    pub(super) fn poll_local(
+        &self,
+        id: &str,
+        source: &str,
+        journal: &Journal,
+        call: &PendingCall,
+        dispatch: &Value,
+        native_session_id: &str,
+    ) {
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        let native = native_session_id.to_owned();
+        let key = format!("poll:{id}:{}", call.key);
+        if !self.claim_ask_task(&key, id) {
+            return;
+        }
+        let (id, source, journal, call, dispatch) = (
+            id.to_owned(),
+            source.to_owned(),
+            journal.clone(),
+            call.clone(),
+            dispatch.clone(),
+        );
+        let application = self.clone_for_task();
+        tokio::spawn(async move {
+            let reader = host.reader.clone();
+            let turn = dispatch["turn_id"].as_str().map(str::to_owned);
+            let last = dispatch["last_message_id"].as_str().map(str::to_owned);
+            let observed = tokio::task::spawn_blocking(move || {
+                reader.observe(&native, turn.as_deref(), last.as_deref())
+            })
+            .await
+            .unwrap_or_else(|_| AskObservation {
+                read_error: Some(WorkflowReadError::ConnectionUnavailable),
+                ..AskObservation::default()
+            });
+            application
+                .apply_ask_observation(&id, &source, &journal, &call, &dispatch, observed, host)
+                .await;
+            application.finish_host_operation(&key);
+        });
+    }
+
+    pub(super) fn claim_ask_task(&self, key: &str, id: &str) -> bool {
+        let mut inflight = self
+            .inflight
+            .lock()
+            .expect("workflow dispatch state is not poisoned");
+        if inflight.contains_key(key) {
+            return false;
+        }
+        inflight.insert(key.to_owned(), id.to_owned());
+        true
+    }
+
+    pub(super) async fn apply_ask_observation(
+        &self,
+        id: &str,
+        source: &str,
+        journal: &Journal,
+        call: &PendingCall,
+        dispatch: &Value,
+        observed: AskObservation,
+        host: Arc<WorkflowHost>,
+    ) {
+        let current = self
+            .jobs
+            .get(id)
+            .ok()
+            .flatten()
+            .is_some_and(|job| poll_matches(&job, &call.key, dispatch));
+        if !current {
+            eprintln!("[workflow {id}] discarded stale poll for {}", call.key);
+            return;
+        }
+        let remote_wait = if let Some(error) = wall_timeout(call, dispatch) {
+            if observed.terminal_turn {
+                self.fail_ask_with_retry(id, source, journal, call, &error, true, Some(dispatch));
+            }
+            !observed.terminal_turn
+        } else if let Some(error) = observed.read_error {
+            self.record_ask_read_error(id, source, journal, call, dispatch, error);
+            false
+        } else {
+            let dispatch = self.record_ask_activity(id, &call.key, dispatch, &observed);
+            match observed.outcome {
+                Ok(Some(ref answer)) => {
+                    self.settle_agent_answer(id, source, journal, call, &dispatch, answer, host)
+                        .await
+                }
+                Ok(None) => self.poll_ask_timeout(id, source, journal, call, &dispatch, &host),
+                Err(ref error) => self.fail_ask_with_retry(
+                    id,
+                    source,
+                    journal,
+                    call,
+                    error,
+                    true,
+                    Some(&dispatch),
+                ),
+            }
+            matches!(observed.outcome, Ok(None))
+        };
+        if remote_wait && dispatch["remote"] == true {
+            tokio::time::sleep(Duration::from_millis(REMOTE_POLL_MS)).await;
+        }
+    }
+
+    pub(super) fn ask_pending(&self, id: &str, key: &str) -> bool {
+        self.jobs.get(id).ok().flatten().is_some_and(|job| {
+            job.state == JobState::Waiting
+                && job.result.is_some_and(|result| {
+                    result["pending"]
+                        .as_array()
+                        .is_some_and(|pending| pending.iter().any(|entry| entry["key"] == key))
+                })
+        })
+    }
+
+    pub(super) fn stop_expired_ask(
+        &self,
+        id: &str,
+        source: &str,
+        journal: &Journal,
+        call: &PendingCall,
+        dispatch: &Value,
+        error: String,
+    ) {
+        if self
+            .jobs
+            .get(id)
+            .ok()
+            .flatten()
+            .and_then(|job| job.result)
+            .and_then(|result| result["dispatch"][&call.key]["stop_retry_at"].as_u64())
+            .is_some_and(|next| next > unix_ms())
+        {
+            return;
+        }
+        let Some(host) = &self.host else { return };
+        let Some(port) = (if dispatch["remote"] == true {
+            FLEET.get()
+        } else {
+            host.reads.get().or(Some(&host.deliver))
+        })
+        .cloned() else {
+            return;
+        };
+        let Some(session_ref) = dispatch["session_ref"].as_str() else {
+            return;
+        };
+        let request_key = dispatch["delivery_key"]
+            .as_str()
+            .map_or_else(|| format!("{id}:{}", call.key), str::to_owned);
+        let key = format!("stop:{id}:{}", call.key);
+        if !self.claim_ask_task(&key, id) {
+            return;
+        }
+        let application = self.clone_for_task();
+        let identity = host.identity.clone();
+        let request = catalog::Request::Stop(catalog::Stop::Stop {
+            session_ref: session_ref.into(),
+            request_key,
+            expected_delivery_key: None,
+        });
+        let (id, source, journal, call, expected) = (
+            id.to_owned(),
+            source.to_owned(),
+            journal.clone(),
+            call.clone(),
+            dispatch.clone(),
+        );
+        tokio::spawn(async move {
+            let confirmed = port
+                .call(&identity, request)
+                .await
+                .filter(|result| result.is_error != Some(true))
+                .and_then(|result| result.structured_content)
+                .is_some_and(|content| {
+                    content["native_interrupt"] == "acknowledged"
+                        || content["outcome"] == "confirmed"
+                });
+            let _ = application.jobs.update(&id, |job| {
+                if !poll_matches(job, &call.key, &expected) {
+                    return;
+                }
+                if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
+                    let dispatch = &mut result["dispatch"][&call.key];
+                    if confirmed {
+                        dispatch["terminal_turn"] = json!(true);
+                    } else {
+                        dispatch["stop_retry_at"] = json!(unix_ms().saturating_add(REMOTE_POLL_MS));
+                    }
+                }
+            });
+            if confirmed {
+                application.fail_ask_with_retry(
+                    &id,
+                    &source,
+                    &journal,
+                    &call,
+                    &error,
+                    true,
+                    Some(&expected),
+                );
+            }
+            application.finish_host_operation(&key);
+        });
+    }
+
+    /// Poll a child session on another instance through the fleet port. One
+    /// poll per call is in flight, and a silent child is asked again after
+    /// `REMOTE_POLL_MS`.
+    pub(super) fn poll_remote(
+        &self,
+        id: &str,
+        source: &str,
+        journal: &Journal,
+        call: &PendingCall,
+        dispatch: &Value,
+    ) {
+        let (Some(fleet), Some(host)) = (FLEET.get(), self.host.as_ref()) else {
+            return;
+        };
+        let Some(session_ref) = dispatch["session_ref"].as_str().map(str::to_owned) else {
+            return;
+        };
+        let inflight_key = format!("poll:{id}:{}", call.key);
+        if !self.claim_ask_task(&inflight_key, id) {
+            return;
+        }
+        let application = self.clone_for_task();
+        let (fleet, host) = (Arc::clone(fleet), Arc::clone(host));
+        let (id, source, journal, call) = (
+            id.to_owned(),
+            source.to_owned(),
+            journal.clone(),
+            call.clone(),
+        );
+        let dispatch = dispatch.clone();
+        let last_message_id = dispatch["last_message_id"].as_str().map(str::to_owned);
+        tokio::spawn(async move {
+            let read = |request| {
+                let fleet = Arc::clone(&fleet);
+                let identity = host.identity.clone();
+                async move {
+                    fleet
+                        .call(&identity, request)
+                        .await
+                        .and_then(|result| result.structured_content)
+                        .unwrap_or(Value::Null)
+                }
+            };
+            let cursor = dispatch["turn_id"].as_str().map_or_else(
+                || WORKFLOW_TURN_CURSOR.into(),
+                |turn| format!("{WORKFLOW_TURN_CURSOR}:{turn}"),
+            );
+            let messages = read_remote_workflow_messages(&read, &session_ref, cursor).await;
+            let status = if messages.get("observation").is_some() || messages.get("code").is_some()
+            {
+                Value::Null
+            } else {
+                read(catalog::Request::Session(catalog::Session::Status {
+                    session_ref,
+                }))
+                .await
+            };
+            let mut observed = AskObservation {
+                activity: (!messages.is_null()).then(|| {
+                    digest(
+                        json!([
+                            status["status"],
+                            status["lastActivityAt"],
+                            status["counts"],
+                            messages["page"]["messages"],
+                            messages["messages"]
+                        ])
+                        .to_string()
+                        .as_bytes(),
+                    )
+                }),
+                last_assistant: remote_last_assistant(&messages).map(str::to_owned),
+                terminal_turn: matches!(
+                    status["event"].as_str(),
+                    Some("completed" | "failed" | "stopped")
+                ) && !matches!(
+                    status["status"].as_str(),
+                    Some("running" | "active")
+                ),
+                read_error: workflow_read_error_code(messages["code"].as_str()),
+                outcome: remote_answer(
+                    &status,
+                    &messages,
+                    last_message_id.as_deref(),
+                    dispatch["turn_id"].as_str(),
+                ),
+            };
+            if let Some(native) = messages.get("observation") {
+                observed = if dispatch["turn_id"]
+                    .as_str()
+                    .is_none_or(|id| messages["workflow_turn"] == id)
+                {
+                    serde_json::from_value(native.clone()).unwrap_or_default()
+                } else {
+                    AskObservation::default()
+                };
+                if observed.outcome.as_ref().is_ok_and(|answer| {
+                    answer.as_ref().is_some_and(|answer| {
+                        Some(answer.message_id.as_str()) == last_message_id.as_deref()
+                    })
+                }) {
+                    observed.outcome = Ok(None);
+                }
+            }
+            application
+                .apply_ask_observation(&id, &source, &journal, &call, &dispatch, observed, host)
+                .await;
+            application.finish_host_operation(&inflight_key);
+        });
+    }
+}
