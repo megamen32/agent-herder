@@ -1,7 +1,8 @@
 //! One run step per chat: load, plan (pure), commit by CAS, then execute the Steps.
 //! Steps run only after the new record is durably saved, so a lost CAS never sends anything.
 use super::{
-    CasToken, ChatRecord, DiscoveryEdge,
+    CasToken, ChatRecord, DiscoveryEdge, live_admit,
+    executor::Step,
     live::{self, Edges},
     tick::Observation,
 };
@@ -46,6 +47,7 @@ pub async fn run_once<'a, S, E, F>(
 ) -> Result<Settled, S::Error>
 where
     S: DiscoveryEdge,
+    S::Error: std::fmt::Display,
     E: Edges,
     F: Fn(&ChatRecord) -> Observation<'a>,
 {
@@ -58,7 +60,17 @@ where
         let (next, steps) = live::plan(record, observation, now_ms);
         let saved = store.compare_and_set(&next, token)?;
         match commit_decision(saved, attempt) {
-            Commit::Saved => return Ok(Settled::Ran(live::execute(edges, &steps).await)),
+            Commit::Saved => {
+                let mut results = live::execute(edges, &steps).await;
+                // The admit Step is performed here, where the store is: its result takes the
+                // Step's own position so results still line up with the steps.
+                if let Some(index) = steps.iter().position(|step| matches!(step, Step::Admit { .. })) {
+                    results[index] = live_admit::admit(store, profile, chat)
+                        .map(|_| ())
+                        .map_err(|error| error.to_string());
+                }
+                return Ok(Settled::Ran(results));
+            }
             Commit::Retry => continue,
             Commit::Conflict => break,
         }
@@ -115,8 +127,8 @@ mod tests {
             *stored = record.clone();
             Ok(true)
         }
-        fn admit(&self, _: &crate::workflows::autopilot::Start) -> Result<String, String> {
-            Err("not used".into())
+        fn admit(&self, start: &crate::workflows::autopilot::Start) -> Result<String, String> {
+            Ok(format!("job-{}", start.manual_key))
         }
     }
 
@@ -191,5 +203,32 @@ mod tests {
         assert_eq!(blocked.loads.get(), ATTEMPTS);
         assert_eq!(blocked.stored.borrow().version, 0);
         assert!(calls.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn autopilot_run_once_admits_a_claimed_start_and_stores_its_run_id() {
+        let store = memory(0);
+        let mut claimed = ChatRecord::new("maha", "chat-1");
+        claimed.version = 0;
+        claimed.active = Some(crate::workflows::autopilot::Active {
+            start: crate::workflows::autopilot::Start {
+                command_id: "cmd".into(),
+                manual_key: "k1".into(),
+                hint: None,
+                preceding: vec![],
+                previous_answer: None,
+                blocked_reason: None,
+            },
+            off_requested: false,
+            run_id: None,
+        });
+        *store.stored.borrow_mut() = claimed;
+        let calls = Calls::default();
+        let settled = block(run_once(true, &store, &calls, "maha", "chat-1", 0, |_| Observation::Missing));
+        assert_eq!(settled, Ok(Settled::Ran(vec![Ok(())])));
+        let stored = store.stored.borrow();
+        assert_eq!(stored.active.as_ref().unwrap().run_id.as_deref(), Some("job-k1"));
+        // One revision for the tick's save, one for the admission's CAS.
+        assert_eq!(stored.version, 2);
     }
 }

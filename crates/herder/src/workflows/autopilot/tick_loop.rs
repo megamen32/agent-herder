@@ -5,7 +5,7 @@ use super::{
     ask_run::{self, RunView},
     cron,
     executor::{self, Step},
-    roles::{self, Reservation},
+    roles::Reservation,
     tick::{Effect, Intent, Observation, Receipt},
     ChatRecord,
 };
@@ -37,26 +37,6 @@ impl Account {
             leader: self.leader.clone(),
         }
     }
-}
-
-/// Pure: an absent value means no accounts. Entries need a profile, an account and three
-/// distinct roles; a profile may appear only once, so each read maps to one account.
-pub fn parse_accounts(raw: Option<&str>) -> Result<Vec<Account>, String> {
-    let Some(raw) = raw else { return Ok(Vec::new()) };
-    let accounts: Vec<Account> = serde_json::from_str(raw).map_err(|error| error.to_string())?;
-    for (index, account) in accounts.iter().enumerate() {
-        let blank = [&account.profile, &account.account].iter().any(|value| value.trim().is_empty());
-        if blank {
-            return Err(format!("account {index} needs a profile and an account"));
-        }
-        if !roles::roles_available(&account.reservation().roles(), &[]) {
-            return Err(format!("account {index} needs three distinct roles"));
-        }
-        if accounts[..index].iter().any(|earlier| earlier.profile == account.profile) {
-            return Err(format!("profile {} is configured twice", account.profile));
-        }
-    }
-    Ok(accounts)
 }
 
 /// Pure: `Running` while the newest assistant message is still streaming; everything else is
@@ -175,25 +155,6 @@ mod tests {
 
     fn reservation(worker: &str) -> Reservation {
         Reservation { worker: worker.into(), summarizer: "sum".into(), leader: "lead".into() }
-    }
-
-    #[test]
-    fn autopilot_tick_loop_parse_accounts_table() {
-        let good = r#"[{"profile":"p1","account":"a1","worker":"w","summarizer":"s","leader":"l"}]"#;
-        let with_callback = r#"[{"profile":"p1","account":"a1","worker":"w","summarizer":"s","leader":"l","callback":"t1"}]"#;
-        let cases: [(Option<&str>, Result<usize, ()>); 7] = [
-            (None, Ok(0)),
-            (Some(good), Ok(1)),
-            (Some(with_callback), Ok(1)),
-            (Some("not json"), Err(())),
-            (Some(r#"[{"profile":" ","account":"a","worker":"w","summarizer":"s","leader":"l"}]"#), Err(())),
-            (Some(r#"[{"profile":"p","account":"a","worker":"w","summarizer":"w","leader":"l"}]"#), Err(())),
-            (Some(r#"[{"profile":"p","account":"a","worker":"w","summarizer":"s","leader":"l"},{"profile":"p","account":"b","worker":"w2","summarizer":"s2","leader":"l2"}]"#), Err(())),
-        ];
-        for (raw, expected) in cases {
-            let parsed = parse_accounts(raw).map(|accounts| accounts.len()).map_err(|_| ());
-            assert_eq!(parsed, expected, "{raw:?}");
-        }
     }
 
     #[test]

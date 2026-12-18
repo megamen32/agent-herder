@@ -5,12 +5,14 @@
 use super::{
     ask_queue::Ask,
     executor::{self, Step},
+    live_admit,
     tick::{self, Effect, Intent, Observation},
     ChatRecord,
 };
 use std::collections::HashSet;
 
-/// Pure: returns the next record and the Steps for intents this tick produced, in order.
+/// Pure: returns the next record and the Steps for intents this tick produced, in order, then an
+/// `Admit` Step when the record holds a claimed start without a job record.
 /// Intents already pending before the tick are not returned again: they were handed out earlier.
 pub fn plan(chat: ChatRecord, observation: Observation<'_>, now_ms: u64) -> (ChatRecord, Vec<Step>) {
     let known: HashSet<String> = chat.runtime.pending.iter().map(|intent| intent.key.clone()).collect();
@@ -26,7 +28,8 @@ pub fn plan(chat: ChatRecord, observation: Observation<'_>, now_ms: u64) -> (Cha
         .iter()
         .filter(|effect| matches!(effect, Effect::Backoff { .. }))
         .map(|effect| executor::step(&Intent { key: String::new(), effect: effect.clone(), receipt: None }));
-    let steps = fresh.into_iter().chain(waits).collect();
+    let admit = live_admit::decide(&next).map(|run_key| Step::Admit { run_key });
+    let steps = fresh.into_iter().chain(waits).chain(admit).collect();
     (next, steps)
 }
 
@@ -50,7 +53,9 @@ pub async fn execute<E: Edges>(edges: &E, steps: &[Step]) -> Vec<Result<(), Stri
             Step::Notify { key, text } => edges.notify(key, text).await,
             Step::Callback { key, thread, reason } => edges.callback(key, thread, reason).await,
             Step::Stop { run_key, reason } => edges.stop(run_key, reason).await,
-            Step::Wait { .. } => Ok(()),
+            // Wait is a timer owned by the caller; Admit needs the workflow store and is run by
+            // `live_run::run_once` after the save, so `execute` has nothing to do for either.
+            Step::Wait { .. } | Step::Admit { .. } => Ok(()),
         });
     }
     results
@@ -87,6 +92,28 @@ mod tests {
         let (next, steps) = plan(chat, Observation::Missing, 0);
         assert!(steps.is_empty());
         assert_eq!(next.runtime.pending.len(), 1);
+    }
+
+    #[test]
+    fn autopilot_live_plan_adds_admit_for_a_claimed_start_without_a_run() {
+        let mut chat = empty();
+        chat.active = Some(crate::workflows::autopilot::Active {
+            start: crate::workflows::autopilot::Start {
+                command_id: "cmd".into(),
+                manual_key: "k1".into(),
+                hint: None,
+                preceding: vec![],
+                previous_answer: None,
+                blocked_reason: None,
+            },
+            off_requested: false,
+            run_id: None,
+        });
+        let (_, steps) = plan(chat.clone(), Observation::Missing, 0);
+        assert_eq!(steps, vec![Step::Admit { run_key: "k1".into() }]);
+        chat.active.as_mut().unwrap().run_id = Some("job-1".into());
+        let (_, steps) = plan(chat, Observation::Missing, 0);
+        assert!(steps.is_empty());
     }
 
     #[derive(Default)]

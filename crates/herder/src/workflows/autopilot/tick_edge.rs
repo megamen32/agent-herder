@@ -1,7 +1,7 @@
 //! Imperative shell of the chat tick. The cron body calls the native `autopilot.tick` kind,
-//! which lands in `run_native`: it reads the flag and the accounts, runs one discovery sweep
-//! through `cron::tick`, then settles each discovered chat with `run_once`. Every decision is in
-//! `tick_loop`, `cron` and `live`; this file only loads, calls and saves.
+//! which lands in `run_native`: it reads the autopilot settings (`settings`), runs one discovery
+//! sweep through `cron::tick`, then settles each discovered chat with `run_once`. Every decision
+//! is in `settings`, `tick_loop`, `cron` and `live`; this file only loads, calls and saves.
 use super::{
     ChatRecord, DiscoveryEdge,
     ask_run::RunView,
@@ -13,6 +13,7 @@ use super::{
     production_ask,
     production_edges::{Chat, Production},
     roles::{self, Reservation},
+    settings,
     tick_loop::{self, Account},
 };
 use crate::adapters::cdp::CdpTargetIdentity;
@@ -24,15 +25,13 @@ use std::{io, path::Path, sync::Arc};
 
 /// Saved workflow that owns the minute cron and the chat state records.
 pub const WORKFLOW: &str = "autopilot-discovery";
-/// Accounts and their candidate roles, as a JSON array (see `tick_loop::parse_accounts`).
-pub const ACCOUNTS_ENV: &str = "AGENT_HERDER_AUTOPILOT_ACCOUNTS";
 /// Bezbrowser binding; the same variable the browser adapter reads.
 pub const BEZBROWSER_ENV: &str = "AHAP_BEZBROWSER_CONFIG";
 /// Cron body: one native call into the tick. The trigger is read from `export const on`.
 pub const CRON_SOURCE: &str = "export const on = { cron: \"* * * * *\" };\nexport default async function main() {\n  return await autopilot();\n}\n";
 
-/// Pure registration decision with its one write. Flag off: returns before touching the store,
-/// so no automation exists and no job is admitted every minute.
+/// Pure registration decision with its one write. Autopilot off: returns before touching the
+/// store, so no automation exists and no job is admitted every minute.
 pub(super) fn register(repository: &WorkflowRepository, enabled: bool) -> io::Result<bool> {
     if !enabled {
         return Ok(false);
@@ -42,20 +41,22 @@ pub(super) fn register(repository: &WorkflowRepository, enabled: bool) -> io::Re
 }
 
 impl WorkflowApplication {
-    /// Registers the minute cron only when `AGENT_HERDER_AUTOPILOT_DISCOVERY` is on.
+    /// Registers the minute cron only when the `autopilot.enabled` setting is on.
     pub fn register_autopilot_discovery(&self) -> io::Result<bool> {
-        register(&self.workflows, cron::flag_from_env())
+        let settings = settings::load().map_err(io::Error::other)?;
+        register(&self.workflows, settings.enabled)
     }
 }
 
-/// Effect: the native `autopilot.tick` call. Returns before any read or write with the flag off.
+/// Effect: the native `autopilot.tick` call. Returns before any read or write when autopilot is off.
 pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value, String> {
-    if !cron::flag_from_env() {
+    let settings = settings::load()?;
+    if !settings.enabled {
         return Ok(Value::Null);
     }
-    let accounts = tick_loop::parse_accounts(std::env::var(ACCOUNTS_ENV).ok().as_deref())?;
+    let accounts = settings.accounts;
     if accounts.is_empty() {
-        return Ok(json!({"chats": 0}));
+        return Ok(json!({"chats": 0, "warnings": settings.warnings}));
     }
     let path = std::env::var(BEZBROWSER_ENV).map_err(|_| format!("{BEZBROWSER_ENV} is not set"))?;
     let binding = crate::application::browser_mcp::load(Path::new(&path))?;
@@ -76,7 +77,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
             .await
             .map_err(|error| error.to_string())?
     else {
-        return Ok(json!({"chats": 0, "sweep": false}));
+        return Ok(json!({"chats": 0, "sweep": false, "warnings": settings.warnings}));
     };
     let definition = selected(&app.workflows)?;
     let runs = production_ask::run_views(app)?;
@@ -91,7 +92,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
             .await?;
         settled += 1;
     }
-    Ok(json!({"chats": settled, "sweep": true}))
+    Ok(json!({"chats": settled, "sweep": true, "warnings": settings.warnings}))
 }
 
 fn selected(repository: &WorkflowRepository) -> Result<WorkflowDefinition, String> {
