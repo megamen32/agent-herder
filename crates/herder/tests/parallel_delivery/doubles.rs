@@ -1,5 +1,6 @@
 use super::*;
 
+/// One fresh root per call, so ten sessions get ten durable bindings.
 pub(super) struct Issuer(pub(super) AtomicUsize);
 impl SessionRefIssuer for Issuer {
     fn issue(&self) -> Result<SessionRef, RegistryUnavailable> {
