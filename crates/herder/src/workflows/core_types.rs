@@ -1,20 +1,6 @@
 use super::*;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingCall {
-    pub key: String,
-    pub kind: String,
-    pub args: Value,
-    #[serde(default)]
-    pub issued_rev: u64,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum StepResult {
-    Completed(Value),
-    Failed(String),
-    Suspended(Vec<PendingCall>),
-}
+pub use workflows_core::model::{PendingCall, StepResult};
 
 pub type Journal = BTreeMap<String, JournalValue>;
 

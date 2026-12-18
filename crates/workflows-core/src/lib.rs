@@ -9,3 +9,7 @@
 //! with no behaviour change for `herder::workflows`.
 
 pub mod provider_error;
+pub mod digest;
+pub mod model;
+pub mod retry;
+pub mod timers;
