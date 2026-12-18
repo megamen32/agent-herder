@@ -19,6 +19,18 @@ pub(super) fn adopted(
     }
 }
 
+/// A continuation the watchdog settled as `rejected` may still have landed (the adapter reports no
+/// receipt, so "unconfirmed" was all the reconcile could say). `latest_input` skips it and falls
+/// back to an older input, and the page, which already shows the continuation, reads as
+/// `input_mismatch` for the rest of the session. When such a continuation is newer than the
+/// watched input and the page shows another message, the chat has moved on: bind to the page.
+pub(super) fn past_rejected(own: &str, newer_rejected: bool, page: Option<&str>) -> String {
+    match page {
+        Some(page) if newer_rejected && page != own => page.to_owned(),
+        _ => own.to_owned(),
+    }
+}
+
 /// The message id the page must show for a read of the latest input to count.
 pub(super) fn expected(
     writer: &Writer,
@@ -38,7 +50,20 @@ pub(super) fn expected(
         _ => None,
     };
     let own = id_of(&input.0, &input.1);
-    if own.is_some() || !input.1.starts_with(super::auto_continue::KEY) {
+    if let Some(own) = &own {
+        let newer = writer
+            .connection()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM intents r WHERE r.target=?1 AND r.state='rejected'
+                   AND r.request_key LIKE 'auto-continue:%'
+                   AND r.rowid > (SELECT rowid FROM intents WHERE intent_id=?2))",
+                rusqlite::params![session, input.0],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
+        return Some(past_rejected(own, newer, observation.and_then(|v| v["input"].as_str())));
+    }
+    if !input.1.starts_with(super::auto_continue::KEY) {
         return own;
     }
     let previous = writer
@@ -70,5 +95,21 @@ fn a_page_that_moved_past_the_watched_message_is_adopted_for_an_unproven_continu
             expected,
             "{own:?} {continuation} {previous:?} {page:?}"
         );
+    }
+}
+
+#[test]
+fn a_settled_continuation_that_landed_does_not_blind_the_watchdog() {
+    for (own, newer_rejected, page, expected) in [
+        // Nothing newer was rejected: the receipt decides, as before.
+        ("m1", false, Some("m2"), "m1"),
+        // A rejected continuation is newer and the page moved on: bind to the page.
+        ("m1", true, Some("m2"), "m2"),
+        // The page still shows the watched message: the continuation has not shown up.
+        ("m1", true, Some("m1"), "m1"),
+        // No page message: keep the receipt.
+        ("m1", true, None, "m1"),
+    ] {
+        assert_eq!(past_rejected(own, newer_rejected, page), expected, "{own} {newer_rejected} {page:?}");
     }
 }
