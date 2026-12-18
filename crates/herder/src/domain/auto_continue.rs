@@ -262,7 +262,7 @@ pub enum Pending {
     Displaced,
     /// It never left: no intent, or one still queued and never dispatched.
     NotSent,
-    /// The adapter rejected it, or it may have arrived without a receipt.
+    /// The adapter refused the send of its own accord, or an unconfirmed send may have landed.
     Ask,
     /// Its handoff is still in progress.
     HandingOff,
@@ -292,7 +292,9 @@ pub fn pending(ours: bool, displaced: bool, delivery: Option<&str>, receipt: boo
     } else if matches!(delivery, None | Some("prepared")) {
         NotSent
     } else if delivery == Some("rejected") {
-        Ask
+        // The key is spent and nothing went out (or the watchdog let an unconfirmed send go):
+        // go on, and the next check sends a new continuation under a new key.
+        Unproven
     } else if delivery == Some("dispatching") {
         HandingOff
     } else if ours {
@@ -540,7 +542,8 @@ mod tests {
             (false, true, None, false, 0, Pending::Displaced),
             (false, true, Some("prepared"), false, 0, Pending::Displaced),
             (false, true, Some("rejected"), false, 0, Pending::Displaced),
-            (false, false, Some("rejected"), false, 0, Pending::Ask),
+            (false, false, Some("rejected"), false, 0, Pending::Unproven),
+            (true, false, Some("rejected"), false, 0, Pending::Unproven),
             (false, false, Some("prepared"), false, 0, Pending::NotSent),
             (false, false, Some("unknown"), false, 0, Pending::Wait),
             (false, false, Some("confirmed"), false, 0, Pending::Wait),
