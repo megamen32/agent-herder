@@ -48,7 +48,9 @@ fn claude_sdk_lifecycle_never_substitutes_cli_for_sdk() {
         let raw = json!([{"harness":"claude","command":"/bin/herder_claude_ahap","env":env}]);
         let registry = Registry::parse(Some(&raw.to_string())).unwrap();
         let resolve = |backend| registry.resolve("claude", "local", backend, Path::new("/"));
-        assert!(matches!(resolve(None), Ok(Route::Existing)));
+        // Rust by default; without a usable Rust candidate fail open to the existing route.
+        assert_eq!(matches!(resolve(None), Ok(Route::Rust(_))), cli, "{flag:?}");
+        assert!(matches!(resolve(None), Ok(Route::Rust(_) | Route::Existing)));
         assert!(matches!(resolve(Some(Backend::Ts)), Ok(Route::Ts)));
         assert_eq!(
             matches!(resolve(Some(Backend::Rust)), Ok(Route::Rust(_))),
@@ -86,10 +88,10 @@ fn factory_and_live_map_share_one_per_instance_choice() {
     let registry = Registry::parse(Some(CONFIG)).unwrap();
     let cwd = Path::new("/work");
     for harness in ["opencode", "codex"] {
-        assert!(matches!(
-            registry.resolve(harness, "old", None, cwd),
-            Ok(Route::Existing)
-        ));
+        let route = registry.resolve(harness, "old", None, cwd);
+        // opencode has an entry and defaults to Rust; codex has none and fails open.
+        assert_eq!(matches!(route, Ok(Route::Rust(_))), harness == "opencode");
+        assert!(matches!(route, Ok(Route::Rust(_) | Route::Existing)));
         assert!(matches!(
             registry.resolve(harness, "other", Some(Backend::Ts), cwd),
             Ok(Route::Ts)
@@ -239,4 +241,24 @@ fn empty_configuration_preserves_the_existing_route() {
             Ok(Route::Existing)
         ));
     }
+}
+
+#[test]
+fn default_backend_is_rust_except_zcode_browser_hermes_qoder() {
+    for h in ["codex", "claude", "opencode", "minimax-code", "fast-agent", "acp"] {
+        assert_eq!(Backend::default_for(h), Backend::Rust, "{h}");
+    }
+    for h in ["zcode", "chatgpt", "zai", "hermes", "qoder"] {
+        assert_eq!(Backend::default_for(h), Backend::Ts, "{h}");
+    }
+}
+
+#[test]
+fn zcode_without_choice_keeps_the_existing_route_even_with_an_entry() {
+    let raw = json!([{"harness":"zcode","command":"/bin/x"}]).to_string();
+    let registry = Registry::parse(Some(&raw)).unwrap();
+    assert!(matches!(
+        registry.resolve("zcode", "a", None, Path::new("/work")),
+        Ok(Route::Existing)
+    ));
 }

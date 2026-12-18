@@ -24,15 +24,15 @@ struct Profile {
     rust: Value,
 }
 
-fn desired(flag: Option<Backend>) -> Backend {
-    flag.unwrap_or(Backend::Ts)
+fn desired(flag: Option<Backend>, harness: &str) -> Backend {
+    flag.unwrap_or_else(|| Backend::default_for(harness))
 }
 fn exact(row: &Value, id: &str, host: &str, harness: &str) -> bool {
     !id.trim().is_empty() && row["id"] == id && row["hostId"] == host && row["harness"] == harness
 }
 
 fn run(p: Profile) -> io::Result<()> {
-    let backend = desired(p.adapter_backend);
+    let backend = desired(p.adapter_backend, &p.harness);
     let entry = match backend {
         Backend::Ts => p.ts,
         Backend::Rust => p.rust,
@@ -114,7 +114,7 @@ mod tests {
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../dist/ahap-codex-runner.js")
             .canonicalize()?;
-        for backend in [None, Some(Backend::Rust), Some(Backend::Ts)] {
+        for backend in [Some(Backend::Ts), None, Some(Backend::Ts)] {
             run(Profile {
                 host: host.clone(),
                 instance: "isolated".into(),
@@ -151,7 +151,7 @@ mod tests {
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../dist/ahap-claude-runner.js")
             .canonicalize()?;
-        for backend in [None, Some(Backend::Rust), Some(Backend::Ts)] {
+        for backend in [Some(Backend::Ts), None, Some(Backend::Ts)] {
             run(Profile {
                 host: host.clone(),
                 instance: "isolated".into(),
@@ -212,7 +212,7 @@ mod tests {
             .canonicalize()?;
         let host = std::env::var("TEST_HOST").unwrap();
         let store = Store::new(state.path(), &host, "isolated")?;
-        for (generation, backend) in [(1, None), (2, Some(Backend::Rust)), (3, Some(Backend::Ts))] {
+        for (generation, backend) in [(1, Some(Backend::Ts)), (2, None), (3, Some(Backend::Ts))] {
             run(Profile {
                 host: host.clone(),
                 instance: "isolated".into(),
@@ -226,15 +226,21 @@ mod tests {
             let j = store.load()?;
             assert_eq!(
                 (j.generation, j.owner, j.phase, j.aliases.len()),
-                (generation, desired(backend), Phase::Stopped, 1)
+                (generation, desired(backend, "opencode"), Phase::Stopped, 1)
             );
         }
         Ok(())
     }
     #[test]
     fn legacy_defaults_and_exact_identity() {
-        assert_eq!(desired(None), Backend::Ts);
-        assert_eq!(desired(Some(Backend::Rust)), Backend::Rust);
+        for harness in ["codex", "claude", "opencode", "minimax-code", "fast-agent", "acp"] {
+            assert_eq!(desired(None, harness), Backend::Rust, "{harness}");
+        }
+        for harness in ["zcode", "chatgpt", "zai", "hermes", "qoder"] {
+            assert_eq!(desired(None, harness), Backend::Ts, "{harness}");
+        }
+        assert_eq!(desired(Some(Backend::Ts), "codex"), Backend::Ts);
+        assert_eq!(desired(Some(Backend::Rust), "zcode"), Backend::Rust);
         let row = json!({"id":"a","hostId":"h","harness":"x"});
         for (id, host, kind, ok) in [
             ("a", "h", "x", true),
