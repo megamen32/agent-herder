@@ -42,6 +42,8 @@ pub mod scoped_profile;
 mod owner_watch;
 #[path = "registry_cleanup.rs"]
 mod registry_cleanup;
+#[path = "archive_fallback.rs"]
+mod archive_fallback;
 #[path = "chat_registry.rs"]
 mod chat_registry;
 
