@@ -1,0 +1,109 @@
+#[tokio::test]
+async fn lease_renews_before_a_near_expiry_command() {
+    let fake = Arc::new(FakeMcp::default());
+    let mut page = PageConnection::claim_bezbrowser(
+        fake.clone(),
+        "browser".into(),
+        identity(),
+        None,
+        "https://chatgpt.com", None, None,
+    )
+    .await
+    .unwrap();
+    if let PageConnection::Bezbrowser { lease, .. } = &mut page {
+        lease.expires_at = Instant::now();
+    }
+    page.href().await.unwrap();
+    assert_eq!(
+        fake.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(tool, _)| tool == "browser_tab_claim")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn transport_drop_is_unknown_and_attached_tabs_are_never_closed() {
+    let fake = Arc::new(FakeMcp {
+        drop_cdp: AtomicBool::new(false),
+        ..Default::default()
+    });
+    let mut page = PageConnection::claim_bezbrowser(
+        fake.clone(),
+        "browser".into(),
+        identity(),
+        Some("bezbrowser-tab-41"),
+        "https://chatgpt.com", None, None,
+    )
+    .await
+    .unwrap();
+    assert!(!page.owns_target());
+    fake.drop_cdp.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        page.site("send", Value::Null, || "drop".into()).await,
+        Err(CdpError::OutcomeUnknown { .. })
+    ));
+    page.close_created_target().await;
+    assert!(
+        !fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(tool, args)| tool == "browser_tabs" && args["action"] == "close")
+    );
+}
+
+#[tokio::test]
+async fn lost_renewal_never_releases_or_closes_without_current_ownership() {
+    let fake = Arc::new(FakeMcp {
+        fail_claim: true,
+        ..Default::default()
+    });
+    let mut page = PageConnection::claim_bezbrowser(
+        fake.clone(),
+        "browser".into(),
+        identity(),
+        None,
+        "https://chatgpt.com", None, None,
+    )
+    .await
+    .unwrap();
+    if let PageConnection::Bezbrowser { lease, .. } = &mut page {
+        lease.expires_at = Instant::now();
+    }
+    page.close().await;
+    assert!(
+        !fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(tool, args)| { tool == "browser_tab_release" || args["action"] == "close" })
+    );
+
+    let mut page = PageConnection::claim_bezbrowser(
+        fake.clone(),
+        "browser".into(),
+        identity(),
+        None,
+        "https://chatgpt.com", None, None,
+    )
+    .await
+    .unwrap();
+    if let PageConnection::Bezbrowser { lease, .. } = &mut page {
+        lease.expires_at = Instant::now();
+    }
+    page.close_created_target().await;
+    assert!(
+        !fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(tool, args)| { tool == "browser_tabs" && args["action"] == "close" })
+    );
+}

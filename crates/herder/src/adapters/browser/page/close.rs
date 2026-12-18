@@ -1,0 +1,92 @@
+use super::*;
+
+impl PageConnection {
+    pub(crate) async fn close(self) {
+        match self {
+            Self::Direct(connection) => connection.close().await,
+            Self::Bezbrowser {
+                mcp,
+                browser_id,
+                session_id,
+                tab,
+                mut lease,
+                ..
+            } => {
+                if renew_lease(&mcp, &browser_id, &session_id, tab, &mut lease)
+                    .await
+                    .is_ok()
+                {
+                    let _ = call_mcp_blocking(
+                        mcp,
+                        "browser_tab_release",
+                        json!({
+                            "browserId": browser_id, "tabId": tab, "leaseId": lease.id,
+                        }),
+                    )
+                    .await;
+                }
+            }
+            Self::Extension { .. } => {}
+        }
+    }
+
+    pub(crate) async fn close_created_target(self) {
+        match self {
+            Self::Direct(connection) => connection.close_created_target().await,
+            Self::Extension {
+                link,
+                tab: Some(tab),
+                created: true,
+                ..
+            } => {
+                let _ = link.call("close", json!({"tab":tab})).await;
+            }
+            Self::Extension { .. } => {}
+            Self::Bezbrowser {
+                mcp,
+                browser_id,
+                session_id,
+                tab,
+                mut lease,
+                created: true,
+                ..
+            } => {
+                if renew_lease(&mcp, &browser_id, &session_id, tab, &mut lease)
+                    .await
+                    .is_ok()
+                {
+                    let _ = call_mcp_blocking(mcp, "browser_tabs", json!({
+                        "action": "close", "browserId": browser_id, "tabId": tab, "leaseId": lease.id,
+                    })).await;
+                }
+            }
+            Self::Bezbrowser { .. } => {}
+        }
+    }
+
+    pub(in crate::adapters::browser) async fn close_idle(
+        &mut self,
+        expected: u64,
+    ) -> Result<(), CdpError> {
+        let Self::Bezbrowser {
+            mcp,
+            browser_id,
+            tab,
+            lease,
+            ..
+        } = self
+        else {
+            return Err(CdpError::Protocol);
+        };
+        if *tab != expected {
+            return Err(CdpError::Protocol);
+        }
+        call_mcp_blocking(
+            mcp.clone(),
+            "browser_tabs",
+            json!({"action":"close", "browserId":browser_id,"tabId":tab,"leaseId":lease.id}),
+        )
+        .await
+        .map(|_| ())
+    }
+}
