@@ -49,12 +49,40 @@ pub fn owner_enabled(flag: Option<&str>, state_dir_configured: bool) -> bool {
     }
 }
 
+/// A claim failure is tolerated only when the owner came from the default.
+pub fn fail_open_claim(explicit: bool) -> bool {
+    !explicit
+}
+
 impl Ownership {
     pub fn enabled(&self) -> bool {
         self.launcher.is_some()
     }
 
+    /// Rust owns production by default, but a default must never take the
+    /// service down: when the owner was not requested explicitly and the claim
+    /// fails (private directory, registry, lock), warn and keep running on the
+    /// existing owner. An explicit `AGENT_HERDER_PRODUCTION_OWNER=rust` still fails loudly.
     pub fn claim(&mut self, profiles: &mut [OpenedOwner]) -> Result<()> {
+        let explicit = env::var_os("AGENT_HERDER_PRODUCTION_OWNER").is_some();
+        let scripts: Vec<_> = profiles.iter().map(|o| o.owner.ahap_script.clone()).collect();
+        let outcome = self.claim_owner(profiles);
+        if let Err(e) = &outcome
+            && fail_open_claim(explicit)
+        {
+            eprintln!("herder-http: Rust owner not claimed, keeping the existing owner: {e}");
+            for (o, script) in profiles.iter_mut().zip(scripts) {
+                o.owner.ahap_script = script;
+            }
+            self.launcher = None;
+            self.bindings.clear();
+            self.activation = None;
+            return Ok(());
+        }
+        outcome
+    }
+
+    fn claim_owner(&mut self, profiles: &mut [OpenedOwner]) -> Result<()> {
         let enabled = owner_enabled(
             env::var("AGENT_HERDER_PRODUCTION_OWNER").ok().as_deref(),
             env::var_os("AGENT_HERDER_AUTOPILOT_STATE_DIR").is_some(),
@@ -341,5 +369,7 @@ mod owner_default_tests {
         assert!(owner_enabled(Some("rust"), false));
         assert!(!owner_enabled(Some("ts"), true));
         assert!(!owner_enabled(Some(""), true));
+        assert!(super::fail_open_claim(false));
+        assert!(!super::fail_open_claim(true));
     }
 }
