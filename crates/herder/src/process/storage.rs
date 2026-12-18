@@ -13,8 +13,10 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
 };
+
+mod worker_launch;
 
 #[derive(Debug, Clone)]
 pub struct ExecutionStore {
@@ -785,6 +787,24 @@ impl ExecutionStore {
         worker_binary: &Path,
         backend: WorkerBackend,
     ) -> io::Result<ExecutionSnapshot> {
+        self.launch_worker(execution_ref, Some(worker_binary), backend)
+    }
+
+    /// The implicit owner worker is always this Linux process image, never a
+    /// configured pathname or a worker launched by a service manager.
+    pub(crate) fn launch_prepared_with_service_image(
+        &self,
+        execution_ref: &str,
+    ) -> io::Result<ExecutionSnapshot> {
+        self.launch_worker(execution_ref, None, WorkerBackend::Direct)
+    }
+
+    fn launch_worker(
+        &self,
+        execution_ref: &str,
+        worker_binary: Option<&Path>,
+        backend: WorkerBackend,
+    ) -> io::Result<ExecutionSnapshot> {
         let dir = self.execution_directory(execution_ref)?;
         // Shares its admission boundary with try_cancel_unlaunched. A worker
         // additionally owns worker.lock before reading or changing Prepared.
@@ -800,15 +820,7 @@ impl ExecutionStore {
         if remote && lock_is_held(&dir.join("worker.lock"))? {
             return self.status(execution_ref);
         }
-        if !worker_binary.is_absolute() {
-            return Err(invalid(
-                "worker executable must be an absolute configured path",
-            ));
-        }
-        let worker_binary = worker_binary.canonicalize()?;
-        if !worker_binary.is_file() {
-            return Err(invalid("worker executable is not a file"));
-        }
+        let worker_binary = worker_launch::executable(worker_binary, backend, remote)?;
         #[cfg(target_os = "linux")]
         if backend == WorkerBackend::LaunchdUser {
             return Err(io::Error::new(
@@ -853,52 +865,9 @@ impl ExecutionStore {
         // The central remote controller is an observer, not the protected
         // process tree. Restarting it must not restart a one-shot command unit.
         let use_systemd = !remote && backend != WorkerBackend::Direct && systemd_available;
-        let environment_names = WORKER_ENVIRONMENT_NAMES;
-        let mut command = if use_systemd {
-            let mut c = Command::new("/usr/bin/systemd-run");
-            c.args(["--user", "--quiet", "--collect", "--no-block"])
-                .arg(format!("--unit=herder-process-{execution_ref}.service"))
-                .args([
-                    "--property=Type=exec",
-                    "--property=KillMode=control-group",
-                    "--property=Restart=no",
-                ])
-                .arg(format!(
-                    "--property=StandardOutput=append:{}",
-                    dir.join("supervisor.log").display()
-                ))
-                .arg(format!(
-                    "--property=StandardError=append:{}",
-                    dir.join("supervisor.log").display()
-                ));
-            if let Some(remaining) = super::remote_deadline::runtime_limit(self, &record)? {
-                c.arg(format!("--property=RuntimeMaxSec={remaining}ms"))
-                    .arg("--property=SendSIGKILL=yes")
-                    .arg("--property=TimeoutStopSec=1s");
-            }
-            for name in environment_names {
-                if let Some(value) = std::env::var_os(name) {
-                    let mut assignment = std::ffi::OsString::from(format!("--setenv={name}="));
-                    assignment.push(value);
-                    c.arg(assignment);
-                }
-            }
-            c.arg("--").arg(&worker_binary);
-            c.env("XDG_RUNTIME_DIR", &user_runtime).env(
-                "DBUS_SESSION_BUS_ADDRESS",
-                format!("unix:path={}/bus", user_runtime.display()),
-            );
-            c
-        } else {
-            let mut c = Command::new(&worker_binary);
-            c.env_clear();
-            for name in environment_names {
-                if let Some(value) = std::env::var_os(name) {
-                    c.env(name, value);
-                }
-            }
-            c
-        };
+        let mut command = worker_launch::command(
+            self, &record, &dir, &worker_binary, &user_runtime, use_systemd,
+        )?;
         command
             .arg("--store")
             .arg(&self.root)

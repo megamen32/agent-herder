@@ -31,7 +31,7 @@
 | Интеграция с Hermes | Resume: `hermes_gateway.py` (600+ строк) + `scripts/install-hermes-plugin.py`; Herder: `src/adapters/hermes/adapter.ts`, `integrations/hermes/agent-herder-autopilot` | **Agent Herder, внутренний клиентский пакет** |
 | Борд координации, lifecycle, активность путей | Herder: `src/coordination-notes.ts`, `src/session-supervisor.ts`, `POST /api/coordination/*` | **Agent Herder** |
 | Политика и судья автопилота, выбор варианта, вопросы человеку | Herder: `src/autopilot/*`, `src/autopilot/choice-registry.ts`, `src/human-request/*` | **Agent Herder** |
-| Fleet/mesh, веб-интерфейс, MCP-поверхности | Herder: `src/mesh/*`, `src/web/*`, `src/mcp/*` | **Agent Herder** |
+| Fleet/mesh, HTTP API, MCP-поверхности | Herder: `src/mesh/*`, `src/web/*` (HTTP API без UI), `src/mcp/*`. Единственная сборка интерфейса — `src/web-ui/` (React/Vite → `dist/web-static`) | **Agent Herder** |
 
 ## 2. Статус переноса
 

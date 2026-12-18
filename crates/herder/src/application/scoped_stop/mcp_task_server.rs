@@ -1,5 +1,5 @@
 //! SEP-2663 bridge around the ordinary NativeServer; no independent task store.
-mod node_list_slots;
+pub mod node_list_slots;
 use crate::{
     application::scoped_stop::ScopedAuthority,
     auth::identity::{ConnectionIdentity, Grant},

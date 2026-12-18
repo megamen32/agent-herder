@@ -67,6 +67,38 @@ describe('dedicated-session correlation (operation-created session cardinality)'
   });
 });
 
+describe('operation-created single-prompt turn split into tool-call records (opencode 2.5.1, no assistant parentID)', () => {
+  const user={id:'u1',role:'user',text:'request'};
+  const step=(index:number)=>({id:`t${index}`,role:'assistant',created:index+1,completed:index+2,partial:false,phase:'tool-calls',text:''});
+  const loop=Array.from({length:6},(_,index)=>step(index));
+  const terminal={id:'a7',role:'assistant',created:7,completed:8,partial:false,phase:'stop',text:'final answer'};
+  const snap=(messages:unknown[],status='idle',complete=true)=>({sessionRef:'s1',nativeSessionId:'n1',revision:'rev',status,messages,complete});
+  it('classifies the last assistant record as the terminal answer of the only prompt',()=>{
+    expect(classifyNoticePlaceExecution(snap([user,...loop,terminal]),'u1',true)).toMatchObject({execution_state:'succeeded',result:{text:'final answer'},execution_evidence:{user_message_id:'u1',assistant_message_id:'a7',revision:'rev',source:'rust-session-messages'}});
+  });
+  it('keeps a single-record turn succeeded through the same cardinality',()=>{
+    expect(classifyNoticePlaceExecution(snap([user,{...terminal,id:'a1',text:'done'}]),'u1',true)).toMatchObject({execution_state:'succeeded',result:{text:'done'},execution_evidence:{user_message_id:'u1',assistant_message_id:'a1',source:'rust-session-messages'}});
+  });
+  it('reports a terminal failure that ends the only prompt turn',()=>{
+    const failed=classifyNoticePlaceExecution(snap([user,...loop,{...terminal,phase:undefined,terminal_failure:{cause:'provider',httpStatus:503}}]),'u1',true);
+    expect(failed).toMatchObject({execution_state:'failed',error:{cause:'provider',httpStatus:503}});
+  });
+  it.each([
+    ['a second user input',[user,{id:'u2',role:'user',text:'later'},...loop,terminal]],
+    ['a receipt missing from rows',[{id:'u9',role:'user',text:'other'},...loop,terminal]],
+    ['the durable created flag absent',[user,...loop,terminal]],
+    ['the last record still being a tool-call step',[user,...loop]],
+    ['a second outcome-carrying assistant',[user,...loop,terminal,{id:'a8',role:'assistant',created:9,completed:10,partial:false,phase:'stop',text:'other'}]],
+    ['a terminal assistant that is not the last one',[user,{...terminal,id:'a1',created:1,completed:2,text:'early'},...loop]],
+    ['a non-message idle record carrying an outcome in rows',[user,...loop,terminal,{id:'x',role:'idle',outcome:'succeeded'}]],
+  ])('stays unknown on %s',(label,history)=>{
+    expect(classifyNoticePlaceExecution(snap(history as unknown[]),'u1',label!=='the durable created flag absent')).toMatchObject({execution_state:'unknown'});
+  });
+  it('does not infer the outcome from an idle session when the terminal record is absent from rows',()=>{
+    expect(classifyNoticePlaceExecution(snap([user,...loop],'idle'),'u1',true)).toMatchObject({execution_state:'unknown'});
+  });
+});
+
 const row = {
   session_ref: 'opaque-rust-ref', address: { native_session_id: 'native-session' },
   native: { id: 'native-session', harness: 'opencode', cwd: '/srv/noticeplace', status: 'idle', lastActivity: '2026-11-08T10:00:00Z', model: 'minimax-coding-plan/MiniMax-M3.1-Flash' },

@@ -61,6 +61,8 @@ test('passive snapshots and sidebar work offline, reject stale or unrelated data
     window:{__reactRouterDataRouter:{state:{loaderData:{root:{sidebarHistory}}}}},
     fetch:()=>{calls++;throw Error('offline')}});
   const load = async file => vm.runInContext(`(${await readFile(new URL(file,import.meta.url),'utf8')})`, context);
+  // The fixture identity was seen before any row was cached, so no row is pre-switch.
+  context[Symbol.for('agent-herder.chatgpt.identity-epoch')] = {key:'fixture\nuser', since:0};
   const native = await load('native.js'), read = await load('read.js');
   const run = (op,id='abc')=>native(read,{op,id,limit:10,gateDenied:true,cachePolicy:{maxAge:30000,reuse:15000,sidebar:true},scope:createHash('sha256').update('fixture').digest('hex')});
   assert.equal((await run('read')).value?.messages[0]?.id,'m');
@@ -106,4 +108,43 @@ test('passive snapshots and sidebar work offline, reject stale or unrelated data
   dataset.themeAccountId = 'other';
   assert.ok((await run('list')).error);
   assert.equal(calls,0);
+});
+
+test('query-cache data from before an account switch is never reused', async () => {
+  const epochSlot = Symbol.for('agent-herder.chatgpt.identity-epoch');
+  const hashOf = value => createHash('sha256').update(value).digest('hex');
+  const dataset = {themeAccountId:'A', themeUserId:'u'};
+  const message = text => ({conversation_id:'abc', current_node:'m',
+    mapping:{m:{message:{id:'m',author:{role:'user'},content:{content_type:'text',parts:[text]}}}}});
+  const fetched = [];
+  const state = {status:'success', dataUpdatedAt:Date.now() - 1000, data:message('from-A')};
+  const client = {getQueryCache:()=>({getAll:()=>[{queryKey:['chatgpt-conversation','abc'],state,isActive:()=>false}]})};
+  const context = vm.createContext({crypto:webcrypto,TextEncoder,TextDecoder,URL,performance,setTimeout,clearTimeout,
+    location:{origin:'https://chatgpt.com',pathname:'/c/abc',href:'https://chatgpt.com/c/abc',search:'',hash:''},
+    document:{documentElement:{dataset},querySelector:()=>({__reactFiberTest:{memoizedProps:{client}}}),querySelectorAll:()=>[]},
+    fetch:async url => {
+      fetched.push(String(url));
+      if (String(url).includes('/api/auth/session')) {
+        return Response.json({account:{id:'B'},user:{id:'u'},accessToken:'t'});
+      }
+      return Response.json(message('from-B'));
+    }});
+  vm.runInContext('globalThis.window=globalThis',context);
+  // A (account, user) first seen a minute ago; the cached query row was fetched a second ago.
+  context[epochSlot] = {key:'A\nu', since:Date.now() - 60000};
+  const load = async file => vm.runInContext(`(${await readFile(new URL(file,import.meta.url),'utf8')})`, context);
+  const native = await load('native.js'), read = await load('read.js');
+  const run = account => native(read,{op:'read',id:'abc',gateDenied:false,
+    cachePolicy:{maxAge:30000,reuse:15000,mounted:false},scope:hashOf(account)});
+  const cases = [
+    {account:'A', text:'from-A', fetches:0},
+    {account:'B', text:'from-B', fetches:2},
+  ];
+  for (const {account, text, fetches} of cases) {
+    dataset.themeAccountId = account;
+    fetched.length = 0;
+    const result = await run(account);
+    assert.equal(result.value?.messages[0]?.text, text, `account ${account}`);
+    assert.equal(fetched.length, fetches, `fetches for account ${account}`);
+  }
 });

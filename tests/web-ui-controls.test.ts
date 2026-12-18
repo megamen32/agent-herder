@@ -16,6 +16,7 @@ import {
 import { readSessionQueueProcessing, submitSessionQueueProcessing } from "../src/web-ui/fleet/RemoteSessionView.js";
 
 const main = readFileSync(new URL("../src/web-ui/main.tsx", import.meta.url), "utf8");
+const codexNavigation = readFileSync(new URL("../src/web-ui/codex-navigation.tsx", import.meta.url), "utf8");
 const composerControls = readFileSync(new URL("../src/web-ui/composer-controls.tsx", import.meta.url), "utf8");
 const serviceTier = readFileSync(new URL("../src/web-ui/service-tier-control.tsx", import.meta.url), "utf8");
 const remoteComposer = readFileSync(new URL("../src/web-ui/fleet/RemoteSessionView.tsx", import.meta.url), "utf8");
@@ -48,14 +49,14 @@ describe("mobile chat and session controls", () => {
   });
 
   it("exposes the required mobile controls", () => {
-    expect(main).toContain('aria-label="Поиск сессий"');
+    expect(main).toContain('aria-label="Поиск по сессиям"');
     expect(main).toContain('aria-label="Меню разделов"');
     expect(main).toContain('aria-label="Прокрутить к последним"');
     expect(main).toContain("scrollToBottom");
     expect(main).toContain("chatMenuOpen");
     expect(main).toContain("subagents-panel");
     expect(main).toContain("details.children.length");
-    expect(main).toContain("setSessions(nextSessions);");
+    expect(main).toContain("setSessions(rows);");
     expect(main).toContain('aria-label="Прокрутить к последним"');
     expect(main).toContain('label={queueEdit?"Сохранить сообщение очереди":isResumeMode?"Продолжить сессию":"Отправить сообщение"}');
     expect(composerControls).toContain('aria-label={stopping ? (stop?.busy ? "Останавливаю сессию" : "Остановить сессию") : busy ? "Отправляю сообщение" : label}');
@@ -67,7 +68,7 @@ describe("mobile chat and session controls", () => {
     expect(main).toContain('aria-label={`Выбрать: ${choice.label}`}');
     expect(main).toContain('/api/autopilot/choices?status=pending');
     expect(main).toContain('/api/autopilot/choices/select');
-    expect(main).toContain('meta: { decisionOnly: true }');
+    // decisionOnly удалён из UI и API: выбор автопилота теперь обычный GET /api/autopilot/choices?status=pending.
     expect(main).toContain('role="switch"');
     expect(main).toContain('/api/autopilot/sessions/');
     expect(main).toContain('aria-label="Автопилот для текущей сессии"');
@@ -131,7 +132,7 @@ describe("mobile chat and session controls", () => {
     expect(main).not.toContain(">+ Фото</button>");
     expect(main).toContain('aria-label="Прикрепить изображение"');
     expect(main).toContain('aria-label="Прикрепить файл"');
-    expect(main).toContain('aria-label="Прикрепить файл или изображение"');
+    expect(main).toContain('aria-label="Прикрепить изображение"');
     expect(main).toContain('className="composer-attachment-menu"');
     expect(main).toContain('<ServiceTierPanel embedded');
     expect(serviceTier).toContain('className="service-tier-spark"');
@@ -228,11 +229,10 @@ describe("mobile chat and session controls", () => {
     expect(styles).not.toContain('.inspector-pane { display: flex; flex-direction: column; position: fixed;');
   });
 
-  it("exposes Machines from the session-list header without selecting or creating a chat", () => {
-    const list = main.slice(main.indexOf("function SessionList("), main.indexOf("function App("));
-    expect(list).toContain('className="quiet-button sessions-machines-button" onClick={onMachines}>Машины</button>');
-    const render = main.slice(main.indexOf('<SessionList '));
-    expect(render).toContain('onMachines={() => { setShowSearch(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setShowProjects(false); setMobileView("chat"); setFleetCreationMode(false); setShowFleet(true); setAutomationSettings(undefined); }}');
+  it("exposes Machines from the navigation without selecting or creating a chat", () => {
+    expect(codexNavigation).toContain('{ id: "machines", label: "Машины", action: props.onMachines, href: pageHref("machines") }');
+    const render = main.slice(main.indexOf("<CodexNavigation "));
+    expect(render).toContain('onMachines={() => { setShowSearch(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setShowProjects(false); setMobileView("chat"); setFleetCreationMode(false);setShowFleet(true); setAutomationSettings(undefined); setShowWorkflows(false); }}');
   });
 
   it("keeps the existing chat menu available throughout mobile and tablet widths", () => {

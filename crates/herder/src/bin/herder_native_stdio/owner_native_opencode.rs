@@ -1443,8 +1443,8 @@ pub async fn build(
             .with_caller_session(opened.owner.caller_session.clone()),
     );
     let config = ProcessRuntimeConfig::from_environment()?;
-    let native_exec = super::owner_launch::open_native_exec(
-        opened.owner.native_exec.clone(),
+    let native_exec = super::owner_exec::open(
+        (opened.owner.native_exec.clone(), opened.owner_host_exec.then_some(opened.owner.cwd.as_path())),
         config.as_ref(),
         &policy,
         &authority,

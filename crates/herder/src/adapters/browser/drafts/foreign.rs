@@ -100,12 +100,7 @@ impl DraftStore {
         Ok(Some(record))
     }
 
-    pub(in crate::adapters::browser) fn foreign_memory(
-        &self,
-        key: &str,
-        text: String,
-        prompt: &str,
-    ) -> ForeignDraft {
+    fn foreign_memory(&self, key: &str, text: String, prompt: &str) -> ForeignDraft {
         ForeignDraft {
             binding: self.target_binding.clone(),
             key: key.into(),
@@ -115,20 +110,28 @@ impl DraftStore {
         }
     }
 
-    pub(in crate::adapters::browser) fn remove_matching_foreign(
+    // DOM readback is not proof of durable provider persistence. Move the
+    // exact recovery file out of the active namespace, never delete it.
+    // The archive is private, not replayed, and can be retrieved manually.
+    pub(in crate::adapters::browser) fn archive_matching_foreign(
         &self,
         key: &str,
         copy: &ForeignDraft,
-    ) -> io::Result<()> {
-        match self.load_foreign(key)? {
-            None => Ok(()),
-            Some(saved)
-                if saved.sha256 == copy.sha256 && saved.prompt_sha256 == copy.prompt_sha256 =>
-            {
-                self.remove_foreign(key)
-            }
-            Some(_) => Ok(()), // a different recovery copy belongs to the earlier attempt
+    ) -> io::Result<(PathBuf, bool)> {
+        let saved = self.load_foreign(key)?.ok_or_else(invalid_record)?;
+        if saved.sha256 != copy.sha256 || saved.prompt_sha256 != copy.prompt_sha256 {
+            return Err(invalid_record());
         }
+        let (_, dir, guard) = self.directory(false)?;
+        let archive = dir.join(format!(
+            "foreign-restored-{}-{}.json",
+            digest(key),
+            new_uuid()?
+        ));
+        publish_noreplace(&self.foreign_path(key)?, &archive)?;
+        // Return the actual archive path even if directory sync fails;
+        // reporting the obsolete active path would hide the recovery file.
+        Ok((archive, guard.sync_all().is_ok()))
     }
 
     // Caller holds the home lease. create_new + fsync before any browser mutation,
@@ -162,12 +165,6 @@ impl DraftStore {
         }
         result?;
         Ok(record)
-    }
-
-    pub(in crate::adapters::browser) fn remove_foreign(&self, key: &str) -> io::Result<()> {
-        let (_, _, guard) = self.directory(false)?;
-        fs::remove_file(self.foreign_path(key)?)?;
-        guard.sync_all()
     }
 }
 
@@ -284,7 +281,16 @@ fn durable_foreign_copy_is_private_and_survives_a_new_store() {
         "context",
     );
     reopened.root = home.path().join("browser-drafts");
-    let _lease = reopened.home_lease().unwrap();
+    // A sibling test may fork a child that briefly inherits the released
+    // flock until it execs, so tolerate a short WouldBlock.
+    let _lease = (0..100)
+        .find_map(|_| {
+            reopened.home_lease().ok().or_else(|| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                None
+            })
+        })
+        .expect("home lease is released after drop");
     let copy = reopened.load_foreign(&key).unwrap().unwrap();
     assert_eq!(copy.text, saved.text);
     assert!(copy.matches_prompt("prompt"));
@@ -292,6 +298,21 @@ fn durable_foreign_copy_is_private_and_survives_a_new_store() {
         reopened.foreign_recovery(&key).unwrap(),
         ForeignRecovery::Restore
     );
-    reopened.remove_foreign(&key).unwrap();
+    let wrong = reopened.foreign_memory(&key, "different".into(), "prompt");
+    assert!(reopened.archive_matching_foreign(&key, &wrong).is_err());
+    assert!(reopened.load_foreign(&key).unwrap().is_some());
+    let (archive, synced) = reopened.archive_matching_foreign(&key, &copy).unwrap();
+    assert!(synced);
     assert!(reopened.load_foreign(&key).unwrap().is_none());
+    let meta = fs::metadata(&archive).unwrap();
+    assert_eq!(meta.mode() & 0o777, 0o600);
+    let restored: ForeignDraft = serde_json::from_slice(&fs::read(&archive).unwrap()).unwrap();
+    assert_eq!(restored.text, saved.text);
+    assert!(restored.matches_prompt("prompt"));
+    assert!(
+        reopened
+            .save_foreign(&key, "next".into(), "next prompt")
+            .is_ok()
+    );
+    assert!(archive.is_file());
 }

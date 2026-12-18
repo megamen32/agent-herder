@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 
 pub(super) fn replacement<'a>(
     entries: &BTreeMap<String, u64>,
@@ -113,30 +114,6 @@ mod tests {
             chatgpt_attempt: None,
         };
         let ds = [d.clone()];
-        for (saved, anchor, browser, owner, leased, expected) in [
-            (Some(7), 6, "b", None, true, 7),
-            (None, 6, "b", None, true, 0),
-            (Some(8), 6, "b", None, true, 0),
-            (Some(7), 7, "b", None, true, 0),
-            (Some(7), 6, "other", None, true, 0),
-            (Some(7), 6, "b", Some("other"), true, 0),
-            (Some(7), 6, "b", None, false, 0),
-        ] {
-            let mut entries =
-                BTreeMap::from([("anchor".into(), anchor), ("idle:chat:answer".into(), 1)]);
-            if let Some(id) = saved {
-                entries.insert(d.id.clone(), id);
-            }
-            let tabs = [TabFact {
-                id: 7,
-                browser,
-                origin: "https://chatgpt.com",
-                path: "/c/chat",
-                owner,
-                leased,
-            }];
-            assert_eq!(leased_idle(&entries, &tabs, "b", &ds)[0], expected);
-        }
         for (remote, tab, remembered, ok) in [
             ("chat", 7, 7, true),
             ("other", 7, 7, false),

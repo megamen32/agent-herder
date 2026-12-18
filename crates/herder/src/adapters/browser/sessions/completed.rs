@@ -1,6 +1,6 @@
-use super::super::{tab_choice::TabFact, tab_memory::TabMemory, tab_open};
+use super::super::{tab_memory::TabMemory, tab_open};
 use super::*;
-use std::collections::BTreeMap;
+pub(in crate::adapters::browser) mod evict;
 mod observation;
 mod policy;
 
@@ -25,6 +25,18 @@ pub(super) fn invalidate(config: &Config, remote: &str) -> Result<(), RpcError> 
     Ok(())
 }
 
+/// Herder already read the final answer of this conversation.
+pub(super) fn finished(config: &Config, remote: &str) -> bool {
+    tab_open::memory(config)
+        .and_then(|memory| memory.snapshot().map_err(stored_error))
+        .is_ok_and(|entries| {
+            entries.keys().any(|key| {
+                key.starts_with(&format!("idle:{remote}:"))
+                    && key.rsplit_once(':').is_some_and(|(_, answer)| valid_route(answer))
+            })
+        })
+}
+
 impl Sessions {
     // Do not request a second lease for a conversation held by this runner.
     pub(in crate::adapters::browser) fn watchdog_reader(&mut self, config: &Config, remote: &str) -> Result<Option<&mut crate::adapters::chatgpt::ChatGptReader>, RpcError> {
@@ -37,6 +49,25 @@ impl Sessions {
             return Ok(Some(reader));
         }
         Ok(None)
+    }
+
+    /// Cache `page` as the writer, unless its conversation is already finished:
+    /// a finished conversation keeps no page, so its lease cannot outlive the session.
+    pub(super) async fn cache_writer(&mut self, config: &Config, id: &str, page: Page) {
+        if finished(config, id) {
+            page.release().await;
+        } else {
+            self.release_writer().await;
+            self.writer = Some((id.to_owned(), page));
+        }
+    }
+
+    /// A finished conversation must not keep its tab leased through the cached
+    /// writer: later reads attach, read and release instead of renewing it.
+    pub(in crate::adapters::browser) async fn release_finished_writer(&mut self, config: &Config) {
+        if self.writer.as_ref().is_some_and(|(route, _)| finished(config, route)) {
+            self.release_writer().await;
+        }
     }
 
     // At capacity our own reader lease can hide the only eligible completed tab.
@@ -154,120 +185,6 @@ async fn mounted_page(config: &Config, remote: &str) -> Result<Option<Page>, Rpc
         })
 }
 
-#[derive(Debug, PartialEq)]
-struct Candidate<'a> {
-    tab: u64,
-    remote: &'a str,
-    answer: &'a str,
-    read_at: u64,
-}
-
-fn candidates<'a>(
-    entries: &'a BTreeMap<String, u64>,
-    tabs: &[TabFact<'_>],
-    browser: &str,
-) -> Vec<Candidate<'a>> {
-    let mut ready = Vec::new();
-    for (key, &read_at) in entries {
-        let Some((remote, answer)) = key.strip_prefix("idle:").and_then(|s| s.split_once(':'))
-        else {
-            continue;
-        };
-        if !valid_route(remote) || !valid_route(answer) {
-            continue;
-        }
-        for tab in tabs.iter().filter(|t| {
-            t.browser == browser
-                && t.origin == "https://chatgpt.com"
-                && t.path.strip_prefix("/c/") == Some(remote)
-                && !t.leased
-                && t.owner.is_none()
-                && entries.get("anchor") != Some(&t.id)
-        }) {
-            ready.push(Candidate {
-                tab: tab.id,
-                remote,
-                answer,
-                read_at,
-            });
-        }
-    }
-    ready.sort_by_key(|c| (c.read_at, c.tab));
-    ready
-}
-
-pub(in crate::adapters::browser) async fn make_room(
-    config: &Config,
-    tabs: &[TabFact<'_>],
-    memory: &TabMemory,
-) -> Result<(), RpcError> {
-    let entries = memory.snapshot().map_err(stored_error)?;
-    let browser = config.browser_id.as_deref().ok_or(RpcError::Unavailable)?;
-    let drafts = Sessions::store(config).list().map_err(stored_error)?;
-    for candidate in candidates(&entries, tabs, browser) {
-        let Candidate {
-            tab,
-            remote,
-            answer,
-            read_at,
-        } = candidate;
-        let target = format!("bezbrowser-tab-{tab}");
-        let Some(draft) = policy::binding(&drafts, remote, tab, Some(&entries)) else {
-            continue;
-        };
-        let Ok(mut page) = Page::attach(config, &target).await else {
-            continue;
-        };
-        // A stale tab number, newer turn or hand-written draft must veto eviction under the lease.
-        let idle = format!("idle:{remote}:{answer}");
-        if memory.remembered_tab(&idle).ok().flatten() != Some(read_at)
-            || !page
-                .connection()
-                .evaluate(observation::READ)
-                .await
-                .is_ok_and(|v| observation::eligible(&v, &draft.id, remote, answer))
-        {
-            page.release().await;
-            continue;
-        }
-        if memory
-            .remember_tab(&format!("evicted:{remote}"), tab)
-            .is_err()
-        {
-            page.release().await;
-            return Err(RpcError::Unavailable);
-        }
-        let closed = page.connection().close_idle(tab).await;
-        page.release().await;
-        closed.map_err(|_| RpcError::Unavailable)?;
-        let _ = memory.forget_tab(&idle);
-        return Ok(());
-    }
-    Err(RpcError::TabLimit(leased_idle(&entries, tabs, browser, &drafts)))
-}
-
-// Historical evidence for the operator only; never authorizes a close or lease transfer.
-fn leased_idle(entries: &BTreeMap<String, u64>, tabs: &[TabFact<'_>], browser: &str, drafts: &[Draft]) -> [u32; 8] {
-    let mut ids = [0; 8];
-    let mut next = 0;
-    for tab in tabs {
-        let Some(remote) = tab.path.strip_prefix("/c/") else { continue };
-        let Ok(id) = u32::try_from(tab.id) else { continue };
-        if tab.browser != browser || tab.origin != "https://chatgpt.com" || !tab.leased
-            || tab.owner.is_some() || entries.get("anchor") == Some(&tab.id) || ids.contains(&id)
-            || !valid_route(remote) || policy::binding(drafts, remote, tab.id, Some(entries)).is_none() {
-            continue;
-        }
-        let prefix = format!("idle:{remote}:");
-        if entries.keys().any(|key| key.strip_prefix(&prefix).is_some_and(valid_route)) {
-            ids[next] = id;
-            next += 1;
-            if next == ids.len() { break; }
-        }
-    }
-    ids
-}
-
 // Only an explicit send may restore an evicted chat. History reads never open a tab.
 pub(super) async fn reopen(
     config: &Config,
@@ -383,39 +300,3 @@ fn only_final_read_answers_are_reusable() {
     assert_eq!(final_answer(&rows), None);
 }
 
-#[test]
-fn lru_excludes_leased_manual_and_foreign_tabs() {
-    let tab = |id, path| TabFact {
-        id,
-        path,
-        browser: "b",
-        origin: "https://chatgpt.com",
-        leased: false,
-        owner: None,
-    };
-    let tabs = [
-        tab(9, "/c/old"),
-        tab(1, "/c/recent"),
-        tab(2, "/c/old"),
-        TabFact {
-            leased: true,
-            ..tab(3, "/c/busy")
-        },
-        tab(4, "/c/manual"),
-        TabFact {
-            browser: "other",
-            ..tab(5, "/c/foreign")
-        },
-    ];
-    let entries = [("recent", 50), ("old", 10), ("busy", 1), ("foreign", 2)]
-        .into_iter()
-        .map(|(r, t)| (format!("idle:{r}:answer"), t))
-        .collect();
-    assert_eq!(
-        candidates(&entries, &tabs, "b")
-            .iter()
-            .map(|c| c.tab)
-            .collect::<Vec<_>>(),
-        vec![2, 9, 1]
-    );
-}

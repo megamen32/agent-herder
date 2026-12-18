@@ -9,6 +9,7 @@ import { resumeNoticePlaceSession } from '../src/automation/v1-noticeplace-resum
 import { NOTICEPLACE_V1_MODEL } from '../src/automation/v1-noticeplace-launch.js';
 import { createV1NoticePlaceServer } from '../src/v1-noticeplace-server.js';
 import { noticePlaceOwnerNodeStatus, validateNoticePlaceOwnerState } from '../src/automation/v1-noticeplace-owner-state.js';
+import { classifyNoticePlaceExecution, createNoticePlaceRustAutopilotPort } from '../src/automation/v1-noticeplace-runtime.js';
 
 const token = 'test-only-noticeplace-token';
 const coreRef='session:66ecba3bf525a89f494b9f2c7ebc8421';
@@ -27,7 +28,7 @@ let autopilotCalls:string[];
 let resumeTaskReads=0;
 let identityMode:'confirmed'|'null'|'throws'='confirmed';
 let deliveryMode:'start'|'queue'='queue';
-let executionRead: undefined|{read(input:{sessionRef:string;nativeSessionId:string;nativeInputMessageId:string}):Promise<Record<string,unknown>>};
+let executionRead: undefined|{read(input:{sessionRef:string;nativeSessionId:string;nativeInputMessageId:string;created:boolean}):Promise<Record<string,unknown>>};
 
 beforeEach(async () => { root = await mkdtemp(join(process.cwd(),'.tmp/noticeplace-v1-')); servers=[]; wireCalls=[]; wireMode='normal'; taskReads=0; ownerMode='confirmed'; sessionReadCalls=[]; resumeMode='confirmed'; autopilotCalls=[]; resumeTaskReads=0; identityMode='confirmed'; deliveryMode='queue'; executionRead=undefined; vi.stubEnv('NOTICEPLACE_HEALTH_LAUNCH_TOKEN',token); });
 afterEach(async () => { await Promise.all(servers.map(s=>new Promise<void>(resolve=>s.close(()=>resolve())))); vi.unstubAllEnvs(); await rm(root,{recursive:true,force:true}); });
@@ -375,7 +376,7 @@ describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project
   const lookupKey='/workspace/infra';
   const get=(url:string,project='infra-service',operationId=input.operation_id)=>fetch(`${url}/api/automation/project-launch?project=${encodeURIComponent(project)}&operation_id=${encodeURIComponent(operationId)}`,{headers:{authorization:`Bearer ${token}`}});
   /** Seed the durable attempt log exactly as dispatchProjectLaunch records attempts. */
-  async function seed(mode:'in_flight'|'accepted'|'resumed'|'unknown'|'succeeded'|'failed'|'rejected',operationId=input.operation_id):Promise<void>{
+  async function seed(mode:'in_flight'|'accepted'|'accepted-receipt'|'resumed'|'unknown'|'succeeded'|'failed'|'rejected',operationId=input.operation_id):Promise<void>{
     const log=new ProjectLaunchAttemptLog(join(root,'attempts.json'));
     const inputId=attemptInputId(operationId,'opencode');
     const reserved=await log.reserve(lookupKey,operationId,{harness:'opencode',inputId,reason:'lookup seed'});
@@ -385,12 +386,54 @@ describe('V1 NoticePlace versioned admission lookup (GET /api/automation/project
     const receipt=(delivery:string,extra:Record<string,unknown>):Record<string,unknown>=>({ok:extra.ok??true,created:true,harness:'opencode',name:'noticeplace-incident',cwd:'/workspace/infra',sessionId:coreRef,inputId,delivery,...extra});
     const complete=(attempt:Record<string,unknown>)=>log.complete(lookupKey,operationId,inputId,attempt as never);
     if(mode==='accepted')await complete({...base,sessionId:coreRef,created:true,delivery:'accepted',result:receipt('accepted',{})});
+    if(mode==='accepted-receipt')await complete({...base,sessionId:coreRef,created:true,delivery:'accepted',result:receipt('accepted',{nativeInputMessageId:'native-receipt-1'})});
     if(mode==='resumed')await complete({...base,sessionId:coreRef,created:false,delivery:'accepted',result:receipt('accepted',{created:false,nativeInputMessageId:'native-receipt-1'})});
     if(mode==='unknown')await complete({...base,outcome:'admission_unknown',sessionId:coreRef,delivery:'admission_unknown',error:'receipt remains unknown',result:receipt('admission_unknown',{ok:false,admissionUnknown:true,pending:true,nonRetryable:true,error:'receipt remains unknown'})});
     if(mode==='succeeded')await complete({...base,sessionId:coreRef,delivery:'completed',result:receipt('completed',{turnId:'turn-1',native_receipt_id:'exec-receipt-1'})});
     if(mode==='failed')await complete({...base,sessionId:coreRef,delivery:'accepted_failed',error:'native turn failed after admission',result:receipt('accepted_failed',{ok:false,error:'native turn failed after admission'})});
     if(mode==='rejected')await complete({...base,outcome:'pre_admission_rejected',delivery:'not_attempted',error:'quota exhausted before admission',result:{ok:false,created:false,harness:'opencode',name:'noticeplace-incident',cwd:'/workspace/infra',inputId,delivery:'not_attempted',failureCode:'quota_exhausted',nonRetryable:true,error:'quota exhausted before admission'}});
   }
+
+  it('correlates the only prompt across its tool-call loop and keeps multi-input and compacted histories unknown through GET and restart',async()=>{
+    const user={id:'native-receipt-1',role:'user',text:'synthetic input',created:1};
+    const assistant=(id:string,phase:string)=>({id,role:'assistant',text:'synthetic reply',created:2,completed:3,partial:false,phase});
+    let messages:unknown[]=[user,assistant('assistant-tool','tool-calls'),assistant('assistant-stop','stop')];
+    const reads:string[]=[];
+    const port=createNoticePlaceRustAutopilotPort({async call(tool,args){
+      reads.push(tool);
+      if(tool==='session_list')return {sessions:[{session_ref:coreRef,address:{native_session_id:nativeId},native:{harness:'opencode',cwd:lookupKey,status:'idle'},human_stop:{held:false}}],next_cursor:null};
+      if(tool==='session_messages'){
+        expect(args).toEqual({session_ref:coreRef,cursor:'message-read-only-v1'});
+        return {session_ref:coreRef,page:{messages,complete:true,next_cursor:null}};
+      }
+      throw new Error(`unexpected synthetic read ${tool}`);
+    }},'opencode-instance-test','queue');
+    executionRead={async read(input){
+      const snapshot=await port.snapshot(input.sessionRef,true);
+      if(snapshot.nativeSessionId!==input.nativeSessionId||snapshot.cwd!==lookupKey)throw new Error('fixture binding mismatch');
+      return classifyNoticePlaceExecution(snapshot,input.nativeInputMessageId,input.created);
+    }};
+    await seed('accepted-receipt');
+    const original=await readFile(join(root,'attempts.json'),'utf8');
+    const first=await listen();
+    const assertExecution=async(url:string,state:'succeeded'|'unknown')=>{
+      const response=await get(url);
+      expect(response.status).toBe(200);
+      const body=await response.json();
+      expect(body).toMatchObject({admission_state:'admitted',execution_state:state,execution_evidence:{source:'rust-session-messages',revision:expect.any(String)},...(state==='succeeded'?{result:{text:'synthetic reply'},execution_evidence:{user_message_id:'native-receipt-1',assistant_message_id:'assistant-stop'}}:{})});
+      if(state==='unknown')expect(body).not.toHaveProperty('result');
+    };
+    await assertExecution(first.url,'succeeded');
+    messages=[{id:'other-user',role:'user',text:'other input',created:1},{id:'another-user',role:'user',text:'another input',created:2},assistant('misleading-stop','stop')];
+    await assertExecution(first.url,'unknown');
+    await new Promise<void>(resolve=>first.server.close(()=>resolve()));
+    messages=[assistant('compacted-stop','stop')]; // Simulates missing input after compaction, not native compaction itself.
+    const restarted=await listen();
+    await assertExecution(restarted.url,'unknown');
+    expect(await readFile(join(root,'attempts.json'),'utf8')).toBe(original);
+    expect(reads).toEqual(['session_list','session_messages','session_list','session_messages','session_list','session_messages']);
+    expect(wireCalls).toEqual([]);
+  });
 
   it('reads only the exact persisted operation receipt after restart, without touching admission',async()=>{
     const read=vi.fn(async()=>({execution_state:'succeeded',result:{text:'done'},execution_evidence:{user_message_id:'native-receipt-1',assistant_message_id:'a1',revision:'r1',source:'rust-session-messages'}}));

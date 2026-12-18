@@ -2,7 +2,10 @@ use super::*;
 mod advance;
 mod sample;
 mod auto_continue;
+mod fail_open;
 mod pending;
+mod store;
+use store::{rejected, undelivered_ack};
 use crate::application::{
     human_request::{Scope, Store, escalation::warn},
     reconcile::{ReceiptBinding, StoredReceipt, load_native_receipt},
@@ -30,7 +33,7 @@ pub(super) struct Watchdog {
     handoff: std::sync::Mutex<String>,
     idle_stall: idle::Schedule,
     idle_handoff: idle::Schedule,
-    empty_ticks: std::sync::atomic::AtomicUsize,
+    empty_ticks: std::sync::atomic::AtomicUsize, gate_busy: tick::GateBusy,
     failures: std::sync::Mutex<tick::FailureLog>,
     auto: auto_continue::Config,
 }
@@ -60,23 +63,6 @@ struct State {
     unbound: Option<(u64, String)>,
     #[serde(default)]
     auto: crate::domain::auto_continue::History,
-}
-
-fn rejected(writer: &Writer, principal: &str, session: &str, key: &str) -> Result<bool> {
-    writer.connection().query_row("SELECT EXISTS(SELECT 1 FROM intents WHERE principal=?1 AND target=?2 AND request_key=?3 AND state='rejected')",rusqlite::params![principal,session,key],|r|r.get(0)).map_err(|_|"store_unavailable")
-}
-fn undelivered_ack(writer: &Writer, principal: &str, session: &str, key: &str) -> Result<bool> {
-    let c = writer.connection();
-    let attempted:bool=c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM intents WHERE principal=?1 AND target=?2 AND request_key=?3)",
-        rusqlite::params![principal,session,key],|r|r.get(0)
-    ).map_err(|_|"store_unavailable")?;
-    if attempted {
-        return Ok(false);
-    }
-    crate::application::scoped_stop::mcp_stop::stall::cancelled(c, principal, session, key)
-        .map(|blocked| !blocked)
-        .map_err(|_| "store_unavailable")
 }
 
 impl AutomationTick for WaitAutomationApplication {
@@ -112,7 +98,7 @@ impl WaitAutomationApplication {
                 handoff: Default::default(),
                 idle_stall: Default::default(),
                 idle_handoff: Default::default(),
-                empty_ticks: Default::default(),
+                empty_ticks: Default::default(), gate_busy: Default::default(),
                 failures: Default::default(),
                 auto: Default::default(),
             });
@@ -147,7 +133,7 @@ impl WaitAutomationApplication {
                 handoff: Default::default(),
                 idle_stall: Default::default(),
                 idle_handoff: Default::default(),
-                empty_ticks: Default::default(),
+                empty_ticks: Default::default(), gate_busy: Default::default(),
                 failures: Default::default(),
                 auto: Default::default(),
             });
@@ -334,7 +320,7 @@ impl WaitAutomationApplication {
         let mut again = None;
         let input_order;
         let input = {
-            let (_gate, writer) = self.authority.lock().map_err(gate_failure)?;
+            let ((_gate, writer), _) = w.gate_busy.gated(|wait| self.authority.lock_bounded(wait))?;
             self.source.validate_locked(&proof, &writer)?;
             enabled = w.enabled(self.source.harness(), writer.connection(), &session.0)?;
             if questions.has_outstanding(&human)?
@@ -436,8 +422,8 @@ impl WaitAutomationApplication {
         let observation = tokio::task::spawn_blocking(move || control.watchdog_observe(&address))
             .await
             .map_err(|_| "observation_failed")?;
-        let key = {
-            let (_gate, writer) = self.authority.lock().map_err(gate_failure)?;
+        let key = 'decided: {
+            let ((_gate, writer), busy) = w.gate_busy.gated(|wait| self.authority.lock_bounded(wait))?;
             let held = match self.source.validate_locked(&proof, &writer) {
                 Ok(()) => false,
                 Err("human_stop_active") => true,
@@ -497,6 +483,9 @@ impl WaitAutomationApplication {
                 let recorded = sample::unbound(&mut s, observation.as_ref(), now);
                 eprintln!("{}", sample::diagnostic(&session.0, reason, recorded));
             }
+            let observed = crate::domain::unobserved::observed(
+                observation.as_ref().and_then(|v| v["status"].as_str()),
+            );
             let value = observation.filter(|_| reason == sample::Reason::Bound).or_else(|| {
                 if idle_only && s.failures == 0 {
                     eprintln!("stall watchdog: latest input receipt not confirmed; retrying observation");
@@ -508,6 +497,11 @@ impl WaitAutomationApplication {
                 )
             });
             let Some(value) = value else {
+                match fail_open::step(&turn, &writer, &mut s, &input.0, observed, enabled, busy)? {
+                    fail_open::Step::Deliver(key) => break 'decided key,
+                    fail_open::Step::Saved => return Ok(()),
+                    fail_open::Step::Retry => {}
+                }
                 s.due = sample::retry(&s, enabled, now, interval);
                 s.interrupted_sample = true;
                 return save(&writer, &s);
