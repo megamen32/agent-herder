@@ -1,233 +1,9 @@
-//! Durable aggregate task for fresh create plus separately fenced prompt.
-//! This uses the existing tasks table, not a second store or queue.
-use super::{GateError, ScopedAuthority, create_prompt::CreatePromptOutcome};
-use crate::{
-    application::reconcile::{ReceiptBinding, StoredReceipt, load_native_receipt},
-    auth::identity::{Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource},
-    domain::adapter::SendPayload,
-    domain::address::{InstanceRef, NodeRef, SessionAddress},
-    error::Diagnostic,
-};
-use rmcp::model::{CallToolResult, DetailedTask, GetTaskResult, Task, TaskPayload, TaskStatus};
-use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use std::io::Read;
-mod confirmation;
+use super::*;
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Record {
-    kind: String,
-    instance: InstanceRef,
-    session_ref: Option<String>,
-    delivery_task: Option<String>,
-    result: Option<Value>,
-    #[serde(default)]
-    root_intent_id: Option<String>,
-    #[serde(default)]
-    payload_hash: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    queue_process: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    queued_payload_bound: bool,
-}
-fn result(value: Value, is_error: bool) -> Result<Value, GateError> {
-    serde_json::to_value(if is_error {
-        CallToolResult::structured_error(value)
-    } else {
-        CallToolResult::structured(value)
-    })
-    .map_err(|_| GateError::Store)
-}
-
-fn prompt_unknown(record: &Record) -> bool {
-    record.result.as_ref().is_some_and(|result| {
-        result["isError"] == true && result["structuredContent"]["prompt"]["effect"] == "unknown"
-    })
-}
-/// A legacy aggregate sometimes omitted its child when the prompt ACK was
-/// lost. Recover that relationship only from the unique durable create receipt
-/// for this exact root and the original deterministic prompt identifiers.
-/// Neither session recency nor a caller-supplied message ID establishes it.
-fn linked_delivery(
-    connection: &Connection,
-    principal: &PrincipalId,
-    record: &Record,
-    generation: &str,
-) -> Result<Option<String>, GateError> {
-    let Some(session) = record.session_ref.as_deref() else {
-        return Ok(None);
-    };
-    let native: Option<String> = connection.query_row(
-        "SELECT b.native_session_id FROM session_bindings b JOIN humanstop_sessions s ON s.session_ref=b.session_ref \
-         JOIN lineage l ON l.session_ref=b.session_ref WHERE b.session_ref=?1 AND b.node_ref=?2 AND b.instance_id=?3 \
-         AND s.authority_generation=?4 AND l.creator_ref=?5 AND l.parent_ref IS NULL \
-         AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=s.session_ref AND scope_ref='global') \
-         AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=s.session_ref AND scope_ref='session:'||s.session_ref)",
-        params![session, record.instance.node.0, record.instance.instance_id, generation, principal.0],
-        |row| row.get(0),
-    ).optional().map_err(|_| GateError::Store)?;
-    let Some(native) = native else {
-        return Ok(None);
-    };
-    let child = if let Some(child) = &record.delivery_task {
-        child.clone()
-    } else {
-        let target = serde_json::to_string(&record.instance).map_err(|_| GateError::Store)?;
-        let mut statement = connection.prepare(
-            "SELECT i.request_key,i.native_receipt FROM intents i JOIN tasks t ON t.task_id=i.task_id \
-             WHERE i.principal=?1 AND t.principal=?1 AND i.target=?2 AND i.state IN ('admitted','confirmed') \
-             AND json_extract(CASE WHEN json_valid(i.native_receipt) THEN i.native_receipt ELSE '{}' END,'$.session_ref')=?3 LIMIT 2",
-        ).map_err(|_| GateError::Store)?;
-        let receipts: Vec<(String, String)> = statement
-            .query_map(params![principal.0, target, session], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .map_err(|_| GateError::Store)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(|_| GateError::Store)?;
-        if receipts.len() != 1 {
-            return Ok(None);
-        }
-        let (key, raw) = &receipts[0];
-        let receipt: super::create_recovery::Receipt = match serde_json::from_str(raw) {
-            Ok(value) => value,
-            Err(_) => return Ok(None),
-        };
-        if receipt.version != 1
-            || receipt.request_key != *key
-            || receipt.instance != record.instance
-            || receipt.native_session_id != native
-            || receipt.session_ref != session
-            || receipt.parent_ref.is_some()
-            || key.is_empty()
-            || key.len() > 4096
-        {
-            return Ok(None);
-        }
-        let (delivery_key, intent, child) =
-            super::create_prompt::delivery_identifiers(principal, &record.instance, key)?;
-        let exact: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM intents WHERE intent_id=?1 AND task_id=?2 AND principal=?3 AND target=?4 AND request_key=?5)",
-            params![intent, child, principal.0, session, delivery_key], |row| row.get(0),
-        ).map_err(|_| GateError::Store)?;
-        if !exact {
-            return Ok(None);
-        }
-        child
-    };
-    let exact: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM intents i JOIN tasks t ON t.task_id=i.task_id WHERE i.task_id=?1 AND i.principal=?2 AND t.principal=?2 AND i.target=?3)",
-        params![child, principal.0, session], |row| row.get(0),
-    ).map_err(|_| GateError::Store)?;
-    Ok(exact.then_some(child))
-}
-fn recover_root_session(
-    connection: &Connection,
-    principal: &PrincipalId,
-    record: &Record,
-    generation: &str,
-) -> Result<Option<String>, GateError> {
-    let (Some(intent), Some(payload)) = (&record.root_intent_id, &record.payload_hash) else {
-        return Ok(None);
-    };
-    let target = serde_json::to_string(&record.instance).map_err(|_| GateError::Store)?;
-    let row: Option<(String, String)> = connection
-        .query_row(
-            "SELECT request_key,native_receipt FROM intents WHERE intent_id=?1 AND principal=?2 AND target=?3
-         AND payload_hash=?4 AND state IN ('admitted','confirmed') AND native_receipt IS NOT NULL",
-            params![intent, principal.0, target, payload],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(|_| GateError::Store)?;
-    let Some((request_key, raw)) = row else {
-        return Ok(None);
-    };
-    let receipt: super::create_recovery::Receipt =
-        serde_json::from_str(&raw).map_err(|_| GateError::Store)?;
-    if receipt.version != 1
-        || receipt.instance != record.instance
-        || receipt.request_key != request_key
-        || request_key.is_empty()
-        || receipt.parent_ref.is_some()
-    {
-        return Ok(None);
-    }
-    let valid: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM session_bindings b JOIN humanstop_sessions s ON s.session_ref=b.session_ref
-         JOIN lineage l ON l.session_ref=b.session_ref WHERE b.session_ref=?1 AND b.node_ref=?2
-         AND b.instance_id=?3 AND b.native_session_id=?4 AND s.authority_generation=?5
-          AND l.creator_ref=?6 AND l.parent_ref IS NULL
-          AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=b.session_ref AND scope_ref='global')
-          AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=b.session_ref AND scope_ref='session:'||b.session_ref))",
-        params![receipt.session_ref, record.instance.node.0, record.instance.instance_id,
-            receipt.native_session_id, generation, principal.0],
-        |row| row.get(0),
-    ).map_err(|_| GateError::Store)?;
-    Ok(valid.then_some(receipt.session_ref))
-}
-fn confirmed_child_matches(
-    connection: &Connection,
-    principal: &PrincipalId,
-    child: &str,
-    session: &str,
-    expected: &Value,
-) -> Result<bool, GateError> {
-    let row: Option<(String, String, String, String, String, String)> = connection.query_row(
-        "SELECT i.intent_id,i.request_key,t.result_json,b.node_ref,b.instance_id,b.native_session_id \
-         FROM intents i JOIN tasks t ON t.task_id=i.task_id JOIN session_bindings b ON b.session_ref=i.target \
-         WHERE i.task_id=?1 AND i.principal=?2 AND t.principal=?2 AND i.target=?3 AND i.state='confirmed' AND t.status='completed'",
-        params![child, principal.0, session], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
-    ).optional().map_err(|_| GateError::Store)?;
-    let Some((intent, key, raw, node, instance, native)) = row else {
-        return Ok(false);
-    };
-    if serde_json::from_str::<Value>(&raw).ok().as_ref() != Some(expected) {
-        return Ok(false);
-    }
-    let address = SessionAddress {
-        instance: InstanceRef {
-            node: NodeRef(node),
-            instance_id: instance,
-        },
-        native_session_id: native,
-    };
-    let binding = ReceiptBinding {
-        intent_id: &intent,
-        principal: &principal.0,
-        target_ref: session,
-        request_key: &key,
-        address: &address,
-    };
-    Ok(
-        matches!(load_native_receipt(connection, &binding).map_err(|_| GateError::Store)?, StoredReceipt::Found(receipt)
-        if expected.pointer("/structuredContent/native_receipt_id").and_then(Value::as_str) == Some(receipt.native_id.as_str())),
-    )
-}
-fn random_task_id() -> Result<String, GateError> {
-    let mut bytes = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .map_err(|_| GateError::Unavailable)?;
-    Ok(format!(
-        "create-operation:{}",
-        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
-    ))
-}
-fn queue_process() -> Result<&'static str, GateError> {
-    static PROCESS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    if let Some(id) = PROCESS.get() {
-        return Ok(id);
-    }
-    let id = random_task_id()?;
-    Ok(PROCESS.get_or_init(|| id))
-}
 impl ScopedAuthority {
     /// Record the result before returning its handle to the caller. An error
     /// after native activity remains UNKNOWN; never retry native work here.
-    pub(super) fn record_create_task(
+    pub(in crate::application::scoped_stop) fn record_create_task(
         &self,
         identity: &ConnectionIdentity,
         grants: &[Grant],
@@ -236,7 +12,7 @@ impl ScopedAuthority {
         root_intent_id: &str,
         request_key: &str,
         specification: SendPayload<'_>,
-        options: &super::CodexCreateOptions,
+        options: &super::super::CodexCreateOptions,
         outcome: CreatePromptOutcome,
     ) -> Result<String, GateError> {
         let Caller::Principal(principal) = identity.caller() else {
@@ -287,15 +63,25 @@ impl ScopedAuthority {
                 )?),
             ),
             CreatePromptOutcome::Conflict => return Err(GateError::IdempotencyConflict),
-            unknown @ (CreatePromptOutcome::DeliveryUnknownOrBlocked { .. } | CreatePromptOutcome::BindingQuestion { .. }) => {
-                let (s,question) = match unknown {
-                    CreatePromptOutcome::BindingQuestion { session,question } => (session.0,Some(question)),
-                    CreatePromptOutcome::DeliveryUnknownOrBlocked { session } => (session.0,None),
-                    _=>unreachable!(),
+            unknown @ (CreatePromptOutcome::DeliveryUnknownOrBlocked { .. }
+            | CreatePromptOutcome::BindingQuestion { .. }) => {
+                let (s, question) = match unknown {
+                    CreatePromptOutcome::BindingQuestion { session, question } => {
+                        (session.0, Some(question))
+                    }
+                    CreatePromptOutcome::DeliveryUnknownOrBlocked { session } => (session.0, None),
+                    _ => unreachable!(),
                 };
-                let mut body=json!({"create":{"effect":"confirmed","session_ref":s},"prompt":Diagnostic::outcome_unknown(None)});
-                if let Some(q)=question {body["human_request"]=q;}
-                ("completed",Some(s),Some(delivery_task.to_owned()),Some(result(body,true)?))
+                let mut body = json!({"create":{"effect":"confirmed","session_ref":s},"prompt":Diagnostic::outcome_unknown(None)});
+                if let Some(q) = question {
+                    body["human_request"] = q;
+                }
+                (
+                    "completed",
+                    Some(s),
+                    Some(delivery_task.to_owned()),
+                    Some(result(body, true)?),
+                )
             }
             CreatePromptOutcome::DeliveryBrowserOutcomeUnknown {
                 session,
@@ -361,7 +147,7 @@ impl ScopedAuthority {
         let payload_hash = options.payload_hash(instance, specification);
         let (_gate, writer) = self.lock_bounded(Self::ADMISSION_WAIT)?;
         let db = writer.connection();
-        let bound = super::create_recovery::queued_create_payload(
+        let bound = super::super::create_recovery::queued_create_payload(
             db,
             &principal.id,
             instance,
@@ -386,14 +172,21 @@ impl ScopedAuthority {
             instance: instance.clone(),
             session_ref: session,
             delivery_task: child,
-            result: confirmation::explain(db, root_intent_id, &principal.id.0, &target, &payload_hash, body)?,
+            result: confirmation::explain(
+                db,
+                root_intent_id,
+                &principal.id.0,
+                &target,
+                &payload_hash,
+                body,
+            )?,
             root_intent_id: Some(root_intent_id.into()),
             queued_payload_bound: queue_process.is_some() || bound.as_ref() == Some(&payload_hash),
             payload_hash: Some(payload_hash),
             queue_process,
         };
         let raw = serde_json::to_string(&record).map_err(|_| GateError::Store)?;
-        let now = super::mcp_deliver::utc_now().map_err(|_| GateError::Unavailable)?;
+        let now = super::super::mcp_deliver::utc_now().map_err(|_| GateError::Unavailable)?;
         // Check and publish under the same gate: concurrent replays of the
         // same root and payload must keep one aggregate task handle.
         let existing: Option<String> = writer.connection().query_row(
@@ -440,7 +233,7 @@ impl ScopedAuthority {
         identity: &ConnectionIdentity,
         grants: &[Grant],
         id: &str,
-        policy: Option<&(dyn super::create_prompt::FreshSessionGrantPolicy + Send + Sync)>,
+        policy: Option<&(dyn super::super::create_prompt::FreshSessionGrantPolicy + Send + Sync)>,
     ) -> Result<Option<GetTaskResult>, GateError> {
         let Caller::Principal(principal) = identity.caller() else {
             return Err(GateError::Invalid);
@@ -663,7 +456,7 @@ impl ScopedAuthority {
                 is_error,
             )?);
             let raw = serde_json::to_string(&record).map_err(|_| GateError::Store)?;
-            let now = super::mcp_deliver::utc_now().map_err(|_| GateError::Unavailable)?;
+            let now = super::super::mcp_deliver::utc_now().map_err(|_| GateError::Unavailable)?;
             let (_guard, writer) = self.lock()?;
             writer.connection().execute("UPDATE tasks SET status='completed',result_json=?3,updated_at=?4 WHERE task_id=?1 AND principal=?2 AND status='working'",params![id,principal.id.0,raw,now]).map_err(|_|GateError::Store)?;
             drop(writer);
@@ -674,130 +467,5 @@ impl ScopedAuthority {
             Task::new(id, TaskStatus::Working, created, updated),
             TaskPayload::Working,
         ))))
-    }
-}
-impl ScopedAuthority {
-    /// The notification state of the caller's own create, for the answer a
-    /// client reads while the task itself is still working.
-    pub fn create_callback(
-        &self,
-        identity: &ConnectionIdentity,
-        grants: &[Grant],
-        id: &str,
-    ) -> Option<Value> {
-        let Caller::Principal(principal) = identity.caller() else {
-            return None;
-        };
-        let (_gate, writer) = self.lock().ok()?;
-        let raw: Option<String> = writer
-            .connection()
-            .query_row(
-                "SELECT result_json FROM tasks WHERE task_id=?1 AND principal=?2",
-                params![id, principal.id.0],
-                |row| row.get(0),
-            )
-            .optional()
-            .ok()?;
-        let record: Record = serde_json::from_str(&raw?).ok()?;
-        if record.kind != "fresh_create_prompt_v1" {
-            return None;
-        }
-        let target = serde_json::to_string(&record.instance).ok()?;
-        identity
-            .authorize(
-                grants,
-                &PrivateResource::Resource(format!("instance:{target}")),
-                Action::Write,
-            )
-            .ok()?;
-        record.session_ref.as_deref().and_then(|child| {
-            crate::application::completion::callback_descriptor(
-                writer.connection(),
-                child,
-                record.delivery_task.as_deref(),
-            )
-        })
-    }
-}
-impl ScopedAuthority {
-    /// The child session of the caller's own create, once it exists. Its
-    /// first turn may still be running.
-    pub fn create_session_ref(
-        &self,
-        identity: &ConnectionIdentity,
-        grants: &[Grant],
-        id: &str,
-    ) -> Option<String> {
-        let Caller::Principal(principal) = identity.caller() else {
-            return None;
-        };
-        let (_gate, writer) = self.lock().ok()?;
-        let raw: Option<String> = writer
-            .connection()
-            .query_row(
-                "SELECT result_json FROM tasks WHERE task_id=?1 AND principal=?2",
-                params![id, principal.id.0],
-                |row| row.get(0),
-            )
-            .optional()
-            .ok()?;
-        let record: Record = serde_json::from_str(&raw?).ok()?;
-        if record.kind != "fresh_create_prompt_v1" {
-            return None;
-        }
-        let target = serde_json::to_string(&record.instance).ok()?;
-        identity
-            .authorize(
-                grants,
-                &PrivateResource::Resource(format!("instance:{target}")),
-                Action::Write,
-            )
-            .ok()?;
-        record.session_ref
-    }
-}
-impl ScopedAuthority {
-    /// Resolve a working or terminal UNKNOWN aggregate to its exact delivery.
-    /// The task grant resolver still independently authorizes session read.
-    pub(super) fn create_child_for_reconciliation(
-        &self,
-        identity: &ConnectionIdentity,
-        grants: &[Grant],
-        id: &str,
-    ) -> Result<Option<String>, GateError> {
-        let Caller::Principal(principal) = identity.caller() else {
-            return Err(GateError::Invalid);
-        };
-        let writer = self.read_snapshot()?;
-        let row: Option<(String, String)> = writer.connection().query_row(
-            "SELECT status,result_json FROM tasks WHERE task_id=?1 AND principal=?2 AND status IN ('working','completed')",
-            params![id, principal.id.0], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional().map_err(|_| GateError::Store)?;
-        let Some((status, raw)) = row else {
-            return Ok(None);
-        };
-        let record: Record = match serde_json::from_str(&raw) {
-            Ok(value) => value,
-            Err(_) => return Ok(None),
-        };
-        if record.kind != "fresh_create_prompt_v1"
-            || status == "completed" && !prompt_unknown(&record)
-        {
-            return Ok(None);
-        }
-        let target = serde_json::to_string(&record.instance).map_err(|_| GateError::Store)?;
-        identity
-            .authorize(
-                grants,
-                &PrivateResource::Resource(format!("instance:{target}")),
-                Action::Write,
-            )
-            .map_err(|_| GateError::Invalid)?;
-        linked_delivery(
-            writer.connection(),
-            &principal.id,
-            &record,
-            &self.generation,
-        )
     }
 }
