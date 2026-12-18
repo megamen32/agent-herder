@@ -19,8 +19,8 @@ pub(super) enum Step {
 pub(super) fn step(read: Option<&Value>, observed: &mut Option<String>, before: &[String]) -> Step {
     let Some(value) = read else { return Step::Retry };
     match value.get("id") {
-        Some(Value::String(id)
-            if super::native_id(id) && observed.as_ref().is_none_or(|old| old == id)) =>
+        Some(Value::String(id))
+            if super::native_id(id) && observed.as_ref().is_none_or(|old| old == id) =>
         {
             *observed = Some(id.clone());
         }
