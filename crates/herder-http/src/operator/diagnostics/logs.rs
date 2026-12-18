@@ -250,8 +250,13 @@ fn journal(q: &LogQuery) -> Option<Vec<u8>> {
     cmd.args([
         "-k",
         "1",
-        "8",
+        // A cold page cache makes the first read of a large journal take
+        // 10-20 s; 8 s turned every first visit into journal_unavailable.
+        "25",
         "/usr/bin/journalctl",
+        // --user limits the scan to the user journal files instead of
+        // every system journal on the host.
+        "--user",
         "--user-unit=agent-herder.service",
         "--no-pager",
         "--quiet",
