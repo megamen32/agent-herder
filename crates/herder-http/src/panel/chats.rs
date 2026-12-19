@@ -64,6 +64,16 @@ fn project<'a>(mut row: &'a Value, index: &BTreeMap<String, &'a Value>) -> &'a s
     }
 }
 
+/// Pure total order for the activity sort: dated rows newest first, undated rows last.
+fn activity_order(a: Option<i64>, b: Option<i64>) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => b.cmp(&a),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
 fn compare(a: &Value, b: &Value, sort: &str) -> Ordering {
     let status = |v: &Value| {
         ["running", "needs_input", "error", "idle", "stopped"]
@@ -82,9 +92,9 @@ fn compare(a: &Value, b: &Value, sort: &str) -> Ordering {
     let order = match sort {
         "created" => created(b).cmp(&created(a)),
         "status" => status(a).cmp(&status(b)),
-        "activity" => timestamp(&b["lastActivity"])
-            .zip(timestamp(&a["lastActivity"]))
-            .map_or(Ordering::Equal, |(b, a)| b.cmp(&a)),
+        // Newest first; rows without a usable timestamp sort after every dated row.
+        // (`zip` made undated rows equal to everything, which is not a total order.)
+        "activity" => activity_order(timestamp(&a["lastActivity"]), timestamp(&b["lastActivity"])),
         attr => field(a, attr)
             .to_lowercase()
             .cmp(&field(b, attr).to_lowercase()),
@@ -267,6 +277,41 @@ mod tests {
     use super::*;
     fn row(id: &str) -> Value {
         json!({"id":id,"title":id,"hostId":"test","cwd":"/work","status":"idle","harness":"codex"})
+    }
+    fn with_activity(id: &str, at: Option<i64>) -> Value {
+        let mut r = row(id);
+        if let Some(ms) = at {
+            r["lastActivity"] = json!(ms);
+        }
+        r
+    }
+    #[test]
+    fn activity_order_is_total_when_some_rows_have_no_activity() {
+        let rows = [Some(5), None, Some(9), None, Some(1)].map(|at| with_activity(&format!("{at:?}"), at));
+        for a in &rows {
+            for b in &rows {
+                assert_eq!(compare(a, b, "activity"), compare(b, a, "activity").reverse());
+                for c in &rows {
+                    if compare(a, b, "activity").is_le() && compare(b, c, "activity").is_le() {
+                        assert!(compare(a, c, "activity").is_le(), "not transitive");
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn activity_sort_puts_dated_rows_newest_first_then_undated_without_panicking() {
+        let rows = (0..300)
+            .map(|i| with_activity(&format!("{i:03}"), (i % 3 != 0).then_some((i * 7919 % 1000) as i64)))
+            .collect::<Vec<_>>();
+        let page = page(&rows, &vec![("limit".into(), "500".into())], "test", 0);
+        let got = page["sessions"].as_array().unwrap();
+        assert_eq!(got.len(), 300);
+        let stamps = got.iter().map(|r| r["lastActivity"].as_i64()).collect::<Vec<_>>();
+        let dated = stamps.iter().take_while(|s| s.is_some()).count();
+        assert_eq!(dated, 200);
+        assert!(stamps[..dated].windows(2).all(|w| w[0] >= w[1]));
+        assert!(stamps[dated..].iter().all(Option::is_none));
     }
     #[test]
     fn query_over_full_inventory_then_pin_count_and_page() {
