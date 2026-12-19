@@ -34,6 +34,11 @@ pub enum Failure {
     ModelUnverified,
     PermissionUnverified,
     PersistedStateChanged,
+    RuntimeNotIdle,
+    QueueNotEmpty,
+    ModelChanged,
+    PermissionChanged,
+    NativePreparationUnknown,
 }
 
 impl Failure {
@@ -54,6 +59,11 @@ impl Failure {
             ModelUnverified => "model_unverified",
             PermissionUnverified => "permission_unverified",
             PersistedStateChanged => "persisted_state_changed",
+            RuntimeNotIdle => "runtime_not_idle",
+            QueueNotEmpty => "queue_not_empty",
+            ModelChanged => "model_changed",
+            PermissionChanged => "permission_changed",
+            NativePreparationUnknown => "native_preparation_unknown",
         }
     }
 }
