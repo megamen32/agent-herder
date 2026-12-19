@@ -202,6 +202,11 @@ async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit:
     if let Some(left) = config.browser_id.as_deref().and_then(cooldown_remaining) {
         return Err(RpcError::RateLimited(Some(left.saturating_mul(1000))));
     }
+    // Every such read is a request of ours: spread them over the profile and over the chats.
+    let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    if let Err(wait) = super::read_gap::book(config.browser_id.as_deref().unwrap_or_default(), remote, now) {
+        return Err(RpcError::RateLimited(Some(wait)));
+    }
     let (remote, session) = (remote.to_owned(), session.to_owned());
     let started = std::time::Instant::now();
     let result = super::bounded_read::within(

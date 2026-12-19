@@ -4,6 +4,7 @@ mod first_send;
 pub(in crate::adapters::browser) mod lease_wait;
 mod text_binding;
 mod bounded_read;
+mod read_gap;
 mod observed;
 mod foreign_draft;
 pub(super) mod completed;
