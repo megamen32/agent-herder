@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 
 pub const WINDOW_MS: u64 = 900_000;
 pub const STEP_MS: u64 = 30_000;
+pub const RETRY_BASE_MS: u64 = 30_000;
+pub const RETRY_CAP_MS: u64 = 300_000;
 pub const MAX_ESCALATION_ATTEMPTS: u32 = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +103,8 @@ pub enum CreateStep {
     Fail,
 }
 
-pub fn create_step(reply: &CreateReply, current_ms: u64, deadline_ms: u64) -> CreateStep {
+/// `unsettled` counts the consecutive create replies that did not settle the call (including this one).
+pub fn create_step(reply: &CreateReply, current_ms: u64, deadline_ms: u64, unsettled: u32) -> CreateStep {
     match reply {
         CreateReply::Failed(_) => CreateStep::Fail,
         CreateReply::Receipt {
@@ -115,10 +118,18 @@ pub fn create_step(reply: &CreateReply, current_ms: u64, deadline_ms: u64) -> Cr
         CreateReply::Queued | CreateReply::Unavailable if current_ms >= deadline_ms => {
             CreateStep::Escalate
         }
-        CreateReply::Queued | CreateReply::Unavailable => {
-            CreateStep::Wait(STEP_MS.min(deadline_ms - current_ms))
+        CreateReply::Queued => CreateStep::Wait(STEP_MS.min(deadline_ms - current_ms)),
+        CreateReply::Unavailable => {
+            CreateStep::Wait(create_retry_delay(unsettled).min(deadline_ms - current_ms))
         }
     }
+}
+
+/// Wait before retrying an unsettled relay call: 30s doubling per consecutive attempt, capped at 300s.
+/// Attempts 0 and 1 both wait the first step.
+pub fn create_retry_delay(attempt: u32) -> u64 {
+    let doublings = attempt.saturating_sub(1).min(16);
+    (RETRY_BASE_MS << doublings).min(RETRY_CAP_MS)
 }
 
 /// The reset instant used for callbacks: the event's reset, or child admission when unknown.
@@ -144,7 +155,8 @@ pub enum CallbackStep {
 }
 
 /// `acked` is true only for an exact child/parent `acked` receipt. A failed status read is not acked.
-pub fn callback_step(acked: bool, current_ms: u64, reset_ms: u64) -> CallbackStep {
+/// `unreadable` counts the consecutive failed status reads (including the latest); zero means a readable, unacked poll.
+pub fn callback_step(acked: bool, current_ms: u64, reset_ms: u64, unreadable: u32) -> CallbackStep {
     if acked {
         return CallbackStep::Delivered;
     }
@@ -152,7 +164,8 @@ pub fn callback_step(acked: bool, current_ms: u64, reset_ms: u64) -> CallbackSte
     if left == 0 {
         CallbackStep::Escalate
     } else {
-        CallbackStep::Wait(STEP_MS.min(left))
+        let wait = if unreadable == 0 { STEP_MS } else { create_retry_delay(unreadable) };
+        CallbackStep::Wait(wait.min(left))
     }
 }
 
@@ -336,24 +349,44 @@ mod tests {
             top_unknown,
         };
         let warn = CreateStep::Warn("warning: reconcile create receipt before resuming");
-        for (reply, now, deadline, expected) in [
-            (CreateReply::Queued, 100, 1_000, CreateStep::Wait(900)),
-            (CreateReply::Queued, 990_000, 1_000_000, CreateStep::Wait(10_000)),
-            (CreateReply::Queued, 1_000_000, 1_000_000, CreateStep::Escalate),
-            (CreateReply::Unavailable, 1_000_001, 1_000_000, CreateStep::Escalate),
-            (CreateReply::Unavailable, 5, 100_000, CreateStep::Wait(STEP_MS)),
-            (receipt(Some("child"), true, false), 0, 0, CreateStep::Admitted("child".into())),
-            (receipt(Some("child"), false, false), 0, 0, warn.clone()),
-            (receipt(None, true, false), 0, 0, warn.clone()),
-            (receipt(Some("child"), true, true), 0, 0, warn),
+        for (reply, now, deadline, unsettled, expected) in [
+            (CreateReply::Queued, 100, 1_000, 0, CreateStep::Wait(900)),
+            (CreateReply::Queued, 990_000, 1_000_000, 0, CreateStep::Wait(10_000)),
+            (CreateReply::Queued, 1_000_000, 1_000_000, 0, CreateStep::Escalate),
+            (CreateReply::Queued, 5, 100_000, 9, CreateStep::Wait(STEP_MS)),
+            (CreateReply::Unavailable, 1_000_001, 1_000_000, 1, CreateStep::Escalate),
+            (CreateReply::Unavailable, 5, 100_000, 1, CreateStep::Wait(30_000)),
+            (CreateReply::Unavailable, 5, 1_000_000, 4, CreateStep::Wait(240_000)),
+            (CreateReply::Unavailable, 5, 100_000, 9, CreateStep::Wait(99_995)),
+            (receipt(Some("child"), true, false), 0, 0, 0, CreateStep::Admitted("child".into())),
+            (receipt(Some("child"), false, false), 0, 0, 0, warn.clone()),
+            (receipt(None, true, false), 0, 0, 0, warn.clone()),
+            (receipt(Some("child"), true, true), 0, 0, 0, warn),
             (
                 CreateReply::Failed("boom".into()),
+                0,
                 0,
                 0,
                 CreateStep::Fail,
             ),
         ] {
-            assert_eq!(create_step(&reply, now, deadline), expected, "{reply:?}");
+            assert_eq!(create_step(&reply, now, deadline, unsettled), expected, "{reply:?} {unsettled}");
+        }
+    }
+
+    #[test]
+    fn create_retry_delay_table() {
+        for (attempt, expected) in [
+            (0, 30_000),
+            (1, 30_000),
+            (2, 60_000),
+            (3, 120_000),
+            (4, 240_000),
+            (5, 300_000),
+            (6, 300_000),
+            (u32::MAX, 300_000),
+        ] {
+            assert_eq!(create_retry_delay(attempt), expected, "attempt {attempt}");
         }
     }
 
@@ -368,16 +401,25 @@ mod tests {
 
     #[test]
     fn callback_step_table() {
-        for (acked, now, reset, expected) in [
-            (true, 0, 0, CallbackStep::Delivered),
-            (true, 9_999_999, 1, CallbackStep::Delivered),
-            (false, 0, 0, CallbackStep::Wait(STEP_MS)),
-            (false, 899_999, 0, CallbackStep::Wait(1)),
-            (false, 900_000, 0, CallbackStep::Escalate),
-            (false, 1_000_000, 1_000_000, CallbackStep::Wait(STEP_MS)),
-            (false, 2_000_000, 1_000_000, CallbackStep::Escalate),
+        for (acked, now, reset, unreadable, expected) in [
+            (true, 0, 0, 0, CallbackStep::Delivered),
+            (true, 9_999_999, 1, 4, CallbackStep::Delivered),
+            (false, 0, 0, 0, CallbackStep::Wait(STEP_MS)),
+            (false, 899_999, 0, 0, CallbackStep::Wait(1)),
+            (false, 900_000, 0, 0, CallbackStep::Escalate),
+            (false, 1_000_000, 1_000_000, 0, CallbackStep::Wait(STEP_MS)),
+            (false, 2_000_000, 1_000_000, 0, CallbackStep::Escalate),
+            (false, 0, 0, 1, CallbackStep::Wait(30_000)),
+            (false, 0, 0, 3, CallbackStep::Wait(120_000)),
+            (false, 0, 0, 5, CallbackStep::Wait(300_000)),
+            (false, 800_000, 0, 5, CallbackStep::Wait(100_000)),
+            (false, 900_000, 0, 6, CallbackStep::Escalate),
         ] {
-            assert_eq!(callback_step(acked, now, reset), expected, "{acked} {now} {reset}");
+            assert_eq!(
+                callback_step(acked, now, reset, unreadable),
+                expected,
+                "{acked} {now} {reset} {unreadable}"
+            );
         }
     }
 

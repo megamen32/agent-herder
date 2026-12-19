@@ -445,3 +445,53 @@ fn human_request_deadline_is_retried_with_the_same_key() {
     assert_eq!(humans[0].args, humans[1].args);
     assert_eq!(relay.humans.len(), 1, "the retry returns the stored request");
 }
+
+/// Gaps between consecutive attempts of one tool, in milliseconds.
+fn gaps(attempts: &[&Attempt]) -> Vec<u64> {
+    attempts.windows(2).map(|pair| pair[1].at - pair[0].at).collect()
+}
+
+#[test]
+fn unsettled_create_retries_back_off_exponentially_capped_at_five_minutes() {
+    let source = recipe_source();
+    let mut relay = Relay {
+        create_timeout: (0, u64::MAX),
+        ..Relay::new()
+    };
+    let key = format!("limit-handoff:{RESET}:evt-backoff");
+    assert_eq!(
+        drive(&mut relay, &source, &handoff_args("rate_limited", "evt-backoff")),
+        json!("escalated")
+    );
+    let creates = relay.attempts_of("session_create");
+    assert_eq!(
+        gaps(&creates),
+        vec![30_000, 60_000, 120_000, 240_000, 300_000, 300_000, 300_000, 300_000, 250_000],
+        "30s doubling to the 300s cap, the last wait clipped to the create deadline"
+    );
+    assert_eq!(creates.last().unwrap().at, RESET + WINDOW_MS, "the last retry is at the deadline");
+    assert!(creates.iter().all(|a| a.args["request_key"] == key.as_str()), "one key throughout");
+    assert!(relay.children.is_empty(), "no child was admitted");
+    assert_eq!(relay.attempts_of("human_request_create").len(), 1, "escalated once");
+}
+
+#[test]
+fn callback_status_polls_back_off_while_the_status_read_is_unavailable() {
+    let source = recipe_source();
+    let mut relay = Relay {
+        down: (RESET, u64::MAX),
+        ..Relay::new()
+    };
+    assert_eq!(
+        drive(&mut relay, &source, &handoff_args("rate_limited", "evt-poll-backoff")),
+        json!("warning: escalation persisted; reconcile on the next recovery"),
+        "the relay is down for the escalation too, so it is persisted, not sent"
+    );
+    let polls = relay.attempts_of("session_status");
+    assert_eq!(
+        gaps(&polls),
+        vec![30_000, 60_000, 120_000, 240_000, 300_000, 150_000],
+        "status reads back off, the last wait clipped to the callback window"
+    );
+    assert_eq!(polls.last().unwrap().at, RESET + WINDOW_MS, "the last poll is at the callback deadline");
+}
