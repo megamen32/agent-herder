@@ -16,6 +16,9 @@ pub const PROFILE_FLAG: &str = "--trusted-owner-profile";
 pub struct InstanceSource {
     pub instance: String,
     pub ahap_env: BTreeMap<String, String>,
+    /// The instance's `code_home` (absolute): the HOME its runner process starts with. None when the
+    /// profile has no absolute `code_home`.
+    pub home: Option<PathBuf>,
 }
 
 /// Pure: the instance that serves the ChatGPT account of `profile`.
@@ -85,7 +88,12 @@ pub fn instance_source(document: &str) -> Option<InstanceSource> {
                 .collect()
         })
         .unwrap_or_default();
-    Some(InstanceSource { instance, ahap_env })
+    let home = owner
+        .get("code_home")
+        .and_then(serde_json::Value::as_str)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+    Some(InstanceSource { instance, ahap_env, home })
 }
 
 /// Edge: the owner profiles this process was started with, read from its own argv.
@@ -131,6 +139,7 @@ mod tests {
         InstanceSource {
             instance: instance.into(),
             ahap_env: env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+            home: None,
         }
     }
 
@@ -264,6 +273,10 @@ mod tests {
         assert_eq!(got.instance, "chatgpt-maha-srv");
         assert_eq!(got.ahap_env.get(CONFIG_KEY).map(String::as_str), Some("/c/maha.json"));
         assert!(!got.ahap_env.contains_key("N"), "non-string env values are dropped");
+        let with_home = r#"{"owner":{"kind":"chatgpt","instance":"chatgpt-maha-srv","code_home":"/h/maha","ahap_env":{}}}"#;
+        assert_eq!(instance_source(with_home).and_then(|source| source.home), Some(PathBuf::from("/h/maha")));
+        let relative_home = r#"{"owner":{"kind":"chatgpt","instance":"chatgpt-maha-srv","code_home":"maha"}}"#;
+        assert_eq!(instance_source(relative_home).and_then(|source| source.home), None);
         assert_eq!(instance_source(no_owner), None);
         assert_eq!(instance_source(not_json), None);
     }
