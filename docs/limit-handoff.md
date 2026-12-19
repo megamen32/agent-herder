@@ -13,6 +13,19 @@ the original parent, which may be outside the owner's grants.
 `AGENT_HERDER_LIMIT_HANDOFF_MODEL` on the workflow host
 overrides `opencodex/gpt-6.1-terra` for new runs.
 
+Route fields (owner state, `name: "limit-handoff"`, `key: "route"`):
+
+- `target`: the owner's Herder MCP relay target (required).
+- `instance_ref`: the exact instance from discovery (required). A ChatGPT instance goes here.
+- `escalation_ref`: an authorised operator session for queued-create timeouts (optional).
+- `model`: the create model (optional).
+  - Absent: the workflow default applies (`AGENT_HERDER_LIMIT_HANDOFF_MODEL`, else `opencodex/gpt-6.1-terra`).
+  - A non-blank string: that model is sent, replacing the default.
+  - An empty or blank string, or `null`: no model is sent, and the adapter chooses its own default.
+
+The route is applied when the recipe runs, so it is not part of the saved event input.
+Replays of a saved run read the same route state from the journal.
+
 The event producer uses the existing authorised `workflow_run` mutation, not
 the public `/hooks/` listener. Pass the **original** brief, a unique immutable
 event ID, the exact Claude parent peer and an absolute UTC reset in milliseconds.
@@ -35,7 +48,7 @@ Spaces and colons are invalid (use `evt-123`).
 `exhausted` is also accepted. If the producer cannot determine the reset,
 omit it: the workflow warns, permits ordinary readiness delivery and measures
 the escalation window from child admission. Reuse the same event ID and payload on replay.
-The route is owner state; event data cannot select a relay, instance or model.
+The route is owner state; event data cannot select a relay, instance or model (`model` included).
 The create key carries the reset into durable callback enrollment. While queued,
 the workflow checks the same create with the same key every thirty seconds.
 If still pending fifteen minutes after reset (or the first pending response

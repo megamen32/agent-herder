@@ -6,6 +6,8 @@
 //! `e2e_tests.rs` run the recipe against a fake relay and check it against these constants.
 #![allow(dead_code)] // The guest carries these rules; this module is their reference and test oracle.
 
+use serde_json::{Value, json};
+
 pub const WINDOW_MS: u64 = 900_000;
 pub const STEP_MS: u64 = 30_000;
 pub const MAX_ESCALATION_ATTEMPTS: u32 = 120;
@@ -151,9 +153,73 @@ pub fn escalation_step(reply: &EscalationReply, attempt: u32) -> EscalationStep 
     }
 }
 
+/// What the owner-side `route` state says about the create model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelChoice {
+    /// No `model` key in the route: keep the prepared default (env or built-in model).
+    Default,
+    /// A non-blank model name: send it.
+    Use(String),
+    /// An explicit empty or blank string, or null: send no model, so the adapter chooses.
+    Omit,
+}
+
+/// Reads `route.model`. A non-string value keeps the default (fail open to the prepared model).
+pub fn model_choice(route: &Value) -> ModelChoice {
+    match route.get("model") {
+        None => ModelChoice::Default,
+        Some(Value::String(model)) if !model.trim().is_empty() => ModelChoice::Use(model.clone()),
+        Some(Value::String(_) | Value::Null) => ModelChoice::Omit,
+        Some(_) => ModelChoice::Default,
+    }
+}
+
+/// Applies the choice to the create request. `Default` returns the request unchanged.
+pub fn create_with_model(mut create: Value, choice: &ModelChoice) -> Value {
+    match choice {
+        ModelChoice::Default => {}
+        ModelChoice::Use(model) => create["model"] = json!(model),
+        ModelChoice::Omit => {
+            if let Some(object) = create.as_object_mut() {
+                object.remove("model");
+            }
+        }
+    }
+    create
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_choice_table() {
+        for (route, expected) in [
+            (json!({"target":"owner"}), ModelChoice::Default),
+            (json!({"model":"chatgpt-maha"}), ModelChoice::Use("chatgpt-maha".into())),
+            (json!({"model":""}), ModelChoice::Omit),
+            (json!({"model":"  "}), ModelChoice::Omit),
+            (json!({"model":null}), ModelChoice::Omit),
+            (json!({"model":42}), ModelChoice::Default),
+            (json!(null), ModelChoice::Default),
+        ] {
+            assert_eq!(model_choice(&route), expected, "{route}");
+        }
+    }
+
+    #[test]
+    fn create_with_model_table() {
+        let prepared = json!({"prompt":"p","model":"default","request_key":"k"});
+        let without = json!({"prompt":"p","request_key":"k"});
+        for (choice, expected) in [
+            (ModelChoice::Default, prepared.clone()),
+            (ModelChoice::Use("chatgpt-maha".into()), json!({"prompt":"p","model":"chatgpt-maha","request_key":"k"})),
+            (ModelChoice::Omit, without.clone()),
+        ] {
+            assert_eq!(create_with_model(prepared.clone(), &choice), expected, "{choice:?}");
+        }
+        assert_eq!(create_with_model(without.clone(), &ModelChoice::Omit), without);
+    }
 
     #[test]
     fn carried_escalation_table() {
