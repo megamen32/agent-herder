@@ -27,13 +27,24 @@ pub enum Reading {
     Neutral,
 }
 
-/// The stored pace of one account: its pause and the last read time of each chat it saw.
+/// The last read failure of an account: its short reason, the time it happened and how many chats it hit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureNote {
+    pub reason: String,
+    pub at_ms: u64,
+    pub chats: usize,
+}
+
+/// The stored pace of one account: its pause, the last read time of each chat it saw, and the last
+/// read failure. Records written before `last_failure` existed decode with none.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pace {
     #[serde(default)]
     pub backoff: Backoff,
     #[serde(default)]
     pub last_read_ms: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<FailureNote>,
 }
 
 /// Pure: the pause after one sweep. Any pressure escalates (a server `retry_after_ms` is honored
@@ -73,16 +84,22 @@ pub fn record_reads(state: Pace, now_ms: u64, read: &[String], listed: &[String]
     for chat in read.iter().filter(|chat| listed.contains(chat)) {
         last_read_ms.insert(chat.clone(), now_ms);
     }
-    Pace { backoff: state.backoff, last_read_ms }
+    Pace { backoff: state.backoff, last_read_ms, last_failure: state.last_failure }
 }
 
-/// Pure: the one warning line of an account that is paused.
-pub fn paused_warning(profile: &str, until_ms: u64) -> String {
-    let until = i64::try_from(until_ms)
+/// Pure: the one warning line of an account that is paused. The last read failure, when stored,
+/// is named with its time, so the pause still says why it started.
+pub fn paused_warning(profile: &str, until_ms: u64, last: Option<&FailureNote>) -> String {
+    let cause = last.map_or_else(String::new, |note| format!(" (last: {} at {})", note.reason, rfc3339(note.at_ms)));
+    format!("autopilot account {profile}: paused until {} after read failures{cause}; no reads", rfc3339(until_ms))
+}
+
+/// Pure: a millisecond instant as RFC 3339 UTC, or the bare number when it is out of range.
+fn rfc3339(ms: u64) -> String {
+    i64::try_from(ms)
         .ok()
         .and_then(DateTime::from_timestamp_millis)
-        .map_or_else(|| until_ms.to_string(), |time| time.to_rfc3339());
-    format!("autopilot account {profile}: paused until {until} after read failures; no reads")
+        .map_or_else(|| ms.to_string(), |time| time.to_rfc3339())
 }
 
 #[cfg(test)]
@@ -90,11 +107,11 @@ mod tests {
     use super::*;
 
     fn pace(failures: u32, until_ms: u64) -> Pace {
-        Pace { backoff: Backoff { failures, until_ms }, last_read_ms: BTreeMap::new() }
+        Pace { backoff: Backoff { failures, until_ms }, ..Pace::default() }
     }
 
     fn with_reads(reads: &[(&str, u64)]) -> Pace {
-        Pace { backoff: Backoff::default(), last_read_ms: reads.iter().map(|(c, t)| ((*c).to_owned(), *t)).collect() }
+        Pace { last_read_ms: reads.iter().map(|(c, t)| ((*c).to_owned(), *t)).collect(), ..Pace::default() }
     }
 
     #[test]
@@ -180,11 +197,37 @@ mod tests {
     }
 
     #[test]
-    fn autopilot_pace_paused_warning_names_the_account_and_the_time() {
-        let line = paused_warning("maha", 60_000);
-        assert_eq!(
-            line,
-            "autopilot account maha: paused until 1970-01-01T00:01:00+00:00 after read failures; no reads"
-        );
+    fn autopilot_pace_paused_warning_table() {
+        let note = FailureNote { reason: "Transport: read timed out after 60 s".into(), at_ms: 30_000, chats: 2 };
+        let cases: Vec<(u64, Option<&FailureNote>, &str)> = vec![
+            (
+                60_000,
+                None,
+                "autopilot account maha: paused until 1970-01-01T00:01:00+00:00 after read failures; no reads",
+            ),
+            (
+                60_000,
+                Some(&note),
+                "autopilot account maha: paused until 1970-01-01T00:01:00+00:00 after read failures (last: Transport: read timed out after 60 s at 1970-01-01T00:00:30+00:00); no reads",
+            ),
+        ];
+        for (until_ms, last, expected) in cases {
+            assert_eq!(paused_warning("maha", until_ms, last), expected, "last={last:?}");
+        }
+    }
+
+    #[test]
+    fn autopilot_pace_failure_note_is_omitted_until_set_and_old_records_decode_without_it() {
+        let old: Pace = serde_json::from_value(serde_json::json!({"backoff": {"failures": 1, "until_ms": 5}, "last_read_ms": {}})).unwrap();
+        assert_eq!(old.last_failure, None);
+        let idle = serde_json::to_value(Pace::default()).unwrap();
+        assert!(idle.get("last_failure").is_none(), "{idle}");
+    }
+
+    #[test]
+    fn autopilot_pace_record_reads_keeps_the_failure_note() {
+        let note = FailureNote { reason: "Transport".into(), at_ms: 5, chats: 1 };
+        let state = Pace { last_failure: Some(note.clone()), ..Pace::default() };
+        assert_eq!(record_reads(state, 90, &[], &[]).last_failure, Some(note));
     }
 }

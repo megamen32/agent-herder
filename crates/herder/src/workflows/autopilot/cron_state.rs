@@ -86,6 +86,7 @@ impl PaceStore for WorkflowPace<'_> {
 mod tests {
     use super::*;
     use crate::workflows::autopilot::backoff::Backoff;
+    use crate::workflows::autopilot::pace::FailureNote;
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -93,7 +94,12 @@ mod tests {
     fn autopilot_cron_pace_decode_table() {
         let idle = json!({"backoff": {"failures": 0, "until_ms": 0}});
         let escalated = json!({"backoff": {"failures": 2, "until_ms": 5000}, "last_read_ms": {"a": 4000}});
-        let cases: [(Option<serde_json::Value>, Result<Pace, ()>); 4] = [
+        let noted = json!({
+            "backoff": {"failures": 2, "until_ms": 5000},
+            "last_read_ms": {"a": 4000},
+            "last_failure": {"reason": "Transport: read timed out after 60 s", "at_ms": 4500, "chats": 2}
+        });
+        let cases: [(Option<serde_json::Value>, Result<Pace, ()>); 5] = [
             (None, Ok(Pace::default())),
             (Some(idle), Ok(Pace::default())),
             (
@@ -101,6 +107,15 @@ mod tests {
                 Ok(Pace {
                     backoff: Backoff { failures: 2, until_ms: 5000 },
                     last_read_ms: BTreeMap::from([("a".to_owned(), 4000)]),
+                    last_failure: None,
+                }),
+            ),
+            (
+                Some(noted),
+                Ok(Pace {
+                    backoff: Backoff { failures: 2, until_ms: 5000 },
+                    last_read_ms: BTreeMap::from([("a".to_owned(), 4000)]),
+                    last_failure: Some(FailureNote { reason: "Transport: read timed out after 60 s".into(), at_ms: 4500, chats: 2 }),
                 }),
             ),
             (Some(json!("not a pace")), Err(())),
@@ -126,6 +141,7 @@ mod tests {
         let escalated = Pace {
             backoff: Backoff { failures: 3, until_ms: 42_000 },
             last_read_ms: BTreeMap::from([("chat-1".to_owned(), 41_000)]),
+            last_failure: None,
         };
         store.save("maha", &escalated).unwrap();
         assert_eq!(store.load("maha").unwrap(), escalated);

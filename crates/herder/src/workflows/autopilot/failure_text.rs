@@ -19,6 +19,12 @@ pub fn describe(error: &PassiveError, detail: Option<&str>) -> String {
     }
 }
 
+/// Pure: the reason of a failed read as one short line for the stored pace: `describe`, capped to
+/// the same length as the detail.
+pub fn reason(error: &PassiveError, detail: Option<&str>) -> String {
+    cap(&describe(error, detail))
+}
+
 /// Pure: one line of bridge text without secrets. Runs of whitespace become one space. A secret-like
 /// key (`token=`, `password:`, `authorization:`, `bearer`) keeps its name and loses its value. A
 /// value that follows its key in the next word (`token= x`, `token = x`) is replaced too. A `:`-style
@@ -225,6 +231,15 @@ mod tests {
         for (raw, expected) in cases {
             assert_eq!(sanitize(raw), expected, "raw={raw:?}");
         }
+    }
+
+    #[test]
+    fn autopilot_failure_text_reason_is_the_described_failure_capped_to_one_short_line() {
+        assert_eq!(reason(&PassiveError::Transport, Some("read timed out after 60 s")), "Transport: read timed out after 60 s");
+        assert_eq!(reason(&PassiveError::RateLimited, None), "RateLimited");
+        let long = reason(&PassiveError::Transport, Some(&"b".repeat(400)));
+        assert_eq!(long.chars().count(), MAX_DETAIL + 1);
+        assert!(long.starts_with("Transport: bbb") && long.ends_with('…'), "{long}");
     }
 
     #[test]

@@ -6,7 +6,9 @@ use super::{
     backoff::Backoff,
     cron_state::PaceStore,
     discovery::{self, Discovery},
-    pace::{self, Pace, Reading},
+    failure_text,
+    pace::{self, FailureNote, Pace, Reading},
+    visibility,
 };
 use crate::adapters::cdp::CdpTargetIdentity;
 use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
@@ -69,23 +71,59 @@ pub struct Sweep {
     pub found: Vec<Found>,
     /// Chats the listing named (read or duplicate), throttled ones included.
     pub listed: usize,
+    /// The last read failure of the account, as stored in its pace after this sweep.
+    pub last_failure: Option<FailureNote>,
 }
 
 #[derive(Debug)]
 pub enum Outcome {
     /// The flag is off: nothing was loaded, read or written.
     Off,
-    /// The account is in its pause: nothing was listed, read or written.
-    Paused { until_ms: u64 },
+    /// The account is in its pause: nothing was listed, read or written. The stored failure is
+    /// carried so the pause line can name the reason.
+    Paused { until_ms: u64, last_failure: Option<FailureNote> },
     Swept(Sweep),
+}
+
+/// Pure: the failure a sweep leaves in the account pace: the first read or listing of the sweep that
+/// was rate pressure, with its reason, the sweep time and how many chats failed. None when no read
+/// failed by pressure.
+pub fn failure_note(found: &[Found], now_ms: u64) -> Option<FailureNote> {
+    let pressed: Vec<(&Found, &PassiveError)> = found
+        .iter()
+        .filter_map(|item| match &item.result {
+            Err(error) if error_reading(error) == Reading::Pressure => Some((item, error)),
+            _ => None,
+        })
+        .collect();
+    let (first, error) = pressed.first()?;
+    Some(FailureNote {
+        reason: failure_text::reason(error, first.detail.as_deref()),
+        at_ms: now_ms,
+        chats: pressed.iter().filter(|(item, _)| item.chat.is_some()).count(),
+    })
 }
 
 /// Pure: the pace to store after a sweep. The attempted reads are stamped so the same chat is not
 /// read again within a minute; the account pause follows the readings (see `pace::after_sweep`).
-fn next_pace(pace: Pace, now_ms: u64, readings: &[Reading], read: &[String], listed: &[String]) -> Pace {
+/// A sweep with pressure stores its failure; otherwise the last stored failure is kept.
+fn next_pace(
+    pace: Pace, now_ms: u64, readings: &[Reading], read: &[String], listed: &[String], failure: Option<FailureNote>,
+) -> Pace {
     let backoff = pace::after_sweep(&pace, now_ms, readings, None);
     let stamped = pace::record_reads(pace, now_ms, read, listed);
-    Pace { backoff, last_read_ms: stamped.last_read_ms }
+    Pace { backoff, last_read_ms: stamped.last_read_ms, last_failure: failure.or(stamped.last_failure) }
+}
+
+/// Pure: the warnings of a sweep that leaves its account paused. Each chat keeps its own warning,
+/// then the pause line names the stored reason of the last failure.
+pub fn paused_sweep_warnings(profile: &str, sweep: &Sweep) -> Vec<String> {
+    sweep
+        .found
+        .iter()
+        .filter_map(|found| visibility::found_warning(profile, found.chat.as_deref(), &found.result, found.detail.as_deref()))
+        .chain(std::iter::once(pace::paused_warning(profile, sweep.backoff.until_ms, sweep.last_failure.as_ref())))
+        .collect()
 }
 
 /// Edge: one account's sweep. Off writes nothing; a paused account touches nothing; otherwise the
@@ -105,9 +143,9 @@ pub async fn tick<B: PaceStore>(
     }
     let pace = store.load(profile)?;
     if let Gate::Wait { until_ms } = gate(true, &pace, now_ms) {
-        return Ok(Outcome::Paused { until_ms });
+        return Ok(Outcome::Paused { until_ms, last_failure: pace.last_failure });
     }
-    let (next, sweep) = match discovery::discover(mcp, identity, account, &pace, now_ms).await {
+    let (found, read, named) = match discovery::discover(mcp, identity, account, &pace, now_ms).await {
         Ok(Discovery { chats, listed, read, details }) => {
             let found: Vec<Found> = chats
                 .into_iter()
@@ -116,22 +154,19 @@ pub async fn tick<B: PaceStore>(
                     Found { profile: profile.to_owned(), chat: Some(chat), result, detail }
                 })
                 .collect();
-            let readings: Vec<Reading> = found.iter().map(|item| reading(&item.result)).collect();
-            let next = next_pace(pace.clone(), now_ms, &readings, &read, &listed);
-            (next, (found, listed.len()))
+            (found, read, listed)
         }
         Err(failure) => {
-            let readings = [error_reading(&failure.error)];
-            let next = next_pace(pace.clone(), now_ms, &readings, &[], &[]);
             let found = vec![Found { profile: profile.to_owned(), chat: None, result: Err(failure.error), detail: Some(failure.detail) }];
-            (next, (found, 0))
+            (found, Vec::new(), Vec::new())
         }
     };
+    let readings: Vec<Reading> = found.iter().map(|item| reading(&item.result)).collect();
+    let next = next_pace(pace.clone(), now_ms, &readings, &read, &named, failure_note(&found, now_ms));
     if next != pace {
         store.save(profile, &next)?;
     }
-    let (found, listed) = sweep;
-    Ok(Outcome::Swept(Sweep { backoff: next.backoff, found, listed }))
+    Ok(Outcome::Swept(Sweep { backoff: next.backoff, found, listed: named.len(), last_failure: next.last_failure }))
 }
 
 #[cfg(test)]
@@ -225,14 +260,78 @@ mod tests {
 
     fn paused_until(outcome: &Outcome) -> Option<u64> {
         match outcome {
-            Outcome::Paused { until_ms } => Some(*until_ms),
+            Outcome::Paused { until_ms, .. } => Some(*until_ms),
             _ => None,
         }
     }
 
+    fn found_item(chat: Option<&str>, result: Result<Option<ConversationSnapshot>, PassiveError>, detail: Option<&str>) -> Found {
+        Found { profile: "maha".into(), chat: chat.map(str::to_owned), result, detail: detail.map(str::to_owned) }
+    }
+
+    #[test]
+    fn autopilot_cron_failure_note_table() {
+        let snapshot = || ConversationSnapshot { messages: Vec::new(), omitted: None, contiguous_tail_start: None };
+        let note = |reason: &str, chats: usize| Some(FailureNote { reason: reason.into(), at_ms: 500, chats });
+        let cases: Vec<(Vec<Found>, Option<FailureNote>)> = vec![
+            (vec![], None),
+            (vec![found_item(Some("a"), Ok(Some(snapshot())), None)], None),
+            (vec![found_item(Some("a"), Ok(None), None), found_item(Some("b"), Err(PassiveError::Duplicate), None)], None),
+            (vec![found_item(Some("a"), Err(PassiveError::AccountChanged), None)], None),
+            (
+                vec![found_item(Some("a"), Err(PassiveError::Transport), Some("read timed out after 60 s"))],
+                note("Transport: read timed out after 60 s", 1),
+            ),
+            (
+                vec![
+                    found_item(Some("a"), Ok(Some(snapshot())), None),
+                    found_item(Some("b"), Err(PassiveError::RateLimited), None),
+                    found_item(Some("c"), Err(PassiveError::Transport), None),
+                ],
+                note("RateLimited", 2),
+            ),
+            (vec![found_item(None, Err(PassiveError::Transport), Some("browser_chat_unreachable"))], note("Transport: browser_chat_unreachable", 0)),
+        ];
+        for (found, expected) in cases {
+            assert_eq!(failure_note(&found, 500), expected, "found={found:?}");
+        }
+    }
+
+    #[test]
+    fn autopilot_cron_failing_sweep_keeps_the_chat_warning_and_names_the_pause_with_its_reason() {
+        let store = Store::default();
+        let bridge = Bridge::with_chats(&["a"]);
+        let Outcome::Swept(sweep) = sweep_at(&store, &bridge, 0, "maha") else { panic!("the failing sweep runs") };
+        assert_eq!(
+            paused_sweep_warnings("maha", &sweep),
+            vec![
+                "chat a: read failed (Transport); not settled, retried on the next sweep".to_owned(),
+                "autopilot account maha: paused until 1970-01-01T00:01:00+00:00 after read failures (last: Transport at 1970-01-01T00:00:00+00:00); no reads"
+                    .to_owned(),
+            ]
+        );
+        assert_eq!(
+            store.paces.borrow()["maha"].last_failure,
+            Some(FailureNote { reason: "Transport".into(), at_ms: 0, chats: 1 }),
+            "the reason is stored in the account pace"
+        );
+    }
+
+    #[test]
+    fn autopilot_cron_next_paused_sweep_warning_still_names_the_stored_reason() {
+        let store = Store::default();
+        let bridge = Bridge::with_chats(&["a"]);
+        sweep_at(&store, &bridge, 0, "maha");
+        let Outcome::Paused { until_ms, last_failure } = sweep_at(&store, &bridge, 30_000, "maha") else { panic!("the account is paused") };
+        assert_eq!(
+            pace::paused_warning("maha", until_ms, last_failure.as_ref()),
+            "autopilot account maha: paused until 1970-01-01T00:01:00+00:00 after read failures (last: Transport at 1970-01-01T00:00:00+00:00); no reads"
+        );
+    }
+
     #[test]
     fn autopilot_cron_flag_off_neither_reads_nor_writes() {
-        let store = Store::holding("maha", Pace { backoff: Backoff { failures: 4, until_ms: 9 }, last_read_ms: BTreeMap::new() });
+        let store = Store::holding("maha", Pace { backoff: Backoff { failures: 4, until_ms: 9 }, ..Pace::default() });
         let bridge = Bridge::with_chats(&["a"]);
         let outcome = block(tick(false, &store, 0, bridge.clone(), identity(), "maha", "acct")).unwrap();
         assert!(matches!(outcome, Outcome::Off));
@@ -284,7 +383,7 @@ mod tests {
 
     #[test]
     fn autopilot_cron_two_accounts_pause_independently() {
-        let store = Store::holding("a", Pace { backoff: Backoff { failures: 1, until_ms: 1_000_000 }, last_read_ms: BTreeMap::new() });
+        let store = Store::holding("a", Pace { backoff: Backoff { failures: 1, until_ms: 1_000_000 }, ..Pace::default() });
         let bridge = Bridge::with_chats(&["x"]);
         assert_eq!(paused_until(&sweep_at(&store, &bridge, 0, "a")), Some(1_000_000));
         assert_eq!(bridge.calls().len(), 0, "the paused account made no browser call");
@@ -297,7 +396,7 @@ mod tests {
     #[test]
     fn autopilot_cron_per_chat_minimum_interval_skips_a_chat_read_within_sixty_seconds() {
         let recent = BTreeMap::from([("a".to_owned(), 50_000), ("b".to_owned(), 50_000)]);
-        let store = Store::holding("maha", Pace { backoff: Backoff::default(), last_read_ms: recent });
+        let store = Store::holding("maha", Pace { last_read_ms: recent, ..Pace::default() });
         let bridge = Bridge::with_chats(&["a", "b"]);
         let throttled = sweep_at(&store, &bridge, 60_000, "maha");
         assert!(matches!(throttled, Outcome::Swept(_)), "{throttled:?}");
