@@ -1,3 +1,4 @@
+pub(crate) fn diag_emit(line: &str) { diag::emit(line); }
 mod rendered; mod foreign_draft; mod model; mod model_step; mod receipt_step; mod diag;
 use std::{collections::HashSet, hash::{BuildHasher, RandomState}, time::Duration};
 

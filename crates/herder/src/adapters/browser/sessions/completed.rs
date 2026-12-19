@@ -196,19 +196,32 @@ async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit:
     if config.provider != Provider::ChatGpt || config.bezbrowser.is_none() {
         return Err(RpcError::Missing);
     }
+    use super::bounded_read::stage_line;
+    use crate::adapters::chatgpt::diag_emit;
     let (remote, session) = (remote.to_owned(), session.to_owned());
-    super::bounded_read::within(
+    let started = std::time::Instant::now();
+    let result = super::bounded_read::within(
         super::bounded_read::BUDGET,
-        tab_open::open(config, super::super::tab_choice::Intent::Fresh),
+        async {
+            let page = tab_open::open(config, super::super::tab_choice::Intent::Fresh).await;
+            diag_emit(&stage_line("open", started, page.is_ok()));
+            page
+        },
         move |page: &mut Page| {
             Box::pin(async move {
-                page.open_conversation(&remote).await?;
-                page.messages(&remote, &session, limit).await
+                let opened = page.open_conversation(&remote).await;
+                diag_emit(&stage_line("navigate", started, opened.is_ok()));
+                opened?;
+                let rows = page.messages(&remote, &session, limit).await;
+                diag_emit(&stage_line("messages", started, rows.is_ok()));
+                rows
             })
         },
         |page| Box::pin(page.close_created()),
     )
-    .await
+    .await;
+    diag_emit(&stage_line("done", started, result.is_ok()));
+    result
 }
 
 // Only an explicit send may restore an evicted chat; a read opens a short-lived tab only for a bound conversation.

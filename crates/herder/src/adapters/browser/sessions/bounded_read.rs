@@ -8,6 +8,11 @@ use tokio::time::{Instant, timeout_at};
 /// Below the owner's 20 s response deadline, with room left for the close.
 pub(super) const BUDGET: Duration = Duration::from_secs(12);
 
+/// One diag line per stage of the open-tab read, so a read that overruns its budget shows where.
+pub(super) fn stage_line(stage: &str, started: std::time::Instant, ok: bool) -> String {
+    format!("chatgpt read-open stage={stage} ms={} {}", started.elapsed().as_millis(), if ok { "ok" } else { "failed" })
+}
+
 pub(super) type Step<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Open a resource, use it, and always close it; the open and the use share `budget`.
@@ -51,6 +56,15 @@ mod tests {
         .await;
         let seen = log.lock().unwrap().clone();
         (result, seen)
+    }
+
+    #[test]
+    fn a_stage_line_names_the_stage_its_time_and_its_outcome() {
+        let started = std::time::Instant::now();
+        let line = stage_line("open", started, true);
+        assert!(line.starts_with("chatgpt read-open stage=open ms="), "{line}");
+        assert!(line.ends_with(" ok"), "{line}");
+        assert!(stage_line("messages", started, false).ends_with(" failed"));
     }
 
     #[tokio::test]
