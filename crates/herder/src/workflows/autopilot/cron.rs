@@ -483,6 +483,45 @@ mod tests {
         }
     }
 
+    /// Fake bezbrowser: the listing names one open chat, but the owner refuses the chat's own claim
+    /// with its cooldown and the retry it names, as the per-chat read sees it.
+    struct ChatCooling {
+        retry_after_ms: u64,
+    }
+
+    impl BrowserMcp for ChatCooling {
+        fn call(&self, tool: &str, _: Value) -> Result<Value, crate::application::completion::ParentSinkError> {
+            if tool == "browser_tabs" {
+                return Ok(json!({"tabs": [{"tabId": 1, "url": "https://chatgpt.com/c/a"}]}));
+            }
+            Err(crate::application::completion::ParentSinkError {
+                code: "browser_chat_tool_error",
+                retry_at: None,
+                retry_after_ms: Some(self.retry_after_ms),
+                message: "owner_read_cooling_down".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn autopilot_cron_chat_read_cooldown_pauses_for_its_retry_and_counts_no_failure() {
+        let store = Store::default();
+        let chat_cooler = Arc::new(ChatCooling { retry_after_ms: 240_000 });
+        let Outcome::Swept(sweep) = block(tick(true, &store, 0, chat_cooler, identity(), "maha", "acct")).unwrap() else {
+            panic!("the sweep runs")
+        };
+        let jitter = cooldown_jitter(0, 240_000);
+        assert_eq!(sweep.backoff, Backoff { failures: 0, until_ms: 240_000 + jitter });
+        assert_eq!(store.paces.borrow()["maha"].backoff, Backoff { failures: 0, until_ms: 240_000 + jitter });
+        let [chat] = sweep.found.as_slice() else { panic!("one chat was read: {:?}", sweep.found) };
+        assert_eq!(chat.chat.as_deref(), Some("a"));
+        assert!(
+            matches!(chat.result, Err(PassiveError::RateLimited(Some(240_000)))),
+            "the chat is refused for the cooldown, not failed: {:?}",
+            chat.result
+        );
+    }
+
     #[test]
     fn autopilot_cron_owner_cooldown_without_retry_keeps_the_exponential_rule() {
         struct Unknown;

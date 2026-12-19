@@ -1,7 +1,12 @@
 use super::BrowserSubmitError;
 use crate::{adapters::cdp::CdpError, application::completion::ParentSinkError};
 
+/// Pure: the bridge refusal as a CDP error. A refusal that names its retry is a profile cooldown
+/// (the bridge keeps `retry_after_ms` only for cooldown codes); every other refusal keeps its kind.
 pub(super) fn map_mcp_error(error: ParentSinkError) -> CdpError {
+    if let Some(retry_after_ms) = error.retry_after_ms {
+        return CdpError::RateLimited { retry_after_ms };
+    }
     match (error.code, error.message.as_str()) {
         ("browser_chat_tool_error", "TAB_NOT_FOUND") => CdpError::TabNotFound,
         ("browser_chat_tool_error", "ROUTE_MISMATCH") => CdpError::InvalidIdentity,
@@ -88,6 +93,46 @@ impl BrowserSubmitError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn owner_cooldown_keeps_its_named_retry_and_no_other_refusal_does() {
+        use super::{CdpError, ParentSinkError, map_mcp_error};
+        let refusal = |code: &'static str, message: &str, retry_after_ms: Option<u64>| ParentSinkError {
+            code,
+            retry_at: None,
+            retry_after_ms,
+            message: message.into(),
+        };
+        for (error, expected) in [
+            (
+                refusal("browser_chat_tool_error", "owner_read_cooling_down", Some(240_000)),
+                CdpError::RateLimited { retry_after_ms: 240_000 },
+            ),
+            (
+                refusal("browser_chat_rpc_error", "rate limited", Some(5_000)),
+                CdpError::RateLimited { retry_after_ms: 5_000 },
+            ),
+            (
+                refusal("browser_chat_tool_error", "owner_read_cooling_down", None),
+                CdpError::Protocol,
+            ),
+            (
+                refusal("browser_chat_tool_error", "TAB_NOT_FOUND", None),
+                CdpError::TabNotFound,
+            ),
+            (
+                refusal("browser_chat_unreachable", "connect refused", None),
+                CdpError::Connect,
+            ),
+            (
+                refusal("browser_chat_timeout", "timed out", None),
+                CdpError::OutcomeUnknown { request_id: 0 },
+            ),
+        ] {
+            let shown = format!("{error:?}");
+            assert_eq!(map_mcp_error(error), expected, "{shown}");
+        }
+    }
+
     #[test]
     fn tab_loss_is_only_a_structured_tool_error() {
         use super::{CdpError, ParentSinkError, map_mcp_error};
