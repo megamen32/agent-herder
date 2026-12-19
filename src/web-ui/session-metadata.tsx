@@ -194,6 +194,10 @@ function leaveCrashedSession() {
   window.location.reload();
 }
 
+/** hostId сессии из ответа деталей; ответ без session не должен ронять страницу. */
+export const detailsHostId = (details: { session?: { hostId?: string } | null } | null | undefined): string | undefined =>
+  details?.session?.hostId;
+
 type BoundaryState = { error: unknown; failed: boolean };
 
 /** Ловит ошибку отрисовки, чтобы одна сломанная сессия не давала белый экран. */

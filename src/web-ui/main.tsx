@@ -19,7 +19,7 @@ import { ScheduledTasksPanel } from "./scheduled-tasks.js";
 import { LaunchPolicySettings } from "./launch-policy-settings.js";
 import { FallbackModelsSettings } from "./fallback-models-controls.js";
 import { SettingsScreen } from "./settings/settings-screen.js";
-import { SessionMetadata, AppErrorBoundary, hasModelSource } from "./session-metadata.js";
+import { SessionMetadata, AppErrorBoundary, hasModelSource, detailsHostId } from "./session-metadata.js";
 import { ServiceTierControl, ServiceTierPanel, useServiceTierControl } from "./service-tier-control.js";
 import { AutopilotGoalPanel, parseComposerGoal } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip } from "./native-permission.js";
@@ -953,7 +953,7 @@ function App() {
       if (polling || controller.signal.aborted) return;
       polling = true;
       try {
-        const entries = hostOutbox(outboxRef.current, details?.session.hostId).filter((entry) => entry.sessionKey === activeKey && isOutboxUnfinished(entry) && entry.status !== "ready" && entry.status !== "sending" && entry.status !== "unknown");
+        const entries = hostOutbox(outboxRef.current, detailsHostId(details)).filter((entry) => entry.sessionKey === activeKey && isOutboxUnfinished(entry) && entry.status !== "ready" && entry.status !== "sending" && entry.status !== "unknown");
         for (const entry of entries) {
           if (controller.signal.aborted) break;
           await pollEntry(entry);
@@ -963,7 +963,7 @@ function App() {
     poll();
     const timer = window.setInterval(poll, 2000);
     return () => { window.clearInterval(timer); controller.abort(); };
-  }, [activeKey, details?.session.hostId]);
+  }, [activeKey, detailsHostId(details)]);
   // отдельный флаг полёта для кнопки «Продолжить» (resume), не связанный с очередью отправки
   const [resumeSending, setResumeSending] = React.useState(false);
   const [stopSending, setStopSending] = React.useState(false);
@@ -1172,7 +1172,7 @@ function App() {
       setDetailsHydrating(false);
       setLatestTimingMs(undefined);
       setHydrateTimingMs(undefined);
-      setDetails((current) => current && runtimeHostId && current.session.hostId === runtimeHostId && keyOf(current.session) === key ? current : null);
+      setDetails((current) => current?.session && runtimeHostId && current.session.hostId === runtimeHostId && keyOf(current.session) === key ? current : null);
     }
     try {
       const latestStartedAt = performance.now();
@@ -1185,7 +1185,7 @@ function App() {
       if(directory.scope&&latest.session.hostId&&latest.session.hostId===directory.localHostId)void viewCache.put(directory.scope,{hostId:latest.session.hostId,harness,nativeSessionId:id},latest);
       setLatestTimingMs(performance.now() - latestStartedAt);
       setDetails((current) => {
-        if (hydrateFull || !current || current.session.hostId !== latest.session.hostId || keyOf(current.session) !== key) return latest;
+        if (hydrateFull || !current?.session || current.session.hostId !== latest.session.hostId || keyOf(current.session) !== key) return latest;
         const messages = new Map(current.messages.map((message) => [message.id, message]));
         for (const message of latest.messages) messages.set(message.id, message);
         return { ...current, ...latest, children: latest.children ?? current.children, messages: [...messages.values()].slice(-50) };
@@ -1394,7 +1394,7 @@ function App() {
   const composerModelPending = Boolean(selectedModel && activeSession?.model && selectedModel !== activeSession.model);
   const localTranscriptAddress=React.useMemo<MeshAddress|undefined>(()=>localTranscriptAddressFor(directory.localHostId,activeSession,remoteSelection),[activeSession?.harness,activeSession?.id,activeSession?.remote,directory.localHostId,remoteSelection]);
   const sessionHistoryKnownEmpty = Boolean(detailsVerified && detailsFullVerified && !cachedDetails && activeSession && details
-    && details.session.id === activeSession.id && details.session.harness === activeSession.harness
+    && details.session?.id === activeSession.id && details.session?.harness === activeSession.harness
     && details.messages.length === 0 && details.history?.complete === true && details.history.source !== "unavailable");
   const localTranscriptKey=localTranscriptAddress?JSON.stringify([localTranscriptAddress.hostId,localTranscriptAddress.harness,localTranscriptAddress.nativeSessionId]):"";
   const localTranscriptOwnerRef=React.useRef<TranscriptRequestOwner|null>(null);if(!localTranscriptOwnerRef.current)localTranscriptOwnerRef.current=new TranscriptRequestOwner(localTranscriptKey);localTranscriptOwnerRef.current.setSession(localTranscriptKey);
@@ -1424,7 +1424,7 @@ function App() {
     return()=>localTranscriptOwnerRef.current?.cancel(localTranscriptKey);
   },[localTranscriptKey,readLocalTranscript,sessionHistoryKnownEmpty]);
   useHistoryUpdates(localTranscriptAddress&&latestHistoryHarnesses.has(localTranscriptAddress.harness)?localTranscriptKey:"",
-    detailsVerified&&!cachedDetails&&details&&details.session.id===localTranscriptAddress?.nativeSessionId&&details.session.harness===localTranscriptAddress?.harness
+    detailsVerified&&!cachedDetails&&details&&details.session?.id===localTranscriptAddress?.nativeSessionId&&details.session?.harness===localTranscriptAddress?.harness
       ? details.messages.at(-1)?.id??"" : undefined,
     !!currentLocalTranscript&&!localTranscriptLoading,()=>void readLocalTranscript(undefined,"refresh"));
   const turnFocusKey=linkedTurnId&&localTranscriptAddress?JSON.stringify([localTranscriptAddress.hostId,localTranscriptAddress.harness,localTranscriptAddress.nativeSessionId,linkedTurnId]):"";
@@ -2061,7 +2061,7 @@ function App() {
   const submitOutboxEntry = async (sessionKey: string, text: string, mode: DeliveryMode, inputId: string, images?: UploadedImage[], original?: OutboxEntry) => {
     const { harness, id } = splitKey(sessionKey);
     const prior = original ?? outboxRef.current.find(entry => entry.inputId === inputId);
-    const selectedHost = detailsVerified && details?.session.harness === harness && details.session.id === id ? details.session.hostId : undefined;
+    const selectedHost = detailsVerified && details?.session?.harness === harness && details.session.id === id ? details.session.hostId : undefined;
     const hostId = deliveryHost(prior, selectedHost, resolveDetailHost(sessionCatalogRef.current, harness, id));
     if (prior && !hostId) return setOutbox(current => updateOutboxEntry(current, inputId, { status: "failed", nonRetryable: true, error: "В сохранённой записи нет адреса машины. Откройте нужный чат и создайте новое сообщение." }));
     const next = appendOutboxEntry(outboxRef.current, { inputId, sessionKey, ...(hostId && { hostId }), text, images, mode, createdAt: Date.now(), status: "ready" });
