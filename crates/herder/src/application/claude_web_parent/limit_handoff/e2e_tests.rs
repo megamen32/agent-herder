@@ -43,6 +43,12 @@ struct Relay {
     create_down: (u64, u64),
     /// Number of `session_create` replies that stay queued (`effect: pending`) before the confirmed one.
     queued_creates: usize,
+    /// The relay answers `session_create` with `gptadmin_deadline` while `create_timeout.0 <= now < create_timeout.1`.
+    create_timeout: (u64, u64),
+    /// The first `n` `session_create` calls answer `gptadmin_deadline`; the create was not admitted.
+    create_timeouts_first: usize,
+    /// The first `human_request_create` answers `gptadmin_deadline` after storing the request.
+    human_timeout_once: bool,
     /// `session_status` reports the callback as acked from this poll number on.
     acked_from_poll: usize,
     /// The first `human_request_create` is stored by the relay, but its response is lost.
@@ -127,8 +133,13 @@ impl Relay {
     }
 
     fn create(&mut self, args: &Value) -> JournalValue {
+        let attempt = self.attempts_of("session_create").len();
+        let (from, until) = self.create_timeout;
+        if attempt <= self.create_timeouts_first || (from <= self.now && self.now < until) {
+            return err("gptadmin_deadline");
+        }
         // The current attempt is already recorded, so the first `queued_creates` attempts stay queued.
-        if self.attempts_of("session_create").len() <= self.queued_creates {
+        if attempt <= self.queued_creates {
             return ok(json!({"effect": "pending"}));
         }
         let key = args["request_key"].as_str().unwrap().to_owned();
@@ -165,6 +176,9 @@ impl Relay {
         };
         if std::mem::take(&mut self.lose_human_ack_once) {
             return err("gptadmin_unavailable");
+        }
+        if std::mem::take(&mut self.human_timeout_once) {
+            return err("gptadmin_deadline");
         }
         ok(json!({"request": {"request_id": id}}))
     }
@@ -366,4 +380,68 @@ fn persisted_escalation_is_drained_on_restart_and_finished_ones_are_not_repeated
     let before = relay.attempts.len();
     assert_eq!(drive(&mut relay, &source, &args), json!("escalated"));
     assert_eq!(relay.attempts.len(), before, "a finished escalation is not sent again");
+}
+
+#[test]
+fn create_deadline_is_retried_with_the_same_key_after_a_step_and_admitted() {
+    let source = recipe_source();
+    let mut relay = Relay {
+        create_timeouts_first: 1,
+        ..Relay::new()
+    };
+    assert_eq!(
+        drive(&mut relay, &source, &handoff_args("rate_limited", "evt-deadline")),
+        json!("delivered")
+    );
+    let key = format!("limit-handoff:{RESET}:evt-deadline");
+    let creates = relay.attempts_of("session_create");
+    assert_eq!(creates.len(), 2, "one timed-out create, then the admitted retry");
+    assert!(creates.iter().all(|a| a.args["request_key"] == key.as_str()), "same key on retry");
+    assert_eq!(creates[1].at - creates[0].at, 30_000, "the retry waits one normal step");
+    assert_eq!(relay.children.len(), 1, "one child for one key");
+    assert!(relay.attempts_of("human_request_create").is_empty(), "a timeout is not an escalation");
+}
+
+#[test]
+fn create_deadline_persists_until_create_deadline_then_escalates_once() {
+    let source = recipe_source();
+    let mut relay = Relay {
+        create_timeout: (0, 2_000_000),
+        ..Relay::new()
+    };
+    let args = handoff_args("rate_limited", "evt-persist");
+    assert_eq!(drive(&mut relay, &source, &args), json!("escalated"));
+
+    let key = format!("limit-handoff:{RESET}:evt-persist");
+    let deadline = RESET + WINDOW_MS;
+    let creates = relay.attempts_of("session_create");
+    assert!(creates.len() > 2, "retried on every step until the deadline");
+    assert!(creates.iter().all(|a| a.args["request_key"] == key.as_str()), "one key throughout");
+    assert!(creates.iter().all(|a| a.at <= deadline), "no create retry after the deadline");
+    assert!(relay.children.is_empty(), "no child was admitted");
+
+    let request = json!({"session_ref": PARENT, "request_key": format!("{key}:undelivered"), "question": CREATE_QUESTION});
+    let humans = relay.attempts_of("human_request_create");
+    assert_eq!(humans.len(), 1, "escalated once, no retry");
+    assert!(humans[0].at >= deadline, "escalation starts at the create deadline");
+    assert_eq!(humans[0].args, request);
+    assert_eq!(relay.humans.len(), 1);
+}
+
+#[test]
+fn human_request_deadline_is_retried_with_the_same_key() {
+    let source = recipe_source();
+    let mut relay = Relay {
+        create_timeout: (0, 2_000_000),
+        human_timeout_once: true,
+        ..Relay::new()
+    };
+    assert_eq!(
+        drive(&mut relay, &source, &handoff_args("rate_limited", "evt-human-deadline")),
+        json!("escalated")
+    );
+    let humans = relay.attempts_of("human_request_create");
+    assert_eq!(humans.len(), 2, "one timed-out response, one keyed retry");
+    assert_eq!(humans[0].args, humans[1].args);
+    assert_eq!(relay.humans.len(), 1, "the retry returns the stored request");
 }
