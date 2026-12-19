@@ -2,6 +2,7 @@
 use crate::adapters::cdp::CdpTargetIdentity;
 use crate::adapters::chatgpt::passive::{self, ConversationSnapshot, PassiveError};
 use crate::application::browser_chat_parent::BrowserMcp;
+use crate::application::completion::ParentSinkError;
 use super::pace::{self, Pace};
 use super::read_deadline::{LISTING_DEADLINE, READ_DEADLINE, timed_out_text};
 use serde_json::{Value, json};
@@ -55,6 +56,11 @@ impl ListingFailure {
     fn transport(detail: &str) -> Self {
         Self { error: PassiveError::Transport, detail: detail.into() }
     }
+
+    /// Pure: a failed listing as the bridge reported it; a cooldown keeps its retry.
+    fn from_bridge(error: &ParentSinkError) -> Self {
+        Self { error: passive::bridge_error(error), detail: listing_detail(error.code, &error.message) }
+    }
 }
 
 /// What one account's listing settled: each read or duplicate chat with its result, the chats the
@@ -99,7 +105,7 @@ pub async fn discover(
         .await
         .map_err(|detail| ListingFailure::transport(&detail))?;
     let listed = joined.map_err(|_| ListingFailure::transport("listing task did not finish"))?;
-    let listing = listed.map_err(|error| ListingFailure::transport(&listing_detail(error.code, &error.message)))?;
+    let listing = listed.map_err(|error| ListingFailure::from_bridge(&error))?;
     let urls = tab_urls(&listing).ok_or_else(|| ListingFailure::transport("browser_tabs answer has no tab list"))?;
     let mut discovery = Discovery { chats: Vec::new(), listed: Vec::new(), read: Vec::new(), details: BTreeMap::new() };
     for candidate in candidates(&urls) {
@@ -132,6 +138,17 @@ pub async fn discover(
 mod tests {
     use super::*;
     use crate::application::completion::ParentSinkError;
+    #[test]
+    fn autopilot_discovery_listing_failure_keeps_a_bridge_cooldown_and_its_retry() {
+        let cooling = ParentSinkError { code: "browser_chat_tool_error", retry_at: None, retry_after_ms: Some(240_000), message: "owner_read_cooling_down".into() };
+        let failure = ListingFailure::from_bridge(&cooling);
+        assert_eq!(failure.error, PassiveError::RateLimited(Some(240_000)));
+        assert_eq!(failure.detail, "browser_chat_tool_error: owner_read_cooling_down");
+        let plain = ListingFailure::from_bridge(&ParentSinkError::unknown("browser_chat_unreachable"));
+        assert_eq!(plain.error, PassiveError::Transport);
+        assert_eq!(plain.detail, "browser_chat_unreachable");
+    }
+
     #[test]
     fn autopilot_discovery_only_exact_open_conversations_and_stops_duplicates() {
         let urls = ["https://chatgpt.com/c/a", "https://chatgpt.com/c/a", "https://chatgpt.com/c/b", "https://evil.com/c/c", "https://chatgpt.com/c/x/extra", "https://chatgpt.com/c/b?x=1"].map(str::to_owned);

@@ -104,7 +104,7 @@ pub fn observe<'a>(
             entry_cursor,
         },
         Ok(None) => Observation::Missing,
-        Err(PassiveError::RateLimited) => Observation::RateLimited {
+        Err(PassiveError::RateLimited(_)) => Observation::RateLimited {
             base_ms: cron::RATE_BASE_MS,
             cap_ms: cron::RATE_CAP_MS,
             jitter_ms,
@@ -254,7 +254,7 @@ mod tests {
         let others: [Reservation; 0] = [];
         let read: Result<Option<ConversationSnapshot>, PassiveError> = Ok(Some(snapshot));
         let missing: Result<Option<ConversationSnapshot>, PassiveError> = Ok(None);
-        let limited: Result<Option<ConversationSnapshot>, PassiveError> = Err(PassiveError::RateLimited);
+        let limited: Result<Option<ConversationSnapshot>, PassiveError> = Err(PassiveError::RateLimited(None));
         let broken: Result<Option<ConversationSnapshot>, PassiveError> = Err(PassiveError::Transport);
         let cases: [(&Result<Option<ConversationSnapshot>, PassiveError>, &str); 4] = [
             (&read, "view"),

@@ -7,6 +7,8 @@ pub trait ParentSink {
 pub struct ParentSinkError {
     pub code: &'static str,
     pub retry_at: Option<u64>,
+    /// The pause the bridge named for a cooldown refusal (`owner_read_cooling_down`, `rate_limited`), in ms.
+    pub retry_after_ms: Option<u64>,
     pub message: String,
 }
 impl ParentSinkError {
@@ -14,6 +16,7 @@ impl ParentSinkError {
         Self {
             code,
             retry_at: None,
+            retry_after_ms: None,
             message: code.into(),
         }
     }

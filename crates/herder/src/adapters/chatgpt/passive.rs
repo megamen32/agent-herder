@@ -154,6 +154,26 @@ mod tests {
             classify_read_error(&ChatGptReadError::ProviderStatus(500)),
             PassiveError::Transport
         );
+        assert_eq!(
+            classify_read_error(&ChatGptReadError::ProviderStatus(429)),
+            PassiveError::RateLimited(None)
+        );
+        assert_eq!(
+            classify_read_error(&ChatGptReadError::RateLimited(240_000)),
+            PassiveError::RateLimited(Some(240_000))
+        );
+    }
+    #[test]
+    fn autopilot_passive_bridge_error_keeps_only_a_named_retry_as_a_cooldown() {
+        use crate::application::completion::ParentSinkError;
+        let cases = [
+            (ParentSinkError { code: "browser_chat_tool_error", retry_at: None, retry_after_ms: Some(240_000), message: "owner_read_cooling_down".into() }, PassiveError::RateLimited(Some(240_000))),
+            (ParentSinkError { code: "browser_chat_tool_error", retry_at: None, retry_after_ms: None, message: "owner_read_cooling_down".into() }, PassiveError::Transport),
+            (ParentSinkError::unknown("browser_chat_unreachable"), PassiveError::Transport),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(bridge_error(&error), expected, "{error:?}");
+        }
     }
 }
 // Read-only discovery of an existing ChatGPT page. No creation or navigation.
@@ -161,6 +181,7 @@ use super::{ChatGptReadError, ChatGptReader};
 use crate::adapters::browser::page::{BEZBROWSER_OWNER, PageConnection};
 use crate::adapters::cdp::CdpTargetIdentity;
 use crate::application::browser_chat_parent::BrowserMcp;
+use crate::application::completion::ParentSinkError;
 use lease::{Borrowing, borrow_for};
 use serde_json::json;
 use std::sync::Arc;
@@ -214,14 +235,16 @@ pub enum PassiveError {
     Transport,
     Duplicate,
     AccountChanged,
-    RateLimited,
+    /// Refused for a cooldown; `Some` when the refusal names how long it lasts, in ms.
+    RateLimited(Option<u64>),
 }
 fn classify_read_error(error: &ChatGptReadError) -> PassiveError {
     match error {
         ChatGptReadError::AccountMismatch | ChatGptReadError::WrongOrigin => {
             PassiveError::AccountChanged
         }
-        ChatGptReadError::RateLimited(_) | ChatGptReadError::ProviderStatus(429) => PassiveError::RateLimited,
+        ChatGptReadError::RateLimited(retry_after_ms) => PassiveError::RateLimited(Some(*retry_after_ms)),
+        ChatGptReadError::ProviderStatus(429) => PassiveError::RateLimited(None),
         _ => PassiveError::Transport,
     }
 }
@@ -426,6 +449,11 @@ impl PassiveReader {
         self.reader.close().await;
     }
 }
+/// Pure: the passive kind of a bridge error. A cooldown the bridge named keeps its retry; anything
+/// else is a transport failure.
+pub fn bridge_error(error: &ParentSinkError) -> PassiveError {
+    error.retry_after_ms.map_or(PassiveError::Transport, |retry_after_ms| PassiveError::RateLimited(Some(retry_after_ms)))
+}
 fn read_account_pin(account: &str) -> String {
     account.to_ascii_lowercase()
 }
@@ -469,7 +497,7 @@ async fn observe_mode(
     })
     .await
     .map_err(|_| PassiveError::Transport)?
-    .map_err(|_| PassiveError::Transport)?;
+    .map_err(|error| bridge_error(&error))?;
     let tabs = listing
         .as_array()
         .or_else(|| listing["tabs"].as_array())

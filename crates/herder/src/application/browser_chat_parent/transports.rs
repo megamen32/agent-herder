@@ -54,6 +54,7 @@ impl BrowserMcp for HttpBrowserMcp {
                     return Err(ParentSinkError {
                         code: "browser_chat_http_error",
                         retry_at: None,
+                        retry_after_ms: None,
                         message: format!("bezbrowser answered HTTP {}", status.as_u16()),
                     });
                 }

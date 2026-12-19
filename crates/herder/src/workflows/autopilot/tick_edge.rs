@@ -185,16 +185,17 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
             .map_err(|error| error.to_string())?;
         let sweep = match outcome {
             cron::Outcome::Off => continue,
-            cron::Outcome::Paused { until_ms } => {
-                warnings.push(pace::paused_warning(&account.profile, until_ms));
+            cron::Outcome::Paused { until_ms, last_failure } => {
+                warnings.push(pace::paused_warning(&account.profile, until_ms, last_failure.as_ref()));
                 continue;
             }
             cron::Outcome::Swept(sweep) => sweep,
         };
         swept = true;
         // A paused account settles no chat: the failed reads of this sweep send nothing and write nothing.
+        // The sweep that starts the pause still warns about each chat, then names the pause and its reason.
         if sweep.backoff.until_ms > now_ms {
-            warnings.push(pace::paused_warning(&account.profile, sweep.backoff.until_ms));
+            warnings.extend(cron::paused_sweep_warnings(&account.profile, &sweep));
             continue;
         }
         // The first listed sweep of an account stores its chats as the baseline. Those chats keep the

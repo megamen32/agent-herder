@@ -128,6 +128,42 @@ pub fn receipt(session: &str, lease: &Lease) -> Value {
     })
 }
 
+/// Cooldown refusals of the owner or the bridge. Only these carry their `retry_after_ms` onward.
+const COOLDOWN_CODES: [&str; 2] = ["owner_read_cooling_down", "rate_limited"];
+
+/// Pure: the bridge error of a failed tool result. An owner refusal names its code at the top level
+/// (`code`, `retry_after_ms`); a tool error names `error.code` or `error.message`. The retry is kept
+/// only for a cooldown code.
+pub fn tool_error(content: &Value) -> ParentSinkError {
+    let owner = content["code"].as_str();
+    let retry_after_ms = owner.filter(|code| COOLDOWN_CODES.contains(code)).and(content["retry_after_ms"].as_u64());
+    ParentSinkError {
+        code: "browser_chat_tool_error",
+        retry_at: None,
+        retry_after_ms,
+        message: content["error"]["code"]
+            .as_str()
+            .or_else(|| content["error"]["message"].as_str())
+            .or(owner)
+            .unwrap_or("tool error")
+            .into(),
+    }
+}
+
+/// Pure: the bridge error of a JSON-RPC error object. A rate limit names its retry in `data`.
+pub fn rpc_error(error: &Value) -> ParentSinkError {
+    let retry_after_ms = error["data"]["error"]
+        .as_str()
+        .filter(|code| COOLDOWN_CODES.contains(code))
+        .and(error["data"]["retry_after_ms"].as_u64());
+    ParentSinkError {
+        code: "browser_chat_rpc_error",
+        retry_at: None,
+        retry_after_ms,
+        message: error["message"].as_str().unwrap_or("rpc error").into(),
+    }
+}
+
 /// The result of one JSON-RPC `tools/call`, from either a JSON body or a
 /// Streamable HTTP event stream.
 pub fn parse_tool_response(body: &str) -> Result<Value, ParentSinkError> {
@@ -139,11 +175,7 @@ pub fn parse_tool_response(body: &str) -> Result<Value, ParentSinkError> {
             .ok_or(ParentSinkError::unknown("browser_chat_invalid_response"))
     })?;
     if let Some(error) = message.get("error") {
-        return Err(ParentSinkError {
-            code: "browser_chat_rpc_error",
-            retry_at: None,
-            message: error["message"].as_str().unwrap_or("rpc error").into(),
-        });
+        return Err(rpc_error(error));
     }
     let result = &message["result"];
     let content = result
@@ -156,15 +188,51 @@ pub fn parse_tool_response(body: &str) -> Result<Value, ParentSinkError> {
         })
         .unwrap_or(Value::Null);
     if result["isError"] == true || content.get("error").is_some() {
-        return Err(ParentSinkError {
-            code: "browser_chat_tool_error",
-            retry_at: None,
-            message: content["error"]["code"]
-                .as_str()
-                .or_else(|| content["error"]["message"].as_str())
-                .unwrap_or("tool error")
-                .into(),
-        });
+        return Err(tool_error(&content));
     }
     Ok(content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn failed(structured: Value) -> Result<Value, ParentSinkError> {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "result": {"isError": true, "structuredContent": structured.clone(),
+            "content": [{"type": "text", "text": structured.to_string()}]}});
+        parse_tool_response(&body.to_string())
+    }
+
+    #[test]
+    fn autopilot_wire_owner_refusals_keep_their_code_and_only_a_cooldown_keeps_its_retry() {
+        let cooldown = json!({"code": "owner_read_cooling_down", "owner": "a", "stage": "owner", "error": "cooling_down",
+            "effect": "none", "retry_after_ms": 240_000, "message": "Owner reads are cooling down"});
+        let queue_full = json!({"code": "owner_queue_full", "owner": null, "stage": "queue", "error": "full",
+            "effect": "none", "retry_after_ms": 250, "message": "Owner queue is full"});
+        let no_retry = json!({"code": "owner_read_cooling_down", "owner": "a", "stage": "owner", "error": "cooling_down", "effect": "none"});
+        let tab_missing = json!({"error": {"code": "TAB_NOT_FOUND"}});
+        let cases = [
+            (cooldown, Some(240_000), "owner_read_cooling_down"),
+            (queue_full, None, "owner_queue_full"),
+            (no_retry, None, "owner_read_cooling_down"),
+            (tab_missing, None, "TAB_NOT_FOUND"),
+        ];
+        for (structured, retry, message) in cases {
+            let error = failed(structured.clone()).unwrap_err();
+            assert_eq!(error.retry_after_ms, retry, "{structured}");
+            assert_eq!(error.message, message, "{structured}");
+            assert_eq!(error.code, "browser_chat_tool_error", "{structured}");
+        }
+    }
+
+    #[test]
+    fn autopilot_wire_rpc_rate_limit_keeps_its_retry() {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "provider rate limit",
+            "data": {"error": "rate_limited", "retry_after_ms": 4_200}}});
+        let error = parse_tool_response(&body.to_string()).unwrap_err();
+        assert_eq!((error.code, error.retry_after_ms), ("browser_chat_rpc_error", Some(4_200)));
+        let plain = json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "nope"}});
+        assert_eq!(parse_tool_response(&plain.to_string()).unwrap_err().retry_after_ms, None);
+    }
 }

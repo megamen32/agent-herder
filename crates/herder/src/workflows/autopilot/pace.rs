@@ -19,33 +19,79 @@ pub enum Reading {
     Read,
     /// The chat has no open tab; nothing was read, but the browser answered.
     Absent,
-    /// The provider or the bridge refused or dropped the read: rate pressure for the account.
+    /// Transport failure of the bridge or the browser: rate pressure for the account, which
+    /// doubles the pause on each consecutive occurrence.
     Pressure,
+    /// The provider or the owner refused for a cooldown that names its retry: the account waits
+    /// exactly that long, and the refusal is not a failure of the account.
+    Cooldown { retry_after_ms: u64 },
     /// A failure that is not pressure (account changed, wrong origin).
     Failed,
     /// Not a read failure (a duplicate tab is skipped by the sweep itself).
     Neutral,
 }
 
-/// The stored pace of one account: its pause and the last read time of each chat it saw.
+/// The last read failure of an account: its short reason, the time it happened and how many chats it hit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureNote {
+    pub reason: String,
+    pub at_ms: u64,
+    pub chats: usize,
+}
+
+/// The stored pace of one account: its pause, the last read time of each chat it saw, and the last
+/// read failure. Records written before `last_failure` existed decode with none.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pace {
     #[serde(default)]
     pub backoff: Backoff,
     #[serde(default)]
     pub last_read_ms: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<FailureNote>,
 }
 
-/// Pure: the pause after one sweep. Any pressure escalates (a server `retry_after_ms` is honored
-/// as given, otherwise the exponential schedule applies); a sweep with a read and no failure
-/// resets it; anything else keeps the stored pause.
-pub fn after_sweep(state: &Pace, now_ms: u64, readings: &[Reading], retry_after_ms: Option<u64>) -> Backoff {
+/// Largest deterministic jitter added to a cooldown pause.
+pub const JITTER_CAP_MS: u64 = 2_000;
+
+/// Pure: the jitter added to a cooldown pause. It is at most a tenth of the retry and `JITTER_CAP_MS`,
+/// and a fixed function of the sweep time and the retry, so the same inputs always give the same pause.
+pub fn cooldown_jitter(now_ms: u64, retry_after_ms: u64) -> u64 {
+    let cap = JITTER_CAP_MS.min(retry_after_ms / 10);
+    if cap == 0 {
+        return 0;
+    }
+    // SplitMix64 finaliser: spreads the sweep time over the jitter range.
+    let mut mixed = now_ms.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (mixed ^ (mixed >> 31)) % (cap + 1)
+}
+
+/// Pure: the instant a cooldown of `retry_after_ms` seen at `now_ms` ends, with its jitter.
+fn cooldown_until(now_ms: u64, retry_after_ms: u64) -> u64 {
+    now_ms.saturating_add(retry_after_ms).saturating_add(cooldown_jitter(now_ms, retry_after_ms))
+}
+
+/// Pure: the pause after one sweep. Transport pressure escalates the exponential schedule, and a
+/// cooldown with a known retry pauses until that retry (the longest one of the sweep). When both
+/// occur, the later of the two instants wins, but only transport counts as a failure. A sweep with a
+/// read and no failure resets the pause; anything else keeps the stored pause.
+pub fn after_sweep(state: &Pace, now_ms: u64, readings: &[Reading]) -> Backoff {
     let current = state.backoff;
+    let cooled_until = readings
+        .iter()
+        .filter_map(|reading| match reading {
+            Reading::Cooldown { retry_after_ms } => Some(cooldown_until(now_ms, *retry_after_ms)),
+            _ => None,
+        })
+        .max();
     if readings.contains(&Reading::Pressure) {
-        return match retry_after_ms {
-            Some(retry) => Backoff { failures: current.failures.saturating_add(1), until_ms: now_ms.saturating_add(retry) },
-            None => super::backoff::rate_limited(current, now_ms, BASE_MS, CAP_MS, 0),
-        };
+        let step = super::backoff::rate_limited(current, now_ms, BASE_MS, CAP_MS, 0);
+        return Backoff { failures: step.failures, until_ms: cooled_until.map_or(step.until_ms, |until| until.max(step.until_ms)) };
+    }
+    if let Some(until_ms) = cooled_until {
+        return Backoff { failures: current.failures, until_ms };
     }
     let fully_read = readings.iter().any(|reading| matches!(reading, Reading::Read | Reading::Absent))
         && !readings.contains(&Reading::Failed);
@@ -73,16 +119,22 @@ pub fn record_reads(state: Pace, now_ms: u64, read: &[String], listed: &[String]
     for chat in read.iter().filter(|chat| listed.contains(chat)) {
         last_read_ms.insert(chat.clone(), now_ms);
     }
-    Pace { backoff: state.backoff, last_read_ms }
+    Pace { backoff: state.backoff, last_read_ms, last_failure: state.last_failure }
 }
 
-/// Pure: the one warning line of an account that is paused.
-pub fn paused_warning(profile: &str, until_ms: u64) -> String {
-    let until = i64::try_from(until_ms)
+/// Pure: the one warning line of an account that is paused. The last read failure, when stored,
+/// is named with its time, so the pause still says why it started.
+pub fn paused_warning(profile: &str, until_ms: u64, last: Option<&FailureNote>) -> String {
+    let cause = last.map_or_else(String::new, |note| format!(" (last: {} at {})", note.reason, rfc3339(note.at_ms)));
+    format!("autopilot account {profile}: paused until {} after read failures{cause}; no reads", rfc3339(until_ms))
+}
+
+/// Pure: a millisecond instant as RFC 3339 UTC, or the bare number when it is out of range.
+fn rfc3339(ms: u64) -> String {
+    i64::try_from(ms)
         .ok()
         .and_then(DateTime::from_timestamp_millis)
-        .map_or_else(|| until_ms.to_string(), |time| time.to_rfc3339());
-    format!("autopilot account {profile}: paused until {until} after read failures; no reads")
+        .map_or_else(|| ms.to_string(), |time| time.to_rfc3339())
 }
 
 #[cfg(test)]
@@ -90,42 +142,68 @@ mod tests {
     use super::*;
 
     fn pace(failures: u32, until_ms: u64) -> Pace {
-        Pace { backoff: Backoff { failures, until_ms }, last_read_ms: BTreeMap::new() }
+        Pace { backoff: Backoff { failures, until_ms }, ..Pace::default() }
     }
 
     fn with_reads(reads: &[(&str, u64)]) -> Pace {
-        Pace { backoff: Backoff::default(), last_read_ms: reads.iter().map(|(c, t)| ((*c).to_owned(), *t)).collect() }
+        Pace { last_read_ms: reads.iter().map(|(c, t)| ((*c).to_owned(), *t)).collect(), ..Pace::default() }
     }
 
     #[test]
     fn autopilot_pace_after_sweep_table() {
         use Reading::*;
-        let cases: Vec<(Pace, u64, Vec<Reading>, Option<u64>, Backoff)> = vec![
-            // First pressure: one minute, then the state counts one failure.
-            (pace(0, 0), 0, vec![Pressure], None, Backoff { failures: 1, until_ms: 60_000 }),
-            // Second consecutive pressure doubles to two minutes.
-            (pace(1, 60_000), 60_000, vec![Pressure], None, Backoff { failures: 2, until_ms: 180_000 }),
+        let cases: Vec<(Pace, u64, Vec<Reading>, Backoff)> = vec![
+            // First transport pressure: one minute, then the state counts one failure.
+            (pace(0, 0), 0, vec![Pressure], Backoff { failures: 1, until_ms: 60_000 }),
+            // Second consecutive transport pressure doubles to two minutes.
+            (pace(1, 60_000), 60_000, vec![Pressure], Backoff { failures: 2, until_ms: 180_000 }),
             // Third doubles to four minutes.
-            (pace(2, 180_000), 180_000, vec![Pressure], None, Backoff { failures: 3, until_ms: 420_000 }),
+            (pace(2, 180_000), 180_000, vec![Pressure], Backoff { failures: 3, until_ms: 420_000 }),
             // The schedule is capped at thirty minutes.
-            (pace(5, 0), 0, vec![Pressure], None, Backoff { failures: 6, until_ms: CAP_MS }),
-            (pace(40, 0), 0, vec![Pressure], None, Backoff { failures: 41, until_ms: CAP_MS }),
-            // Server retry hint is honored as given and still counts as a failure.
-            (pace(0, 0), 1_000, vec![Pressure], Some(5_000), Backoff { failures: 1, until_ms: 6_000 }),
-            (pace(3, 0), 0, vec![Pressure], Some(7_000_000), Backoff { failures: 4, until_ms: 7_000_000 }),
+            (pace(5, 0), 0, vec![Pressure], Backoff { failures: 6, until_ms: CAP_MS }),
+            (pace(40, 0), 0, vec![Pressure], Backoff { failures: 41, until_ms: CAP_MS }),
             // Pressure anywhere in the sweep escalates, even next to successful reads.
-            (pace(1, 60_000), 60_000, vec![Read, Pressure], None, Backoff { failures: 2, until_ms: 180_000 }),
+            (pace(1, 60_000), 60_000, vec![Read, Pressure], Backoff { failures: 2, until_ms: 180_000 }),
+            // A cooldown with a known retry pauses until that retry and does not count as a failure.
+            (pace(0, 0), 1_000, vec![Cooldown { retry_after_ms: 240_000 }], Backoff { failures: 0, until_ms: 241_000 + cooldown_jitter(1_000, 240_000) }),
+            (pace(3, 0), 0, vec![Cooldown { retry_after_ms: 240_000 }], Backoff { failures: 3, until_ms: 240_000 + cooldown_jitter(0, 240_000) }),
+            // Several cooldowns: the longest retry wins; still no failure counted.
+            (pace(2, 0), 0, vec![Cooldown { retry_after_ms: 5_000 }, Cooldown { retry_after_ms: 7_000_000 }], Backoff { failures: 2, until_ms: 7_000_000 + cooldown_jitter(0, 7_000_000) }),
+            // Mixed: the larger of the exponential pause and the cooldown; only transport counts.
+            (pace(1, 60_000), 60_000, vec![Pressure, Cooldown { retry_after_ms: 10_000 }], Backoff { failures: 2, until_ms: 180_000 }),
+            (pace(1, 60_000), 60_000, vec![Pressure, Cooldown { retry_after_ms: 600_000 }], Backoff { failures: 2, until_ms: 660_000 + cooldown_jitter(60_000, 600_000) }),
+            // A cooldown after a successful read is still a cooldown, not a success.
+            (pace(2, 180_000), 200_000, vec![Read, Cooldown { retry_after_ms: 30_000 }], Backoff { failures: 2, until_ms: 230_000 + cooldown_jitter(200_000, 30_000) }),
             // A fully successful sweep resets the schedule.
-            (pace(2, 180_000), 200_000, vec![Read, Absent], None, Backoff::default()),
-            (pace(2, 180_000), 200_000, vec![Read, Neutral], None, Backoff::default()),
+            (pace(2, 180_000), 200_000, vec![Read, Absent], Backoff::default()),
+            (pace(2, 180_000), 200_000, vec![Read, Neutral], Backoff::default()),
             // Other failures and empty sweeps keep the stored pause.
-            (pace(2, 180_000), 200_000, vec![Absent, Failed], None, pace(2, 180_000).backoff),
-            (pace(2, 180_000), 200_000, vec![Neutral], None, pace(2, 180_000).backoff),
-            (pace(2, 180_000), 200_000, vec![], None, pace(2, 180_000).backoff),
+            (pace(2, 180_000), 200_000, vec![Absent, Failed], pace(2, 180_000).backoff),
+            (pace(2, 180_000), 200_000, vec![Neutral], pace(2, 180_000).backoff),
+            (pace(2, 180_000), 200_000, vec![], pace(2, 180_000).backoff),
         ];
-        for (state, now, readings, retry, expected) in cases {
-            assert_eq!(after_sweep(&state, now, &readings, retry), expected, "state={state:?} readings={readings:?}");
+        for (state, now, readings, expected) in cases {
+            assert_eq!(after_sweep(&state, now, &readings), expected, "state={state:?} readings={readings:?}");
         }
+    }
+
+    #[test]
+    fn autopilot_pace_cooldown_jitter_is_deterministic_small_and_bounded() {
+        for (now, retry) in [(0, 0), (0, 5_000), (123, 240_000), (u64::MAX - 1, 240_000), (9, 7_000_000)] {
+            let jitter = cooldown_jitter(now, retry);
+            assert_eq!(jitter, cooldown_jitter(now, retry), "same inputs, same jitter");
+            assert!(jitter <= JITTER_CAP_MS, "jitter {jitter} for retry {retry}");
+            assert!(jitter <= retry / 10, "jitter {jitter} is at most a tenth of retry {retry}");
+        }
+        assert_eq!(cooldown_jitter(0, 0), 0, "no retry, no jitter");
+        assert_eq!(cooldown_jitter(0, 1_000_000), cooldown_jitter(0, 1_000_000));
+    }
+
+    #[test]
+    fn autopilot_pace_cooldown_pause_saturates_at_the_clock_limit() {
+        let next = after_sweep(&pace(0, 0), u64::MAX - 5, &[Reading::Cooldown { retry_after_ms: u64::MAX }]);
+        assert_eq!(next.until_ms, u64::MAX);
+        assert_eq!(next.failures, 0);
     }
 
     #[test]
@@ -134,13 +212,13 @@ mod tests {
         let mut pauses = Vec::new();
         let mut now = 0;
         for _ in 0..8 {
-            let next = after_sweep(&state, now, &[Reading::Pressure], None);
+            let next = after_sweep(&state, now, &[Reading::Pressure]);
             pauses.push((next.until_ms - now) / 60_000);
             now = next.until_ms;
             state.backoff = next;
         }
         assert_eq!(pauses, vec![1, 2, 4, 8, 16, 30, 30, 30]);
-        assert_eq!(after_sweep(&state, now, &[Reading::Read], None), Backoff::default());
+        assert_eq!(after_sweep(&state, now, &[Reading::Read]), Backoff::default());
     }
 
     #[test]
@@ -180,11 +258,37 @@ mod tests {
     }
 
     #[test]
-    fn autopilot_pace_paused_warning_names_the_account_and_the_time() {
-        let line = paused_warning("maha", 60_000);
-        assert_eq!(
-            line,
-            "autopilot account maha: paused until 1970-01-01T00:01:00+00:00 after read failures; no reads"
-        );
+    fn autopilot_pace_paused_warning_table() {
+        let note = FailureNote { reason: "Transport: read timed out after 60 s".into(), at_ms: 30_000, chats: 2 };
+        let cases: Vec<(u64, Option<&FailureNote>, &str)> = vec![
+            (
+                60_000,
+                None,
+                "autopilot account maha: paused until 1970-01-01T00:01:00+00:00 after read failures; no reads",
+            ),
+            (
+                60_000,
+                Some(&note),
+                "autopilot account maha: paused until 1970-01-01T00:01:00+00:00 after read failures (last: Transport: read timed out after 60 s at 1970-01-01T00:00:30+00:00); no reads",
+            ),
+        ];
+        for (until_ms, last, expected) in cases {
+            assert_eq!(paused_warning("maha", until_ms, last), expected, "last={last:?}");
+        }
+    }
+
+    #[test]
+    fn autopilot_pace_failure_note_is_omitted_until_set_and_old_records_decode_without_it() {
+        let old: Pace = serde_json::from_value(serde_json::json!({"backoff": {"failures": 1, "until_ms": 5}, "last_read_ms": {}})).unwrap();
+        assert_eq!(old.last_failure, None);
+        let idle = serde_json::to_value(Pace::default()).unwrap();
+        assert!(idle.get("last_failure").is_none(), "{idle}");
+    }
+
+    #[test]
+    fn autopilot_pace_record_reads_keeps_the_failure_note() {
+        let note = FailureNote { reason: "Transport".into(), at_ms: 5, chats: 1 };
+        let state = Pace { last_failure: Some(note.clone()), ..Pace::default() };
+        assert_eq!(record_reads(state, 90, &[], &[]).last_failure, Some(note));
     }
 }
