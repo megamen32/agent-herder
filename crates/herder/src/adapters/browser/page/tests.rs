@@ -71,6 +71,9 @@ impl BrowserMcp for FakeMcp {
                 "origin": "https://chatgpt.com", "path": "/", "href": "https://chatgpt.com/"
             }}})),
             "browser_files_upload" => Ok(json!({"uploaded": 1})),
+            "browser_script_save" => Ok(json!({"armed": true, "script": {"name": args["name"]}})),
+            "browser_script_events" => Ok(json!({"events": [{"name": "conversation", "data": {}}], "next": 7})),
+            "browser_script_delete" => Ok(json!({"deleted": true})),
             "browser_tab_release" | "browser_tabs" => Ok(Value::Null),
             _ => Err(ParentSinkError::unknown("browser_chat_tool_error")),
         }
@@ -506,3 +509,27 @@ async fn direct_and_extension_sites_never_issue_bezbrowser_cdp_commands() {
     }));
 }
 
+
+#[tokio::test]
+async fn the_network_script_is_saved_into_our_lease_only_and_read_by_cursor() {
+    let fake = Arc::new(FakeMcp::default());
+    let mut page = PageConnection::claim_bezbrowser(
+        fake.clone(), "browser".into(), identity(), None, "https://chatgpt.com", None, None,
+    )
+    .await
+    .unwrap();
+    assert!(page.install_network_script().await);
+    let (events, next) = page.network_events(3).await.unwrap();
+    assert_eq!((events.len(), next), (1, 7));
+    page.remove_network_script().await;
+    let calls = fake.calls.lock().unwrap();
+    let save = calls.iter().find(|(tool, _)| tool == "browser_script_save").unwrap();
+    assert_eq!(save.1["name"], "herder-chatgpt-network-41");
+    assert_eq!((save.1["world"].as_str(), save.1["runAt"].as_str()), (Some("MAIN"), Some("document_start")));
+    assert_eq!(save.1["scope"]["leaseId"], "lease-1");
+    assert_eq!(save.1["browserId"], "browser");
+    assert!(save.1["code"].as_str().is_some_and(|code| code.contains("backend-api")));
+    let read = calls.iter().find(|(tool, _)| tool == "browser_script_events").unwrap();
+    assert_eq!((read.1["tabId"].as_u64(), read.1["since"].as_u64()), (Some(41), Some(3)));
+    assert!(calls.iter().any(|(tool, args)| tool == "browser_script_delete" && args["name"] == "herder-chatgpt-network-41"));
+}
