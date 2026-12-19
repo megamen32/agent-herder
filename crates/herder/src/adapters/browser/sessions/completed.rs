@@ -3,6 +3,7 @@ use super::*;
 pub(in crate::adapters::browser) mod evict;
 mod observation;
 mod policy;
+mod read_tab;
 
 fn final_answer(rows: &Value) -> Option<&str> {
     let row = rows.as_array()?.last()?;
@@ -213,10 +214,18 @@ async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit:
     }
     let (remote, session) = (remote.to_owned(), session.to_owned());
     let started = std::time::Instant::now();
+    let owner = config.browser_id.clone();
+    let read_fine = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = read_fine.clone();
+    use std::sync::atomic::Ordering;
     let result = super::bounded_read::within(
         super::bounded_read::BUDGET,
         async {
-            let page = tab_open::open(config, super::super::tab_choice::Intent::Fresh).await;
+            let kept = config.browser_id.as_deref().and_then(read_tab::take);
+            let page = match kept {
+                Some(page) => Ok(page),
+                None => tab_open::open(config, super::super::tab_choice::Intent::Fresh).await,
+            };
             diag_emit(&stage_line("open", started, page.as_ref().map(|_| ())));
             page
         },
@@ -241,10 +250,17 @@ async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit:
                     diag_emit(&format!("chatgpt read-open cause={:?}", cause.map(|e| format!("{e:?}").chars().take(160).collect::<String>())));
                 }
                 diag_emit(&stage_line("messages", started, rows.as_ref().map(|_| ())));
+                flag.store(rows.is_ok(), Ordering::SeqCst);
                 rows
             })
         },
-        |page| Box::pin(page.close_created()),
+        move |page| Box::pin(async move {
+            // A tab that read fine stays for the next read; a failed one is closed.
+            match (read_fine.load(Ordering::SeqCst), owner) {
+                (true, Some(owner)) => read_tab::keep(&owner, page).await,
+                _ => page.close_created().await,
+            }
+        }),
     )
     .await;
     diag_emit(&stage_line("done", started, result.as_ref().map(|_| ())));
