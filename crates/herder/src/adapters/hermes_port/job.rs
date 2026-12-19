@@ -1,5 +1,5 @@
+use super::watchdog::{Event, Next, POLICY, after_reap, process_group, ready_to_wait, transition};
 use super::*;
-use super::watchdog::{after_reap, process_group, ready_to_wait, transition, Event, Next, POLICY};
 use std::{
     process::Stdio,
     sync::{Arc, Mutex},
@@ -16,7 +16,10 @@ pub(super) fn preview(line: &str) -> Option<String> {
     let s = line.trim();
     let lower = s.to_ascii_lowercase();
     if s.is_empty()
-        || matches!(lower.as_str(), "initializing agent" | "initializing agent...")
+        || matches!(
+            lower.as_str(),
+            "initializing agent" | "initializing agent..."
+        )
         || s.chars().all(|c| "─━-_=".contains(c))
         || lower
             .split_once([':', '='])
@@ -64,11 +67,36 @@ fn plan(m: &str, row: &Value, id: &str, input: Option<&str>) -> Result<Action, F
         "getSession" => Ok(Read),
         "getSessionMessages" => Ok(Messages),
         "sendMessage" if row["status"] == "idle" => Ok(Launch),
-        "cancelTurn" | "stopSession" if busy && input.is_none_or(|i| row["meta"]["inputId"] == i) => Ok(Cancel),
+        "cancelTurn" | "stopSession" | "terminate"
+            if busy && input.is_none_or(|i| row["meta"]["inputId"] == i) =>
+        {
+            Ok(Cancel)
+        }
         _ => Err(ERR),
     }
 }
 impl Job {
+    fn owns(&self, id: &str) -> bool {
+        self.row.is_object() && self.row["id"] == id
+    }
+    fn change_model(&mut self, id: &str, requested: Option<&str>) -> Value {
+        let running = self.row["status"] == "running";
+        match methods::job_model(self.owns(id), running, requested) {
+            Ok(model) => {
+                self.row["model"] = json!(model);
+                self.row["lastActivity"] = json!(chrono::Utc::now().to_rfc3339());
+                methods::control(None)
+            }
+            Err(error) => methods::control(Some(error)),
+        }
+    }
+    fn transcript(&self, id: &str) -> Value {
+        if !self.owns(id) {
+            return Value::Null;
+        }
+        let msgs = self.messages.lock().unwrap();
+        json!(rows::transcript(&msgs[msgs.len().saturating_sub(200)..]))
+    }
     pub(super) async fn shutdown(&mut self) {
         if let Some((tx, task)) = self.running.take() {
             let _ = tx.send(());
@@ -88,9 +116,28 @@ impl Job {
         }
         let id = p.id.as_deref().unwrap_or_default();
         let o = p.options.as_ref().unwrap_or(&Value::Null);
+        match m {
+            "listSessions" => return Ok(methods::local_sessions(&self.row, o["cwd"].as_str())),
+            "findNamedSessions" => {
+                let name = p.name.as_deref().unwrap_or_default();
+                let cwd = p.cwd.as_deref().unwrap_or_default();
+                return Ok(methods::named_local(&self.row, name, cwd));
+            }
+            "getTranscript" => return Ok(self.transcript(id)),
+            "changeModel" => return Ok(self.change_model(id, p.model.as_deref())),
+            "detach" => {
+                let owned = self.owns(id);
+                if !owned {
+                    self.shutdown().await;
+                }
+                return Ok(methods::detach(owned));
+            }
+            _ => {}
+        }
         match plan(m, &self.row, id, p.input_id.as_deref())? {
             Action::Create => {
-                let uuid = std::fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| ERR)?;
+                let uuid =
+                    std::fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| ERR)?;
                 let model = o["model"].as_str().unwrap_or("gpt-5.6-luna");
                 self.messages = Default::default();
                 self.row = json!({"id":format!("hermes-job-{}",uuid.trim()),"harness":"hermes","hostId":host,"title":o["name"],"cwd":o["cwd"],"model":model,"status":"idle","needsPermission":false,"lastActivity":chrono::Utc::now().to_rfc3339(),"meta":{"transport":"cli-job"}});
@@ -112,6 +159,7 @@ impl Job {
                 if !store.claim(input)? {
                     return Ok(unknown(input));
                 }
+                let profile = methods::execution_profile(&|key: &str| env::var(key).ok());
                 let child = Command::new(env::var_os("HERMES_BIN").unwrap_or("hermes".into()))
                     .args([
                         "chat",
@@ -120,11 +168,11 @@ impl Job {
                         "--model",
                         self.row["model"].as_str().ok_or(ERR)?,
                         "--provider",
-                        "openai-codex",
+                        profile["provider"].as_str().unwrap_or_default(),
                         "--reasoning",
-                        "high",
+                        profile["reasoning"].as_str().unwrap_or_default(),
                         "--toolsets",
-                        "terminal",
+                        profile["toolsets"].as_str().unwrap_or_default(),
                         "--source",
                         "agent-herder-health",
                     ])
@@ -137,6 +185,7 @@ impl Job {
                     .kill_on_drop(true)
                     .spawn()
                     .map_err(|_| ERR)?;
+                self.messages.lock().unwrap().push(json!({"id":format!("{input}:user"),"role":"user","text":msg,"parts":[{"type":"text","text":msg}],"timestamp":chrono::Utc::now().to_rfc3339()}));
                 let (tx, rx) = oneshot::channel();
                 self.row["status"] = json!("running");
                 self.row["meta"]["inputId"] = json!(input);
@@ -147,7 +196,11 @@ impl Job {
     }
 }
 
-async fn monitor(mut child: Child, mut stop: oneshot::Receiver<()>, messages: Arc<Mutex<Vec<Value>>>) -> &'static str {
+async fn monitor(
+    mut child: Child,
+    mut stop: oneshot::Receiver<()>,
+    messages: Arc<Mutex<Vec<Value>>>,
+) -> &'static str {
     let mut out = BufReader::new(child.stdout.take().unwrap().take(1048576)).lines();
     let mut err = BufReader::new(child.stderr.take().unwrap().take(1048576)).lines();
     let (mut a, mut b) = (true, true);
@@ -167,16 +220,18 @@ async fn monitor(mut child: Child, mut stop: oneshot::Receiver<()>, messages: Ar
         match transition(event) {
             Next::Kill(reason) => break reason,
             Next::Finish(reason) => return reason,
-            Next::Continue => if let Some(s) = line {
-                if let Some(text) = preview(&s) {
-                    silence.as_mut().reset(Instant::now() + POLICY.silence);
-                    let mut msgs = messages.lock().unwrap();
-                    let n = msgs.len();
-                    if n < 200 {
-                        msgs.push(json!({"id":format!("progress:{n}"),"role":"assistant","text":text,"parts":[{"type":"text","text":text}],"timestamp":chrono::Utc::now().to_rfc3339()}));
+            Next::Continue => {
+                if let Some(s) = line {
+                    if let Some(text) = preview(&s) {
+                        silence.as_mut().reset(Instant::now() + POLICY.silence);
+                        let mut msgs = messages.lock().unwrap();
+                        let n = msgs.len();
+                        if n < 200 {
+                            msgs.push(json!({"id":format!("progress:{n}"),"role":"assistant","text":text,"parts":[{"type":"text","text":text}],"timestamp":chrono::Utc::now().to_rfc3339()}));
+                        }
                     }
                 }
-            },
+            }
         }
     };
     if let Some(group) = process_group(child.id()) {
@@ -202,7 +257,15 @@ fn line_events_preserve_data_and_errors() {
         (Err(std::io::Error::other("bad")), "error", None),
     ] {
         let (event, line) = line_event(input);
-        assert_eq!(match event { Event::Line => "line", Event::Closed => "closed", Event::ReadError => "error", _ => unreachable!() }, expected);
+        assert_eq!(
+            match event {
+                Event::Line => "line",
+                Event::Closed => "closed",
+                Event::ReadError => "error",
+                _ => unreachable!(),
+            },
+            expected
+        );
         assert_eq!(line.as_deref(), text);
     }
 }
@@ -223,4 +286,3 @@ fn one_owned_turn_only() {
     row["status"] = json!("stopped");
     assert!(plan("sendMessage", &row, "a", None).is_err());
 }
-
