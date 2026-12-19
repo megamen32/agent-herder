@@ -290,6 +290,8 @@ async function serve(request, response) {
     return json({ error: "fixture receipt unavailable" }, 503);
   };
   if (url.origin === origin) {
+    // Herder enters new tabs through /chat; the real site settles on / (no redirect to /dots/home).
+    if (method === "GET" && path === "/chat") return response.writeHead(302, { location: "/" }).end();
     if (method === "GET" && (path === "/" || /^\/c\/[a-f\d-]+$/.test(path))) {
       count("document");
       documents.push(path);
