@@ -124,6 +124,7 @@ impl Job {
                 return Ok(methods::named_local(&self.row, name, cwd));
             }
             "getTranscript" => return Ok(self.transcript(id)),
+            "isReady" => return Ok(json!(readiness::ready(false, self.row.is_object()))),
             "changeModel" => return Ok(self.change_model(id, p.model.as_deref())),
             "detach" => {
                 let owned = self.owns(id);

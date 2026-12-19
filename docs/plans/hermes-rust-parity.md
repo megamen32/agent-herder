@@ -20,7 +20,7 @@
 | TS метод / поведение | Rust | Статус |
 |---|---|---|
 | `init()`: probe `conversations_list` | `serve` → `"init"` → `Null` | расхождение: нет probe и ошибки при сбое |
-| `isReady()` | не объявлен | открыто |
+| `isReady()` | `readiness::ready`, `Gateway::call` и `Job::call` | портировано. Расхождение: gateway готов сразу после валидации endpoint и токена, без пробы соединения; job готов, пока владеет строкой job |
 | `getExecutionProfile()`: `HERMES_HEALTH_*` с умолчаниями | `methods::execution_profile`, `stateless` | портировано. Launch CLI-job теперь берёт тот же профиль (раньше был захардкожен `openai-codex/high/terminal`) |
 | `listModels()` / `readModelCatalog()`: `HERMES_HEALTH_MODEL` | `methods::models`, `stateless` | портировано. `readModelCatalog` не AHAP-метод, отдельно не переносится |
 | `listSessions(options)`: локальные jobs + observed `conversations_list` | gateway: `observe::read_tool` + `rows::observed_sessions`; job: `methods::local_sessions` | портировано для gateway. Расхождение: job-режим не вызывает observation и не добавляет observed rows; `cwd` наблюдаемых строк = текущий каталог процесса |
@@ -28,7 +28,7 @@
 | `getSession(id)` | gateway: `session` op (`mod.rs`); job: строка | частично. Открыто: fallback на observation `conversation_get`, если Gateway не ответил |
 | `getSessionMessages(id, limit)` | gateway: `messages_read` → `rows::observed_message`; job: `Action::Messages` | портировано. Расхождение: в job-режиме чужой id даёт ошибку, TS идёт в observation |
 | `getTranscript(id)` | gateway: observed messages → `rows::transcript`; job: `transcript` (последние 200) | портировано. Расхождение: job-режим с чужим id возвращает `null`, TS идёт в observation |
-| `getRawTranscript(id)` | не объявлен | открыто (нужна форма `RawTranscriptExport` с байтами и `source`) |
+| `getRawTranscript(id)` | gateway: `observed(messages_read, limit 200)` → `rows::observed_message` → `raw_transcript::export`; job: `methods::stateless` → `null` | портировано для gateway. Расхождение: job-режим отдаёт `null` (TS отдаёт trace с stdout/stderr, Rust их не хранит); при превышении кадра 4 MiB отдаётся `null`, а не усечённый архив |
 | `sendMessage(id, options)` | `Gateway::call` / `Job` `Launch` | портировано. Launch теперь записывает user-сообщение в transcript, как TS `sendJob` |
 | `sendActiveMessage(id, options)` | не объявлен | открыто (gateway `steer` с проверкой активного хода) |
 | `getMessageAdmission(id, inputId)` | `Request::Receipt` | портировано (без изменений) |
@@ -65,7 +65,8 @@
 
 ## Открыто (не в этом PR)
 
-- `getRawTranscript`, `sendActiveMessage` (gateway steer), `isReady`, `subscribeEvents` / `pollEvents`.
+- `sendActiveMessage` (gateway steer), `subscribeEvents` / `pollEvents`.
+- `getRawTranscript` в job-режиме: нужен буфер stdout/stderr CLI-job (TS `trace`).
 - `init` без probe `conversations_list`; `getSession` без observation fallback.
 - Job-режим: observation для `listSessions` / `getSessionMessages` / `getTranscript` с чужим id.
 - `createSession` в job-режиме: модель из `options.model`, а не из `HERMES_HEALTH_MODEL` (как в TS).
@@ -76,7 +77,9 @@
 
 ## Проверка
 
-- `cargo test --locked --lib adapters::hermes`: 32 passed. `adapters::ahap`: 100 passed.
+- Добавлено в этом PR: `raw_transcript.rs` (`coverage`, `archive_bytes`, `export`), `readiness.rs` (`ready`),
+  `methods::tests::raw_transcript_is_gateway_only`. Тесты написаны в том же шаге, что и код; красный прогон до реализации не снимался.
+- `cargo test --locked --lib adapters::hermes`: 38 passed. `adapters::ahap`: 100 passed.
 - `cargo check --locked --bins` проходит. Предупреждения в затронутом коде отсутствуют.
 - TDD: таблицы `rows::tests` и `methods::tests` сначала запускались на заглушках `todo!()` и падали,
   затем реализованы.
