@@ -342,6 +342,16 @@ impl Relay {
         args: Value,
         exec_rejected: Option<&mut bool>,
     ) -> Result<Value, &'static str> {
+        unwrap(self.facade_reply(tool, args, exec_rejected).await?)
+    }
+
+    /// The raw tools/call result, not yet unwrapped.
+    pub(super) async fn facade_reply(
+        &self,
+        tool: &str,
+        args: Value,
+        exec_rejected: Option<&mut bool>,
+    ) -> Result<Value, &'static str> {
         let session = {
             let mut lock = self.initialized.lock().await;
             if lock.is_none() {
@@ -360,7 +370,7 @@ impl Relay {
                 exec_rejected,
             )
             .await?;
-        unwrap(result)
+        Ok(result)
     }
 
     pub(super) async fn context(&self) -> Result<String, &'static str> {
@@ -368,11 +378,13 @@ impl Relay {
         if let Some(context) = context.as_ref() {
             return Ok(context.clone());
         }
-        let schema = self.facade("schema", json!({"target":"hub"})).await;
+        let schema = self.facade_reply("schema", json!({"target":"hub"}), None).await;
         let value = match context_step_after_schema(&schema) {
             ContextStep::Use(value) => value,
             ContextStep::TrySearch => {
-                let search = self.facade("search", json!({})).await;
+                let search = self
+                    .facade_reply("search", json!({"query":"exec"}), None)
+                    .await;
                 context_from_search(&search)?
             }
         };

@@ -7,21 +7,40 @@ pub(super) fn is_event_stream(content_type: &str) -> bool {
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
-pub(super) fn instruction_context(value: &Value) -> Result<&str, &'static str> {
-    value
-        .get("context")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            value
-                .pointer("/instructions/context")
-                .and_then(Value::as_str)
-        })
-        .ok_or("gptadmin_instruction_context_missing")
+/// Pure: instruction context from a RAW tools/call result, before `unwrap`.
+/// Live hub 1250 nests `context` in `structuredContent` beside a `response`
+/// object, which `unwrap` would descend into and lose. Order: structuredContent
+/// context, structuredContent instructions context, then the already-unwrapped
+/// shapes (top-level context, top-level instructions context). A failed status
+/// or isError at the result or structuredContent level is a tool failure.
+pub(super) fn raw_instruction_context(reply: &Value) -> Result<String, &'static str> {
+    if super::super::is_unknown_tool_response(reply) {
+        return Err(super::super::LEGACY_TOOL_REQUIRED);
+    }
+    let structured = &reply["structuredContent"];
+    if reply["isError"] == true
+        || reply["status"] == "failed"
+        || structured["isError"] == true
+        || structured["status"] == "failed"
+    {
+        return Err("gptadmin_tool_failed");
+    }
+    [
+        structured,
+        &structured["instructions"],
+        reply,
+        &reply["instructions"],
+    ]
+    .into_iter()
+    .find_map(|source| source.get("context").and_then(Value::as_str))
+    .map(str::to_owned)
+    .ok_or("gptadmin_instruction_context_missing")
 }
 
-/// Next step for the instruction context. Hub 1250 rejects `search {}`, so the
-/// context comes from `schema` first; anything else (failure, no context) falls
-/// back to the legacy `search {}` for older hubs.
+/// Next step for the instruction context. The context comes from `schema` first;
+/// anything else (failure, no context) falls back to `search` with a non-empty
+/// query. Hub 1250 rejects `search {}` ("query must contain 1..256 bytes"), so
+/// the empty-argument form is not used any more.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ContextStep {
     Use(String),
@@ -29,12 +48,8 @@ pub(super) enum ContextStep {
 }
 
 pub(super) fn context_step_after_schema(schema: &Result<Value, &'static str>) -> ContextStep {
-    match schema
-        .as_ref()
-        .ok()
-        .and_then(|value| instruction_context(value).ok())
-    {
-        Some(context) => ContextStep::Use(context.to_owned()),
+    match schema.as_ref().ok().and_then(|reply| raw_instruction_context(reply).ok()) {
+        Some(context) => ContextStep::Use(context),
         None => ContextStep::TrySearch,
     }
 }
@@ -43,7 +58,7 @@ pub(super) fn context_from_search(
     search: &Result<Value, &'static str>,
 ) -> Result<String, &'static str> {
     match search {
-        Ok(value) => instruction_context(value).map(str::to_owned),
+        Ok(reply) => raw_instruction_context(reply),
         Err(code) => Err(code),
     }
 }

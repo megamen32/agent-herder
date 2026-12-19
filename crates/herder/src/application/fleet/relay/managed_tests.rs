@@ -174,7 +174,7 @@ fn search_context_is_forwarded_to_exec_fixture() {
     let search = json!({
         "instructions": {"context": "Use gptadmin.exec only through the approved MCP seam."}
     });
-    let context = instruction_context(&search).unwrap().to_owned();
+    let context = raw_instruction_context(&search).unwrap();
     let exec = exec_arguments(
         "return await mcp.call(\"shell\",\"exec\",{});".into(),
         context,
@@ -193,7 +193,7 @@ fn search_context_is_forwarded_to_exec_fixture() {
 #[test]
 fn missing_search_context_is_rejected() {
     assert_eq!(
-        instruction_context(&json!({})),
+        raw_instruction_context(&json!({})),
         Err("gptadmin_instruction_context_missing")
     );
 }
@@ -249,6 +249,73 @@ fn search_fallback_context_and_errors_are_unchanged() {
     ] {
         assert_eq!(context_from_search(&search), expected, "{case}");
     }
+}
+
+#[test]
+fn raw_reply_context_is_read_before_unwrap() {
+    let live_schema = live_hub_schema_result();
+    for (case, reply, expected) in [
+        (
+            "live 1250 schema: context beside nested response",
+            live_schema.clone(),
+            Ok("ic1_x".to_owned()),
+        ),
+        (
+            "structuredContent instructions context",
+            json!({"structuredContent":{"instructions":{"context":"nested-ctx"},"response":{"tools":[]}}}),
+            Ok("nested-ctx".to_owned()),
+        ),
+        (
+            "already-unwrapped top-level context",
+            json!({"context":"plain"}),
+            Ok("plain".to_owned()),
+        ),
+        (
+            "already-unwrapped instructions context",
+            json!({"instructions":{"context":"legacy-nested"}}),
+            Ok("legacy-nested".to_owned()),
+        ),
+        (
+            "structuredContent context wins over top-level",
+            json!({"context":"top","structuredContent":{"context":"structured"}}),
+            Ok("structured".to_owned()),
+        ),
+        (
+            "structuredContent status failed",
+            json!({"structuredContent":{"status":"failed","error":"query must contain 1..256 bytes"}}),
+            Err("gptadmin_tool_failed"),
+        ),
+        (
+            "result isError",
+            json!({"isError":true,"structuredContent":{"context":"ignored"}}),
+            Err("gptadmin_tool_failed"),
+        ),
+        (
+            "top-level status failed",
+            json!({"status":"failed"}),
+            Err("gptadmin_tool_failed"),
+        ),
+        (
+            "no context anywhere",
+            json!({"structuredContent":{"status":"completed","response":{"tools":[]}}}),
+            Err("gptadmin_instruction_context_missing"),
+        ),
+        (
+            "context that is not a string",
+            json!({"structuredContent":{"context":42}}),
+            Err("gptadmin_instruction_context_missing"),
+        ),
+    ] {
+        assert_eq!(raw_instruction_context(&reply), expected, "{case}");
+    }
+}
+
+#[test]
+fn live_schema_reply_yields_context_for_schema_step() {
+    assert_eq!(
+        context_step_after_schema(&Ok(live_hub_schema_result())),
+        ContextStep::Use("ic1_x".into())
+    );
 }
 
 #[test]
@@ -358,4 +425,87 @@ async fn relay_call_survives_hub_1250_rejecting_empty_search() {
         .collect();
     assert_eq!(names, ["schema", "exec"]);
     assert_eq!(calls[1]["params"]["arguments"]["context"], "hub-context");
+}
+
+/// Live hub 1250 `schema {target:"hub"}` reply, as `result` of tools/call:
+/// the context sits beside a nested `response` object, which `unwrap` descends
+/// into and thereby loses the context.
+fn live_hub_schema_result() -> Value {
+    json!({"structuredContent":{
+        "status":"completed",
+        "context":"ic1_x",
+        "response":{"tools":[{"name":"exec"}]},
+        "hint":"fixture hint",
+        "instruction_version":1
+    }})
+}
+
+/// Fake hub: answers `schema` with `schema_result`, fails any `search`, and
+/// accepts `exec`. Returns the recorded tools/call requests once exec arrives.
+async fn spawn_hub_with_schema(
+    schema_result: Value,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<Vec<Value>>) {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut calls = Vec::new();
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_fixture_request(&mut socket).await;
+            let tool = request["params"]["name"].as_str().unwrap_or_default().to_owned();
+            let result = match tool.as_str() {
+                "schema" => schema_result.clone(),
+                "exec" => json!({"structuredContent":{"ok":true}}),
+                _ => json!({"structuredContent":{"status":"failed","error":"unexpected call"}}),
+            };
+            let body = json!({"jsonrpc":"2.0","id":request["id"],"result":result}).to_string();
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(wire.as_bytes()).await.unwrap();
+            calls.push(request);
+            if tool == "exec" {
+                break calls;
+            }
+        }
+    });
+    (address, server)
+}
+
+/// Byte-for-byte shape of the live hub 1250 schema reply must yield its context.
+#[tokio::test]
+async fn relay_call_uses_context_from_live_hub_schema_shape() {
+    let (address, mut server) = spawn_hub_with_schema(live_hub_schema_result()).await;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer fixture-owner"),
+    );
+    let relay = Relay::new(
+        Url::parse(&format!("http://{address}/mcp")).unwrap(),
+        headers,
+    )
+    .unwrap();
+    *relay.initialized.lock().await = Some(None);
+    let outcome = relay
+        .call(
+            "mcp:shell:fixture:child",
+            "session_create",
+            json!({"request_key":"fixture"}),
+        )
+        .await;
+    assert_eq!(outcome, Ok(json!({"ok":true})));
+    let calls = tokio::time::timeout(Duration::from_secs(5), &mut server)
+        .await
+        .expect("fixture server finished")
+        .unwrap();
+    let names: Vec<_> = calls
+        .iter()
+        .map(|row| row["params"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["schema", "exec"]);
+    assert_eq!(calls[1]["params"]["arguments"]["context"], "ic1_x");
 }
