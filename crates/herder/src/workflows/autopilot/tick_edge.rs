@@ -3,7 +3,7 @@
 //! sweep through `cron::tick`, then settles each discovered chat with `run_once`. Every decision
 //! is in `settings`, `tick_loop`, `cron` and `live`; this file only loads, calls and saves.
 use super::{
-    ChatRecord, DiscoveryEdge, bezbrowser,
+    ChatRecord, DiscoveryEdge, baseline, bezbrowser,
     ask_run::RunView,
     chat_run, cron,
     cron_state::WorkflowBackoff,
@@ -167,6 +167,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
     warnings.extend(skipped);
     let host = app.host.as_ref().ok_or("workflow host is unavailable")?;
     let store = WorkflowBackoff { repository: &app.workflows, workflow: WORKFLOW };
+    let baselines = baseline::WorkflowBaseline { repository: &app.workflows, workflow: WORKFLOW };
     let mut settled = 0usize;
     let mut swept = false;
     for (account, binding) in &bound {
@@ -186,6 +187,17 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
             continue;
         };
         swept = true;
+        // The first listed sweep of an account stores its chats as the baseline. Those chats keep the
+        // first-observation exemption; a chat first seen later is new and its history is read.
+        let listed = baseline::listed_chats(&sweep.found.iter().map(|found| found.chat.clone()).collect::<Vec<_>>());
+        let stored = baselines.load(&account.profile).map_err(|error| error.to_string())?;
+        let fresh = baseline::first_sweep(stored.as_ref(), now_ms, listed.as_deref());
+        if let Some(created) = &fresh
+            && let Err(error) = baselines.save(&account.profile, created)
+        {
+            warnings.push(format!("autopilot account {}: baseline not saved: {error}", account.profile));
+        }
+        let known = fresh.or(stored);
         let definition = selected(&app.workflows)?;
         let runs = production_ask::run_views(app)?;
         // The configured summarizer and leader are resolved through the owner's session registry on
@@ -210,7 +222,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
                 continue;
             }
             let (_, chat_warnings) =
-                settle(app, &definition, account, &binding.mcp, &identity, chat, &found.result, &runs, now_ms).await?;
+                settle(app, &definition, account, &binding.mcp, &identity, chat, &found.result, &runs, now_ms, known.as_ref()).await?;
             warnings.extend(chat_warnings);
             settled += 1;
         }
@@ -251,6 +263,7 @@ async fn settle(
     reading: &Result<Option<ConversationSnapshot>, PassiveError>,
     runs: &[RunView],
     now_ms: u64,
+    known: Option<&baseline::Baseline>,
 ) -> Result<(Settled, Vec<String>), String> {
     let edge = WorkflowEdge {
         application: app,
@@ -272,9 +285,11 @@ async fn settle(
     let (record, _): (ChatRecord, _) = edge
         .load(&account.profile, chat)
         .map_err(|error| error.to_string())?;
+    let entry = baseline::entry_for(known, chat, reading);
+    let effective = baseline::with_entry(&record, entry.clone());
     let mut warnings: Vec<String> = match reading {
         Ok(Some(snapshot)) => {
-            visibility::first_sweep_warning(chat, record.cursor.as_deref(), &snapshot.messages, &record.runtime.own_ids)
+            visibility::first_sweep_warning(chat, effective.cursor.as_deref(), &snapshot.messages, &record.runtime.own_ids)
                 .into_iter()
                 .collect()
         }
@@ -287,7 +302,7 @@ async fn settle(
     let candidate = account.reservation();
     let callback = account.callback.as_deref();
     let settled = live_run::run_once(true, &edge, &production, &account.profile, chat, now_ms, |record| {
-        tick_loop::observe(record, reading, &candidate, &others, callback, runs, 0)
+        tick_loop::observe(record, reading, &candidate, &others, callback, runs, 0, entry.clone())
     })
     .await
     .map_err(|error| error.to_string())?;

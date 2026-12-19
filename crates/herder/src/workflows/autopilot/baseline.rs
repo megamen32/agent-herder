@@ -1,0 +1,248 @@
+//! Per-profile sweep baseline. The first completed sweep of an account records the chats it saw.
+//! A chat in that baseline keeps the first-observation exemption of its old history. A chat first
+//! seen later is new: its history is read from the start, except messages known to predate the
+//! baseline. Every decision here is pure; `WorkflowBaseline` is the only I/O.
+use super::{ChatRecord, NormalizedMessage};
+use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
+use crate::workflows::WorkflowRepository;
+use serde::{Deserialize, Serialize};
+use std::io;
+
+const WRITER_A: &str = "autopilot-baseline-a";
+const WRITER_B: &str = "autopilot-baseline-b";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Baseline {
+    pub at_ms: u64,
+    pub chats: Vec<String>,
+}
+
+/// Pure: the chats of one account's sweep, or None when the account listing failed.
+pub fn listed_chats(chats: &[Option<String>]) -> Option<Vec<String>> {
+    chats.iter().all(Option::is_some).then(|| chats.iter().flatten().cloned().collect())
+}
+
+/// Pure: the baseline a completed sweep creates. Only the first listed sweep creates one.
+pub fn first_sweep(stored: Option<&Baseline>, now_ms: u64, listed: Option<&[String]>) -> Option<Baseline> {
+    match (stored, listed) {
+        (None, Some(chats)) => Some(Baseline { at_ms: now_ms, chats: chats.to_vec() }),
+        _ => None,
+    }
+}
+
+/// Pure: the cursor just before the first message that is not known to predate `at_ms`, or "" when
+/// the first message is not old. A message without a time is not known to be old.
+pub fn boundary_before(messages: &[NormalizedMessage], at_ms: u64) -> String {
+    let at_seconds = at_ms as f64 / 1000.0;
+    let first_new = messages
+        .iter()
+        .position(|message| message.create_time.is_none_or(|time| time >= at_seconds))
+        .unwrap_or(messages.len());
+    first_new.checked_sub(1).map(|index| messages[index].id.clone()).unwrap_or_default()
+}
+
+/// Pure: the entry cursor of a chat. None for a chat in the baseline (its history stays exempt) and
+/// for a reading without messages; otherwise the boundary of its new history.
+pub fn entry_for(
+    baseline: Option<&Baseline>,
+    chat: &str,
+    reading: &Result<Option<ConversationSnapshot>, PassiveError>,
+) -> Option<String> {
+    let (baseline, Ok(Some(snapshot))) = (baseline?, reading) else { return None };
+    if baseline.chats.iter().any(|known| known == chat) {
+        return None;
+    }
+    Some(boundary_before(&snapshot.messages, baseline.at_ms))
+}
+
+/// Pure: the chat record with the entry cursor applied, only when the record has no cursor yet.
+pub fn with_entry(chat: &ChatRecord, entry: Option<String>) -> ChatRecord {
+    ChatRecord { cursor: chat.cursor.clone().or(entry), ..chat.clone() }
+}
+
+/// Pure: a missing entry means no baseline yet; a stored value must decode exactly.
+pub fn decode(stored: Option<&serde_json::Value>) -> Result<Option<Baseline>, String> {
+    match stored {
+        None => Ok(None),
+        Some(value) => serde_json::from_value(value.clone()).map(Some).map_err(|error| error.to_string()),
+    }
+}
+
+/// State key of one profile's baseline.
+pub fn key(profile: &str) -> String {
+    format!("autopilot/baseline/{profile}")
+}
+
+/// Production store: one workflow state entry per profile.
+pub struct WorkflowBaseline<'a> {
+    pub repository: &'a WorkflowRepository,
+    pub workflow: &'a str,
+}
+
+impl WorkflowBaseline<'_> {
+    pub fn load(&self, profile: &str) -> io::Result<Option<Baseline>> {
+        let file = self.repository.read()?;
+        let stored = file
+            .state
+            .iter()
+            .find(|state| state.workflow == self.workflow && state.key == key(profile));
+        if stored.is_some_and(|state| state.secret) {
+            return Err(io::Error::other("autopilot baseline state is secret"));
+        }
+        decode(stored.map(|state| &state.value)).map_err(io::Error::other)
+    }
+
+    /// Writes only when the stored value changes; the writer alternates like the backoff store.
+    pub fn save(&self, profile: &str, baseline: &Baseline) -> io::Result<()> {
+        let value = serde_json::to_value(baseline).map_err(io::Error::other)?;
+        let state_key = key(profile);
+        let _guard = self.repository.lock.lock().map_err(crate::workflows::lock_error)?;
+        let _file_guard = self.repository.lock_file()?;
+        let mut file = self.repository.read()?;
+        let previous = file
+            .state
+            .iter()
+            .find(|entry| entry.workflow == self.workflow && entry.key == state_key);
+        let current = previous.map_or(0, |entry| entry.revision);
+        let writer = if previous.is_some_and(|entry| entry.last_writer_key == WRITER_A) { WRITER_B } else { WRITER_A };
+        let (_, changed) = WorkflowRepository::apply_state_write(
+            &mut file,
+            self.workflow,
+            &state_key,
+            value,
+            false,
+            None,
+            Some(current),
+            None,
+            writer,
+            None,
+            false,
+        )?;
+        if changed {
+            self.repository.write(&file)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::chatgpt::Role;
+    use serde_json::json;
+
+    fn msg(id: &str, create_time: Option<f64>) -> NormalizedMessage {
+        NormalizedMessage {
+            id: id.into(),
+            role: Role::User,
+            text: id.into(),
+            attachments: Vec::new(),
+            create_time,
+            model: None,
+            phase: None,
+            completion_status: None,
+            end_turn: None,
+        }
+    }
+
+    fn baseline(at_ms: u64, chats: &[&str]) -> Baseline {
+        Baseline { at_ms, chats: chats.iter().map(|chat| (*chat).to_owned()).collect() }
+    }
+
+    #[test]
+    fn autopilot_baseline_listed_chats_need_every_chat_listed() {
+        let cases: Vec<(Vec<Option<String>>, Option<Vec<&str>>)> = vec![
+            (vec![], Some(vec![])),
+            (vec![Some("a".into()), Some("b".into())], Some(vec!["a", "b"])),
+            (vec![Some("a".into()), None], None),
+        ];
+        for (chats, expected) in cases {
+            let got = listed_chats(&chats);
+            let want = expected.map(|list| list.into_iter().map(str::to_owned).collect::<Vec<_>>());
+            assert_eq!(got, want, "{chats:?}");
+        }
+    }
+
+    #[test]
+    fn autopilot_baseline_only_the_first_listed_sweep_creates_one() {
+        let stored = baseline(5, &["a"]);
+        let listed: Vec<String> = vec!["a".to_owned()];
+        let cases: Vec<(Option<&Baseline>, Option<&[String]>, Option<Baseline>)> = vec![
+            (None, Some(listed.as_slice()), Some(baseline(9, &["a"]))),
+            (None, Some(&[][..]), Some(baseline(9, &[]))),
+            (None, None, None),
+            (Some(&stored), Some(listed.as_slice()), None),
+        ];
+        for (stored, listed, expected) in cases {
+            assert_eq!(first_sweep(stored, 9, listed), expected, "stored={stored:?} listed={listed:?}");
+        }
+    }
+
+    #[test]
+    fn autopilot_baseline_boundary_is_the_last_message_known_to_predate_the_baseline() {
+        // Times are seconds; the baseline is at 300 s.
+        let cases: Vec<(Vec<NormalizedMessage>, &str)> = vec![
+            (vec![], ""),
+            (vec![msg("new", Some(400.0))], ""),
+            (vec![msg("old1", Some(100.0)), msg("old2", Some(200.0))], "old2"),
+            (vec![msg("old1", Some(100.0)), msg("new", Some(400.0)), msg("late", Some(500.0))], "old1"),
+            (vec![msg("undated", None), msg("old", Some(100.0))], ""),
+        ];
+        for (messages, expected) in cases {
+            assert_eq!(boundary_before(&messages, 300_000), expected, "{messages:?}");
+        }
+    }
+
+    #[test]
+    fn autopilot_baseline_entry_exempts_baseline_chats_and_bounds_new_ones() {
+        let known = baseline(300_000, &["old-chat"]);
+        let read = |messages: Vec<NormalizedMessage>| Ok(Some(ConversationSnapshot { messages, omitted: Some(false), contiguous_tail_start: None }));
+        let history = vec![msg("old", Some(100.0)), msg("cmd", Some(400.0))];
+        let cases: Vec<(&str, Result<Option<ConversationSnapshot>, PassiveError>, Option<&str>)> = vec![
+            ("old-chat", read(history.clone()), None),
+            ("new-chat", read(history.clone()), Some("old")),
+            ("new-chat", read(vec![msg("cmd", Some(400.0))]), Some("")),
+            ("new-chat", Ok(None), None),
+            ("new-chat", Err(PassiveError::Transport), None),
+        ];
+        for (chat, reading, expected) in cases {
+            assert_eq!(entry_for(Some(&known), chat, &reading).as_deref(), expected, "chat={chat} reading={reading:?}");
+        }
+        assert_eq!(entry_for(None, "new-chat", &read(history.clone())), None, "no baseline, no classification");
+    }
+
+    #[test]
+    fn autopilot_baseline_with_entry_only_fills_a_missing_cursor() {
+        let fresh = ChatRecord::new("p", "c");
+        let mut read = ChatRecord::new("p", "c");
+        read.cursor = Some("kept".into());
+        assert_eq!(with_entry(&fresh, Some(String::new())).cursor.as_deref(), Some(""));
+        assert_eq!(with_entry(&fresh, None).cursor, None);
+        assert_eq!(with_entry(&read, Some("other".into())).cursor.as_deref(), Some("kept"));
+    }
+
+    #[test]
+    fn autopilot_baseline_decode_table() {
+        let stored = json!({"at_ms": 7, "chats": ["a"]});
+        let cases: Vec<(Option<serde_json::Value>, Result<Option<Baseline>, ()>)> = vec![
+            (None, Ok(None)),
+            (Some(stored.clone()), Ok(Some(baseline(7, &["a"])))),
+            (Some(json!("not a baseline")), Err(())),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(decode(value.as_ref()).map_err(|_| ()), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn autopilot_baseline_round_trips_through_workflow_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
+        let store = WorkflowBaseline { repository: &repository, workflow: "autopilot.discovery" };
+        assert_eq!(store.load("maha").unwrap(), None);
+        let saved = baseline(42, &["chat-1"]);
+        store.save("maha", &saved).unwrap();
+        assert_eq!(store.load("maha").unwrap(), Some(saved));
+        assert_eq!(store.load("other").unwrap(), None);
+    }
+}
