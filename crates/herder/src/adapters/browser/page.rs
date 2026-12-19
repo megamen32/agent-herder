@@ -49,7 +49,7 @@ impl From<CdpConnection> for PageConnection {
 mod act;
 mod claim;
 mod close;
-mod mcp;
+mod mcp; mod network;
 mod read;
 mod site;
 mod state;
