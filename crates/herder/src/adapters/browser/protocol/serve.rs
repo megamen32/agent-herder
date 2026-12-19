@@ -1,109 +1,243 @@
 //! Browser RPC server loop.
+//!
+//! One AHAP connection per owner. A write (create, send) can stay in flight for minutes (the receipt
+//! wait), and the owner used to answer nothing meanwhile: listings, status reads and the watchdog
+//! timed out behind it. Now, once a call has been in flight longer than `GRACE`, reads that wait
+//! behind it (and those that arrive later) are answered from what needs no tab
+//! (`answer_while_busy`); everything else waits its turn in order. A fast call changes nothing:
+//! requests are handled exactly one after the other.
 
 use super::super::Config;
 use super::request::*;
 use super::runner::*;
 use super::*;
 use serde_json::{Value, json};
-use std::io;
+use std::{collections::VecDeque, io, time::Duration};
+use tokio::time::{Instant, sleep_until};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite};
 
-pub(in crate::adapters::browser) async fn serve(
-    config: Config,
+/// How long a call may run before the reads behind it stop waiting for it.
+pub(super) const GRACE: Duration = Duration::from_secs(2);
+
+/// What the loop needs from a runner.
+pub(super) trait Dispatcher {
+    /// A copy of what a read needs while the dispatcher itself is borrowed by a call in flight.
+    type Busy;
+    fn busy(&self) -> Self::Busy;
+    /// The answer to a read that arrives while another call is in flight; `None` for anything else.
+    fn answer_while_busy(busy: &Self::Busy, method: &str, params: &Value) -> Option<Result<Value, RpcError>>;
+    async fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError>;
+    async fn tab_ask(&self, id: &Value) -> Value;
+    /// End of the connection: reconcile and release what the dispatcher owns.
+    async fn finish(&mut self) -> io::Result<()>;
+}
+
+impl Dispatcher for Runner {
+    type Busy = Config;
+    fn busy(&self) -> Config {
+        self.config.clone()
+    }
+    fn answer_while_busy(config: &Config, method: &str, params: &Value) -> Option<Result<Value, RpcError>> {
+        busy_read(config, method, params)
+    }
+    async fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        Runner::dispatch(self, method, params).await
+    }
+    async fn tab_ask(&self, id: &Value) -> Value {
+        Runner::tab_ask(self, id).await
+    }
+    async fn finish(&mut self) -> io::Result<()> {
+        // Transport errors also reconcile the owned task before this scope ends.
+        if let Some(sessions) = &mut self.sessions {
+            sessions.prepare_close().await.map_err(|_| {
+                io::Error::other("answer-ready cleanup unconfirmed; owned target was not released")
+            })?;
+        }
+        if let Some(sessions) = self.sessions.take() {
+            sessions.close().await;
+        }
+        Ok(())
+    }
+}
+
+/// Reads that must not wait behind a write: a listing shows what herder itself knows (its drafts),
+/// everything that needs a tab answers "unavailable" now instead of timing out later.
+pub(super) fn busy_read(config: &Config, method: &str, params: &Value) -> Option<Result<Value, RpcError>> {
+    match method {
+        "listSessions" => Some(
+            limit(params.get("options").and_then(|o| o.get("limit")), 100, 100)
+                .and_then(|limit| Sessions::listing(config, limit, Vec::new())),
+        ),
+        "getSession" | "getSessionMessages" | "watchdogObserve" => Some(Err(RpcError::Unavailable)),
+        _ => None,
+    }
+}
+
+async fn respond(output: &mut (impl AsyncWrite + Unpin), id: &Value, answer: Result<Value, RpcError>) -> io::Result<()> {
+    let response = match answer {
+        Ok(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
+        Err(error) => error.frame(id),
+    };
+    write_response(output, id, response).await
+}
+
+struct Call {
+    id: Value,
+    method: String,
+    params: Value,
+}
+
+enum Frame {
+    Eof,
+    /// An error frame to write, the line was not a request.
+    Reply(Value),
+    Call(Call),
+}
+
+/// The next request line. Cancel-safe for `select!`: bytes read so far stay in `line` and are
+/// cleared only when a frame is complete.
+async fn next_frame(input: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>) -> io::Result<Frame> {
+    let size = (&mut *input).take(MAX_FRAME as u64 + 1).read_until(b'\n', line).await?;
+    if size == 0 && line.is_empty() {
+        return Ok(Frame::Eof);
+    }
+    if line.len() > MAX_FRAME || !line.ends_with(b"\n") {
+        if !line.ends_with(b"\n") {
+            loop {
+                let buffered = input.fill_buf().await?;
+                if buffered.is_empty() {
+                    break;
+                }
+                if let Some(end) = buffered.iter().position(|byte| *byte == b'\n') {
+                    input.consume(end + 1);
+                    break;
+                }
+                let size = buffered.len();
+                input.consume(size);
+            }
+        }
+        line.clear();
+        return Ok(Frame::Reply(RpcError::TooLarge.frame(&Value::Null)));
+    }
+    let bytes = std::mem::take(line);
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Box::pin(next_frame(input, line)).await;
+    }
+    let parsed: Value = match serde_json::from_slice(&bytes) {
+        Ok(parsed) => parsed,
+        Err(_) => return Ok(Frame::Reply(RpcError::Parse.frame(&Value::Null))),
+    };
+    Ok(match request(&parsed) {
+        Ok((id, method, params)) => Frame::Call(Call { id: id.clone(), method: method.to_owned(), params: params.clone() }),
+        Err(error) => Frame::Reply(error.frame(&Value::Null)),
+    })
+}
+
+/// Run one call. Frames that arrive meanwhile are answered (reads) or queued (everything else).
+/// Returns whether the call was a successful `shutdown`.
+async fn run_call<D: Dispatcher>(
+    dispatcher: &mut D,
+    call: Call,
+    input: &mut (impl AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+    output: &mut (impl AsyncWrite + Unpin),
+    queue: &mut VecDeque<Call>,
+    eof: &mut bool,
+    grace: Duration,
+) -> io::Result<bool> {
+    let busy = dispatcher.busy();
+    let answer_busy = |busy: &D::Busy, call: &Call| D::answer_while_busy(busy, &call.method, &call.params);
+    let result = {
+        let mut flight = Box::pin(dispatcher.dispatch(&call.method, &call.params));
+        let due = sleep_until(Instant::now() + grace);
+        tokio::pin!(due);
+        let mut late = false;
+        loop {
+            if *eof && late {
+                break (&mut flight).await;
+            }
+            tokio::select! {
+                biased;
+                result = &mut flight => break result,
+                () = &mut due, if !late => {
+                    late = true;
+                    // The reads that were already waiting behind this call.
+                    let mut waiting = VecDeque::new();
+                    for other in std::mem::take(queue) {
+                        match answer_busy(&busy, &other) {
+                            Some(answer) => respond(output, &other.id, answer).await?,
+                            None => waiting.push_back(other),
+                        }
+                    }
+                    *queue = waiting;
+                }
+                frame = next_frame(input, line), if !*eof => match frame? {
+                    Frame::Eof => *eof = true,
+                    Frame::Reply(reply) => write_response(output, &Value::Null, reply).await?,
+                    Frame::Call(other) => match late.then(|| answer_busy(&busy, &other)).flatten() {
+                        Some(answer) => respond(output, &other.id, answer).await?,
+                        None => queue.push_back(other),
+                    },
+                },
+            }
+        }
+    };
+    let shutdown = call.method == "shutdown" && result.is_ok();
+    let id = &call.id;
+    let response = match result {
+        Ok(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
+        // Legacy callers keep the exact refusal; hint-aware callers decide at the cap.
+        Err(RpcError::TabLimit(_) | RpcError::TabAsk)
+            if !crate::adapters::ahap::tab_limit::hints(&call.method, &call.params) =>
+        {
+            RpcError::TabLimit([0; 8]).frame(id)
+        }
+        Err(RpcError::TabAsk) => dispatcher.tab_ask(id).await,
+        Err(error) => error.frame(id),
+    };
+    write_response(output, id, response).await?;
+    Ok(shutdown)
+}
+
+pub(super) async fn serve_with<D: Dispatcher>(
+    dispatcher: &mut D,
     mut input: impl AsyncBufRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
+    grace: Duration,
 ) -> io::Result<()> {
-    let mut runner = Runner {
-        config,
-        initialized: false,
-        ready: false,
-        sessions: None,
-    };
     let mut line = Vec::new();
+    let mut queue: VecDeque<Call> = VecDeque::new();
+    let mut eof = false;
     let transport = async {
         loop {
-            line.clear();
-            let size = (&mut input)
-                .take(MAX_FRAME as u64 + 1)
-                .read_until(b'\n', &mut line)
-                .await?;
-            if size == 0 {
-                break;
-            }
-            if size > MAX_FRAME || !line.ends_with(b"\n") {
-                if !line.ends_with(b"\n") {
-                    loop {
-                        let buffered = input.fill_buf().await?;
-                        if buffered.is_empty() {
-                            break;
-                        }
-                        if let Some(end) = buffered.iter().position(|byte| *byte == b'\n') {
-                            input.consume(end + 1);
-                            break;
-                        }
-                        let size = buffered.len();
-                        input.consume(size);
+            let call = match queue.pop_front() {
+                Some(call) => call,
+                None if eof => break,
+                None => match next_frame(&mut input, &mut line).await? {
+                    Frame::Eof => break,
+                    Frame::Reply(reply) => {
+                        write_response(&mut output, &Value::Null, reply).await?;
+                        continue;
                     }
-                }
-                write_response(
-                    &mut output,
-                    &Value::Null,
-                    RpcError::TooLarge.frame(&Value::Null),
-                )
-                .await?;
-                continue;
-            }
-            if line.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            let parsed: Value = match serde_json::from_slice(&line) {
-                Ok(req) => req,
-                Err(_) => {
-                    write_response(
-                        &mut output,
-                        &Value::Null,
-                        RpcError::Parse.frame(&Value::Null),
-                    )
-                    .await?;
-                    continue;
-                }
+                    Frame::Call(call) => call,
+                },
             };
-            let (id, method, params) = match request(&parsed) {
-                Ok(request) => request,
-                Err(e) => {
-                    write_response(&mut output, &Value::Null, e.frame(&Value::Null)).await?;
-                    continue;
-                }
-            };
-            let result = runner.dispatch(method, params).await;
-            let shutdown = method == "shutdown" && result.is_ok();
-            let response = match result {
-                Ok(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
-                // Legacy callers keep the exact refusal; hint-aware callers decide at the cap.
-                Err(RpcError::TabLimit(_) | RpcError::TabAsk)
-                    if !crate::adapters::ahap::tab_limit::hints(method, params) =>
-                {
-                    RpcError::TabLimit([0; 8]).frame(id)
-                }
-                Err(RpcError::TabAsk) => runner.tab_ask(id).await,
-                Err(error) => error.frame(id),
-            };
-            write_response(&mut output, id, response).await?;
-            if shutdown {
+            if run_call(dispatcher, call, &mut input, &mut line, &mut output, &mut queue, &mut eof, grace).await? {
                 break;
             }
         }
         Ok::<(), io::Error>(())
     }
     .await;
-    // Transport errors also reconcile the owned task before this scope ends.
-    if let Some(sessions) = &mut runner.sessions {
-        sessions.prepare_close().await.map_err(|_| {
-            io::Error::other("answer-ready cleanup unconfirmed; owned target was not released")
-        })?;
-    }
-    if let Some(sessions) = runner.sessions.take() {
-        sessions.close().await;
-    }
-    transport
+    let finished = dispatcher.finish().await;
+    transport.and(finished)
+}
+
+pub(in crate::adapters::browser) async fn serve(
+    config: Config,
+    input: impl AsyncBufRead + Unpin,
+    output: impl AsyncWrite + Unpin,
+) -> io::Result<()> {
+    let mut runner = Runner { config, initialized: false, ready: false, sessions: None };
+    serve_with(&mut runner, input, output, GRACE).await
 }
