@@ -4,6 +4,7 @@ mod common;
 mod connection_settings;
 mod connections;
 mod diagnostics;
+pub(crate) use diagnostics::{LEASE_TOOL, local_lease_status};
 mod document;
 mod hooks;
 mod jobs;
