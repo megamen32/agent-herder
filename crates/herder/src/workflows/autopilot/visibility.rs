@@ -7,7 +7,7 @@ use crate::adapters::chatgpt::{
     autopilot_loop::Phase,
     passive::{ConversationSnapshot, PassiveError},
 };
-use super::failure_text;
+use super::{baseline, failure_text};
 use std::collections::HashSet;
 
 /// Pure: a warning for a discovered chat that was not read, or None when it was read.
@@ -29,8 +29,27 @@ pub fn found_warning(
         (Some(chat), Err(PassiveError::Duplicate)) => {
             Some(format!("chat {chat}: more than one open tab; skipped"))
         }
+        (Some(chat), Err(error)) => Some(format!(
+            "chat {chat}: read failed ({}); not settled, retried on the next sweep",
+            failure_text::describe(error, detail)
+        )),
         (Some(_), _) => None,
     }
+}
+
+/// Pure: the warning for a chat whose reading cannot prove the boundary of its settled history, so
+/// the tick keeps the chat unsettled and its entry. None when the reading settles the chat.
+pub fn incomplete_warning(
+    chat: &str,
+    reading: &Result<Option<ConversationSnapshot>, PassiveError>,
+    cursor: Option<&str>,
+    fresh: bool,
+    own_ids: &HashSet<String>,
+) -> Option<String> {
+    let Ok(Some(snapshot)) = reading else { return None };
+    (cursor.is_some() && !baseline::complete_read(snapshot, cursor, fresh, own_ids)).then(|| {
+        format!("chat {chat}: earlier history is omitted and the chat boundary is not visible; not settled, retried on the next sweep")
+    })
 }
 
 /// Pure: the warning for a sweep of one account that found no chat tab at all.
@@ -143,6 +162,44 @@ mod tests {
         for (chat, result, expected, detail) in cases {
             let got = found_warning("maha", chat, &result, detail);
             assert_eq!(got.as_deref(), expected, "chat={chat:?} result={result:?} detail={detail:?}");
+        }
+    }
+
+    #[test]
+    fn autopilot_visibility_failed_read_of_a_found_chat_is_reported() {
+        let cases: Vec<(Result<Option<ConversationSnapshot>, PassiveError>, Option<&str>, Option<&str>)> = vec![
+            (Err(PassiveError::Transport), None, Some("chat a: read failed (Transport); not settled, retried on the next sweep")),
+            (
+                Err(PassiveError::RateLimited),
+                Some("browser_chat_unreachable: token=abc"),
+                Some("chat a: read failed (RateLimited: browser_chat_unreachable: token=<redacted>); not settled, retried on the next sweep"),
+            ),
+        ];
+        for (result, detail, expected) in cases {
+            assert_eq!(found_warning("maha", Some("a"), &result, detail).as_deref(), expected, "{result:?}");
+        }
+    }
+
+    #[test]
+    fn autopilot_visibility_incomplete_boundary_is_reported() {
+        let own = HashSet::new();
+        let read = |omitted: Option<bool>, messages: Vec<NormalizedMessage>| {
+            Ok(Some(ConversationSnapshot { messages, omitted, contiguous_tail_start: None }))
+        };
+        let plain = || vec![msg("old", Role::User, "plain text")];
+        let command = || vec![msg("cmd", Role::User, "/autopilot task")];
+        let cases: Vec<(Result<Option<ConversationSnapshot>, PassiveError>, Option<&str>, bool)> = vec![
+            (read(Some(true), plain()), Some(""), true),
+            (read(Some(true), command()), Some(""), false),
+            (read(None, plain()), Some(""), false),
+            (read(Some(true), plain()), None, false),
+            (read(Some(true), plain()), Some("old"), true),
+            (Err(PassiveError::Transport), Some(""), false),
+            (Ok(None), Some(""), false),
+        ];
+        for (reading, cursor, warns) in cases {
+            let got = incomplete_warning("a", &reading, cursor, true, &own);
+            assert_eq!(got.is_some(), warns, "reading={reading:?} cursor={cursor:?} got={got:?}");
         }
     }
 

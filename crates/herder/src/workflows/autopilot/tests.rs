@@ -7,7 +7,7 @@ fn autopilot_truncated_preceding_history_blocks_start() {
     use crate::adapters::chatgpt::passive::ConversationSnapshot;
     let initial = apply(&record(), &[user("boundary", "hi")]);
     let snapshot = ConversationSnapshot { messages: vec![user("boundary", "hi"), user("next", "/autopilot")], omitted: Some(true), contiguous_tail_start: Some("boundary".into()) };
-    let next = apply_complete_snapshot(&initial, &snapshot, &HashSet::new()).unwrap();
+    let next = apply_complete_snapshot(&initial, &snapshot, false, &HashSet::new()).unwrap();
     assert_eq!(next.cursor.as_deref(), Some("next"));
     assert_eq!(next.queue[0].blocked_reason.as_deref(), Some("Предыдущая история переписки усечена"));
 }
@@ -68,10 +68,10 @@ fn autopilot_snapshot_completeness_requires_flag_and_cursor() {
     }
     let snapshot = ConversationSnapshot { messages, omitted: Some(false), contiguous_tail_start: None };
     let initial = apply(&record(), &[user("boundary", "hi")]);
-    assert!(apply_complete_snapshot(&initial, &snapshot, &HashSet::new()).is_ok());
+    assert!(apply_complete_snapshot(&initial, &snapshot, false, &HashSet::new()).is_ok());
     let incomplete = ConversationSnapshot { omitted: Some(true), ..snapshot };
-    assert!(apply_complete_snapshot(&initial, &incomplete, &HashSet::new()).is_err());
-    assert!(apply_complete_snapshot(&record(), &incomplete, &HashSet::new()).is_ok());
+    assert!(apply_complete_snapshot(&initial, &incomplete, false, &HashSet::new()).is_err());
+    assert!(apply_complete_snapshot(&record(), &incomplete, false, &HashSet::new()).is_ok());
 }
 
 #[test]

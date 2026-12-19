@@ -306,6 +306,8 @@ async fn settle(
     })
     .await
     .map_err(|error| error.to_string())?;
+    let fresh = entry.as_deref() == Some("");
+    warnings.extend(visibility::incomplete_warning(chat, reading, effective.cursor.as_deref(), fresh, &record.runtime.own_ids));
     if settled == Settled::Conflict {
         warnings.push(format!("chat {chat}: state changed during the sweep; retried on the next minute"));
     }

@@ -3,9 +3,11 @@
 //! seen later is new: its history is read from the start, except messages known to predate the
 //! baseline. Every decision here is pure; `WorkflowBaseline` is the only I/O.
 use super::{ChatRecord, NormalizedMessage};
+use crate::adapters::chatgpt::autopilot_commands::detect_commands;
 use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
 use crate::workflows::WorkflowRepository;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::io;
 
 const WRITER_A: &str = "autopilot-baseline-a";
@@ -53,6 +55,33 @@ pub fn entry_for(
         return None;
     }
     Some(boundary_before(&snapshot.messages, baseline.at_ms))
+}
+
+/// Pure: whether a reading holds every message the boundary needs. `fresh` marks a chat first seen
+/// after the baseline (its entry cursor is ""): it fails open, so a reading without `omitted` is
+/// complete, and a reading that omits history is complete when an `/autopilot` command is in its
+/// window. Other chats keep the strict rule of `snapshot_complete`.
+pub fn complete_read(
+    snapshot: &ConversationSnapshot,
+    cursor: Option<&str>,
+    fresh: bool,
+    own_ids: &HashSet<String>,
+) -> bool {
+    match cursor {
+        None => false,
+        Some(_) if fresh => snapshot.omitted != Some(true) || command_visible(&snapshot.messages, own_ids),
+        Some(_) => crate::adapters::chatgpt::passive::snapshot_complete(
+            snapshot.omitted,
+            snapshot.contiguous_tail_start.as_deref(),
+            cursor,
+            &snapshot.messages,
+        ),
+    }
+}
+
+/// Pure: whether the window holds an autopilot start or off command that the tick would detect.
+fn command_visible(messages: &[NormalizedMessage], own_ids: &HashSet<String>) -> bool {
+    detect_commands(messages, Some(""), own_ids, None).is_ok_and(|(_, commands, _)| !commands.is_empty())
 }
 
 /// Pure: the chat record with the entry cursor applied, only when the record has no cursor yet.
@@ -219,6 +248,41 @@ mod tests {
         assert_eq!(with_entry(&fresh, Some(String::new())).cursor.as_deref(), Some(""));
         assert_eq!(with_entry(&fresh, None).cursor, None);
         assert_eq!(with_entry(&read, Some("other".into())).cursor.as_deref(), Some("kept"));
+    }
+
+    fn user_text(id: &str, text: &str) -> NormalizedMessage {
+        NormalizedMessage { text: text.into(), ..msg(id, Some(400.0)) }
+    }
+
+    #[test]
+    fn autopilot_baseline_complete_read_for_an_empty_cursor() {
+        let snap = |omitted, messages: Vec<NormalizedMessage>| ConversationSnapshot {
+            messages,
+            omitted,
+            contiguous_tail_start: None,
+        };
+        let plain = || vec![msg("old", Some(100.0))];
+        let command = || vec![user_text("cmd", "/autopilot task")];
+        let own = HashSet::new();
+        // (snapshot, cursor, fresh, expected)
+        let cases: Vec<(ConversationSnapshot, Option<&str>, bool, bool)> = vec![
+            (snap(None, plain()), Some(""), true, true),
+            (snap(Some(false), plain()), Some(""), true, true),
+            (snap(Some(true), command()), Some(""), true, true),
+            (snap(Some(true), plain()), Some(""), true, false),
+            (snap(Some(true), vec![]), Some(""), true, false),
+            (snap(None, command()), Some("cmd"), true, true),
+            (snap(Some(true), command()), Some("cmd"), true, true),
+            (snap(None, plain()), None, true, false),
+            (snap(None, plain()), Some(""), false, false),
+            (snap(Some(true), command()), Some(""), false, false),
+            (snap(Some(false), plain()), Some(""), false, true),
+            (snap(None, plain()), Some("old"), false, false),
+            (snap(Some(false), plain()), Some("old"), false, true),
+        ];
+        for (snapshot, cursor, fresh, expected) in cases {
+            assert_eq!(complete_read(&snapshot, cursor, fresh, &own), expected, "{snapshot:?} cursor={cursor:?} fresh={fresh}");
+        }
     }
 
     #[test]

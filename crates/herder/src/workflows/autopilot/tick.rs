@@ -1,7 +1,7 @@
 //! Commit the returned record via chat CAS before consuming the new intents.
 //! Pending intents are for reconciliation by key, never a request to resend.
 use super::{
-    Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, baseline::with_entry,
+    Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, baseline::{self, with_entry},
     detect_commands,
     roles::{self, Reservation},
 };
@@ -165,7 +165,11 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
                 chat.runtime.own_ids.insert(id.clone());
             }
         }
-        let Ok(next) = apply_complete_snapshot(&with_entry(chat, entry_cursor), snapshot, &chat.runtime.own_ids) else {
+        // The entry cursor is kept on failure: a new chat must not lose its boundary between ticks.
+        let fresh = entry_cursor.as_deref() == Some("");
+        let entered = with_entry(chat, entry_cursor);
+        let Ok(next) = apply_complete_snapshot(&entered, snapshot, fresh, &chat.runtime.own_ids) else {
+            *chat = entered;
             return fail(chat);
         };
         *chat = next;
@@ -192,12 +196,7 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         }
         let run = chat.runtime.run.as_ref().unwrap();
         let messages = &snapshot.messages;
-        if !crate::adapters::chatgpt::passive::snapshot_complete(
-            snapshot.omitted,
-            snapshot.contiguous_tail_start.as_deref(),
-            Some(&run.cursor),
-            messages,
-        ) {
+        if !baseline::complete_read(snapshot, Some(&run.cursor), fresh, &chat.runtime.own_ids) {
             return fail(chat);
         }
         let Some(boundary) = messages.iter().position(|m| m.id == run.cursor) else {
