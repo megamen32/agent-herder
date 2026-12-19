@@ -25,7 +25,7 @@ import { AutopilotGoalPanel, parseComposerGoal } from "./autopilot-goal-panel.js
 import { NativePermissionStrip } from "./native-permission.js";
 import { ComposerQueue, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, UnaddressedQueue, useHostDraft, pinnedHost, type DetailPin } from "./composer-queue.js";
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
-import { emptyInspectorText, sessionDetailsErrorText } from "./session-error-text.js";
+import { emptyInspectorText, pausesDetailPolling, sessionDetailsErrorText } from "./session-error-text.js";
 import { HarnessAutomationSettings, withAutopilotHarness } from "./harness-automation-settings.js";
 import "./styles.css";
 import "./codex-theme.css";
@@ -1213,10 +1213,10 @@ function App() {
   // transcript is shown immediately; this light poll paints newer replies
   // without reloading the remote Chrome tab or clearing the old messages.
   React.useEffect(() => {
-    if (!activeKey || !/^(chatgpt|zai):/.test(activeKey)) return;
+    if (!activeKey || pausesDetailPolling(detailsError) || !/^(chatgpt|zai):/.test(activeKey)) return;
     const timer = window.setInterval(() => { void loadDetails(activeKey, false); }, 8_000);
     return () => window.clearInterval(timer);
-  }, [activeKey, loadDetails]);
+  }, [activeKey, loadDetails, detailsError]);
 
   React.useEffect(() => {
     if (!linkedLocalKey) {

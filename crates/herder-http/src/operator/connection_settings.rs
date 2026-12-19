@@ -178,3 +178,26 @@ pub(super) fn routes(home: PathBuf, host: String) -> Router {
         .route("/api/mcp-connection", get(edge).post(edge))
         .with_state((home, host))
 }
+
+#[cfg(test)]
+mod tests {
+    /// Pins the `/api/mcp-connection` answer that the web UI's settings
+    /// section reads (`tests/mcp-connection-section.test.ts`).
+    #[tokio::test]
+    async fn edge_fixture_matches_the_route() {
+        let (status, _, axum::Json(body)) = super::edge().await;
+        let text = serde_json::to_string_pretty(
+            &serde_json::json!({"status": status.as_u16(), "body": body}),
+        )
+        .unwrap()
+            + "\n";
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/herder-http-mcp-connection/edge.json");
+        if std::env::var_os("HERDER_WRITE_FIXTURES").is_some() {
+            std::fs::write(&path, &text).unwrap();
+        }
+        let committed =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert_eq!(committed, text, "rerun with HERDER_WRITE_FIXTURES=1");
+    }
+}

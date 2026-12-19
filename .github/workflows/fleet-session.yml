@@ -91,7 +91,7 @@ jobs:
         run: npx vitest run --root . --config vitest.config.ts tests/harness-mesh-exact-route.test.ts tests/harness-mesh-remote-notes.test.ts
       - name: Verify logs console model
         if: steps.ts.outputs.run == 'true'
-        run: npx vitest run --root . --config vitest.config.ts tests/web-ui-logs.test.ts tests/herder-http-transcript-contract.test.ts tests/remote-session-view-transcript.test.ts
+        run: npx vitest run --root . --config vitest.config.ts tests/web-ui-logs.test.ts tests/herder-http-transcript-contract.test.ts tests/remote-session-view-transcript.test.ts tests/mcp-connection-section.test.ts tests/session-source-unavailable.test.ts
       - name: Verify portable native configuration and V1 release report gate
         run: |
           python3 -m unittest discover -s tests/native -p test_runner_config.py
