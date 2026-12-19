@@ -426,7 +426,13 @@ impl WaitAutomationApplication {
         let observation = tokio::task::spawn_blocking(move || control.watchdog_observe(&address))
             .await
             .map_err(|_| "observation_failed")?;
-        let key = 'decided: {
+        // Native history can take tens of seconds to read, so it is never read while the
+        // write gate is held: the first pass asks for it, releases the gate, and the
+        // second pass decides with the answer.
+        let mut history: Option<Option<Value>> = None;
+        let key = loop {
+        let backup = s.clone();
+        let pass: std::result::Result<String, (SessionAddress, String)> = 'decided: {
             let ((_gate, writer), busy) = w.gate_busy.gated(|wait| self.authority.lock_bounded(wait))?;
             let held = match self.source.validate_locked(&proof, &writer) {
                 Ok(()) => false,
@@ -478,19 +484,28 @@ impl WaitAutomationApplication {
             let observed = crate::domain::unobserved::observed(
                 observation.as_ref().and_then(|v| v["status"].as_str()),
             );
-            let value = observation.filter(|_| reason == sample::Reason::Bound).or_else(|| {
+            let mut need_history = None;
+            let value = observation.clone().filter(|_| reason == sample::Reason::Bound).or_else(|| {
                 if idle_only && s.failures == 0 {
                     eprintln!("stall watchdog: latest input receipt not confirmed; retrying observation");
                 }
                 s.failures = (s.failures + 1).min(10);
                 if s.failures < 3 { return None; }
-                auto_continue::settled_from_history(
-                    self.source.reader.as_ref(), &observed_address, expected.as_deref()?,
-                )
+                let expected = expected.as_deref()?;
+                match &history {
+                    Some(answer) => answer.clone(),
+                    None => {
+                        need_history = Some(expected.to_owned());
+                        None
+                    }
+                }
             });
+            if let Some(expected) = need_history {
+                break 'decided Err((observed_address.clone(), expected));
+            }
             let Some(value) = value else {
                 match fail_open::step(&turn, &writer, &mut s, &input.0, observed, enabled, busy)? {
-                    fail_open::Step::Deliver(key) => break 'decided key,
+                    fail_open::Step::Deliver(key) => break 'decided Ok(key),
                     fail_open::Step::Saved => return Ok(()),
                     fail_open::Step::Retry => {}
                 }
@@ -548,7 +563,7 @@ impl WaitAutomationApplication {
             };
             // A crash after the interrupt ACK may leave an idle page and no delivery intent.
             // Resume only that exact handoff; never infer an ACK from idle alone.
-            if let Some(key) = retry.or(continuation) {
+            Ok(if let Some(key) = retry.or(continuation) {
                 key
             } else if idle_only {
                 return Ok(());
@@ -589,7 +604,22 @@ impl WaitAutomationApplication {
                     }
                     _ => return save(&writer, &next),
                 }
+            })
+        };
+        match pass {
+            Ok(key) => break key,
+            Err((address, expected)) => {
+                s = backup;
+                let reader = self.source.reader.clone();
+                history = Some(
+                    tokio::task::spawn_blocking(move || {
+                        auto_continue::settled_from_history(reader.as_ref(), &address, &expected)
+                    })
+                    .await
+                    .map_err(|_| "observation_failed")?,
+                );
             }
+        }
         };
         self.deliver_continuation(delivery, &key, questions).await
     }

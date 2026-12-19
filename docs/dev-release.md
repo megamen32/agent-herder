@@ -162,3 +162,14 @@ sha, а в stderr и в поле `ui` результата выводится г
 этого шага только предупреждает: сам релиз не падает. Условие запуска: HEAD checkout
 равен выкатываемому sha (`ui_publish.plan`). Откат UI вручную:
 `sudo bezharness-dev-ui-switch --sha <прежний> --expect <текущий>`.
+
+## Кто запустил выкат
+
+`rollout-rust-http.py` (через `invoker_identity.begin`) пишет рядом с receipt
+`ci-receipts/<sha>.invoker.json` (история запусков этого sha): агент по цепочке
+родителей (`codex`/`claude`/`opencode`/…), только имена команд без аргументов,
+маркеры сессии из белого списка (`CODEX_THREAD_ID`, `HERDER_SESSION`, …), клиент SSH
+(только адрес), пользователь и cwd; произвольное окружение и аргументы не сохраняются.
+Кроме того, он оставляет маркер `~/.local/state/agent-herder/rollout-active-<unit>.json`,
+и если там живой чужой pid, в stderr выводится громкое предупреждение
+`ANOTHER ROLLOUT IS RUNNING` с тем, кто запустил. Ошибка записи только предупреждает.

@@ -19,6 +19,14 @@ pub(crate) fn serve(native: Arc<herder::application::scoped_stop::mcp_task_serve
     let dispatch: service::Dispatch = Arc::new(move |tool, args| {
         let native = native.clone();
         Box::pin(async move {
+            if tool == crate::operator::LEASE_TOOL {
+                // Answered only where s21-lease is installed (server-100).
+                return tokio::task::spawn_blocking(crate::operator::local_lease_status)
+                    .await
+                    .ok()
+                    .flatten()
+                    .ok_or("unsupported");
+            }
             let request = herder::mcp::catalog::dispatch(&tool, args).map_err(|_| "invalid_request")?;
             let result = native.panel_call(request).await.ok_or("unsupported")?;
             if result.is_error == Some(true) && tool != "session_create" {

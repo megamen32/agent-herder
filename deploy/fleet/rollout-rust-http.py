@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 import sys
 sys.path.insert(0, str(ROOT / "deploy/fleet"))
 import fcntl
-import main_guard, ui_publish, post_rollout_check
+import main_guard, ui_publish, post_rollout_check, invoker_identity
 import http_process_pair as pair
 import browser_runner_rollout as runners
 CHECK = runpy.run_path(str(Path(__file__).with_name("check-rust-http.py")))
@@ -709,7 +709,7 @@ def main() -> int:
     if not args.apply:
         print(json.dumps({"state": "planned", "runtime": "rust-http", "sha": args.sha, "previous_sha": args.previous_sha}))
         return 0
-    catalog = args.fleet_dir.expanduser().resolve(strict=True)
+    catalog = invoker_identity.begin(args.fleet_dir.expanduser().resolve(strict=True), args)
     if not args.rollback:
         # Early refusal before the locks; the authoritative re-check runs under them.
         running_sha = running_release_sha(args.unit)
