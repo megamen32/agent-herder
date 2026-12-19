@@ -104,8 +104,44 @@ fn scope_allowed(
             && !scope_unsettled(c, b)?,
     )
 }
+/// An unsettled dispatch older than this no longer blocks the next delivery: the
+/// dispatcher that held it was interrupted (restart, crash) and nothing will settle it.
+const UNSETTLED_STALE_SECS: i64 = 10 * 60;
+
+/// RFC 3339 (second precision, `Z`) instant before which an unsettled dispatch is stale.
+fn stale_cutoff(now: chrono::DateTime<chrono::Utc>) -> String {
+    (now - chrono::Duration::seconds(UNSETTLED_STALE_SECS)).format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+const UNSETTLED_WHERE: &str = "i.target=?1 AND (i.state='unknown' OR d.phase='handing_off' OR (d.phase='claimed' AND i.intent_id<>?2))";
+
 fn scope_unsettled(c: &rusqlite::Connection, b: &ReceiptBinding<'_>) -> Result<bool, GateError> {
-    c.query_row("SELECT EXISTS(SELECT 1 FROM intents i LEFT JOIN humanstop_dispatches d ON d.intent_id=i.intent_id WHERE i.target=?1 AND (i.state='unknown' OR d.phase='handing_off' OR (d.phase='claimed' AND i.intent_id<>?2)))",params![b.target_ref,b.intent_id],|r|r.get(0)).map_err(|_|GateError::Store)
+    let cutoff = stale_cutoff(chrono::Utc::now());
+    let count = |fresh: bool| -> Result<i64, GateError> {
+        let age = if fresh { ">" } else { "<=" };
+        c.query_row(
+            &format!("SELECT COUNT(*) FROM intents i LEFT JOIN humanstop_dispatches d ON d.intent_id=i.intent_id WHERE {UNSETTLED_WHERE} AND COALESCE(d.updated_at,i.updated_at) {age} ?3"),
+            params![b.target_ref, b.intent_id, cutoff],
+            |r| r.get(0),
+        )
+        .map_err(|_| GateError::Store)
+    };
+    let stale = count(false)?;
+    if stale > 0 {
+        // Fail open: an interrupted dispatch must not block the session forever.
+        eprintln!("[deliver {}] ignoring {stale} unsettled dispatch(es) older than {UNSETTLED_STALE_SECS}s", b.target_ref);
+    }
+    Ok(count(true)? > 0)
+}
+
+#[test]
+fn stale_cutoff_is_ten_minutes_before_now() {
+    use chrono::TimeZone;
+    let now = chrono::Utc.with_ymd_and_hms(2026, 12, 19, 3, 20, 5).unwrap();
+    assert_eq!(stale_cutoff(now), "2026-12-19T03:10:05Z");
+    // Stored stamps compare as text, so the format must sort like time.
+    assert!("2026-12-19T03:10:04Z" < stale_cutoff(now).as_str());
+    assert!("2026-12-19T03:11:00Z" > stale_cutoff(now).as_str());
 }
 fn scope_identity_valid(
     c: &rusqlite::Connection,
