@@ -4,6 +4,11 @@
 //! Pure: the page and the clock are arguments, nothing here makes a request.
 use serde_json::Value;
 
+/// Whitespace-insensitive form of a message, as the page may re-wrap what we typed.
+pub fn normalize(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// The slack allowed between our click and the page's request, in milliseconds. The clocks are
 /// the page's (`Date.now()`) and ours, on one machine.
 pub const SLACK_MS: u64 = 5_000;

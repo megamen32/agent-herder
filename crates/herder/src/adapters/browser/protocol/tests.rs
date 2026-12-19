@@ -30,13 +30,15 @@ async fn pending_answer_hint_does_not_block_cancel_on_the_same_ahap_connection()
         }
         impl BrowserMcp for Browser {
             fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
-                self.calls.lock().unwrap().push(tool.to_owned());
+                // A script saved into one of our own leases is the network script; anything else is global.
+                self.calls.lock().unwrap().push(if tool == "browser_script_save" && !args["scope"]["leaseId"].is_null() { "browser_script_save_scoped".to_owned() } else { tool.to_owned() });
                 let value = match tool {
                     "browser_tabs" if args["action"] == "create" => json!({"tab":{"tabId":1},"lease":{"leaseId":"lease-1"}}),
                     "browser_tabs" | "browser_tab_release" => if args["action"] == "list" { json!({"tabs":[],"leases":[]}) } else { Value::Null },
                     "browser_tab_claim" => json!({"lease":{"leaseId":"lease-1"}}),
                     "browser_status" => json!({"browsers":[{"browserId":"fixture","userScripts":"available"}]}),
-                    "browser_script_save" => json!({}),
+                    "browser_script_save" => json!({"armed": false}),
+                    "browser_script_delete" => json!({"deleted": true}),
                     "browser_script_events" => {
                         if args["waitMs"].as_u64().unwrap_or(0) > 0 { self.hold_poll(); }
                         json!({"next":0,"events":[]})

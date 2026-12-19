@@ -115,15 +115,15 @@ async fn bezbrowser_claim_evaluate_and_list_are_identity_bound() {
     let calls = fake.calls.lock().unwrap();
     assert_eq!(calls[0].0, "browser_tabs");
     assert_eq!(calls[0].1["active"], false);
-    // Entered through /chat (a plain `/` lands on /dots/home on some accounts); one extra evaluate
-    // watches the entry route settle.
+    // Entered through /chat (a plain `/` lands on /dots/home on some accounts); extra evaluates watch
+    // the entry route settle and the page load again once the network script is armed.
     assert_eq!(calls[0].1["url"], "https://chatgpt.com/chat");
     assert_eq!(
         calls
             .iter()
             .filter(|(tool, _)| tool == "browser_cdp")
             .count(),
-        7
+        12
     );
     assert!(
         calls

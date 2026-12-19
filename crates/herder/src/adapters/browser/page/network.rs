@@ -37,7 +37,7 @@ impl PageConnection {
     }
 
     /// Events after `since` and the next cursor. `None` when the read failed.
-    pub(in crate::adapters::browser) async fn network_events(&mut self, since: u64) -> Option<(Vec<Value>, u64)> {
+    pub(crate) async fn network_events(&mut self, since: u64) -> Option<(Vec<Value>, u64)> {
         let Self::Bezbrowser { mcp, browser_id, tab, .. } = self else { return None };
         let args = json!({"script": script_name(*tab), "browserId": browser_id, "tabId": tab,
             "since": since, "waitMs": 0, "limit": EVENT_LIMIT});
