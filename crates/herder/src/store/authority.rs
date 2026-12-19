@@ -444,6 +444,12 @@ impl From<Connection> for Lease {
         }
     }
 }
+impl Lease {
+    /// The call site that took the slot this lease runs under, if it runs under one.
+    pub(crate) fn site(&self) -> Option<&'static std::panic::Location<'static>> {
+        self.permit.as_ref().and_then(Reservation::site)
+    }
+}
 impl Deref for Lease {
     type Target = Connection;
     fn deref(&self) -> &Connection {
