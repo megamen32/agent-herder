@@ -61,6 +61,8 @@ pub struct Found {
     /// None when the account-level listing itself failed.
     pub chat: Option<String>,
     pub result: Result<Option<ConversationSnapshot>, PassiveError>,
+    /// The bridge detail of a failed account listing; None for every chat.
+    pub detail: Option<String>,
 }
 
 #[derive(Debug)]
@@ -84,13 +86,19 @@ pub async fn run_if_due(
     }
     let mut found = Vec::new();
     for (profile, account) in accounts {
-        match discovery::discover(mcp.clone(), identity.clone(), profile, account).await {
+        match discovery::discover(mcp.clone(), identity.clone(), account).await {
             Ok(chats) => found.extend(chats.into_iter().map(|(chat, result)| Found {
                 profile: profile.clone(),
                 chat: Some(chat),
                 result,
+                detail: None,
             })),
-            Err(error) => found.push(Found { profile: profile.clone(), chat: None, result: Err(error) }),
+            Err(failure) => found.push(Found {
+                profile: profile.clone(),
+                chat: None,
+                result: Err(failure.error),
+                detail: Some(failure.detail),
+            }),
         }
     }
     let readings: Vec<Reading> = found.iter().map(|item| reading(&item.result)).collect();

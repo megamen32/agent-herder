@@ -10,6 +10,15 @@ pub(in super::super) struct DraftStore {
     pub(in super::super) reset_owner: OnceLock<String>,
 }
 
+/// The draft root of one herder home: the `AGENT_HERDER_BROWSER_DRAFT_ROOT` override when it is set,
+/// otherwise the default root under `home`.
+pub(in super::super) fn root_in(home: &Path) -> PathBuf {
+    env::var_os("AGENT_HERDER_BROWSER_DRAFT_ROOT")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(DEFAULT_ROOT))
+}
+
 impl DraftStore {
     pub(in super::super) fn new(
         home: &Path,
@@ -20,10 +29,27 @@ impl DraftStore {
         instance_id: &str,
         browser_context_id: &str,
     ) -> Self {
-        let root = env::var_os("AGENT_HERDER_BROWSER_DRAFT_ROOT")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(DEFAULT_ROOT));
+        Self::at_root(
+            root_in(home),
+            harness,
+            account_scope,
+            endpoint,
+            node_id,
+            instance_id,
+            browser_context_id,
+        )
+    }
+
+    /// The store over an explicit draft root; no environment is read here.
+    pub(in super::super) fn at_root(
+        root: PathBuf,
+        harness: &str,
+        account_scope: &str,
+        endpoint: &str,
+        node_id: &str,
+        instance_id: &str,
+        browser_context_id: &str,
+    ) -> Self {
         let provider = match harness {
             "chatgpt" => Some(Provider::ChatGpt),
             "deepseek" => Some(Provider::DeepSeek),

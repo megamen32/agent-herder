@@ -7,18 +7,22 @@ use crate::adapters::chatgpt::{
     autopilot_loop::Phase,
     passive::{ConversationSnapshot, PassiveError},
 };
+use super::failure_text;
 use std::collections::HashSet;
 
 /// Pure: a warning for a discovered chat that was not read, or None when it was read.
-/// `chat` None means the account-level listing failed and no chat id is known.
+/// `chat` None means the account-level listing failed and no chat id is known; `detail` is then the
+/// bridge text that explains the failure.
 pub fn found_warning(
     profile: &str,
     chat: Option<&str>,
     result: &Result<Option<ConversationSnapshot>, PassiveError>,
+    detail: Option<&str>,
 ) -> Option<String> {
     match (chat, result) {
         (None, Err(error)) => Some(format!(
-            "autopilot account {profile}: chat listing failed ({error:?}); no chat was read"
+            "autopilot account {profile}: chat listing failed ({}); no chat was read",
+            failure_text::describe(error, detail)
         )),
         (None, _) => None,
         (Some(chat), Ok(None)) => Some(format!("chat {chat}: no open tab; waiting")),
@@ -118,15 +122,27 @@ mod tests {
 
     #[test]
     fn autopilot_visibility_found_warning_table() {
-        let cases: Vec<(Option<&str>, Result<Option<ConversationSnapshot>, PassiveError>, Option<&str>)> = vec![
-            (Some("a"), Ok(Some(snapshot())), None),
-            (Some("a"), Ok(None), Some("chat a: no open tab; waiting")),
-            (Some("a"), Err(PassiveError::Duplicate), Some("chat a: more than one open tab; skipped")),
-            (None, Err(PassiveError::Transport), Some("autopilot account maha: chat listing failed (Transport); no chat was read")),
+        let cases: Vec<(Option<&str>, Result<Option<ConversationSnapshot>, PassiveError>, Option<&str>, Option<&str>)> = vec![
+            (Some("a"), Ok(Some(snapshot())), None, None),
+            (Some("a"), Ok(None), Some("chat a: no open tab; waiting"), None),
+            (Some("a"), Err(PassiveError::Duplicate), Some("chat a: more than one open tab; skipped"), None),
+            (None, Err(PassiveError::Transport), Some("autopilot account maha: chat listing failed (Transport); no chat was read"), None),
+            (
+                None,
+                Err(PassiveError::Transport),
+                Some("autopilot account maha: chat listing failed (Transport: browser_chat_tool_error); no chat was read"),
+                Some("browser_chat_tool_error"),
+            ),
+            (
+                None,
+                Err(PassiveError::Transport),
+                Some("autopilot account maha: chat listing failed (Transport: browser_chat_unreachable: token=<redacted>); no chat was read"),
+                Some("browser_chat_unreachable: token=abc"),
+            ),
         ];
-        for (chat, result, expected) in cases {
-            let got = found_warning("maha", chat, &result);
-            assert_eq!(got.as_deref(), expected, "chat={chat:?} result={result:?}");
+        for (chat, result, expected, detail) in cases {
+            let got = found_warning("maha", chat, &result, detail);
+            assert_eq!(got.as_deref(), expected, "chat={chat:?} result={result:?} detail={detail:?}");
         }
     }
 
