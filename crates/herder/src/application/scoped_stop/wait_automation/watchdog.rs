@@ -509,7 +509,7 @@ impl WaitAutomationApplication {
                     fail_open::Step::Saved => return Ok(()),
                     fail_open::Step::Retry => {}
                 }
-                s.due = sample::retry(&s, enabled, now, interval);
+                s.due = sample::skip_until(&s, &session.0, reason, observation.as_ref(), enabled, now, interval);
                 s.interrupted_sample = true;
                 return save(&writer, &s);
             };
