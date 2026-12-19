@@ -192,6 +192,10 @@ async fn mounted_page(config: &Config, remote: &str) -> Result<Option<Page>, Rpc
 /// A bound conversation with no mounted tab is read from a short-lived tab of
 /// its own: open `/c/<id>`, read, close. Making room (evicting herder's oldest
 /// finished tab) is the same fail-open path a create uses.
+/// How long the page gets to load the chat by itself before the read: polls of the page cache, no request.
+const WARM_POLLS: usize = 20;
+const WARM_POLL: std::time::Duration = std::time::Duration::from_millis(400);
+
 async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit: usize) -> Result<Value, RpcError> {
     if config.provider != Provider::ChatGpt || config.bezbrowser.is_none() {
         return Err(RpcError::Missing);
@@ -221,10 +225,19 @@ async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit:
                 let opened = page.open_conversation(&remote).await;
                 diag_emit(&stage_line("navigate", started, opened.as_ref().map(|_| ())));
                 opened?;
+                // The page loads the chat itself right after the navigation. Read what it loaded, not
+                // earlier: a read before that finds no cache and fetches on its own, which is how the
+                // profile got its 429 cooldowns.
+                if let Page::ChatGpt(reader) = &mut *page {
+                    for _ in 0..WARM_POLLS {
+                        if reader.snapshot_mode(&remote, true, true).await.is_ok() { break; }
+                        tokio::time::sleep(WARM_POLL).await;
+                    }
+                }
                 let rows = page.messages(&remote, &session, limit).await;
                 if rows.is_err() && let Page::ChatGpt(reader) = &mut *page {
-                    // The RPC error hides the cause; ask the reader once more for the diag line only.
-                    let cause = reader.read_conversation(&remote).await.err();
+                    // The RPC error hides the cause; look at the page cache once more (no request) for the diag line.
+                    let cause = reader.snapshot_mode(&remote, true, true).await.err();
                     diag_emit(&format!("chatgpt read-open cause={:?}", cause.map(|e| format!("{e:?}").chars().take(160).collect::<String>())));
                 }
                 diag_emit(&stage_line("messages", started, rows.as_ref().map(|_| ())));
