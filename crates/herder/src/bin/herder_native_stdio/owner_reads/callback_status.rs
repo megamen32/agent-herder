@@ -56,6 +56,7 @@ fn handoff_delivery_pending_then_ack_or_timeout() {
             let value = match call.kind.as_str() {
                 "state.get" => json!({"target":"owner","instance_ref":"i"}),
                 "now" => json!(clock),
+                "state.set" => Value::Null,
                 "sleep" => {
                     clock = if timeout { 900042 } else { 100 };
                     Value::Null
