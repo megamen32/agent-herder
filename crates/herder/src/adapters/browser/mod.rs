@@ -2,6 +2,7 @@
 //! and each site owns its authenticated page operations.
 #[cfg(unix)]
 mod drafts;
+pub(crate) mod draft_route;
 mod extension;
 mod refusal;
 pub use refusal::Refusal;

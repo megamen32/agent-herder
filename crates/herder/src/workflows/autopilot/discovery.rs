@@ -2,6 +2,7 @@
 use crate::adapters::cdp::CdpTargetIdentity;
 use crate::adapters::chatgpt::passive::{self, ConversationSnapshot, PassiveError};
 use crate::application::browser_chat_parent::BrowserMcp;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -21,23 +22,60 @@ pub fn candidates(urls: &[String]) -> Vec<Candidate> {
     counts.into_iter().map(|(id, (_, duplicate))| if duplicate { Candidate::Duplicate(id) } else { Candidate::Read(id) }).collect()
 }
 
+/// Pure: the bezbrowser request that lists the tabs of one browser.
+pub fn listing_request(browser: &str) -> Value {
+    json!({"action": "list", "browserId": browser})
+}
+
+/// Pure: the tab URLs of a listing answer. The answer is a bare array, or an object with `tabs` or
+/// `items`; None when it is none of these.
+pub fn tab_urls(listing: &Value) -> Option<Vec<String>> {
+    let tabs = listing
+        .as_array()
+        .or_else(|| listing["tabs"].as_array())
+        .or_else(|| listing["items"].as_array())?;
+    Some(tabs.iter().filter_map(|tab| tab["url"].as_str().map(str::to_owned)).collect())
+}
+
+/// Pure: the detail of a bridge error: its static code, and the message when it adds to the code.
+pub fn listing_detail(code: &str, message: &str) -> String {
+    if message.is_empty() || message == code { code.to_owned() } else { format!("{code}: {message}") }
+}
+
+/// A failed account listing: the passive error kind, and the bridge detail that explains it.
+#[derive(Debug)]
+pub struct ListingFailure {
+    pub error: PassiveError,
+    pub detail: String,
+}
+
+impl ListingFailure {
+    fn transport(detail: &str) -> Self {
+        Self { error: PassiveError::Transport, detail: detail.into() }
+    }
+}
+
+/// Edge: lists the tabs of the browser that the account's bezbrowser binding names, then reads each
+/// open conversation. The browser id is the binding's, the same id the ChatGPT adapter lists with;
+/// the profile name is not a browser id.
 pub async fn discover(
-    mcp: Arc<dyn BrowserMcp + Send + Sync>, identity: CdpTargetIdentity,
-    profile: &str, account: &str,
-) -> Result<Vec<(String, Result<Option<ConversationSnapshot>, PassiveError>)>, PassiveError> {
+    mcp: Arc<dyn BrowserMcp + Send + Sync>, identity: CdpTargetIdentity, account: &str,
+) -> Result<Vec<(String, Result<Option<ConversationSnapshot>, PassiveError>)>, ListingFailure> {
+    let browser = identity.browser_context_id.clone();
     let transport = mcp.clone();
-    let browser = profile.to_owned();
-    let tabs = tokio::task::spawn_blocking(move || transport.call("browser_tabs", serde_json::json!({"action":"list","browserId":browser})))
-        .await.map_err(|_| PassiveError::Transport)?.map_err(|_| PassiveError::Transport)?;
-    let tabs = tabs.as_array().or_else(|| tabs["tabs"].as_array()).or_else(|| tabs["items"].as_array()).ok_or(PassiveError::Transport)?;
-    let urls = tabs.iter().filter_map(|tab| tab["url"].as_str().map(str::to_owned)).collect::<Vec<_>>();
+    let request = listing_request(&browser);
+    let listed = tokio::task::spawn_blocking(move || transport.call("browser_tabs", request))
+        .await
+        .map_err(|_| ListingFailure::transport("listing task did not finish"))?;
+    let listing = listed.map_err(|error| ListingFailure::transport(&listing_detail(error.code, &error.message)))?;
+    let urls = tab_urls(&listing).ok_or_else(|| ListingFailure::transport("browser_tabs answer has no tab list"))?;
     let mut results = Vec::new();
     for candidate in candidates(&urls) {
         let id = match candidate {
             Candidate::Duplicate(id) => { results.push((id, Err(PassiveError::Duplicate))); continue; }
             Candidate::Read(id) => id,
         };
-        let result = match passive::observe(mcp.clone(), identity.clone(), profile, &id, account).await {
+        let result = match passive::observe(mcp.clone(), identity.clone(), &browser, &id, account).await {
             Ok(Some(mut reader)) => { let result = reader.read_conversation().await; reader.close().await; result.map(Some) }
             Ok(None) => Ok(None),
             Err(error) => Err(error),
@@ -50,11 +88,76 @@ pub async fn discover(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::completion::ParentSinkError;
     #[test]
     fn autopilot_discovery_only_exact_open_conversations_and_stops_duplicates() {
         let urls = ["https://chatgpt.com/c/a", "https://chatgpt.com/c/a", "https://chatgpt.com/c/b", "https://evil.com/c/c", "https://chatgpt.com/c/x/extra", "https://chatgpt.com/c/b?x=1"].map(str::to_owned);
         assert_eq!(candidates(&urls), vec![Candidate::Duplicate("a".into()), Candidate::Read("b".into())]);
         assert_eq!(candidates(&["https://chatgpt.com/c/a?x=1".into(), "https://chatgpt.com/c/a#y".into()]), vec![Candidate::Read("a".into())]);
         assert_eq!(candidates(&["https://chatgpt.com/c/a?x=1".into(), "https://chatgpt.com/c/a?x=1".into()]), vec![Candidate::Duplicate("a".into())]);
+    }
+
+    #[test]
+    fn autopilot_discovery_tab_urls_accept_each_listing_shape() {
+        let tab = |url: &str| json!({"tabId": 1, "url": url});
+        let cases: Vec<(Value, Option<Vec<&str>>)> = vec![
+            (json!([tab("https://chatgpt.com/c/a")]), Some(vec!["https://chatgpt.com/c/a"])),
+            (json!({"tabs": [tab("https://chatgpt.com/c/b")]}), Some(vec!["https://chatgpt.com/c/b"])),
+            (json!({"items": [tab("https://chatgpt.com/c/c")]}), Some(vec!["https://chatgpt.com/c/c"])),
+            (json!({"tabs": []}), Some(vec![])),
+            (json!([{"tabId": 2}]), Some(vec![])),
+            (json!({"error": "no tabs"}), None),
+            (json!("text"), None),
+        ];
+        for (listing, expected) in cases {
+            let got = tab_urls(&listing);
+            let want = expected.map(|urls| urls.into_iter().map(str::to_owned).collect::<Vec<_>>());
+            assert_eq!(got, want, "listing={listing}");
+        }
+    }
+
+    #[test]
+    fn autopilot_discovery_listing_request_names_the_browser() {
+        assert_eq!(listing_request("bt-1"), json!({"action": "list", "browserId": "bt-1"}));
+    }
+
+    #[test]
+    fn autopilot_discovery_listing_detail_keeps_code_and_adds_message_once() {
+        let cases = [
+            ("browser_chat_tool_error", "", "browser_chat_tool_error"),
+            ("browser_chat_tool_error", "browser_chat_tool_error", "browser_chat_tool_error"),
+            ("browser_chat_unreachable", "connect refused", "browser_chat_unreachable: connect refused"),
+        ];
+        for (code, message, expected) in cases {
+            assert_eq!(listing_detail(code, message), expected, "code={code} message={message}");
+        }
+    }
+
+    /// Fake bezbrowser: it knows one browser id, like the real bridge, and answers no other.
+    struct KnownBrowser {
+        browser: &'static str,
+        calls: std::sync::Mutex<Vec<Value>>,
+    }
+
+    impl BrowserMcp for KnownBrowser {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            let known = tool == "browser_tabs" && args["browserId"] == self.browser;
+            self.calls.lock().unwrap().push(args);
+            if known { Ok(json!({"tabs": []})) } else { Err(ParentSinkError::unknown("browser_chat_tool_error")) }
+        }
+    }
+
+    #[tokio::test]
+    async fn autopilot_discovery_lists_the_browser_named_by_the_binding_not_the_profile() {
+        let fake = Arc::new(KnownBrowser { browser: "bt-1", calls: Default::default() });
+        let identity = CdpTargetIdentity {
+            node_id: "node".into(),
+            instance_id: "instance".into(),
+            browser_context_id: "bt-1".into(),
+            target_id: "bezbrowser".into(),
+        };
+        let found = discover(fake.clone(), identity, "acct").await;
+        assert!(found.is_ok(), "listing must use the binding browser id: {:?}", fake.calls.lock().unwrap());
+        assert!(found.unwrap().is_empty());
     }
 }

@@ -190,7 +190,11 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         let runs = production_ask::run_views(app)?;
         // The configured summarizer and leader are resolved through the owner's session registry on
         // every sweep. An unresolved reference only warns (fail open); see role_chats.rs.
-        let resolver = role_chats::RegistryRoleChats { db: app.session_db.clone() };
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let resolver = role_chats::RegistryRoleChats {
+            db: app.session_db.clone(),
+            drafts: role_chats::draft_routes(&account.profile, &sources, home.as_deref()),
+        };
         let role_refs = role_chats::resolve_roles(&resolver, account);
         warnings.extend(role_guard::unresolved_warning(&account.profile, &role_refs));
         let role_ids = role_guard::role_chats(&role_refs);
@@ -199,7 +203,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         let (to_settle, guard_warnings) = role_chats::settle_chats(&discovered, &role_ids);
         warnings.extend(guard_warnings);
         for found in &sweep.found {
-            warnings.extend(visibility::found_warning(&account.profile, found.chat.as_deref(), &found.result));
+            warnings.extend(visibility::found_warning(&account.profile, found.chat.as_deref(), &found.result, found.detail.as_deref()));
             let Some(chat) = &found.chat else { continue };
             if !to_settle.contains(chat) {
                 continue;
