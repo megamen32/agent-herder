@@ -63,6 +63,8 @@ impl Owner {
             receipt_ready: AtomicBool::new(true),
             last_key: Mutex::new(None),
             must_hold_gates: Mutex::new(Vec::new()),
+            must_not_hold_gates: Mutex::new(Vec::new()),
+            history_reads: AtomicUsize::new(0),
         });
         let source = Arc::new(DependencySource::new(
             store.authority(),

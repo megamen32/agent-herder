@@ -64,6 +64,9 @@ pub(super) struct Native {
     pub(super) receipt_ready: AtomicBool,
     pub(super) last_key: Mutex<Option<String>>,
     pub(super) must_hold_gates: Mutex<Vec<PathBuf>>,
+    /// Gates that must be free whenever native history is read.
+    pub(super) must_not_hold_gates: Mutex<Vec<PathBuf>>,
+    pub(super) history_reads: AtomicUsize,
 }
 impl Native {
     pub(super) fn set(&self, id: &str, status: NativeTurnStatus) {
@@ -76,6 +79,32 @@ impl Native {
     }
 }
 impl NativeTurnReader for Native {
+    fn observed_turn(
+        &self,
+        target: &SessionAddress,
+        turn_id: &str,
+    ) -> Result<Option<NativeTurn>, ReadError> {
+        if self.must_not_hold_gates.lock().unwrap().is_empty() {
+            return self
+                .current_turn(target)
+                .map(|turn| turn.filter(|t| t.turn_id == turn_id));
+        }
+        for gate in self.must_not_hold_gates.lock().unwrap().iter() {
+            let m = fs::metadata(gate).unwrap();
+            assert!(
+                acquire_pinned(gate, m.dev(), m.ino()).is_ok(),
+                "native history must be read outside the write gate"
+            );
+        }
+        self.history_reads.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(target, &self.address);
+        Ok(Some(NativeTurn {
+            turn_id: turn_id.into(),
+            status: NativeTurnStatus::Completed,
+            failure: None,
+            last_assistant: Some("done".into()),
+        }))
+    }
     fn current_turn(&self, target: &SessionAddress) -> Result<Option<NativeTurn>, ReadError> {
         assert_eq!(target, &self.address);
         self.reads.fetch_add(1, Ordering::SeqCst);
