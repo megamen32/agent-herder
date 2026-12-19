@@ -155,6 +155,7 @@ pub mod domain {
     pub mod stall_watchdog;
     pub mod transcript;
     pub mod turn_settings;
+    pub mod poll_backoff;
     pub mod unobserved;
 }
 
