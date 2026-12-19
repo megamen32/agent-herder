@@ -1,0 +1,105 @@
+//! One reading tab per profile, kept between open-tab reads: a read of an unmounted chat navigates it
+//! instead of opening (and later closing) a tab of its own, which is ~4.5 s of the ~10 s a read takes.
+//! The tab is closed again once it has been idle for `IDLE`, so it never lingers.
+use super::super::super::port::Page;
+use std::{sync::Mutex, time::Duration};
+
+pub(super) const IDLE: Duration = Duration::from_secs(60);
+
+/// Holds at most one value; each stored value gets a generation so a timer can expire exactly its own.
+pub(super) struct Slot<T> {
+    held: Option<(String, T, u64)>,
+    next: u64,
+}
+
+impl<T> Slot<T> {
+    pub(super) const fn new() -> Self {
+        Self { held: None, next: 0 }
+    }
+    /// The held value, when it belongs to `owner`.
+    pub(super) fn take(&mut self, owner: &str) -> Option<T> {
+        match self.held.take() {
+            Some((o, value, _)) if o == owner => Some(value),
+            other => {
+                self.held = other;
+                None
+            }
+        }
+    }
+    /// Keep `value`, or give it back when the slot is already taken (the caller closes it).
+    pub(super) fn put(&mut self, owner: &str, value: T) -> Result<u64, T> {
+        if self.held.is_some() {
+            return Err(value);
+        }
+        self.next += 1;
+        self.held = Some((owner.to_owned(), value, self.next));
+        Ok(self.next)
+    }
+    /// The value stored under `generation`, if it is still there untouched.
+    pub(super) fn expire(&mut self, generation: u64) -> Option<T> {
+        match self.held.take() {
+            Some((_, value, g)) if g == generation => Some(value),
+            other => {
+                self.held = other;
+                None
+            }
+        }
+    }
+}
+
+static SLOT: Mutex<Slot<Page>> = Mutex::new(Slot::new());
+
+pub(super) fn take(owner: &str) -> Option<Page> {
+    SLOT.lock().unwrap_or_else(|e| e.into_inner()).take(owner)
+}
+
+/// Keep a tab that read fine for the next read; close it when the slot is busy or after `IDLE`.
+pub(super) async fn keep(owner: &str, page: Page) {
+    let stored = SLOT.lock().unwrap_or_else(|e| e.into_inner()).put(owner, page);
+    match stored {
+        Ok(generation) => {
+            tokio::spawn(async move {
+                tokio::time::sleep(IDLE).await;
+                let page = SLOT.lock().unwrap_or_else(|e| e.into_inner()).expire(generation);
+                if let Some(page) = page {
+                    page.close_created().await;
+                }
+            });
+        }
+        Err(page) => page.close_created().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_value_is_handed_back_once_and_only_to_its_owner() {
+        let mut slot = Slot::new();
+        assert_eq!(slot.put("a", 1), Ok(1));
+        assert_eq!(slot.take("b"), None);
+        assert_eq!(slot.take("a"), Some(1));
+        assert_eq!(slot.take("a"), None);
+    }
+
+    #[test]
+    fn a_busy_slot_rejects_the_second_value_and_keeps_the_first() {
+        let mut slot = Slot::new();
+        assert_eq!(slot.put("a", 1), Ok(1));
+        assert_eq!(slot.put("a", 2), Err(2));
+        assert_eq!(slot.take("a"), Some(1));
+    }
+
+    #[test]
+    fn table_a_timer_expires_only_the_value_it_was_started_for() {
+        let mut slot = Slot::new();
+        let first = slot.put("a", 1).unwrap();
+        assert_eq!(slot.take("a"), Some(1));
+        let second = slot.put("a", 2).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(slot.expire(first), None, "the old timer must not close the new tab");
+        assert_eq!(slot.expire(second), Some(2));
+        assert_eq!(slot.expire(second), None);
+    }
+}
