@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod capacity_integration;
+mod active;
 mod chats;
 mod listing;
 #[cfg(test)]
@@ -472,7 +473,8 @@ pub fn routes(
         .route(
             "/api/sessions/{harness}/{id}/message-status",
             get(message_status),
-        );
+        )
+        .merge(active::routes());
     let sessions = if guard_sessions {
         sessions.route_layer(middleware::from_fn_with_state(
             workflow_sso.clone().expect("OAuth owner service"),
