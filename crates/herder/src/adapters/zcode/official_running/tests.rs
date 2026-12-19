@@ -54,6 +54,21 @@ fn ready_requires_ready_state_positive_pid_and_safe_integers() {
             json!({"state":"ready","pid":12,"generation":9007199254740993i64}),
             Err(Unavailable::NotReady),
         ),
+        (
+            json!({"state":"ready","pid":12,"generation":i64::MIN}),
+            Err(Unavailable::NotReady),
+        ),
+        (
+            json!({"state":"ready","pid":i64::MIN,"generation":3}),
+            Err(Unavailable::NotReady),
+        ),
+        (
+            json!({"state":"ready","pid":12,"generation":-9007199254740991i64}),
+            Ok(Proof {
+                pid: 12,
+                generation: -9007199254740991,
+            }),
+        ),
         (json!(null), Err(Unavailable::NotReady)),
     ];
     for (input, expected) in cases {

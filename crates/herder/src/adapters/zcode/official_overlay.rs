@@ -133,13 +133,21 @@ fn rfc3339(ms: i64) -> Option<String> {
 }
 
 /// Caller scope and recency order: the cwd filter compares normalized paths,
-/// and rows sort newest first by `lastActivity` (stable for equal times).
-pub fn scope(mut rows: Vec<AgentSession>, cwd: Option<&str>) -> Vec<AgentSession> {
+/// rows sort newest first by `lastActivity` (stable for equal times), and the
+/// limit keeps the first rows of that order. A zero limit means unlimited.
+pub fn scope(
+    mut rows: Vec<AgentSession>,
+    cwd: Option<&str>,
+    limit: Option<usize>,
+) -> Vec<AgentSession> {
     if let Some(cwd) = cwd {
         let wanted = normalize(cwd);
         rows.retain(|row| normalize(&row.cwd) == wanted);
     }
     rows.sort_by_key(|row| Reverse(activity_ms(&row.last_activity)));
+    if let Some(limit) = limit.filter(|n| *n > 0) {
+        rows.truncate(limit);
+    }
     rows
 }
 

@@ -80,8 +80,11 @@ pub fn ready(status: &Value) -> Result<Proof, Unavailable> {
     }
 }
 
+/// A safe integer, checked as a range so `i64::MIN` is rejected without `abs()`.
 fn safe(value: &Value) -> Option<i64> {
-    value.as_i64().filter(|n| n.abs() <= MAX_SAFE)
+    value
+        .as_i64()
+        .filter(|n| (-MAX_SAFE..=MAX_SAFE).contains(n))
 }
 
 /// Validates a `running-tasks` answer. Any malformed row rejects the whole answer.

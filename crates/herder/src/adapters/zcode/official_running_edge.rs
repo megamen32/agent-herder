@@ -5,16 +5,18 @@ use super::official_running::{self as decide, Lineage, Running, Task, Unavailabl
 use chrono::Utc;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(test)]
 mod tests;
 
+/// One absolute budget for the whole request: connect, write and read.
 const DEADLINE: Duration = Duration::from_millis(1500);
-const LIMIT: u64 = 1024 * 1024;
+const LIMIT: usize = 1024 * 1024;
 
 /// Reads the proven running tasks of the ready official runtime under `server_root`.
 /// Any failure is `Err`, and the caller keeps the observed rows unchanged.
@@ -42,24 +44,83 @@ fn call(socket: &Path, command: &str) -> Result<Value, Unavailable> {
             .map(|d| d.as_nanos())
             .unwrap_or_default()
     );
-    let mut stream = UnixStream::connect(socket).map_err(|_| Unavailable::Transport)?;
-    stream
-        .set_read_timeout(Some(DEADLINE))
-        .and_then(|()| stream.set_write_timeout(Some(DEADLINE)))
-        .map_err(|_| Unavailable::Transport)?;
+    let deadline = Instant::now() + DEADLINE;
+    let stream = connect_by(socket, deadline)?;
     let request = format!("{}\n", json!({"id": id, "command": command}));
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|_| Unavailable::Transport)?;
-    let mut line = Vec::new();
-    BufReader::new((&stream).take(LIMIT))
-        .read_until(b'\n', &mut line)
-        .map_err(|_| Unavailable::Transport)?;
-    if line.last() != Some(&b'\n') {
-        return Err(Unavailable::Transport);
-    }
+    write_by(&stream, request.as_bytes(), deadline)?;
+    let line = read_line_by(&stream, deadline)?;
     let value: Value = serde_json::from_slice(&line).map_err(|_| Unavailable::Rejected)?;
     decide::reply(&value, &id)
+}
+
+/// Time left until `deadline`, or `None` once it has passed.
+fn budget(deadline: Instant, now: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(now)
+        .filter(|left| !left.is_zero())
+}
+
+/// The bytes through the first newline, or `None` while the line is incomplete.
+fn framed(buffer: &[u8]) -> Option<&[u8]> {
+    buffer
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map(|end| &buffer[..=end])
+}
+
+/// `connect` has no timeout of its own, so it runs on a helper thread and the
+/// caller stops waiting at the deadline. A connect that outlives the deadline
+/// drops its stream when it finally completes.
+fn connect_by(socket: &Path, deadline: Instant) -> Result<UnixStream, Unavailable> {
+    let left = budget(deadline, Instant::now()).ok_or(Unavailable::Transport)?;
+    let (tx, rx) = mpsc::channel();
+    let path = socket.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send(UnixStream::connect(path));
+    });
+    rx.recv_timeout(left)
+        .map_err(|_| Unavailable::Transport)?
+        .map_err(|_| Unavailable::Transport)
+}
+
+fn write_by(stream: &UnixStream, bytes: &[u8], deadline: Instant) -> Result<(), Unavailable> {
+    let mut sent = 0;
+    while sent < bytes.len() {
+        let left = budget(deadline, Instant::now()).ok_or(Unavailable::Transport)?;
+        stream
+            .set_write_timeout(Some(left))
+            .map_err(|_| Unavailable::Transport)?;
+        match (&*stream).write(&bytes[sent..]) {
+            Ok(0) => return Err(Unavailable::Transport),
+            Ok(n) => sent += n,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return Err(Unavailable::Transport),
+        }
+    }
+    Ok(())
+}
+
+/// Reads until a newline arrives, the size limit is hit, or the deadline passes.
+/// Each read is bounded by what is left, so a slow trickle cannot extend it.
+fn read_line_by(stream: &UnixStream, deadline: Instant) -> Result<Vec<u8>, Unavailable> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while framed(&buffer).is_none() && buffer.len() < LIMIT {
+        let left = budget(deadline, Instant::now()).ok_or(Unavailable::Transport)?;
+        stream
+            .set_read_timeout(Some(left))
+            .map_err(|_| Unavailable::Transport)?;
+        let room = (LIMIT - buffer.len()).min(chunk.len());
+        match (&*stream).read(&mut chunk[..room]) {
+            Ok(0) => break,
+            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return Err(Unavailable::Transport),
+        }
+    }
+    framed(&buffer)
+        .map(<[u8]>::to_vec)
+        .ok_or(Unavailable::Transport)
 }
 
 /// Native lineage for the listed tasks. Missing or unreadable lineage is empty:

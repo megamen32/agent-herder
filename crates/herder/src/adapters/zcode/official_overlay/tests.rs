@@ -144,9 +144,35 @@ fn scope_filters_by_normalized_cwd_and_sorts_newest_first() {
         session("other", "/elsewhere", "idle", "2026-04-01T00:00:00Z"),
     ];
     let ids = |rows: Vec<AgentSession>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
-    assert_eq!(ids(scope(rows.clone(), None)), ["other", "new", "old"]);
-    assert_eq!(ids(scope(rows.clone(), Some("/repo"))), ["new", "old"]);
-    assert_eq!(ids(scope(rows, Some("/repo/x/.."))), ["new", "old"]);
+    assert_eq!(
+        ids(scope(rows.clone(), None, None)),
+        ["other", "new", "old"]
+    );
+    assert_eq!(
+        ids(scope(rows.clone(), Some("/repo"), None)),
+        ["new", "old"]
+    );
+    assert_eq!(ids(scope(rows, Some("/repo/x/.."), None)), ["new", "old"]);
+}
+
+#[test]
+fn limit_applies_after_scope_and_sort_and_zero_means_unlimited() {
+    let rows = vec![
+        session("persisted", "/repo", "idle", "2026-01-01T00:00:00Z"),
+        session("running", "/repo", "running", "2026-03-01T00:00:00Z"),
+        session("elsewhere", "/elsewhere", "idle", "2026-04-01T00:00:00Z"),
+    ];
+    let ids = |rows: Vec<AgentSession>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
+    assert_eq!(
+        ids(scope(rows.clone(), Some("/repo"), Some(1))),
+        ["running"]
+    );
+    assert_eq!(ids(scope(rows.clone(), None, Some(1))), ["elsewhere"]);
+    assert_eq!(
+        ids(scope(rows.clone(), Some("/repo"), Some(0))),
+        ["running", "persisted"]
+    );
+    assert_eq!(ids(scope(rows, None, Some(5))).len(), 3);
 }
 
 const EXPIRY: i64 = crate::adapters::zcode::official_running::EXPIRY_MS;

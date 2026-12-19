@@ -321,15 +321,19 @@ impl Observer {
                 Ok(json!(found))
             }
             "listSessions" => {
-                let cwd = call.params.options.as_ref().and_then(|o| o["cwd"].as_str());
+                let options = call.params.options.as_ref().unwrap_or(&Value::Null);
+                let cwd = options["cwd"].as_str();
+                let limit = options["limit"].as_u64().map(|n| n as usize);
                 Ok(json!(official_overlay::scope(
                     self.official_rows(rows),
-                    cwd
+                    cwd,
+                    limit
                 )))
             }
             "listActiveSessions" => {
+                let options = call.params.options.as_ref().unwrap_or(&Value::Null);
                 let mut found = vec![];
-                for row in rows
+                for row in official_overlay::scope(rows, options["cwd"].as_str(), None)
                     .into_iter()
                     .filter(|s| matches!(s.status, AgentStatus::Running | AgentStatus::NeedsInput))
                 {
@@ -463,7 +467,6 @@ impl Observer {
         now: i64,
         lifecycle: &impl Fn(&str) -> Option<(AgentStatus, i64)>,
     ) -> Result<Vec<AgentSession>, Fault> {
-        let options = call.params.options.as_ref().unwrap_or(&Value::Null);
         let mut stmt=tasks.prepare("select task_id,workspace_path,coalesce(title,''),coalesce(task_status,''),coalesce(nullif(updated_at,0),created_at,0),model
             from tasks where coalesce(deleted,0)=0 and coalesce(archived,0)=0 and (?1 is null or task_id=?1)
             order by updated_at desc,task_id,rowid desc").map_err(|_|BAD)?;
@@ -517,9 +520,6 @@ impl Observer {
             if !Path::new(&cwd).is_absolute() {
                 return Err(BAD);
             }
-            if options["cwd"].as_str().is_some_and(|s| s != cwd) {
-                continue;
-            }
             let status = status(
                 &raw,
                 task,
@@ -532,9 +532,6 @@ impl Observer {
             let at = DateTime::from_timestamp_millis(task.max(updated)).ok_or(BAD)?;
             let session = json!({"id":id,"hostId":self.instance.reference.node.0,"harness":"zcode","cwd":cwd,"title":title,"model":model,"status":status,"needsPermission":status==AgentStatus::NeedsInput,"lastActivity":at.to_rfc3339(),"meta":meta});
             rows.push(serde_json::from_value(session).map_err(|_| BAD)?);
-            if options["limit"].as_u64() == Some(rows.len() as u64) {
-                break;
-            }
         }
         Ok(rows)
     }
