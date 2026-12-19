@@ -5,7 +5,56 @@ fn watchdog_id(id: &str) -> Option<&str> {
     (!id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')).then_some(id)
 }
 
+/// The watchdog's observation. While the profile is in its 429 cooldown the answer carries
+/// `retry_after_ms` (in the body of a miss, in `error.data` of a refusal), so the caller backs off
+/// instead of asking again every tick.
 pub(super) async fn observe(
+    config: &Config,
+    params: &Value,
+    sessions: Option<&mut super::Sessions>,
+) -> Result<Value, RpcError> {
+    let cooling = config
+        .browser_id
+        .as_deref()
+        .and_then(crate::adapters::chatgpt::cooldown_remaining)
+        .map(|secs| secs.saturating_mul(1000));
+    observe_with(config, params, sessions, cooling).await
+}
+
+async fn observe_with(
+    config: &Config,
+    params: &Value,
+    sessions: Option<&mut super::Sessions>,
+    cooling: Option<u64>,
+) -> Result<Value, RpcError> {
+    shape(observe_inner(config, params, sessions).await, cooling)
+}
+
+/// Pure: add the back-off the cooldown asks for to a miss or a refusal.
+fn shape(result: Result<Value, RpcError>, cooling: Option<u64>) -> Result<Value, RpcError> {
+    match (result, cooling) {
+        (Ok(mut value), Some(ms)) if value.get("cacheMiss").is_some() => {
+            value["retry_after_ms"] = json!(ms);
+            Ok(value)
+        }
+        (Err(RpcError::Unavailable), Some(ms)) => Err(RpcError::RateLimited(Some(ms))),
+        (other, _) => other,
+    }
+}
+
+#[test]
+fn a_cooldown_adds_its_backoff_to_a_miss_and_to_a_refusal_only() {
+    let miss = || Ok(json!({"id":"c","status":"unknown","cacheMiss":"no_mounted_tab"}));
+    let hit = || Ok(json!({"id":"c","status":"idle","assistant":"x"}));
+    assert_eq!(shape(miss(), Some(90_000)).unwrap()["retry_after_ms"], 90_000);
+    assert!(shape(miss(), None).unwrap().get("retry_after_ms").is_none());
+    assert!(shape(hit(), Some(90_000)).unwrap().get("retry_after_ms").is_none());
+    assert!(matches!(shape(Err(RpcError::Unavailable), Some(5_000)), Err(RpcError::RateLimited(Some(5_000)))));
+    assert!(matches!(shape(Err(RpcError::Unavailable), None), Err(RpcError::Unavailable)));
+    assert!(matches!(shape(Err(RpcError::Invalid), Some(5_000)), Err(RpcError::Invalid)));
+}
+
+async fn observe_inner(
     config: &Config,
     params: &Value,
     sessions: Option<&mut super::Sessions>,
@@ -192,5 +241,9 @@ async fn display_keeps_cached_activity_without_relaxing_watchdog_evidence() {
             }
         );
         assert!(missed["assistant"].is_null());
+        // The same miss while the profile cools down names its back-off.
+        let cooling = observe_with(&config, &json!({"id":ID}), None, Some(90_000)).await.unwrap();
+        assert_eq!(cooling["retry_after_ms"], 90_000);
+        assert!(missed.get("retry_after_ms").is_none());
     }
 }
