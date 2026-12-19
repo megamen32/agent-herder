@@ -59,6 +59,7 @@ tempfile = "3.27"
 notify = "8.2.0"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "time", "test-util"] }
 
 [lints.clippy]
 type_complexity = "allow"

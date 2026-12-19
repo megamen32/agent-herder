@@ -3,6 +3,7 @@ use crate::adapters::cdp::CdpTargetIdentity;
 use crate::adapters::chatgpt::passive::{self, ConversationSnapshot, PassiveError};
 use crate::application::browser_chat_parent::BrowserMcp;
 use super::pace::{self, Pace};
+use super::read_deadline::{LISTING_DEADLINE, READ_DEADLINE, timed_out_text};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -63,6 +64,26 @@ pub struct Discovery {
     pub chats: Vec<(String, Result<Option<ConversationSnapshot>, PassiveError>)>,
     pub listed: Vec<String>,
     pub read: Vec<String>,
+    /// The detail of each chat read that ran out of its wait, by chat id.
+    pub details: BTreeMap<String, String>,
+}
+
+/// Edge: one chat read. The chat's tab is observed, read and closed; a read that is dropped at its
+/// deadline leaves the tab to its lease.
+async fn read_chat(
+    mcp: Arc<dyn BrowserMcp + Send + Sync>, identity: CdpTargetIdentity, browser: &str, id: &str, account: &str,
+) -> Result<Option<ConversationSnapshot>, PassiveError> {
+    match passive::observe(mcp, identity, browser, id, account).await {
+        Ok(Some(mut reader)) => { let result = reader.read_conversation().await; reader.close().await; result.map(Some) }
+        Ok(None) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Edge: `future` within `deadline`. A wait that runs out is the detail of a read timeout, which
+/// names the stage and the deadline.
+pub(super) async fn within<T>(stage: &str, deadline: std::time::Duration, future: impl std::future::Future<Output = T>) -> Result<T, String> {
+    tokio::time::timeout(deadline, future).await.map_err(|_| timed_out_text(stage, deadline))
 }
 
 /// Edge: lists the tabs of the browser that the account's bezbrowser binding names, then reads each
@@ -74,12 +95,13 @@ pub async fn discover(
     let browser = identity.browser_context_id.clone();
     let transport = mcp.clone();
     let request = listing_request(&browser);
-    let listed = tokio::task::spawn_blocking(move || transport.call("browser_tabs", request))
+    let joined = within("listing", LISTING_DEADLINE, tokio::task::spawn_blocking(move || transport.call("browser_tabs", request)))
         .await
-        .map_err(|_| ListingFailure::transport("listing task did not finish"))?;
+        .map_err(|detail| ListingFailure::transport(&detail))?;
+    let listed = joined.map_err(|_| ListingFailure::transport("listing task did not finish"))?;
     let listing = listed.map_err(|error| ListingFailure::transport(&listing_detail(error.code, &error.message)))?;
     let urls = tab_urls(&listing).ok_or_else(|| ListingFailure::transport("browser_tabs answer has no tab list"))?;
-    let mut discovery = Discovery { chats: Vec::new(), listed: Vec::new(), read: Vec::new() };
+    let mut discovery = Discovery { chats: Vec::new(), listed: Vec::new(), read: Vec::new(), details: BTreeMap::new() };
     for candidate in candidates(&urls) {
         let id = match candidate {
             Candidate::Duplicate(id) => {
@@ -94,10 +116,12 @@ pub async fn discover(
             continue;
         }
         discovery.read.push(id.clone());
-        let result = match passive::observe(mcp.clone(), identity.clone(), &browser, &id, account).await {
-            Ok(Some(mut reader)) => { let result = reader.read_conversation().await; reader.close().await; result.map(Some) }
-            Ok(None) => Ok(None),
-            Err(error) => Err(error),
+        let result = match within("read", READ_DEADLINE, read_chat(mcp.clone(), identity.clone(), &browser, &id, account)).await {
+            Ok(result) => result,
+            Err(detail) => {
+                discovery.details.insert(id.clone(), detail);
+                Err(PassiveError::Transport)
+            }
         };
         discovery.chats.push((id, result));
     }
@@ -164,6 +188,77 @@ mod tests {
             self.calls.lock().unwrap().push(args);
             if known { Ok(json!({"tabs": []})) } else { Err(ParentSinkError::unknown("browser_chat_tool_error")) }
         }
+    }
+
+    /// Fake bridge whose listing answers only when the test releases it, so the simulated clock
+    /// decides how long the call took. Dropping the release sender also lets the call return.
+    struct GatedListing {
+        gate: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl BrowserMcp for GatedListing {
+        fn call(&self, _tool: &str, _args: Value) -> Result<Value, ParentSinkError> {
+            let _ = self.gate.lock().unwrap().recv();
+            Ok(json!({"tabs": []}))
+        }
+    }
+
+    fn gated() -> (std::sync::mpsc::Sender<()>, Arc<GatedListing>) {
+        let (release, gate) = std::sync::mpsc::channel();
+        (release, Arc::new(GatedListing { gate: std::sync::Mutex::new(gate) }))
+    }
+
+    fn bezbrowser_identity() -> CdpTargetIdentity {
+        CdpTargetIdentity {
+            node_id: "node".into(),
+            instance_id: "instance".into(),
+            browser_context_id: "bt-1".into(),
+            target_id: "bezbrowser".into(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn autopilot_listing_answering_after_eleven_seconds_is_not_a_failure() {
+        let (release, fake) = gated();
+        let pace = Pace::default();
+        let run = discover(fake, bezbrowser_identity(), "acct", &pace, 0);
+        let answer_after_eleven_seconds = async {
+            tokio::time::advance(std::time::Duration::from_secs(11)).await;
+            release.send(()).unwrap();
+        };
+        let (found, ()) = tokio::join!(run, answer_after_eleven_seconds);
+        assert!(found.is_ok(), "an 11 s listing must not fail: {:?}", found.err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn autopilot_listing_that_never_answers_fails_with_the_timeout_reason() {
+        // The fake never answers until this test ends. The clock is advanced by hand: a blocking
+        // call in flight stops the paused clock from moving on its own.
+        let (_release, fake) = gated();
+        let pace = Pace::default();
+        let bounded = tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            discover(fake, bezbrowser_identity(), "acct", &pace, 0),
+        );
+        let overrun = async { tokio::time::advance(std::time::Duration::from_secs(301)).await };
+        let (outcome, ()) = tokio::join!(bounded, overrun);
+        let failure = outcome.expect("discover must end before the test's own bound").unwrap_err();
+        assert!(matches!(failure.error, PassiveError::Transport));
+        assert_eq!(failure.detail, "listing timed out after 60 s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn autopilot_read_wait_answers_eleven_seconds_and_names_the_read_on_overrun() {
+        let late = async {
+            tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+            7u8
+        };
+        assert_eq!(within("read", crate::workflows::autopilot::read_deadline::READ_DEADLINE, late).await, Ok(7));
+        let never = std::future::pending::<u8>();
+        assert_eq!(
+            within("read", crate::workflows::autopilot::read_deadline::READ_DEADLINE, never).await,
+            Err("read timed out after 60 s".to_owned())
+        );
     }
 
     #[tokio::test]

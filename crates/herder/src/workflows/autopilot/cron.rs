@@ -58,7 +58,7 @@ pub struct Found {
     /// None when the account-level listing itself failed.
     pub chat: Option<String>,
     pub result: Result<Option<ConversationSnapshot>, PassiveError>,
-    /// The bridge detail of a failed account listing; None for every chat.
+    /// The bridge detail of a failed account listing, or the wait that ran out of a chat read.
     pub detail: Option<String>,
 }
 
@@ -108,10 +108,13 @@ pub async fn tick<B: PaceStore>(
         return Ok(Outcome::Paused { until_ms });
     }
     let (next, sweep) = match discovery::discover(mcp, identity, account, &pace, now_ms).await {
-        Ok(Discovery { chats, listed, read }) => {
+        Ok(Discovery { chats, listed, read, details }) => {
             let found: Vec<Found> = chats
                 .into_iter()
-                .map(|(chat, result)| Found { profile: profile.to_owned(), chat: Some(chat), result, detail: None })
+                .map(|(chat, result)| {
+                    let detail = details.get(&chat).cloned();
+                    Found { profile: profile.to_owned(), chat: Some(chat), result, detail }
+                })
                 .collect();
             let readings: Vec<Reading> = found.iter().map(|item| reading(&item.result)).collect();
             let next = next_pace(pace.clone(), now_ms, &readings, &read, &listed);
