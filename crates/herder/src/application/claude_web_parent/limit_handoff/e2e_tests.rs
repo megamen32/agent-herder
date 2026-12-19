@@ -47,6 +47,10 @@ struct Relay {
     create_timeout: (u64, u64),
     /// The first `n` `session_create` calls answer `gptadmin_deadline`; the create was not admitted.
     create_timeouts_first: usize,
+    /// The first `n` `session_create` calls answer `gptadmin_create_pending`: admitted, still starting.
+    create_pending_first: usize,
+    /// The first `session_create` answers `gptadmin_outcome_unknown`: it may exist and must not be repeated.
+    create_outcome_unknown: bool,
     /// The first `human_request_create` answers `gptadmin_deadline` after storing the request.
     human_timeout_once: bool,
     /// `session_status` reports the callback as acked from this poll number on.
@@ -134,6 +138,12 @@ impl Relay {
 
     fn create(&mut self, args: &Value) -> JournalValue {
         let attempt = self.attempts_of("session_create").len();
+        if attempt <= self.create_pending_first {
+            return err("gptadmin_create_pending");
+        }
+        if std::mem::take(&mut self.create_outcome_unknown) {
+            return err("gptadmin_outcome_unknown");
+        }
         let (from, until) = self.create_timeout;
         if attempt <= self.create_timeouts_first || (from <= self.now && self.now < until) {
             return err("gptadmin_deadline");
@@ -223,6 +233,8 @@ fn escalation_key(request_key: &str) -> String {
 
 const CREATE_QUESTION: &str =
     "Child creation still unconfirmed. Check the original create receipt before taking action.";
+const MANUAL_QUESTION: &str =
+    "Child create outcome is unknown and will not be repeated. Check the chat list manually: confirm whether the new chat exists, and reply with the result.";
 
 #[test]
 fn rate_limited_event_creates_child_waits_for_reset_and_delivers_on_ack() {
@@ -494,4 +506,47 @@ fn callback_status_polls_back_off_while_the_status_read_is_unavailable() {
         "status reads back off, the last wait clipped to the callback window"
     );
     assert_eq!(polls.last().unwrap().at, RESET + WINDOW_MS, "the last poll is at the callback deadline");
+}
+
+#[test]
+fn create_pending_is_retried_with_the_same_key_and_backoff_until_admitted() {
+    let source = recipe_source();
+    let mut relay = Relay {
+        create_pending_first: 2,
+        ..Relay::new()
+    };
+    let args = handoff_args("rate_limited", "evt-pending");
+    assert_eq!(drive(&mut relay, &source, &args), json!("delivered"));
+
+    let key = format!("limit-handoff:{RESET}:evt-pending");
+    let creates = relay.attempts_of("session_create");
+    assert_eq!(gaps(&creates), vec![30_000, 60_000], "pending replies back off like unsettled ones");
+    assert!(creates.iter().all(|a| a.args["request_key"] == key.as_str()), "same key on every retry");
+    assert_eq!(relay.children.len(), 1, "one child for one key");
+    assert!(relay.attempts_of("human_request_create").is_empty(), "pending is not an escalation");
+}
+
+#[test]
+fn unknown_create_outcome_is_never_repeated_and_escalates_for_manual_confirmation() {
+    let source = recipe_source();
+    let mut relay = Relay {
+        create_outcome_unknown: true,
+        ..Relay::new()
+    };
+    let args = handoff_args("rate_limited", "evt-unknown");
+    assert_eq!(drive(&mut relay, &source, &args), json!("escalated"));
+
+    let key = format!("limit-handoff:{RESET}:evt-unknown:undelivered");
+    assert_eq!(relay.attempts_of("session_create").len(), 1, "an unknown outcome is not repeated");
+    let humans = relay.attempts_of("human_request_create");
+    assert_eq!(humans.len(), 1, "escalated once");
+    assert_eq!(humans[0].at, 0, "escalates at once, not at the create deadline");
+    assert_eq!(
+        humans[0].args,
+        json!({"session_ref": PARENT, "request_key": key, "question": MANUAL_QUESTION})
+    );
+    assert_eq!(
+        relay.state[&escalation_key(&format!("limit-handoff:{RESET}:evt-unknown"))],
+        json!({"status": "done", "request_id": "human-1"})
+    );
 }

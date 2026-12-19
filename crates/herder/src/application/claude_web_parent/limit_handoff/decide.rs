@@ -36,18 +36,30 @@ pub enum RelayErrorClass {
     Unavailable,
     /// The owner holds STOP: no request is created and no fallback is attempted.
     Held,
+    /// The outcome is unknown and must not be repeated: a person confirms it.
+    Manual,
     Other,
 }
 
 /// Relay error codes that mean "outcome not settled, retry the same keyed call".
 /// `gptadmin_deadline` is the relay's per-call deadline; `owner_read_timeout` is the owner read timeout.
-pub const UNSETTLED_RELAY_CODES: [&str; 3] =
-    ["gptadmin_unavailable", "gptadmin_deadline", "owner_read_timeout"];
+/// `gptadmin_create_pending` is an admitted create that is still starting: repeat the same key.
+pub const UNSETTLED_RELAY_CODES: [&str; 4] = [
+    "gptadmin_unavailable",
+    "gptadmin_deadline",
+    "owner_read_timeout",
+    "gptadmin_create_pending",
+];
+
+/// Relay error codes that mean "the outcome is unknown and retry is forbidden": a person must confirm.
+pub const MANUAL_RELAY_CODES: [&str; 1] = ["gptadmin_outcome_unknown"];
 
 /// Classifies a relay error text. Matches by containment, like the recipe's `includes`.
 pub fn classify_relay_error(text: &str) -> RelayErrorClass {
     if text.contains("human_stop_held") {
         RelayErrorClass::Held
+    } else if MANUAL_RELAY_CODES.iter().any(|code| text.contains(code)) {
+        RelayErrorClass::Manual
     } else if UNSETTLED_RELAY_CODES.iter().any(|code| text.contains(code)) {
         RelayErrorClass::Unavailable
     } else {
@@ -59,6 +71,7 @@ pub fn classify_relay_error(text: &str) -> RelayErrorClass {
 pub fn create_error_reply(text: &str) -> CreateReply {
     match classify_relay_error(text) {
         RelayErrorClass::Unavailable => CreateReply::Unavailable,
+        RelayErrorClass::Manual => CreateReply::Unknown,
         RelayErrorClass::Held | RelayErrorClass::Other => CreateReply::Failed(text.to_owned()),
     }
 }
@@ -68,7 +81,7 @@ pub fn escalation_error_reply(text: &str) -> EscalationReply {
     match classify_relay_error(text) {
         RelayErrorClass::Unavailable => EscalationReply::Unavailable,
         RelayErrorClass::Held => EscalationReply::Held,
-        RelayErrorClass::Other => EscalationReply::Rejected,
+        RelayErrorClass::Manual | RelayErrorClass::Other => EscalationReply::Rejected,
     }
 }
 
@@ -82,8 +95,10 @@ pub fn create_deadline(reset_at_ms: u64, current_ms: u64) -> u64 {
 pub enum CreateReply {
     /// `effect == "pending"`: the create is queued under its key.
     Queued,
-    /// The relay answered an unsettled code (`gptadmin_unavailable` or `gptadmin_deadline`).
+    /// The relay answered an unsettled code (`gptadmin_unavailable`, `gptadmin_deadline`, `gptadmin_create_pending`).
     Unavailable,
+    /// The relay answered `gptadmin_outcome_unknown`: the create may exist and must not be repeated.
+    Unknown,
     /// Any other relay error. The recipe rethrows it.
     Failed(String),
     /// A settled receipt. `confirmed` is `create.effect == "confirmed"`; `top_unknown` is `effect == "unknown"`.
@@ -94,11 +109,18 @@ pub enum CreateReply {
     },
 }
 
+/// Why the create phase escalates: the deadline passed, or the outcome is unknown and needs a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Escalation {
+    Deadline,
+    ManualConfirm,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreateStep {
     Admitted(String),
     Wait(u64),
-    Escalate,
+    Escalate(Escalation),
     Warn(&'static str),
     Fail,
 }
@@ -115,8 +137,9 @@ pub fn create_step(reply: &CreateReply, current_ms: u64, deadline_ms: u64, unset
         CreateReply::Receipt { .. } => {
             CreateStep::Warn("warning: reconcile create receipt before resuming")
         }
+        CreateReply::Unknown => CreateStep::Escalate(Escalation::ManualConfirm),
         CreateReply::Queued | CreateReply::Unavailable if current_ms >= deadline_ms => {
-            CreateStep::Escalate
+            CreateStep::Escalate(Escalation::Deadline)
         }
         CreateReply::Queued => CreateStep::Wait(STEP_MS.min(deadline_ms - current_ms)),
         CreateReply::Unavailable => {
@@ -285,6 +308,9 @@ mod tests {
             ("relay call failed: gptadmin_deadline after 30s", RelayErrorClass::Unavailable),
             ("human_stop_held", RelayErrorClass::Held),
             ("human_stop_held: gptadmin_unavailable", RelayErrorClass::Held),
+            ("gptadmin_create_pending", RelayErrorClass::Unavailable),
+            ("gptadmin_outcome_unknown", RelayErrorClass::Manual),
+            ("human_stop_held: gptadmin_outcome_unknown", RelayErrorClass::Held),
             ("gptadmin_tool_failed", RelayErrorClass::Other),
             ("gptadmin_invalid_response", RelayErrorClass::Other),
             ("invalid_request", RelayErrorClass::Other),
@@ -299,6 +325,8 @@ mod tests {
         for (text, expected) in [
             ("gptadmin_unavailable", CreateReply::Unavailable),
             ("gptadmin_deadline", CreateReply::Unavailable),
+            ("gptadmin_create_pending", CreateReply::Unavailable),
+            ("gptadmin_outcome_unknown", CreateReply::Unknown),
             ("gptadmin_tool_failed", CreateReply::Failed("gptadmin_tool_failed".into())),
             ("human_stop_held", CreateReply::Failed("human_stop_held".into())),
         ] {
@@ -352,9 +380,10 @@ mod tests {
         for (reply, now, deadline, unsettled, expected) in [
             (CreateReply::Queued, 100, 1_000, 0, CreateStep::Wait(900)),
             (CreateReply::Queued, 990_000, 1_000_000, 0, CreateStep::Wait(10_000)),
-            (CreateReply::Queued, 1_000_000, 1_000_000, 0, CreateStep::Escalate),
+            (CreateReply::Queued, 1_000_000, 1_000_000, 0, CreateStep::Escalate(Escalation::Deadline)),
+            (CreateReply::Unknown, 5, 1_000_000, 0, CreateStep::Escalate(Escalation::ManualConfirm)),
             (CreateReply::Queued, 5, 100_000, 9, CreateStep::Wait(STEP_MS)),
-            (CreateReply::Unavailable, 1_000_001, 1_000_000, 1, CreateStep::Escalate),
+            (CreateReply::Unavailable, 1_000_001, 1_000_000, 1, CreateStep::Escalate(Escalation::Deadline)),
             (CreateReply::Unavailable, 5, 100_000, 1, CreateStep::Wait(30_000)),
             (CreateReply::Unavailable, 5, 1_000_000, 4, CreateStep::Wait(240_000)),
             (CreateReply::Unavailable, 5, 100_000, 9, CreateStep::Wait(99_995)),

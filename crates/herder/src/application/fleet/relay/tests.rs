@@ -518,3 +518,28 @@ async fn workflow_adapter_exercises_real_http_discovery_list_read_and_wake() {
     );
     server.join().unwrap();
 }
+
+#[test]
+fn unsettled_create_replies_keep_their_structured_code_through_unwrap() {
+    let text = |body: Value| json!({"isError": true, "content": [{"type": "text", "text": body.to_string()}]});
+    // The exact shape a child create returns while it is still starting: repeat with the same key.
+    let pending = text(json!({
+        "code": "create_pending", "effect": "unknown", "retry": "safe_same_key",
+        "message": "the session_create is admitted and still starting",
+        "task_ref": "create-operation:fixture",
+    }));
+    assert_eq!(unwrap(pending), Err("gptadmin_create_pending"));
+    // The first timed-out create, once it settles: the outcome is unknown and must not be repeated.
+    let unknown = json!({
+        "isError": true,
+        "structuredContent": {
+            "create": {"effect": "unknown"},
+            "diagnostic": {"code": "outcome_unknown", "effect": "unknown", "retry": "forbidden"},
+            "manual_confirmation": {"required": true},
+        },
+    });
+    assert_eq!(unwrap(unknown), Err("gptadmin_outcome_unknown"));
+    let refused = text(json!({"code": "adapter_refused", "effect": "none", "retry": "forbidden"}));
+    assert_eq!(unwrap(refused), Err("gptadmin_tool_failed"));
+    assert_eq!(unwrap(json!({"isError": true})), Err("gptadmin_tool_failed"));
+}
