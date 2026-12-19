@@ -1,13 +1,21 @@
 #[cfg(test)]
 mod capacity_integration;
+mod active;
+mod autopilot;
+mod autostart;
+mod busy;
+mod actions;
+mod attachments;
 mod chats;
 mod listing;
 #[cfg(test)]
 mod listing_integration;
 pub use listing::Source;
 mod events;
+mod inspect;
 mod rag;
 mod readiness;
+mod transcript;
 mod workflows;
 
 use axum::{
@@ -36,6 +44,18 @@ fn error(status: StatusCode, code: &str) -> Error {
 }
 impl Panel {
     async fn call(&self, name: &str, args: Value) -> Result<Value, Error> {
+        for attempt in 0.. {
+            match self.call_once(name, args.clone()).await {
+                Err(e) if busy::retry_read(name, e.1.0["error"].as_str().unwrap_or(""), attempt) => {
+                    let delay = busy::READ_RETRY_DELAYS_MS[attempt];
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+                done => return done,
+            }
+        }
+        unreachable!()
+    }
+    async fn call_once(&self, name: &str, args: Value) -> Result<Value, Error> {
         let request = if name == "session_list" {
             listing::snapshot_request()
         } else {
@@ -239,6 +259,20 @@ async fn list(
     ))
 }
 
+/// The first configured source of `wanted`: each owner profile serves one
+/// harness, and the model catalog is per harness, not per default source.
+fn source_for_harness<'a>(mut harnesses: impl Iterator<Item = &'a str>, wanted: &str) -> Option<usize> {
+    harnesses.position(|h| h == wanted)
+}
+
+#[test]
+fn models_come_from_the_source_of_the_requested_harness() {
+    let sources = ["opencode", "chatgpt", "chatgpt"];
+    assert_eq!(source_for_harness(sources.into_iter(), "chatgpt"), Some(1));
+    assert_eq!(source_for_harness(sources.into_iter(), "opencode"), Some(0));
+    assert_eq!(source_for_harness(sources.into_iter(), "codex"), None);
+}
+
 #[derive(Deserialize)]
 struct ModelQuery {
     harness: String,
@@ -248,9 +282,19 @@ async fn models(
     State(panel): State<Panel>,
     Query(query): Query<ModelQuery>,
 ) -> Result<Json<Value>, Error> {
-    if query.harness != panel.harness {
-        return Err(error(StatusCode::NOT_FOUND, "unknown harness"));
-    }
+    let panel = if query.harness == panel.harness {
+        panel
+    } else {
+        let index = source_for_harness(panel.sources.iter().map(|s| s.harness.as_str()), &query.harness)
+            .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown harness"))?;
+        let source = &panel.sources[index];
+        Panel {
+            server: source.server.clone(),
+            host: source.host.clone(),
+            harness: source.harness.clone(),
+            sources: panel.sources.clone(),
+        }
+    };
     let instances = panel
         .call("discover_instances", json!({"node_ref":panel.host}))
         .await?;
@@ -442,11 +486,18 @@ pub fn routes(
         .route("/api/sessions/rescan", post(chats::rescan))
         .route("/api/sessions", get(list))
         .route("/api/sessions/{harness}/{id}/details", get(details))
+        .route("/api/sessions/{harness}/{id}/transcript", get(transcript::transcript))
         .route("/api/sessions/{harness}/{id}/message", post(message))
         .route(
             "/api/sessions/{harness}/{id}/message-status",
             get(message_status),
-        );
+        )
+        .merge(active::routes())
+        .merge(autopilot::routes())
+        .merge(autostart::routes())
+        .merge(inspect::routes())
+        .merge(attachments::routes())
+        .merge(actions::routes());
     let sessions = if guard_sessions {
         sessions.route_layer(middleware::from_fn_with_state(
             workflow_sso.clone().expect("OAuth owner service"),
