@@ -9,8 +9,13 @@ use tokio::time::{Instant, timeout_at};
 pub(super) const BUDGET: Duration = Duration::from_secs(12);
 
 /// One diag line per stage of the open-tab read, so a read that overruns its budget shows where.
-pub(super) fn stage_line(stage: &str, started: std::time::Instant, ok: bool) -> String {
-    format!("chatgpt read-open stage={stage} ms={} {}", started.elapsed().as_millis(), if ok { "ok" } else { "failed" })
+/// A failed stage names its error (a short code, never page text).
+pub(super) fn stage_line<E: std::fmt::Debug>(stage: &str, started: std::time::Instant, outcome: Result<(), &E>) -> String {
+    let result = match outcome {
+        Ok(()) => "ok".to_owned(),
+        Err(error) => format!("failed {}", format!("{error:?}").chars().filter(|c| !c.is_control()).take(100).collect::<String>()),
+    };
+    format!("chatgpt read-open stage={stage} ms={} {result}", started.elapsed().as_millis())
 }
 
 pub(super) type Step<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -61,10 +66,12 @@ mod tests {
     #[test]
     fn a_stage_line_names_the_stage_its_time_and_its_outcome() {
         let started = std::time::Instant::now();
-        let line = stage_line("open", started, true);
+        let line = stage_line::<RpcError>("open", started, Ok(()));
         assert!(line.starts_with("chatgpt read-open stage=open ms="), "{line}");
         assert!(line.ends_with(" ok"), "{line}");
-        assert!(stage_line("messages", started, false).ends_with(" failed"));
+        let failed = stage_line("messages", started, Err(&RpcError::Identity));
+        assert!(failed.ends_with(" failed Identity"), "{failed}");
+        assert!(stage_line("x", started, Err(&"a\nb".repeat(100))).len() < 160);
     }
 
     #[tokio::test]
