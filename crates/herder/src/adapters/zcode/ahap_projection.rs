@@ -1,4 +1,5 @@
 //! Opt-in ZCode observer. No workspace initialization, cold load or queue mutation.
+use super::archive;
 use super::connection::{ZcodeConnection, ZcodeInstance, workspace::observe_instance};
 use crate::adapters::ahap_contract::{AgentSession, AgentStatus, Project};
 use crate::adapters::ahap_dispatch::{Call, Fault, Profile, stdio};
@@ -19,6 +20,7 @@ const METHODS: &[&str] = &[
     "getSession",
     "listActiveSessions",
     "listProjects",
+    "archiveSession",
 ];
 const BAD: Fault = Fault {
     code: -32000,
@@ -259,6 +261,15 @@ impl Observer {
                     .await;
                 let _ = conn.close().await;
                 return projects(&result.map_err(|_| BAD)?.payload);
+            }
+            "archiveSession" => {
+                return archive::archive(
+                    self.instance.clone(),
+                    &self.tasks,
+                    &self.native,
+                    call.params.id.as_deref(),
+                )
+                .await;
             }
             _ => {}
         }

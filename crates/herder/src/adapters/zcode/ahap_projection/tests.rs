@@ -140,3 +140,9 @@ fn existing_runtime_only() {
     obs["sessionId"] = json!("foreign");
     assert!(active(row, &obs).is_err());
 }
+
+#[test]
+fn archive_session_is_advertised_by_the_observer_profile() {
+    let methods = profile().initialize_result()["capabilities"]["methods"].clone();
+    assert!(methods.as_array().unwrap().iter().any(|m| m == "archiveSession"));
+}
