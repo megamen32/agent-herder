@@ -1,0 +1,33 @@
+import importlib.util
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location("browser_fixture_needed", ROOT / "scripts/browser-fixture-needed.py")
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+
+class Needed(unittest.TestCase):
+    def test_runs_when_a_path_that_can_change_the_browser_path_changes(self):
+        for f in ("crates/herder/src/adapters/chatgpt/composer.js", "tests/native/browser_adapter_smoke.py",
+                  "integrations/chrome/manifest.json", "deploy/fleet/owner-bootstrap/Cargo.toml",
+                  "acceptance/native/run.sh", ".github/workflows/fleet-session-browser.yml"):
+            self.assertTrue(m.needed([f], []), f)
+
+    def test_docs_only_and_unrelated_changes_do_not_need_the_heavy_fixture(self):
+        self.assertFalse(m.needed(["docs/dev-release.md", "ROADMAP.md", "deploy/fleet/ui_publish.py", "src/web-ui/a.tsx"], []))
+        self.assertFalse(m.needed([], []))
+
+    def test_the_full_ci_label_forces_the_fixture(self):
+        self.assertTrue(m.needed(["docs/x.md"], ["full-ci"]))
+
+    def test_one_relevant_file_among_many_is_enough(self):
+        self.assertTrue(m.needed(["docs/x.md", "crates/herder-http/src/main.rs"], []))
+
+    def test_similar_prefixes_do_not_match(self):
+        self.assertFalse(m.needed(["crates-notes.md", "tests/nativefoo/x.py", "integrations/chrome-extra/a"], []))
+
+
+if __name__ == "__main__":
+    unittest.main()
