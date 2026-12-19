@@ -88,6 +88,16 @@ fn event_for(message: &Value, index: usize) -> Value {
     event
 }
 
+/// The `source` the UI accepts for an event page of this harness: Codex
+/// pages are read as rollouts, every other harness as a native export.
+fn history_source(harness: &Value) -> &'static str {
+    if harness == "codex" {
+        "codex-rollout"
+    } else {
+        "native-complete-export"
+    }
+}
+
 /// The route's body: the session, plus one page of history for its exact scope.
 fn transcript_body(
     session: &Value,
@@ -114,8 +124,10 @@ fn transcript_body(
         "totalEvents": messages.len(),
         "unknownRoleCount": unknown,
         "nextCursor": next,
-        "complete": next.is_none() && native_complete,
-        "source": "herder-session-messages",
+        // The UI requires `complete` to mirror "no older cursor".
+        "complete": next.is_none(),
+        "nativeComplete": native_complete,
+        "source": history_source(&session["harness"]),
     });
     if latest {
         transcript["order"] = json!("latest");
@@ -262,6 +274,61 @@ mod tests {
         assert!(last["transcript"].get("order").is_none());
         assert_eq!(last["transcript"]["events"][0]["eventId"], "m0");
         let partial = transcript_body(&session, &messages(1), false, 2, 0, true);
-        assert_eq!(partial["transcript"]["complete"], false);
+        assert_eq!(partial["transcript"]["complete"], true);
+        assert_eq!(partial["transcript"]["nativeComplete"], false);
+    }
+
+    #[test]
+    fn source_names_the_page_kind_the_ui_reads_per_harness() {
+        assert_eq!(history_source(&json!("codex")), "codex-rollout");
+        for harness in ["opencode", "claude", "zcode", "chatgpt"] {
+            assert_eq!(history_source(&json!(harness)), "native-complete-export");
+        }
+    }
+
+    /// The pages the UI's history validator receives, kept as committed
+    /// fixtures that `tests/herder-http-transcript-contract.test.ts` feeds to
+    /// the real `fetchIntegratorTranscriptPage`.
+    fn contract_pages() -> Vec<(&'static str, Value)> {
+        let opencode = json!({"id":"ses_1","harness":"opencode","hostId":"h1","status":"idle","lastActivity":null});
+        let codex = json!({"id":"thr_1","harness":"codex","hostId":"h1","status":"idle","lastActivity":null});
+        vec![
+            (
+                "opencode-latest-first",
+                transcript_body(&opencode, &messages(3), false, 2, 0, true),
+            ),
+            (
+                "opencode-latest-last-partial-native",
+                transcript_body(&opencode, &messages(3), false, 2, 2, true),
+            ),
+            (
+                "opencode-latest-empty",
+                transcript_body(&opencode, &[], false, 100, 0, true),
+            ),
+            (
+                "codex-latest-first",
+                transcript_body(&codex, &messages(3), true, 2, 0, true),
+            ),
+        ]
+    }
+
+    #[test]
+    fn contract_fixtures_match_what_the_route_returns() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/herder-http-transcript");
+        for (name, body) in contract_pages() {
+            let path = dir.join(format!("{name}.json"));
+            let text = serde_json::to_string_pretty(&body).unwrap() + "\n";
+            if std::env::var_os("HERDER_WRITE_FIXTURES").is_some() {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(&path, &text).unwrap();
+            }
+            let committed = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert_eq!(
+                committed, text,
+                "{name}: rerun with HERDER_WRITE_FIXTURES=1"
+            );
+        }
     }
 }
