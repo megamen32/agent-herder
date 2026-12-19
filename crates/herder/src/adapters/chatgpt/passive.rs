@@ -179,7 +179,7 @@ mod tests {
 // Read-only discovery of an existing ChatGPT page. No creation or navigation.
 use super::{ChatGptReadError, ChatGptReader};
 use crate::adapters::browser::page::{BEZBROWSER_OWNER, PageConnection};
-use crate::adapters::cdp::CdpTargetIdentity;
+use crate::adapters::cdp::{CdpError, CdpTargetIdentity};
 use crate::application::browser_chat_parent::BrowserMcp;
 use crate::application::completion::ParentSinkError;
 use lease::{Borrowing, borrow_for};
@@ -245,6 +245,16 @@ fn classify_read_error(error: &ChatGptReadError) -> PassiveError {
         }
         ChatGptReadError::RateLimited(retry_after_ms) => PassiveError::RateLimited(Some(*retry_after_ms)),
         ChatGptReadError::ProviderStatus(429) => PassiveError::RateLimited(None),
+        ChatGptReadError::Cdp(error) => cdp_passive_error(error),
+        _ => PassiveError::Transport,
+    }
+}
+
+/// Pure: the passive kind of a page-level CDP failure. A profile cooldown the owner named keeps its
+/// retry; every other page failure is a transport failure.
+pub(super) fn cdp_passive_error(error: &CdpError) -> PassiveError {
+    match error {
+        CdpError::RateLimited { retry_after_ms } => PassiveError::RateLimited(Some(*retry_after_ms)),
         _ => PassiveError::Transport,
     }
 }
@@ -416,6 +426,8 @@ pub fn snapshot_complete(
 mod lease;
 mod mounted;
 mod send;
+#[cfg(test)]
+mod cooldown_tests;
 impl PassiveReader {
     pub(crate) fn reader_mut(&mut self) -> &mut ChatGptReader { &mut self.reader }
     pub(crate) fn into_reader(self) -> ChatGptReader {
@@ -543,13 +555,13 @@ async fn observe_mode(
         None,
     )
     .await
-    .map_err(|_| PassiveError::Transport)?;
+    .map_err(|error| cdp_passive_error(&error))?;
     let mut reader = ChatGptReader::from_extension(connection, &read_account_pin(account), false);
     let href = match reader.connection_mut().href().await {
         Ok(href) => href,
-        Err(_) => {
+        Err(error) => {
             reader.close().await;
-            return Err(PassiveError::Transport);
+            return Err(cdp_passive_error(&error));
         }
     };
     let current = Target {

@@ -407,6 +407,9 @@ impl Page {
                 let rows = page.read_conversation(remote).await.map_err(|error| match error {
                     ChatGptReadError::ProviderStatus(429) => RpcError::RateLimited(None),
                     ChatGptReadError::RateLimited(ms) => RpcError::RateLimited(Some(ms)),
+                    ChatGptReadError::Cdp(crate::adapters::cdp::CdpError::RateLimited { retry_after_ms }) => {
+                        RpcError::RateLimited(Some(retry_after_ms))
+                    }
                     other => RpcError::from(other),
                 })?;
                 let skip = rows.len().saturating_sub(limit);
