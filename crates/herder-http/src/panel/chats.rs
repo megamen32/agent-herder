@@ -357,4 +357,42 @@ mod tests {
         assert_eq!(result["total"], 2);
         assert_eq!(result["applied"]["project"], "");
     }
+    #[test]
+    fn activity_order_is_total_when_some_rows_have_no_last_activity() {
+        let dated = |id: &str, at: &str| {
+            let mut r = row(id);
+            r["lastActivity"] = json!(at);
+            r
+        };
+        let rows = [
+            dated("z-new", "2026-12-18T00:00:00Z"),
+            dated("a-old", "2026-12-01T00:00:00Z"),
+            row("m-undated"),
+        ];
+        // transitivity: a<=b and b<=c must give a<=c, for every triple
+        for a in &rows {
+            for b in &rows {
+                for c in &rows {
+                    if compare(a, b, "activity") != Ordering::Greater
+                        && compare(b, c, "activity") != Ordering::Greater
+                    {
+                        assert_ne!(compare(a, c, "activity"), Ordering::Greater);
+                    }
+                }
+            }
+        }
+        // a large mixed listing sorts without panicking: newest first, undated last
+        let mut many: Vec<Value> = (0..1500)
+            .map(|i| {
+                if i % 3 == 0 {
+                    row(&format!("u{i}"))
+                } else {
+                    dated(&format!("d{i}"), &format!("2026-12-{:02}T00:00:{:02}Z", 1 + i % 28, i % 60))
+                }
+            })
+            .collect();
+        many.sort_by(|a, b| compare(a, b, "activity"));
+        let first_undated = many.iter().position(|r| r.get("lastActivity").is_none()).unwrap();
+        assert!(many[first_undated..].iter().all(|r| r.get("lastActivity").is_none()));
+    }
 }
