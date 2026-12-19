@@ -76,15 +76,15 @@ pub fn chat_of_registry_with(
 }
 
 /// Pure: where the draft records of one account live, from its instance profile. None when the
-/// profile has no instance, no account scope, or no home directory to read from.
-pub fn draft_routes(profile: &str, sources: &[InstanceSource], home: Option<&Path>) -> Option<DraftRoutes> {
+/// profile has no instance, no account scope, or no draft root to read from.
+pub fn draft_routes(profile: &str, sources: &[InstanceSource], root: Option<&Path>) -> Option<DraftRoutes> {
     let instance = bezbrowser::instance_name(profile);
     let scope = sources
         .iter()
         .find(|source| source.instance == instance)?
         .ahap_env
         .get("AHAP_BROWSER_ACCOUNT_SCOPE")?;
-    Some(DraftRoutes { home: home?.to_path_buf(), scope: scope.clone() })
+    Some(DraftRoutes { root: root?.to_path_buf(), scope: scope.clone() })
 }
 
 /// Pure over the port: the roles of an account as chat ids, summarizer first, leader second.
@@ -104,11 +104,11 @@ pub fn settle_chats(chats: &[Option<String>], role_chats: &[String]) -> (Vec<Str
     })
 }
 
-/// Where the ChatGPT draft records of one account live: the herder home and the account scope that
+/// Where the ChatGPT draft records of one account live: the draft root and the account scope that
 /// names the account's directory inside it (`AHAP_BROWSER_ACCOUNT_SCOPE` of its instance profile).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftRoutes {
-    pub home: PathBuf,
+    pub root: PathBuf,
     pub scope: String,
 }
 
@@ -122,7 +122,7 @@ pub struct RegistryRoleChats {
 impl RegistryRoleChats {
     fn draft_route(&self, key: &str) -> Option<String> {
         let routes = self.drafts.as_ref()?;
-        draft_route::remote_route(&routes.home, &routes.scope, key).ok().flatten()
+        draft_route::remote_route(&routes.root, &routes.scope, key).ok().flatten()
     }
 }
 
@@ -280,9 +280,9 @@ mod tests {
     }
 
     /// Writes one draft record where the draft store keeps it: `<home>/.local/state/...`, private.
-    fn write_draft(home: &Path, uuid: &str, state: &str, remote: Option<&str>) {
+    fn write_draft(root: &Path, uuid: &str, state: &str, remote: Option<&str>) {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        let dir = home.join(".local/state/agent-herder/browser-chat-drafts/chatgpt").join(SCOPE);
+        let dir = root.join("chatgpt").join(SCOPE);
         std::fs::DirBuilder::new().mode(0o700).recursive(true).create(&dir).unwrap();
         let mut record = serde_json::json!({
             "id": draft_key(uuid), "title": "draft", "state": state, "createdAt": "2026-11-01T10:00:00.000Z",
@@ -350,18 +350,18 @@ mod tests {
             source("chatgpt-maha-srv", &[("AHAP_BROWSER_ACCOUNT_SCOPE", SCOPE)]),
             source("chatgpt-noscope-srv", &[]),
         ];
-        let home = Path::new("/home/u");
+        let root = Path::new("/home/u/.local/state/agent-herder/browser-chat-drafts");
         let cases: Vec<(&str, Option<&Path>, bool)> = vec![
-            ("maha", Some(home), true),
+            ("maha", Some(root), true),
             ("maha", None, false),
-            ("missing", Some(home), false),
-            ("noscope", Some(home), false),
+            ("missing", Some(root), false),
+            ("noscope", Some(root), false),
         ];
-        for (profile, home, expected) in cases {
-            assert_eq!(draft_routes(profile, &sources, home).is_some(), expected, "profile={profile}");
+        for (profile, root, expected) in cases {
+            assert_eq!(draft_routes(profile, &sources, root).is_some(), expected, "profile={profile}");
         }
-        let routes = draft_routes("maha", &sources, Some(home)).unwrap();
-        assert_eq!(routes, DraftRoutes { home: home.into(), scope: SCOPE.into() });
+        let routes = draft_routes("maha", &sources, Some(root)).unwrap();
+        assert_eq!(routes, DraftRoutes { root: root.into(), scope: SCOPE.into() });
     }
 
     #[test]
@@ -384,10 +384,10 @@ mod tests {
                 .unwrap();
         }
         drop(connection);
-        let home = root.path().join("home");
-        write_draft(&home, DRAFT, "admitted", Some(ROUTE));
-        write_draft(&home, PENDING_DRAFT, "pending", None);
-        let resolver = RegistryRoleChats { db: Some(db), drafts: Some(DraftRoutes { home, scope: SCOPE.into() }) };
+        let drafts = root.path().join("drafts");
+        write_draft(&drafts, DRAFT, "admitted", Some(ROUTE));
+        write_draft(&drafts, PENDING_DRAFT, "pending", None);
+        let resolver = RegistryRoleChats { db: Some(db), drafts: Some(DraftRoutes { root: drafts, scope: SCOPE.into() }) };
         assert_eq!(resolver.resolve("session:sent").as_deref(), Some(ROUTE));
         assert_eq!(resolver.resolve("session:pending"), None, "a draft without a route yet fails open");
         assert_eq!(resolver.resolve("session:gone"), None, "a draft record that is missing fails open");

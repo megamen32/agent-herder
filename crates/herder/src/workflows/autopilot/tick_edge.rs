@@ -191,9 +191,10 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         // The configured summarizer and leader are resolved through the owner's session registry on
         // every sweep. An unresolved reference only warns (fail open); see role_chats.rs.
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let draft_root = home.as_deref().map(crate::adapters::browser::draft_route::root_in);
         let resolver = role_chats::RegistryRoleChats {
             db: app.session_db.clone(),
-            drafts: role_chats::draft_routes(&account.profile, &sources, home.as_deref()),
+            drafts: role_chats::draft_routes(&account.profile, &sources, draft_root.as_deref()),
         };
         let role_refs = role_chats::resolve_roles(&resolver, account);
         warnings.extend(role_guard::unresolved_warning(&account.profile, &role_refs));
