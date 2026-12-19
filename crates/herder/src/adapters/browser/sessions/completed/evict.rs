@@ -42,6 +42,12 @@ fn conversation_page(v: &Value, remote: &str) -> bool {
         && v["marker"].as_str().is_some_and(|marker| marker.starts_with("draft:"))
 }
 
+/// A tab herder opened only to read a chat (its id is remembered as `readtab:<id>`): finished, nobody typing.
+/// It carries no draft marker, so `conversation_page` would never let it go; after a restart it is an orphan.
+fn read_page(v: &Value) -> bool {
+    settled(v) && empty_composer(v) && v["href"].as_str().is_some_and(|href| href.starts_with("https://chatgpt.com/c/"))
+}
+
 /// `last` is the conversation's last message as read now (`None` inside: unreadable).
 /// The answer must be the one herder already read (`expected`), or any final
 /// answer when herder read none; an unreadable conversation is trusted only
@@ -98,6 +104,9 @@ pub(in crate::adapters::browser) async fn one(
         let Some(remote) = remote.as_deref() else {
             return Ok((home(&v), v));
         };
+        if memory.remembered_tab(&format!("readtab:{}", slot.id)).ok().flatten().is_some() {
+            return Ok((read_page(&v), v));
+        }
         if !conversation_page(&v, remote) {
             return Ok((false, v));
         }
@@ -184,6 +193,25 @@ mod tests {
             let mut v = probe(&href);
             v.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
             assert_eq!(conversation_page(&v, REMOTE), closes, "{change}");
+        }
+    }
+
+    #[test]
+    fn table_a_read_only_tab_goes_when_finished_and_untouched_even_without_a_draft_marker() {
+        let href = format!("https://chatgpt.com/c/{REMOTE}");
+        for (change, closes) in [
+            (json!({"marker": null}), true),
+            (json!({}), true),
+            (json!({"stop": [true]}), false),
+            (json!({"editors": [3]}), false),
+            (json!({"editors": []}), false),
+            (json!({"files": 1}), false),
+            (json!({"href": "https://chatgpt.com/"}), false),
+            (json!({"href": "https://example.org/c/x"}), false),
+        ] {
+            let mut v = probe(&href);
+            v.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            assert_eq!(read_page(&v), closes, "{change}");
         }
     }
 

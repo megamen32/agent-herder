@@ -226,6 +226,11 @@ async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit:
                 Some(page) => Ok(page),
                 None => tab_open::open(config, super::super::tab_choice::Intent::Fresh).await,
             };
+            // Remember the tab as one opened only to read: after a restart it is an orphan eviction may close.
+            if let Ok(page) = &page && let Some(id) = page.target().strip_prefix("bezbrowser-tab-").and_then(|n| n.parse::<u64>().ok())
+                && let Ok(memory) = tab_open::memory(config) {
+                let _ = memory.remember_tab(&format!("readtab:{id}"), id);
+            }
             diag_emit(&stage_line("open", started, page.as_ref().map(|_| ())));
             page
         },
