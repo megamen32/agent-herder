@@ -216,7 +216,25 @@ fn unwrap(mut v: Value) -> Option<Value> {
     }
     None
 }
+/// meshd first, by the node's roster key; the GPT Admin hub stays only as the
+/// explicit fallback, taken with a warning (fail open).
 pub(super) async fn call(
+    mesh: &Option<Mesh>,
+    host: &str,
+    tool: &str,
+    args: Value,
+) -> Option<Value> {
+    let client = herder::application::fleet::meshd::MeshdClient::from_env();
+    let hub = mesh.as_ref().map(|_| "GPT Admin hub");
+    let hub_args = args.clone();
+    herder::application::fleet::meshd::route(client.as_ref(), host, tool, &args, hub, || async move {
+        hub_call(mesh, host, tool, hub_args).await.ok_or("fleet_owner_unavailable")
+    })
+    .await
+    .ok()
+}
+
+async fn hub_call(
     mesh: &Option<Mesh>,
     host: &str,
     tool: &str,

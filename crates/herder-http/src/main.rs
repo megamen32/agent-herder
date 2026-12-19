@@ -26,6 +26,8 @@ mod preflight;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod production;
 use herder_http::fleet_api;
+#[cfg(unix)]
+mod meshd_service;
 use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -432,6 +434,8 @@ async fn serve_http<H: ServerHandler + 'static>(
     for peer in peer_profiles {
         peers.push(fleet_api::Peer::configured(peer));
     }
+    #[cfg(unix)]
+    meshd_service::serve(server.clone());
     let fleet = Arc::new(fleet_api::Fleet {
         local_host: node.clone(),
         profile: instance,
@@ -566,3 +570,4 @@ async fn serve_http<H: ServerHandler + 'static>(
     ownership.drain.serve(listener, app, shutdown).await?;
     Ok(())
 }
+
