@@ -1,0 +1,24 @@
+{
+  "session": {
+    "harness": "opencode",
+    "id": "ses_1",
+    "lastActivity": null,
+    "status": "idle"
+  },
+  "steerEndpoint": "",
+  "transcript": {
+    "complete": true,
+    "events": [],
+    "nativeComplete": false,
+    "nextCursor": null,
+    "order": "latest",
+    "scope": {
+      "harness": "opencode",
+      "hostId": "h1",
+      "nativeSessionId": "ses_1"
+    },
+    "source": "native-complete-export",
+    "totalEvents": 0,
+    "unknownRoleCount": 0
+  }
+}

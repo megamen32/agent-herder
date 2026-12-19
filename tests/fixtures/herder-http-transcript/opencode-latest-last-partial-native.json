@@ -1,0 +1,40 @@
+{
+  "session": {
+    "harness": "opencode",
+    "id": "ses_1",
+    "lastActivity": null,
+    "status": "idle"
+  },
+  "steerEndpoint": "",
+  "transcript": {
+    "complete": true,
+    "events": [
+      {
+        "author": {
+          "kind": "human",
+          "sourceRole": "user"
+        },
+        "displayMessage": {
+          "id": "m0",
+          "parts": [],
+          "role": "user",
+          "text": "t0"
+        },
+        "eventId": "m0",
+        "kind": "message",
+        "text": "t0"
+      }
+    ],
+    "nativeComplete": false,
+    "nextCursor": null,
+    "order": "latest",
+    "scope": {
+      "harness": "opencode",
+      "hostId": "h1",
+      "nativeSessionId": "ses_1"
+    },
+    "source": "native-complete-export",
+    "totalEvents": 3,
+    "unknownRoleCount": 0
+  }
+}

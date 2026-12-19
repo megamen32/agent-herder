@@ -16,9 +16,17 @@ fn read_only(tool: &str) -> bool {
         || tool.starts_with("discover_")
         || matches!(
             tool,
-            "workflow_list" | "workflow_get" | "workflow_status" | "workflow_revisions"
-                | "workflow_runs" | "workflow_automations" | "workflow_graph"
-                | "workflow_state_list" | "workflow_artifact" | "job_list" | "job_get"
+            "workflow_list"
+                | "workflow_get"
+                | "workflow_status"
+                | "workflow_revisions"
+                | "workflow_runs"
+                | "workflow_automations"
+                | "workflow_graph"
+                | "workflow_state_list"
+                | "workflow_artifact"
+                | "job_list"
+                | "job_get"
         )
 }
 
@@ -26,7 +34,12 @@ fn read_only(tool: &str) -> bool {
 fn transient(code: &str) -> bool {
     matches!(
         code,
-        "node_busy" | "owner_busy" | "owner_queue_full" | "owner_queue_timeout" | "scope_busy"
+        "node_busy"
+            | "owner_busy"
+            | "owner_queue_full"
+            | "owner_queue_timeout"
+            | "scope_busy"
+            | "registry_busy"
     )
 }
 
@@ -47,6 +60,9 @@ mod tests {
             ("workflow_runs", "node_busy", 2, false),
             ("discover_models", "owner_busy", 0, true),
             ("session_list", "owner_queue_timeout", 0, true),
+            ("session_messages", "registry_busy", 0, true),
+            ("session_resolve", "registry_busy", 1, true),
+            ("session_set_workspace", "registry_busy", 0, false),
             ("workflow_run", "node_busy", 0, false),
             ("deliver_message", "node_busy", 0, false),
             ("session_stop", "owner_busy", 0, false),
@@ -54,7 +70,11 @@ mod tests {
             ("workflow_runs", "outcome_unknown", 0, false),
         ];
         for (tool, code, attempt, expected) in cases {
-            assert_eq!(retry_read(tool, code, attempt), expected, "{tool} {code} {attempt}");
+            assert_eq!(
+                retry_read(tool, code, attempt),
+                expected,
+                "{tool} {code} {attempt}"
+            );
         }
     }
 }
