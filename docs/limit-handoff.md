@@ -51,6 +51,10 @@ the escalation window from child admission. Reuse the same event ID and payload 
 The route is owner state; event data cannot select a relay, instance or model (`model` included).
 The create key carries the reset into durable callback enrollment. While queued,
 the workflow checks the same create with the same key every thirty seconds.
+A relay deadline (`gptadmin_deadline`, or `owner_read_timeout`) does not fail the run: the create may
+already be admitted, so the workflow logs a warning and retries the same keyed create after the normal
+thirty-second step, until the create deadline. `human_request_create` is retried the same way.
+The classification is `classifyRelayError` in the recipe and `classify_relay_error` in `decide.rs`.
 If still pending fifteen minutes after reset (or the first pending response
 when reset is unknown), it requests human review without assuming a child exists.
 If the relay is unavailable at that point, the escalation is first written to

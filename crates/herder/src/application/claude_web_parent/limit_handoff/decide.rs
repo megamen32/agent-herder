@@ -28,6 +28,48 @@ pub fn carried_escalation(status: Option<&str>) -> Carried {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayErrorClass {
+    /// The relay did not settle the call: unavailable, or a deadline. The same keyed call is retried.
+    Unavailable,
+    /// The owner holds STOP: no request is created and no fallback is attempted.
+    Held,
+    Other,
+}
+
+/// Relay error codes that mean "outcome not settled, retry the same keyed call".
+/// `gptadmin_deadline` is the relay's per-call deadline; `owner_read_timeout` is the owner read timeout.
+pub const UNSETTLED_RELAY_CODES: [&str; 3] =
+    ["gptadmin_unavailable", "gptadmin_deadline", "owner_read_timeout"];
+
+/// Classifies a relay error text. Matches by containment, like the recipe's `includes`.
+pub fn classify_relay_error(text: &str) -> RelayErrorClass {
+    if text.contains("human_stop_held") {
+        RelayErrorClass::Held
+    } else if UNSETTLED_RELAY_CODES.iter().any(|code| text.contains(code)) {
+        RelayErrorClass::Unavailable
+    } else {
+        RelayErrorClass::Other
+    }
+}
+
+/// Maps a `session_create` error text to a reply. Only unsettled outcomes are retried.
+pub fn create_error_reply(text: &str) -> CreateReply {
+    match classify_relay_error(text) {
+        RelayErrorClass::Unavailable => CreateReply::Unavailable,
+        RelayErrorClass::Held | RelayErrorClass::Other => CreateReply::Failed(text.to_owned()),
+    }
+}
+
+/// Maps a `human_request_create` error text to a reply.
+pub fn escalation_error_reply(text: &str) -> EscalationReply {
+    match classify_relay_error(text) {
+        RelayErrorClass::Unavailable => EscalationReply::Unavailable,
+        RelayErrorClass::Held => EscalationReply::Held,
+        RelayErrorClass::Other => EscalationReply::Rejected,
+    }
+}
+
 /// Deadline of the create phase, fixed at the first queued or unavailable reply.
 pub fn create_deadline(reset_at_ms: u64, current_ms: u64) -> u64 {
     effective_reset(reset_at_ms, current_ms) + WINDOW_MS
@@ -38,7 +80,7 @@ pub fn create_deadline(reset_at_ms: u64, current_ms: u64) -> u64 {
 pub enum CreateReply {
     /// `effect == "pending"`: the create is queued under its key.
     Queued,
-    /// The relay answered `gptadmin_unavailable`.
+    /// The relay answered an unsettled code (`gptadmin_unavailable` or `gptadmin_deadline`).
     Unavailable,
     /// Any other relay error. The recipe rethrows it.
     Failed(String),
@@ -219,6 +261,48 @@ mod tests {
             assert_eq!(create_with_model(prepared.clone(), &choice), expected, "{choice:?}");
         }
         assert_eq!(create_with_model(without.clone(), &ModelChoice::Omit), without);
+    }
+
+    #[test]
+    fn classify_relay_error_table() {
+        for (text, expected) in [
+            ("gptadmin_unavailable", RelayErrorClass::Unavailable),
+            ("gptadmin_deadline", RelayErrorClass::Unavailable),
+            ("owner_read_timeout", RelayErrorClass::Unavailable),
+            ("relay call failed: gptadmin_deadline after 30s", RelayErrorClass::Unavailable),
+            ("human_stop_held", RelayErrorClass::Held),
+            ("human_stop_held: gptadmin_unavailable", RelayErrorClass::Held),
+            ("gptadmin_tool_failed", RelayErrorClass::Other),
+            ("gptadmin_invalid_response", RelayErrorClass::Other),
+            ("invalid_request", RelayErrorClass::Other),
+            ("", RelayErrorClass::Other),
+        ] {
+            assert_eq!(classify_relay_error(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn create_error_reply_table() {
+        for (text, expected) in [
+            ("gptadmin_unavailable", CreateReply::Unavailable),
+            ("gptadmin_deadline", CreateReply::Unavailable),
+            ("gptadmin_tool_failed", CreateReply::Failed("gptadmin_tool_failed".into())),
+            ("human_stop_held", CreateReply::Failed("human_stop_held".into())),
+        ] {
+            assert_eq!(create_error_reply(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn escalation_error_reply_table() {
+        for (text, expected) in [
+            ("gptadmin_unavailable", EscalationReply::Unavailable),
+            ("gptadmin_deadline", EscalationReply::Unavailable),
+            ("human_stop_held", EscalationReply::Held),
+            ("invalid_request", EscalationReply::Rejected),
+        ] {
+            assert_eq!(escalation_error_reply(text), expected, "{text}");
+        }
     }
 
     #[test]
