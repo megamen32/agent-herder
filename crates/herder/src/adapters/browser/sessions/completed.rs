@@ -197,7 +197,11 @@ async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit:
         return Err(RpcError::Missing);
     }
     use super::bounded_read::stage_line;
-    use crate::adapters::chatgpt::diag_emit;
+    use crate::adapters::chatgpt::{cooldown_remaining, diag_emit};
+    // After a 429 the profile reads nothing for minutes and a fresh tab has no cache: do not open one.
+    if let Some(left) = config.browser_id.as_deref().and_then(cooldown_remaining) {
+        return Err(RpcError::RateLimited(Some(left.saturating_mul(1000))));
+    }
     let (remote, session) = (remote.to_owned(), session.to_owned());
     let started = std::time::Instant::now();
     let result = super::bounded_read::within(

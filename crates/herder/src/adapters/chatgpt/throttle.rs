@@ -157,6 +157,26 @@ pub(super) async fn admission(profile: &str) -> Option<Option<File>> {
     Some(read_allowed(now(), until).then_some(file))
 }
 
+/// Seconds left of a persisted cooldown, `None` when the text says reads are allowed (or cannot be read).
+fn remaining(text: &str, now: u64) -> Option<u64> {
+    state(text)?.0.checked_sub(now).filter(|left| *left > 0)
+}
+
+/// How long the profile is in cooldown after a 429 (the file `admission` keeps), without taking
+/// its lock. A caller that would open a tab just to read can refuse at once instead.
+#[cfg(not(test))]
+pub(crate) fn cooldown_remaining(profile: &str) -> Option<u64> {
+    use sha2::{Digest, Sha256};
+    let key: String = Sha256::digest(profile.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    let path = shared_root()?.join(format!(".herder-read-{key}"));
+    remaining(&std::fs::read_to_string(path).ok()?, now())
+}
+
+#[cfg(test)]
+pub(crate) fn cooldown_remaining(_: &str) -> Option<u64> {
+    None
+}
+
 fn state(text: &str) -> Option<(u64, u8)> {
     if let Some((deadline, attempt)) = text.split_once(':') {
         if !matches!(attempt.as_bytes(), [b'1'..=b'4']) {
@@ -357,6 +377,21 @@ mod tests {
             (Some("Thu, 01 Jan 1970 00:20:00 GMT"), 1200),
         ] {
             assert_eq!(delay(header, 0), expected);
+        }
+    }
+
+    #[test]
+    fn table_the_time_left_of_a_cooldown() {
+        for (text, now, expected) in [
+            ("", 100, None),
+            ("00000000000000000100:1", 99, Some(1)),
+            ("00000000000000000100:1", 100, None),
+            ("00000000000000000100:1", 101, None),
+            ("00000000000000001100:4", 100, Some(1000)),
+            ("garbage", 0, None),
+            ("00000000000000000100:9", 0, None),
+        ] {
+            assert_eq!(remaining(text, now), expected, "{text} {now}");
         }
     }
 
