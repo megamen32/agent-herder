@@ -60,6 +60,7 @@ mod create_session;
 mod fleet;
 mod listing;
 mod peer;
+mod read_deadline;
 mod session_ops;
 mod types;
 
