@@ -258,17 +258,25 @@ pub(super) async fn list(
     Ok(Json(result))
 }
 
+/// `ok` — full coverage; `partial` — sessions were read but coverage is incomplete (still shown); `error` — nothing readable.
+fn rescan_status(listing: &Value) -> &'static str {
+    if !listing["sessions"].is_array() {
+        "error"
+    } else if listing["complete"] == true && listing["native_coverage_complete"] != false {
+        "ok"
+    } else {
+        "partial"
+    }
+}
+
 pub(super) async fn rescan(
     State(panel): State<Panel>,
     axum::Extension(events): axum::Extension<super::events::Journal>,
 ) -> Result<Json<Value>, Error> {
     let listing = panel.call("session_list", json!({})).await?;
-    let available = listing["sessions"].is_array()
-        && listing["complete"] == true
-        && listing["native_coverage_complete"] != false;
     events.changed("herder://sessions");
     Ok(Json(
-        json!({"results":[{"harness":panel.harness,"status":if available {"ok"} else {"error"}}]}),
+        json!({"results":[{"harness":panel.harness,"status":rescan_status(&listing)}]}),
     ))
 }
 
@@ -394,5 +402,16 @@ mod tests {
         many.sort_by(|a, b| compare(a, b, "activity"));
         let first_undated = many.iter().position(|r| r.get("lastActivity").is_none()).unwrap();
         assert!(many[first_undated..].iter().all(|r| r.get("lastActivity").is_none()));
+    }
+    #[test]
+    fn rescan_reports_partial_coverage_as_partial_not_error() {
+        let ok = json!({"sessions":[],"complete":true});
+        let partial = json!({"sessions":[{"id":"a"}],"complete":false});
+        let native = json!({"sessions":[{"id":"a"}],"complete":true,"native_coverage_complete":false});
+        assert_eq!(rescan_status(&ok), "ok");
+        assert_eq!(rescan_status(&partial), "partial");
+        assert_eq!(rescan_status(&native), "partial");
+        assert_eq!(rescan_status(&json!({"error":"x"})), "error");
+        assert_eq!(rescan_status(&json!({"sessions":"no"})), "error");
     }
 }
