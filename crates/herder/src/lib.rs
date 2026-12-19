@@ -64,6 +64,9 @@ pub mod adapters {
         pub mod message_view;
         pub mod native_transcript;
         pub mod native_transcript_db;
+        pub mod official_overlay;
+        pub mod official_running;
+        pub mod official_running_edge;
         pub mod raw_transcript;
         pub mod read;
     }

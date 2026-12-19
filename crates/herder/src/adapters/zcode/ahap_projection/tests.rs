@@ -300,3 +300,135 @@ fn cold_read_is_advertised_only_with_its_source_and_fails_open_when_runtime_is_a
     );
     assert_eq!(unwired[2]["error"]["code"], -32601);
 }
+
+#[test]
+fn official_control_socket_marks_a_stored_task_running_in_get_and_list() {
+    use std::io::{BufRead, BufReader, Write};
+    let reference = serde_json::from_value(json!({"node":"local","instance_id":"test"})).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("zcode-official-overlay-")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("db.sqlite");
+    Connection::open(&path).unwrap().execute_batch(
+        "create table tasks(task_id,workspace_path,title,task_status,model,created_at,updated_at,deleted,archived);
+        insert into tasks values('task','/repo','T','completed',null,1,2,0,0);
+        create table session(id,parent_id,directory,time_updated);
+        insert into session values('task',null,'/repo',3);
+        create table turn_usage(session_id,turn_id,started_at,completed_at,status);
+        create table session_input(session_id,time_created);
+        create table message(session_id,data,sequence,time_updated);",
+    ).unwrap();
+    std::fs::create_dir_all(dir.path().join("run")).unwrap();
+    let listener =
+        std::os::unix::net::UnixListener::bind(dir.path().join("run").join("control.sock"))
+            .unwrap();
+    let status = json!({"state":"ready","pid":7,"generation":1});
+    let tasks = json!([{"sessionId":"task","workspacePath":"/repo"}]);
+    // Two observed calls (get, then list), each reading status, tasks, status.
+    let scripted: Vec<Value> = [&status, &tasks, &status]
+        .into_iter()
+        .cycle()
+        .take(6)
+        .cloned()
+        .collect();
+    let control = std::thread::spawn(move || {
+        for result in scripted {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let reply = json!({"id": request["id"], "ok": true, "result": result});
+            stream.write_all(format!("{reply}\n").as_bytes()).unwrap();
+        }
+    });
+    let observer = Observer {
+        instance: ZcodeInstance::new(reference, dir.path().into()).unwrap(),
+        tasks: path.clone(),
+        native: path,
+        window_ms: 300000,
+        cold_queue: None,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let input = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"harness":"zcode","ahapVersion":"0.1"}}
+{"jsonrpc":"2.0","id":2,"method":"init","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"getSession","params":{"id":"task"}}
+{"jsonrpc":"2.0","id":4,"method":"listSessions","params":{"options":{"cwd":"/repo"}}}
+"#;
+    let mut out = vec![];
+    stdio::serve(
+        &Profile::new("zcode", METHODS).unwrap(),
+        &input[..],
+        &mut out,
+        |call| rt.block_on(observer.invoke(call, &|_| None)),
+    )
+    .unwrap();
+    let replies: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies[2]["result"]["status"], "running");
+    assert_eq!(replies[2]["result"]["meta"]["nativeRuntimePid"], 7);
+    assert_eq!(replies[3]["result"][0]["id"], "task");
+    assert_eq!(replies[3]["result"][0]["status"], "running");
+    assert_eq!(replies[3]["result"][0]["meta"]["nativeParentKnown"], true);
+    assert!(
+        replies[3]["result"][0]["meta"]
+            .get("parentSessionId")
+            .is_none()
+    );
+    control.join().unwrap();
+}
+
+#[test]
+fn list_cwd_filter_normalizes_after_observing_persisted_rows() {
+    let reference = serde_json::from_value(json!({"node":"local","instance_id":"test"})).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("zcode-cwd-normalize-")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("db.sqlite");
+    Connection::open(&path).unwrap().execute_batch(
+        "create table tasks(task_id,workspace_path,title,task_status,model,created_at,updated_at,deleted,archived);
+        insert into tasks values('task','/repo','T','completed','m1',1,2,0,0);
+        create table session(id,directory,time_updated);
+        insert into session values('task','/repo',3);
+        create table turn_usage(session_id,turn_id,started_at,completed_at,status);
+        create table session_input(session_id,time_created);
+        create table message(session_id,data,sequence,time_updated);",
+    )
+    .unwrap();
+    let observer = Observer {
+        instance: ZcodeInstance::new(reference, dir.path().into()).unwrap(),
+        tasks: path.clone(),
+        native: path,
+        window_ms: 300000,
+        cold_queue: None,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let input = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"harness":"zcode","ahapVersion":"0.1"}}
+{"jsonrpc":"2.0","id":2,"method":"init","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"listSessions","params":{"options":{"cwd":"/repo/"}}}
+"#;
+    let mut out = vec![];
+    stdio::serve(
+        &Profile::new("zcode", METHODS).unwrap(),
+        &input[..],
+        &mut out,
+        |call| rt.block_on(observer.invoke(call, &|_| None)),
+    )
+    .unwrap();
+    let replies: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies[2]["result"].as_array().map(Vec::len), Some(1));
+    assert_eq!(replies[2]["result"][0]["id"], "task");
+    assert_eq!(replies[2]["result"][0]["model"], "m1");
+}
