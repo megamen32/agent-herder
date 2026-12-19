@@ -7,43 +7,7 @@ use regex::Regex;
 use std::{collections::BTreeSet, fs, path::Path};
 
 /// UI paths that are not ported to Rust yet. Remove entries as they land.
-const PENDING: &[&str] = &[
-    "/api/composer/transcription",
-    "/api/autopilot/choices",
-    "/api/autopilot/choices/select",
-    "/api/autopilot/goals/{x}/{x}",
-    "/api/autopilot/overview",
-    "/api/autopilot/policy",
-    "/api/autopilot/sessions/{x}/{x}",
-    "/api/fs/dirs",
-    "/api/model-launch-verdict",
-    "/api/session-autocompact",
-    "/api/session-autostart",
-    "/api/session-autostart/harnesses/{x}",
-    "/api/session-autostart/sessions/{x}/{x}",
-    "/api/session-files",
-    "/api/session-files/{x}",
-    "/api/session-images",
-    "/api/session-images/{x}",
-    "/api/session-target",
-    "/api/sessions/active",
-    "/api/sessions/activity/goals",
-    "/api/sessions/codex/{x}/service-tier",
-    "/api/sessions/label",
-    "/api/sessions/minimax-code/{x}/herder-exec-policy",
-    "/api/sessions/zcode/{x}/queue-processing",
-    "/api/session-target",
-    "/api/sessions/active",
-    "/api/sessions/activity/goals",
-    "/api/sessions/{x}/{x}/convert",
-    "/api/sessions/{x}/{x}/inspect",
-    "/api/sessions/{x}/{x}/visualization",
-    "/api/sessions/{x}/{x}/message-queue/{x}",
-    "/api/sessions/{x}/{x}/model",
-    "/api/sessions/{x}/{x}/permissions",
-    "/api/sessions/{x}/{x}/permissions/{x}",
-    "/api/sessions/{x}/{x}/stop",
-];
+const PENDING: &[&str] = &[];
 
 /// Literals that look like API paths but are not requests to this server:
 /// the fleet client's base prefix and help text naming a third-party API.

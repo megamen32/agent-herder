@@ -92,9 +92,12 @@ async fn worktree_files(cwd: &str) -> Vec<String> {
         return Vec::new();
     }
     let cwd = cwd.to_owned();
-    tokio::task::spawn_blocking(move || git_status(&cwd))
-        .await
-        .unwrap_or_default()
+    // As the old server: a slow repository answers an empty list after 4 s.
+    let read = tokio::task::spawn_blocking(move || git_status(&cwd));
+    match tokio::time::timeout(std::time::Duration::from_secs(4), read).await {
+        Ok(Ok(files)) => files,
+        _ => Vec::new(),
+    }
 }
 
 fn git(cwd: &str, args: &[&str]) -> Option<String> {

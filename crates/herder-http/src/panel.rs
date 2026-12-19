@@ -483,7 +483,8 @@ pub fn routes(
         .merge(autopilot::routes())
         .merge(autostart::routes())
         .merge(inspect::routes())
-        .merge(attachments::routes());
+        .merge(attachments::routes())
+        .merge(actions::routes());
     let sessions = if guard_sessions {
         sessions.route_layer(middleware::from_fn_with_state(
             workflow_sso.clone().expect("OAuth owner service"),
@@ -525,7 +526,6 @@ pub fn routes(
         .route("/api/rag/search", post(rag::search))
         .route("/api/rag/search/stream", post(rag::subscribe))
         .merge(sessions)
-        .merge(actions::routes())
         .route("/api/models", get(models))
         .merge(workflows)
         .layer(axum::Extension(events::Journal::new()))

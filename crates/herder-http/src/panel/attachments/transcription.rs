@@ -57,12 +57,31 @@ pub fn config_from(
     })
 }
 
+/// The values the old TS server used, so voice input works without new env.
+fn default_settings(home: Option<String>) -> [Option<String>; 3] {
+    [
+        home.map(|h| format!("{h}/.local/bin/sss-run")),
+        Some("whisper.bezrabotnyi.com".to_owned()),
+        Some("https://whisper.bezrabotnyi.com/v1/audio/transcriptions".to_owned()),
+    ]
+}
+
 pub fn config_from_env() -> Option<Config> {
+    let [sss, secret, endpoint] = default_settings(std::env::var("HOME").ok());
     config_from(
-        std::env::var("AGENT_HERDER_SSS_RUN").ok(),
-        std::env::var("AGENT_HERDER_WHISPER_SECRET").ok(),
-        std::env::var("AGENT_HERDER_WHISPER_ENDPOINT").ok(),
+        std::env::var("AGENT_HERDER_SSS_RUN").ok().or(sss),
+        std::env::var("AGENT_HERDER_WHISPER_SECRET").ok().or(secret),
+        std::env::var("AGENT_HERDER_WHISPER_ENDPOINT").ok().or(endpoint),
     )
+}
+
+#[test]
+fn defaults_match_the_old_server() {
+    let [sss, secret, endpoint] = default_settings(Some("/home/u".into()));
+    assert_eq!(sss.as_deref(), Some("/home/u/.local/bin/sss-run"));
+    assert_eq!(secret.as_deref(), Some("whisper.bezrabotnyi.com"));
+    assert!(endpoint.unwrap().ends_with("/v1/audio/transcriptions"));
+    assert_eq!(default_settings(None)[0], None);
 }
 
 #[derive(Debug, PartialEq, Eq)]
