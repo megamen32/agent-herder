@@ -3,6 +3,7 @@ mod capacity_integration;
 mod active;
 mod autopilot;
 mod autostart;
+mod busy;
 mod actions;
 mod attachments;
 mod chats;
@@ -43,6 +44,18 @@ fn error(status: StatusCode, code: &str) -> Error {
 }
 impl Panel {
     async fn call(&self, name: &str, args: Value) -> Result<Value, Error> {
+        for attempt in 0.. {
+            match self.call_once(name, args.clone()).await {
+                Err(e) if busy::retry_read(name, e.1.0["error"].as_str().unwrap_or(""), attempt) => {
+                    let delay = busy::READ_RETRY_DELAYS_MS[attempt];
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+                done => return done,
+            }
+        }
+        unreachable!()
+    }
+    async fn call_once(&self, name: &str, args: Value) -> Result<Value, Error> {
         let request = if name == "session_list" {
             listing::snapshot_request()
         } else {
