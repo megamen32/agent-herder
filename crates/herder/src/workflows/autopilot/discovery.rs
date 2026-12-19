@@ -2,6 +2,7 @@
 use crate::adapters::cdp::CdpTargetIdentity;
 use crate::adapters::chatgpt::passive::{self, ConversationSnapshot, PassiveError};
 use crate::application::browser_chat_parent::BrowserMcp;
+use super::pace::{self, Pace};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -55,12 +56,21 @@ impl ListingFailure {
     }
 }
 
+/// What one account's listing settled: each read or duplicate chat with its result, the chats the
+/// listing named, and the chats a read was attempted on (throttled chats are neither).
+#[derive(Debug)]
+pub struct Discovery {
+    pub chats: Vec<(String, Result<Option<ConversationSnapshot>, PassiveError>)>,
+    pub listed: Vec<String>,
+    pub read: Vec<String>,
+}
+
 /// Edge: lists the tabs of the browser that the account's bezbrowser binding names, then reads each
-/// open conversation. The browser id is the binding's, the same id the ChatGPT adapter lists with;
-/// the profile name is not a browser id.
+/// open conversation. A chat read within the last minute (per `pace`) is not read again. The browser
+/// id is the binding's, the same id the ChatGPT adapter lists with; the profile name is not a browser id.
 pub async fn discover(
-    mcp: Arc<dyn BrowserMcp + Send + Sync>, identity: CdpTargetIdentity, account: &str,
-) -> Result<Vec<(String, Result<Option<ConversationSnapshot>, PassiveError>)>, ListingFailure> {
+    mcp: Arc<dyn BrowserMcp + Send + Sync>, identity: CdpTargetIdentity, account: &str, pace: &Pace, now_ms: u64,
+) -> Result<Discovery, ListingFailure> {
     let browser = identity.browser_context_id.clone();
     let transport = mcp.clone();
     let request = listing_request(&browser);
@@ -69,20 +79,29 @@ pub async fn discover(
         .map_err(|_| ListingFailure::transport("listing task did not finish"))?;
     let listing = listed.map_err(|error| ListingFailure::transport(&listing_detail(error.code, &error.message)))?;
     let urls = tab_urls(&listing).ok_or_else(|| ListingFailure::transport("browser_tabs answer has no tab list"))?;
-    let mut results = Vec::new();
+    let mut discovery = Discovery { chats: Vec::new(), listed: Vec::new(), read: Vec::new() };
     for candidate in candidates(&urls) {
         let id = match candidate {
-            Candidate::Duplicate(id) => { results.push((id, Err(PassiveError::Duplicate))); continue; }
+            Candidate::Duplicate(id) => {
+                discovery.listed.push(id.clone());
+                discovery.chats.push((id, Err(PassiveError::Duplicate)));
+                continue;
+            }
             Candidate::Read(id) => id,
         };
+        discovery.listed.push(id.clone());
+        if !pace::may_read(pace, &id, now_ms) {
+            continue;
+        }
+        discovery.read.push(id.clone());
         let result = match passive::observe(mcp.clone(), identity.clone(), &browser, &id, account).await {
             Ok(Some(mut reader)) => { let result = reader.read_conversation().await; reader.close().await; result.map(Some) }
             Ok(None) => Ok(None),
             Err(error) => Err(error),
         };
-        results.push((id, result));
+        discovery.chats.push((id, result));
     }
-    Ok(results)
+    Ok(discovery)
 }
 
 #[cfg(test)]
@@ -156,8 +175,8 @@ mod tests {
             browser_context_id: "bt-1".into(),
             target_id: "bezbrowser".into(),
         };
-        let found = discover(fake.clone(), identity, "acct").await;
+        let found = discover(fake.clone(), identity, "acct", &Pace::default(), 0).await;
         assert!(found.is_ok(), "listing must use the binding browser id: {:?}", fake.calls.lock().unwrap());
-        assert!(found.unwrap().is_empty());
+        assert!(found.unwrap().chats.is_empty());
     }
 }
