@@ -361,7 +361,9 @@ pub(super) async fn run(case: Case) {
             // The lost acknowledgement never gets a receipt. Once the settling window is over the
             // watchdog goes on, binds the page to the message it shows, and the next answer is
             // continued by the ordinary path: no question to a person, one more «продолжай».
-            for _ in 0..13 {
+            // Four checks let the lost acknowledgement go. Each one continues a page that has not
+            // moved, and the third repeat of the same answer is a stall (`MAX_STALLED`), which asks a person.
+            for _ in 0..4 {
                 // An unknown send older than the settling window no longer blocks the session.
                 o.store.change("UPDATE intents SET updated_at='2000-01-01T00:00:00Z' WHERE state='unknown'");
                 due();
