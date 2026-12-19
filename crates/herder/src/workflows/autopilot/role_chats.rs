@@ -1,9 +1,11 @@
 //! Role chat resolution for the role guard. The configured summarizer and leader of an account are
 //! `session:` references in the owner's session registry; the guard needs their chat ids. The pure
-//! functions decide the mapping and the sweep split. `RegistryRoleChats` is the only effect: it
-//! reads the registry on every sweep, so a route that appears later is picked up without a restart.
+//! functions decide the mapping, the sweep split and the reason a reference is unresolved.
+//! `RegistryRoleChats` is the only effect: it reads the registry and the draft records on every
+//! sweep, so a route that appears later is picked up without a restart.
 use super::{
     bezbrowser::{self, InstanceSource},
+    failure_text::sanitize,
     role_guard::{self, Guard},
     tick_loop::Account,
 };
@@ -11,11 +13,126 @@ use crate::adapters::browser::draft_route;
 use crate::application::target::{RegistryUnavailable, SessionRegistry};
 use crate::domain::address::{SessionAddress, SessionRef};
 use crate::store::Writer;
-use std::path::{Path, PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
-/// Port: the chat id that a configured role reference points at, or None when it cannot be resolved.
+/// Port: what one role reference is. `resolve` is the chat id it points at, or None.
 pub trait RoleChatResolver {
-    fn resolve(&self, session_ref: &str) -> Option<String>;
+    fn inspect(&self, session_ref: &str) -> Inspection;
+
+    fn resolve(&self, session_ref: &str) -> Option<String> {
+        self.inspect(session_ref).chat()
+    }
+}
+
+/// What a draft record said about its route. `NotSent` is a draft without a remote id yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DraftRead {
+    Route(String),
+    NotSent,
+    Missing,
+    Unreadable,
+    NoRoot,
+}
+
+/// What one role reference is, as the registry and its draft record show it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Inspection {
+    Chat(String),
+    Unbound,
+    Unavailable,
+    NotChatGpt,
+    Draft { key: String, read: DraftRead, root: Option<PathBuf> },
+}
+
+impl Inspection {
+    /// Pure: the chat id this reference resolves to. A draft resolves only once its record has a chat route.
+    pub fn chat(&self) -> Option<String> {
+        match self {
+            Inspection::Chat(chat) => Some(chat.clone()),
+            Inspection::Draft { read: DraftRead::Route(route), .. } => chat_of_draft(Some(route.as_str())),
+            Inspection::Unbound | Inspection::Unavailable | Inspection::NotChatGpt | Inspection::Draft { .. } => None,
+        }
+    }
+}
+
+/// Pure: the draft read of one record lookup. A record that does not exist is `Missing`; any other
+/// failure (untrusted, damaged or unreadable record) is `Unreadable`.
+pub fn draft_read(lookup: io::Result<Option<String>>) -> DraftRead {
+    match lookup {
+        Ok(Some(route)) => DraftRead::Route(route),
+        Ok(None) => DraftRead::NotSent,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => DraftRead::Missing,
+        Err(_) => DraftRead::Unreadable,
+    }
+}
+
+/// Pure: what one bound native session id is. A draft is read through `read` only when there is a
+/// draft root; without one the reference says so instead.
+pub fn classify(native: &str, root: Option<&Path>, read: impl FnOnce(&str) -> DraftRead) -> Inspection {
+    match draft_key_of_native(native) {
+        Some(key) => {
+            let read = if root.is_some() { read(&key) } else { DraftRead::NoRoot };
+            Inspection::Draft { key, read, root: root.map(Path::to_path_buf) }
+        }
+        None => match chat_of_native(native) {
+            Some(chat) => Inspection::Chat(chat),
+            None => Inspection::NotChatGpt,
+        },
+    }
+}
+
+/// Pure: what one registry answer is. A missing binding and an unavailable registry are not chats.
+pub fn inspect_row(
+    row: Result<Option<SessionAddress>, RegistryUnavailable>,
+    root: Option<&Path>,
+    read: impl FnOnce(&str) -> DraftRead,
+) -> Inspection {
+    match row {
+        Ok(Some(address)) => classify(&address.native_session_id, root, read),
+        Ok(None) => Inspection::Unbound,
+        Err(RegistryUnavailable) => Inspection::Unavailable,
+    }
+}
+
+/// Pure: why a role reference did not resolve to a chat, or None when it did. Paths are sanitized.
+pub fn reason(reference: &str, inspection: &Inspection) -> Option<String> {
+    if inspection.chat().is_some() {
+        return None;
+    }
+    let why = match inspection {
+        Inspection::Draft { key, read, root } => draft_reason(key, read, root.as_deref()),
+        Inspection::Unbound => "has no binding in the session registry".to_owned(),
+        Inspection::Unavailable => "cannot be checked: the session registry is unreadable".to_owned(),
+        Inspection::Chat(_) | Inspection::NotChatGpt => "is not bound to a ChatGPT chat".to_owned(),
+    };
+    Some(format!("{reference} {why}"))
+}
+
+/// Pure: the reason a draft reference has no chat yet, naming the draft root it was read from.
+fn draft_reason(key: &str, read: &DraftRead, root: Option<&Path>) -> String {
+    let at = root.map(|root| sanitize(&root.display().to_string())).unwrap_or_default();
+    match read {
+        DraftRead::NotSent => format!("is draft {key}, which has no remote id yet (not sent)"),
+        DraftRead::Route(_) => format!("is draft {key}, whose route is not a chat id"),
+        DraftRead::Missing => format!("is draft {key}: no draft record under {at}"),
+        DraftRead::Unreadable => format!("is draft {key}: its draft record under {at} is unreadable"),
+        DraftRead::NoRoot => {
+            format!("is draft {key}: no draft root (the instance profile has no code_home or account scope)")
+        }
+    }
+}
+
+/// Pure: the reasons of the unresolved role references, one per reference, in role order.
+pub fn unresolved_reasons(roles: &[(String, Inspection)]) -> Vec<String> {
+    roles.iter().filter_map(|(reference, inspection)| reason(reference, inspection)).collect()
+}
+
+/// Pure: the chat id of each role reference, None for each unresolved one.
+pub fn chats_of(roles: &[(String, Inspection)]) -> Vec<Option<String>> {
+    roles.iter().map(|(_, inspection)| inspection.chat()).collect()
 }
 
 /// Pure: the chat id of a ChatGPT native session id (`chatgpt::<route>`, where the route is the
@@ -37,10 +154,9 @@ fn exact_route(route: &str) -> Option<String> {
     exact.then(|| route.to_owned())
 }
 
-/// Pure: the chat id of one registry answer. A missing binding, an unavailable registry and a
-/// non-ChatGPT binding all resolve to None.
+/// Pure: the chat id of one registry answer, without any draft record. A draft is not a chat here.
 pub fn chat_of_registry(row: Result<Option<SessionAddress>, RegistryUnavailable>) -> Option<String> {
-    chat_of_registry_with(row, |_| None)
+    inspect_row(row, None, |_| DraftRead::NoRoot).chat()
 }
 
 /// Pure: the draft key (`draft:<uuid>`) of a ChatGPT draft native id, or None for any other id.
@@ -60,36 +176,27 @@ pub fn chat_of_draft(remote: Option<&str>) -> Option<String> {
     remote.and_then(exact_route)
 }
 
-/// Pure: the chat id of one registry answer. A draft binding resolves through `draft_route`, the
-/// route its draft record holds; a draft without a route yet resolves to None (fail open).
-pub fn chat_of_registry_with(
-    row: Result<Option<SessionAddress>, RegistryUnavailable>,
-    draft_route: impl Fn(&str) -> Option<String>,
-) -> Option<String> {
-    match row {
-        Ok(Some(address)) => match draft_key_of_native(&address.native_session_id) {
-            Some(key) => chat_of_draft(draft_route(&key).as_deref()),
-            None => chat_of_native(&address.native_session_id),
-        },
-        Ok(None) | Err(RegistryUnavailable) => None,
-    }
-}
-
-/// Pure: where the draft records of one account live, from its instance profile. None when the
-/// profile has no instance, no account scope, or no draft root to read from.
-pub fn draft_routes(profile: &str, sources: &[InstanceSource], root: Option<&Path>) -> Option<DraftRoutes> {
+/// Pure: where the draft records of one account live, from its instance profile. The account scope
+/// is the instance's `AHAP_BROWSER_ACCOUNT_SCOPE`; the root is the one its runner uses, which starts
+/// with the instance's own HOME (`code_home`), not with herder-http's HOME. None when the profile
+/// has no instance, no account scope, or no root.
+pub fn draft_routes(profile: &str, sources: &[InstanceSource]) -> Option<DraftRoutes> {
     let instance = bezbrowser::instance_name(profile);
-    let scope = sources
-        .iter()
-        .find(|source| source.instance == instance)?
-        .ahap_env
-        .get("AHAP_BROWSER_ACCOUNT_SCOPE")?;
-    Some(DraftRoutes { root: root?.to_path_buf(), scope: scope.clone() })
+    let source = sources.iter().find(|source| source.instance == instance)?;
+    let scope = source.ahap_env.get("AHAP_BROWSER_ACCOUNT_SCOPE")?;
+    let root = draft_route::root_for(
+        source.home.as_deref(),
+        source.ahap_env.get("AGENT_HERDER_BROWSER_DRAFT_ROOT").map(String::as_str),
+    )?;
+    Some(DraftRoutes { root, scope: scope.clone() })
 }
 
-/// Pure over the port: the roles of an account as chat ids, summarizer first, leader second.
-pub fn resolve_roles(resolver: &dyn RoleChatResolver, account: &Account) -> Vec<Option<String>> {
-    vec![resolver.resolve(&account.summarizer), resolver.resolve(&account.leader)]
+/// Pure over the port: each role reference of the account with what it is, summarizer first, leader second.
+pub fn inspect_roles(resolver: &dyn RoleChatResolver, account: &Account) -> Vec<(String, Inspection)> {
+    [&account.summarizer, &account.leader]
+        .into_iter()
+        .map(|reference| (reference.clone(), resolver.inspect(reference)))
+        .collect()
 }
 
 /// Pure: the chats to settle, and the skip warning for each discovered chat that is a role chat.
@@ -120,17 +227,20 @@ pub struct RegistryRoleChats {
 }
 
 impl RegistryRoleChats {
-    fn draft_route(&self, key: &str) -> Option<String> {
-        let routes = self.drafts.as_ref()?;
-        draft_route::remote_route(&routes.root, &routes.scope, key).ok().flatten()
+    fn read_draft(&self, key: &str) -> DraftRead {
+        match &self.drafts {
+            Some(routes) => draft_read(draft_route::remote_route(&routes.root, &routes.scope, key)),
+            None => DraftRead::NoRoot,
+        }
     }
 }
 
 impl RoleChatResolver for RegistryRoleChats {
-    fn resolve(&self, session_ref: &str) -> Option<String> {
-        let db = self.db.as_deref()?;
-        let registry = Writer::open_read_only(db).ok()?;
-        chat_of_registry_with(registry.resolve(&SessionRef(session_ref.to_owned())), |key| self.draft_route(key))
+    fn inspect(&self, session_ref: &str) -> Inspection {
+        let Some(db) = self.db.as_deref() else { return Inspection::Unavailable };
+        let Ok(registry) = Writer::open_read_only(db) else { return Inspection::Unavailable };
+        let root = self.drafts.as_ref().map(|routes| routes.root.as_path());
+        inspect_row(registry.resolve(&SessionRef(session_ref.to_owned())), root, |key| self.read_draft(key))
     }
 }
 
@@ -139,257 +249,14 @@ pub(crate) struct FixedRoles(pub Vec<(&'static str, &'static str)>);
 
 #[cfg(test)]
 impl RoleChatResolver for FixedRoles {
-    fn resolve(&self, session_ref: &str) -> Option<String> {
-        self.0.iter().find(|(from, _)| *from == session_ref).map(|(_, chat)| (*chat).to_owned())
+    fn inspect(&self, session_ref: &str) -> Inspection {
+        self.0
+            .iter()
+            .find(|(from, _)| *from == session_ref)
+            .map_or(Inspection::Unbound, |(_, chat)| Inspection::Chat((*chat).to_owned()))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::domain::address::{InstanceRef, NodeRef};
-
-    fn address(native: &str) -> SessionAddress {
-        SessionAddress {
-            instance: InstanceRef { node: NodeRef("node".into()), instance_id: "profile".into() },
-            native_session_id: native.into(),
-        }
-    }
-
-    #[test]
-    fn autopilot_role_chats_native_id_maps_to_the_route_chat_id() {
-        let cases: Vec<(&str, Option<&str>)> = vec![
-            ("chatgpt::abc-123", Some("abc-123")),
-            ("chatgpt::draft%3A11111111-1111-4111-8111-111111111111", None),
-            ("chatgpt::draft:11111111-1111-4111-8111-111111111111", None),
-            ("chatgpt::Draft%3a1", None),
-            ("chatgpt::", None),
-            ("chatgpt::a/b", None),
-            ("chatgpt::a?x=1", None),
-            ("deepseek::abc", None),
-            ("abc", None),
-        ];
-        for (native, expected) in cases {
-            assert_eq!(chat_of_native(native).as_deref(), expected, "{native}");
-        }
-    }
-
-    #[test]
-    fn autopilot_role_chats_registry_answer_table() {
-        let cases: Vec<(Result<Option<SessionAddress>, RegistryUnavailable>, Option<&str>)> = vec![
-            (Ok(Some(address("chatgpt::leader-chat"))), Some("leader-chat")),
-            (Ok(Some(address("chatgpt::draft%3Ax"))), None),
-            (Ok(Some(address("deepseek::leader-chat"))), None),
-            (Ok(None), None),
-            (Err(RegistryUnavailable), None),
-        ];
-        for (row, expected) in cases {
-            assert_eq!(chat_of_registry(row).as_deref(), expected);
-        }
-    }
-
-    #[test]
-    fn autopilot_role_chats_unknown_reference_resolves_to_none_and_warns() {
-        let resolver = FixedRoles(vec![("session:sum", "summarizer-chat")]);
-        let account = Account {
-            profile: "maha".into(),
-            account: "a".into(),
-            worker: "w".into(),
-            summarizer: "session:sum".into(),
-            leader: "session:unknown".into(),
-            callback: None,
-        };
-        let roles = resolve_roles(&resolver, &account);
-        assert_eq!(roles, vec![Some("summarizer-chat".to_owned()), None]);
-        assert!(role_guard::unresolved_warning("maha", &roles).is_some());
-    }
-
-    #[test]
-    fn autopilot_role_chats_registry_without_a_database_resolves_nothing() {
-        let resolver = RegistryRoleChats { db: None, drafts: None };
-        assert_eq!(resolver.resolve("session:leader"), None);
-        let missing = RegistryRoleChats { db: Some(std::env::temp_dir().join("autopilot-role-chats-missing-state.db")), drafts: None };
-        assert_eq!(missing.resolve("session:leader"), None);
-    }
-
-    #[test]
-    fn autopilot_role_chats_registry_resolves_a_bound_chatgpt_route_from_the_state_db() {
-        use rusqlite::{Connection, functions::FunctionFlags};
-        let root = tempfile::tempdir().unwrap();
-        let db = root.path().join("state.db");
-        drop(Writer::create_file(&db).unwrap());
-        let connection = Connection::open(&db).unwrap();
-        connection
-            .create_scalar_function(
-                "herder_writer_version",
-                0,
-                FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-                |_| Ok(2),
-            )
-            .unwrap();
-        connection.execute_batch(include_str!("../../store/migration_v1_v2.sql")).unwrap();
-        connection
-            .execute(
-                "INSERT INTO session_bindings(session_ref,node_ref,instance_id,native_session_id) VALUES('session:leader','node','profile-1','chatgpt::leader-chat')",
-                [],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO session_bindings(session_ref,node_ref,instance_id,native_session_id) VALUES('session:draft','node','profile-1','chatgpt::draft%3Ax')",
-                [],
-            )
-            .unwrap();
-        drop(connection);
-        let resolver = RegistryRoleChats { db: Some(db), drafts: None };
-        assert_eq!(resolver.resolve("session:leader").as_deref(), Some("leader-chat"));
-        assert_eq!(resolver.resolve("session:draft"), None);
-        assert_eq!(resolver.resolve("session:missing"), None);
-    }
-
-    #[test]
-    fn autopilot_role_chats_settle_split_skips_role_chats_with_a_reason() {
-        let roles = vec!["leader-chat".to_owned(), "summarizer-chat".to_owned()];
-        let cases: Vec<(Vec<Option<String>>, Vec<&str>, Vec<&str>)> = vec![
-            (vec![], vec![], vec![]),
-            (vec![Some("work".into()), None], vec!["work"], vec![]),
-            (vec![Some("leader-chat".into()), Some("work".into())], vec!["work"], vec!["chat leader-chat is a configured autopilot role; not started"]),
-            (vec![Some("summarizer-chat".into())], vec![], vec!["chat summarizer-chat is a configured autopilot role; not started"]),
-        ];
-        for (chats, settle, warnings) in cases {
-            let (got_settle, got_warnings) = settle_chats(&chats, &roles);
-            assert_eq!(got_settle, settle, "{chats:?}");
-            assert_eq!(got_warnings, warnings, "{chats:?}");
-        }
-    }
-
-    const SCOPE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const DRAFT: &str = "d0010000-0000-4000-8000-000000000001";
-    const PENDING_DRAFT: &str = "d0010000-0000-4000-8000-000000000002";
-    const ROUTE: &str = "c0010000-0000-4000-8000-000000000001";
-
-    fn draft_key(uuid: &str) -> String {
-        format!("draft:{uuid}")
-    }
-
-    fn source(instance: &str, env: &[(&str, &str)]) -> InstanceSource {
-        InstanceSource {
-            instance: instance.into(),
-            ahap_env: env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
-        }
-    }
-
-    /// Writes one draft record where the draft store keeps it: `<home>/.local/state/...`, private.
-    fn write_draft(root: &Path, uuid: &str, state: &str, remote: Option<&str>) {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        let dir = root.join("chatgpt").join(SCOPE);
-        std::fs::DirBuilder::new().mode(0o700).recursive(true).create(&dir).unwrap();
-        let mut record = serde_json::json!({
-            "id": draft_key(uuid), "title": "draft", "state": state, "createdAt": "2026-11-01T10:00:00.000Z",
-        });
-        if let Some(remote) = remote {
-            record["remoteId"] = remote.into();
-        }
-        let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.join(format!("{uuid}.json"))).unwrap();
-        serde_json::to_writer(file, &record).unwrap();
-    }
-
-    #[test]
-    fn autopilot_role_chats_draft_native_id_maps_to_its_draft_key() {
-        let cases: Vec<(&str, Option<String>)> = vec![
-            ("chatgpt::draft%3A11111111-1111-4111-8111-111111111111", Some(draft_key("11111111-1111-4111-8111-111111111111"))),
-            ("chatgpt::draft:11111111-1111-4111-8111-111111111111", Some(draft_key("11111111-1111-4111-8111-111111111111"))),
-            ("chatgpt::Draft%3a1", Some("draft:1".into())),
-            ("chatgpt::abc-123", None),
-            ("chatgpt::", None),
-            ("deepseek::draft%3A1", None),
-            ("draft%3A1", None),
-        ];
-        for (native, expected) in cases {
-            assert_eq!(draft_key_of_native(native), expected, "{native}");
-        }
-    }
-
-    #[test]
-    fn autopilot_role_chats_draft_route_must_be_a_chat_id() {
-        let cases: Vec<(Option<&str>, Option<&str>)> = vec![
-            (Some(ROUTE), Some(ROUTE)),
-            (Some("leader-chat"), Some("leader-chat")),
-            (None, None),
-            (Some(""), None),
-            (Some("a/b"), None),
-            (Some("a?x=1"), None),
-        ];
-        for (remote, expected) in cases {
-            assert_eq!(chat_of_draft(remote).as_deref(), expected, "{remote:?}");
-        }
-    }
-
-    #[test]
-    fn autopilot_role_chats_registry_answer_resolves_a_draft_through_its_route() {
-        let routes = |key: &str| match key {
-            k if k == draft_key(DRAFT) => Some(ROUTE.to_owned()),
-            _ => None,
-        };
-        let cases: Vec<(Result<Option<SessionAddress>, RegistryUnavailable>, Option<&str>)> = vec![
-            (Ok(Some(address(&format!("chatgpt::draft%3A{DRAFT}")))), Some(ROUTE)),
-            (Ok(Some(address(&format!("chatgpt::draft%3A{PENDING_DRAFT}")))), None),
-            (Ok(Some(address("chatgpt::plain-chat"))), Some("plain-chat")),
-            (Ok(Some(address(&format!("deepseek::draft%3A{DRAFT}")))), None),
-            (Ok(None), None),
-            (Err(RegistryUnavailable), None),
-        ];
-        for (row, expected) in cases {
-            assert_eq!(chat_of_registry_with(row, routes).as_deref(), expected);
-        }
-    }
-
-    #[test]
-    fn autopilot_role_chats_draft_routes_need_the_profile_scope_and_a_home() {
-        let sources = vec![
-            source("chatgpt-maha-srv", &[("AHAP_BROWSER_ACCOUNT_SCOPE", SCOPE)]),
-            source("chatgpt-noscope-srv", &[]),
-        ];
-        let root = Path::new("/home/u/.local/state/agent-herder/browser-chat-drafts");
-        let cases: Vec<(&str, Option<&Path>, bool)> = vec![
-            ("maha", Some(root), true),
-            ("maha", None, false),
-            ("missing", Some(root), false),
-            ("noscope", Some(root), false),
-        ];
-        for (profile, root, expected) in cases {
-            assert_eq!(draft_routes(profile, &sources, root).is_some(), expected, "profile={profile}");
-        }
-        let routes = draft_routes("maha", &sources, Some(root)).unwrap();
-        assert_eq!(routes, DraftRoutes { root: root.into(), scope: SCOPE.into() });
-    }
-
-    #[test]
-    fn autopilot_role_chats_draft_session_resolves_to_the_route_of_its_draft_record() {
-        use rusqlite::{Connection, functions::FunctionFlags};
-        let root = tempfile::tempdir().unwrap();
-        let db = root.path().join("state.db");
-        drop(Writer::create_file(&db).unwrap());
-        let connection = Connection::open(&db).unwrap();
-        connection
-            .create_scalar_function("herder_writer_version", 0, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |_| Ok(2))
-            .unwrap();
-        connection.execute_batch(include_str!("../../store/migration_v1_v2.sql")).unwrap();
-        for (session, uuid) in [("session:sent", DRAFT), ("session:pending", PENDING_DRAFT), ("session:gone", "d0010000-0000-4000-8000-000000000003")] {
-            connection
-                .execute(
-                    "INSERT INTO session_bindings(session_ref,node_ref,instance_id,native_session_id) VALUES(?1,'node','profile-1',?2)",
-                    rusqlite::params![session, format!("chatgpt::draft%3A{uuid}")],
-                )
-                .unwrap();
-        }
-        drop(connection);
-        let drafts = root.path().join("drafts");
-        write_draft(&drafts, DRAFT, "admitted", Some(ROUTE));
-        write_draft(&drafts, PENDING_DRAFT, "pending", None);
-        let resolver = RegistryRoleChats { db: Some(db), drafts: Some(DraftRoutes { root: drafts, scope: SCOPE.into() }) };
-        assert_eq!(resolver.resolve("session:sent").as_deref(), Some(ROUTE));
-        assert_eq!(resolver.resolve("session:pending"), None, "a draft without a route yet fails open");
-        assert_eq!(resolver.resolve("session:gone"), None, "a draft record that is missing fails open");
-    }
-}
+#[path = "role_chats_tests.rs"]
+mod tests;

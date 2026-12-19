@@ -11,12 +11,14 @@ pub fn role_chats(resolved: &[Option<String>]) -> Vec<String> {
     chats
 }
 
-/// Pure: the reason a role reference could not be resolved to a chat, one per account.
-pub fn unresolved_warning(profile: &str, resolved: &[Option<String>]) -> Option<String> {
-    let missing = resolved.iter().filter(|chat| chat.is_none()).count();
-    (missing > 0).then(|| {
+/// Pure: the warning for the role references that did not resolve to a chat, one reason each. None when
+/// every reference resolved.
+pub fn unresolved_warning(profile: &str, reasons: &[String]) -> Option<String> {
+    (!reasons.is_empty()).then(|| {
         format!(
-            "autopilot account {profile}: {missing} role session(s) not resolved to a chat; the role guard is inactive for them"
+            "autopilot account {profile}: {} role session(s) not resolved to a chat; the role guard is inactive for them: {}",
+            reasons.len(),
+            reasons.join("; ")
         )
     })
 }
@@ -54,10 +56,12 @@ mod tests {
 
     #[test]
     fn autopilot_role_guard_warns_about_each_unresolved_role_reference() {
-        assert_eq!(unresolved_warning("maha", &[Some("a".into()), Some("b".into())]), None);
-        let warning = unresolved_warning("maha", &[Some("a".into()), None]).expect("one unresolved role");
+        assert_eq!(unresolved_warning("maha", &[]), None);
+        let warning = unresolved_warning("maha", &["session:x has no binding in the session registry".into()])
+            .expect("one unresolved role");
         assert!(warning.contains("maha"), "{warning}");
         assert!(warning.contains("role"), "{warning}");
+        assert!(warning.contains("session:x has no binding"), "{warning}");
     }
 
     #[test]
