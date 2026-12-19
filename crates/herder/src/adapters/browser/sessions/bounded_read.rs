@@ -5,8 +5,9 @@ use super::RpcError;
 use std::{future::Future, pin::Pin, time::Duration};
 use tokio::time::{Instant, timeout_at};
 
-/// Below the owner's 20 s response deadline, with room left for the close.
-pub(super) const BUDGET: Duration = Duration::from_secs(12);
+/// Below the owner's 20 s response deadline, with room left for the close. The page may take ~8 s to
+/// load the chat after it was opened.
+pub(super) const BUDGET: Duration = Duration::from_secs(19);
 
 /// One diag line per stage of the open-tab read, so a read that overruns its budget shows where.
 /// A failed stage names its error (a short code, never page text).
