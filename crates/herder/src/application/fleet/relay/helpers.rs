@@ -19,6 +19,35 @@ pub(super) fn instruction_context(value: &Value) -> Result<&str, &'static str> {
         .ok_or("gptadmin_instruction_context_missing")
 }
 
+/// Next step for the instruction context. Hub 1250 rejects `search {}`, so the
+/// context comes from `schema` first; anything else (failure, no context) falls
+/// back to the legacy `search {}` for older hubs.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ContextStep {
+    Use(String),
+    TrySearch,
+}
+
+pub(super) fn context_step_after_schema(schema: &Result<Value, &'static str>) -> ContextStep {
+    match schema
+        .as_ref()
+        .ok()
+        .and_then(|value| instruction_context(value).ok())
+    {
+        Some(context) => ContextStep::Use(context.to_owned()),
+        None => ContextStep::TrySearch,
+    }
+}
+
+pub(super) fn context_from_search(
+    search: &Result<Value, &'static str>,
+) -> Result<String, &'static str> {
+    match search {
+        Ok(value) => instruction_context(value).map(str::to_owned),
+        Err(code) => Err(code),
+    }
+}
+
 pub(super) fn exec_arguments(code: String, context: String) -> Value {
     json!({"code":code,"timeout_ms":30000,"max_output_bytes":65536,"context":context})
 }

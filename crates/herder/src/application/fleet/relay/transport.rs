@@ -368,10 +368,16 @@ impl Relay {
         if let Some(context) = context.as_ref() {
             return Ok(context.clone());
         }
-        let instructions = self.facade("search", json!({})).await?;
-        let value = instruction_context(&instructions)?;
-        *context = Some(value.to_owned());
-        Ok(value.to_owned())
+        let schema = self.facade("schema", json!({"target":"hub"})).await;
+        let value = match context_step_after_schema(&schema) {
+            ContextStep::Use(value) => value,
+            ContextStep::TrySearch => {
+                let search = self.facade("search", json!({})).await;
+                context_from_search(&search)?
+            }
+        };
+        *context = Some(value.clone());
+        Ok(value)
     }
 
     /// target is taken from the protected peer binding. Only the arguments are user data.
