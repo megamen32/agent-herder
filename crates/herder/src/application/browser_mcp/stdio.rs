@@ -18,6 +18,48 @@ use crate::application::browser_chat_parent::BrowserMcp;
 
 pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Pauses before the second and third try of starting the bridge child. A child that does not
+/// answer `initialize` right after a bezbrowser upgrade or under load usually does a moment later.
+pub(super) const START_BACKOFF_MS: [u64; 2] = [500, 1_500];
+
+/// Start with fail-open retries: only `browser_chat_unreachable` is retried, anything else is final.
+pub(super) fn start_with_retry<T>(
+    mut start: impl FnMut() -> Result<T, ParentSinkError>,
+    mut pause: impl FnMut(u64),
+) -> Result<T, ParentSinkError> {
+    let mut delays = START_BACKOFF_MS.iter();
+    loop {
+        match start() {
+            Err(error) if error.code == "browser_chat_unreachable" => match delays.next() {
+                Some(ms) => pause(*ms),
+                None => return Err(error),
+            },
+            other => return other,
+        }
+    }
+}
+
+#[test]
+fn only_an_unreachable_bridge_is_retried_with_a_growing_pause() {
+    for (failures, code, expected_calls, expected_pauses, ok) in [
+        (0, "browser_chat_unreachable", 1, vec![], true),
+        (1, "browser_chat_unreachable", 2, vec![500], true),
+        (2, "browser_chat_unreachable", 3, vec![500, 1_500], true),
+        (3, "browser_chat_unreachable", 3, vec![500, 1_500], false),
+        (1, "browser_chat_timeout", 1, vec![], false),
+    ] {
+        let (mut calls, mut pauses) = (0, Vec::new());
+        let result = start_with_retry(
+            || {
+                calls += 1;
+                if calls <= failures { Err(ParentSinkError::unknown(code)) } else { Ok(calls) }
+            },
+            |ms| pauses.push(ms),
+        );
+        assert_eq!((result.is_ok(), calls, pauses), (ok, expected_calls, expected_pauses), "{failures} {code}");
+    }
+}
+
 pub(super) struct StdioSession {
     stdin: ChildStdin,
     responses: mpsc::Receiver<Value>,
@@ -137,7 +179,7 @@ impl BrowserMcp for PersistentStdioBrowserMcp {
             guard.take();
         }
         if guard.is_none() {
-            *guard = Some(self.start()?);
+            *guard = Some(start_with_retry(|| self.start(), |ms| std::thread::sleep(Duration::from_millis(ms)))?);
         }
         let session = guard.as_mut().expect("session initialized");
         let id = session.next_id;
