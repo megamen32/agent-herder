@@ -60,6 +60,7 @@ impl WorkflowApplication {
             resource_transport: None,
             native_exec: None,
             run_directory: database.with_extension("workflow-runs"),
+            session_db: Some(database.to_path_buf()),
             #[cfg(target_os = "linux")]
             isolated_repair: coderabbit::OwnerRepair::configured()?.map(Arc::new),
         })
@@ -179,6 +180,7 @@ impl WorkflowApplication {
             resource_transport: self.resource_transport.clone(),
             native_exec: self.native_exec.clone(),
             run_directory: self.run_directory.clone(),
+            session_db: self.session_db.clone(),
             #[cfg(target_os = "linux")]
             isolated_repair: self.isolated_repair.clone(),
         })

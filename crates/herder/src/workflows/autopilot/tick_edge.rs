@@ -12,7 +12,8 @@ use super::{
     live_run::{self, Settled},
     production_ask,
     production_edges::{Chat, Production},
-    role_guard::{self, Guard},
+    role_chats,
+    role_guard,
     roles::{self, Reservation},
     settings,
     tick_loop::{self, Account},
@@ -187,17 +188,20 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         swept = true;
         let definition = selected(&app.workflows)?;
         let runs = production_ask::run_views(app)?;
-        // Role references of the account are not yet resolved to chat ids in this shell, so
-        // the guard is inactive; the warning says so on every sweep until the resolver is wired.
-        let role_refs: Vec<Option<String>> = vec![None, None];
+        // The configured summarizer and leader are resolved through the owner's session registry on
+        // every sweep. An unresolved reference only warns (fail open); see role_chats.rs.
+        let resolver = role_chats::RegistryRoleChats { db: app.session_db.clone() };
+        let role_refs = role_chats::resolve_roles(&resolver, account);
         warnings.extend(role_guard::unresolved_warning(&account.profile, &role_refs));
-        let role_chats = role_guard::role_chats(&role_refs);
+        let role_ids = role_guard::role_chats(&role_refs);
         warnings.extend(visibility::sweep_warning(&account.profile, sweep.found.len()));
+        let discovered: Vec<Option<String>> = sweep.found.iter().map(|found| found.chat.clone()).collect();
+        let (to_settle, guard_warnings) = role_chats::settle_chats(&discovered, &role_ids);
+        warnings.extend(guard_warnings);
         for found in &sweep.found {
             warnings.extend(visibility::found_warning(&account.profile, found.chat.as_deref(), &found.result));
             let Some(chat) = &found.chat else { continue };
-            if let Guard::Skip(reason) = role_guard::decide(chat, &role_chats) {
-                warnings.push(reason);
+            if !to_settle.contains(chat) {
                 continue;
             }
             let (_, chat_warnings) =
@@ -315,6 +319,31 @@ mod tests {
         assert_eq!(automations[0].trigger.cron.as_deref(), Some("* * * * *"));
         assert!(automations[0].enabled);
     }
+    #[test]
+    fn autopilot_tick_edge_role_chat_in_the_sweep_is_skipped_and_not_counted() {
+        let account = Account {
+            profile: "maha".into(),
+            account: "a".into(),
+            worker: "w".into(),
+            summarizer: "session:sum".into(),
+            leader: "session:lead".into(),
+            callback: None,
+        };
+        let resolver = role_chats::FixedRoles(vec![
+            ("session:sum", "summarizer-chat"),
+            ("session:lead", "leader-chat"),
+        ]);
+        let roles = role_chats::resolve_roles(&resolver, &account);
+        let role_ids = role_guard::role_chats(&roles);
+        // The owner typed /autopilot in the leader chat: the sweep discovers it next to a work chat.
+        let discovered = vec![Some("leader-chat".to_owned()), Some("work-chat".to_owned())];
+        let (settle, warnings) = role_chats::settle_chats(&discovered, &role_ids);
+        assert_eq!(settle, vec!["work-chat".to_owned()]);
+        assert_eq!(settle.len(), 1, "only the work chat is counted as settled");
+        assert_eq!(warnings, vec!["chat leader-chat is a configured autopilot role; not started".to_owned()]);
+        assert_eq!(role_guard::unresolved_warning(&account.profile, &roles), None);
+    }
+
     #[test]
     fn autopilot_tick_edge_disabling_disables_the_existing_cron_once() {
         let directory = tempfile::tempdir().unwrap();
