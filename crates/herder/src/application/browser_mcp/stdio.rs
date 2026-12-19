@@ -75,10 +75,45 @@ impl Drop for StdioSession {
     }
 }
 
+/// Which client a call goes through. A client serves one call at a time, so a receipt loop that
+/// polls for minutes would otherwise queue the quick listings and status reads behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Lane {
+    Quick,
+    Main,
+}
+
+/// Listings and status reads are quick; everything that touches a page (evaluate, CDP, claims,
+/// sends, long polls) stays on the main client.
+pub(super) fn lane(tool: &str, args: &Value) -> Lane {
+    match (tool, args["action"].as_str()) {
+        ("browser_tabs", Some("list")) | ("browser_status", _) | ("browser_profiles", _) => Lane::Quick,
+        _ => Lane::Main,
+    }
+}
+
+#[test]
+fn only_listings_and_status_reads_take_the_quick_lane() {
+    for (tool, args, expected) in [
+        ("browser_tabs", json!({"action": "list"}), Lane::Quick),
+        ("browser_status", json!({}), Lane::Quick),
+        ("browser_profiles", json!({"action": "list"}), Lane::Quick),
+        ("browser_tabs", json!({"action": "create"}), Lane::Main),
+        ("browser_tabs", json!({"action": "close"}), Lane::Main),
+        ("browser_cdp", json!({"method": "Runtime.evaluate"}), Lane::Main),
+        ("browser_evaluate", json!({}), Lane::Main),
+        ("browser_events", json!({"waitMs": 3000}), Lane::Main),
+        ("browser_tab_claim", json!({}), Lane::Main),
+    ] {
+        assert_eq!(lane(tool, &args), expected, "{tool} {args}");
+    }
+}
+
 pub(crate) struct PersistentStdioBrowserMcp {
     command: Vec<String>,
     client_id: String,
     pub(super) session: Mutex<Option<StdioSession>>,
+    quick: Mutex<Option<StdioSession>>,
 }
 
 impl PersistentStdioBrowserMcp {
@@ -87,17 +122,22 @@ impl PersistentStdioBrowserMcp {
             command,
             client_id,
             session: Mutex::new(None),
+            quick: Mutex::new(None),
         }
     }
 
-    fn start(&self) -> Result<StdioSession, ParentSinkError> {
+    fn start(&self, lane: Lane) -> Result<StdioSession, ParentSinkError> {
+        let client_id = match lane {
+            Lane::Main => self.client_id.clone(),
+            Lane::Quick => format!("{}-quick", self.client_id),
+        };
         let (program, rest) = self
             .command
             .split_first()
             .ok_or(ParentSinkError::unknown("browser_chat_unreachable"))?;
         let mut child = Command::new(program)
             .args(rest)
-            .args(["--client-id", &self.client_id])
+            .args(["--client-id", &client_id])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -168,8 +208,9 @@ impl BrowserMcp for PersistentStdioBrowserMcp {
     }
 
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
-        let mut guard = self
-            .session
+        let lane = lane(tool, &args);
+        let slot = if lane == Lane::Quick { &self.quick } else { &self.session };
+        let mut guard = slot
             .lock()
             .map_err(|_| ParentSinkError::unknown("browser_chat_unreachable"))?;
         if guard
@@ -179,7 +220,7 @@ impl BrowserMcp for PersistentStdioBrowserMcp {
             guard.take();
         }
         if guard.is_none() {
-            *guard = Some(start_with_retry(|| self.start(), |ms| std::thread::sleep(Duration::from_millis(ms)))?);
+            *guard = Some(start_with_retry(|| self.start(lane), |ms| std::thread::sleep(Duration::from_millis(ms)))?);
         }
         let session = guard.as_mut().expect("session initialized");
         let id = session.next_id;
