@@ -12,9 +12,11 @@ use super::{
     live_run::{self, Settled},
     production_ask,
     production_edges::{Chat, Production},
+    role_guard::{self, Guard},
     roles::{self, Reservation},
     settings,
     tick_loop::{self, Account},
+    visibility,
 };
 use crate::adapters::cdp::CdpTargetIdentity;
 use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
@@ -185,9 +187,22 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         swept = true;
         let definition = selected(&app.workflows)?;
         let runs = production_ask::run_views(app)?;
+        // Role references of the account are not yet resolved to chat ids in this shell, so
+        // the guard is inactive; the warning says so on every sweep until the resolver is wired.
+        let role_refs: Vec<Option<String>> = vec![None, None];
+        warnings.extend(role_guard::unresolved_warning(&account.profile, &role_refs));
+        let role_chats = role_guard::role_chats(&role_refs);
+        warnings.extend(visibility::sweep_warning(&account.profile, sweep.found.len()));
         for found in &sweep.found {
+            warnings.extend(visibility::found_warning(&account.profile, found.chat.as_deref(), &found.result));
             let Some(chat) = &found.chat else { continue };
-            settle(app, &definition, account, &binding.mcp, &identity, chat, &found.result, &runs, now_ms).await?;
+            if let Guard::Skip(reason) = role_guard::decide(chat, &role_chats) {
+                warnings.push(reason);
+                continue;
+            }
+            let (_, chat_warnings) =
+                settle(app, &definition, account, &binding.mcp, &identity, chat, &found.result, &runs, now_ms).await?;
+            warnings.extend(chat_warnings);
             settled += 1;
         }
     }
@@ -214,7 +229,8 @@ fn other_reservations(repository: &WorkflowRepository, own_key: &str) -> io::Res
 }
 
 /// Effect: one chat. Re-drives asks that never got a run, then runs one CAS step over the
-/// observation of the chat's already-open tab.
+/// observation of the chat's already-open tab. Returns the outcome and the warnings that explain
+/// anything the sweep could not start or had to leave untouched.
 #[allow(clippy::too_many_arguments)]
 async fn settle(
     app: &WorkflowApplication,
@@ -226,7 +242,7 @@ async fn settle(
     reading: &Result<Option<ConversationSnapshot>, PassiveError>,
     runs: &[RunView],
     now_ms: u64,
-) -> Result<Settled, String> {
+) -> Result<(Settled, Vec<String>), String> {
     let edge = WorkflowEdge {
         application: app,
         selected: definition.clone(),
@@ -247,17 +263,32 @@ async fn settle(
     let (record, _): (ChatRecord, _) = edge
         .load(&account.profile, chat)
         .map_err(|error| error.to_string())?;
+    let mut warnings: Vec<String> = match reading {
+        Ok(Some(snapshot)) => {
+            visibility::first_sweep_warning(chat, record.cursor.as_deref(), &snapshot.messages, &record.runtime.own_ids)
+                .into_iter()
+                .collect()
+        }
+        _ => Vec::new(),
+    };
     // A failed admission leaves the intent pending; the next tick tries it again.
     let _ = live::execute(&production, &tick_loop::redrive_asks(&record.runtime.pending, runs)).await;
     let others = other_reservations(&app.workflows, &edge::key(&account.profile, chat))
         .map_err(|error| error.to_string())?;
     let candidate = account.reservation();
     let callback = account.callback.as_deref();
-    live_run::run_once(true, &edge, &production, &account.profile, chat, now_ms, |record| {
+    let settled = live_run::run_once(true, &edge, &production, &account.profile, chat, now_ms, |record| {
         tick_loop::observe(record, reading, &candidate, &others, callback, runs, 0)
     })
     .await
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    if settled == Settled::Conflict {
+        warnings.push(format!("chat {chat}: state changed during the sweep; retried on the next minute"));
+    }
+    if let Ok((after, _)) = edge.load(&account.profile, chat) {
+        warnings.extend(visibility::blocked_warning(chat, &after));
+    }
+    Ok((settled, warnings))
 }
 
 #[cfg(test)]
