@@ -46,16 +46,18 @@ pub(super) fn browser_features(declared: &Value) -> Option<Value> {
     Some(json!({ "chatCreation": chat_creation }))
 }
 
-/// One UI row. `capabilities` stays null when the owner did not declare any, which the UI
+/// One UI row. A harness is listed only when its owner answered discovery, so it
+/// is active and ready: the UI loads model catalogs only for active adapters.
+/// `capabilities` stays null when the owner did not declare any, which the UI
 /// reads as "unknown" and hides capability-gated controls for.
 pub(super) fn adapter_row(harness: &str, declared: Option<&Value>) -> Value {
     let mut row = json!({
         "id": harness,
         "name": harness,
-        "status": "registered",
-        "enabled": null,
-        "active": null,
-        "ready": null,
+        "status": "active",
+        "enabled": true,
+        "active": true,
+        "ready": true,
         "capabilities": declared.and_then(control_capabilities),
     });
     if let Some(features) = declared.and_then(browser_features) {
@@ -201,5 +203,11 @@ mod tests {
             json!({"fileInput": true})
         );
         assert_eq!(value["eventSourcesAvailable"], false);
+    }
+
+    #[test]
+    fn discovered_harnesses_are_active_so_the_ui_loads_their_models() {
+        let row = adapter_row("opencode", None);
+        assert_eq!((row["active"].clone(), row["ready"].clone(), row["status"].clone()), (json!(true), json!(true), json!("active")));
     }
 }
