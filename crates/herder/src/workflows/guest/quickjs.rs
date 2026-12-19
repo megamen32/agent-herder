@@ -135,6 +135,15 @@ fn run_replay(input: ReplayInput<'_>, controls: ReplayControls) -> StepResult {
         ctx.globals()
             .set("__hash", Func::from(|value: String| digest(value.as_bytes())[..16].to_owned()))
             .map_err(|error| error.to_string())?;
+        use crate::application::claude_web_parent::limit_handoff;
+        ctx.globals().set("__limitHandoffDeadline", Func::from(|reset: f64, now: f64| limit_handoff::deadline(reset as u64, now as u64) as f64))
+            .map_err(|error| error.to_string())?;
+        ctx.globals().set("__limitHandoffRetryDelay", Func::from(|deadline: f64, now: f64| limit_handoff::retry_delay(deadline as u64, now as u64) as f64))
+            .map_err(|error| error.to_string())?;
+        ctx.globals().set("__limitHandoffRetryCreate", Func::from(|effect: String| limit_handoff::retry_create(&effect)))
+            .map_err(|error| error.to_string())?;
+        ctx.globals().set("__limitHandoffRetryError", Func::from(|error: String| limit_handoff::retry_relay_error(&error)))
+            .map_err(|error| error.to_string())?;
         let source_cpu = cpu.clone();
         ctx.globals().set("__setCpuLimit", Func::from(move |value: u64| {
             if let Some((_, limit)) = &source_cpu {

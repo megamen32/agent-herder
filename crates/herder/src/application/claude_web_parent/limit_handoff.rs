@@ -81,6 +81,55 @@ pub fn ready(not_before_ms: Option<u64>, now_ms: u64) -> bool {
     not_before_ms.is_none_or(|reset| now_ms >= reset)
 }
 
+/// Pure deadline and polling policy. Zero delay means escalation.
+pub(crate) fn deadline(reset: u64, now: u64) -> u64 {
+    (if reset == 0 { now } else { reset }) + 900_000
+}
+
+pub(crate) fn retry_delay(deadline: u64, now: u64) -> u64 {
+    deadline.saturating_sub(now).min(30_000)
+}
+
+pub(crate) fn retry_create(effect: &str) -> bool {
+    effect == "pending"
+}
+
+pub(crate) fn retry_relay_error(error: &str) -> bool {
+    error.contains("gptadmin_unavailable")
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::*;
+
+    #[test]
+    fn timing_table() {
+        for (reset, now, expected_deadline, expected_delay) in [
+            (0, 100, 900100, 30000),
+            (42, 40, 900042, 30000),
+            (42, 900041, 900042, 1),
+            (42, 900042, 900042, 0),
+            (42, 900043, 900042, 0),
+            (42, 870042, 900042, 30000),
+            (42, 870043, 900042, 29999),
+            (42, 870041, 900042, 30000),
+        ] {
+            assert_eq!(deadline(reset, now), expected_deadline);
+            assert_eq!(retry_delay(expected_deadline, now), expected_delay);
+        }
+    }
+
+    #[test]
+    fn create_retry_table() {
+        for (effect, expected) in [("pending", true), ("confirmed", false), ("unknown", false), ("", false)] {
+            assert_eq!(retry_create(effect), expected);
+        }
+        for (error, expected) in [("gptadmin_unavailable", true), ("Error: gptadmin_unavailable", true), ("other", false), ("", false)] {
+            assert_eq!(retry_relay_error(error), expected);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
