@@ -6,6 +6,8 @@ use super::connection::{ZcodeConnection, ZcodeInstance, workspace::observe_insta
 use super::message_view::{message_views, resolve_message_limit, session_entry};
 use super::native_transcript::{self, Failure};
 use super::native_transcript_db;
+use super::official_overlay;
+use super::official_running_edge;
 use super::raw_transcript;
 use super::read::ZcodeSessionReader;
 use crate::adapters::ahap_contract::{AgentSession, AgentStatus, Project};
@@ -311,8 +313,20 @@ impl Observer {
         }
         let rows = self.session_rows(call, lifecycle)?;
         match call.method() {
-            "getSession" => Ok(json!(rows.first())),
-            "listSessions" => Ok(json!(rows)),
+            "getSession" => {
+                let rows = self.official_rows(rows);
+                let found = rows
+                    .into_iter()
+                    .find(|s| Some(s.id.as_str()) == call.params.id.as_deref());
+                Ok(json!(found))
+            }
+            "listSessions" => {
+                let cwd = call.params.options.as_ref().and_then(|o| o["cwd"].as_str());
+                Ok(json!(official_overlay::scope(
+                    self.official_rows(rows),
+                    cwd
+                )))
+            }
             "listActiveSessions" => {
                 let mut found = vec![];
                 for row in rows
@@ -333,6 +347,14 @@ impl Observer {
             }
             _ => Err(BAD),
         }
+    }
+
+    /// Observed rows with the proven official running overlay. Fail open: an
+    /// unavailable supervisor leaves the observed rows as they are.
+    fn official_rows(&self, rows: Vec<AgentSession>) -> Vec<AgentSession> {
+        let now = official_running_edge::now_ms();
+        let running = official_running_edge::read(&self.instance.server_root, &self.native).ok();
+        official_overlay::merge(rows, running.as_ref(), &self.instance.reference.node.0, now)
     }
 
     /// Observed rows from the read-only task and native stores. Both handles are
