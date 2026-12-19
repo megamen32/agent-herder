@@ -44,11 +44,13 @@ pub enum RelayErrorClass {
 /// Relay error codes that mean "outcome not settled, retry the same keyed call".
 /// `gptadmin_deadline` is the relay's per-call deadline; `owner_read_timeout` is the owner read timeout.
 /// `gptadmin_create_pending` is an admitted create that is still starting: repeat the same key.
-pub const UNSETTLED_RELAY_CODES: [&str; 4] = [
+/// `gptadmin_create_not_sent` is a create that certainly sent nothing (effect none): repeat the same key.
+pub const UNSETTLED_RELAY_CODES: [&str; 5] = [
     "gptadmin_unavailable",
     "gptadmin_deadline",
     "owner_read_timeout",
     "gptadmin_create_pending",
+    "gptadmin_create_not_sent",
 ];
 
 /// Relay error codes that mean "the outcome is unknown and retry is forbidden": a person must confirm.
@@ -309,6 +311,7 @@ mod tests {
             ("human_stop_held", RelayErrorClass::Held),
             ("human_stop_held: gptadmin_unavailable", RelayErrorClass::Held),
             ("gptadmin_create_pending", RelayErrorClass::Unavailable),
+            ("gptadmin_create_not_sent", RelayErrorClass::Unavailable),
             ("gptadmin_outcome_unknown", RelayErrorClass::Manual),
             ("human_stop_held: gptadmin_outcome_unknown", RelayErrorClass::Held),
             ("gptadmin_tool_failed", RelayErrorClass::Other),
@@ -326,6 +329,7 @@ mod tests {
             ("gptadmin_unavailable", CreateReply::Unavailable),
             ("gptadmin_deadline", CreateReply::Unavailable),
             ("gptadmin_create_pending", CreateReply::Unavailable),
+            ("gptadmin_create_not_sent", CreateReply::Unavailable),
             ("gptadmin_outcome_unknown", CreateReply::Unknown),
             ("gptadmin_tool_failed", CreateReply::Failed("gptadmin_tool_failed".into())),
             ("human_stop_held", CreateReply::Failed("human_stop_held".into())),

@@ -49,6 +49,8 @@ struct Relay {
     create_timeouts_first: usize,
     /// The first `n` `session_create` calls answer `gptadmin_create_pending`: admitted, still starting.
     create_pending_first: usize,
+    /// The first `n` `session_create` calls answer `gptadmin_create_not_sent`: nothing was sent, retry the same key.
+    create_not_sent_first: usize,
     /// The first `session_create` answers `gptadmin_outcome_unknown`: it may exist and must not be repeated.
     create_outcome_unknown: bool,
     /// The first `human_request_create` answers `gptadmin_deadline` after storing the request.
@@ -140,6 +142,9 @@ impl Relay {
         let attempt = self.attempts_of("session_create").len();
         if attempt <= self.create_pending_first {
             return err("gptadmin_create_pending");
+        }
+        if attempt <= self.create_not_sent_first {
+            return err("gptadmin_create_not_sent");
         }
         if std::mem::take(&mut self.create_outcome_unknown) {
             return err("gptadmin_outcome_unknown");
@@ -524,6 +529,25 @@ fn create_pending_is_retried_with_the_same_key_and_backoff_until_admitted() {
     assert!(creates.iter().all(|a| a.args["request_key"] == key.as_str()), "same key on every retry");
     assert_eq!(relay.children.len(), 1, "one child for one key");
     assert!(relay.attempts_of("human_request_create").is_empty(), "pending is not an escalation");
+}
+
+#[test]
+fn create_not_sent_is_retried_with_the_same_key_and_backoff_never_failed() {
+    let source = recipe_source();
+    let mut relay = Relay {
+        create_not_sent_first: 2,
+        ..Relay::new()
+    };
+    assert_eq!(
+        drive(&mut relay, &source, &handoff_args("rate_limited", "evt-not-sent")),
+        json!("delivered")
+    );
+    let key = format!("limit-handoff:{RESET}:evt-not-sent");
+    let creates = relay.attempts_of("session_create");
+    assert_eq!(gaps(&creates), vec![30_000, 60_000], "no-send replies back off like unsettled ones");
+    assert!(creates.iter().all(|a| a.args["request_key"] == key.as_str()), "same key on every retry");
+    assert_eq!(relay.children.len(), 1, "one child for one key");
+    assert!(relay.attempts_of("human_request_create").is_empty(), "no-send is not an escalation");
 }
 
 #[test]

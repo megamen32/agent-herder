@@ -85,6 +85,8 @@ pub(super) fn tool_failure_code(value: &Value) -> &'static str {
         || is_prompt_outcome_unknown(&payload["prompt"])
     {
         "gptadmin_outcome_unknown"
+    } else if payload["code"] == "create_not_sent" {
+        "gptadmin_create_not_sent"
     } else {
         "gptadmin_tool_failed"
     }
@@ -98,16 +100,31 @@ fn is_prompt_outcome_unknown(prompt: &Value) -> bool {
 }
 
 /// Pure: the structured payload of a failed reply, in order: `structuredContent`, the single JSON
-/// text block, then the reply itself.
+/// text block, then the reply itself. An inline failed exec carries the child's own JSON only as a
+/// string under `error.message` or `error.receipt.detail`; that object is the payload when it parses.
 fn failure_payload(value: &Value) -> Value {
-    if value["structuredContent"].is_object() {
-        return value["structuredContent"].clone();
+    let base = if value["structuredContent"].is_object() {
+        value["structuredContent"].clone()
+    } else {
+        let text = value.pointer("/content/0/text").and_then(Value::as_str);
+        match text.and_then(|text| serde_json::from_str::<Value>(text).ok()) {
+            Some(parsed) if parsed.is_object() => parsed,
+            _ => value.clone(),
+        }
+    };
+    nested_error_payload(&base).unwrap_or(base)
+}
+
+/// Pure: the child's JSON object carried as a string in `error.message`, else in `error.receipt.detail`.
+fn nested_error_payload(envelope: &Value) -> Option<Value> {
+    let error = &envelope["error"];
+    if !error.is_object() {
+        return None;
     }
-    let text = value.pointer("/content/0/text").and_then(Value::as_str);
-    match text.and_then(|text| serde_json::from_str::<Value>(text).ok()) {
-        Some(parsed) if parsed.is_object() => parsed,
-        _ => value.clone(),
-    }
+    [&error["message"], &error["receipt"]["detail"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find_map(|text| serde_json::from_str::<Value>(text).ok().filter(Value::is_object))
 }
 
 pub(super) fn unwrap(mut value: Value) -> Result<Value, &'static str> {
