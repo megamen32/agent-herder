@@ -758,7 +758,6 @@ function App() {
   const [detailsLoading, setDetailsLoading] = React.useState(false);
   const [detailsHydrating, setDetailsHydrating] = React.useState(false);
   const [detailsError, setDetailsError] = React.useState<string>();
-  const detailPollPaused = pausesDetailPolling(detailsError);
   const linkedKey=externalSessionLink?(deepLinkKey??activeKey):(activeKey?.startsWith('mesh:')?activeKey:undefined);
   const linkedHost=linkedKey && pinnedHost(detailPin.current,linkedKey,directory.scope);
   const linkedResolution=React.useMemo(()=>linkedKey?resolveAddressLink(linkedKey,linkedHost,directory.rows.map(row=>row.address),directory.localHostId,!directory.pending&&!directory.partial&&!directory.more,detailsVerified&&details?.session?[...sessions,details.session]:sessions):undefined,[linkedKey,linkedHost,directory.rows,directory.localHostId,directory.pending,directory.partial,directory.more,sessions,detailsVerified,details?.session]);
@@ -1214,10 +1213,10 @@ function App() {
   // transcript is shown immediately; this light poll paints newer replies
   // without reloading the remote Chrome tab or clearing the old messages.
   React.useEffect(() => {
-    if (!activeKey || detailPollPaused || !/^(chatgpt|zai):/.test(activeKey)) return;
+    if (!activeKey || pausesDetailPolling(detailsError) || !/^(chatgpt|zai):/.test(activeKey)) return;
     const timer = window.setInterval(() => { void loadDetails(activeKey, false); }, 8_000);
     return () => window.clearInterval(timer);
-  }, [activeKey, loadDetails, detailPollPaused]);
+  }, [activeKey, loadDetails, detailsError]);
 
   React.useEffect(() => {
     if (!linkedLocalKey) {

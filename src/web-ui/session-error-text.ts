@@ -10,38 +10,23 @@
 /** The reason of the failure of the read, and what the owner does next. */
 export type SessionOpenError = { reason: string; hint: string };
 
-/** The source (for example a ChatGPT tab) cannot be read right now. Polling
- * again only repeats the same answer, so the background refresh waits for the
- * owner to select the chat again. */
-export function pausesDetailPolling(error: string | undefined): boolean {
-  return error === "source_unavailable";
-}
+/** A source that cannot be read now answers the same on every poll: refresh waits for a new selection. */
+export const pausesDetailPolling = (error: string | undefined): boolean => error === "source_unavailable";
+
+/** Known answers of the backend, in order, and what the owner reads for each. */
+const known: readonly [(error: string) => boolean, SessionOpenError][] = [
+  [pausesDetailPolling, { reason: "Источник недоступен: чат открыт в ChatGPT",
+    hint: "herder сейчас не может прочитать этот чат. Продолжайте в ChatGPT; история появится здесь, когда чтение восстановится. Чтобы проверить снова, выберите чат ещё раз." }],
+  [error => /not found/i.test(error), { reason: "Сессия не найдена на этой машине",
+    hint: "Что делать: проверьте, что машина сессии подтверждена в кабинете флота, и откройте сессию на той машине." }],
+  [error => /timeout|timed out|abort/i.test(error), { reason: "Сессия не ответила вовремя", hint: "Что делать: повторите выбор сессии." }],
+];
 
 /** The error of the read of the session, as the owner reads it. */
 export function sessionDetailsErrorText(error: string | undefined): SessionOpenError | null {
   if (!error) return null;
-  if (pausesDetailPolling(error)) {
-    return {
-      reason: "Источник недоступен: чат открыт в ChatGPT",
-      hint: "herder сейчас не может прочитать этот чат. Продолжайте в ChatGPT; история появится здесь, когда чтение восстановится. Чтобы проверить снова, выберите чат ещё раз.",
-    };
-  }
-  if (/not found/i.test(error)) {
-    return {
-      reason: "Сессия не найдена на этой машине",
-      hint: "Что делать: проверьте, что машина сессии подтверждена в кабинете флота, и откройте сессию на той машине.",
-    };
-  }
-  if (/timeout|timed out|abort/i.test(error)) {
-    return {
-      reason: "Сессия не ответила вовремя",
-      hint: "Что делать: повторите выбор сессии.",
-    };
-  }
-  return {
-    reason: `Не удалось открыть сессию: ${error}`,
-    hint: "Что делать: проверьте, что herder отвечает, и повторите выбор сессии.",
-  };
+  return known.find(([matches]) => matches(error))?.[1]
+    ?? { reason: `Не удалось открыть сессию: ${error}`, hint: "Что делать: проверьте, что herder отвечает, и повторите выбор сессии." };
 }
 
 /**
