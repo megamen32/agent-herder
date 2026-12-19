@@ -8,6 +8,7 @@ pub use listing::Source;
 mod events;
 mod rag;
 mod readiness;
+mod transcript;
 mod workflows;
 
 use axum::{
@@ -239,6 +240,20 @@ async fn list(
     ))
 }
 
+/// The first configured source of `wanted`: each owner profile serves one
+/// harness, and the model catalog is per harness, not per default source.
+fn source_for_harness<'a>(mut harnesses: impl Iterator<Item = &'a str>, wanted: &str) -> Option<usize> {
+    harnesses.position(|h| h == wanted)
+}
+
+#[test]
+fn models_come_from_the_source_of_the_requested_harness() {
+    let sources = ["opencode", "chatgpt", "chatgpt"];
+    assert_eq!(source_for_harness(sources.into_iter(), "chatgpt"), Some(1));
+    assert_eq!(source_for_harness(sources.into_iter(), "opencode"), Some(0));
+    assert_eq!(source_for_harness(sources.into_iter(), "codex"), None);
+}
+
 #[derive(Deserialize)]
 struct ModelQuery {
     harness: String,
@@ -248,9 +263,19 @@ async fn models(
     State(panel): State<Panel>,
     Query(query): Query<ModelQuery>,
 ) -> Result<Json<Value>, Error> {
-    if query.harness != panel.harness {
-        return Err(error(StatusCode::NOT_FOUND, "unknown harness"));
-    }
+    let panel = if query.harness == panel.harness {
+        panel
+    } else {
+        let index = source_for_harness(panel.sources.iter().map(|s| s.harness.as_str()), &query.harness)
+            .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown harness"))?;
+        let source = &panel.sources[index];
+        Panel {
+            server: source.server.clone(),
+            host: source.host.clone(),
+            harness: source.harness.clone(),
+            sources: panel.sources.clone(),
+        }
+    };
     let instances = panel
         .call("discover_instances", json!({"node_ref":panel.host}))
         .await?;
@@ -442,6 +467,7 @@ pub fn routes(
         .route("/api/sessions/rescan", post(chats::rescan))
         .route("/api/sessions", get(list))
         .route("/api/sessions/{harness}/{id}/details", get(details))
+        .route("/api/sessions/{harness}/{id}/transcript", get(transcript::transcript))
         .route("/api/sessions/{harness}/{id}/message", post(message))
         .route(
             "/api/sessions/{harness}/{id}/message-status",

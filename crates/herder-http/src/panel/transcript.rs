@@ -1,0 +1,267 @@
+//! `GET /api/sessions/{harness}/{id}/transcript`: the paged chat history the
+//! web UI reads for local sessions. The native page comes from
+//! `session_messages`; the pure functions below cut it into the newest-first
+//! pages the UI loads ("latest" order) and shape each message as an event.
+use super::*;
+
+/// Cursor prefix: the number of newest messages already returned.
+const TAIL: &str = "tail:";
+const MAX_LIMIT: usize = 100;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct TranscriptQuery {
+    #[serde(alias = "runtimeHostId")]
+    host_id: Option<String>,
+    limit: Option<String>,
+    order: Option<String>,
+    cursor: Option<String>,
+}
+
+/// How many newest messages the previous pages already returned.
+fn parse_cursor(cursor: Option<&str>) -> Result<usize, &'static str> {
+    match cursor {
+        None => Ok(0),
+        Some(raw) => raw
+            .strip_prefix(TAIL)
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse().ok())
+            .ok_or("Invalid history cursor"),
+    }
+}
+
+fn parse_limit(raw: Option<&str>) -> Result<usize, &'static str> {
+    match raw {
+        None => Ok(MAX_LIMIT),
+        Some(s) => s
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=MAX_LIMIT).contains(n) && n.to_string() == s)
+            .ok_or("limit must be an integer from 1 to 100"),
+    }
+}
+
+/// The window of `messages` (oldest first) that ends `offset` messages before
+/// the newest one, and the cursor for the next older window, if any remains.
+fn tail_window(messages: &[Value], limit: usize, offset: usize) -> (Vec<Value>, Option<String>) {
+    let end = messages.len().saturating_sub(offset);
+    let start = end.saturating_sub(limit);
+    let next = (start > 0).then(|| format!("{TAIL}{}", offset + (end - start)));
+    (messages[start..end].to_vec(), next)
+}
+
+fn author_kind(role: &str) -> &'static str {
+    match role {
+        "user" => "human",
+        "assistant" => "assistant",
+        "tool" => "tool",
+        "system" => "system",
+        _ => "unknown",
+    }
+}
+
+/// One history event the UI renders through its `displayMessage`.
+fn event_for(message: &Value, index: usize) -> Value {
+    let mut display = message.clone();
+    if let Some(fields) = display.as_object_mut() {
+        fields.entry("parts").or_insert_with(|| json!([]));
+    }
+    let id = message["id"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("message-{index}"));
+    let role = message["role"].as_str().unwrap_or("");
+    let mut event = json!({
+        "eventId": id,
+        "kind": "message",
+        "author": {"kind": author_kind(role), "sourceRole": role},
+        "text": message["text"].as_str().unwrap_or(""),
+        "displayMessage": display,
+    });
+    if let Some(turn) = message
+        .get("turnId")
+        .or_else(|| message.get("turn_id"))
+        .and_then(Value::as_str)
+    {
+        event["turnId"] = json!(turn);
+    }
+    event
+}
+
+/// The route's body: the session, plus one page of history for its exact scope.
+fn transcript_body(
+    session: &Value,
+    messages: &[Value],
+    native_complete: bool,
+    limit: usize,
+    offset: usize,
+    latest: bool,
+) -> Value {
+    let (window, next) = tail_window(messages, limit, offset);
+    let first = messages.len().saturating_sub(offset + window.len());
+    let events: Vec<Value> = window
+        .iter()
+        .enumerate()
+        .map(|(i, m)| event_for(m, first + i))
+        .collect();
+    let unknown = events
+        .iter()
+        .filter(|e| e["author"]["kind"] == "unknown")
+        .count();
+    let mut transcript = json!({
+        "scope": {"hostId": session["hostId"], "harness": session["harness"], "nativeSessionId": session["id"]},
+        "events": events,
+        "totalEvents": messages.len(),
+        "unknownRoleCount": unknown,
+        "nextCursor": next,
+        "complete": next.is_none() && native_complete,
+        "source": "herder-session-messages",
+    });
+    if latest {
+        transcript["order"] = json!("latest");
+    }
+    json!({
+        "session": {"id": session["id"], "harness": session["harness"], "status": session["status"], "lastActivity": session["lastActivity"]},
+        "transcript": transcript,
+        "steerEndpoint": "",
+    })
+}
+
+pub(super) async fn transcript(
+    State(panel): State<Panel>,
+    Path((harness, id)): Path<(String, String)>,
+    Query(query): Query<TranscriptQuery>,
+) -> Result<Json<Value>, Error> {
+    let bad = |code: &str| error(StatusCode::BAD_REQUEST, code);
+    let latest = match query.order.as_deref() {
+        None => false,
+        Some("latest") => true,
+        Some(_) => return Err(bad("Unsupported transcript order")),
+    };
+    let limit = parse_limit(query.limit.as_deref()).map_err(bad)?;
+    let offset = parse_cursor(query.cursor.as_deref()).map_err(bad)?;
+    let (panel, context) = panel
+        .target(&harness, query.host_id.as_deref(), &id)
+        .await?;
+    let page = panel.call("session_list", json!({})).await?;
+    let row = page["sessions"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|r| r["session_ref"] == context["session_ref"])
+        })
+        .ok_or_else(|| error(StatusCode::CONFLICT, "unverified session"))?;
+    let session = panel.row(row)?;
+    let result = panel
+        .call(
+            "session_messages",
+            json!({"session_ref": context["session_ref"]}),
+        )
+        .await?;
+    let messages = result
+        .pointer("/page/messages")
+        .or_else(|| result.get("messages"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid messages"))?;
+    let complete = result.pointer("/page/complete") == Some(&Value::Bool(true));
+    Ok(Json(transcript_body(
+        &session, messages, complete, limit, offset, latest,
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn messages(n: usize) -> Vec<Value> {
+        (0..n)
+            .map(|i| json!({"id": format!("m{i}"), "role": if i % 2 == 0 {"user"} else {"assistant"}, "text": format!("t{i}")}))
+            .collect()
+    }
+
+    #[test]
+    fn cursor_is_a_count_of_newest_messages_already_shown() {
+        assert_eq!(parse_cursor(None), Ok(0));
+        assert_eq!(parse_cursor(Some("tail:40")), Ok(40));
+        for bad in [
+            "",
+            "tail:",
+            "tail:-1",
+            "tail:x",
+            "40",
+            "message-native-v1:abc",
+        ] {
+            assert!(parse_cursor(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn limit_accepts_only_plain_integers_from_one_to_hundred() {
+        assert_eq!(parse_limit(None), Ok(100));
+        assert_eq!(parse_limit(Some("50")), Ok(50));
+        for bad in ["0", "101", "05", "+5", "x", ""] {
+            assert!(parse_limit(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn windows_walk_from_newest_to_oldest_without_overlap() {
+        let all = messages(5);
+        let cases = [
+            (2, 0, vec!["m3", "m4"], Some("tail:2")),
+            (2, 2, vec!["m1", "m2"], Some("tail:4")),
+            (2, 4, vec!["m0"], None),
+            (10, 0, vec!["m0", "m1", "m2", "m3", "m4"], None),
+            (2, 9, vec![], None),
+        ];
+        for (limit, offset, ids, next) in cases {
+            let (window, cursor) = tail_window(&all, limit, offset);
+            let got: Vec<_> = window.iter().map(|m| m["id"].as_str().unwrap()).collect();
+            assert_eq!(got, ids, "limit {limit} offset {offset}");
+            assert_eq!(cursor.as_deref(), next, "limit {limit} offset {offset}");
+        }
+    }
+
+    #[test]
+    fn events_carry_the_message_as_display_message() {
+        let event = event_for(
+            &json!({"id":"a","role":"assistant","text":"hi","turnId":"t1"}),
+            0,
+        );
+        assert_eq!(event["eventId"], "a");
+        assert_eq!(
+            event["author"],
+            json!({"kind":"assistant","sourceRole":"assistant"})
+        );
+        assert_eq!(event["displayMessage"]["parts"], json!([]));
+        assert_eq!(event["turnId"], "t1");
+        let anonymous = event_for(&json!({"role":"narrator"}), 7);
+        assert_eq!(anonymous["eventId"], "message-7");
+        assert_eq!(anonymous["author"]["kind"], "unknown");
+        assert!(anonymous.get("turnId").is_none());
+    }
+
+    #[test]
+    fn body_matches_the_scope_the_ui_verifies() {
+        let session =
+            json!({"id":"ses_1","harness":"opencode","hostId":"h1","status":"idle","title":"x"});
+        let body = transcript_body(&session, &messages(3), true, 2, 0, true);
+        assert_eq!(body["session"]["id"], "ses_1");
+        assert_eq!(body["session"]["harness"], "opencode");
+        let page = &body["transcript"];
+        assert_eq!(
+            page["scope"],
+            json!({"hostId":"h1","harness":"opencode","nativeSessionId":"ses_1"})
+        );
+        assert_eq!(page["order"], "latest");
+        assert_eq!(page["nextCursor"], "tail:2");
+        assert_eq!(page["complete"], false);
+        assert_eq!(page["events"][0]["eventId"], "m1");
+        let last = transcript_body(&session, &messages(3), true, 2, 2, false);
+        assert_eq!(last["transcript"]["complete"], true);
+        assert!(last["transcript"].get("order").is_none());
+        assert_eq!(last["transcript"]["events"][0]["eventId"], "m0");
+        let partial = transcript_body(&session, &messages(1), false, 2, 0, true);
+        assert_eq!(partial["transcript"]["complete"], false);
+    }
+}
