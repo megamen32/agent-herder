@@ -112,7 +112,8 @@ mod tests {
                 map_mcp_error(ParentSinkError {
                     code,
                     message: message.into(),
-                    retry_at: None
+                    retry_at: None,
+                    retry_after_ms: None,
                 }),
                 expected
             );

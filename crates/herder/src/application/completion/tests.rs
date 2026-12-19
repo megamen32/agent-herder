@@ -41,6 +41,7 @@ fn release_decision_table() {
         let error = ParentSinkError {
             code,
             retry_at,
+            retry_after_ms: None,
             message: "detail".into(),
         };
         assert_eq!(release_decision(cloud, &error), expected);
@@ -208,6 +209,7 @@ fn cloud_dispatch_is_not_replayed_after_a_restart_without_an_ack() {
     let rate_limit = ParentSinkError {
         code: "cloud_send_failed",
         retry_at: Some(1_410_000),
+        retry_after_ms: None,
         message: "rate limited".into(),
     };
     assert!(
@@ -243,6 +245,7 @@ fn a_long_retry_keeps_the_row_writable() {
     let offline = ParentSinkError {
         code: "cloud_sender_unreachable",
         retry_at: None,
+        retry_after_ms: None,
         message: "browser_chat_tool_error before send ".repeat(8),
     };
     for _ in 0..600 {

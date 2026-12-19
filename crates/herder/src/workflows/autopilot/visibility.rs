@@ -20,6 +20,14 @@ pub fn found_warning(
     detail: Option<&str>,
 ) -> Option<String> {
     match (chat, result) {
+        (None, Err(PassiveError::RateLimited(Some(retry_after_ms)))) => Some(format!(
+            "autopilot account {profile}: chat listing not read, retry after {} s (cooldown); no chat was read",
+            failure_text::retry_seconds(*retry_after_ms)
+        )),
+        (Some(chat), Err(PassiveError::RateLimited(Some(retry_after_ms)))) => Some(format!(
+            "chat {chat}: not read, retry after {} s (cooldown); not marked failed",
+            failure_text::retry_seconds(*retry_after_ms)
+        )),
         (None, Err(error)) => Some(format!(
             "autopilot account {profile}: chat listing failed ({}); no chat was read",
             failure_text::describe(error, detail)
@@ -158,6 +166,10 @@ mod tests {
                 Some("autopilot account maha: chat listing failed (Transport: browser_chat_unreachable: token=<redacted>); no chat was read"),
                 Some("browser_chat_unreachable: token=abc"),
             ),
+            // An owner cooldown is named with its retry, never as a failed read.
+            (None, Err(PassiveError::RateLimited(Some(240_000))), Some("autopilot account maha: chat listing not read, retry after 240 s (cooldown); no chat was read"), None),
+            (Some("a"), Err(PassiveError::RateLimited(Some(240_000))), Some("chat a: not read, retry after 240 s (cooldown); not marked failed"), None),
+            (Some("a"), Err(PassiveError::RateLimited(None)), Some("chat a: read failed (RateLimited); not settled, retried on the next sweep"), None),
         ];
         for (chat, result, expected, detail) in cases {
             let got = found_warning("maha", chat, &result, detail);
@@ -170,7 +182,7 @@ mod tests {
         let cases: Vec<(Result<Option<ConversationSnapshot>, PassiveError>, Option<&str>, Option<&str>)> = vec![
             (Err(PassiveError::Transport), None, Some("chat a: read failed (Transport); not settled, retried on the next sweep")),
             (
-                Err(PassiveError::RateLimited),
+                Err(PassiveError::RateLimited(None)),
                 Some("browser_chat_unreachable: token=abc"),
                 Some("chat a: read failed (RateLimited: browser_chat_unreachable: token=<redacted>); not settled, retried on the next sweep"),
             ),

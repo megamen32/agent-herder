@@ -1,7 +1,7 @@
 //! Cron discovery tick. Gate and pacing decisions are pure (`pace`); the edge only calls the
 //! read-only discovery path, which observes already-open chatgpt.com/c/{id} tabs.
 //! It never creates a tab, navigates, or sends its own requests. Each account has its own pace:
-//! a pause after read pressure (Transport or RateLimited) and the last read time of each chat.
+//! a pause after read pressure (Transport) or a cooldown that names its retry, and the last read time of each chat.
 use super::{
     backoff::Backoff,
     cron_state::PaceStore,
@@ -35,8 +35,8 @@ pub fn gate(enabled: bool, pace: &Pace, now_ms: u64) -> Gate {
     }
 }
 
-/// Pure: what one per-chat result says about the account. Transport and RateLimited are rate
-/// pressure; a duplicate tab is not a failure of the read.
+/// Pure: what one per-chat result says about the account. Transport is rate pressure; a cooldown
+/// with its retry waits that long; a duplicate tab is not a failure of the read.
 pub fn reading(result: &Result<Option<ConversationSnapshot>, PassiveError>) -> Reading {
     match result {
         Ok(Some(_)) => Reading::Read,
@@ -48,7 +48,8 @@ pub fn reading(result: &Result<Option<ConversationSnapshot>, PassiveError>) -> R
 /// Pure: the reading of a failed read or listing.
 pub fn error_reading(error: &PassiveError) -> Reading {
     match error {
-        PassiveError::RateLimited | PassiveError::Transport => Reading::Pressure,
+        PassiveError::RateLimited(Some(retry_after_ms)) => Reading::Cooldown { retry_after_ms: *retry_after_ms },
+        PassiveError::RateLimited(None) | PassiveError::Transport => Reading::Pressure,
         PassiveError::Duplicate => Reading::Neutral,
         PassiveError::AccountChanged => Reading::Failed,
     }
@@ -86,13 +87,13 @@ pub enum Outcome {
 }
 
 /// Pure: the failure a sweep leaves in the account pace: the first read or listing of the sweep that
-/// was rate pressure, with its reason, the sweep time and how many chats failed. None when no read
-/// failed by pressure.
+/// was rate pressure or a cooldown, with its reason, the sweep time and how many chats failed. None
+/// when no read was held back.
 pub fn failure_note(found: &[Found], now_ms: u64) -> Option<FailureNote> {
     let pressed: Vec<(&Found, &PassiveError)> = found
         .iter()
         .filter_map(|item| match &item.result {
-            Err(error) if error_reading(error) == Reading::Pressure => Some((item, error)),
+            Err(error) if matches!(error_reading(error), Reading::Pressure | Reading::Cooldown { .. }) => Some((item, error)),
             _ => None,
         })
         .collect();
@@ -110,7 +111,7 @@ pub fn failure_note(found: &[Found], now_ms: u64) -> Option<FailureNote> {
 fn next_pace(
     pace: Pace, now_ms: u64, readings: &[Reading], read: &[String], listed: &[String], failure: Option<FailureNote>,
 ) -> Pace {
-    let backoff = pace::after_sweep(&pace, now_ms, readings, None);
+    let backoff = pace::after_sweep(&pace, now_ms, readings);
     let stamped = pace::record_reads(pace, now_ms, read, listed);
     Pace { backoff, last_read_ms: stamped.last_read_ms, last_failure: failure.or(stamped.last_failure) }
 }
@@ -173,6 +174,7 @@ pub async fn tick<B: PaceStore>(
 mod tests {
     use super::*;
     use crate::workflows::autopilot::backoff::Backoff;
+    use crate::workflows::autopilot::pace::cooldown_jitter;
     use serde_json::{Value, json};
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
@@ -285,10 +287,14 @@ mod tests {
             (
                 vec![
                     found_item(Some("a"), Ok(Some(snapshot())), None),
-                    found_item(Some("b"), Err(PassiveError::RateLimited), None),
+                    found_item(Some("b"), Err(PassiveError::RateLimited(None)), None),
                     found_item(Some("c"), Err(PassiveError::Transport), None),
                 ],
                 note("RateLimited", 2),
+            ),
+            (
+                vec![found_item(None, Err(PassiveError::RateLimited(Some(240_000))), Some("browser_chat_tool_error: owner_read_cooling_down"))],
+                note("cooldown, retry after 240 s: browser_chat_tool_error: owner_read_cooling_down", 0),
             ),
             (vec![found_item(None, Err(PassiveError::Transport), Some("browser_chat_unreachable"))], note("Transport: browser_chat_unreachable", 0)),
         ];
@@ -409,10 +415,11 @@ mod tests {
     #[test]
     fn autopilot_cron_reading_table() {
         let snapshot = ConversationSnapshot { messages: Vec::new(), omitted: None, contiguous_tail_start: None };
-        let cases: [(Result<Option<ConversationSnapshot>, PassiveError>, Reading); 7] = [
+        let cases: [(Result<Option<ConversationSnapshot>, PassiveError>, Reading); 8] = [
             (Ok(Some(snapshot)), Reading::Read),
             (Ok(None), Reading::Absent),
-            (Err(PassiveError::RateLimited), Reading::Pressure),
+            (Err(PassiveError::RateLimited(None)), Reading::Pressure),
+            (Err(PassiveError::RateLimited(Some(240_000))), Reading::Cooldown { retry_after_ms: 240_000 }),
             (Err(PassiveError::Transport), Reading::Pressure),
             (Err(PassiveError::Duplicate), Reading::Neutral),
             (Err(PassiveError::AccountChanged), Reading::Failed),
@@ -421,5 +428,71 @@ mod tests {
         for (result, expected) in cases {
             assert_eq!(reading(&result), expected, "{result:?}");
         }
+    }
+
+    /// Fake bezbrowser whose owner refuses every call with its cooldown: `owner_read_cooling_down`
+    /// and the `retry_after_ms` the owner names, as the bridge returns them.
+    struct Cooling {
+        retry_after_ms: u64,
+    }
+
+    impl BrowserMcp for Cooling {
+        fn call(&self, _: &str, _: Value) -> Result<Value, crate::application::completion::ParentSinkError> {
+            Err(crate::application::completion::ParentSinkError {
+                code: "browser_chat_tool_error",
+                retry_at: None,
+                retry_after_ms: Some(self.retry_after_ms),
+                message: "owner_read_cooling_down".into(),
+            })
+        }
+    }
+
+    fn cooling_sweep_at(store: &Store, cooler: &Arc<Cooling>, now_ms: u64) -> Outcome {
+        block(tick(true, store, now_ms, cooler.clone(), identity(), "maha", "acct")).unwrap()
+    }
+
+    #[test]
+    fn autopilot_cron_owner_cooldown_pauses_for_its_retry_and_counts_no_failure() {
+        let store = Store::default();
+        let cooler = Arc::new(Cooling { retry_after_ms: 240_000 });
+        let Outcome::Swept(sweep) = cooling_sweep_at(&store, &cooler, 0) else { panic!("the cooldown sweep runs") };
+        let jitter = cooldown_jitter(0, 240_000);
+        assert_eq!(sweep.backoff, Backoff { failures: 0, until_ms: 240_000 + jitter });
+        assert_eq!(store.paces.borrow()["maha"].backoff, Backoff { failures: 0, until_ms: 240_000 + jitter });
+        let warnings = paused_sweep_warnings("maha", &sweep);
+        assert_eq!(
+            warnings[0],
+            "autopilot account maha: chat listing not read, retry after 240 s (cooldown); no chat was read",
+            "the cooldown is named, not a read failure"
+        );
+        let stored = store.paces.borrow()["maha"].last_failure.clone().expect("the cooldown is the stored reason");
+        assert!(stored.reason.starts_with("cooldown, retry after 240 s"), "{stored:?}");
+    }
+
+    #[test]
+    fn autopilot_cron_owner_cooldown_repeated_after_each_pause_never_grows_the_counter() {
+        let store = Store::default();
+        let cooler = Arc::new(Cooling { retry_after_ms: 240_000 });
+        let mut now = 0;
+        for _ in 0..4 {
+            let Outcome::Swept(sweep) = cooling_sweep_at(&store, &cooler, now) else { panic!("the sweep at {now} runs") };
+            assert_eq!(sweep.backoff.failures, 0, "a cooldown is not a failure");
+            let pause = sweep.backoff.until_ms - now;
+            assert!((240_000..=240_000 + cooldown_jitter(now, 240_000)).contains(&pause), "pause {pause} at {now}");
+            now = sweep.backoff.until_ms;
+        }
+    }
+
+    #[test]
+    fn autopilot_cron_owner_cooldown_without_retry_keeps_the_exponential_rule() {
+        struct Unknown;
+        impl BrowserMcp for Unknown {
+            fn call(&self, _: &str, _: Value) -> Result<Value, crate::application::completion::ParentSinkError> {
+                Err(crate::application::completion::ParentSinkError::unknown("browser_chat_tool_error"))
+            }
+        }
+        let store = Store::default();
+        let Outcome::Swept(first) = block(tick(true, &store, 0, Arc::new(Unknown), identity(), "maha", "acct")).unwrap() else { panic!("runs") };
+        assert_eq!(first.backoff, Backoff { failures: 1, until_ms: 60_000 });
     }
 }

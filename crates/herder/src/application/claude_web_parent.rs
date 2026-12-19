@@ -352,6 +352,7 @@ impl ClaudeCliCloudSessionSender {
                     return Err(ParentSinkError {
                         code: "cloud_send_failed",
                         retry_at: parse_usage_reset(&message),
+                        retry_after_ms: None,
                         message,
                     });
                 }

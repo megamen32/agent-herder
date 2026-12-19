@@ -8,15 +8,26 @@ const MAX_DETAIL: usize = 160;
 /// Without a detail, or when the sanitized detail is empty, only the kind is shown.
 pub fn describe(error: &PassiveError, detail: Option<&str>) -> String {
     let kind = match error {
-        PassiveError::Transport => "Transport",
-        PassiveError::Duplicate => "Duplicate",
-        PassiveError::AccountChanged => "AccountChanged",
-        PassiveError::RateLimited => "RateLimited",
+        PassiveError::Transport => "Transport".to_owned(),
+        PassiveError::Duplicate => "Duplicate".to_owned(),
+        PassiveError::AccountChanged => "AccountChanged".to_owned(),
+        PassiveError::RateLimited(None) => "RateLimited".to_owned(),
+        PassiveError::RateLimited(Some(retry_after_ms)) => cooldown_text(*retry_after_ms),
     };
     match detail.map(sanitize).filter(|text| !text.is_empty()) {
         Some(text) => format!("{kind}: {text}"),
-        None => kind.to_owned(),
+        None => kind,
     }
+}
+
+/// Pure: the reason of a read the owner refused for its cooldown.
+pub fn cooldown_text(retry_after_ms: u64) -> String {
+    format!("cooldown, retry after {} s", retry_seconds(retry_after_ms))
+}
+
+/// Pure: a retry in whole seconds, rounded up.
+pub fn retry_seconds(retry_after_ms: u64) -> u64 {
+    retry_after_ms.div_ceil(1000)
 }
 
 /// Pure: the reason of a failed read as one short line for the stored pace: `describe`, capped to
@@ -166,8 +177,12 @@ mod tests {
             (PassiveError::Duplicate, Some("two tabs"), "Duplicate: two tabs"),
             (PassiveError::AccountChanged, None, "AccountChanged"),
             (PassiveError::AccountChanged, Some("account pin differs"), "AccountChanged: account pin differs"),
-            (PassiveError::RateLimited, None, "RateLimited"),
-            (PassiveError::RateLimited, Some("browser_chat_tool_error"), "RateLimited: browser_chat_tool_error"),
+            (PassiveError::RateLimited(None), None, "RateLimited"),
+            (PassiveError::RateLimited(None), Some("browser_chat_tool_error"), "RateLimited: browser_chat_tool_error"),
+            (PassiveError::RateLimited(Some(240_000)), None, "cooldown, retry after 240 s"),
+            (PassiveError::RateLimited(Some(240_001)), None, "cooldown, retry after 241 s"),
+            (PassiveError::RateLimited(Some(0)), None, "cooldown, retry after 0 s"),
+            (PassiveError::RateLimited(Some(240_000)), Some("owner_read_cooling_down"), "cooldown, retry after 240 s: owner_read_cooling_down"),
         ];
         for (error, detail, expected) in cases {
             assert_eq!(describe(&error, detail), expected, "error={error:?} detail={detail:?}");
@@ -236,7 +251,7 @@ mod tests {
     #[test]
     fn autopilot_failure_text_reason_is_the_described_failure_capped_to_one_short_line() {
         assert_eq!(reason(&PassiveError::Transport, Some("read timed out after 60 s")), "Transport: read timed out after 60 s");
-        assert_eq!(reason(&PassiveError::RateLimited, None), "RateLimited");
+        assert_eq!(reason(&PassiveError::RateLimited(None), None), "RateLimited");
         let long = reason(&PassiveError::Transport, Some(&"b".repeat(400)));
         assert_eq!(long.chars().count(), MAX_DETAIL + 1);
         assert!(long.starts_with("Transport: bbb") && long.ends_with('…'), "{long}");

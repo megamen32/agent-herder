@@ -49,6 +49,7 @@ pub fn before_send(error: ParentSinkError) -> ParentSinkError {
     ParentSinkError {
         code: "cloud_sender_unreachable",
         retry_at: None,
+        retry_after_ms: None,
         message: format!("{} before send", error.code),
     }
 }

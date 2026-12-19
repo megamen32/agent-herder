@@ -223,7 +223,7 @@ mod tests {
             let mut calls = self.calls.lock().unwrap();
             calls.push((tool.into(), args.clone()));
             if tool == "browser_cdp" && self.lost.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                return Err(ParentSinkError { code: "browser_chat_tool_error", message: "TAB_NOT_FOUND".into(), retry_at: None });
+                return Err(ParentSinkError { code: "browser_chat_tool_error", message: "TAB_NOT_FOUND".into(), retry_at: None, retry_after_ms: None });
             }
             let claimed = calls.iter().any(|(t, _)| t == "browser_tab_claim");
             if claimed && self.fail_after_claim == Some("list") && tool == "browser_tabs" && args["action"] == "list" { return Err(ParentSinkError::unknown("fixture")); }
