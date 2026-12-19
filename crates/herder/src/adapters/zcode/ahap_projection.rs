@@ -4,6 +4,7 @@ use super::cold_continuation::{self, Continuation, Probe, Step};
 use super::cold_read::{self, ColdQueue};
 use super::connection::{ZcodeConnection, ZcodeInstance, workspace::observe_instance};
 use super::message_view::{message_views, resolve_message_limit, session_entry};
+use super::native_api;
 use super::native_transcript::{self, Failure};
 use super::native_transcript_db;
 use super::official_overlay;
@@ -306,7 +307,7 @@ impl Observer {
                 )
                 .await;
             }
-            "getRawTranscript" => return self.raw_transcript(call),
+            "getRawTranscript" => return self.raw_transcript(call, lifecycle).await,
             "getQueuedContinuationState" => return self.cold_state(call, lifecycle).await,
             "getSessionMessages" => return self.session_messages(call, lifecycle).await,
             _ => {}
@@ -379,10 +380,24 @@ impl Observer {
         self.sessions(&tasks, native.as_ref(), call, now, lifecycle)
     }
 
-    /// Exact native transcript from the persisted store. Session-scoped failures
-    /// keep the closed TS diagnostic codes; nothing is activated or repaired.
-    fn raw_transcript(&self, call: &Call) -> Reply {
+    /// Exact native transcript: the unbounded native snapshot first, then the
+    /// persisted store. Session-scoped failures keep the closed TS diagnostic
+    /// codes; nothing is activated or repaired.
+    async fn raw_transcript(
+        &self,
+        call: &Call,
+        lifecycle: &impl Fn(&str) -> Option<(AgentStatus, i64)>,
+    ) -> Reply {
         let id = call.params.id.as_deref().ok_or(BAD)?;
+        let row = self
+            .session_rows(call, lifecycle)
+            .ok()
+            .and_then(|rows| rows.into_iter().next());
+        if let Some(row) = row {
+            if let Some(bytes) = native_api::raw_snapshot(self.instance.clone(), &row).await {
+                return raw_transcript::export(&bytes, "native-api", native_api::SNAPSHOT_LOCATION);
+            }
+        }
         let failure = |code| raw_transcript::failure_fault(code);
         let db = Connection::open_with_flags(&self.native, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|_| {
@@ -395,7 +410,7 @@ impl Observer {
             })?;
         let bytes =
             native_transcript_db::read(&db, id, native_transcript::MAX_BYTES).map_err(failure)?;
-        raw_transcript::export(&bytes, &self.native.to_string_lossy())
+        raw_transcript::export(&bytes, "native-file", &self.native.to_string_lossy())
     }
 
     /// Cold Queue read. One persisted proof, one existing-only probe, and a fresh
@@ -455,7 +470,9 @@ impl Observer {
         let reader = ZcodeSessionReader::new(self.instance.clone(), PathBuf::from(&row.cwd))
             .map_err(|_| BAD)?;
         let entry = session_entry(self.instance.reference.clone(), &row.id, &row.cwd);
-        let messages = reader.read_messages(&entry, limit).await.map_err(|_| BAD)?;
+        let messages = native_api::session_messages(&reader, &entry, limit)
+            .await
+            .map_err(|_| BAD)?;
         Ok(message_views(&messages, &row.id))
     }
 

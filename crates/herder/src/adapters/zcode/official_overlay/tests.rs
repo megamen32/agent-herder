@@ -176,3 +176,18 @@ fn limit_applies_after_scope_and_sort_and_zero_means_unlimited() {
 }
 
 const EXPIRY: i64 = crate::adapters::zcode::official_running::EXPIRY_MS;
+
+#[test]
+fn running_overlay_keeps_a_positive_permission_signal() {
+    let pending: AgentSession = serde_json::from_value(json!({
+        "id": "s1", "harness": "zcode", "status": "needs_input", "title": "T",
+        "cwd": "/repo", "hostId": "node-a", "lastActivity": "2026-01-01T00:00:00Z",
+        "needsPermission": true
+    }))
+    .unwrap();
+    let snapshot = running(vec![entry("s1", "/repo", None, Parent::Unknown)], EXPIRY);
+    let rows = merge(vec![pending], Some(&snapshot), HOST, OBSERVED);
+    let value = serde_json::to_value(&rows[0]).unwrap();
+    assert_eq!(value["status"], "running");
+    assert_eq!(value["needsPermission"], true);
+}

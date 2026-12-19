@@ -84,7 +84,6 @@ fn observed(
     row.cwd = cwd;
     row.host_id = host_id.into();
     row.status = AgentStatus::Running;
-    row.needs_permission = false;
     row.last_activity = observed_at;
     row.meta = Some(meta);
     Some(row)
