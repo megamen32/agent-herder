@@ -11,6 +11,8 @@ use std::{env, io, path::PathBuf, time::Duration};
 mod job;
 mod methods;
 mod observe;
+mod raw_transcript;
+mod readiness;
 mod rows;
 mod watchdog;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -207,6 +209,21 @@ impl Gateway {
                     host,
                 )));
             }
+            "isReady" => return Ok(json!(readiness::ready(true, false))),
+            "getRawTranscript" => {
+                let Some(data) = self
+                    .observed("messages_read", json!({"session_key": id, "limit": 200}))
+                    .await
+                else {
+                    return Ok(Value::Null);
+                };
+                let views: Vec<Value> = items(&data, "messages")
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| rows::observed_message(id, i, row))
+                    .collect();
+                return Ok(raw_transcript::export(id, &views).unwrap_or(Value::Null));
+            }
             "getSessionMessages" | "getTranscript" => {
                 let limit = p.limit.unwrap_or(200);
                 let Some(data) = self
@@ -300,6 +317,8 @@ pub fn serve() -> io::Result<()> {
         "findNamedSessions",
         "getSessionMessages",
         "getTranscript",
+        "getRawTranscript",
+        "isReady",
         "getExecutionProfile",
         "listModels",
         "respondPermission",
