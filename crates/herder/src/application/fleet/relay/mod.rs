@@ -22,6 +22,8 @@ use std::{
 use tokio::sync::Mutex;
 
 #[cfg(test)]
+mod inline_failure_tests;
+#[cfg(test)]
 mod managed_tests;
 #[cfg(test)]
 mod tests;
