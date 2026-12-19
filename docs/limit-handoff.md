@@ -40,17 +40,35 @@ The create key carries the reset into durable callback enrollment. While queued,
 the workflow checks the same create with the same key every thirty seconds.
 If still pending fifteen minutes after reset (or the first pending response
 when reset is unknown), it requests human review without assuming a child exists.
+If the relay is unavailable at that point, the escalation is first written to
+workflow state under `escalation:<create request_key>` as `{status: "pending", request}`,
+where `request` holds the exact `session_ref`, `request_key` (`<create key>:undelivered`)
+and question. It is retried every thirty seconds with that same keyed request,
+for up to 120 attempts. Recovery does not create a new request: the owner returns
+the stored request for an identical key and question, so a lost response is
+reconciled by key. Once the human request ID is received, the state becomes
+`{status: "done", request_id}`. A later run for the same event resumes a pending
+escalation or stops at a done one; it never creates a second create or request.
+If the owner holds STOP, the workflow records a warning and makes no fallback request.
 Only a confirmed child starts callback monitoring. Before reset neither ordinary terminal turns nor watchdog
 readiness can publish that enrollment. After reset the normal owner scan,
 STOP checks, delivery lease and receipt reconciliation handle the callback.
 The workflow observes the child's callback receipts; it never sends a second
 copy. At reset plus fifteen minutes without an acknowledgement for that child
-and parent it attempts a keyed human request on the child. A confirmed create
+and parent it attempts a keyed human request on the child; if the relay is down, that escalation is persisted
+and retried as described above. A confirmed create
 alone does not prove callback enrollment. Check the outbox before any intervention.
 With STOP held, `human_request_create` returns `human_stop_held`: no request is
 created and the workflow makes no fallback request. If escalation is blocked,
 contact the operator through the existing authorised support channel with the
 run reference, leaving STOP in place.
+
+The retry, deadline and escalation rules are pure data-in, decision-out functions
+in `crates/herder/src/application/claude_web_parent/limit_handoff/decide.rs`,
+with table-driven tests. The workflow guest cannot call native code, so the recipe
+carries the same rules in its helpers. `e2e_tests.rs` drives the recipe from the event
+through a fake relay: create, reset, callback ack, and the relay-down paths with recovery
+by key. Keep the two in step when changing a rule.
 
 For an unknown external effect inspect the original run and task receipt.
 After independently verifying success, pass `reconciliation` in `workflow_resume`

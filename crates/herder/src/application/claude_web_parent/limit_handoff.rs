@@ -2,6 +2,10 @@
 use crate::mcp::catalog::DeliveryPeer;
 use serde_json::{Value, json};
 
+mod decide;
+#[cfg(test)]
+mod e2e_tests;
+
 pub(crate) fn ingress(
     name: &str,
     args: Value,
@@ -164,73 +168,6 @@ mod tests {
     }
 
     #[test]
-    fn limit_handoff_create_relay_failure_keeps_key_and_deadline() {
-        use crate::workflows::{Journal, JournalValue, StepResult, run_step};
-        let recipe: Value =
-            serde_json::from_str(include_str!("../../../workflows/limit-handoff.json")).unwrap();
-        let source =
-            crate::workflows::compile_workflow(recipe["source"].as_str().unwrap()).unwrap();
-        let args = json!({"create":{"prompt":"exact","request_key":"original"},"reset_at_ms":0,"parent_ref":"parent"});
-        for pending_first in [false, true] {
-            let mut journal = Journal::new();
-            let mut creates = 0;
-            for _ in 0..14 {
-                let step = run_step(&source, &journal, &args);
-                let StepResult::Suspended(calls) = step else {
-                    assert_eq!(step, StepResult::Completed(json!("escalated")));
-                    break;
-                };
-                let call = &calls[0];
-                let value = match call.kind.as_str() {
-                    "state.get" => json!({"target":"owner","instance_ref":"instance"}),
-                    "now" => json!(if creates == 1 { 100 } else { 900100 }),
-                    "sleep" | "log" => Value::Null,
-                    "mcp" if call.args["tool"] == "session_create" => {
-                        assert_eq!(
-                            call.args["args"],
-                            json!({"prompt":"exact","request_key":"original","instance_ref":"instance"})
-                        );
-                        creates += 1;
-                        assert!(creates <= 2);
-                        if !pending_first || creates == 2 {
-                            journal.insert(
-                                call.key.clone(),
-                                JournalValue::Err {
-                                    ok: false,
-                                    error: "gptadmin_unavailable".into(),
-                                    rev: 0,
-                                    issued_rev: 0,
-                                },
-                            );
-                            continue;
-                        }
-                        json!({"effect":"pending"})
-                    }
-                    "mcp" if call.args["tool"] == "human_request_create" => {
-                        assert_eq!(creates, 2);
-                        assert_eq!(call.args["args"]["session_ref"], "parent");
-                        json!({"request":{"request_id":"human"}})
-                    }
-                    _ => panic!("unexpected effect {call:?}"),
-                };
-                journal.insert(
-                    call.key.clone(),
-                    JournalValue::Ok {
-                        ok: true,
-                        value,
-                        rev: 0,
-                        issued_rev: 0,
-                    },
-                );
-            }
-            assert_eq!(
-                run_step(&source, &journal, &args),
-                StepResult::Completed(json!("escalated"))
-            );
-        }
-    }
-
-    #[test]
     fn limit_handoff_unknown_reset_warns_and_times_from_admission() {
         use crate::workflows::{Journal, JournalValue, StepResult, run_step};
         let recipe: Value =
@@ -308,6 +245,7 @@ mod tests {
                         assert_eq!(call.args["value"], 2);
                         json!(null)
                     }
+                    "state.set" => json!(null),
                     "mcp" => {
                         let tool = call.args["tool"].as_str().unwrap();
                         effects.push(tool.to_owned());
