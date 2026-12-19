@@ -22,6 +22,17 @@ pub(super) fn retry_hint(v: Option<&Value>) -> Option<u64> {
         .find_map(Value::as_u64)
 }
 
+/// Edge of the unreadable-sample path: the next look, with the one diagnostic line when the
+/// provider asked for a pause. A rate limit skips the tick; it is never an error.
+pub(super) fn skip_until(s: &State, session: &str, reason: Reason, observation: Option<&Value>, enabled: bool, now: u64, interval: u64) -> u64 {
+    let hint = retry_hint(observation);
+    let due = retry(s, reason, hint, enabled, now, interval);
+    if let Some(ms) = hint {
+        eprintln!("{}", rate_limit_note(session, ms, due.saturating_sub(now)));
+    }
+    due
+}
+
 /// One line per skipped tick while the provider asks for a pause; never an error.
 pub(super) fn rate_limit_note(session: &str, asked_ms: u64, wait_secs: u64) -> String {
     let suffix = session

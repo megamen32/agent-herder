@@ -509,11 +509,7 @@ impl WaitAutomationApplication {
                     fail_open::Step::Saved => return Ok(()),
                     fail_open::Step::Retry => {}
                 }
-                let hint = sample::retry_hint(observation.as_ref());
-                s.due = sample::retry(&s, reason, hint, enabled, now, interval);
-                if let Some(ms) = hint {
-                    eprintln!("{}", sample::rate_limit_note(&session.0, ms, s.due.saturating_sub(now)));
-                }
+                s.due = sample::skip_until(&s, &session.0, reason, observation.as_ref(), enabled, now, interval);
                 s.interrupted_sample = true;
                 return save(&writer, &s);
             };
