@@ -316,7 +316,7 @@ impl ChatGptReader {
         if result["status"] == 429
             && let Some(file) = gate
         {
-            super::throttle::block(file, result["retryAfter"].as_str())
+            super::throttle::block(file, result["retryAfter"].as_str(), "account")
                 .map_err(|_| ChatGptReadError::InvalidResponse)?;
             return Err(ChatGptReadError::ProviderStatus(429));
         }
