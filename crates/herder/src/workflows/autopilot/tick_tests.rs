@@ -514,3 +514,43 @@ fn autopilot_chat_first_seen_after_baseline_starts_on_its_own_command() {
     let (stopped, _) = tick(ChatRecord::new("p", "c"), view_of(&off, &reservation, Some(String::new())), 0);
     assert!(stopped.queue.is_empty() && stopped.active.is_none(), "off later in history wins: {stopped:?}");
 }
+
+#[test]
+fn autopilot_new_chat_command_starts_when_omitted_is_unknown_or_truncated_but_visible() {
+    let reservation = roles();
+    let command = |omitted| ConversationSnapshot {
+        messages: vec![msg("a", "/autopilot task")],
+        omitted,
+        contiguous_tail_start: None,
+    };
+    for omitted in [None, Some(true)] {
+        let snapshot = command(omitted);
+        let (c, e) = tick(ChatRecord::new("p", "c"), view_of(&snapshot, &reservation, Some(String::new())), 0);
+        assert!(!e.iter().any(|effect| matches!(effect, Effect::StopRun { reason, .. } if reason == "turn failed")), "omitted={omitted:?}: {e:?}");
+        assert_eq!(c.cursor.as_deref(), Some("a"), "omitted={omitted:?}: {c:?}");
+        let queued = c.queue.iter().any(|start| start.command_id == "a")
+            || c.active.as_ref().is_some_and(|active| active.start.command_id == "a");
+        assert!(queued, "omitted={omitted:?}: {c:?}");
+    }
+    let whole = ConversationSnapshot { messages: history(), omitted: None, contiguous_tail_start: None };
+    let (c, _) = tick(ChatRecord::new("p", "c"), view_of(&whole, &reservation, Some(String::new())), 0);
+    assert_eq!(c.cursor.as_deref(), Some("reply"), "{c:?}");
+}
+
+#[test]
+fn autopilot_new_chat_with_truncated_history_keeps_its_entry_until_visible() {
+    let reservation = roles();
+    let plain = ConversationSnapshot {
+        messages: vec![msg("old", "plain text")],
+        omitted: Some(true),
+        contiguous_tail_start: Some("old".into()),
+    };
+    let mut c = ChatRecord::new("p", "c");
+    for now in 0..2 {
+        let (next, effects) = tick(c, view_of(&plain, &reservation, Some(String::new())), now);
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(next.cursor.as_deref(), Some(""), "entry kept on failure: {next:?}");
+        assert!(next.queue.is_empty() && next.active.is_none());
+        c = next;
+    }
+}

@@ -164,11 +164,12 @@ pub fn apply_complete_messages(
 pub fn apply_complete_snapshot(
     record: &ChatRecord,
     snapshot: &crate::adapters::chatgpt::passive::ConversationSnapshot,
+    fresh: bool,
     own_ids: &HashSet<String>,
 ) -> Result<ChatRecord, DetectionError> {
-    let complete = crate::adapters::chatgpt::passive::snapshot_complete(snapshot.omitted, snapshot.contiguous_tail_start.as_deref(), record.cursor.as_deref(), &snapshot.messages);
+    let complete = baseline::complete_read(snapshot, record.cursor.as_deref(), fresh, own_ids);
     let mut next = apply_complete_messages(record, &snapshot.messages, own_ids, complete)?;
-    if snapshot.omitted != Some(false) && record.cursor.is_some() {
+    if snapshot.omitted == Some(true) && record.cursor.as_deref().is_some_and(|cursor| !cursor.is_empty()) {
         for start in next.queue.iter_mut().filter(|start| !record.queue.iter().any(|old| old.manual_key == start.manual_key)) {
             start.blocked_reason = Some("Предыдущая история переписки усечена".into());
         }
