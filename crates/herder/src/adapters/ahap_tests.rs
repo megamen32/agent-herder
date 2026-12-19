@@ -428,3 +428,46 @@ for line in sys.stdin:
         Err(AhapError::Unavailable)
     ));
 }
+
+/// A runner that says `concurrentReads` answers a read while a send is still in flight; the client
+/// lets that read overtake the call instead of making it wait in the queue.
+const CONCURRENT: &str = r##"#!/usr/bin/python3
+import json,os,sys,threading,time
+lock=threading.Lock()
+def reply(i,v):
+  with lock: print(json.dumps({'jsonrpc':'2.0','id':i,'result':v}),flush=True)
+for line in sys.stdin:
+ r=json.loads(line); m=r['method']; i=r['id']
+ if m=='initialize':
+  reply(i,{'harness':'opencode','name':'fixture','capabilities':{'concurrentReads':CONC,'methods':['init','sendMessage','listSessions','getSessionMessages']}})
+ elif m=='init':reply(i,None)
+ elif m=='sendMessage':threading.Timer(1.5,reply,[i,{'admission':'accepted','nativeInputMessageId':'msg'}]).start()
+ else:reply(i,['read',i])
+"##;
+
+#[test]
+fn a_read_overtakes_a_long_call_only_for_a_runner_that_can_answer_it() {
+    for (advertised, overtakes) in [("True", true), ("False", false)] {
+        let script = CONCURRENT.replace("CONC", advertised);
+        let (_fixture, client) = fixture(&script, Duration::from_secs(5));
+        let client = std::sync::Arc::new(client);
+        let send = {
+            let client = client.clone();
+            thread::spawn(move || client.call("sendMessage", json!({"options":{"message":"hi","inputId":"k"}})))
+        };
+        thread::sleep(Duration::from_millis(300));
+        let started = Instant::now();
+        let read = client.call("listSessions", json!({}));
+        let waited = started.elapsed();
+        assert!(read.is_ok(), "{advertised}: {read:?}");
+        assert_eq!(waited < Duration::from_millis(900), overtakes, "{advertised}: waited {waited:?}");
+        // The side read is a read of its own: the call in flight still finishes normally, once.
+        assert!(send.join().unwrap().is_ok(), "{advertised}");
+        let id = read.unwrap();
+        if overtakes {
+            assert!(id[1].as_u64().unwrap() >= side::BASE, "side reads use ids of their own range: {id}");
+        }
+        // After the call the connection is as usable as before.
+        assert!(client.call("getSessionMessages", json!({"id":"s"})).is_ok());
+    }
+}

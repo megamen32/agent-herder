@@ -4,8 +4,10 @@
 mod env;
 mod read_failure;
 mod shutdown;
+mod side;
 pub use read_failure::ReadFailure;
 use read_failure::safe_read;
+use side::Side;
 #[path = "ahap_decide.rs"]
 mod decide;
 pub(crate) mod tab_limit;
@@ -65,6 +67,7 @@ struct State {
     process_group: Option<i32>,
     writer: mpsc::SyncSender<(Vec<u8>, mpsc::SyncSender<Result<(), ()>>)>,
     rx: Receiver<Result<Value, FrameError>>,
+    side: std::sync::Arc<Side>,
     next_id: u64,
     usable: bool,
     transport_closed: bool,
@@ -82,6 +85,9 @@ pub struct AhapClient {
     state: Mutex<Option<State>>,
     available: Condvar,
     timeout: Duration,
+    // Reads that overtake a call in flight (only for a runner that says it can answer them).
+    side: Mutex<std::sync::Arc<Side>>,
+    concurrent_reads: bool,
 }
 struct StateLease<'a> {
     client: &'a AhapClient,
@@ -132,7 +138,7 @@ impl Drop for State {
         self.poison();
     }
 }
-fn frames(out: impl Read, tx: mpsc::SyncSender<Result<Value, FrameError>>) {
+fn frames(out: impl Read, tx: mpsc::SyncSender<Result<Value, FrameError>>, side: std::sync::Arc<Side>) {
     let mut r = BufReader::new(out);
     loop {
         let mut line = Vec::new();
@@ -151,6 +157,9 @@ fn frames(out: impl Read, tx: mpsc::SyncSender<Result<Value, FrameError>>) {
             return;
         }
         let parsed = serde_json::from_slice::<Value>(&line).map_err(|_| FrameError::Protocol);
+        if parsed.as_ref().is_ok_and(|frame| side.routes(frame)) {
+            continue;
+        }
         if tx.send(parsed).is_err() {
             return;
         }
@@ -355,8 +364,10 @@ impl AhapClient {
         let input = child.stdin.take().ok_or(AhapError::BeforeSend)?;
         let out = child.stdout.take().ok_or(AhapError::BeforeSend)?;
         let (tx, rx) = mpsc::sync_channel(32);
-        thread::spawn(move || frames(out, tx));
         let (writer, write_rx) = mpsc::sync_channel(1);
+        let side = Side::new(writer.clone());
+        let pump_side = side.clone();
+        thread::spawn(move || frames(out, tx, pump_side));
         thread::spawn(move || writes(input, write_rx));
         let mut state = State {
             #[cfg(unix)]
@@ -364,6 +375,7 @@ impl AhapClient {
             child,
             writer,
             rx,
+            side: side.clone(),
             next_id: 1,
             usable: true,
             transport_closed: false,
@@ -421,6 +433,8 @@ impl AhapClient {
             state: Mutex::new(Some(state)),
             available: Condvar::new(),
             timeout: config.timeout,
+            side: Mutex::new(side),
+            concurrent_reads: init.pointer("/capabilities/concurrentReads") == Some(&Value::Bool(true)),
         })
     }
     pub fn instance_id(&self) -> &str {
@@ -462,6 +476,10 @@ impl AhapClient {
         if !self.supports(method) {
             return Err(AhapError::Unsupported);
         }
+        if self.concurrent_reads && side::overtakes(method) && self.state.try_lock().is_ok_and(|slot| slot.is_none()) {
+            let side = self.side.lock().map_err(|_| AhapError::Unavailable)?.clone();
+            return side.read(method, params, self.timeout);
+        }
         let deadline = Instant::now() + self.timeout;
         let mut lease = self.checkout(deadline).map_err(|e| match e {
             AhapError::BeforeSend if safe_read(method) => {
@@ -488,6 +506,9 @@ impl AhapClient {
                 .into_inner()
                 .map_err(|_| AhapError::Unavailable)?
                 .ok_or(AhapError::Unavailable)?;
+            if let Ok(mut side) = self.side.lock() {
+                *side = s.side.clone();
+            }
         }
         if s.init_pending {
             let result = rpc(
