@@ -1,0 +1,359 @@
+//! Pure decisions of the chat action endpoints: request validation, the herder
+//! request each action sends, and the answer shape the web UI reads. No I/O.
+use axum::http::StatusCode;
+use serde_json::{Value, json};
+
+pub(super) const MAX_KEY: usize = 512;
+pub(super) const MAX_HOST: usize = 255;
+pub(super) const MAX_MODE: usize = 128;
+const MAX_SAFE: u64 = (1 << 53) - 1;
+const PERMISSION_MODES_EXEC: [&str; 4] = ["unset", "smart", "full", "off"];
+
+/// A text field the server keeps as a host or a request key: non-empty, at
+/// most `max` bytes, no control characters.
+pub(super) fn bounded(field: &str, raw: &Value, max: usize) -> Result<String, String> {
+    raw.as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control))
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{field} must be a non-empty string of at most {max} characters"))
+}
+
+/// The same check for a query parameter that may be absent.
+pub(super) fn required(field: &str, raw: Option<&str>) -> Result<String, String> {
+    raw.map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{field} is required"))
+}
+
+/// The optional host of a body: absent or null means "resolve by session id".
+fn optional_host(body: &Value) -> Result<Option<String>, String> {
+    match &body["hostId"] {
+        Value::Null => Ok(None),
+        raw => bounded("hostId", raw, MAX_HOST).map(Some),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct Stop {
+    pub host_id: Option<String>,
+    pub input_id: String,
+}
+
+pub(super) fn parse_stop(body: &Value) -> Result<Stop, String> {
+    Ok(Stop {
+        host_id: optional_host(body)?,
+        input_id: bounded("inputId", &body["inputId"], MAX_KEY)?,
+    })
+}
+
+/// The herder stop request. The input id is the idempotency key, so a repeated
+/// click addresses the same stop.
+pub(super) fn stop_args(session_ref: &Value, input_id: &str) -> Value {
+    json!({"session_ref": session_ref, "request_key": input_id})
+}
+
+/// The UI reads `held` and `nativeInterrupt` to tell a confirmed stop from an
+/// unknown one. A receipt without a known interrupt state is reported as
+/// needing reconciliation, never as success.
+pub(super) fn stop_answer(receipt: &Value, input_id: &str, session_id: &str) -> Value {
+    const KNOWN: [&str; 4] = [
+        "acknowledged",
+        "not_sent",
+        "not_attempted_no_known_handoff",
+        "required_or_reconcile",
+    ];
+    let native = receipt["native_interrupt"]
+        .as_str()
+        .filter(|state| KNOWN.contains(state))
+        .unwrap_or("required_or_reconcile");
+    let held = receipt["hold"] == "active";
+    json!({
+        "ok": native == "acknowledged" && held,
+        "inputId": input_id,
+        "sessionId": session_id,
+        "held": held,
+        "nativeInterrupt": native,
+    })
+}
+
+pub(super) fn parse_model(body: &Value) -> Result<String, String> {
+    body["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "model must be a non-empty string".to_owned())
+}
+
+/// Next-turn settings, the shape `session_set_settings` takes.
+pub(super) fn settings_args(session_ref: &Value, settings: Value) -> Value {
+    json!({"session_ref": session_ref, "settings": settings})
+}
+
+/// Confirmed only when the adapter reports back the model it now uses.
+pub(super) fn model_answer(receipt: &Value, model: &str) -> Value {
+    if receipt["observed"]["model"].as_str() == Some(model) {
+        json!({"ok": true, "model": model, "appliesTo": "subsequent-turns"})
+    } else {
+        json!({"ok": false, "model": model, "error": "Среда не подтвердила модель; повтор не выполнен."})
+    }
+}
+
+pub(super) fn parse_tier(body: &Value) -> Result<String, String> {
+    match body["serviceTier"].as_str() {
+        Some(tier @ ("normal" | "fast")) => Ok(tier.to_owned()),
+        _ => Err("serviceTier must be normal or fast".to_owned()),
+    }
+}
+
+pub(super) fn tier_settings(tier: &str) -> Value {
+    json!({"serviceTier": tier})
+}
+
+pub(super) fn tier_answer(receipt: &Value, tier: &str) -> Value {
+    let observed = receipt["observed"]["serviceTier"].as_str();
+    if observed == Some(tier) {
+        json!({"ok": true, "serviceTier": tier, "nativeServiceTier": tier, "appliesTo": "subsequent-turns"})
+    } else {
+        json!({
+            "ok": false,
+            "serviceTier": observed,
+            "appliesTo": "subsequent-turns",
+            "error": "Среда не подтвердила режим ответа. Обновите состояние перед следующим действием.",
+        })
+    }
+}
+
+/// The state the tier control reads. The current tier is shown only when the
+/// session row carries one; the control stays settable either way.
+pub(super) fn tier_state(row: &Value, session_id: &str) -> Value {
+    let mut state = json!({
+        "sessionId": session_id,
+        "scope": "session",
+        "canSet": true,
+        "appliesTo": "subsequent-turns",
+    });
+    if let Some(tier @ ("normal" | "fast")) = row["serviceTier"].as_str() {
+        state["serviceTier"] = json!(tier);
+    }
+    if let Some(native) = row["nativeServiceTier"].as_str() {
+        state["nativeServiceTier"] = json!(native);
+    }
+    state
+}
+
+/// The native permission state is not ported: the strip then stays in its
+/// "unavailable" state and offers no answer, which is the fail-closed reading.
+pub(super) fn permission_state_unavailable(host_id: &str) -> Value {
+    json!({
+        "available": false,
+        "hostId": host_id,
+        "reason": "Нативное состояние разрешений ещё не перенесено на Rust-сервер; ответ не отправлен.",
+    })
+}
+
+/// Validates a permission-mode change. The change itself is not ported, so a
+/// valid request is answered as not attempted.
+pub(super) fn parse_mode_change(body: &Value) -> Result<(), String> {
+    bounded("hostId", &body["hostId"], MAX_HOST)?;
+    bounded("inputId", &body["inputId"], MAX_KEY)?;
+    bounded("expectedCurrentMode", &body["expectedCurrentMode"], MAX_MODE)?;
+    bounded("mode", &body["mode"], MAX_MODE)?;
+    Ok(())
+}
+
+pub(super) fn mode_change_not_attempted() -> Value {
+    json!({
+        "ok": false,
+        "state": "not_attempted",
+        "error": "Смена режима разрешений ещё не перенесена на Rust-сервер; ничего не отправлено.",
+    })
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct Respond {
+    pub host_id: String,
+    pub decision: &'static str,
+}
+
+pub(super) fn parse_respond(body: &Value) -> Result<Respond, String> {
+    let host_id = bounded("hostId", &body["hostId"], MAX_HOST)?;
+    let decision = match body["response"].as_str() {
+        Some("allow") => "allow",
+        Some("deny") => "deny",
+        _ => return Err("response must be allow or deny".to_owned()),
+    };
+    if body["remember"].as_bool().unwrap_or(false) {
+        return Err("remember is not supported for a native permission answer".to_owned());
+    }
+    Ok(Respond { host_id, decision })
+}
+
+/// The request key is derived from the request and decision, so a repeat of
+/// the same answer is deduplicated by the owner rather than applied twice.
+pub(super) fn respond_args(request_id: &str, decision: &str) -> Value {
+    json!({
+        "permission_ref": request_id,
+        "decision": decision,
+        "request_key": format!("permission:{request_id}:{decision}"),
+    })
+}
+
+pub(super) fn respond_answer(decision: &str) -> Value {
+    json!({"ok": true, "state": "accepted", "response": decision})
+}
+
+/// The answer for a write that failed. A request nothing handled, or a
+/// definite refusal, is not attempted; an owner that could not confirm the
+/// outcome is unknown and is never retried by the caller.
+pub(super) fn write_failure(status: StatusCode, body: &Value) -> (StatusCode, Value) {
+    if status == StatusCode::NOT_IMPLEMENTED {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "ok": false,
+                "state": "not_attempted",
+                "error": "Эта операция ещё не перенесена на Rust-сервер; ничего не отправлено.",
+            }),
+        );
+    }
+    let code = body["error"].as_str().unwrap_or("operation_failed");
+    if body["admissionUnknown"] == true {
+        return (
+            StatusCode::BAD_GATEWAY,
+            json!({
+                "ok": false,
+                "state": "unknown",
+                "error": "Исход не подтверждён; автоматического повтора нет.",
+                "code": code,
+            }),
+        );
+    }
+    (
+        StatusCode::CONFLICT,
+        json!({"ok": false, "state": "not_attempted", "error": code, "code": code}),
+    )
+}
+
+/// The label store is not ported. Reads and writes answer explicitly so the
+/// panel shows that nothing was stored.
+pub(super) fn label_unavailable() -> (StatusCode, Value) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"ok": false, "error": "Метаданные сессии ещё не перенесены на Rust-сервер; ничего не сохранено."}),
+    )
+}
+
+pub(super) fn label_query(session_id: Option<&str>, harness: Option<&str>) -> Result<(String, String), String> {
+    Ok((required("sessionId", session_id)?, required("harness", harness)?))
+}
+
+pub(super) fn queued_edit_check(body: &Value) -> Result<(), String> {
+    if body["expectedMessage"].is_string() && body["message"].is_string() {
+        Ok(())
+    } else {
+        Err("expectedMessage and message are required".to_owned())
+    }
+}
+
+pub(super) fn queued_unavailable(input_id: &str) -> (StatusCode, Value) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({
+            "ok": false,
+            "state": "not_attempted",
+            "inputId": input_id,
+            "error": "Очередь сообщений ещё не перенесена на Rust-сервер; изменение не отправлено.",
+        }),
+    )
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct QueueResume {
+    pub host_id: String,
+    pub input_id: String,
+    pub expected_revision: u64,
+}
+
+pub(super) fn parse_queue_resume(body: &Value) -> Result<QueueResume, String> {
+    let revision = body["expectedRevision"]
+        .as_u64()
+        .filter(|n| *n <= MAX_SAFE)
+        .ok_or_else(|| "expectedRevision must be a safe non-negative integer".to_owned())?;
+    Ok(QueueResume {
+        host_id: bounded("hostId", &body["hostId"], MAX_KEY)?,
+        input_id: bounded("inputId", &body["inputId"], MAX_KEY)?,
+        expected_revision: revision,
+    })
+}
+
+pub(super) fn queue_get_args(host_id: &str, session_id: &str) -> Value {
+    json!({"hostId": host_id, "harness": "zcode", "sessionId": session_id})
+}
+
+pub(super) fn queue_resume_args(request: &QueueResume, session_id: &str) -> Value {
+    json!({
+        "hostId": request.host_id,
+        "harness": "zcode",
+        "sessionId": session_id,
+        "inputId": request.input_id,
+        "expectedRevision": request.expected_revision,
+    })
+}
+
+/// The UI reads `state` as a string: "unknown" and "not_attempted" end the
+/// poll, a 200 with a plain state is shown with its error text. The owner
+/// answers synchronously, so an accepted order has no job to poll; its error
+/// text says so instead of claiming a result it cannot show.
+pub(super) fn queue_resume_answer(core: &Value, input_id: &str) -> (StatusCode, Value) {
+    let answer = |state: &str, error: &str| {
+        (
+            StatusCode::OK,
+            json!({"inputId": input_id, "state": state, "error": error}),
+        )
+    };
+    if core["state"].as_str() == Some("unknown") {
+        return answer("unknown", "Исход команды неизвестен; повтор не выполняется.");
+    }
+    match core["status"].as_str() {
+        Some("accepted") => answer(
+            "accepted",
+            "Команда принята владельцем очереди. Обновите очередь; повтор не выполняется.",
+        ),
+        Some("stale-no-write") => answer(
+            "not_attempted",
+            "Состояние очереди изменилось; обновите очередь перед новым действием.",
+        ),
+        Some("not-submitted") => answer("not_attempted", "Native-команда не была отправлена."),
+        _ => answer("unknown", "Исход команды неизвестен; повтор не выполняется."),
+    }
+}
+
+pub(super) fn parse_exec_put(body: &Value) -> Result<(), String> {
+    bounded("hostId", &body["hostId"], MAX_HOST)?;
+    body["expectedRevision"]
+        .as_u64()
+        .filter(|n| *n <= MAX_SAFE)
+        .ok_or_else(|| "expectedRevision must be a safe non-negative integer".to_owned())?;
+    match body["mode"].as_str() {
+        Some(mode) if PERMISSION_MODES_EXEC.contains(&mode) => Ok(()),
+        _ => Err("mode must be unset, smart, full or off".to_owned()),
+    }
+}
+
+/// The MiniMax execution policy is not ported. Both the read and the write
+/// say so; a write is never reported as configured.
+pub(super) fn exec_policy_unavailable() -> (StatusCode, Value) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({
+            "available": false,
+            "state": "not_attempted",
+            "error": "Политика запусков MiniMax ещё не перенесена на Rust-сервер; ничего не сохранено.",
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests;

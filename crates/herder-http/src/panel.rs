@@ -3,6 +3,7 @@ mod capacity_integration;
 mod active;
 mod autopilot;
 mod autostart;
+mod actions;
 mod chats;
 mod listing;
 #[cfg(test)]
@@ -520,6 +521,7 @@ pub fn routes(
         .route("/api/rag/search", post(rag::search))
         .route("/api/rag/search/stream", post(rag::subscribe))
         .merge(sessions)
+        .merge(actions::routes())
         .route("/api/models", get(models))
         .merge(workflows)
         .layer(axum::Extension(events::Journal::new()))

@@ -1,0 +1,247 @@
+//! Write and state endpoints behind the chat view's buttons: stop, model,
+//! Codex service tier, native permission answers, queue controls, labels and
+//! the MiniMax execution policy. Handlers only read, call a herder tool, and
+//! shape the answer; the decisions live in `shape`.
+mod shape;
+
+use super::*;
+use axum::routing::{get, post};
+use shape::*;
+
+type Answer = (StatusCode, Json<Value>);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostQuery {
+    host_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LabelQuery {
+    session_id: Option<String>,
+    harness: Option<String>,
+}
+
+pub(super) fn routes() -> Router<Panel> {
+    Router::new()
+        .route("/api/sessions/{harness}/{id}/stop", post(stop))
+        .route("/api/sessions/{harness}/{id}/model", post(model))
+        .route(
+            "/api/sessions/codex/{id}/service-tier",
+            get(service_tier_get).post(service_tier_set),
+        )
+        .route(
+            "/api/sessions/{harness}/{id}/permissions",
+            get(permissions_get).post(permissions_mode_set),
+        )
+        .route(
+            "/api/sessions/{harness}/{id}/permissions/{request_id}",
+            post(permission_respond),
+        )
+        .route("/api/sessions/label", get(label_get).post(label_set))
+        .route(
+            "/api/sessions/{harness}/{id}/message-queue/{input_id}",
+            get(queued_get).patch(queued_edit),
+        )
+        .route(
+            "/api/sessions/zcode/{id}/queue-processing",
+            get(queue_get).post(queue_resume),
+        )
+        .route(
+            "/api/sessions/minimax-code/{id}/herder-exec-policy",
+            get(exec_policy_get).put(exec_policy_set),
+        )
+}
+
+fn bad(message: &str) -> Error {
+    error(StatusCode::BAD_REQUEST, message)
+}
+
+fn ok(body: Value) -> Answer {
+    (StatusCode::OK, Json(body))
+}
+
+fn shaped((status, body): (StatusCode, Value)) -> Answer {
+    (status, Json(body))
+}
+
+/// A failed write from the herder tool, shaped for the UI's receipt readers.
+fn failed(e: Error) -> Answer {
+    let (status, Json(body)) = e;
+    let (status, answer) = write_failure(status, &body);
+    (status, Json(answer))
+}
+
+/// The session row of a resolved target, read the way `details` reads it.
+async fn session_row(panel: &Panel, target: &Value) -> Result<Value, Error> {
+    let page = panel.call("session_list", json!({})).await?;
+    let row = page["sessions"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["session_ref"] == target["session_ref"]))
+        .ok_or_else(|| error(StatusCode::CONFLICT, "unverified session"))?;
+    panel.row(row)
+}
+
+async fn stop(
+    State(panel): State<Panel>,
+    Path((harness, id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Answer, Error> {
+    let input = parse_stop(&body).map_err(|e| bad(&e))?;
+    let (panel, target) = panel
+        .target(&harness, input.host_id.as_deref(), &id)
+        .await?;
+    let args = stop_args(&target["session_ref"], &input.input_id);
+    match panel.call("session_stop", args).await {
+        Ok(receipt) => Ok(ok(stop_answer(&receipt, &input.input_id, &id))),
+        Err(e) => Ok(failed(e)),
+    }
+}
+
+async fn model(
+    State(panel): State<Panel>,
+    Path((harness, id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Answer, Error> {
+    let model = parse_model(&body).map_err(|e| bad(&e))?;
+    let host = body["hostId"].as_str();
+    let (panel, target) = panel.target(&harness, host, &id).await?;
+    let args = settings_args(&target["session_ref"], json!({"model": model}));
+    match panel.call("session_set_settings", args).await {
+        Ok(receipt) => Ok(ok(model_answer(&receipt, &model))),
+        Err(e) => Ok(failed(e)),
+    }
+}
+
+async fn service_tier_get(
+    State(panel): State<Panel>,
+    Path(id): Path<String>,
+    Query(query): Query<HostQuery>,
+) -> Result<Answer, Error> {
+    let host = required("hostId", query.host_id.as_deref()).map_err(|e| bad(&e))?;
+    let (panel, target) = panel.target("codex", Some(&host), &id).await?;
+    let row = session_row(&panel, &target).await?;
+    Ok(ok(tier_state(&row, &id)))
+}
+
+async fn service_tier_set(
+    State(panel): State<Panel>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Answer, Error> {
+    let tier = parse_tier(&body).map_err(|e| bad(&e))?;
+    let host = body["hostId"].as_str();
+    let (panel, target) = panel.target("codex", host, &id).await?;
+    let args = settings_args(&target["session_ref"], tier_settings(&tier));
+    match panel.call("session_set_settings", args).await {
+        Ok(receipt) => Ok(ok(tier_answer(&receipt, &tier))),
+        Err(e) => Ok(failed(e)),
+    }
+}
+
+async fn permissions_get(
+    State(panel): State<Panel>,
+    Path((harness, id)): Path<(String, String)>,
+    Query(query): Query<HostQuery>,
+) -> Result<Answer, Error> {
+    let host = required("hostId", query.host_id.as_deref()).map_err(|e| bad(&e))?;
+    let (_panel, _target) = panel.target(&harness, Some(&host), &id).await?;
+    Ok(ok(permission_state_unavailable(&host)))
+}
+
+async fn permissions_mode_set(
+    State(panel): State<Panel>,
+    Path((harness, id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Answer, Error> {
+    parse_mode_change(&body).map_err(|e| bad(&e))?;
+    let host = body["hostId"].as_str();
+    let _ = panel.target(&harness, host, &id).await?;
+    Ok(shaped((StatusCode::SERVICE_UNAVAILABLE, mode_change_not_attempted())))
+}
+
+async fn permission_respond(
+    State(panel): State<Panel>,
+    Path((harness, id, request_id)): Path<(String, String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Answer, Error> {
+    let respond = parse_respond(&body).map_err(|e| bad(&e))?;
+    let (panel, _target) = panel
+        .target(&harness, Some(&respond.host_id), &id)
+        .await?;
+    let args = respond_args(&request_id, respond.decision);
+    match panel.call("permission_respond", args).await {
+        Ok(_) => Ok(ok(respond_answer(respond.decision))),
+        Err(e) => Ok(failed(e)),
+    }
+}
+
+async fn label_get(Query(query): Query<LabelQuery>) -> Result<Answer, Error> {
+    label_query(query.session_id.as_deref(), query.harness.as_deref())
+        .map_err(|e| bad(&e))?;
+    Ok(shaped(label_unavailable()))
+}
+
+async fn label_set(Json(body): Json<Value>) -> Result<Answer, Error> {
+    let sid = body["sessionId"].as_str();
+    let harness = body["harness"].as_str();
+    label_query(sid, harness).map_err(|e| bad(&e))?;
+    Ok(shaped(label_unavailable()))
+}
+
+async fn queued_get(Path((_harness, _id, input_id)): Path<(String, String, String)>) -> Answer {
+    shaped(queued_unavailable(&input_id))
+}
+
+async fn queued_edit(
+    Path((_harness, _id, input_id)): Path<(String, String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Answer, Error> {
+    queued_edit_check(&body).map_err(|e| bad(&e))?;
+    Ok(shaped(queued_unavailable(&input_id)))
+}
+
+async fn queue_get(
+    State(panel): State<Panel>,
+    Path(id): Path<String>,
+    Query(query): Query<HostQuery>,
+) -> Result<Answer, Error> {
+    let host = required("hostId", query.host_id.as_deref()).map_err(|e| bad(&e))?;
+    let (panel, _target) = panel.target("zcode", Some(&host), &id).await?;
+    let value = panel.call("session_queue_get", queue_get_args(&host, &id)).await?;
+    Ok(ok(value))
+}
+
+async fn queue_resume(
+    State(panel): State<Panel>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Answer, Error> {
+    let request = parse_queue_resume(&body).map_err(|e| bad(&e))?;
+    let (panel, _target) = panel
+        .target("zcode", Some(&request.host_id), &id)
+        .await?;
+    match panel
+        .call("session_queue_resume", queue_resume_args(&request, &id))
+        .await
+    {
+        Ok(core) => {
+            let (status, answer) = queue_resume_answer(&core, &request.input_id);
+            Ok((status, Json(answer)))
+        }
+        Err(e) => Ok(failed(e)),
+    }
+}
+
+async fn exec_policy_get(Path(_id): Path<String>) -> Answer {
+    shaped(exec_policy_unavailable())
+}
+
+async fn exec_policy_set(
+    Path(_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Answer, Error> {
+    parse_exec_put(&body).map_err(|e| bad(&e))?;
+    Ok(shaped(exec_policy_unavailable()))
+}

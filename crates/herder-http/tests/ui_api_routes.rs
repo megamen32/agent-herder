@@ -19,13 +19,11 @@ const PENDING: &[&str] = &[
     "/api/sessions/label",
     "/api/sessions/minimax-code/{x}/herder-exec-policy",
     "/api/sessions/zcode/{x}/queue-processing",
+    "/api/session-target",
+    "/api/sessions/active",
+    "/api/sessions/activity/goals",
     "/api/sessions/{x}/{x}/convert",
     "/api/sessions/{x}/{x}/inspect",
-    "/api/sessions/{x}/{x}/message-queue/{x}",
-    "/api/sessions/{x}/{x}/model",
-    "/api/sessions/{x}/{x}/permissions",
-    "/api/sessions/{x}/{x}/permissions/{x}",
-    "/api/sessions/{x}/{x}/stop",
     "/api/sessions/{x}/{x}/visualization",
 ];
 
