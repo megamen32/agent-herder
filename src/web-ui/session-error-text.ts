@@ -10,9 +10,22 @@
 /** The reason of the failure of the read, and what the owner does next. */
 export type SessionOpenError = { reason: string; hint: string };
 
+/** The source (for example a ChatGPT tab) cannot be read right now. Polling
+ * again only repeats the same answer, so the background refresh waits for the
+ * owner to select the chat again. */
+export function pausesDetailPolling(error: string | undefined): boolean {
+  return error === "source_unavailable";
+}
+
 /** The error of the read of the session, as the owner reads it. */
 export function sessionDetailsErrorText(error: string | undefined): SessionOpenError | null {
   if (!error) return null;
+  if (pausesDetailPolling(error)) {
+    return {
+      reason: "Источник недоступен: чат открыт в ChatGPT",
+      hint: "herder сейчас не может прочитать этот чат. Продолжайте в ChatGPT; история появится здесь, когда чтение восстановится. Чтобы проверить снова, выберите чат ещё раз.",
+    };
+  }
   if (/not found/i.test(error)) {
     return {
       reason: "Сессия не найдена на этой машине",

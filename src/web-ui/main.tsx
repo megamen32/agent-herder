@@ -25,7 +25,7 @@ import { AutopilotGoalPanel, parseComposerGoal } from "./autopilot-goal-panel.js
 import { NativePermissionStrip } from "./native-permission.js";
 import { ComposerQueue, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, UnaddressedQueue, useHostDraft, pinnedHost, type DetailPin } from "./composer-queue.js";
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
-import { emptyInspectorText, sessionDetailsErrorText } from "./session-error-text.js";
+import { emptyInspectorText, pausesDetailPolling, sessionDetailsErrorText } from "./session-error-text.js";
 import { HarnessAutomationSettings, withAutopilotHarness } from "./harness-automation-settings.js";
 import "./styles.css";
 import "./codex-theme.css";
@@ -758,6 +758,7 @@ function App() {
   const [detailsLoading, setDetailsLoading] = React.useState(false);
   const [detailsHydrating, setDetailsHydrating] = React.useState(false);
   const [detailsError, setDetailsError] = React.useState<string>();
+  const detailPollPaused = pausesDetailPolling(detailsError);
   const linkedKey=externalSessionLink?(deepLinkKey??activeKey):(activeKey?.startsWith('mesh:')?activeKey:undefined);
   const linkedHost=linkedKey && pinnedHost(detailPin.current,linkedKey,directory.scope);
   const linkedResolution=React.useMemo(()=>linkedKey?resolveAddressLink(linkedKey,linkedHost,directory.rows.map(row=>row.address),directory.localHostId,!directory.pending&&!directory.partial&&!directory.more,detailsVerified&&details?.session?[...sessions,details.session]:sessions):undefined,[linkedKey,linkedHost,directory.rows,directory.localHostId,directory.pending,directory.partial,directory.more,sessions,detailsVerified,details?.session]);
@@ -1213,10 +1214,10 @@ function App() {
   // transcript is shown immediately; this light poll paints newer replies
   // without reloading the remote Chrome tab or clearing the old messages.
   React.useEffect(() => {
-    if (!activeKey || !/^(chatgpt|zai):/.test(activeKey)) return;
+    if (!activeKey || detailPollPaused || !/^(chatgpt|zai):/.test(activeKey)) return;
     const timer = window.setInterval(() => { void loadDetails(activeKey, false); }, 8_000);
     return () => window.clearInterval(timer);
-  }, [activeKey, loadDetails]);
+  }, [activeKey, loadDetails, detailPollPaused]);
 
   React.useEffect(() => {
     if (!linkedLocalKey) {
