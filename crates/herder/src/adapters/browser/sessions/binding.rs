@@ -151,6 +151,12 @@ impl Sessions {
 }
 
 impl Sessions {
+    /// The retry the readers use: at most one look per draft per `RETRY_EVERY_MS`.
+    pub(in crate::adapters::browser) async fn retry_binding(&mut self, config: &Config, key: &str) -> bool {
+        let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        super::text_binding::may_search(key, now) && self.bind_if_clean(config, key).await
+    }
+
     /// Bind an unbound uncertain draft to the one new chat whose first message is its text.
     /// Fail open: no unique match, or any read failure, leaves the draft as it was.
     async fn bind_by_text(&mut self, key: &str) -> bool {

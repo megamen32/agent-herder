@@ -7,6 +7,31 @@ use crate::adapters::chatgpt::{ChatGptReadError, ChatGptReader, Role};
 /// Fresh conversations looked at per attempt; each costs one read.
 pub(super) const MAX_CANDIDATES: usize = 4;
 
+/// A draft is searched for by text at most this often: each try costs a list read and up to
+/// `MAX_CANDIDATES` chat reads against a site that answers our requests with 429.
+pub(super) const RETRY_EVERY_MS: u64 = 30_000;
+const TRACKED: usize = 256;
+
+/// Whether the draft is due for another look; the first look is always due.
+pub(super) fn due(last_ms: Option<u64>, now_ms: u64) -> bool {
+    last_ms.is_none_or(|last| now_ms.saturating_sub(last) >= RETRY_EVERY_MS)
+}
+
+/// Record a look at `key` and say whether this call may search. Process-wide, bounded.
+pub(super) fn may_search(key: &str, now_ms: u64) -> bool {
+    use std::{collections::HashMap, sync::{Mutex, OnceLock}};
+    static LAST: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    let Ok(mut last) = LAST.get_or_init(Default::default).lock() else { return true };
+    if !due(last.get(key).copied(), now_ms) {
+        return false;
+    }
+    if last.len() >= TRACKED {
+        last.retain(|_, at| now_ms.saturating_sub(*at) < RETRY_EVERY_MS);
+    }
+    last.insert(key.to_owned(), now_ms);
+    true
+}
+
 /// Whitespace-insensitive form of a message, as the page may re-wrap what we typed.
 pub(super) fn normalize(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -72,6 +97,22 @@ mod tests {
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|i| i.to_string()).collect()
+    }
+
+    #[test]
+    fn table_a_draft_is_searched_at_most_every_thirty_seconds() {
+        for (last, now, expected) in [
+            (None, 0, true),
+            (Some(1_000), 1_000, false),
+            (Some(1_000), 30_999, false),
+            (Some(1_000), 31_000, true),
+            (Some(50_000), 1_000, false),
+        ] {
+            assert_eq!(due(last, now), expected, "{last:?} {now}");
+        }
+        assert!(may_search("draft:retry-test", 100_000));
+        assert!(!may_search("draft:retry-test", 100_001));
+        assert!(may_search("draft:retry-test", 100_000 + RETRY_EVERY_MS));
     }
 
     #[test]
