@@ -186,7 +186,7 @@ runtime-настроек (`harness-runtime-settings.json`, тот же, что �
   включение `autopilot.enabled` вступает в силу после перезапуска владельца. Нечитаемый документ
   настроек пишет предупреждение в stderr и не мешает запуску владельца. Тело — TypeScript-заглушка с одним вызовом `autopilot()`, это native-вид `autopilot.tick`
   (`dispatch_decide` External, `app_immediate` -> `tick_edge::run_native`). Настройка проверяется первой.
-- `run_native`: аккаунты из секции; bezbrowser из `AHAP_BEZBROWSER_CONFIG`.
+- `run_native`: аккаунты из секции; bezbrowser каждого аккаунта берётся из `ahap_env` его профиля `chatgpt-<profile>-srv` среди доверенных профилей владельца (`--trusted-owner-profile` из argv, `autopilot/bezbrowser.rs`), без переменной окружения. Аккаунт без читаемого конфига пропускается с предупреждением.
   Один `cron::tick` (обнаружение только открытых вкладок, 429 -> backoff), затем на каждый найденный
   чат `live_run::run_once` с наблюдением `tick_loop::observe` (чистая функция).
 - `WorkflowEdge` — CAS-хранилище записи чата; квитанция асков — `tick_loop::pick_receipt` поверх

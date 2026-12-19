@@ -3,7 +3,7 @@
 //! sweep through `cron::tick`, then settles each discovered chat with `run_once`. Every decision
 //! is in `settings`, `tick_loop`, `cron` and `live`; this file only loads, calls and saves.
 use super::{
-    ChatRecord, DiscoveryEdge,
+    ChatRecord, DiscoveryEdge, bezbrowser,
     ask_run::RunView,
     chat_run, cron,
     cron_state::WorkflowBackoff,
@@ -21,12 +21,10 @@ use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
 use crate::application::browser_chat_parent::BrowserMcp;
 use crate::workflows::{WorkflowApplication, WorkflowDefinition, WorkflowRepository};
 use serde_json::{Value, json};
-use std::{io, path::Path, sync::Arc};
+use std::{io, sync::Arc};
 
 /// Saved workflow that owns the minute cron and the chat state records.
 pub const WORKFLOW: &str = "autopilot-discovery";
-/// Bezbrowser binding; the same variable the browser adapter reads.
-pub const BEZBROWSER_ENV: &str = "AHAP_BEZBROWSER_CONFIG";
 /// Cron body: one native call into the tick. The trigger is read from `export const on`.
 pub const CRON_SOURCE: &str = "export const on = { cron: \"* * * * *\" };\nexport default async function main() {\n  return await autopilot();\n}\n";
 
@@ -158,41 +156,42 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
     if accounts.is_empty() {
         return Ok(json!({"chats": 0, "warnings": settings.warnings}));
     }
-    let path = std::env::var(BEZBROWSER_ENV).map_err(|_| format!("{BEZBROWSER_ENV} is not set"))?;
-    let binding = crate::application::browser_mcp::load(Path::new(&path))?;
+    // Each account's bezbrowser binding comes from its own instance profile. An account whose
+    // binding is missing or unreadable is skipped with a warning; the others still run.
+    let sources = bezbrowser::sources_from_process();
+    let (bound, skipped) = bezbrowser::plan(&accounts, &sources, crate::application::browser_mcp::load);
+    let mut warnings = settings.warnings;
+    warnings.extend(skipped);
     let host = app.host.as_ref().ok_or("workflow host is unavailable")?;
-    let identity = CdpTargetIdentity {
-        node_id: host.instance_ref.clone(),
-        instance_id: binding.browser_id.clone(),
-        // Claiming a tab fills the per-tab fields; this value only names the browser.
-        browser_context_id: binding.browser_id.clone(),
-        target_id: "bezbrowser".into(),
-    };
-    let pairs: Vec<(String, String)> =
-        accounts.iter().map(|account| (account.profile.clone(), account.account.clone())).collect();
     let store = WorkflowBackoff { repository: &app.workflows, workflow: WORKFLOW };
-    // Jitter is zero: the sweep runs at most once per cron minute anyway.
-    let Some(sweep) =
-        cron::tick(true, &store, now_ms, 0, binding.mcp.clone(), identity.clone(), &pairs)
+    let mut settled = 0usize;
+    let mut swept = false;
+    for (account, binding) in &bound {
+        let identity = CdpTargetIdentity {
+            node_id: host.instance_ref.clone(),
+            instance_id: binding.browser_id.clone(),
+            // Claiming a tab fills the per-tab fields; this value only names the browser.
+            browser_context_id: binding.browser_id.clone(),
+            target_id: "bezbrowser".into(),
+        };
+        let pair = [(account.profile.clone(), account.account.clone())];
+        // Jitter is zero: the sweep runs at most once per cron minute anyway.
+        let Some(sweep) = cron::tick(true, &store, now_ms, 0, binding.mcp.clone(), identity.clone(), &pair)
             .await
             .map_err(|error| error.to_string())?
-    else {
-        return Ok(json!({"chats": 0, "sweep": false, "warnings": settings.warnings}));
-    };
-    let definition = selected(&app.workflows)?;
-    let runs = production_ask::run_views(app)?;
-    let mut settled = 0usize;
-    for found in &sweep.found {
-        let (Some(chat), Some(account)) =
-            (&found.chat, accounts.iter().find(|account| account.profile == found.profile))
         else {
             continue;
         };
-        settle(app, &definition, account, &binding.mcp, &identity, chat, &found.result, &runs, now_ms)
-            .await?;
-        settled += 1;
+        swept = true;
+        let definition = selected(&app.workflows)?;
+        let runs = production_ask::run_views(app)?;
+        for found in &sweep.found {
+            let Some(chat) = &found.chat else { continue };
+            settle(app, &definition, account, &binding.mcp, &identity, chat, &found.result, &runs, now_ms).await?;
+            settled += 1;
+        }
     }
-    Ok(json!({"chats": settled, "sweep": true, "warnings": settings.warnings}))
+    Ok(json!({"chats": settled, "sweep": swept, "warnings": warnings}))
 }
 
 fn selected(repository: &WorkflowRepository) -> Result<WorkflowDefinition, String> {
