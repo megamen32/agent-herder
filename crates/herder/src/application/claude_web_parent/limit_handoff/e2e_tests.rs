@@ -58,11 +58,12 @@ struct Relay {
 
 impl Relay {
     fn new() -> Self {
+        Self::with_route(json!({"target":"owner","instance_ref":"instance"}))
+    }
+
+    fn with_route(route: Value) -> Self {
         Self {
-            state: BTreeMap::from([(
-                "route".to_owned(),
-                json!({"target":"owner","instance_ref":"instance"}),
-            )]),
+            state: BTreeMap::from([("route".to_owned(), route)]),
             ..Self::default()
         }
     }
@@ -232,6 +233,32 @@ fn rate_limited_event_creates_child_waits_for_reset_and_delivers_on_ack() {
         polls.iter().all(|a| a.at >= RESET),
         "callbacks are polled only after reset: {polls:?}"
     );
+}
+
+#[test]
+fn route_model_sets_omits_or_keeps_the_create_model_and_event_cannot_pick_it() {
+    let source = recipe_source();
+    let default_model = "opencodex/gpt-6.1-terra";
+    for (route, expected) in [
+        (json!({"target":"owner","instance_ref":"instance"}), Some(default_model)),
+        (json!({"target":"owner","instance_ref":"instance","model":"chatgpt-maha"}), Some("chatgpt-maha")),
+        (json!({"target":"owner","instance_ref":"instance","model":""}), None),
+        (json!({"target":"owner","instance_ref":"instance","model":null}), None),
+    ] {
+        let mut relay = Relay::with_route(route.clone());
+        // The event tries to pick a model; prepare ignores it and the route alone decides.
+        let event = json!({
+            "event": "rate_limited", "event_id": "evt-model", "brief": "finish the original task",
+            "reset_at_ms": RESET, "model": "event-picked",
+            "parent": {"hostId": "claude-web", "harness": "claude", "nativeSessionId": "session_abc"},
+        });
+        let args = prepare(event, None).unwrap().0;
+        assert_eq!(drive(&mut relay, &source, &args), json!("delivered"), "{route}");
+        let creates = relay.attempts_of("session_create");
+        assert_eq!(creates.len(), 1, "{route}");
+        assert_eq!(creates[0].args.get("model").and_then(Value::as_str), expected, "{route}");
+        assert_eq!(creates[0].args["instance_ref"], "instance", "{route}");
+    }
 }
 
 #[test]
