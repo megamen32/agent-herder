@@ -208,6 +208,37 @@ fn data_bytes(rows: &[Row]) -> usize {
         .sum()
 }
 
+/// Row count and total `data` bytes of one source, from `COUNT`/`SUM` in the read transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Size {
+    pub rows: i64,
+    pub bytes: i64,
+}
+
+/// Size facts of the sources whose content the proof loads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Sizes {
+    pub model: Size,
+    pub messages: Size,
+    pub parts: Size,
+}
+
+/// Pure size gate, decided before any row content is fetched. Same limits and codes as
+/// `readZcodeColdPreflight`: model selection up to 64 KiB, each history table up to
+/// `MAX_ROWS` rows, history up to 16 MiB combined. The first unprovable condition wins.
+pub fn size_gate(sizes: Sizes) -> Result<(), Failure> {
+    use Failure::*;
+    ensure(sizes.model.bytes <= MAX_MODEL_BYTES as i64, ModelUnverified)?;
+    ensure(
+        sizes.messages.rows <= MAX_ROWS as i64 && sizes.parts.rows <= MAX_ROWS as i64,
+        SourceUnbounded,
+    )?;
+    ensure(
+        sizes.messages.bytes.saturating_add(sizes.parts.bytes) <= MAX_HISTORY_BYTES as i64,
+        SourceUnbounded,
+    )
+}
+
 /// Pure eligibility proof. The first unprovable condition wins, in the TS order.
 pub fn preflight(session_id: &str, p: &Persisted) -> Result<Preflight, Failure> {
     use Failure::*;
@@ -387,8 +418,8 @@ pub fn already_loaded(session: &Value) -> bool {
     session.get("meta").and_then(|m| m.get("nativeLoaded")) == Some(&json!(true))
 }
 
-/// Attach the observation to the session. Unobserved outcomes disclaim native state.
-pub fn annotate(session: Value, outcome: &Continuation, session_id: &str, now_ms: i64) -> Value {
+/// Replace `meta` fields in place; a null session stays null.
+fn with_meta(session: Value, update: impl FnOnce(&mut Row)) -> Value {
     if session.is_null() {
         return session;
     }
@@ -397,26 +428,41 @@ pub fn annotate(session: Value, outcome: &Continuation, session_id: &str, now_ms
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    meta.insert("nativeStateObserved".into(), json!(false));
-    match outcome {
-        Continuation::Unavailable => {}
-        Continuation::HumanStop => {
-            meta.insert("humanStop".into(), json!(true));
-        }
-        Continuation::ColdPreparable { fingerprint } => {
-            meta.insert("nativeLoaded".into(), json!(false));
-            meta.insert(
-                "nativeColdContinuation".into(),
-                json!({
-                    "contract": CONTRACT, "sessionId": session_id, "state": "cold_preparable",
-                    "fingerprint": fingerprint, "observedAtMs": now_ms,
-                }),
-            );
-        }
-    }
+    update(&mut meta);
     let mut out = session.as_object().cloned().unwrap_or_default();
     out.insert("meta".into(), Value::Object(meta));
     Value::Object(out)
+}
+
+/// Attach the observation to the session. Unobserved outcomes disclaim native state.
+pub fn annotate(session: Value, outcome: &Continuation, session_id: &str, now_ms: i64) -> Value {
+    with_meta(session, |meta| {
+        meta.insert("nativeStateObserved".into(), json!(false));
+        match outcome {
+            Continuation::Unavailable => {}
+            Continuation::HumanStop => {
+                meta.insert("humanStop".into(), json!(true));
+            }
+            Continuation::ColdPreparable { fingerprint } => {
+                meta.insert("nativeLoaded".into(), json!(false));
+                meta.insert(
+                    "nativeColdContinuation".into(),
+                    json!({
+                        "contract": CONTRACT, "sessionId": session_id, "state": "cold_preparable",
+                        "fingerprint": fingerprint, "observedAtMs": now_ms,
+                    }),
+                );
+            }
+        }
+    })
+}
+
+/// Live-loaded session from a fresh read. The TS `getSession` sets `nativeLoaded:true`
+/// after a successful `readSession`, so the Rust Loaded branch must say the same.
+pub fn mark_loaded(session: Value) -> Value {
+    with_meta(session, |meta| {
+        meta.insert("nativeLoaded".into(), json!(true));
+    })
 }
 
 /// The capability value advertised by a process; the cold contract only when wired.

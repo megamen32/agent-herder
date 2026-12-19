@@ -3,9 +3,23 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 
 #[test]
 fn zcode_launcher_caps_match_its_initialize_handshake() {
-    let caps = crate::domain::harness_caps::HarnessCaps::from_init(&profile(false).initialize_result()).unwrap();
-    assert!(caps.stop_fence && caps.stop_check_idle && caps.observe_held && caps.resume_loaded && caps.fleet_bypass);
-    assert!(caps.semantic_recovery && caps.quota_fallback && caps.inventory && caps.native_inventory && caps.reconcile_inventory);
+    let caps =
+        crate::domain::harness_caps::HarnessCaps::from_init(&profile(false).initialize_result())
+            .unwrap();
+    assert!(
+        caps.stop_fence
+            && caps.stop_check_idle
+            && caps.observe_held
+            && caps.resume_loaded
+            && caps.fleet_bypass
+    );
+    assert!(
+        caps.semantic_recovery
+            && caps.quota_fallback
+            && caps.inventory
+            && caps.native_inventory
+            && caps.reconcile_inventory
+    );
     assert!(!caps.adopt_running && !caps.retry_busy_writer && !caps.settle_completed);
 }
 
@@ -146,7 +160,13 @@ fn existing_runtime_only() {
 #[test]
 fn archive_session_is_advertised_by_the_observer_profile() {
     let methods = profile(false).initialize_result()["capabilities"]["methods"].clone();
-    assert!(methods.as_array().unwrap().iter().any(|m| m == "archiveSession"));
+    assert!(
+        methods
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m == "archiveSession")
+    );
 }
 
 #[test]
@@ -217,7 +237,9 @@ fn cold_observer(dir: &std::path::Path, cold: bool) -> Observer {
         tasks,
         native: crate::adapters::zcode::cold_read::tests::native_db(dir),
         window_ms: 300000,
-        cold_queue: cold.then(|| ColdQueue { held: Box::new(|_| Some(false)) }),
+        cold_queue: cold.then(|| ColdQueue {
+            held: Box::new(|_| Some(false)),
+        }),
     }
 }
 
@@ -230,7 +252,9 @@ fn cold_read_is_advertised_only_with_its_source_and_fails_open_when_runtime_is_a
     let run = |cold: bool| {
         let dir = tempfile::tempdir().unwrap();
         let observer = cold_observer(dir.path(), cold);
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
         let mut out = vec![];
         stdio::serve(&profile(cold), &input[..], &mut out, |call| {
             rt.block_on(observer.invoke(call, &|_| None))
@@ -243,14 +267,36 @@ fn cold_read_is_advertised_only_with_its_source_and_fails_open_when_runtime_is_a
             .collect::<Vec<_>>()
     };
     let wired = run(true);
-    assert_eq!(wired[0]["result"]["capabilities"]["nativeAutomaticContinuation"], cold_continuation::CONTRACT);
-    assert!(wired[0]["result"]["capabilities"]["methods"].as_array().unwrap().iter().any(|m| m == "getQueuedContinuationState"));
+    assert_eq!(
+        wired[0]["result"]["capabilities"]["nativeAutomaticContinuation"],
+        cold_continuation::CONTRACT
+    );
+    assert!(
+        wired[0]["result"]["capabilities"]["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m == "getQueuedContinuationState")
+    );
     assert_eq!(wired[2]["result"]["id"], "s1");
     assert_eq!(wired[2]["result"]["meta"]["nativeStateObserved"], false);
-    assert!(wired[2]["result"]["meta"].get("nativeColdContinuation").is_none());
+    assert!(
+        wired[2]["result"]["meta"]
+            .get("nativeColdContinuation")
+            .is_none()
+    );
 
     let unwired = run(false);
-    assert_eq!(unwired[0]["result"]["capabilities"]["nativeAutomaticContinuation"], "unsupported-no-idle-admission-v1");
-    assert!(!unwired[0]["result"]["capabilities"]["methods"].as_array().unwrap().iter().any(|m| m == "getQueuedContinuationState"));
+    assert_eq!(
+        unwired[0]["result"]["capabilities"]["nativeAutomaticContinuation"],
+        "unsupported-no-idle-admission-v1"
+    );
+    assert!(
+        !unwired[0]["result"]["capabilities"]["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m == "getQueuedContinuationState")
+    );
     assert_eq!(unwired[2]["error"]["code"], -32601);
 }

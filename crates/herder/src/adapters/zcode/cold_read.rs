@@ -1,6 +1,8 @@
 //! Effect edge of the ZCode cold Queue read. One read-only SQLite transaction and
 //! one existing-only `readSession` probe; every decision lives in `cold_continuation`.
-use super::cold_continuation::{self, Failure, MAX_ROWS, Persisted, Preflight, Probe, Row};
+use super::cold_continuation::{
+    self, Failure, MAX_ROWS, Persisted, Preflight, Probe, Row, Size, Sizes,
+};
 use super::connection::{ZcodeConnection, ZcodeConnectionError, ZcodeInstance};
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde_json::{Value, json};
@@ -31,6 +33,11 @@ const MODEL_ROWS: &str =
     "SELECT data FROM session_entry WHERE session_id=?1 AND type='runtime/model_selection'";
 const MESSAGES: &str = "SELECT id,sequence,time_created,time_updated,data FROM message WHERE session_id=?1 ORDER BY sequence,id";
 const PARTS: &str = "SELECT id,message_id,sequence,time_created,time_updated,data FROM part WHERE session_id=?1 ORDER BY message_id,sequence,id";
+const MODEL_SIZE: &str = "SELECT COUNT(*),COALESCE(SUM(LENGTH(CAST(data AS BLOB))),0) FROM session_entry WHERE session_id=?1 AND type='runtime/model_selection'";
+const MESSAGE_SIZE: &str =
+    "SELECT COUNT(*),COALESCE(SUM(LENGTH(CAST(data AS BLOB))),0) FROM message WHERE session_id=?1";
+const PART_SIZE: &str =
+    "SELECT COUNT(*),COALESCE(SUM(LENGTH(CAST(data AS BLOB))),0) FROM part WHERE session_id=?1";
 
 /// Column values as JSON. Blobs keep their exact bytes in hex so the fingerprint
 /// still changes when they do, and they never satisfy a text check.
@@ -63,12 +70,31 @@ fn query(db: &Connection, sql: &str, session: &str) -> rusqlite::Result<Vec<Row>
     Ok(out)
 }
 
-/// Exact read transaction over the native store. Any SQL failure is a source failure.
+fn size(db: &Connection, sql: &str, session: &str) -> rusqlite::Result<Size> {
+    db.query_row(sql, [session], |row| {
+        Ok(Size {
+            rows: row.get(0)?,
+            bytes: row.get(1)?,
+        })
+    })
+}
+
+/// Exact read transaction over the native store. Sizes are measured first and the
+/// content is fetched only when the pure gate passes. Any SQL failure is a source failure.
 pub fn read_persisted(db_path: &Path, session: &str) -> Result<Persisted, Failure> {
-    let open = || -> rusqlite::Result<Persisted> {
+    let open = || -> rusqlite::Result<Result<Persisted, Failure>> {
         let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(LOCK_WAIT)?;
         db.execute_batch("BEGIN")?;
+        let sizes = Sizes {
+            model: size(&db, MODEL_SIZE, session)?,
+            messages: size(&db, MESSAGE_SIZE, session)?,
+            parts: size(&db, PART_SIZE, session)?,
+        };
+        if let Err(code) = cold_continuation::size_gate(sizes) {
+            db.execute_batch("ROLLBACK")?;
+            return Ok(Err(code));
+        }
         let read = |sql: &str| query(&db, sql, session);
         let persisted = Persisted {
             session: read(SESSION)?.into_iter().next(),
@@ -83,9 +109,9 @@ pub fn read_persisted(db_path: &Path, session: &str) -> Result<Persisted, Failur
             parts: read(PARTS)?,
         };
         db.execute_batch("COMMIT")?;
-        Ok(persisted)
+        Ok(Ok(persisted))
     };
-    open().map_err(|_| Failure::SourceUnavailable)
+    open().unwrap_or(Err(Failure::SourceUnavailable))
 }
 
 /// Eligibility proof for one session. The native store is opened read-only.

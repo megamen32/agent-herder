@@ -45,8 +45,24 @@ fn profile(cold: bool) -> Profile<'static> {
     if cold {
         methods.push("getQueuedContinuationState");
     }
-    Profile::new("zcode", &methods).expect("known AHAP methods")
-        .with_launcher_caps(&["quickSnapshot", "quickDirectFirst", "noSessionConvert", "coldTransportRecovery", "stopFence", "stopCheckIdle", "observeHeld", "resumeLoaded", "fleetBypass", "semanticRecovery", "quotaFallback", "inventory", "nativeInventory", "reconcileInventory"])
+    Profile::new("zcode", &methods)
+        .expect("known AHAP methods")
+        .with_launcher_caps(&[
+            "quickSnapshot",
+            "quickDirectFirst",
+            "noSessionConvert",
+            "coldTransportRecovery",
+            "stopFence",
+            "stopCheckIdle",
+            "observeHeld",
+            "resumeLoaded",
+            "fleetBypass",
+            "semanticRecovery",
+            "quotaFallback",
+            "inventory",
+            "nativeInventory",
+            "reconcileInventory",
+        ])
         .with_native_continuation(cold_continuation::native_continuation(cold))
 }
 
@@ -369,9 +385,14 @@ impl Observer {
         if session.is_null() || cold_continuation::already_loaded(&session) {
             return Ok(session);
         }
-        let now = DateTime::<Utc>::from(SystemTime::now()).timestamp_millis();
         let Ok(before) = cold_read::preflight(&self.native, &id) else {
-            return Ok(cold_continuation::annotate(session, &Continuation::Unavailable, &id, now));
+            // Unavailable emits no observedAtMs, so no clock is read here.
+            return Ok(cold_continuation::annotate(
+                session,
+                &Continuation::Unavailable,
+                &id,
+                0,
+            ));
         };
         let probe = cold_read::probe_live(self.instance.clone(), &before.workspace_path, &id).await;
         let held = match probe {
@@ -379,13 +400,18 @@ impl Observer {
             Probe::Loaded | Probe::Unavailable => None,
         };
         let outcome = match cold_continuation::probe_step(probe, held) {
-            Step::Loaded => return Ok(json!(self.session_rows(call, lifecycle)?.into_iter().next())),
+            Step::Loaded => {
+                let fresh = json!(self.session_rows(call, lifecycle)?.into_iter().next());
+                return Ok(cold_continuation::mark_loaded(fresh));
+            }
             Step::Unavailable => Continuation::Unavailable,
             Step::HumanStop => Continuation::HumanStop,
             Step::CompareFresh => {
                 cold_continuation::verdict(&before, &cold_read::preflight(&self.native, &id))
             }
         };
+        // Stamped after the fresh proof, right before annotate: the consumer trusts this time.
+        let now = DateTime::<Utc>::from(SystemTime::now()).timestamp_millis();
         Ok(cold_continuation::annotate(session, &outcome, &id, now))
     }
 

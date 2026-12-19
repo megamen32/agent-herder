@@ -54,3 +54,18 @@ fn missing_native_schema_is_an_unavailable_source_not_an_eligible_one() {
         Err(Failure::SourceUnavailable)
     );
 }
+
+#[test]
+fn oversized_history_is_refused_by_the_size_gate_before_content_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = native_db(dir.path());
+    let oversized = "x".repeat(16 * 1024 * 1024 + 1);
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "insert into message values('s1','m2',2,1,1,?1)",
+            [oversized.as_str()],
+        )
+        .unwrap();
+    assert_eq!(preflight(&path, "s1"), Err(Failure::SourceUnbounded));
+}

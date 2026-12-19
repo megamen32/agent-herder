@@ -419,3 +419,60 @@ fn capability_is_the_cold_contract_only_when_the_cold_source_is_wired() {
         "unsupported-no-idle-admission-v1"
     );
 }
+
+fn size(rows: i64, bytes: i64) -> Size {
+    Size { rows, bytes }
+}
+
+#[test]
+fn size_gate_limits_match_the_ts_proof_and_the_first_failure_wins() {
+    let max_model = MAX_MODEL_BYTES as i64;
+    let max_rows = MAX_ROWS as i64;
+    let max_history = MAX_HISTORY_BYTES as i64;
+    let sizes = |model: i64, messages: Size, parts: Size| Sizes {
+        model: size(1, model),
+        messages,
+        parts,
+    };
+    let cases = [
+        (sizes(max_model, size(max_rows, 0), size(0, 0)), Ok(())),
+        (
+            sizes(max_model + 1, size(0, 0), size(0, 0)),
+            Err(Failure::ModelUnverified),
+        ),
+        (
+            sizes(0, size(max_rows + 1, 0), size(0, 0)),
+            Err(Failure::SourceUnbounded),
+        ),
+        (
+            sizes(0, size(0, 0), size(max_rows + 1, 0)),
+            Err(Failure::SourceUnbounded),
+        ),
+        (sizes(0, size(1, max_history), size(0, 0)), Ok(())),
+        (
+            sizes(0, size(1, max_history - 9), size(1, 10)),
+            Err(Failure::SourceUnbounded),
+        ),
+        (
+            sizes(max_model + 1, size(max_rows + 1, 0), size(0, 0)),
+            Err(Failure::ModelUnverified),
+        ),
+        (Sizes::default(), Ok(())),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(size_gate(input), expected, "{input:?}");
+    }
+}
+
+#[test]
+fn mark_loaded_sets_native_loaded_and_keeps_the_rest_of_the_session() {
+    assert_eq!(mark_loaded(Value::Null), Value::Null);
+    let loaded = mark_loaded(json!({"id":"s1","meta":{"humanStop":false}}));
+    assert_eq!(loaded["meta"]["nativeLoaded"], json!(true));
+    assert_eq!(loaded["meta"]["humanStop"], json!(false));
+    assert_eq!(loaded["id"], json!("s1"));
+    assert_eq!(
+        mark_loaded(json!({"id":"s2"}))["meta"],
+        json!({"nativeLoaded":true})
+    );
+}
