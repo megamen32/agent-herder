@@ -263,3 +263,79 @@ fn attachment_only_input_respects_the_native_composer() {
         Err(RpcError::Invalid)
     );
 }
+
+/// A create that stays in flight for minutes (the receipt wait) must not hold a listing or a read
+/// back, and the calls that are not reads keep their order.
+#[tokio::test]
+async fn a_read_is_answered_while_a_write_is_in_flight_and_writes_keep_their_order() {
+    use super::serve::{Dispatcher, serve_with};
+    use std::sync::Arc;
+    use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, sync::Notify, time::{Duration, timeout}};
+
+    struct Fake {
+        started: Arc<Notify>,
+        gate: Arc<Notify>,
+        order: Vec<String>,
+    }
+    impl Dispatcher for Fake {
+        type Busy = ();
+        fn busy(&self) {}
+        fn answer_while_busy(_: &(), method: &str, _: &Value) -> Option<Result<Value, RpcError>> {
+            match method {
+                "listSessions" => Some(Ok(json!(["drafts only"]))),
+                "getSession" | "getSessionMessages" => Some(Err(RpcError::Unavailable)),
+                _ => None,
+            }
+        }
+        async fn dispatch(&mut self, method: &str, _: &Value) -> Result<Value, RpcError> {
+            self.order.push(method.to_owned());
+            if method == "createSession" {
+                self.started.notify_one();
+                self.gate.notified().await;
+            }
+            Ok(json!({"method": method}))
+        }
+        async fn tab_ask(&self, _: &Value) -> Value {
+            Value::Null
+        }
+        async fn finish(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    tokio::task::LocalSet::new().run_until(async {
+        let (started, gate) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let (read, mut write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let mut fake = Fake { started: started.clone(), gate: gate.clone(), order: Vec::new() };
+        let serving = tokio::task::spawn_local(async move {
+            serve_with(&mut fake, BufReader::new(server_read), server_write, Duration::from_millis(100)).await.unwrap();
+            fake.order
+        });
+        let send = |id: u64, method: &str| format!("{}\n", json!({"jsonrpc":"2.0","id":id,"method":method,"params":{}}));
+        write.write_all(send(1, "createSession").as_bytes()).await.unwrap();
+        timeout(Duration::from_secs(5), started.notified()).await.expect("the create started");
+        for (id, method) in [(2, "listSessions"), (3, "getSession"), (4, "sendMessage"), (5, "archiveSession")] {
+            write.write_all(send(id, method).as_bytes()).await.unwrap();
+        }
+        let mut lines = BufReader::new(read).lines();
+        async fn read_json<R: tokio::io::AsyncBufRead + Unpin>(lines: &mut tokio::io::Lines<R>) -> Value {
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap()
+        }
+        // While the create is in flight: the two reads are answered, in order, and nothing else.
+        let list = timeout(Duration::from_secs(5), read_json(&mut lines)).await.expect("the listing was answered while the create waited");
+        assert_eq!((list["id"].as_u64(), list["result"][0].as_str()), (Some(2), Some("drafts only")));
+        let get = timeout(Duration::from_secs(5), read_json(&mut lines)).await.expect("the read was answered while the create waited");
+        assert_eq!((get["id"].as_u64(), get["error"]["code"].as_i64()), (Some(3), Some(-32000)));
+        gate.notify_one();
+        let mut rest = Vec::new();
+        for _ in 0..3 {
+            rest.push(timeout(Duration::from_secs(5), read_json(&mut lines)).await.unwrap()["id"].as_u64().unwrap());
+        }
+        assert_eq!(rest, [1, 4, 5], "the create finishes first, then the queued calls in the order they came");
+        write.shutdown().await.unwrap();
+        let order = timeout(Duration::from_secs(5), serving).await.unwrap().unwrap();
+        assert_eq!(order, ["createSession", "sendMessage", "archiveSession"]);
+    }).await;
+}

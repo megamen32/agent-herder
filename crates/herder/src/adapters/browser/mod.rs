@@ -217,6 +217,7 @@ fn valid_config_path(value: &str) -> bool {
             .any(|part| part == std::path::Component::ParentDir)
 }
 
+#[derive(Clone)]
 struct Config {
     provider: Provider,
     identity: CdpTargetIdentity,
