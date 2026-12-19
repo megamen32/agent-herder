@@ -156,3 +156,41 @@ test('query-cache data from before an account switch is never reused', async () 
     assert.equal(fetched.length, fetches, `fetches for account ${account}`);
   }
 });
+
+test('a mounted stale query cache is refetched when the page shows prompts it lacks', async () => {
+  const hashOf = value => createHash('sha256').update(value).digest('hex');
+  const turn = (id, role, text, parent) => ({id, parent, message:{id, author:{role}, content:{content_type:'text', parts:[text]}}});
+  const stale = {conversation_id:'abc', current_node:'m', mapping:{m:turn('m','user','hello')}};
+  const fresh = {conversation_id:'abc', current_node:'n', mapping:{m:turn('m','user','hello'), n:turn('n','assistant','later','m')}};
+  const prompt = id => ({getAttribute:k=>k==='data-accepted-prompt-id'?id:null});
+  const setup = async (live, prompts) => {
+    const dataset = {themeAccountId:'A', themeUserId:'u'};
+    const state = {status:'success', dataUpdatedAt:Date.now() - 3600_000, data:stale};
+    const client = {getQueryCache:()=>({getAll:()=>[{queryKey:['chatgpt-conversation','abc'],state,isActive:()=>true}]})};
+    const fetched = [];
+    const context = vm.createContext({crypto:webcrypto,TextEncoder,TextDecoder,URL,performance,setTimeout,clearTimeout,
+      location:{origin:'https://chatgpt.com',pathname:'/c/abc',href:'https://chatgpt.com/c/abc',search:'',hash:''},
+      document:{documentElement:{dataset},querySelector:()=>({__reactFiberTest:{memoizedProps:{client}}}),querySelectorAll:()=>prompts.map(prompt)},
+      fetch:async url => {
+        fetched.push(String(url));
+        if (!live) throw Error('offline');
+        if (String(url).includes('/api/auth/session')) return Response.json({account:{id:'A'},user:{id:'u'},accessToken:'t'});
+        return Response.json(fresh);
+      }});
+    vm.runInContext('globalThis.window=globalThis',context);
+    context[Symbol.for('agent-herder.chatgpt.identity-epoch')] = {key:'A\nu', since:0};
+    const load = async file => vm.runInContext(`(${await readFile(new URL(file,import.meta.url),'utf8')})`, context);
+    const native = await load('native.js'), read = await load('read.js');
+    const result = await native(read,{op:'read',id:'abc',displayOnly:true,gateDenied:false,
+      cachePolicy:{maxAge:30000,reuse:15000,mounted:true},scope:hashOf('A')});
+    return {text:result.value.messages.map(m => m.text).join(','), fetched};
+  };
+  // (live conversation reachable, prompts on the page) -> display text, fetches
+  const knownOnly = await setup(true, ['m']);
+  assert.deepEqual([knownOnly.text, knownOnly.fetched.length], ['hello', 0]);
+  const ahead = await setup(true, ['m', 'next']);
+  assert.equal(ahead.text, 'hello,later');
+  assert.ok(ahead.fetched.some(url => url.includes('/backend-api/conversations/abc')));
+  // The live read failing keeps the cached display instead of an error.
+  assert.equal((await setup(false, ['m', 'next'])).text, 'hello');
+});

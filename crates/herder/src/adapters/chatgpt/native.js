@@ -187,9 +187,9 @@ async function chatGptNative(operation, request) {
       if (data?.conversation_id === id && data.mapping?.[data.current_node]) return data;
     }
   };
-  const conversation = async (id, turns, legacy = false) => {
+  const conversation = async (id, turns, legacy = false, fresh = false) => {
     if (!validId(id)) fail('invalid');
-    const cached = cachedConversation(id) || await observedConversation(id);
+    const cached = !fresh && (cachedConversation(id) || await observedConversation(id));
     if (cached) return cached;
     try {
       return identified(id, await get('/backend-api/conversations/' + encodeURIComponent(id) +
