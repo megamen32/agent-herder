@@ -52,14 +52,15 @@ pub fn failure_fault(failure: Failure) -> Fault {
 }
 
 /// Builds the RawTranscriptExport wire value. `bytes_base64` is standard base64.
-pub fn export(bytes: &[u8], location: &str) -> Result<Value, Fault> {
+/// `kind` is `native-api` for the snapshot read or `native-file` for the SQLite store.
+pub fn export(bytes: &[u8], kind: &str, location: &str) -> Result<Value, Fault> {
     if !fits_before_encoding(bytes.len()) {
         return Err(frame_fault());
     }
     let result = json!({
         "bytes_base64": STANDARD.encode(bytes),
         "complete": true,
-        "source": {"kind": "native-file", "location": location, "format": "json"},
+        "source": {"kind": kind, "location": location, "format": "json"},
         "timestampCoverage": "native",
         "limitations": [LIMITATION],
     });
@@ -98,7 +99,7 @@ mod tests {
 
     #[test]
     fn export_is_complete_base64_with_native_source() {
-        let result = export(b"{\"a\":1}", "/state/native.db").unwrap();
+        let result = export(b"{\"a\":1}", "native-file", "/state/native.db").unwrap();
         assert_eq!(result["bytes_base64"], "eyJhIjoxfQ==");
         assert_eq!(result["complete"], true);
         assert_eq!(
@@ -110,9 +111,18 @@ mod tests {
     }
 
     #[test]
+    fn export_reports_the_native_api_source_kind() {
+        let result = export(b"{}", "native-api", "zcode app-server session/read").unwrap();
+        assert_eq!(
+            result["source"],
+            json!({"kind": "native-api", "location": "zcode app-server session/read", "format": "json"})
+        );
+    }
+
+    #[test]
     fn export_refuses_instead_of_truncating() {
         let big = vec![b'x'; FRAME_BUDGET_BYTES];
-        let fault = export(&big, "/state/native.db").unwrap_err();
+        let fault = export(&big, "native-file", "/state/native.db").unwrap_err();
         assert_eq!(fault.code, -32001);
         assert_eq!(fault.data, None);
     }

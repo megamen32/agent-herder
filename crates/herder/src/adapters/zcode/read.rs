@@ -163,24 +163,78 @@ impl ZcodeSessionReader {
         session: &ZcodeSessionEntry,
         limit: u32,
     ) -> Result<Vec<ZcodeSessionMessage>, ZcodeReadError> {
-        if limit == 0 || limit > 200 {
-            return Err(ZcodeReadError::InvalidMessageLimit);
-        }
-        if session.address.instance != self.instance.reference
-            || session.address.native_session_id.trim().is_empty()
-            || !session.workspace_path.is_absolute()
+        check_limit(limit)?;
+        let payload = self
+            .call_native(
+                session,
+                "readSession",
+                json!({"runtimePolicy": "existing-only", "messageLimit": limit}),
+            )
+            .await?;
+        if payload
+            .get("session")
+            .and_then(|session| session.get("sessionId"))
+            .and_then(Value::as_str)
+            != Some(session.address.native_session_id.as_str())
         {
-            return Err(ZcodeReadError::InvalidSessionAddress);
+            return Err(ZcodeReadError::InvalidSessionResponse);
         }
+        normalize_messages(&payload)
+    }
 
+    /// Native `readSessionMessages`, the TS primary message read. Same address rules.
+    pub async fn read_session_messages(
+        &self,
+        session: &ZcodeSessionEntry,
+        limit: u32,
+    ) -> Result<Vec<ZcodeSessionMessage>, ZcodeReadError> {
+        check_limit(limit)?;
+        let payload = self
+            .call_native(session, "readSessionMessages", json!({"limit": limit}))
+            .await?;
+        normalize_messages(&payload)
+    }
+
+    /// Unbounded existing-only `readSession` payload for the raw export. The
+    /// identity rule is applied by the caller, never here.
+    pub async fn read_session_snapshot(
+        &self,
+        session: &ZcodeSessionEntry,
+    ) -> Result<Value, ZcodeReadError> {
+        self.call_native(
+            session,
+            "readSession",
+            json!({"runtimePolicy": "existing-only"}),
+        )
+        .await
+    }
+
+    /// One workspace-scoped native call: initialize the workspace, send `method`
+    /// with the session reference plus `extra`, and return the raw payload.
+    async fn call_native(
+        &self,
+        session: &ZcodeSessionEntry,
+        method: &str,
+        extra: Value,
+    ) -> Result<Value, ZcodeReadError> {
+        check_address(session)?;
         let workspace = session.workspace_path.to_string_lossy().into_owned();
         let workspace_ref = json!({
             "workspacePath": workspace,
             "workspaceIdentity": workspace,
             "workspaceKey": workspace,
         });
+        let args = merge(
+            json!({
+                "workspacePath": workspace,
+                "workspaceIdentity": workspace,
+                "workspaceKey": workspace,
+                "sessionId": session.address.native_session_id,
+            }),
+            extra,
+        );
         let mut connection = ZcodeConnection::open(self.instance.clone()).await?;
-        let result = async {
+        let result: Result<Value, ZcodeReadError> = async {
             connection
                 .request(
                     "zcode-agent",
@@ -190,37 +244,39 @@ impl ZcodeSessionReader {
                 )
                 .await?;
             let response = connection
-                .request(
-                    "zcode-agent",
-                    "readSession",
-                    json!([{
-                        "workspacePath": workspace,
-                        "workspaceIdentity": workspace,
-                        "workspaceKey": workspace,
-                        "sessionId": session.address.native_session_id,
-                        "runtimePolicy": "existing-only",
-                        "messageLimit": limit,
-                    }]),
-                    REQUEST_TIMEOUT,
-                )
+                .request("zcode-agent", method, json!([args]), REQUEST_TIMEOUT)
                 .await?;
-            if response
-                .payload
-                .get("session")
-                .and_then(|session| session.get("sessionId"))
-                .and_then(Value::as_str)
-                != Some(session.address.native_session_id.as_str())
-            {
-                return Err(ZcodeReadError::InvalidSessionResponse);
-            }
-            normalize_messages(&response.payload)
+            Ok(response.payload)
         }
         .await;
         let close_result = connection.close().await;
-        let messages = result?;
+        let payload = result?;
         close_result?;
-        Ok(messages)
+        Ok(payload)
     }
+}
+
+/// Adds the request-specific keys to the workspace reference; non-objects add nothing.
+fn merge(mut base: Value, extra: Value) -> Value {
+    if let (Some(target), Value::Object(extra)) = (base.as_object_mut(), extra) {
+        target.extend(extra);
+    }
+    base
+}
+
+fn check_limit(limit: u32) -> Result<(), ZcodeReadError> {
+    if limit == 0 || limit > 200 {
+        return Err(ZcodeReadError::InvalidMessageLimit);
+    }
+    Ok(())
+}
+
+fn check_address(session: &ZcodeSessionEntry) -> Result<(), ZcodeReadError> {
+    if session.address.native_session_id.trim().is_empty() || !session.workspace_path.is_absolute()
+    {
+        return Err(ZcodeReadError::InvalidSessionAddress);
+    }
+    Ok(())
 }
 
 fn normalize_messages(payload: &Value) -> Result<Vec<ZcodeSessionMessage>, ZcodeReadError> {
@@ -307,5 +363,15 @@ mod tests {
             normalize_messages(&json!({"events":[]})),
             Err(ZcodeReadError::InvalidMessagesResponse)
         );
+    }
+
+    #[test]
+    fn merge_adds_request_keys_and_ignores_non_objects() {
+        let base = json!({"sessionId": "s1"});
+        assert_eq!(
+            merge(base.clone(), json!({"runtimePolicy": "existing-only"})),
+            json!({"sessionId": "s1", "runtimePolicy": "existing-only"})
+        );
+        assert_eq!(merge(base.clone(), Value::Null), base);
     }
 }

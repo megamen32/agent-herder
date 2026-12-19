@@ -62,6 +62,7 @@ pub mod adapters {
         pub mod create;
         pub mod create_pin;
         pub mod message_view;
+        pub mod native_api;
         pub mod native_transcript;
         pub mod native_transcript_db;
         pub mod official_overlay;

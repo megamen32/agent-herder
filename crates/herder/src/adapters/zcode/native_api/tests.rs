@@ -1,0 +1,57 @@
+use super::*;
+use serde_json::json;
+
+fn snapshot(session: Value, messages: Value) -> Value {
+    json!({"session": session, "messages": messages})
+}
+
+#[test]
+fn snapshot_identity_requires_the_same_session_and_a_messages_array() {
+    let cases = [
+        (
+            "matching",
+            snapshot(json!({"sessionId": "s1"}), json!([])),
+            "s1",
+            true,
+        ),
+        (
+            "other session",
+            snapshot(json!({"sessionId": "s2"}), json!([])),
+            "s1",
+            false,
+        ),
+        ("missing session", json!({"messages": []}), "s1", false),
+        (
+            "messages not array",
+            snapshot(json!({"sessionId": "s1"}), json!({})),
+            "s1",
+            false,
+        ),
+        ("null payload", Value::Null, "s1", false),
+    ];
+    for (name, payload, id, want) in cases {
+        assert_eq!(snapshot_identity(&payload, id), want, "{name}");
+    }
+}
+
+#[test]
+fn snapshot_bytes_are_pretty_json_of_the_exact_payload_or_none() {
+    let payload = snapshot(json!({"sessionId": "s1"}), json!([{"info": {}}]));
+    let bytes = snapshot_bytes(&payload, "s1").expect("identity holds");
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    assert!(text.contains("\n  \"session\""), "two-space indent like TS");
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), payload);
+    assert_eq!(snapshot_bytes(&payload, "s2"), None);
+}
+
+#[test]
+fn primary_rows_win_only_when_non_empty_and_successful() {
+    let cases: [(Result<Vec<u8>, &str>, Option<Vec<u8>>); 3] = [
+        (Ok(vec![1]), Some(vec![1])),
+        (Ok(vec![]), None),
+        (Err("unavailable"), None),
+    ];
+    for (primary, want) in cases {
+        assert_eq!(primary_rows(primary), want);
+    }
+}
