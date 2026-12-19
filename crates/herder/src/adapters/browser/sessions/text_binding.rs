@@ -32,10 +32,7 @@ pub(super) fn may_search(key: &str, now_ms: u64) -> bool {
     true
 }
 
-/// Whitespace-insensitive form of a message, as the page may re-wrap what we typed.
-pub(super) fn normalize(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+pub(super) use crate::adapters::chatgpt::network_events::normalize;
 
 /// The newest listed conversations the attempt did not know before it clicked.
 pub(super) fn fresh(listed: &[String], boundary: &[String]) -> Vec<String> {

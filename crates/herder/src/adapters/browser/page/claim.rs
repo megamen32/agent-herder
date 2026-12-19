@@ -49,6 +49,26 @@ impl PageConnection {
         }
     }
 
+    /// Arm the network script of a tab we created, then load the page again so that the script
+    /// runs before page code (the page keeps its own reference to `fetch`). Fail open.
+    async fn arm_network_script(&mut self, origin: &str) {
+        if origin != "https://chatgpt.com" || !self.install_network_script().await {
+            return;
+        }
+        let _ = self.evaluate("window.__herderBoot = true").await;
+        let _ = self.evaluate("location.reload()").await;
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline {
+            // `false` only while the old document is still there.
+            match self.evaluate("typeof window.__herderBoot === 'undefined'").await {
+                Ok(done) if done.as_bool() != Some(false) => break,
+                _ => tokio::time::sleep(Duration::from_millis(250)).await,
+            }
+        }
+        let _ = self.wait_for_origin(origin).await;
+        self.wait_for_root().await;
+    }
+
     pub(in crate::adapters::browser) fn anchor(
         link: ExtensionLink,
         identity: CdpTargetIdentity,
@@ -148,6 +168,9 @@ impl PageConnection {
         } else {
             Ok(true)
         };
+        if created && matches!(ready, Ok(true)) {
+            connection.arm_network_script(origin).await;
+        }
         match ready {
             Ok(true) => match connection.prepare_background_tab().await {
                 Ok(()) => Ok(connection),

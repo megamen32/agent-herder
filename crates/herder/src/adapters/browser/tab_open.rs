@@ -242,6 +242,8 @@ mod tests {
                 "browser_tab_claim" => json!({"lease":{"leaseId":"lease"},"sessionId":"session"}),
                 "browser_tab_label_set" => json!({"bound":!self.fail_label}),
                 "browser_tab_release" => Value::Null,
+                // The network script is not armed in these fixtures: the flow stays as it was.
+                "browser_script_save" | "browser_script_delete" => json!({"armed": false}),
                 "browser_tabs" if args["action"] == "close" => json!({"closed":true}),
                 "browser_cdp" if args["method"] == "Runtime.evaluate" => {
                     let expression = args["params"]["expression"].as_str().unwrap();

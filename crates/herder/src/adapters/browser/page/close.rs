@@ -51,6 +51,8 @@ impl PageConnection {
                 created: true,
                 ..
             } => {
+                // Armed at creation; it also ends with the lease, so this is only tidiness.
+                let _ = call_mcp_blocking(mcp.clone(), "browser_script_delete", json!({"name": super::network::script_name(tab)})).await;
                 if renew_lease(&mcp, &browser_id, &session_id, tab, &mut lease)
                     .await
                     .is_ok()
