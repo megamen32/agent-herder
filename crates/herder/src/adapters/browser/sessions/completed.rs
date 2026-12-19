@@ -196,14 +196,19 @@ async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit:
     if config.provider != Provider::ChatGpt || config.bezbrowser.is_none() {
         return Err(RpcError::Missing);
     }
-    let mut page = tab_open::open(config, super::super::tab_choice::Intent::Fresh).await?;
-    if let Err(error) = page.open_conversation(remote).await {
-        page.close_created().await;
-        return Err(error);
-    }
-    let result = page.messages(remote, session, limit).await;
-    page.close_created().await;
-    result
+    let (remote, session) = (remote.to_owned(), session.to_owned());
+    super::bounded_read::within(
+        super::bounded_read::BUDGET,
+        tab_open::open(config, super::super::tab_choice::Intent::Fresh),
+        move |page: &mut Page| {
+            Box::pin(async move {
+                page.open_conversation(&remote).await?;
+                page.messages(&remote, &session, limit).await
+            })
+        },
+        |page| Box::pin(page.close_created()),
+    )
+    .await
 }
 
 // Only an explicit send may restore an evicted chat; a read opens a short-lived tab only for a bound conversation.
