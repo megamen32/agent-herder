@@ -11,6 +11,10 @@ const PENDING: &[&str] = &[
     "/api/composer/transcription",
     "/api/fs/dirs",
     "/api/model-launch-verdict",
+    "/api/session-autocompact",
+    "/api/session-autostart",
+    "/api/session-autostart/harnesses/{x}",
+    "/api/session-autostart/sessions/{x}/{x}",
     "/api/session-files",
     "/api/session-files/{x}",
     "/api/session-images",
@@ -25,6 +29,11 @@ const PENDING: &[&str] = &[
     "/api/sessions/{x}/{x}/convert",
     "/api/sessions/{x}/{x}/inspect",
     "/api/sessions/{x}/{x}/visualization",
+    "/api/sessions/{x}/{x}/message-queue/{x}",
+    "/api/sessions/{x}/{x}/model",
+    "/api/sessions/{x}/{x}/permissions",
+    "/api/sessions/{x}/{x}/permissions/{x}",
+    "/api/sessions/{x}/{x}/stop",
 ];
 
 /// Literals that look like API paths but are not requests to this server:
