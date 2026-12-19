@@ -213,6 +213,11 @@ async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit:
                 diag_emit(&stage_line("navigate", started, opened.as_ref().map(|_| ())));
                 opened?;
                 let rows = page.messages(&remote, &session, limit).await;
+                if rows.is_err() && let Page::ChatGpt(reader) = &mut *page {
+                    // The RPC error hides the cause; ask the reader once more for the diag line only.
+                    let cause = reader.read_conversation(&remote).await.err();
+                    diag_emit(&format!("chatgpt read-open cause={:?}", cause.map(|e| format!("{e:?}").chars().take(160).collect::<String>())));
+                }
                 diag_emit(&stage_line("messages", started, rows.as_ref().map(|_| ())));
                 rows
             })
