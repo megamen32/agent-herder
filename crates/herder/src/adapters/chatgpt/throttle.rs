@@ -211,6 +211,12 @@ pub(super) fn blocked_result(
         .ok_or(super::ChatGptReadError::InvalidResponse)
 }
 
+/// One diag line when a 429 arms the profile cooldown: which attempt, until when, what the server asked for.
+fn armed_line(attempt: u8, until: u64, header: Option<&str>) -> String {
+    let header: String = header.unwrap_or("-").chars().filter(|c| c.is_ascii_graphic()).take(40).collect();
+    format!("chatgpt cooldown armed attempt={} until={until} retry_after={header}", attempt.saturating_add(1).min(4))
+}
+
 pub(super) fn block(mut file: File, header: Option<&str>) -> std::io::Result<u64> {
     let time = now();
     // Keep a cross-process failure marker even if the disk accepts zero bytes.
@@ -224,6 +230,7 @@ pub(super) fn block(mut file: File, header: Option<&str>) -> std::io::Result<u64
         .unwrap_or_default()
         .subsec_nanos();
     let until = time.saturating_add(backoff(attempt, entropy.into(), header, time));
+    super::diag_emit(&armed_line(attempt, until, header));
     file.rewind()?;
     write!(file, "{until:020}:{}", attempt.saturating_add(1).min(4))?;
     let len = file.stream_position()?;
@@ -237,6 +244,17 @@ pub(super) fn block(mut file: File, header: Option<&str>) -> std::io::Result<u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_the_armed_line_names_attempt_end_and_server_hint_and_nothing_else() {
+        for (attempt, header, expected) in [
+            (0, None, "chatgpt cooldown armed attempt=1 until=99 retry_after=-"),
+            (3, Some("120"), "chatgpt cooldown armed attempt=4 until=99 retry_after=120"),
+            (9, Some("a b\nc"), "chatgpt cooldown armed attempt=4 until=99 retry_after=abc"),
+        ] {
+            assert_eq!(armed_line(attempt, 99, header), expected);
+        }
+    }
 
     #[test]
     fn cooldown_formats_fail_closed_on_invalid_counters() {
