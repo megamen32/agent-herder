@@ -258,17 +258,25 @@ pub(super) async fn list(
     Ok(Json(result))
 }
 
+/// `ok` — full coverage; `partial` — sessions were read but coverage is incomplete (still shown); `error` — nothing readable.
+fn rescan_status(listing: &Value) -> &'static str {
+    if !listing["sessions"].is_array() {
+        "error"
+    } else if listing["complete"] == true && listing["native_coverage_complete"] != false {
+        "ok"
+    } else {
+        "partial"
+    }
+}
+
 pub(super) async fn rescan(
     State(panel): State<Panel>,
     axum::Extension(events): axum::Extension<super::events::Journal>,
 ) -> Result<Json<Value>, Error> {
     let listing = panel.call("session_list", json!({})).await?;
-    let available = listing["sessions"].is_array()
-        && listing["complete"] == true
-        && listing["native_coverage_complete"] != false;
     events.changed("herder://sessions");
     Ok(Json(
-        json!({"results":[{"harness":panel.harness,"status":if available {"ok"} else {"error"}}]}),
+        json!({"results":[{"harness":panel.harness,"status":rescan_status(&listing)}]}),
     ))
 }
 
@@ -356,5 +364,54 @@ mod tests {
         );
         assert_eq!(result["total"], 2);
         assert_eq!(result["applied"]["project"], "");
+    }
+    #[test]
+    fn activity_order_is_total_when_some_rows_have_no_last_activity() {
+        let dated = |id: &str, at: &str| {
+            let mut r = row(id);
+            r["lastActivity"] = json!(at);
+            r
+        };
+        let rows = [
+            dated("z-new", "2026-12-18T00:00:00Z"),
+            dated("a-old", "2026-12-01T00:00:00Z"),
+            row("m-undated"),
+        ];
+        // transitivity: a<=b and b<=c must give a<=c, for every triple
+        for a in &rows {
+            for b in &rows {
+                for c in &rows {
+                    if compare(a, b, "activity") != Ordering::Greater
+                        && compare(b, c, "activity") != Ordering::Greater
+                    {
+                        assert_ne!(compare(a, c, "activity"), Ordering::Greater);
+                    }
+                }
+            }
+        }
+        // a large mixed listing sorts without panicking: newest first, undated last
+        let mut many: Vec<Value> = (0..1500)
+            .map(|i| {
+                if i % 3 == 0 {
+                    row(&format!("u{i}"))
+                } else {
+                    dated(&format!("d{i}"), &format!("2026-12-{:02}T00:00:{:02}Z", 1 + i % 28, i % 60))
+                }
+            })
+            .collect();
+        many.sort_by(|a, b| compare(a, b, "activity"));
+        let first_undated = many.iter().position(|r| r.get("lastActivity").is_none()).unwrap();
+        assert!(many[first_undated..].iter().all(|r| r.get("lastActivity").is_none()));
+    }
+    #[test]
+    fn rescan_reports_partial_coverage_as_partial_not_error() {
+        let ok = json!({"sessions":[],"complete":true});
+        let partial = json!({"sessions":[{"id":"a"}],"complete":false});
+        let native = json!({"sessions":[{"id":"a"}],"complete":true,"native_coverage_complete":false});
+        assert_eq!(rescan_status(&ok), "ok");
+        assert_eq!(rescan_status(&partial), "partial");
+        assert_eq!(rescan_status(&native), "partial");
+        assert_eq!(rescan_status(&json!({"error":"x"})), "error");
+        assert_eq!(rescan_status(&json!({"sessions":"no"})), "error");
     }
 }
