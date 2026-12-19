@@ -13,10 +13,12 @@ impl Sessions {
         files: &[BrowserAttachment],
     ) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::BeforeSend;
-        let _home = (config.provider == Provider::ChatGpt)
-            .then(|| self.drafts.home_lease())
-            .transpose()
-            .map_err(|_| BeforeSend)?;
+        let _home = if config.provider == Provider::ChatGpt {
+            let until = (Instant::now() + super::lease_wait::QUEUE_WAIT).min(deadline);
+            Some(super::lease_wait::acquire(until, || self.drafts.home_lease()).await.map_err(|_| BeforeSend)?)
+        } else {
+            None
+        };
         if config.provider == Provider::ChatGpt {
             self.restore_previous_foreign(config, key).await?;
         }
