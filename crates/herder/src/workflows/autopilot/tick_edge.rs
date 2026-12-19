@@ -12,9 +12,12 @@ use super::{
     live_run::{self, Settled},
     production_ask,
     production_edges::{Chat, Production},
+    role_chats,
+    role_guard,
     roles::{self, Reservation},
     settings,
     tick_loop::{self, Account},
+    visibility,
 };
 use crate::adapters::cdp::CdpTargetIdentity;
 use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
@@ -185,9 +188,25 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         swept = true;
         let definition = selected(&app.workflows)?;
         let runs = production_ask::run_views(app)?;
+        // The configured summarizer and leader are resolved through the owner's session registry on
+        // every sweep. An unresolved reference only warns (fail open); see role_chats.rs.
+        let resolver = role_chats::RegistryRoleChats { db: app.session_db.clone() };
+        let role_refs = role_chats::resolve_roles(&resolver, account);
+        warnings.extend(role_guard::unresolved_warning(&account.profile, &role_refs));
+        let role_ids = role_guard::role_chats(&role_refs);
+        warnings.extend(visibility::sweep_warning(&account.profile, sweep.found.len()));
+        let discovered: Vec<Option<String>> = sweep.found.iter().map(|found| found.chat.clone()).collect();
+        let (to_settle, guard_warnings) = role_chats::settle_chats(&discovered, &role_ids);
+        warnings.extend(guard_warnings);
         for found in &sweep.found {
+            warnings.extend(visibility::found_warning(&account.profile, found.chat.as_deref(), &found.result));
             let Some(chat) = &found.chat else { continue };
-            settle(app, &definition, account, &binding.mcp, &identity, chat, &found.result, &runs, now_ms).await?;
+            if !to_settle.contains(chat) {
+                continue;
+            }
+            let (_, chat_warnings) =
+                settle(app, &definition, account, &binding.mcp, &identity, chat, &found.result, &runs, now_ms).await?;
+            warnings.extend(chat_warnings);
             settled += 1;
         }
     }
@@ -214,7 +233,8 @@ fn other_reservations(repository: &WorkflowRepository, own_key: &str) -> io::Res
 }
 
 /// Effect: one chat. Re-drives asks that never got a run, then runs one CAS step over the
-/// observation of the chat's already-open tab.
+/// observation of the chat's already-open tab. Returns the outcome and the warnings that explain
+/// anything the sweep could not start or had to leave untouched.
 #[allow(clippy::too_many_arguments)]
 async fn settle(
     app: &WorkflowApplication,
@@ -226,7 +246,7 @@ async fn settle(
     reading: &Result<Option<ConversationSnapshot>, PassiveError>,
     runs: &[RunView],
     now_ms: u64,
-) -> Result<Settled, String> {
+) -> Result<(Settled, Vec<String>), String> {
     let edge = WorkflowEdge {
         application: app,
         selected: definition.clone(),
@@ -247,17 +267,32 @@ async fn settle(
     let (record, _): (ChatRecord, _) = edge
         .load(&account.profile, chat)
         .map_err(|error| error.to_string())?;
+    let mut warnings: Vec<String> = match reading {
+        Ok(Some(snapshot)) => {
+            visibility::first_sweep_warning(chat, record.cursor.as_deref(), &snapshot.messages, &record.runtime.own_ids)
+                .into_iter()
+                .collect()
+        }
+        _ => Vec::new(),
+    };
     // A failed admission leaves the intent pending; the next tick tries it again.
     let _ = live::execute(&production, &tick_loop::redrive_asks(&record.runtime.pending, runs)).await;
     let others = other_reservations(&app.workflows, &edge::key(&account.profile, chat))
         .map_err(|error| error.to_string())?;
     let candidate = account.reservation();
     let callback = account.callback.as_deref();
-    live_run::run_once(true, &edge, &production, &account.profile, chat, now_ms, |record| {
+    let settled = live_run::run_once(true, &edge, &production, &account.profile, chat, now_ms, |record| {
         tick_loop::observe(record, reading, &candidate, &others, callback, runs, 0)
     })
     .await
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    if settled == Settled::Conflict {
+        warnings.push(format!("chat {chat}: state changed during the sweep; retried on the next minute"));
+    }
+    if let Ok((after, _)) = edge.load(&account.profile, chat) {
+        warnings.extend(visibility::blocked_warning(chat, &after));
+    }
+    Ok((settled, warnings))
 }
 
 #[cfg(test)]
@@ -284,6 +319,31 @@ mod tests {
         assert_eq!(automations[0].trigger.cron.as_deref(), Some("* * * * *"));
         assert!(automations[0].enabled);
     }
+    #[test]
+    fn autopilot_tick_edge_role_chat_in_the_sweep_is_skipped_and_not_counted() {
+        let account = Account {
+            profile: "maha".into(),
+            account: "a".into(),
+            worker: "w".into(),
+            summarizer: "session:sum".into(),
+            leader: "session:lead".into(),
+            callback: None,
+        };
+        let resolver = role_chats::FixedRoles(vec![
+            ("session:sum", "summarizer-chat"),
+            ("session:lead", "leader-chat"),
+        ]);
+        let roles = role_chats::resolve_roles(&resolver, &account);
+        let role_ids = role_guard::role_chats(&roles);
+        // The owner typed /autopilot in the leader chat: the sweep discovers it next to a work chat.
+        let discovered = vec![Some("leader-chat".to_owned()), Some("work-chat".to_owned())];
+        let (settle, warnings) = role_chats::settle_chats(&discovered, &role_ids);
+        assert_eq!(settle, vec!["work-chat".to_owned()]);
+        assert_eq!(settle.len(), 1, "only the work chat is counted as settled");
+        assert_eq!(warnings, vec!["chat leader-chat is a configured autopilot role; not started".to_owned()]);
+        assert_eq!(role_guard::unresolved_warning(&account.profile, &roles), None);
+    }
+
     #[test]
     fn autopilot_tick_edge_disabling_disables_the_existing_cron_once() {
         let directory = tempfile::tempdir().unwrap();

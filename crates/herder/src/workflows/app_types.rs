@@ -22,6 +22,8 @@ pub struct WorkflowApplication {
     pub(crate) resource_transport: Option<Arc<dyn WorkflowResourceTransport>>,
     pub(crate) native_exec: Option<Arc<NativeExec>>,
     pub(crate) run_directory: PathBuf,
+    /// The owner's state database, which holds the session registry the autopilot role guard reads.
+    pub(crate) session_db: Option<PathBuf>,
     #[cfg(target_os = "linux")]
     pub(super) isolated_repair: Option<Arc<coderabbit::OwnerRepair>>,
 }
