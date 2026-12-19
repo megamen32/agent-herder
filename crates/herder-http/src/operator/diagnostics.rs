@@ -1,8 +1,11 @@
 //! Optional owner diagnostics; provider failure carries no admission authority.
 mod activity;
-mod logs;
 mod health;
+mod logs;
+mod quota_guard;
+mod quota_recovery;
 mod quota_store;
+mod state_separation;
 use axum::{
     Json, Router,
     extract::{MatchedPath, Path, State},
@@ -66,12 +69,7 @@ async fn quota(
             ),
         };
     }
-    let auth = home.join(".codex");
-    let profile = env::var_os("QUOTA_LENS_CODEX_AUTH")
-        .filter(|v| !v.is_empty())
-        .is_none()
-        .then_some(auth.as_path());
-    let reading = model_quotas::read_provider("codex", profile).await;
+    let reading = codex_reading(&home).await;
     if reading["state"] != "reported" {
         return (
             StatusCode::OK,
@@ -102,6 +100,15 @@ async fn quota(
         }
     }
     (StatusCode::OK, Json(result))
+}
+/// The Codex quota reading that the lens and the quota guard share.
+pub(super) async fn codex_reading(home: &std::path::Path) -> Value {
+    let auth = home.join(".codex");
+    let profile = env::var_os("QUOTA_LENS_CODEX_AUTH")
+        .filter(|v| !v.is_empty())
+        .is_none()
+        .then_some(auth.as_path());
+    model_quotas::read_provider("codex", profile).await
 }
 async fn lease() -> Json<Value> {
     let at: chrono::DateTime<chrono::Utc> = std::time::SystemTime::now().into();
@@ -225,14 +232,17 @@ pub fn routes(home: PathBuf, _host: String, _server: Arc<ScopedTaskServer>) -> R
     Router::new()
         .route("/api/quota-lens/{view}", get(quota))
         .route("/api/resources/s21-lease", get(lease))
-        .route("/api/codex-quota-guard", get(unavailable).put(unavailable))
-        .route("/api/quota-recovery/waits", get(unavailable))
+        .route(
+            "/api/codex-quota-guard",
+            get(quota_guard::read).put(quota_guard::write),
+        )
+        .route("/api/quota-recovery/waits", get(quota_recovery::waits))
         .route(
             "/api/quota-recovery/operator-cohort/enroll",
             post(unavailable),
         )
         .route("/api/health/remediation", post(health::remediate))
-        .route("/api/state-separation", get(unavailable))
+        .route("/api/state-separation", get(state_separation::read))
         .route("/api/logs", get(logs::logs))
         .route("/api/statistics/activity", get(activity::stats))
         .layer(axum::middleware::map_response(
