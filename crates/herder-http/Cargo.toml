@@ -14,7 +14,7 @@ rmcp = { version = "=3.9.0", default-features = false, features = ["server", "tr
 axum = "0.8"
 http-body = "1"
 base64 = "0.22"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "io-util", "sync", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "io-util", "sync", "signal", "process"] }
 futures-util = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 serde_json = "1"

@@ -9,6 +9,12 @@ use std::{collections::BTreeSet, fs, path::Path};
 /// UI paths that are not ported to Rust yet. Remove entries as they land.
 const PENDING: &[&str] = &[
     "/api/composer/transcription",
+    "/api/autopilot/choices",
+    "/api/autopilot/choices/select",
+    "/api/autopilot/goals/{x}/{x}",
+    "/api/autopilot/overview",
+    "/api/autopilot/policy",
+    "/api/autopilot/sessions/{x}/{x}",
     "/api/fs/dirs",
     "/api/model-launch-verdict",
     "/api/session-autocompact",
@@ -19,6 +25,9 @@ const PENDING: &[&str] = &[
     "/api/session-files/{x}",
     "/api/session-images",
     "/api/session-images/{x}",
+    "/api/session-target",
+    "/api/sessions/active",
+    "/api/sessions/activity/goals",
     "/api/sessions/codex/{x}/service-tier",
     "/api/sessions/label",
     "/api/sessions/minimax-code/{x}/herder-exec-policy",

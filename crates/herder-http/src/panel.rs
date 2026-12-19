@@ -4,6 +4,7 @@ mod active;
 mod autopilot;
 mod autostart;
 mod actions;
+mod attachments;
 mod chats;
 mod listing;
 #[cfg(test)]
@@ -481,7 +482,8 @@ pub fn routes(
         .merge(active::routes())
         .merge(autopilot::routes())
         .merge(autostart::routes())
-        .merge(inspect::routes());
+        .merge(inspect::routes())
+        .merge(attachments::routes());
     let sessions = if guard_sessions {
         sessions.route_layer(middleware::from_fn_with_state(
             workflow_sso.clone().expect("OAuth owner service"),
