@@ -212,12 +212,13 @@ pub(super) fn blocked_result(
 }
 
 /// One diag line when a 429 arms the profile cooldown: which attempt, until when, what the server asked for.
-fn armed_line(attempt: u8, until: u64, header: Option<&str>) -> String {
+fn armed_line(attempt: u8, until: u64, header: Option<&str>, via: &str) -> String {
     let header: String = header.unwrap_or("-").chars().filter(|c| c.is_ascii_graphic()).take(40).collect();
-    format!("chatgpt cooldown armed attempt={} until={until} retry_after={header}", attempt.saturating_add(1).min(4))
+    let via: String = via.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(24).collect();
+    format!("chatgpt cooldown armed attempt={} until={until} retry_after={header} via={via}", attempt.saturating_add(1).min(4))
 }
 
-pub(super) fn block(mut file: File, header: Option<&str>) -> std::io::Result<u64> {
+pub(super) fn block(mut file: File, header: Option<&str>, via: &str) -> std::io::Result<u64> {
     let time = now();
     // Keep a cross-process failure marker even if the disk accepts zero bytes.
     file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
@@ -230,7 +231,7 @@ pub(super) fn block(mut file: File, header: Option<&str>) -> std::io::Result<u64
         .unwrap_or_default()
         .subsec_nanos();
     let until = time.saturating_add(backoff(attempt, entropy.into(), header, time));
-    super::diag_emit(&armed_line(attempt, until, header));
+    super::diag_emit(&armed_line(attempt, until, header, via));
     file.rewind()?;
     write!(file, "{until:020}:{}", attempt.saturating_add(1).min(4))?;
     let len = file.stream_position()?;
@@ -247,12 +248,12 @@ mod tests {
 
     #[test]
     fn table_the_armed_line_names_attempt_end_and_server_hint_and_nothing_else() {
-        for (attempt, header, expected) in [
-            (0, None, "chatgpt cooldown armed attempt=1 until=99 retry_after=-"),
-            (3, Some("120"), "chatgpt cooldown armed attempt=4 until=99 retry_after=120"),
-            (9, Some("a b\nc"), "chatgpt cooldown armed attempt=4 until=99 retry_after=abc"),
+        for (attempt, header, via, expected) in [
+            (0, None, "list", "chatgpt cooldown armed attempt=1 until=99 retry_after=- via=list"),
+            (3, Some("120"), "account", "chatgpt cooldown armed attempt=4 until=99 retry_after=120 via=account"),
+            (9, Some("a b\nc"), "x y", "chatgpt cooldown armed attempt=4 until=99 retry_after=abc via=xy"),
         ] {
-            assert_eq!(armed_line(attempt, 99, header), expected);
+            assert_eq!(armed_line(attempt, 99, header, via), expected);
         }
     }
 
@@ -290,8 +291,8 @@ mod tests {
     async fn repeated_limits_persist_and_success_resets_the_counter() {
         let file = acquire("reset").await.unwrap();
         let mut observer = file.try_clone().unwrap();
-        block(file, None).unwrap();
-        block(observer.try_clone().unwrap(), None).unwrap();
+        block(file, None, "t").unwrap();
+        block(observer.try_clone().unwrap(), None, "t").unwrap();
         observer.rewind().unwrap();
         let mut value = String::new();
         observer.read_to_string(&mut value).unwrap();
@@ -362,7 +363,7 @@ mod tests {
             _ = &mut next => panic!("second read entered while locked"),
             _ = std::future::ready(()) => {}
         }
-        assert!(block(readonly, None).is_err());
+        assert!(block(readonly, None, "t").is_err());
         drop(gate);
         assert!(next.await.is_none());
         assert!(admission(profile).await.is_none());
@@ -379,7 +380,7 @@ mod tests {
             _ = &mut next => panic!("second read entered while locked"),
             _ = std::future::ready(()) => {}
         }
-        block(gate, Some("1200")).unwrap();
+        block(gate, Some("1200"), "t").unwrap();
         assert!(matches!(next.await, Some(None)));
         assert!(acquire(&"b".repeat(64)).await.is_some());
     }
