@@ -1,6 +1,11 @@
 //! Opt-in ZCode observer. No workspace initialization, cold load or queue mutation.
 use super::archive;
 use super::connection::{ZcodeConnection, ZcodeInstance, workspace::observe_instance};
+use super::message_view::{message_views, resolve_message_limit, session_entry};
+use super::native_transcript::{self, Failure};
+use super::native_transcript_db;
+use super::raw_transcript;
+use super::read::ZcodeSessionReader;
 use crate::adapters::ahap_contract::{AgentSession, AgentStatus, Project};
 use crate::adapters::ahap_dispatch::{Call, Fault, Profile, stdio};
 use crate::domain::address::SessionAddress;
@@ -21,6 +26,8 @@ const METHODS: &[&str] = &[
     "listActiveSessions",
     "listProjects",
     "archiveSession",
+    "getSessionMessages",
+    "getRawTranscript",
 ];
 const BAD: Fault = Fault {
     code: -32000,
@@ -271,19 +278,11 @@ impl Observer {
                 )
                 .await;
             }
+            "getRawTranscript" => return self.raw_transcript(call),
+            "getSessionMessages" => return self.session_messages(call, lifecycle).await,
             _ => {}
         }
-        let open =
-            |path: &Path| Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY);
-        let tasks = open(&self.tasks).map_err(|_| BAD)?;
-        let native = open(&self.native).ok();
-        if let Some(db) = &native {
-            db.execute_batch("BEGIN").map_err(|_| BAD)?;
-        }
-        let now = DateTime::<Utc>::from(SystemTime::now()).timestamp_millis();
-        let rows = self.sessions(&tasks, native.as_ref(), call, now, lifecycle)?;
-        drop(native);
-        drop(tasks);
+        let rows = self.session_rows(call, lifecycle)?;
         match call.method() {
             "getSession" => Ok(json!(rows.first())),
             "listSessions" => Ok(json!(rows)),
@@ -307,6 +306,61 @@ impl Observer {
             }
             _ => Err(BAD),
         }
+    }
+
+    /// Observed rows from the read-only task and native stores. Both handles are
+    /// released before any later await.
+    fn session_rows(
+        &self,
+        call: &Call,
+        lifecycle: &impl Fn(&str) -> Option<(AgentStatus, i64)>,
+    ) -> Result<Vec<AgentSession>, Fault> {
+        let open =
+            |path: &Path| Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY);
+        let tasks = open(&self.tasks).map_err(|_| BAD)?;
+        let native = open(&self.native).ok();
+        if let Some(db) = &native {
+            db.execute_batch("BEGIN").map_err(|_| BAD)?;
+        }
+        let now = DateTime::<Utc>::from(SystemTime::now()).timestamp_millis();
+        self.sessions(&tasks, native.as_ref(), call, now, lifecycle)
+    }
+
+    /// Exact native transcript from the persisted store. Session-scoped failures
+    /// keep the closed TS diagnostic codes; nothing is activated or repaired.
+    fn raw_transcript(&self, call: &Call) -> Reply {
+        let id = call.params.id.as_deref().ok_or(BAD)?;
+        let failure = |code| raw_transcript::failure_fault(code);
+        let db = Connection::open_with_flags(&self.native, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|_| {
+                let missing = !self.native.exists();
+                failure(if missing {
+                    Failure::SourceMissing
+                } else {
+                    Failure::SourceUnreadable
+                })
+            })?;
+        let bytes =
+            native_transcript_db::read(&db, id, native_transcript::MAX_BYTES).map_err(failure)?;
+        raw_transcript::export(&bytes, &self.native.to_string_lossy())
+    }
+
+    /// Normalized messages through the existing exact, existing-only native read.
+    /// The limit is validated before any I/O.
+    async fn session_messages(
+        &self,
+        call: &Call,
+        lifecycle: &impl Fn(&str) -> Option<(AgentStatus, i64)>,
+    ) -> Reply {
+        let limit = resolve_message_limit(call.params.limit)?;
+        let Some(row) = self.session_rows(call, lifecycle)?.into_iter().next() else {
+            return Ok(Value::Null);
+        };
+        let reader = ZcodeSessionReader::new(self.instance.clone(), PathBuf::from(&row.cwd))
+            .map_err(|_| BAD)?;
+        let entry = session_entry(self.instance.reference.clone(), &row.id, &row.cwd);
+        let messages = reader.read_messages(&entry, limit).await.map_err(|_| BAD)?;
+        Ok(message_views(&messages, &row.id))
     }
 
     fn sessions(
