@@ -204,23 +204,23 @@ async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit:
         super::bounded_read::BUDGET,
         async {
             let page = tab_open::open(config, super::super::tab_choice::Intent::Fresh).await;
-            diag_emit(&stage_line("open", started, page.is_ok()));
+            diag_emit(&stage_line("open", started, page.as_ref().map(|_| ())));
             page
         },
         move |page: &mut Page| {
             Box::pin(async move {
                 let opened = page.open_conversation(&remote).await;
-                diag_emit(&stage_line("navigate", started, opened.is_ok()));
+                diag_emit(&stage_line("navigate", started, opened.as_ref().map(|_| ())));
                 opened?;
                 let rows = page.messages(&remote, &session, limit).await;
-                diag_emit(&stage_line("messages", started, rows.is_ok()));
+                diag_emit(&stage_line("messages", started, rows.as_ref().map(|_| ())));
                 rows
             })
         },
         |page| Box::pin(page.close_created()),
     )
     .await;
-    diag_emit(&stage_line("done", started, result.is_ok()));
+    diag_emit(&stage_line("done", started, result.as_ref().map(|_| ())));
     result
 }
 
