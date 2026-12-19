@@ -38,6 +38,14 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
   catch (error) {
     if (!request.watchdogCacheOnly || error.message !== 'cache_miss') throw error;
   }
+  // A mounted conversation may keep query data for hours while the page streams newer turns. Prompts
+  // on the page that the data lacks prove it stale: read the live conversation once (fail open).
+  if (data && request.displayOnly && request.cachePolicy?.mounted && !request.gateDenied && exact(id)) {
+    const known = new Set(Object.values(data.mapping ?? {}).map(node => node?.message?.id));
+    const ahead = Array.from(document.querySelectorAll('main [data-accepted-prompt-id]'))
+      .some(node => !known.has(node.getAttribute('data-accepted-prompt-id')));
+    if (ahead) data = await conversation(id, 60, true, true).catch(() => data);
+  }
   const messages = [];
   const bytes = new TextEncoder();
   const budget = 512 * 1024;
