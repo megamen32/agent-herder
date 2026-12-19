@@ -144,6 +144,12 @@ fn existing_runtime_only() {
 }
 
 #[test]
+fn archive_session_is_advertised_by_the_observer_profile() {
+    let methods = profile(false).initialize_result()["capabilities"]["methods"].clone();
+    assert!(methods.as_array().unwrap().iter().any(|m| m == "archiveSession"));
+}
+
+#[test]
 fn stdio_serves_native_transcript_and_refuses_out_of_range_limit() {
     let reference = serde_json::from_value(json!({"node":"local","instance_id":"test"})).unwrap();
     let dir = tempfile::tempdir().unwrap();

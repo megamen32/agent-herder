@@ -1,4 +1,5 @@
 //! Opt-in ZCode observer. No workspace initialization, cold load or queue mutation.
+use super::archive;
 use super::cold_continuation::{self, Continuation, Probe, Step};
 use super::cold_read::{self, ColdQueue};
 use super::connection::{ZcodeConnection, ZcodeInstance, workspace::observe_instance};
@@ -26,6 +27,7 @@ const METHODS: &[&str] = &[
     "getSession",
     "listActiveSessions",
     "listProjects",
+    "archiveSession",
     "getSessionMessages",
     "getRawTranscript",
 ];
@@ -276,6 +278,15 @@ impl Observer {
                     .await;
                 let _ = conn.close().await;
                 return projects(&result.map_err(|_| BAD)?.payload);
+            }
+            "archiveSession" => {
+                return archive::archive(
+                    self.instance.clone(),
+                    &self.tasks,
+                    &self.native,
+                    call.params.id.as_deref(),
+                )
+                .await;
             }
             "getRawTranscript" => return self.raw_transcript(call),
             "getQueuedContinuationState" => return self.cold_state(call, lifecycle).await,

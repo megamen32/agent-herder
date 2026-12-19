@@ -55,6 +55,7 @@ pub mod adapters {
         pub mod cold_continuation;
         pub mod cold_read;
         pub mod app_server;
+        pub mod archive;
         pub mod connection;
         pub mod create;
         pub mod create_pin;
