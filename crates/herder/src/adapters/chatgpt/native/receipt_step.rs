@@ -5,6 +5,28 @@
 //! and the watchdog silent for as long as receipt recovery needs to give up (ten minutes).
 use serde_json::Value;
 
+/// How long the first-send receipt is waited for, and how many reads that allows. The chat's
+/// address and its first message appear only once ChatGPT starts answering; on the maha account
+/// (no model picker, a slow default model) that took 30 s and more, which ended the wait as
+/// `Unknown`, left the draft unbound and the session unreadable. The reads are read-only.
+pub(super) const WAIT_SECS: u64 = 150;
+pub(super) const ATTEMPTS: u64 = 60;
+
+/// The pause before read number `attempt` (0 is immediate): a ramp up to a steady poll.
+pub(super) fn pause_ms(attempt: u64) -> u64 {
+    if attempt == 0 { 0 } else { (200 * attempt).min(3_000) }
+}
+
+#[test]
+fn the_receipt_wait_ramps_up_and_fits_its_deadline() {
+    for (attempt, expected) in [(0, 0), (1, 200), (5, 1_000), (15, 3_000), (16, 3_000), (59, 3_000)] {
+        assert_eq!(pause_ms(attempt), expected, "{attempt}");
+    }
+    let total: u64 = (0..ATTEMPTS).map(pause_ms).sum();
+    // The deadline, not the attempt count, ends a wait that never settles.
+    assert!(total > WAIT_SECS * 1_000 / 2 && total < WAIT_SECS * 1_000 * 2, "{total}");
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Step {
     /// Nothing decided yet: read again.

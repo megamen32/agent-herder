@@ -13,7 +13,7 @@ export function RescanButton(): React.ReactElement {
       const d = await r.json().catch(() => ({ ok: false, error: "непонятный ответ" }));
       if (!r.ok || !Array.isArray(d.results)) throw new Error("Не удалось получить результат");
       setResult(d.results.map(({harness,status}:{harness:string;status:string}) =>
-        harness + " · " + (status==="ok"?"готово":status==="skipped:unknown"?"неизвестная среда":"ошибка")).join(", "));
+        harness + " · " + (status==="ok"?"готово":status==="partial"?"частично (часть сессий не прочитана)":status==="skipped:unknown"?"неизвестная среда":"ошибка")).join(", "));
     } catch (e) {
       setResult("Ошибка: " + (e instanceof Error ? e.message : String(e)));
     } finally { setBusy(false); }

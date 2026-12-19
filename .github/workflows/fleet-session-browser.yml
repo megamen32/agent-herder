@@ -4,15 +4,11 @@ on:
   # The loopback chatgpt.com fixture (tests/native/browser_adapter_fixture.mjs)
   # runs on every pull request that can change the browser path, so a break at
   # the seams between herder, the page and the provider is caught before merge.
+  # No `paths` filter: the workflow always starts, so "Browser fixture and ChatGPT recovery"
+  # always reports (skipped counts as passed) and can be a required check. The relevance
+  # decision is scripts/browser-fixture-needed.py, a pure function of the changed files.
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
-    paths:
-      - 'crates/**'
-      - 'tests/native/**'
-      - 'integrations/chrome/**'
-      - 'deploy/fleet/owner-bootstrap/**'
-      - 'acceptance/native/**'
-      - '.github/workflows/fleet-session-browser.yml'
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
     inputs:
       installed_source_sha:
@@ -30,9 +26,36 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  decide:
+    name: Browser fixture decision
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.needed.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Does this change need the browser fixture
+        id: needed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          python3 tests/native/test_browser_fixture_needed.py
+          gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate --jq '.[].filename' > "$RUNNER_TEMP/changed.txt"
+          run=$(python3 scripts/browser-fixture-needed.py "$LABELS" < "$RUNNER_TEMP/changed.txt")
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "browser fixture needed: $run"
+
   native-recovery-browser:
     name: Browser fixture and ChatGPT recovery
-    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    needs: decide
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.decide.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -115,6 +138,14 @@ jobs:
             --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
             --phase ask_manual --phase ask_wait \
             --output "$RUNNER_TEMP/browser-tabs-ask"
+      - name: Stall watchdog observation without a tab snapshot (fake bezbrowser)
+        shell: bash
+        run: |
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/index.mjs"
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/herder-playwright-browsers"
+          /usr/bin/python3 -uB tests/native/bezbrowser_watchdog_smoke.py \
+            --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
+            --output "$RUNNER_TEMP/browser-tabs-watchdog"
       - name: Keep fixture receipts for diagnosis
         if: always()
         uses: actions/upload-artifact@v4

@@ -144,13 +144,21 @@ node/store/authority/administrators/remote settings. Откат восстана
 Скрипт печатает `current` или `OLD` по каждому экземпляру и завершается с кодом 1, если какой-то раннер работает на другом
 бинаре. Без этой проверки правка адаптера может неделями не попадать в прод, пока сторож в `herder-http` уже новый.
 
-## Веб-статика пересобирается при выкате
+## Веб-UI: один каталог для nginx и herder-http
 
-После успешного `promote` (не rollback и не same-revision) `rollout-rust-http.py`
-пересобирает `dist/web-static` из исходников своего checkout, если метка
-`dist/web-static/.built-sha` не равна выкатываемому sha и HEAD checkout равен
-этому sha. Сборка идёт во временный каталог (`npm ci --ignore-scripts` только
-если зависимости отсутствуют или старше lock-файла, затем `vite build`), потом
-подменяет каталог; прежняя статика остаётся в `web-static.bak-<UTC>-pre<sha8>`
-(откат: переименовать обратно). Любая ошибка — предупреждение в stderr и поле
-`web_static` в результате, но не отказ выката.
+Публичный сайт (nginx) и herder-http читают один и тот же каталог
+`/var/www/agent-herder-ui/current`: неизменяемый релиз `<sha>` под root, указатель
+переключает проверенный root-скрипт `bezharness-dev-ui-switch`. `dist/web-static` в
+checkout, это символическая ссылка на `current` (herder-http по-прежнему стартует с
+`--web-root .../dist/web-static`), отдельной копии статики больше нет.
+
+После успешного `promote` (не rollback и не same-revision) `rollout-rust-http.py` через
+`ui_publish`: собирает UI во временный каталог (`npm ci --ignore-scripts` только если
+зависимости устарели, затем `vite build`), ставит релиз `/var/www/agent-herder-ui/<sha>`
+(`sudo install`, root:root 0755/0644), переключает `current` (`--expect` прежний sha) и
+сверяет: страница, которую реально отдаёт `current/index.html`, обязана ссылаться на
+собранные `assets/index-*.js`/`css`. При несовпадении указатель возвращается на прежний
+sha, а в stderr и в поле `ui` результата выводится громкое предупреждение. Любая ошибка
+этого шага только предупреждает: сам релиз не падает. Условие запуска: HEAD checkout
+равен выкатываемому sha (`ui_publish.plan`). Откат UI вручную:
+`sudo bezharness-dev-ui-switch --sha <прежний> --expect <текущий>`.

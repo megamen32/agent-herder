@@ -1,4 +1,4 @@
-use super::super::MISSING_ANSWER;
+use super::super::{MISSING_ANSWER, stop_receipt};
 use super::*;
 
 #[test]
@@ -43,7 +43,7 @@ fn autopilot_deferred_receipts_survive_busy_tab_and_429() {
         c.active.as_mut().unwrap().off_requested = true;
         let (c, e) = tick(c, Observation::Missing, 1_800_000);
         assert!(matches!(e.as_slice(),[Effect::StopRun{reason,..}] if reason=="disabled by human"));
-        assert!(c.roles.is_none());
+        assert!(c.roles.is_some(), "roles stay reserved until the stop receipt");
     }
 }
 
@@ -324,7 +324,13 @@ fn autopilot_recovery_roundtrip_and_two_corrections() {
         );
     }
     assert!(matches!(&effects[..],[Effect::StopRun{reason,..}] if reason=="done"));
-    assert!(c.active.is_none() && c.roles.is_none());
+    assert!(c.active.is_none() && c.roles.is_some());
+    let run_key = c.runtime.pending.iter().find_map(|p| match &p.effect {
+        Effect::StopRun { run_key, .. } => Some(run_key.clone()),
+        _ => None,
+    });
+    let released = stop_receipt::record_stops(&c, &[run_key.unwrap()]).unwrap();
+    assert!(released.roles.is_none());
 }
 
 #[test]
@@ -369,7 +375,10 @@ fn autopilot_tick_off_cancels_b_and_fences_old_verdict() {
             matches!(&e[..],[Effect::StopRun{run_key,..}] if run_key==&super::super::manual_key("p","c","a"))
         );
         assert_eq!(c.queue.len(), usize::from(!second));
-        let (c, _) = step(c.clone(), &h, reply(&c, "ok"), 3);
+        // The next start waits for the stop receipt that releases the roles of A.
+        let a_key = super::super::manual_key("p", "c", "a");
+        let c = stop_receipt::record_stops(&c, &[a_key]).expect("stop confirmed");
+        let (c, _) = step(c.clone(), &h, None, 3);
         assert_eq!(
             c.active.map(|a| a.start.command_id),
             (!second).then(|| "b".into())

@@ -19,35 +19,48 @@ enum Job {
     Running(oneshot::Sender<()>),
     Stopping(Pending),
 }
-const FAILURE: Fault = Fault { code: -32000, message: "CLI failed", data: None };
+const FAILURE: Fault = Fault {
+    code: -32000,
+    message: "CLI failed",
+    data: None,
+};
 struct State {
     claude: bool,
     root: PathBuf,
     cwd: PathBuf,
     host: String,
     models: HashMap<String, String>,
+    default_model: Option<String>,
     jobs: HashMap<String, Job>,
 }
 impl State {
     fn paths(&self, id: &str) -> HashMap<String, Option<PathBuf>> {
         let mut paths = HashMap::new();
-        let projects = fs::read_dir(self.root.join("projects")).into_iter().flatten().flatten();
+        let projects = fs::read_dir(self.root.join("projects"))
+            .into_iter()
+            .flatten()
+            .flatten();
         for dir in projects.filter(|d| d.file_type().is_ok_and(|t| t.is_dir())) {
             for f in fs::read_dir(dir.path()).into_iter().flatten().flatten() {
                 let path = f.path();
-                let Some(key) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+                let Some(key) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
                 if (id.is_empty() || key == id)
                     && valid_id(key)
                     && path.extension().is_some_and(|s| s == "jsonl")
                     && f.file_type().is_ok_and(|t| t.is_file())
                 {
-                    paths.entry(key.to_owned()).and_modify(|p| *p = None).or_insert(Some(path));
+                    paths
+                        .entry(key.to_owned())
+                        .and_modify(|p| *p = None)
+                        .or_insert(Some(path));
                 }
             }
         }
         paths
     }
-    fn sessions(&self, id: &str) -> Sessions {
+    fn sessions(&self, id: &str, external: &HashMap<String, u32>) -> Sessions {
         let cwd = self.cwd.to_string_lossy();
         self.paths(id)
             .into_iter()
@@ -57,12 +70,13 @@ impl State {
                     return None;
                 }
                 let text = fs::read_to_string(&path).ok()?;
-                let time = chrono::DateTime::<chrono::Utc>::from(path.metadata().ok()?.modified().ok()?);
-                let running = self.jobs.contains_key(&key);
+                let time =
+                    chrono::DateTime::<chrono::Utc>::from(path.metadata().ok()?.modified().ok()?);
+                let running = self.jobs.contains_key(&key) || external.contains_key(&key);
                 let (mut row, msgs) = if self.claude {
                     native::project(&key, &text, &time.to_rfc3339(), &self.host, running)?
                 } else {
-                    project_session(&key, &text, &cwd, &time.to_rfc3339(), &self.host, running)?
+                    project_session(&key, &text, &cwd, &time.to_rfc3339(), &self.host, running)
                 };
                 if let Some(m) = self.models.get(&key) {
                     row["model"] = json!(m)
@@ -73,13 +87,56 @@ impl State {
     }
 }
 
-pub(crate) async fn run(mut child: Child, stop: oneshot::Receiver<()>, seconds: u64) -> Result<String, Fault> {
+pub(crate) async fn run(
+    child: Child,
+    stop: oneshot::Receiver<()>,
+    seconds: u64,
+) -> Result<String, Fault> {
+    run_capped(child, stop, seconds, process::LEGACY_OUTPUT).await
+}
+
+/// `qodercli` processes that `pgrep` sees, as session id to pid. A failing or missing `pgrep`
+/// yields no external processes (fail open: the owned-job view still applies).
+async fn external_running() -> HashMap<String, u32> {
+    let search = Command::new("pgrep")
+        .args(["-af", "qodercli"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match timeout(Duration::from_secs(5), search).await {
+        Ok(Ok(out)) => process::running_from_pgrep(&String::from_utf8_lossy(&out.stdout)),
+        _ => HashMap::new(),
+    }
+}
+
+/// SIGTERM to a `qodercli` pid that herder did not start, as TS `stopSession` does.
+fn terminate(pid: u32) -> Value {
+    // SAFETY: plain libc kill(2) on a pid read from the process table; no memory is shared.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    if rc == 0 {
+        return control(None);
+    }
+    control(Some(io::Error::last_os_error().to_string().as_str()))
+}
+
+/// Runs one CLI call with a stdout cap; oversized or failing output is `FAILURE`.
+pub(crate) async fn run_capped(
+    mut child: Child,
+    stop: oneshot::Receiver<()>,
+    seconds: u64,
+    cap: usize,
+) -> Result<String, Fault> {
     let mut bytes = vec![];
     let wait = async {
         if let Some(pipe) = child.stdout.take() {
-            pipe.take(65537).read_to_end(&mut bytes).await.map_err(|_| FAILURE)?;
+            pipe.take(process::read_limit(cap))
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|_| FAILURE)?;
         }
-        if bytes.len() > 65536 || !child.wait().await.is_ok_and(|s| s.success()) {
+        if !process::within_cap(bytes.len(), cap) || !child.wait().await.is_ok_and(|s| s.success())
+        {
             return Err(FAILURE);
         }
         Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -102,34 +159,48 @@ pub async fn serve_claude() -> io::Result<()> {
     serve_cli(true).await
 }
 async fn serve_cli(claude: bool) -> io::Result<()> {
-    let mut methods =
-        vec!["init", "listSessions", "getSession", "getSessionMessages", "sendMessage", "stopSession"];
-    let web = env::var_os("HERDER_CLAUDE_WEB_CONFIG_DIR").filter(|p| !p.is_empty()).map(PathBuf::from);
+    let web = env::var_os("HERDER_CLAUDE_WEB_CONFIG_DIR")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    let methods = method_names(claude, web.is_some());
     let (harness, dir, bin_key, executable) = if claude {
-        methods.extend(["getTranscript", "getRawTranscript"]);
-        if web.is_some() {
-            methods.extend(["getParent", "listChildren", "cancelTurn"]);
-        }
         ("claude", "CLAUDE_CONFIG_DIR", "CLAUDE_BIN", "claude")
     } else {
-        methods.extend(["listModels", "changeModel", "resumeSession"]);
         ("qoder", "QODER_DIR", "QODER_BIN", "qodercli")
     };
-    let profile = Profile::new(harness, &methods).unwrap().with_launcher_caps(if claude { &["quotaFallback"] } else { &["noSessionConvert", "quotaFallback"] });
+    let profile = Profile::new(harness, &methods)
+        .unwrap()
+        .with_launcher_caps(if claude {
+            &["quotaFallback"]
+        } else {
+            &["noSessionConvert", "quotaFallback"]
+        });
     let mut conn = Connection::new(Delivery::Push);
     let home = env::var_os("HOME").map(|h| PathBuf::from(h).join(format!(".{harness}")));
     let mut state = State {
         claude,
-        root: env::var_os(dir).map(PathBuf::from).or(home).ok_or(io::ErrorKind::NotFound)?,
+        root: env::var_os(dir)
+            .map(PathBuf::from)
+            .or(home)
+            .ok_or(io::ErrorKind::NotFound)?,
         cwd: env::var_os(format!("{}_CWD", harness.to_uppercase()))
             .map(PathBuf::from)
             .unwrap_or(env::current_dir()?),
         host: env::var("HERDER_HOST_ID").unwrap_or("local".into()),
         models: HashMap::new(),
+        default_model: if claude {
+            None
+        } else {
+            env::var("QODER_MODEL").ok()
+        },
         jobs: HashMap::new(),
     };
     let bin = env::var_os(bin_key).unwrap_or(executable.into());
-    let default = if claude { None } else { env::var("QODER_MODEL").ok() };
+    let cap = if claude {
+        process::LEGACY_OUTPUT
+    } else {
+        process::MAX_QODER_OUTPUT
+    };
     let mut requests = FuturesUnordered::new();
     let (tx, mut rx) = mpsc::channel(1);
     std::thread::spawn(move || {
@@ -174,49 +245,92 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
             };
             let key = call.params.id.clone().unwrap_or_default();
             let method = call.method();
-            let route = if claude { native::route(method, &key) } else { Route::Cli };
+            let route = if claude {
+                native::route(method, &key)
+            } else {
+                Route::Cli
+            };
             if route == Route::Reject {
                 respond!(rpc, call, Ok(control(Some("Wrong Claude transport"))));
                 continue;
             }
             if method == "getRawTranscript" && route == Route::Cli {
                 let path = state.paths(&key).remove(&key).flatten();
-                let result = path.map(|p| fs::read(&p).map(|b| native::raw(&p, &b))).transpose();
-                respond!(rpc, call, result.map(Option::unwrap_or_default).map_err(|_| FAILURE));
+                let result = path
+                    .map(|p| fs::read(&p).map(|b| native::raw(&p, &b)))
+                    .transpose();
+                respond!(
+                    rpc,
+                    call,
+                    result.map(Option::unwrap_or_default).map_err(|_| FAILURE)
+                );
                 continue;
             }
+            let external = if claude {
+                HashMap::new()
+            } else {
+                external_running().await
+            };
             let mut rows = match method {
                 _ if route == Route::Web => Sessions::new(),
                 "stopSession" | "init" | "listModels" => Sessions::new(),
-                _ => state.sessions(&key),
+                _ => state.sessions(&key, &external),
             };
             if route == Route::Web || (route == Route::Both && web.is_some()) {
                 if let Some(dir) = web.as_ref().filter(|_| requests.len() < 4) {
-                    requests.push(native::request(dir, rpc, call, rows.into_values().map(|r| r.0).collect()));
+                    requests.push(native::request(
+                        dir,
+                        rpc,
+                        call,
+                        rows.into_values().map(|r| r.0).collect(),
+                    ));
                 } else {
                     respond!(rpc, call, Err(FAILURE));
                 }
                 continue;
             }
-            let model = state.models.get(&key).or(default.as_ref()).map(String::as_str);
+            let model = state
+                .models
+                .get(&key)
+                .or(state.default_model.as_ref())
+                .cloned();
             let busy = state.jobs.contains_key(&key);
-            let action = plan(method, &call.params, &mut rows, model, busy, state.jobs.len());
+            let action = plan(
+                method,
+                &call.params,
+                &mut rows,
+                model.as_deref(),
+                busy,
+                state.jobs.len(),
+                external.contains_key(&key),
+            );
             let result = match action {
                 Plan::Reply(v) => Ok(v),
                 Plan::Set(m) => {
                     state.models.insert(key, m.to_owned());
                     Ok(control(None))
                 }
+                Plan::SetDefault(m) => {
+                    state.default_model = Some(m.to_owned());
+                    Ok(control(None))
+                }
                 Plan::Stop => {
                     if matches!(state.jobs.get(&key), Some(Job::Running(_))) {
                         // Keep the slot reserved until wait completes.
-                        if let Some(Job::Running(cancel)) = state.jobs.insert(key, Job::Stopping((rpc, call)))
+                        if let Some(Job::Running(cancel)) =
+                            state.jobs.insert(key, Job::Stopping((rpc, call)))
                         {
                             let _ = cancel.send(());
                         }
                         continue;
                     }
-                    Ok(control(Some("Already stopping")))
+                    match (state.jobs.contains_key(&key), external.get(&key)) {
+                        (true, _) => Ok(control(Some("Already stopping"))),
+                        (false, Some(pid)) => Ok(terminate(*pid)),
+                        (false, None) => {
+                            Ok(control(Some("No running Qoder process found for session")))
+                        }
+                    }
                 }
                 Plan::Unavailable => Err(FAILURE),
                 Plan::Run(args, seconds, queued) => {
@@ -231,7 +345,11 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
                         .kill_on_drop(true)
                         .stdin(Stdio::null())
                         .stderr(Stdio::null());
-                    cmd.stdout(if queued { Stdio::null() } else { Stdio::piped() });
+                    cmd.stdout(if queued {
+                        Stdio::null()
+                    } else {
+                        Stdio::piped()
+                    });
                     match cmd.spawn() {
                         Err(_) if method == "sendMessage" => Ok(control(Some("CLI spawn failed"))),
                         Err(_) => Err(FAILURE),
@@ -239,14 +357,18 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
                             let (cancel, stop) = oneshot::channel();
                             state.jobs.insert(key.clone(), Job::Running(cancel));
                             let (pending, ack) = if queued {
-                                let frame =
-                                    conn.complete(&profile, rpc, call, Observation::Reply(Ok(control(None))));
+                                let frame = conn.complete(
+                                    &profile,
+                                    rpc,
+                                    call,
+                                    Observation::Reply(Ok(control(None))),
+                                );
                                 (None, Some(frame))
                             } else {
                                 (Some((rpc, call)), None)
                             };
                             tasks.push(async move {
-                                let r = run(child, stop, seconds).await;
+                                let r = run_capped(child, stop, seconds, cap).await;
                                 let frame = match method {
                                     "init" => r.map(|_| Value::Null),
                                     "listModels" => r.map(|s| json!(models(&s))),

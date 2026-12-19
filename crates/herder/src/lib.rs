@@ -52,10 +52,18 @@ pub mod adapters {
     pub mod zai;
     pub mod zcode {
         pub mod ahap_projection;
+        pub mod cold_continuation;
+        pub mod cold_send;
+        pub mod cold_read;
         pub mod app_server;
+        pub mod archive;
         pub mod connection;
         pub mod create;
         pub mod create_pin;
+        pub mod message_view;
+        pub mod native_transcript;
+        pub mod native_transcript_db;
+        pub mod raw_transcript;
         pub mod read;
     }
 }

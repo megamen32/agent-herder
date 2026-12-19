@@ -9,7 +9,6 @@ use std::{io, sync::Arc};
 
 pub const RATE_BASE_MS: u64 = 60_000;
 pub const RATE_CAP_MS: u64 = 900_000;
-pub const FLAG_ENV: &str = "AGENT_HERDER_AUTOPILOT_DISCOVERY";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gate {
@@ -96,11 +95,6 @@ pub async fn run_if_due(
     }
     let readings: Vec<Reading> = found.iter().map(|item| reading(&item.result)).collect();
     Some(Sweep { backoff: next_backoff(state, now_ms, &readings, jitter_ms), found })
-}
-
-/// Edge: the flag is read once at the process edge; absent or other values keep it off.
-pub fn flag_from_env() -> bool {
-    executor::discovery_enabled(std::env::var(FLAG_ENV).ok().as_deref())
 }
 
 /// Edge: one cron tick. With the flag off it returns before any read or write. Otherwise the
@@ -268,6 +262,5 @@ mod tests {
         }
         assert_eq!(state.until_ms, RATE_CAP_MS);
         assert_eq!(gate(false, Backoff::default(), 0), Gate::Off);
-        assert!(!executor::discovery_enabled(None));
     }
 }

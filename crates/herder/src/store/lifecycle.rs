@@ -32,11 +32,13 @@ impl Writer {
     }
 
     /// Open an existing supported database without creating or migrating it.
+    #[track_caller]
     pub fn open_file(path: &Path) -> Result<Self> {
         authority::store(path).writer(authority::Wait::bounded(std::time::Duration::from_secs(5)))?.open(path)
     }
 
     /// A native outcome already exists; queue the receipt without retrying delivery.
+    #[track_caller]
     pub(crate) fn for_settlement(path: &Path) -> Result<Self> {
         authority::store(path).writer(authority::Wait::Forever)?.open(path)
     }
@@ -46,6 +48,10 @@ impl Writer {
     /// adapter is inside a native handoff.
     pub fn open_read_only(path: &Path) -> Result<Self> {
         authority::store(path).reader(path,authority::Wait::bounded(std::time::Duration::from_secs(5)))
+    }
+
+    pub(crate) fn holder_site(&self) -> Option<&'static std::panic::Location<'static>> {
+        self.connection.site()
     }
 
     pub(crate) fn into_lease(self) -> authority::Lease {

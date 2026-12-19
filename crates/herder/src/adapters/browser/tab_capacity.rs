@@ -2,7 +2,10 @@
 //! open instead of refusing: it evicts its own oldest finished tab, else waits
 //! for a lease to clear, else asks the owner. Everything here is a pure
 //! function over the tab listing, herder's own records and the clock.
-use super::{drafts::Draft, valid_route};
+use super::{
+    drafts::{Draft, DraftState},
+    valid_route,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
@@ -131,11 +134,23 @@ fn herder_lease_id(tab: &Value, held: &[&Value], now_ms: u64) -> Option<String> 
     owned.then(|| live[0]["leaseId"].as_str().map(str::to_owned)).flatten()
 }
 
-fn tracks(memory: &BTreeMap<String, u64>, tab: u64) -> bool {
-    memory
+/// A draft key keeps its blank home tab only while that draft can still be
+/// sent. Admitted, uncertain or forgotten drafts leave the tab to the plain
+/// home rank, so failed creates cannot fill the profile forever.
+fn live_draft(drafts: &[Draft], key: &str) -> bool {
+    drafts
         .iter()
-        .filter(|(key, _)| key.starts_with("draft:") || key.starts_with("conversation/"))
-        .any(|(_, id)| *id == tab)
+        .any(|d| d.id == key && matches!(d.state, DraftState::Pending | DraftState::Sending))
+}
+
+fn tracks(memory: &BTreeMap<String, u64>, drafts: &[Draft], tab: u64) -> bool {
+    memory.iter().any(|(key, id)| {
+        *id == tab
+            && match key.strip_prefix("draft:") {
+                Some(_) => live_draft(drafts, key),
+                None => key.starts_with("conversation/"),
+            }
+    })
 }
 
 /// Classify every ChatGPT tab of this profile.
@@ -189,7 +204,7 @@ pub(super) fn slots(
                 route: url.path().to_owned(),
                 used: Use::Foreign,
                 lease,
-                herder: clean && (marked || tracks(memory, id)),
+                herder: clean && (marked || tracks(memory, drafts, id)),
                 read_at: 0,
                 lease_id: own_lease,
             };
@@ -215,7 +230,7 @@ pub(super) fn slots(
                     (None, false) if slot.herder => Slot { used: Use::Unread, ..slot },
                     (None, false) => slot,
                 };
-            } else if tracks(memory, id) {
+            } else if tracks(memory, drafts, id) {
                 slot = Slot { used: Use::Reserved, herder: true, ..slot };
             } else {
                 slot.used = Use::Home;
@@ -361,6 +376,27 @@ mod tests {
                 (9, Use::Home, Lease::Free, false, 0, "/", ""),
             ]
         );
+    }
+
+    #[test]
+    fn table_blank_home_tab_stays_reserved_only_for_a_draft_that_can_still_be_sent() {
+        let with = |state: DraftState| {
+            let mut d = draft("x", None);
+            d.state = state;
+            vec![d]
+        };
+        let memory = BTreeMap::from([("draft:x".to_owned(), 2u64)]);
+        let listing = listing(vec![json!({"tabId": 2, "url": "https://chatgpt.com/"})], vec![]);
+        for (drafts, expected) in [
+            (with(DraftState::Pending), Use::Reserved),
+            (with(DraftState::Sending), Use::Reserved),
+            (with(DraftState::Admitted), Use::Home),
+            (with(DraftState::Uncertain), Use::Home),
+            (vec![], Use::Home),
+        ] {
+            let got = slots(&listing, &memory, &drafts, B, NOW);
+            assert_eq!(got[0].used, expected, "{drafts:?}");
+        }
     }
 
     #[test]

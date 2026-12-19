@@ -115,6 +115,7 @@ impl WorkflowApplication {
             "autopilot.tick" => {
                 super::autopilot::tick_edge::run_native(self, super::util::unix_ms()).await
             }
+            "autopilot.run" => super::autopilot::tick_edge::run_chat(self, &call.args),
             "herder" => {
                 let tool = call.args["tool"]
                     .as_str()

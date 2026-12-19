@@ -21,6 +21,9 @@ pub enum Step {
     Stop { run_key: String, reason: String },
     /// Wait on the stored backoff deadline; no request is made before it.
     Wait { until_ms: u64 },
+    /// Admit the claimed start that has no job record yet. Not an effect of an intent: the
+    /// tick claims the start, and `live_run` performs the admission with the store it owns.
+    Admit { run_key: String },
 }
 
 pub fn pause_text(reason: &str) -> String {
@@ -72,11 +75,6 @@ pub fn gate(state: Backoff, now_ms: u64) -> Option<u64> {
 /// The ask may be sent only when it is the head of its session in the shared queue.
 pub fn owns_turn(queue: &Queue, session: &str, key: &str) -> bool {
     ask_queue::next(queue, session).is_some_and(|ask| ask.key == key)
-}
-
-/// Discovery stays off unless the explicit flag value is given.
-pub fn discovery_enabled(flag: Option<&str>) -> bool {
-    matches!(flag, Some("1" | "true"))
 }
 
 #[cfg(test)]
@@ -150,13 +148,6 @@ mod tests {
             ("missing", "a", false),
         ] {
             assert_eq!(owns_turn(&queue, session, key), expected, "{session}/{key}");
-        }
-    }
-
-    #[test]
-    fn autopilot_discovery_is_off_by_default() {
-        for (flag, expected) in [(None, false), (Some(""), false), (Some("0"), false), (Some("1"), true), (Some("true"), true)] {
-            assert_eq!(discovery_enabled(flag), expected, "{flag:?}");
         }
     }
 }

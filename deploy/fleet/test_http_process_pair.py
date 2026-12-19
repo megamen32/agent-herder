@@ -127,6 +127,16 @@ class PairRules(unittest.TestCase):
             with self.subTest(field=key), self.assertRaises(ValueError):
                 pair.preserve_launch_settings(launch, dict(launch, **{key: "changed"}))
 
+    def test_runner_profile_swap_is_the_only_allowed_profile_change(self):
+        a, b = "a" * 64, "b" * 64
+        base = "/auth/profile-chatgpt-maha-srv-"
+        other = "/auth/profile-opencode-production.json"
+        self.assertTrue(pair.only_runner_profile_swap([other, base + a + ".json"], [other, base + b + ".json"]))
+        self.assertTrue(pair.only_runner_profile_swap([other], [other]))
+        self.assertFalse(pair.only_runner_profile_swap([other], ["/auth/profile-other.json"]))
+        self.assertFalse(pair.only_runner_profile_swap([base + a + ".json"], ["/auth/profile-chatgpt-pro100-srv-" + b + ".json"]))
+        self.assertFalse(pair.only_runner_profile_swap([other], [other, other]))
+
     def test_resource_authority_requires_its_preexisting_marker(self):
         m, c, p, o = fixture()
         o[c["resources"]["root"] + "/storage.json"] = {"kind": "missing"}

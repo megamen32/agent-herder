@@ -29,6 +29,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+mod drift;
+
 /// All dependencies, the exact instance, grants and retention come from trusted
 /// server composition, never from request metadata.
 pub struct ScopedDeliverApplication<R, C> {

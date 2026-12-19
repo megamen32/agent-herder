@@ -48,6 +48,9 @@ struct Document {
     changed_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    /// Sections owned by other writers (the `autopilot` section) survive a read-modify-write.
+    #[serde(flatten)]
+    other: BTreeMap<String, Value>,
 }
 fn unavailable() -> Error {
     error(
@@ -70,6 +73,7 @@ fn read(path: &Path) -> Result<Document, Error> {
                 changed_at: None,
                 changed_by: None,
                 reason: None,
+                other: BTreeMap::new(),
             });
         }
         Err(_) => return Err(unavailable()),
@@ -85,6 +89,36 @@ fn read(path: &Path) -> Result<Document, Error> {
     }
     Ok(doc)
 }
+/// Pure: the read view of the settings document. The `autopilot` section keeps its shape, but the
+/// account names and Claude callback addresses are replaced by flags that say whether they are set.
+/// Only this read view is redacted: writes never take the section (`update` keeps it as stored),
+/// so a client cannot round-trip the redacted values into the document.
+pub(super) fn redact_view(mut view: Value) -> Value {
+    if let Some(accounts) = view
+        .get_mut("autopilot")
+        .and_then(|section| section.get_mut("accounts"))
+        .and_then(Value::as_array_mut)
+    {
+        for account in accounts.iter_mut() {
+            *account = redact_account(account);
+        }
+    }
+    view
+}
+
+fn redact_account(entry: &Value) -> Value {
+    let Some(object) = entry.as_object() else {
+        return entry.clone();
+    };
+    let set = |key: &str| object.get(key).is_some_and(|value| !value.is_null());
+    let mut kept = object.clone();
+    kept.remove("account");
+    kept.remove("callback");
+    kept.insert("accountConfigured".into(), json!(set("account")));
+    kept.insert("callbackConfigured".into(), json!(set("callback")));
+    Value::Object(kept)
+}
+
 async fn view(owner: &Owner, doc: Document) -> Json<Value> {
     let inventory = owner.instances().await;
     let mut ids: BTreeSet<_> = doc.harnesses.keys().cloned().collect();
@@ -99,7 +133,7 @@ async fn view(owner: &Owner, doc: Document) -> Json<Value> {
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(100)
         .min(100) as u8;
-    let mut v = json!(doc);
+    let mut v = redact_view(json!(doc));
     let rows:Vec<_>=ids.into_iter().map(|id|{
         let default=Entry::default();
         let e=doc.harnesses.get(&id).unwrap_or(&default);
@@ -232,6 +266,39 @@ pub(super) async fn set(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn autopilot_view_redacts_account_and_callback_only() {
+        let doc = json!({
+            "version": 1,
+            "autopilot": {
+                "enabled": true,
+                "accounts": [
+                    {"profile": "maha", "account": "acct-secret", "worker": "w", "summarizer": "s", "leader": "l", "callback": "thread-secret"},
+                    {"profile": "pro100", "account": "acct-2", "worker": "w2", "summarizer": "s2", "leader": "l2"},
+                    "not an object"
+                ]
+            },
+            "pollingEnabled": true
+        });
+        let view = redact_view(doc);
+        let text = view.to_string();
+        assert!(!text.contains("acct-secret") && !text.contains("thread-secret") && !text.contains("acct-2"));
+        assert_eq!(view["autopilot"]["enabled"], json!(true));
+        assert_eq!(view["autopilot"]["accounts"][0]["profile"], json!("maha"));
+        assert_eq!(view["autopilot"]["accounts"][0]["accountConfigured"], json!(true));
+        assert_eq!(view["autopilot"]["accounts"][0]["callbackConfigured"], json!(true));
+        assert_eq!(view["autopilot"]["accounts"][1]["callbackConfigured"], json!(false));
+        assert_eq!(view["autopilot"]["accounts"][2], json!("not an object"));
+        assert_eq!(view["pollingEnabled"], json!(true));
+    }
+
+    #[test]
+    fn autopilot_view_without_section_is_unchanged() {
+        for doc in [json!({"version": 1}), json!({"autopilot": "text"})] {
+            assert_eq!(redact_view(doc.clone()), doc);
+        }
+    }
     #[test]
     fn remote_runtime_request_leaves_local_settings_and_audit_untouched() {
         let dir = tempfile::tempdir().unwrap();

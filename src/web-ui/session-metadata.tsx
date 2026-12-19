@@ -194,6 +194,20 @@ function leaveCrashedSession() {
   window.location.reload();
 }
 
+/** hostId сессии из ответа деталей; ответ без session не должен ронять страницу. */
+export const detailsHostId = (details: { session?: { hostId?: string } | null } | null | undefined): string | undefined =>
+  details?.session?.hostId;
+
+type ListApplied = { hostId?: string; cwd?: string; project?: string; harness?: string };
+
+/** Фильтры списка после ответа сервера. Ответ запасного /api/sessions не несёт `applied`: тогда оставляем текущие. */
+export function nextListSettings<S extends ListApplied>(current: S, answer: { warming?: boolean; applied?: ListApplied | null }): S {
+  const applied = answer.applied;
+  if (answer.warming || !applied) return current;
+  if (current.hostId === applied.hostId && current.cwd === applied.cwd && current.project === applied.project && current.harness === applied.harness) return current;
+  return { ...current, hostId: applied.hostId, cwd: applied.cwd, project: applied.project, harness: applied.harness };
+}
+
 type BoundaryState = { error: unknown; failed: boolean };
 
 /** Ловит ошибку отрисовки, чтобы одна сломанная сессия не давала белый экран. */

@@ -372,6 +372,20 @@ mod tests {
         )
     }
     #[test]
+    fn the_writer_slot_remembers_the_caller_of_lock_bounded_not_the_wrapper() {
+        let f = Fixture::new();
+        let authority = f.authority();
+        let line = line!() + 1;
+        let (_gate, writer) = authority.lock_bounded(std::time::Duration::from_millis(50)).unwrap();
+        let site = writer.holder_site().expect("site recorded");
+        assert!(site.file().ends_with("enroll.rs"), "{}", site.file());
+        assert_eq!(site.line(), line);
+        drop((_gate, writer));
+        let line = line!() + 1;
+        let (_gate, writer) = authority.lock().unwrap();
+        assert_eq!(writer.holder_site().unwrap().line(), line);
+    }
+    #[test]
     fn explicit_enrollment_is_atomic_idempotent_and_separate_from_creation() {
         let f = Fixture::new();
         let checks = Cell::new(0);

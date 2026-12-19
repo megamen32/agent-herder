@@ -38,6 +38,18 @@ fn main() -> ExitCode {
         {
             upgrade_search(Path::new(profile))
         }
+        [command, flag, profile]
+            if command == "close-stale-outbox" && flag == "--trusted-owner-profile" =>
+        {
+            close_stale_outbox(Path::new(profile), false)
+        }
+        [command, flag, profile, apply]
+            if command == "close-stale-outbox"
+                && flag == "--trusted-owner-profile"
+                && apply == "--apply" =>
+        {
+            close_stale_outbox(Path::new(profile), true)
+        }
         _ => Err("expected_inventory_source"),
     };
     match result {
@@ -102,4 +114,63 @@ fn upgrade_search(profile: &Path) -> Result<serde_json::Value, &'static str> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn upgrade_search(_profile: &Path) -> Result<serde_json::Value, &'static str> {
     Err("search_migration_unsupported_platform")
+}
+
+/// Dry-run by default. `--apply` closes stale callback outbox rows under the
+/// write gate, through the settings writer and its compare-and-set. A row that a
+/// concurrent writer changed is re-read and re-decided, not skipped blindly.
+/// Rerunning finds nothing new to close.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn close_stale_outbox(profile: &Path, apply: bool) -> Result<serde_json::Value, &'static str> {
+    use herder::application::{
+        completion::{ApplyPolicy, StalePolicy, apply_plan, plan_stale, read_rows, stale_report},
+        scoped_stop::ScopedAuthority,
+    };
+    use std::{
+        fs,
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+
+    let profile: TrustedProfile =
+        serde_json::from_slice(&fs::read(profile).map_err(|_| "profile_unavailable")?)
+            .map_err(|_| "invalid_profile")?;
+    let now = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "clock_unavailable")?
+            .as_millis(),
+    )
+    .map_err(|_| "clock_unavailable")?;
+    let policy = StalePolicy::default();
+    let apply_policy = ApplyPolicy::default();
+    let authority =
+        ScopedAuthority::new(profile.database.clone(), profile.gate, profile.generation)
+            .map_err(|_| "invalid_authority")?;
+    if apply {
+        let (_gate, mut writer) = authority
+            .lock_bounded(Duration::from_secs(5))
+            .map_err(|_| "authority_unavailable")?;
+        let rows = read_rows(&writer).map_err(|_| "outbox_unavailable")?;
+        let plan = plan_stale(&rows, now, &policy);
+        let tally = apply_plan(&mut writer, &plan, now, &policy, &apply_policy);
+        Ok(stale_report(&plan, Some(&tally)))
+    } else {
+        let writer = authority
+            .read_snapshot()
+            .map_err(|_| "authority_unavailable")?;
+        let rows = read_rows(&writer).map_err(|_| "outbox_unavailable")?;
+        Ok(stale_report(&plan_stale(&rows, now, &policy), None))
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct TrustedProfile {
+    database: std::path::PathBuf,
+    gate: std::path::PathBuf,
+    generation: String,
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn close_stale_outbox(_profile: &Path, _apply: bool) -> Result<serde_json::Value, &'static str> {
+    Err("outbox_maintenance_unsupported_platform")
 }

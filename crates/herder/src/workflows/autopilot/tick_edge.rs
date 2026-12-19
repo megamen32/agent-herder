@@ -1,11 +1,11 @@
 //! Imperative shell of the chat tick. The cron body calls the native `autopilot.tick` kind,
-//! which lands in `run_native`: it reads the flag and the accounts, runs one discovery sweep
-//! through `cron::tick`, then settles each discovered chat with `run_once`. Every decision is in
-//! `tick_loop`, `cron` and `live`; this file only loads, calls and saves.
+//! which lands in `run_native`: it reads the autopilot settings (`settings`), runs one discovery
+//! sweep through `cron::tick`, then settles each discovered chat with `run_once`. Every decision
+//! is in `settings`, `tick_loop`, `cron` and `live`; this file only loads, calls and saves.
 use super::{
     ChatRecord, DiscoveryEdge,
     ask_run::RunView,
-    cron,
+    chat_run, cron,
     cron_state::WorkflowBackoff,
     edge::{self, WorkflowEdge},
     live,
@@ -13,6 +13,7 @@ use super::{
     production_ask,
     production_edges::{Chat, Production},
     roles::{self, Reservation},
+    settings,
     tick_loop::{self, Account},
 };
 use crate::adapters::cdp::CdpTargetIdentity;
@@ -24,38 +25,138 @@ use std::{io, path::Path, sync::Arc};
 
 /// Saved workflow that owns the minute cron and the chat state records.
 pub const WORKFLOW: &str = "autopilot-discovery";
-/// Accounts and their candidate roles, as a JSON array (see `tick_loop::parse_accounts`).
-pub const ACCOUNTS_ENV: &str = "AGENT_HERDER_AUTOPILOT_ACCOUNTS";
 /// Bezbrowser binding; the same variable the browser adapter reads.
 pub const BEZBROWSER_ENV: &str = "AHAP_BEZBROWSER_CONFIG";
 /// Cron body: one native call into the tick. The trigger is read from `export const on`.
 pub const CRON_SOURCE: &str = "export const on = { cron: \"* * * * *\" };\nexport default async function main() {\n  return await autopilot();\n}\n";
 
-/// Pure registration decision with its one write. Flag off: returns before touching the store,
-/// so no automation exists and no job is admitted every minute.
+/// Pure: the `autopilot-discovery` automations that must change state to match `enabled`, as
+/// (automation ref, revision, new state). An empty list means nothing is written.
+pub(super) fn automation_changes(enabled: bool, automations: &[(&str, u64, bool)]) -> Vec<(String, u64)> {
+    automations
+        .iter()
+        .filter(|(_, _, current)| *current != enabled)
+        .map(|(automation_ref, revision, _)| ((*automation_ref).to_owned(), *revision))
+        .collect()
+}
+
+/// Effect: brings the cron in line with `enabled`. Enabled: saves the one-minute body and enables
+/// its automation. Disabled: writes nothing new and only disables the existing automations, so a
+/// repository without any automation is left untouched.
 pub(super) fn register(repository: &WorkflowRepository, enabled: bool) -> io::Result<bool> {
-    if !enabled {
-        return Ok(false);
+    if enabled {
+        repository.save_source(WORKFLOW, CRON_SOURCE, None)?;
     }
-    repository.save_source(WORKFLOW, CRON_SOURCE, None)?;
-    Ok(true)
+    let automations = repository.list_automations(Some(WORKFLOW))?;
+    let rows: Vec<(&str, u64, bool)> = automations
+        .iter()
+        .map(|automation| (automation.automation_ref.as_str(), automation.revision, automation.enabled))
+        .collect();
+    for (automation_ref, revision) in automation_changes(enabled, &rows) {
+        repository.set_automation(&automation_ref, revision, enabled)?;
+    }
+    Ok(enabled)
+}
+
+/// Pure: the startup lines for the registration result. Settings warnings are printed whether or
+/// not the registration worked; a failed registration never stops the owner from starting.
+pub(super) fn startup_lines(result: io::Result<Vec<String>>) -> Vec<String> {
+    match result {
+        Ok(warnings) => warnings,
+        Err(error) => vec![format!("autopilot discovery not registered: {error}")],
+    }
 }
 
 impl WorkflowApplication {
-    /// Registers the minute cron only when `AGENT_HERDER_AUTOPILOT_DISCOVERY` is on.
-    pub fn register_autopilot_discovery(&self) -> io::Result<bool> {
-        register(&self.workflows, cron::flag_from_env())
+    /// Registers the minute cron according to `autopilot.enabled`, and returns the settings
+    /// warnings. A settings document that cannot be read disables the cron and is reported.
+    pub fn register_autopilot_discovery(&self) -> io::Result<Vec<String>> {
+        match settings::load() {
+            Ok(loaded) => {
+                register(&self.workflows, loaded.enabled)?;
+                Ok(loaded.warnings)
+            }
+            Err(error) => {
+                register(&self.workflows, false)?;
+                Err(io::Error::other(error))
+            }
+        }
+    }
+
+    /// Owner startup entry point: the lines to print. Called once per owner start; a change to
+    /// `autopilot.enabled` takes effect on restart.
+    pub fn register_autopilot_discovery_at_startup(&self) -> Vec<String> {
+        startup_lines(self.register_autopilot_discovery())
     }
 }
 
-/// Effect: the native `autopilot.tick` call. Returns before any read or write with the flag off.
-pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value, String> {
-    if !cron::flag_from_env() {
-        return Ok(Value::Null);
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn startup_lines_table() {
+        let cases: Vec<(io::Result<Vec<String>>, usize)> = vec![
+            (Ok(vec![]), 0),
+            (Ok(vec!["autopilot: unknown field x ignored".into()]), 1),
+            (Err(io::Error::other("corrupt document")), 1),
+        ];
+        for (result, lines) in cases {
+            assert_eq!(startup_lines(result).len(), lines);
+        }
+        let message = startup_lines(Err(io::Error::other("corrupt document")));
+        assert!(message[0].contains("corrupt document"));
     }
-    let accounts = tick_loop::parse_accounts(std::env::var(ACCOUNTS_ENV).ok().as_deref())?;
+
+    #[test]
+    fn disabled_answer_keeps_the_settings_warnings() {
+        assert_eq!(disabled_answer(&[]), json!({"chats": 0, "sweep": false, "warnings": []}));
+        let warnings = vec!["autopilot.accounts must be an array".to_owned()];
+        assert_eq!(disabled_answer(&warnings)["warnings"], json!(warnings));
+    }
+
+    #[test]
+    fn automation_changes_table() {
+        let cases: Vec<(bool, Vec<(&str, u64, bool)>, Vec<&str>)> = vec![
+            (false, vec![], vec![]),
+            (false, vec![("a", 1, false)], vec![]),
+            (false, vec![("a", 1, true)], vec!["a"]),
+            (true, vec![("a", 2, true)], vec![]),
+            (true, vec![("a", 2, false)], vec!["a"]),
+        ];
+        for (enabled, rows, expected) in cases {
+            let names: Vec<String> = automation_changes(enabled, &rows).into_iter().map(|(name, _)| name).collect();
+            assert_eq!(names, expected, "enabled={enabled} rows={rows:?}");
+        }
+    }
+}
+
+/// Pure: the answer of a tick while autopilot is off. Nothing was read or written; the warnings of
+/// the settings document are still reported.
+pub(super) fn disabled_answer(warnings: &[String]) -> Value {
+    json!({"chats": 0, "sweep": false, "warnings": warnings})
+}
+
+/// Effect: one poll of an admitted chat-run job. Reads the chat record only; it never observes a
+/// tab or writes, the minute tick does that.
+pub fn run_chat(app: &WorkflowApplication, args: &Value) -> Result<Value, String> {
+    let run_key = chat_run::run_key_of(args).ok_or("autopilot.run start key is required")?;
+    let profile = args["profile"].as_str().ok_or("autopilot.run profile is required")?;
+    let chat = args["chat"].as_str().ok_or("autopilot.run chat is required")?;
+    let (record, _) = edge::load_chat(&app.workflows, WORKFLOW, profile, chat, None).map_err(|error| error.to_string())?;
+    Ok(chat_run::poll(Some(&record), run_key))
+}
+
+/// Effect: the native `autopilot.tick` call. Returns before any read or write when autopilot is off.
+/// The settings warnings come back in every answer, so a disabled run still reports them.
+pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value, String> {
+    let settings = settings::load()?;
+    if !settings.enabled {
+        return Ok(disabled_answer(&settings.warnings));
+    }
+    let accounts = settings.accounts;
     if accounts.is_empty() {
-        return Ok(json!({"chats": 0}));
+        return Ok(json!({"chats": 0, "warnings": settings.warnings}));
     }
     let path = std::env::var(BEZBROWSER_ENV).map_err(|_| format!("{BEZBROWSER_ENV} is not set"))?;
     let binding = crate::application::browser_mcp::load(Path::new(&path))?;
@@ -76,7 +177,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
             .await
             .map_err(|error| error.to_string())?
     else {
-        return Ok(json!({"chats": 0, "sweep": false}));
+        return Ok(json!({"chats": 0, "sweep": false, "warnings": settings.warnings}));
     };
     let definition = selected(&app.workflows)?;
     let runs = production_ask::run_views(app)?;
@@ -91,7 +192,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
             .await?;
         settled += 1;
     }
-    Ok(json!({"chats": settled, "sweep": true}))
+    Ok(json!({"chats": settled, "sweep": true, "warnings": settings.warnings}))
 }
 
 fn selected(repository: &WorkflowRepository) -> Result<WorkflowDefinition, String> {
@@ -142,7 +243,7 @@ async fn settle(
             chat: chat.to_owned(),
         },
         app,
-        workflow: WORKFLOW,
+        workflow: chat_run::CHAT_RUN,
     };
     let (record, _): (ChatRecord, _) = edge
         .load(&account.profile, chat)
@@ -183,5 +284,19 @@ mod tests {
         assert_eq!(automations.len(), 1);
         assert_eq!(automations[0].trigger.cron.as_deref(), Some("* * * * *"));
         assert!(automations[0].enabled);
+    }
+    #[test]
+    fn autopilot_tick_edge_disabling_disables_the_existing_cron_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
+        register(&repository, true).unwrap();
+        let before = repository.list_automations(Some(WORKFLOW)).unwrap();
+        assert!(!register(&repository, false).unwrap());
+        let disabled = repository.list_automations(Some(WORKFLOW)).unwrap();
+        assert_eq!(disabled.len(), 1);
+        assert!(!disabled[0].enabled);
+        assert_eq!(disabled[0].revision, before[0].revision + 1);
+        assert!(!register(&repository, false).unwrap());
+        assert_eq!(repository.list_automations(Some(WORKFLOW)).unwrap()[0].revision, disabled[0].revision);
     }
 }

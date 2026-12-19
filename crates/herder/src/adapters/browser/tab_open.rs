@@ -67,7 +67,7 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool, wait: 
     let scope = Scope { browser, origin: config.provider.origin(), owner: &route_key };
     let mut rounds = 0u8;
     let (_guard, labels, tabs, choice) = loop {
-        let guard = allow_create.then(|| create_guard(config, browser)).transpose()?;
+        let guard = if allow_create { Some(create_guard(config, browser).await?) } else { None };
         let listing = list_tabs(config).await?;
         let labels = listing["routeLabelsVersion"].as_u64().is_some_and(|v| v >= 1);
         let tabs = listing["tabs"].as_array().cloned().ok_or(RpcError::Unavailable)?;
@@ -161,7 +161,7 @@ pub(super) fn below_limit(tabs: &[Value]) -> bool {
     tabs.iter().filter(|tab| tab["url"].as_str().and_then(|s| reqwest::Url::parse(s).ok()).is_none_or(|url| url.host_str() == Some("chatgpt.com"))).count() < 8
 }
 
-fn create_guard(config: &Config, browser: &str) -> Result<std::fs::File, RpcError> {
+async fn create_guard(config: &Config, browser: &str) -> Result<std::fs::File, RpcError> {
     use std::os::unix::fs::OpenOptionsExt;
     let uid = unsafe { libc::geteuid() };
     let root = if cfg!(test) { config.home.clone() } else { std::path::PathBuf::from(format!("/run/user/{uid}")) };
@@ -169,7 +169,9 @@ fn create_guard(config: &Config, browser: &str) -> Result<std::fs::File, RpcErro
     let path = root.join(format!("herder-{:x?}.lock", &digest[..16]));
     let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).map_err(|_| RpcError::Unavailable)?;
-    file.try_lock().map_err(|_| RpcError::Unavailable)?;
+    // A parallel create queues behind the one holding the guard (a snapshot plus one tab create).
+    let until = tokio::time::Instant::now() + super::sessions::lease_wait::QUEUE_WAIT;
+    super::sessions::lease_wait::acquire(until, || file.try_lock().map_err(std::io::Error::from)).await.map_err(|_| RpcError::Unavailable)?;
     Ok(file)
 }
 

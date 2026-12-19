@@ -2,8 +2,9 @@
 
 - [ ] #504: [Move authority storage to PostgreSQL](docs/authority-storage.md) when a second writer host or sustained queue saturation justifies it. Move SQL behind domain operations before switching adapters.
 
-- [ ] #496: Persist pending limit-handoff escalation if the relay is still down at the create or callback deadline. Reconcile the human request by its original key after recovery before retrying.
-- [ ] #496: Extract the handoff recipe's retry, deadline and escalation decisions into pure functions with table-driven tests, keeping relay calls and clock reads at the edges.
+- [x] #496: Persist pending limit-handoff escalation if the relay is still down at the create or callback deadline. Reconcile the human request by its original key after recovery before retrying.
+- [x] #496: Extract the handoff recipe's retry, deadline and escalation decisions into pure functions with table-driven tests, keeping relay calls and clock reads at the edges. (PR #745)
+- [ ] #496 follow-up: the workflow guest cannot call native code, so the limit-handoff recipe repeats the rules of `limit_handoff/decide.rs`. Add a native pure-decision effect so the recipe calls the Rust functions and the duplicate helpers go away.
 
 - Set `AGENT_HERDER_STALL_WATCHDOG=auto` on each ChatGPT owner (maha and pro100) to discover registered sessions each tick. Only cached `running` sessions with a verified latest input qualify. Human stops and outstanding questions block recovery. Unset or `[]` disables monitoring; an explicit array limits it to the listed sessions.
 
@@ -19,7 +20,7 @@
 - [ ] ChatGPT model picker follow-ups (PR #471 review): skip the restore when the owner changed the model meanwhile; reject or report `sendMessage` `options.model` on Browser AHAP providers that cannot switch models (DeepSeek, Z.ai); pass the model on the extension `recover` path and confirm the extension build before declaring `modelSwitch`.
 
 - [ ] ChatGPT foreign draft follow-up (#454): migrate the remaining browser draft decision/parser policy and JS tests to Rust; keep the existing browser DOM bridge limited to observation/mutation. Carry correlated recovery warnings through rejected/unknown AHAP results and receipt readback, not only successful admission. Separate confirmation of attachment loss from formatting loss; support the canonical events-only producer configuration. Make the reservation replacement retryable only with a durable pre-click refusal proof; do not silently allocate for an arbitrary missing reservation. Do not send live ChatGPT messages in acceptance tests unless separately authorized.
-- [ ] ChatGPT Maha: guard against new adapter JavaScript files in CI; keep rendered receipt policy in Rust and browser expressions limited to DOM I/O (#416).
+- [x] ChatGPT Maha: guard against new adapter JavaScript files in CI; keep rendered receipt policy in Rust and browser expressions limited to DOM I/O (#416). (PR #748)
 
 - [x] Panel listing: moved cache replacement, retention and invalidation out of the async worker into a pure, table-tested policy (#353).
 
@@ -36,6 +37,11 @@
 - **DoD:** работающий production Herder, единая authority, E2E каждого фактически поддерживаемого harness, no duplicate spawn/wake и сохранённые UNKNOWN; неподтверждённые harness явно отмечены.
 
 ## Proposed
+
+- [x] Auto-continue: после явного финала («ГОТОВО», «Готово.», pull request link, см. `DONE` в `domain/auto_continue.rs`) сторож иногда шлёт ещё одно «продолжай» (живая проверка на maha-srv). Вероятная причина: слепой путь `domain/unobserved.rs::decide` (`snapshot_unobserved_continue`) не знает, что последний прочитанный ответ уже финальный, потому что решает только по `skips/status/actionable/blind_secs/continued`. Исправление: запомнить в состоянии сессии факт «последний наблюдавшийся ответ финальный» (флаг рядом с `blind_since`, файл `domain/auto_continue.rs` сейчас ровно на пределе, поэтому сначала вынести часть History в отдельный модуль), передавать его в `decide` и возвращать `Wait`; fail open: без наблюдавшегося финала поведение прежнее. TDD: интеграционный сценарий в `tests/canonical_waits/auto_continue.rs` («финальный ответ, затем слепое окно → не продолжать») и строки таблицы в `unobserved.rs`. (PR #732)
+- [x] `deliver_message` в простаивающую сессию pro100-srv с новым `request_key` вернул `idempotency_conflict` (`effect unknown`, `retry forbidden`), сообщение не появилось в транскрипте (находка живой проверки Instant-кодинга). Выяснить, по чему считается конфликт (ключ по сессии, тексту или payload hash) и почему новый ключ конфликтует с чужим intent; fail open: не запрещать повтор молча, а сообщить причину и разрешить продолжить с предупреждением. TDD: интеграционный тест на границу `deliver` с двумя ключами на один payload и чистая функция решения о конфликте. (PR #736)
+- [x] Восстановление неясного create теряет enrollment колбэка: create вернул `outcome_unknown`, через ~10 минут recovery подтвердил (`ack_recovered: true`), но `callback.state=unsupported reason=no_callback_route`, а при обычном успехе было `enrolled/claude_web` (сессия `60db04e0…`). В `mcp_create.rs` enrollment выполняется только на ветке `Admitted` с `recovered = false`/сохранённым sender; для восстановленного create sender берётся из attribution (`callback_target`), и при потере записи (см. #675) enrollment не создаётся. TDD: интеграционный сценарий «create unknown → recovery → enrollment сохранён» и чистая функция выбора callback target; fail open. (PR #735)
+- [ ] Старые unknown-черновики ChatGPT (`chatgpt::draft…` без `remote_id` и без вкладки отправки) нечитаемы в веб-UI (`source_unavailable`, `remote_error`; #712 их не лечит, когда вкладка отправки закрыта). Привязывать по тексту первого сообщения через боковую панель/список разговоров (уникальное совпадение текста, `candidate`/`binding_candidate`), без вопроса при единственном совпадении, с вопросом при нескольких; fail open. Для привязанных сессий без смонтированной вкладки открывать `/c/<id>` в профиле инстанса (короткая аренда, чтение, закрытие): сейчас `resolve_tab` создаёт вкладку только для `Anchor/Fresh`.
 
 - [ ] При переносе TS launcher передать в Rust launcher реальные capabilities из initialize адаптеров.
 
@@ -89,7 +95,7 @@
 - [ ] Явный rerun DeepSeek: новая генерация в именах сессий и delivery-ключах; уже принятые операции сохраняют старые ключи `{id}:{key}` и имя сессии без `g0`.
 - [ ] `resume_intent` очищать только при сохранении следующего снапшота, а не на Running; reopen возвращает acceptance ЭТОГО плана (`workflow_run_changed` — проигравшему).
 - [ ] `step()`: различать `undefined` и `null`; большой артефакт писать в новый файл, затем переключать дескриптор; список артефактов брать только из метаданных движка.
-- [ ] Тесты: `tempfile::tempdir()` в тестах `automation_jobs`; регрессия на limits после `globalThis.`; rerun нисходящего шага при ненулевых revisions.
+- [ ] Тесты: регрессия на limits после `globalThis.`; rerun нисходящего шага при ненулевых revisions.
 - [ ] CI-флейки: recovery e2e «Codex did not reconcile the crash turn with the same owner»; ETXTBSY в тестах codex fake-binary.
 
 Из плана [`docs/plans/workflow-step-resume-leader.md`](docs/plans/workflow-step-resume-leader.md) ещё не сделаны: PR C (leader) и PR D (`ask<T>`, named agents, `run()`, example, deploy).
@@ -134,7 +140,7 @@
 - **`storage/store_prepare.rs` (`prepare_locked`, ~80 строк) и `storage/store_launch.rs` (`try_cancel_unlaunched`, `launch_worker`):** решения о допуске, отмене без эффектов и выборе пути запуска смешаны с файловыми записями и порождением процесса. Перенесено без переписывания; вынести решения в чистые функции с таблицей тестов отдельным PR, поведение не менять.
 
 ## Разбиение файлов: остаток смешанной логики (owner_multi)
-- **`owner_multi.rs` (`MultiOwner::route_call`, ~690 строк):** маршрутизация MCP-вызовов нескольких владельцев смешана с I/O и сборкой ответа в одной функции. Перенесено без переписывания: остальной файл разнесён в `owner_multi/`, корень 760 строк (выше предела 600, рост не допущен). Вынести решения маршрута в чистые функции с таблицей тестов отдельным PR, поведение не менять.
+- **`owner_multi.rs` (`MultiOwner::route_call`):** корень сведён к 127 строкам. Выбор ветки и владельца вынесен в чистые функции `owner_multi/route_decide.rs` (таблица в `route_decide_tests.rs`), сборка ответов и слияние строк списков в `owner_multi/route_assemble.rs` (тесты в `route_assemble_tests.rs`). Эффекты в `route_effects.rs` и `route_listing.rs`. Осталось смешанным и не вынесено без риска смены поведения: (1) `route_listing.rs::fanout`: чтение владельцев, постраничные вызовы и `registry_cleanup::maintain` чередуются с ранними возвратами по ошибкам источников; (2) `chat_registry::project` пишет архив дублей в БД внутри сборки списка; (3) `route_effects.rs::await_workflow`: дедлайн и ветка отмены зависят от часов и `ctx.ct`; (4) выбор владельца по ACL (`owner_reads::authorize_reference`, `by_session`, `resolve_native`) читает базу на каждом шаге, поэтому решения принимаются по результатам чтения, а не до него.
 
 ## Разбиение файлов: остаток смешанной логики (mcp_create)
 - **`scoped_stop/mcp_create/port.rs` (`ApplicationPort::call`, ~540 строк):** одна async-функция смешивает разбор запроса, решения о допуске, отмене без эффектов и выбор пути (именованный create, очередь, синхронный путь) с записью в БД и вызовами создания. Перенесено без переписывания, в пределе 600 строк; выделить решения в чистые функции с таблицей тестов отдельным PR, поведение не менять.

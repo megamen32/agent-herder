@@ -1,5 +1,6 @@
 //! Host-local candidate registry. A route is desired state, never a lease.
 //! Only the supervisor may connect it after the old owner has drained.
+pub mod backend_log;
 use super::{
     ahap::{AhapClient, AhapConfig, AhapError},
     ahap_contract::Capabilities,
@@ -142,6 +143,24 @@ impl Registry {
         }
         self.candidate(harness, instance_id, Backend::Rust, default_cwd)
             .map(Route::Rust)
+    }
+
+    /// `resolve` plus one structured log line per harness per process start.
+    pub fn resolve_logged(
+        &self,
+        harness: &str,
+        instance_id: &str,
+        adapter_backend: Option<Backend>,
+        default_cwd: &Path,
+    ) -> Result<Route, AhapError> {
+        let route = self.resolve(harness, instance_id, adapter_backend, default_cwd);
+        let rust_candidate = matches!(route, Ok(Route::Rust(_)));
+        backend_log::log_once(&backend_log::backend_record(
+            harness,
+            adapter_backend,
+            rust_candidate,
+        ));
+        route
     }
 
     /// Resolve a provisioned process from the selected backend's registry.

@@ -14,6 +14,8 @@ mod deliver;
 mod engine;
 mod lease;
 mod routes;
+mod stale;
+mod stale_apply;
 mod types;
 
 #[cfg(test)]
@@ -23,6 +25,11 @@ mod tests;
 
 pub use decide::outbox_key;
 pub use deliver::{OutboxStore, deliver_due, deliver_due_if, outbox_for_child, outbox_status};
+pub use stale::{
+    STALE_REASON, StaleClose, StalePlan, StalePolicy, StaleReason, StaleRow, plan_stale,
+    read_rows, stale_report,
+};
+pub use stale_apply::{ApplyPolicy, ApplyTally, CloseOutcome, apply_plan};
 pub use routes::{
     CallbackRoute, callback_descriptor, callback_message_prefix, callback_route,
     configure_callback_delivery, harness_serves, pending,

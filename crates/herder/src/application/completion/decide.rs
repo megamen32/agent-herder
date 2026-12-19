@@ -18,7 +18,9 @@ pub(super) fn callback_state(
     receipt: Option<&str>,
 ) -> &'static str {
     if finished {
-        if completed_outcome(receipt) == "failed" || receipt == Some("unsupported") {
+        if completed_outcome(receipt) == "failed"
+            || matches!(receipt, Some("unsupported" | "closed"))
+        {
             "failed"
         } else {
             "acked"

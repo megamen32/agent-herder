@@ -487,15 +487,14 @@ impl ChatGptReader {
         text: &str, before: &[String],
     ) -> Result<(String, String), BrowserSubmitError> {
         use BrowserSubmitError::Unknown;
-        timeout(Duration::from_secs(30), async {
+        timeout(Duration::from_secs(receipt_step::WAIT_SECS), async {
             let mut observed = candidate.map(str::to_owned);
-            for attempt in 0..20 {
-                if attempt != 0 {
-                    sleep(Duration::from_millis(200 * attempt)).await;
-                }
+            for attempt in 0..receipt_step::ATTEMPTS {
+                sleep(Duration::from_millis(receipt_step::pause_ms(attempt))).await;
                 let read = self.native("receipt", json!({
                     "id": conversation_id, "observedId": observed, "before": before, "text": text, "ticket": ticket,
                 })).await.ok();
+                if attempt % 5 == 0 { diag::emit(&diag::receipt(attempt, read.as_ref())); }
                 match receipt_step::step(read.as_ref(), &mut observed, before) {
                     receipt_step::Step::Retry => {}
                     receipt_step::Step::Done(route, message) => return Ok((route, message)),

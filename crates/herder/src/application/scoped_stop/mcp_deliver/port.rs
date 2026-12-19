@@ -237,6 +237,14 @@ where
                     &DispatchPlan { target: address.clone(), mode, expected_turn: expected_turn.clone() },
                     payload, sender.as_ref(),
                 );
+                let alternatives: Vec<String> = [SendMode::Current, SendMode::Queue, SendMode::Start]
+                    .into_iter()
+                    .map(|mode| dispatch_payload_binding_with_sender(
+                        &DispatchPlan { target: address.clone(), mode, expected_turn: expected_turn.clone() },
+                        payload, sender.as_ref(),
+                    ))
+                    .collect();
+                let conflicts = |stored: &str| drift::is_conflict(stored, &expected, &alternatives);
                 let lookup = || -> Result<Option<String>, GateError> {
                     // A read of the durable ledger never needs the exclusive
                     // write gate. Contending for it here used to turn a
@@ -256,7 +264,7 @@ where
                         // Read an old reservation after a capability change. A fresh
                         // unsupported request must never consume the key.
                         match registry.lookup(&principal_id, &session.0, &address, &request_key) {
-                            Ok(Some(binding)) if binding.payload_hash != expected => return Ok("conflict"),
+                            Ok(Some(binding)) if conflicts(&binding.payload_hash) => return Ok("conflict"),
                             Ok(None) if recorded.is_some() => return Ok("registry_unavailable"),
                             Ok(_) => Ok(()),
                             Err(error) => Err(error),
@@ -267,7 +275,7 @@ where
                     }
                 }
                 match recorded {
-                    Some(hash) if hash!=expected => return Ok("conflict"),
+                    Some(hash) if conflicts(&hash) => return Ok("conflict"),
                     Some(_) => return Ok(if authority.get_delivery_task(&identity,&grants,&lookup_inside)?.is_some(){"task"}else{"unknown"}),
                     None=>(),
                 }
@@ -312,7 +320,7 @@ where
                 }
                 // Otherwise the durable intent is the reconciliation surface.
                 match lookup()? {
-                    Some(hash) if hash != expected => Ok("conflict"),
+                    Some(hash) if conflicts(&hash) => Ok("conflict"),
                     Some(_) => Ok(if authority
                         .get_delivery_task(&identity, &grants, &lookup_inside)?
                         .is_some()

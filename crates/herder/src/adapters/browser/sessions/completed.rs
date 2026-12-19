@@ -132,10 +132,14 @@ impl Sessions {
             && !self.anchor.on_route(config.provider, remote).await?
         {
             // The page cache belongs to the mounted conversation, not the owner's anchor.
-            let mut page = mounted_page(config, remote).await?.ok_or(RpcError::Missing)?;
-            let result = page.messages(remote, session, limit).await;
-            page.release().await;
-            result?
+            match mounted_page(config, remote).await? {
+                Some(mut page) => {
+                    let result = page.messages(remote, session, limit).await;
+                    page.release().await;
+                    result?
+                }
+                None => read_in_opened_tab(config, remote, session, limit).await?,
+            }
         } else {
             self.anchor.messages(remote, session, limit).await?
         };
@@ -185,7 +189,24 @@ async fn mounted_page(config: &Config, remote: &str) -> Result<Option<Page>, Rpc
         })
 }
 
-// Only an explicit send may restore an evicted chat. History reads never open a tab.
+/// A bound conversation with no mounted tab is read from a short-lived tab of
+/// its own: open `/c/<id>`, read, close. Making room (evicting herder's oldest
+/// finished tab) is the same fail-open path a create uses.
+async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit: usize) -> Result<Value, RpcError> {
+    if config.provider != Provider::ChatGpt || config.bezbrowser.is_none() {
+        return Err(RpcError::Missing);
+    }
+    let mut page = tab_open::open(config, super::super::tab_choice::Intent::Fresh).await?;
+    if let Err(error) = page.open_conversation(remote).await {
+        page.close_created().await;
+        return Err(error);
+    }
+    let result = page.messages(remote, session, limit).await;
+    page.close_created().await;
+    result
+}
+
+// Only an explicit send may restore an evicted chat; a read opens a short-lived tab only for a bound conversation.
 pub(super) async fn reopen(
     config: &Config,
     store: &DraftStore,

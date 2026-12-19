@@ -1,7 +1,8 @@
 //! One run step per chat: load, plan (pure), commit by CAS, then execute the Steps.
 //! Steps run only after the new record is durably saved, so a lost CAS never sends anything.
 use super::{
-    CasToken, ChatRecord, DiscoveryEdge,
+    CasToken, ChatRecord, DiscoveryEdge, live_admit, stop_receipt,
+    executor::Step,
     live::{self, Edges},
     tick::Observation,
 };
@@ -46,6 +47,7 @@ pub async fn run_once<'a, S, E, F>(
 ) -> Result<Settled, S::Error>
 where
     S: DiscoveryEdge,
+    S::Error: std::fmt::Display,
     E: Edges,
     F: Fn(&ChatRecord) -> Observation<'a>,
 {
@@ -58,12 +60,71 @@ where
         let (next, steps) = live::plan(record, observation, now_ms);
         let saved = store.compare_and_set(&next, token)?;
         match commit_decision(saved, attempt) {
-            Commit::Saved => return Ok(Settled::Ran(live::execute(edges, &steps).await)),
+            Commit::Saved => {
+                let mut results = live::execute(edges, &steps).await;
+                // The admit Step is performed here, where the store is: its result takes the
+                // Step's own position so results still line up with the steps.
+                if let Some(index) = steps.iter().position(|step| matches!(step, Step::Admit { .. })) {
+                    results[index] = match live_admit::admit(store, profile, chat) {
+                        Ok(outcome) => live_admit::result(&outcome),
+                        Err(error) => Err(error.to_string()),
+                    };
+                }
+                settle_stops(store, profile, chat, &steps, &mut results).await?;
+                return Ok(Settled::Ran(results));
+            }
             Commit::Retry => continue,
             Commit::Conflict => break,
         }
     }
     Ok(Settled::Conflict)
+}
+
+/// Records the confirmed stops in the chat record, so the roles are released only after the job
+/// was cancelled. A stop whose record save loses every CAS keeps its owed intent and turns its
+/// step result into an error; the next tick hands the same stop out again.
+async fn settle_stops<S: DiscoveryEdge>(
+    store: &S,
+    profile: &str,
+    chat: &str,
+    steps: &[Step],
+    results: &mut [Result<(), String>],
+) -> Result<(), S::Error> {
+    let confirmed: Vec<String> = steps
+        .iter()
+        .zip(results.iter())
+        .filter_map(|(step, result)| match (step, result) {
+            (Step::Stop { run_key, .. }, Ok(())) => Some(run_key.clone()),
+            _ => None,
+        })
+        .collect();
+    if confirmed.is_empty() {
+        return Ok(());
+    }
+    let mut saved = false;
+    for attempt in 0..ATTEMPTS {
+        let (record, token): (ChatRecord, CasToken) = store.load(profile, chat)?;
+        let Some(next) = stop_receipt::record_stops(&record, &confirmed) else {
+            saved = true;
+            break;
+        };
+        match commit_decision(store.compare_and_set(&next, token)?, attempt) {
+            Commit::Saved => {
+                saved = true;
+                break;
+            }
+            Commit::Retry => continue,
+            Commit::Conflict => break,
+        }
+    }
+    if !saved {
+        for (step, result) in steps.iter().zip(results.iter_mut()) {
+            if matches!(step, Step::Stop { .. }) && result.is_ok() {
+                *result = Err("stop receipt not saved; the next tick confirms it again".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -115,8 +176,8 @@ mod tests {
             *stored = record.clone();
             Ok(true)
         }
-        fn admit(&self, _: &crate::workflows::autopilot::Start) -> Result<String, String> {
-            Err("not used".into())
+        fn admit(&self, start: &crate::workflows::autopilot::Start) -> Result<String, String> {
+            Ok(format!("job-{}", start.manual_key))
         }
     }
 
@@ -191,5 +252,116 @@ mod tests {
         assert_eq!(blocked.loads.get(), ATTEMPTS);
         assert_eq!(blocked.stored.borrow().version, 0);
         assert!(calls.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn autopilot_run_once_admits_a_claimed_start_and_stores_its_run_id() {
+        let store = memory(0);
+        let mut claimed = ChatRecord::new("maha", "chat-1");
+        claimed.version = 0;
+        claimed.active = Some(crate::workflows::autopilot::Active {
+            start: crate::workflows::autopilot::Start {
+                command_id: "cmd".into(),
+                manual_key: "k1".into(),
+                hint: None,
+                preceding: vec![],
+                previous_answer: None,
+                blocked_reason: None,
+            },
+            off_requested: false,
+            run_id: None,
+        });
+        *store.stored.borrow_mut() = claimed;
+        let calls = Calls::default();
+        let settled = block(run_once(true, &store, &calls, "maha", "chat-1", 0, |_| Observation::Missing));
+        assert_eq!(settled, Ok(Settled::Ran(vec![Ok(())])));
+        let stored = store.stored.borrow();
+        assert_eq!(stored.active.as_ref().unwrap().run_id.as_deref(), Some("job-k1"));
+        // One revision for the tick's save, one for the admission's CAS.
+        assert_eq!(stored.version, 2);
+    }
+
+    fn claimed(key: &str, off_requested: bool, run_id: Option<&str>) -> ChatRecord {
+        use crate::workflows::autopilot::{Active, Start, roles::Reservation};
+        let mut record = ChatRecord::new("maha", "chat-1");
+        record.version = 3;
+        record.roles = Some(Reservation { worker: "w".into(), summarizer: "s".into(), leader: "l".into() });
+        record.active = Some(Active {
+            start: Start {
+                command_id: format!("cmd-{key}"),
+                manual_key: key.into(),
+                hint: None,
+                preceding: vec![],
+                previous_answer: None,
+                blocked_reason: None,
+            },
+            off_requested,
+            run_id: run_id.map(str::to_owned),
+        });
+        record
+    }
+
+    #[test]
+    fn autopilot_run_once_admits_with_and_without_backoff_table() {
+        use crate::workflows::autopilot::backoff::Backoff;
+        for (until_ms, backoff_active) in [(0, false), (5_000, true)] {
+            let store = memory(0);
+            *store.stored.borrow_mut() = claimed("k1", false, None);
+            store.stored.borrow_mut().runtime.backoff = Backoff { failures: 1, until_ms };
+            let calls = Calls::default();
+            let settled = block(run_once(true, &store, &calls, "maha", "chat-1", 0, |_| Observation::Missing));
+            assert_eq!(settled, Ok(Settled::Ran(vec![Ok(())])), "backoff_active={backoff_active}");
+            assert_eq!(store.stored.borrow().active.as_ref().unwrap().run_id.as_deref(), Some("job-k1"));
+        }
+    }
+
+    #[test]
+    fn autopilot_run_once_releases_roles_only_after_the_stop_effect_confirms() {
+        let store = memory(0);
+        *store.stored.borrow_mut() = claimed("k1", true, Some("job-k1"));
+        let calls = Calls::default();
+        let settled = block(run_once(true, &store, &calls, "maha", "chat-1", 0, |_| Observation::Missing));
+        assert_eq!(settled, Ok(Settled::Ran(vec![Ok(())])));
+        assert_eq!(*calls.0.borrow(), vec!["stop:k1".to_string()]);
+        let stored = store.stored.borrow();
+        assert!(stored.active.is_none() && stored.roles.is_none() && stored.runtime.pending.is_empty());
+    }
+
+    /// Stop effect that fails until switched on; every other step succeeds.
+    #[derive(Default)]
+    struct FlakyStop {
+        fail: Cell<bool>,
+        stops: RefCell<Vec<String>>,
+    }
+
+    impl Edges for FlakyStop {
+        async fn enqueue(&self, _: &Ask) -> Result<(), String> { Ok(()) }
+        async fn deliver(&self, _: &str, _: &str) -> Result<(), String> { Ok(()) }
+        async fn notify(&self, _: &str, _: &str) -> Result<(), String> { Ok(()) }
+        async fn callback(&self, _: &str, _: &str, _: &str) -> Result<(), String> { Ok(()) }
+        async fn stop(&self, run_key: &str, _: &str) -> Result<(), String> {
+            self.stops.borrow_mut().push(run_key.to_owned());
+            if self.fail.get() { Err("cancel unavailable".into()) } else { Ok(()) }
+        }
+    }
+
+    #[test]
+    fn autopilot_run_once_keeps_roles_and_redrives_an_unconfirmed_stop() {
+        let store = memory(0);
+        *store.stored.borrow_mut() = claimed("k1", true, Some("job-k1"));
+        let edges = FlakyStop { fail: Cell::new(true), ..FlakyStop::default() };
+        let settled = block(run_once(true, &store, &edges, "maha", "chat-1", 0, |_| Observation::Missing));
+        assert_eq!(settled, Ok(Settled::Ran(vec![Err("cancel unavailable".into())])));
+        {
+            let stored = store.stored.borrow();
+            assert!(stored.roles.is_some(), "roles stay reserved while the stop is owed");
+            assert_eq!(stored.runtime.pending.len(), 1);
+        }
+        edges.fail.set(false);
+        let settled = block(run_once(true, &store, &edges, "maha", "chat-1", 1, |_| Observation::Missing));
+        assert_eq!(settled, Ok(Settled::Ran(vec![Ok(())])));
+        assert_eq!(*edges.stops.borrow(), vec!["k1".to_string(), "k1".to_string()]);
+        let stored = store.stored.borrow();
+        assert!(stored.roles.is_none() && stored.runtime.pending.is_empty());
     }
 }
