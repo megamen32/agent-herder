@@ -6,7 +6,8 @@ use super::{
     ChatRecord, DiscoveryEdge, baseline, bezbrowser,
     ask_run::RunView,
     chat_run, cron,
-    cron_state::WorkflowBackoff,
+    cron_state::WorkflowPace,
+    pace,
     edge::{self, WorkflowEdge},
     live,
     live_run::{self, Settled},
@@ -166,7 +167,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
     let mut warnings = settings.warnings;
     warnings.extend(skipped);
     let host = app.host.as_ref().ok_or("workflow host is unavailable")?;
-    let store = WorkflowBackoff { repository: &app.workflows, workflow: WORKFLOW };
+    let store = WorkflowPace { repository: &app.workflows, workflow: WORKFLOW };
     let baselines = baseline::WorkflowBaseline { repository: &app.workflows, workflow: WORKFLOW };
     let mut settled = 0usize;
     let mut swept = false;
@@ -178,15 +179,24 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
             browser_context_id: binding.browser_id.clone(),
             target_id: "bezbrowser".into(),
         };
-        let pair = [(account.profile.clone(), account.account.clone())];
-        // Jitter is zero: the sweep runs at most once per cron minute anyway.
-        let Some(sweep) = cron::tick(true, &store, now_ms, 0, binding.mcp.clone(), identity.clone(), &pair)
+        // Each account has its own pace: its pause and its per-chat read times are stored under its profile.
+        let outcome = cron::tick(true, &store, now_ms, binding.mcp.clone(), identity.clone(), &account.profile, &account.account)
             .await
-            .map_err(|error| error.to_string())?
-        else {
-            continue;
+            .map_err(|error| error.to_string())?;
+        let sweep = match outcome {
+            cron::Outcome::Off => continue,
+            cron::Outcome::Paused { until_ms } => {
+                warnings.push(pace::paused_warning(&account.profile, until_ms));
+                continue;
+            }
+            cron::Outcome::Swept(sweep) => sweep,
         };
         swept = true;
+        // A paused account settles no chat: the failed reads of this sweep send nothing and write nothing.
+        if sweep.backoff.until_ms > now_ms {
+            warnings.push(pace::paused_warning(&account.profile, sweep.backoff.until_ms));
+            continue;
+        }
         // The first listed sweep of an account stores its chats as the baseline. Those chats keep the
         // first-observation exemption; a chat first seen later is new and its history is read.
         let listed = baseline::listed_chats(&sweep.found.iter().map(|found| found.chat.clone()).collect::<Vec<_>>());
@@ -210,7 +220,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         let roles = role_chats::inspect_roles(&resolver, account);
         warnings.extend(role_guard::unresolved_warning(&account.profile, &role_chats::unresolved_reasons(&roles)));
         let role_ids = role_guard::role_chats(&role_chats::chats_of(&roles));
-        warnings.extend(visibility::sweep_warning(&account.profile, sweep.found.len()));
+        warnings.extend(visibility::sweep_warning(&account.profile, sweep.listed));
         let discovered: Vec<Option<String>> = sweep.found.iter().map(|found| found.chat.clone()).collect();
         let (to_settle, guard_warnings) = role_chats::settle_chats(&discovered, &role_ids);
         warnings.extend(guard_warnings);
