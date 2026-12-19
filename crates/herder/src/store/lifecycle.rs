@@ -50,6 +50,10 @@ impl Writer {
         authority::store(path).reader(path,authority::Wait::bounded(std::time::Duration::from_secs(5)))
     }
 
+    pub(crate) fn holder_site(&self) -> Option<&'static std::panic::Location<'static>> {
+        self.connection.site()
+    }
+
     pub(crate) fn into_lease(self) -> authority::Lease {
         self.connection
     }

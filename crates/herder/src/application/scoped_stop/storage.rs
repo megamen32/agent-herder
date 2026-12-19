@@ -2,15 +2,18 @@ use super::*;
 use crate::store::authority::{self, AuthorityStore, Wait};
 
 impl ScopedAuthority {
+    #[track_caller]
     pub(super) fn lock(&self) -> Result<(PinnedTargetGateGuard, Writer), GateError> {
         self.lock_inner(false, |_| GateError::Unavailable)
     }
+    #[track_caller]
     pub(super) fn lock_wait(&self) -> Result<(PinnedTargetGateGuard, Writer), GateError> {
         self.lock_inner(true, |_| GateError::Unavailable)
     }
     /// Wait a bounded time for the exclusive gate instead of failing at once.
     /// Concurrent operations on the same instance queue behind each other
     /// rather than reporting a false unknown outcome.
+    #[track_caller]
     pub fn lock_bounded(
         &self,
         wait: std::time::Duration,
