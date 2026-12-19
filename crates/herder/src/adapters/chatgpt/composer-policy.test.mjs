@@ -136,6 +136,24 @@ test('a send is neither held nor refused when the mode switch is gone', async ()
   assert.equal(await run({...request, op: 'click'}, api), true);
   assert.equal(clicked, 1);
 });
+test('a fill retries while a fresh editor ignores the insert and gives up only after the last try', async () => {
+  for (const [ignored, filled] of [[0, true], [3, true], [50, false]]) {
+    let listener, calls = 0;
+    const form = {querySelector: () => null, addEventListener() {}};
+    const editor = {innerText: '', textContent: '', closest: () => form, getAttribute: () => null,
+      focus() { document.activeElement = this; }, addEventListener(_, fn) { listener = fn; }, removeEventListener() {}};
+    const button = {form, getAttribute: key => key === 'type' ? 'submit' : null, click() {}};
+    const document = {querySelector: () => null, querySelectorAll: () => [], addEventListener() {},
+      execCommand(_, __, value) { if (++calls > ignored) { editor.innerText = editor.textContent = value; listener(); } }};
+    const run = runInNewContext(source + '\nuseChatGptComposer', {document, navigation: {addEventListener() {}},
+      AbortController, setTimeout: f => f()});
+    const api = {exact: () => true, surface: () => ({editor, buttons: [button]}), sameAccount: async () => true,
+      visible: () => true, firstInventory: read => read(), list: async () => ({items: []}), fail: (_, reason) => { throw Error(reason); }};
+    const request = {scope: 'one', id: null, text: 'hello', ticket: 'ticket'};
+    await run({...request, op: 'baseline'}, api);
+    assert.equal(await run({...request, op: 'fill'}, api), filled, `ignored ${ignored}`);
+  }
+});
 test('Chrome paragraphs preserve blank lines and code indentation without flattening rich drafts', () => {
   const p = textContent => ({tagName: 'P', textContent, children: textContent ? [] : [{tagName: 'BR'}]});
   const childNodes = [p('Код'), p(''), p('  a < b')];
