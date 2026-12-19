@@ -1,4 +1,6 @@
 //! Opt-in ZCode observer. No workspace initialization, cold load or queue mutation.
+use super::cold_continuation::{self, Continuation, Probe, Step};
+use super::cold_read::{self, ColdQueue};
 use super::connection::{ZcodeConnection, ZcodeInstance, workspace::observe_instance};
 use super::message_view::{message_views, resolve_message_limit, session_entry};
 use super::native_transcript::{self, Failure};
@@ -34,9 +36,16 @@ const BAD: Fault = Fault {
 };
 type Reply = Result<Value, Fault>;
 
-fn profile() -> Profile<'static> {
-    Profile::new("zcode", METHODS).expect("known AHAP methods")
+/// The cold read is advertised only with its wired source; otherwise the
+/// method is absent and the continuation capability reports unsupported.
+fn profile(cold: bool) -> Profile<'static> {
+    let mut methods = METHODS.to_vec();
+    if cold {
+        methods.push("getQueuedContinuationState");
+    }
+    Profile::new("zcode", &methods).expect("known AHAP methods")
         .with_launcher_caps(&["quickSnapshot", "quickDirectFirst", "noSessionConvert", "coldTransportRecovery", "stopFence", "stopCheckIdle", "observeHeld", "resumeLoaded", "fleetBypass", "semanticRecovery", "quotaFallback", "inventory", "nativeInventory", "reconcileInventory"])
+        .with_native_continuation(cold_continuation::native_continuation(cold))
 }
 
 fn status(
@@ -152,6 +161,7 @@ pub struct Observer {
     pub tasks: PathBuf,
     pub native: PathBuf,
     pub window_ms: i64,
+    pub cold_queue: Option<ColdQueue>,
 }
 
 fn last_turn(db: &Connection, id: &str) -> Result<Option<Value>, Fault> {
@@ -230,7 +240,7 @@ fn summary(
 
 impl Observer {
     pub fn serve(&self, lifecycle: impl Fn(&str) -> Option<(AgentStatus, i64)>) -> io::Result<()> {
-        let profile = profile();
+        let profile = profile(self.cold_queue.is_some());
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -268,6 +278,7 @@ impl Observer {
                 return projects(&result.map_err(|_| BAD)?.payload);
             }
             "getRawTranscript" => return self.raw_transcript(call),
+            "getQueuedContinuationState" => return self.cold_state(call, lifecycle).await,
             "getSessionMessages" => return self.session_messages(call, lifecycle).await,
             _ => {}
         }
@@ -332,6 +343,39 @@ impl Observer {
         let bytes =
             native_transcript_db::read(&db, id, native_transcript::MAX_BYTES).map_err(failure)?;
         raw_transcript::export(&bytes, &self.native.to_string_lossy())
+    }
+
+    /// Cold Queue read. One persisted proof, one existing-only probe, and a fresh
+    /// proof that must match before the cold state is reported. Never activates.
+    async fn cold_state(
+        &self,
+        call: &Call,
+        lifecycle: &impl Fn(&str) -> Option<(AgentStatus, i64)>,
+    ) -> Reply {
+        let cold = self.cold_queue.as_ref().ok_or(BAD)?;
+        let id = call.params.id.clone().ok_or(BAD)?;
+        let session = json!(self.session_rows(call, lifecycle)?.into_iter().next());
+        if session.is_null() || cold_continuation::already_loaded(&session) {
+            return Ok(session);
+        }
+        let now = DateTime::<Utc>::from(SystemTime::now()).timestamp_millis();
+        let Ok(before) = cold_read::preflight(&self.native, &id) else {
+            return Ok(cold_continuation::annotate(session, &Continuation::Unavailable, &id, now));
+        };
+        let probe = cold_read::probe_live(self.instance.clone(), &before.workspace_path, &id).await;
+        let held = match probe {
+            Probe::RuntimeNotReady => (cold.held)(&id),
+            Probe::Loaded | Probe::Unavailable => None,
+        };
+        let outcome = match cold_continuation::probe_step(probe, held) {
+            Step::Loaded => return Ok(json!(self.session_rows(call, lifecycle)?.into_iter().next())),
+            Step::Unavailable => Continuation::Unavailable,
+            Step::HumanStop => Continuation::HumanStop,
+            Step::CompareFresh => {
+                cold_continuation::verdict(&before, &cold_read::preflight(&self.native, &id))
+            }
+        };
+        Ok(cold_continuation::annotate(session, &outcome, &id, now))
     }
 
     /// Normalized messages through the existing exact, existing-only native read.

@@ -3,7 +3,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 
 #[test]
 fn zcode_launcher_caps_match_its_initialize_handshake() {
-    let caps = crate::domain::harness_caps::HarnessCaps::from_init(&profile().initialize_result()).unwrap();
+    let caps = crate::domain::harness_caps::HarnessCaps::from_init(&profile(false).initialize_result()).unwrap();
     assert!(caps.stop_fence && caps.stop_check_idle && caps.observe_held && caps.resume_loaded && caps.fleet_bypass);
     assert!(caps.semantic_recovery && caps.quota_fallback && caps.inventory && caps.native_inventory && caps.reconcile_inventory);
     assert!(!caps.adopt_running && !caps.retry_busy_writer && !caps.settle_completed);
@@ -50,6 +50,7 @@ fn stdio_observes_persisted_tasks_without_starting_a_workspace() {
         tasks: path.clone(),
         native: path,
         window_ms: 300000,
+        cold_queue: None,
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -163,6 +164,7 @@ fn stdio_serves_native_transcript_and_refuses_out_of_range_limit() {
         tasks: path.clone(),
         native: path,
         window_ms: 300000,
+        cold_queue: None,
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -195,4 +197,54 @@ fn stdio_serves_native_transcript_and_refuses_out_of_range_limit() {
     assert_eq!(doc["schema"], native_transcript::SCHEMA);
     assert_eq!(doc["messages"][0]["parts"][0]["text"], "hi");
     assert_eq!(replies[3]["error"]["code"], -32602);
+}
+
+fn cold_observer(dir: &std::path::Path, cold: bool) -> Observer {
+    let reference = serde_json::from_value(json!({"node":"local","instance_id":"test"})).unwrap();
+    let tasks = dir.join("tasks.sqlite");
+    Connection::open(&tasks).unwrap().execute_batch(
+        "create table tasks(task_id,workspace_path,title,task_status,model,created_at,updated_at,deleted,archived);
+        insert into tasks values('s1','/repo','T','completed',null,1,2,0,0);",
+    ).unwrap();
+    Observer {
+        instance: ZcodeInstance::new(reference, dir.into()).unwrap(),
+        tasks,
+        native: crate::adapters::zcode::cold_read::tests::native_db(dir),
+        window_ms: 300000,
+        cold_queue: cold.then(|| ColdQueue { held: Box::new(|_| Some(false)) }),
+    }
+}
+
+#[test]
+fn cold_read_is_advertised_only_with_its_source_and_fails_open_when_runtime_is_absent() {
+    let input = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"harness":"zcode","ahapVersion":"0.1"}}
+{"jsonrpc":"2.0","id":2,"method":"init","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"getQueuedContinuationState","params":{"id":"s1"}}
+"#;
+    let run = |cold: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let observer = cold_observer(dir.path(), cold);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut out = vec![];
+        stdio::serve(&profile(cold), &input[..], &mut out, |call| {
+            rt.block_on(observer.invoke(call, &|_| None))
+        })
+        .unwrap();
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let wired = run(true);
+    assert_eq!(wired[0]["result"]["capabilities"]["nativeAutomaticContinuation"], cold_continuation::CONTRACT);
+    assert!(wired[0]["result"]["capabilities"]["methods"].as_array().unwrap().iter().any(|m| m == "getQueuedContinuationState"));
+    assert_eq!(wired[2]["result"]["id"], "s1");
+    assert_eq!(wired[2]["result"]["meta"]["nativeStateObserved"], false);
+    assert!(wired[2]["result"]["meta"].get("nativeColdContinuation").is_none());
+
+    let unwired = run(false);
+    assert_eq!(unwired[0]["result"]["capabilities"]["nativeAutomaticContinuation"], "unsupported-no-idle-admission-v1");
+    assert!(!unwired[0]["result"]["capabilities"]["methods"].as_array().unwrap().iter().any(|m| m == "getQueuedContinuationState"));
+    assert_eq!(unwired[2]["error"]["code"], -32601);
 }
