@@ -141,11 +141,29 @@ impl Sessions {
         let Ok((Some((route, message, clean)), _)) =
             self.observe_candidate(config, &a.target, ticket, &a.text).await
         else {
-            return false;
+            // The sending tab shows no chat: look for one that opens with our text.
+            return !pending && draft.state == DraftState::Uncertain && self.bind_by_text(key).await;
         };
         bind_without_question(draft.state, clean, pending)
             && valid_route(&route)
             && self.drafts.bind_checked(key, &route, &message, &a.target, None).is_ok()
+    }
+}
+
+impl Sessions {
+    /// Bind an unbound uncertain draft to the one new chat whose first message is its text.
+    /// Fail open: no unique match, or any read failure, leaves the draft as it was.
+    async fn bind_by_text(&mut self, key: &str) -> bool {
+        use super::text_binding::{Pick, Reader, find};
+        let Ok(draft) = self.drafts.approval_draft(key) else { return false };
+        let Some(a) = draft.chatgpt_attempt.as_ref() else { return false };
+        let Page::ChatGpt(reader) = &mut self.anchor else { return false };
+        match find(&mut Reader(reader), &a.boundary, &a.text).await {
+            Pick::One { route, message } => {
+                valid_route(&route) && self.drafts.bind_checked(key, &route, &message, &a.target, None).is_ok()
+            }
+            Pick::Nothing | Pick::Ambiguous => false,
+        }
     }
 }
 
