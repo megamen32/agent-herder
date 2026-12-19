@@ -81,6 +81,8 @@ pub fn pick_receipt(pending: &[Intent], runs: &[RunView]) -> Option<Receipt> {
 
 /// Pure: maps one passive reading of a chat to the observation the tick consumes.
 /// `Ok(None)` (no open tab) waits; a 429 backs off; any other failure fails the chat.
+/// `entry_cursor` is the baseline's entry cursor of a chat with no cursor yet (`baseline::entry_for`).
+#[allow(clippy::too_many_arguments)]
 pub fn observe<'a>(
     record: &ChatRecord,
     reading: &'a Result<Option<ConversationSnapshot>, PassiveError>,
@@ -89,6 +91,7 @@ pub fn observe<'a>(
     callback: Option<&'a str>,
     runs: &[RunView],
     jitter_ms: u64,
+    entry_cursor: Option<String>,
 ) -> Observation<'a> {
     match reading {
         Ok(Some(snapshot)) => Observation::View {
@@ -98,6 +101,7 @@ pub fn observe<'a>(
             others,
             callback,
             receipt: pick_receipt(&record.runtime.pending, runs),
+            entry_cursor,
         },
         Ok(None) => Observation::Missing,
         Err(PassiveError::RateLimited) => Observation::RateLimited {
@@ -259,7 +263,7 @@ mod tests {
             (&broken, "failed"),
         ];
         for (reading, expected) in cases {
-            let observation = observe(&record, reading, &roles, &others, Some("t"), &[], 7);
+            let observation = observe(&record, reading, &roles, &others, Some("t"), &[], 7, None);
             let kind = match observation {
                 Observation::View { status, callback, receipt, .. } => {
                     assert_eq!(status, Status::Ended);
@@ -292,7 +296,7 @@ mod tests {
             contiguous_tail_start: None,
         }));
         let runs = [run("ask", ask_run::Phase::Completed, json!("done"))];
-        match observe(&record, &reading, &roles, &[], None, &runs, 0) {
+        match observe(&record, &reading, &roles, &[], None, &runs, 0, None) {
             Observation::View { receipt: Some(receipt), .. } => {
                 assert_eq!((receipt.key.as_str(), receipt.body.as_str()), ("ask", "done"));
             }

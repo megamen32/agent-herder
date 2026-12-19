@@ -1,7 +1,8 @@
 //! Commit the returned record via chat CAS before consuming the new intents.
 //! Pending intents are for reconciliation by key, never a request to resend.
 use super::{
-    Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, detect_commands,
+    Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, baseline::with_entry,
+    detect_commands,
     roles::{self, Reservation},
 };
 use crate::adapters::chatgpt::{
@@ -91,6 +92,9 @@ pub enum Observation<'a> {
         others: &'a [Reservation],
         callback: Option<&'a str>,
         receipt: Option<Receipt>,
+        /// Cursor for a chat that has no cursor yet (see `baseline::entry_for`). None keeps the
+        /// first-observation exemption of the history.
+        entry_cursor: Option<String>,
     },
 }
 
@@ -146,6 +150,7 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         others,
         callback,
         receipt,
+        entry_cursor,
     } = observation
     {
         if let Some(r) = receipt
@@ -160,7 +165,7 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
                 chat.runtime.own_ids.insert(id.clone());
             }
         }
-        let Ok(next) = apply_complete_snapshot(chat, snapshot, &chat.runtime.own_ids) else {
+        let Ok(next) = apply_complete_snapshot(&with_entry(chat, entry_cursor), snapshot, &chat.runtime.own_ids) else {
             return fail(chat);
         };
         *chat = next;

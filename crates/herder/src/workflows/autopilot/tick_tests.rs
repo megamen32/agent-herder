@@ -32,6 +32,7 @@ fn autopilot_deferred_receipts_survive_busy_tab_and_429() {
                 others: &[],
                 callback: None,
                 receipt: ack,
+                 entry_cursor: None,
             },
             2,
         );
@@ -64,6 +65,7 @@ fn autopilot_busy_start_and_stale_review() {
             others: &[],
             callback: None,
             receipt: None,
+             entry_cursor: None,
         },
         0,
     );
@@ -137,6 +139,7 @@ fn step(
             others: &[],
             callback: Some("thread"),
             receipt,
+             entry_cursor: None,
         },
         now,
     );
@@ -266,6 +269,7 @@ fn autopilot_pause_preserves_remaining_turn_budget() {
             others: &[],
             callback: None,
             receipt: None,
+             entry_cursor: None,
         },
         0,
     );
@@ -450,6 +454,7 @@ fn autopilot_tick_missing_answer_and_role_conflicts() {
                 others: &[other],
                 callback: None,
                 receipt: None,
+                 entry_cursor: None,
             },
             0,
         );
@@ -467,4 +472,45 @@ fn autopilot_manual_input_outside_pause_resets_progress_clock() {
     for (state, at, expected) in [(state.clone(), 1200, 1200), (paused, 1200, 100)] {
         assert_eq!(human_input_progress(&state, at), expected);
     }
+}
+
+fn view_of<'a>(
+    snapshot: &'a ConversationSnapshot,
+    reservation: &'a Reservation,
+    entry_cursor: Option<String>,
+) -> Observation<'a> {
+    Observation::View {
+        snapshot,
+        status: Status::Ended,
+        roles: reservation,
+        others: &[],
+        callback: None,
+        receipt: None,
+        entry_cursor,
+    }
+}
+
+#[test]
+fn autopilot_chat_first_seen_after_baseline_starts_on_its_own_command() {
+    let snapshot = |messages: Vec<NormalizedMessage>| ConversationSnapshot {
+        messages,
+        omitted: Some(false),
+        contiguous_tail_start: None,
+    };
+    let queued = |c: &ChatRecord, id: &str| {
+        c.queue.iter().any(|start| start.command_id == id)
+            || c.active.as_ref().is_some_and(|active| active.start.command_id == id)
+    };
+    let reservation = roles();
+    let history = snapshot(history());
+    // Chat in the baseline (old history, no entry cursor): the first-observation exemption holds.
+    let (old, _) = tick(ChatRecord::new("p", "c"), view_of(&history, &reservation, None), 0);
+    assert!(!queued(&old, "a"), "old history must stay exempt: {old:?}");
+    // Chat first seen after the baseline: read from its start, so its /autopilot is honoured.
+    let (new, _) = tick(ChatRecord::new("p", "c"), view_of(&history, &reservation, Some(String::new())), 0);
+    assert!(queued(&new, "a"), "new chat's /autopilot must be honoured: {new:?}");
+    // A later /autopilot off in the same new history still wins over the start.
+    let off = snapshot(vec![msg("a", "/autopilot task"), msg("b", "/autopilot off")]);
+    let (stopped, _) = tick(ChatRecord::new("p", "c"), view_of(&off, &reservation, Some(String::new())), 0);
+    assert!(stopped.queue.is_empty() && stopped.active.is_none(), "off later in history wins: {stopped:?}");
 }
