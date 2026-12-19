@@ -1,6 +1,7 @@
 //! Owner cabinet projections. Only explicit owner capabilities may apply changes.
 mod runtime;
 mod scheduled;
+use super::adapter_listing;
 use axum::{
     Json, Router,
     extract::{MatchedPath, Path, State},
@@ -9,7 +10,7 @@ use axum::{
 };
 use herder::{application::scoped_stop::mcp_task_server::ScopedTaskServer, mcp::catalog};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 type Error = (StatusCode, Json<Value>);
 fn error(status: StatusCode, code: &str) -> Error {
@@ -74,14 +75,7 @@ impl Owner {
 }
 async fn adapters(State(owner): State<Owner>) -> Result<Json<Value>, Error> {
     let instances = owner.instances().await?;
-    let ids: BTreeSet<_> = instances
-        .iter()
-        .filter_map(|i| i["harness"].as_str())
-        .collect();
-    let rows:Vec<_>=ids.into_iter().map(|id|json!({"id":id,"name":id,"status":"registered","enabled":null,"active":null,"ready":null,"capabilities":null})).collect();
-    Ok(Json(
-        json!({"adapters":rows,"eventSources":[],"eventSourcesAvailable":false,"complete":false}),
-    ))
+    Ok(Json(adapter_listing::listing(&instances)))
 }
 async fn projects(
     State(owner): State<Owner>,

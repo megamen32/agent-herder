@@ -1,4 +1,5 @@
 //! Mount only inside the authenticated local owner cabinet.
+mod adapter_listing;
 mod automation;
 mod common;
 mod connection_settings;
