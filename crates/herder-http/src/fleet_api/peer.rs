@@ -32,12 +32,67 @@ impl Peer {
                 ),
             })
         };
-        build().unwrap_or_else(|| Self {
-            host: profile.host,
-            instance: profile.instance,
-            harness: profile.harness,
-            call: Box::new(|_, _| Box::pin(async { Err("fleet_registry_invalid") })),
-        })
+        let fallback_name = if profile.relay_target.is_some() { "GPT Admin relay" } else { "HTTPS" };
+        let base = build();
+        let mesh_peer = profile.mesh_peer.clone().filter(|p| !p.trim().is_empty());
+        match (base, mesh_peer) {
+            (base, Some(mesh_peer)) => Self::meshd(
+                profile.host,
+                profile.instance,
+                profile.harness,
+                mesh_peer,
+                herder::application::fleet::meshd::MeshdClient::from_env().map(Arc::new),
+                base.map(|peer| (fallback_name, peer)),
+            ),
+            (Some(peer), None) => peer,
+            (None, None) => Self {
+                host: profile.host,
+                instance: profile.instance,
+                harness: profile.harness,
+                call: Box::new(|_, _| Box::pin(async { Err("fleet_registry_invalid") })),
+            },
+        }
+    }
+
+    /// Addresses the peer by its meshd roster key; `fallback` is the explicit
+    /// HTTPS or relay route taken, with a warning, when meshd cannot answer.
+    #[cfg(unix)]
+    pub fn meshd(
+        host: String,
+        instance: String,
+        harness: String,
+        mesh_peer: String,
+        client: Option<Arc<herder::application::fleet::meshd::MeshdClient>>,
+        fallback: Option<(&'static str, Peer)>,
+    ) -> Self {
+        let fallback = fallback.map(|(name, peer)| (name, Arc::new(peer)));
+        Self {
+            host,
+            instance,
+            harness,
+            call: Box::new(move |name, args| {
+                let client = client.clone();
+                let mesh_peer = mesh_peer.clone();
+                let fallback = fallback.clone();
+                let fallback_args = args.clone();
+                Box::pin(async move {
+                    herder::application::fleet::meshd::route(
+                        client.as_deref(),
+                        &mesh_peer,
+                        name,
+                        &args,
+                        fallback.as_ref().map(|(n, _)| *n),
+                        || async move {
+                            match fallback {
+                                Some((_, peer)) => (peer.call)(name, fallback_args).await,
+                                None => Err("meshd_unavailable"),
+                            }
+                        },
+                    )
+                    .await
+                })
+            }),
+        }
     }
 
     pub fn owner_http(

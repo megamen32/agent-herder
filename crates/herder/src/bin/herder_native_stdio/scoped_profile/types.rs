@@ -12,6 +12,11 @@ pub struct FleetPeerProfile {
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     pub relay_target: Option<String>,
+    /// Roster key (or roster name) of the peer's meshd. When set, calls go over
+    /// meshd first; `endpoint` stays only as the explicit fallback, and may be
+    /// empty for a meshd-only peer.
+    #[serde(default)]
+    pub mesh_peer: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
