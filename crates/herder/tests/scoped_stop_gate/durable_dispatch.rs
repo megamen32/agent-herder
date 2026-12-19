@@ -483,3 +483,33 @@ fn separate_process_stop_before_claim_and_between_claim_handoff() {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }
+
+/// A dispatch claimed and then abandoned (restart, crash) blocks the session's next
+/// delivery only while it is fresh; after ten minutes the next delivery goes through.
+#[test]
+fn an_interrupted_dispatch_blocks_the_next_delivery_only_until_it_is_stale() {
+    let stamp = |age_secs: i64| {
+        (chrono::Utc::now() - chrono::Duration::seconds(age_secs)).format("%Y-%m-%dT%H:%M:%SZ").to_string()
+    };
+    for (age_secs, next_is_prepared) in [(30, false), (9 * 60, false), (11 * 60, true), (3 * 3600, true)] {
+        let f = Fixture::new();
+        create(&f);
+        let p = plan();
+        let a = address();
+        f.prepare("stuck", "stuck-key", &p);
+        let stuck = binding(&a, "stuck", "stuck-key");
+        assert!(
+            f.authority()
+                .claim(&identity(), &grants(), &stuck, "scope-1", &p, "message", &stamp(age_secs))
+                .unwrap()
+        );
+        let next = binding(&a, "next", "next-key");
+        let prepared = f
+            .authority()
+            .prepare_with_sender(
+                &identity(), &grants(), &next, "scope-1", &p, "message", "task-next", &stamp(0), "later", None,
+            )
+            .unwrap();
+        assert_eq!(prepared.is_some(), next_is_prepared, "claimed {age_secs}s ago");
+    }
+}
