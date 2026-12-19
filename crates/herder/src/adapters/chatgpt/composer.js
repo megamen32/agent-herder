@@ -441,13 +441,12 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
     const focused = preflight(true);
     if (focused !== 'ready') return focused === 'unknown' ? 'unknown' : false;
     if (document.activeElement !== editor) return false;
-    // Chromium's editing command dispatches the native input event in the
-    // same JS task as the route, empty-draft and focus checks.
+    // Chromium's command fires the input event in this task; a still-hydrating editor ignores it, so retry while empty.
     if (text && !cdpInserted) {
       let accepted = false;
       const input = () => { accepted = true; };
       editor.addEventListener('input', input);
-      try { const {command, value} = insertCommand(text); document.execCommand(command, false, value); }
+      try { for (let i = 0; i < 10 && !accepted && (!i || (!witness.outsideSend && empty(editor))); ++i) { if (i) await pause(100); const {command, value} = insertCommand(text); document.execCommand(command, false, value); } }
       finally { editor.removeEventListener('input', input); }
       if (witness.outsideSend) return 'unknown';
       if (!accepted) return false;

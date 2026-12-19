@@ -464,7 +464,10 @@ impl ChatGptReader {
                 self.fresh_blank = false;
                 return Err(Unknown);
             }
-            _ => return Err(Refused(Refusal::Fill)),
+            other => {
+                diag::emit(&diag::fill_refused(&other));
+                return Err(Refused(Refusal::Fill));
+            }
         }
         let fresh = self.fresh_blank;
         self.fresh_blank = false;
