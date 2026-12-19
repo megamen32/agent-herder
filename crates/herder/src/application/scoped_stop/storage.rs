@@ -60,6 +60,7 @@ impl ScopedAuthority {
         }
         Ok(writer)
     }
+    #[track_caller]
     pub(super) fn lock_inner<E: From<GateError>>(
         &self,
         wait: bool,
@@ -67,6 +68,7 @@ impl ScopedAuthority {
     ) -> Result<(PinnedTargetGateGuard, Writer), E> {
         self.lock_queued(if wait { Wait::Forever } else { Wait::Try }, store_error)
     }
+    #[track_caller]
     pub(super) fn lock_queued<E: From<GateError>>(
         &self,
         wait: Wait,

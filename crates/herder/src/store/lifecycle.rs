@@ -32,11 +32,13 @@ impl Writer {
     }
 
     /// Open an existing supported database without creating or migrating it.
+    #[track_caller]
     pub fn open_file(path: &Path) -> Result<Self> {
         authority::store(path).writer(authority::Wait::bounded(std::time::Duration::from_secs(5)))?.open(path)
     }
 
     /// A native outcome already exists; queue the receipt without retrying delivery.
+    #[track_caller]
     pub(crate) fn for_settlement(path: &Path) -> Result<Self> {
         authority::store(path).writer(authority::Wait::Forever)?.open(path)
     }
