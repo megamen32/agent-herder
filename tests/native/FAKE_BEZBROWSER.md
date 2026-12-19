@@ -113,12 +113,7 @@ already past 600 lines and is not edited here.
 - `--flag-dir DIR` is read on every call. File `hide-tabs` unmounts every page from
   the tab list (observer answers `no_mounted_tab`). File `busy` refuses every lease
   claim with `TAB_LEASED` (observer answers `read_failed`).
-- `bezbrowser_watchdog_smoke.py` phases: `observed` FAILS on purpose (see below),
-  `unmounted` and `scope_busy` pass. It is NOT wired into CI.
-- `observed` finding: the display read (`session_status`, `statusOnly`) claims the
-  writer tab without a lease id, while the same owner's writer lease still holds it,
-  so every attempt gets `TAB_LEASED` and the RPC answers `source_unavailable`.
-  Expected: the settled reply is visible. Location: `adapters/browser/protocol/watchdog.rs`
-  (display branch, `observe_cached` error mapping at lines 39-42) and
-  `adapters/chatgpt/passive.rs` (`claim_bezbrowser` call, around line 494).
+- `bezbrowser_watchdog_smoke.py` phases `observed`, `unmounted`, `scope_busy` all run in
+  CI. `observed` was red while the display read refused itself with `TAB_LEASED` (the
+  same owner's writer lease held the tab); it passes against main since 18.12.
 
