@@ -53,6 +53,7 @@ pub mod adapters {
     pub mod zcode {
         pub mod ahap_projection;
         pub mod app_server;
+        pub mod archive;
         pub mod connection;
         pub mod create;
         pub mod create_pin;
