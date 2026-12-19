@@ -60,8 +60,7 @@ function storeFile(name, mime_type, bytes) {
   return meta;
 }
 
-// These originals exist only at the provider. A local cache of sent inputs
-// cannot satisfy a download from the assistant's message.
+// These originals exist only at the provider: a local cache of sent inputs cannot satisfy a download.
 const replyOriginals = [
   { name: "answer.png", mime_type: "image/png",
     data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR4nGNwOWMMRAAI/gKHQDGqxAAAAABJRU5ErkJggg==" },
@@ -290,6 +289,7 @@ async function serve(request, response) {
     return json({ error: "fixture receipt unavailable" }, 503);
   };
   if (url.origin === origin) {
+    if (method === "GET" && path === "/chat") return response.writeHead(302, { location: "/" }).end();
     if (method === "GET" && (path === "/" || /^\/c\/[a-f\d-]+$/.test(path))) {
       count("document");
       documents.push(path);

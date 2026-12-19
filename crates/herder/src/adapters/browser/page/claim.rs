@@ -1,6 +1,54 @@
 use super::*;
 
+/// A plain `/` is sent by ChatGPT to the account's remembered home, which is `/dots/home` on some
+/// accounts and has no classic composer. `/chat` opens the classic home and settles at `/`.
+pub(in crate::adapters::browser) fn entry_url(origin: &str) -> String {
+    if origin == "https://chatgpt.com" { format!("{origin}/chat") } else { format!("{origin}/") }
+}
+
+/// The page has not left the entry route yet: still `/chat` (or nothing loaded).
+pub(in crate::adapters::browser) fn still_entering(path: Option<&str>) -> bool {
+    matches!(path, Some("/chat" | "" | "/chat/"))
+}
+
+#[test]
+fn only_the_entry_route_keeps_a_new_tab_waiting() {
+    for (path, expected) in [
+        (Some("/chat"), true),
+        (Some(""), true),
+        (Some("/"), false),
+        (Some("/dots/home"), false),
+        (Some("/c/abc"), false),
+        (None, false),
+    ] {
+        assert_eq!(still_entering(path), expected, "{path:?}");
+    }
+}
+
+#[test]
+fn chatgpt_tabs_enter_through_chat_and_other_providers_through_the_root() {
+    for (origin, expected) in [
+        ("https://chatgpt.com", "https://chatgpt.com/chat"),
+        ("https://chat.z.ai", "https://chat.z.ai/"),
+        ("https://chat.deepseek.com", "https://chat.deepseek.com/"),
+    ] {
+        assert_eq!(entry_url(origin), expected);
+    }
+}
+
 impl PageConnection {
+    /// Wait while the page is still on the entry route (up to 12 s). Wherever it settles, `/` or
+    /// not, the checks that follow decide whether it is a classic home.
+    async fn wait_for_root(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline {
+            match self.evaluate("location.pathname").await {
+                Ok(path) if !still_entering(path.as_str()) => return,
+                Ok(_) | Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+            }
+        }
+    }
+
     pub(in crate::adapters::browser) fn anchor(
         link: ExtensionLink,
         identity: CdpTargetIdentity,
@@ -65,7 +113,7 @@ impl PageConnection {
                 let result = call_mcp(
                     mcp.clone(),
                     "browser_tabs",
-                    json!({"action": "create", "browserId": browser_id, "url": format!("{origin}/"),
+                    json!({"action": "create", "browserId": browser_id, "url": entry_url(origin),
                            "active": false, "owner": owner, "ttlMs": LEASE_TTL.as_millis()}),
                 )
                 .await?;
@@ -92,7 +140,11 @@ impl PageConnection {
             identity,
         };
         let ready = if created {
-            connection.wait_for_origin(origin).await
+            let ready = connection.wait_for_origin(origin).await;
+            if matches!(ready, Ok(true)) && entry_url(origin) != format!("{origin}/") {
+                connection.wait_for_root().await;
+            }
+            ready
         } else {
             Ok(true)
         };
