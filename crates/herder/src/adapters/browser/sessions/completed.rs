@@ -138,7 +138,7 @@ impl Sessions {
                     page.release().await;
                     result?
                 }
-                None => return Err(RpcError::Missing),
+                None => read_in_opened_tab(config, remote, session, limit).await?,
             }
         } else {
             self.anchor.messages(remote, session, limit).await?
@@ -189,7 +189,42 @@ async fn mounted_page(config: &Config, remote: &str) -> Result<Option<Page>, Rpc
         })
 }
 
-// Only an explicit send may restore an evicted chat. History reads never open a tab.
+/// A bound conversation with no mounted tab is read from a short-lived tab of
+/// its own: open `/c/<id>`, read, close. Making room (evicting herder's oldest
+/// finished tab) is the same fail-open path a create uses.
+async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit: usize) -> Result<Value, RpcError> {
+    if config.provider != Provider::ChatGpt || config.bezbrowser.is_none() {
+        return Err(RpcError::Missing);
+    }
+    use super::bounded_read::stage_line;
+    use crate::adapters::chatgpt::diag_emit;
+    let (remote, session) = (remote.to_owned(), session.to_owned());
+    let started = std::time::Instant::now();
+    let result = super::bounded_read::within(
+        super::bounded_read::BUDGET,
+        async {
+            let page = tab_open::open(config, super::super::tab_choice::Intent::Fresh).await;
+            diag_emit(&stage_line("open", started, page.as_ref().map(|_| ())));
+            page
+        },
+        move |page: &mut Page| {
+            Box::pin(async move {
+                let opened = page.open_conversation(&remote).await;
+                diag_emit(&stage_line("navigate", started, opened.as_ref().map(|_| ())));
+                opened?;
+                let rows = page.messages(&remote, &session, limit).await;
+                diag_emit(&stage_line("messages", started, rows.as_ref().map(|_| ())));
+                rows
+            })
+        },
+        |page| Box::pin(page.close_created()),
+    )
+    .await;
+    diag_emit(&stage_line("done", started, result.as_ref().map(|_| ())));
+    result
+}
+
+// Only an explicit send may restore an evicted chat; a read opens a short-lived tab only for a bound conversation.
 pub(super) async fn reopen(
     config: &Config,
     store: &DraftStore,

@@ -3,6 +3,7 @@ mod anchor; mod binding;
 mod first_send;
 pub(in crate::adapters::browser) mod lease_wait;
 mod text_binding;
+mod bounded_read;
 mod observed;
 mod foreign_draft;
 pub(super) mod completed;
