@@ -45,6 +45,7 @@ pub struct Profile<'a> {
     stop_hook: Option<&'a str>,
     launcher_caps: &'a [&'a str],
     quota_retry_429: bool,
+    native_continuation: Option<&'static str>,
     harness: &'a str,
     methods: Vec<&'static MethodSpec>,
 }
@@ -70,6 +71,7 @@ impl<'a> Profile<'a> {
             stop_hook: None,
             launcher_caps: &[],
             quota_retry_429: false,
+            native_continuation: None,
         })
     }
 
@@ -93,6 +95,11 @@ impl<'a> Profile<'a> {
         self
     }
 
+    pub fn with_native_continuation(mut self, value: &'static str) -> Self {
+        self.native_continuation = Some(value);
+        self
+    }
+
     pub(crate) fn with_quota_retry_429(mut self) -> Self {
         self.quota_retry_429 = true;
         self
@@ -101,6 +108,9 @@ impl<'a> Profile<'a> {
     pub(crate) fn initialize_result(&self) -> Value {
         let mut caps = if self.local_manifest { manifest::declarations(self.harness) } else { json!({}) };
         caps["methods"] = json!(self.methods.iter().map(|m| m.name).collect::<Vec<_>>());
+        if let Some(value) = self.native_continuation {
+            caps["nativeAutomaticContinuation"] = json!(value);
+        }
         if self.synthetic_queue {
             caps["nativeProtocol"] = json!("v2");
             caps["nativeAutomaticContinuation"] = json!("synthetic-queue-v1");

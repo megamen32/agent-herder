@@ -52,6 +52,8 @@ pub mod adapters {
     pub mod zai;
     pub mod zcode {
         pub mod ahap_projection;
+        pub mod cold_continuation;
+        pub mod cold_read;
         pub mod app_server;
         pub mod archive;
         pub mod connection;
