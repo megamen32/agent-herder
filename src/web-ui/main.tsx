@@ -19,7 +19,7 @@ import { ScheduledTasksPanel } from "./scheduled-tasks.js";
 import { LaunchPolicySettings } from "./launch-policy-settings.js";
 import { FallbackModelsSettings } from "./fallback-models-controls.js";
 import { SettingsScreen } from "./settings/settings-screen.js";
-import { SessionMetadata, AppErrorBoundary, hasModelSource, detailsHostId } from "./session-metadata.js";
+import { SessionMetadata, AppErrorBoundary, hasModelSource, detailsHostId, nextListSettings } from "./session-metadata.js";
 import { ServiceTierControl, ServiceTierPanel, useServiceTierControl } from "./service-tier-control.js";
 import { AutopilotGoalPanel, parseComposerGoal } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip } from "./native-permission.js";
@@ -1056,9 +1056,7 @@ function App() {
       setChatPage(chatPageRef.current.page);
       setSessions(rows);
       setChatError("");
-      const applied=answer.applied;
-      if(!answer.warming) setListSettings(current=>current.hostId===applied.hostId && current.cwd===applied.cwd && current.project===applied.project && current.harness===applied.harness ? current :
-        {...current,hostId:applied.hostId,cwd:applied.cwd,project:applied.project,harness:applied.harness});
+      setListSettings(current=>nextListSettings(current,answer));
       setActiveKey(current=>selectionAfterSessionRefresh(current,readSessionFromHash(),rows));
       setLoading(answer.warming && !rows.length);
       setSessionsTimingMs(performance.now()-initialSessionsStartedRef.current);
