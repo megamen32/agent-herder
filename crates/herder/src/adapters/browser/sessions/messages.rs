@@ -9,7 +9,11 @@ impl Sessions {
             }
             SessionId::Draft(key) => {
                 self.anchor.verify_scope(config).await?;
-                let draft = self.drafts.get(&key).map_err(stored_error)?;
+                let mut draft = self.drafts.get(&key).map_err(stored_error)?;
+                // A status read retries the binding of an uncertain first send (rate-limited by text_binding).
+                if draft.remote_id.is_none() && draft.state == DraftState::Uncertain && self.retry_binding(config, &key).await {
+                    draft = self.drafts.get(&key).map_err(stored_error)?;
+                }
                 let activity = match &draft.remote_id {
                     Some(remote) => self.activity(config, remote, draft.target_id.as_deref()).await?,
                     None => local_activity(&draft),
@@ -37,7 +41,7 @@ impl Sessions {
                     return Ok(json!([]));
                 }
                 // An uncertain send may have been bound by the page since; read it from there.
-                if draft.state == DraftState::Uncertain && self.bind_if_clean(config, &key).await {
+                if draft.state == DraftState::Uncertain && self.retry_binding(config, &key).await {
                     let bound = self.drafts.get(&key).map_err(stored_error)?;
                     if let Some(remote) = &bound.remote_id {
                         return self.messages_for_remote(config, remote, id, limit).await;
