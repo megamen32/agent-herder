@@ -67,13 +67,48 @@ pub(super) fn exec_arguments(code: String, context: String) -> Value {
     json!({"code":code,"timeout_ms":30000,"max_output_bytes":65536,"context":context})
 }
 
+/// Pure: the relay code for a failed tool reply. The hub puts its structured code in the first
+/// JSON text block or in `structuredContent`; the code is kept so callers can tell an unsettled
+/// create (retry the same key) from an unknown outcome (confirm manually), not a plain failure.
+pub(super) fn tool_failure_code(value: &Value) -> &'static str {
+    let payload = failure_payload(value);
+    let diagnostic = if payload["diagnostic"].is_object() {
+        &payload["diagnostic"]
+    } else {
+        &payload
+    };
+    if payload["code"] == "create_pending" {
+        "gptadmin_create_pending"
+    } else if payload["code"] == "outcome_unknown"
+        || diagnostic["code"] == "outcome_unknown"
+        || (diagnostic["effect"] == "unknown" && diagnostic["retry"] == "forbidden")
+    {
+        "gptadmin_outcome_unknown"
+    } else {
+        "gptadmin_tool_failed"
+    }
+}
+
+/// Pure: the structured payload of a failed reply, in order: `structuredContent`, the single JSON
+/// text block, then the reply itself.
+fn failure_payload(value: &Value) -> Value {
+    if value["structuredContent"].is_object() {
+        return value["structuredContent"].clone();
+    }
+    let text = value.pointer("/content/0/text").and_then(Value::as_str);
+    match text.and_then(|text| serde_json::from_str::<Value>(text).ok()) {
+        Some(parsed) if parsed.is_object() => parsed,
+        _ => value.clone(),
+    }
+}
+
 pub(super) fn unwrap(mut value: Value) -> Result<Value, &'static str> {
     for _ in 0..8 {
         if super::super::is_unknown_tool_response(&value) {
             return Err(super::super::LEGACY_TOOL_REQUIRED);
         }
         if value["isError"] == true || value["status"] == "failed" {
-            return Err("gptadmin_tool_failed");
+            return Err(tool_failure_code(&value));
         }
         if let Some(next) = ["structuredContent", "result", "response"]
             .iter()

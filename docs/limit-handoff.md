@@ -56,6 +56,10 @@ already be admitted, so the workflow logs a warning and retries the same keyed c
 deadline. Unsettled retries back off: 30s, 60s, 120s, 240s, then 300s, each wait clipped to the deadline
 (`createRetryDelay` in the recipe, `create_retry_delay` in `decide.rs`). The backoff counts consecutive
 unsettled replies; a queued reply keeps the thirty-second step. `human_request_create` is retried the same way.
+An admitted create that is still starting (`gptadmin_create_pending`, `retry: safe_same_key`) is retried
+the same way. An unknown outcome (`gptadmin_outcome_unknown`, `retry: forbidden`) is never repeated: the
+workflow escalates at once through the keyed human request, asking a person to confirm manually whether the
+new chat exists. The relay keeps these structured codes in its error text (`unwrap` in `fleet/relay/helpers.rs`).
 Callback status reads that fail back off with the same schedule until the callback deadline.
 The classification is `classifyRelayError` in the recipe and `classify_relay_error` in `decide.rs`.
 If still pending fifteen minutes after reset (or the first pending response
