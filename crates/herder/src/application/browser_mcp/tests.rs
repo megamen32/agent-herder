@@ -267,3 +267,36 @@ fn callback_route_config_supplies_the_owner_browser_id() {
         Err("bezbrowser config has conflicting browser ids".into())
     );
 }
+
+/// A long call on the main client must not hold a listing back.
+#[test]
+fn a_slow_page_call_does_not_block_a_listing() {
+    let source = r#"import json, sys, time
+for line in sys.stdin:
+    value = json.loads(line)
+    method = value.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18"}
+    elif method == "tools/call":
+        if value["params"]["name"] == "browser_evaluate":
+            time.sleep(1.5)
+        result = {"structuredContent": {"ok": True, "tool": value["params"]["name"]}}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": value["id"], "result": result}), flush=True)
+"#;
+    let mcp = std::sync::Arc::new(PersistentStdioBrowserMcp::new(
+        vec!["python3".into(), "-c".into(), source.into()],
+        "test-client".into(),
+    ));
+    let slow = {
+        let mcp = mcp.clone();
+        std::thread::spawn(move || mcp.call("browser_evaluate", json!({})).unwrap())
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    let started = Instant::now();
+    let listing = mcp.call("browser_tabs", json!({"action": "list"})).unwrap();
+    assert_eq!(listing["tool"], "browser_tabs");
+    assert!(started.elapsed() < Duration::from_millis(900), "the listing waited {:?}", started.elapsed());
+    assert_eq!(slow.join().unwrap()["tool"], "browser_evaluate");
+}

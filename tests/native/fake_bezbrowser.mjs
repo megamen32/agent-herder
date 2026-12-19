@@ -9,7 +9,7 @@
 // from the tab list, a file `busy` refuses every lease claim (scope held elsewhere).
 // Decisions live in fake_bezbrowser_core.mjs; this file only does I/O.
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import {
@@ -79,6 +79,7 @@ function connect(url) {
 async function main() {
   const options = parseArgv(process.argv.slice(2));
   auditPath = options.audit;
+  const sharedPath = options.audit + ".state.json";
   const holds = parseHoldTabs(options.holdTabs);
   if (!holds.ok) throw new Error(holds.code);
   const cdp = connect(options.cdpUrl);
@@ -257,8 +258,11 @@ async function main() {
       if (!parsed.ok) {
         return reply({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: parsed.code } });
       }
+      // Herder keeps a second bridge client for listings; the real server shares one tab world.
+      state = loadShared(sharedPath, state);
       const result = await callTool(parsed.name, parsed.args).catch(error =>
         toolError("FAKE_INTERNAL", error.message));
+      saveShared(sharedPath, state);
       const tabId = parsed.args.tabId ?? result.structuredContent?.tab?.tabId;
       // `open` is the profile's tab count after the call, the number herder's limit is about.
       const record = auditRecord(parsed.name, { ...parsed.args, tabId }, {
@@ -272,14 +276,18 @@ async function main() {
     return reply({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "method not found" } });
   };
 
-  // Hold tabs for another owner before serving, to exercise the tab limit.
-  for (let i = 0; i < options.hold; i += 1) {
+  // Hold tabs for another owner before serving, to exercise the tab limit. Only the first client
+  // of a run makes them: later clients share its tab world through the state file.
+  const firstClient = !existsSync(sharedPath);
+  state = loadShared(sharedPath, state);
+  for (let i = 0; firstClient && i < options.hold; i += 1) {
     await handleTab({ action: "create", url: "about:blank", owner: "foreign-holder", ttlMs: 60 * 60 * 1000 }, { hidden: false, busy: false });
   }
-  for (const hold of holds.tabs) {
+  for (const hold of firstClient ? holds.tabs : []) {
     await handleTab({ action: "create", url: hold.url, owner: hold.owner, ttlMs: hold.ttlMs }, { hidden: false, busy: false });
   }
 
+  saveShared(sharedPath, state);
   let queue = Promise.resolve();
   const lines = createInterface({ input: process.stdin });
   lines.on("line", line => {
@@ -314,4 +322,14 @@ function readFlags(dir) {
 
 function trace(path, event) {
   appendFileSync(path, JSON.stringify(event) + "\n", { mode: 0o600 });
+}
+
+function loadShared(path, fallback) {
+  try { return JSON.parse(readFileSync(path, "utf8")); } catch { return fallback; }
+}
+
+function saveShared(path, state) {
+  const temp = path + "." + process.pid + ".tmp";
+  writeFileSync(temp, JSON.stringify(state), { mode: 0o600 });
+  renameSync(temp, path);
 }
