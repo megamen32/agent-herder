@@ -543,3 +543,34 @@ fn unsettled_create_replies_keep_their_structured_code_through_unwrap() {
     assert_eq!(unwrap(refused), Err("gptadmin_tool_failed"));
     assert_eq!(unwrap(json!({"isError": true})), Err("gptadmin_tool_failed"));
 }
+
+#[test]
+fn confirmed_create_with_unknown_first_prompt_is_outcome_unknown() {
+    // The hub nests the first prompt's unknown outcome under `prompt`, beside a confirmed create.
+    // The session exists, but the prompt may or may not have been delivered: never repeat it.
+    let nested_with_code = json!({
+        "isError": true,
+        "structuredContent": {
+            "create": {"effect": "confirmed", "session_ref": "session:x"},
+            "prompt": {"effect": "unknown", "code": "outcome_unknown", "retry": "forbidden"},
+        },
+    });
+    assert_eq!(unwrap(nested_with_code), Err("gptadmin_outcome_unknown"));
+    let nested_without_code = json!({
+        "isError": true,
+        "structuredContent": {
+            "create": {"effect": "confirmed", "session_ref": "session:x"},
+            "prompt": {"effect": "unknown", "retry": "forbidden"},
+        },
+    });
+    assert_eq!(unwrap(nested_without_code), Err("gptadmin_outcome_unknown"));
+    // A prompt that is definitely not sent is a plain failure, not an unknown outcome.
+    let nested_not_sent = json!({
+        "isError": true,
+        "structuredContent": {
+            "create": {"effect": "confirmed", "session_ref": "session:x"},
+            "prompt": {"effect": "none", "retry": "safe_same_key"},
+        },
+    });
+    assert_eq!(unwrap(nested_not_sent), Err("gptadmin_tool_failed"));
+}

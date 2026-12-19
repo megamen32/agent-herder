@@ -82,11 +82,19 @@ pub(super) fn tool_failure_code(value: &Value) -> &'static str {
     } else if payload["code"] == "outcome_unknown"
         || diagnostic["code"] == "outcome_unknown"
         || (diagnostic["effect"] == "unknown" && diagnostic["retry"] == "forbidden")
+        || is_prompt_outcome_unknown(&payload["prompt"])
     {
         "gptadmin_outcome_unknown"
     } else {
         "gptadmin_tool_failed"
     }
+}
+
+/// Pure: the first prompt's outcome, nested under `prompt` beside a confirmed create, is unknown
+/// when it carries the outcome_unknown code or an unknown effect that must not be retried.
+fn is_prompt_outcome_unknown(prompt: &Value) -> bool {
+    prompt["code"] == "outcome_unknown"
+        || (prompt["effect"] == "unknown" && prompt["retry"] == "forbidden")
 }
 
 /// Pure: the structured payload of a failed reply, in order: `structuredContent`, the single JSON
