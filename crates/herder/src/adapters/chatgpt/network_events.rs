@@ -108,6 +108,11 @@ impl Turn {
     }
 }
 
+/// A `turn` word received from a runner, kept only when it is one of the three it can say.
+pub fn known_label(word: &str) -> Option<&'static str> {
+    ["running", "ended", "ended_guess"].into_iter().find(|known| *known == word)
+}
+
 pub fn turn_of(events: &[Event], chat: &str) -> Turn {
     events.iter().fold(Turn::Unknown, |turn, event| match event {
         Event::Conversation { id, .. } if id == chat => Turn::Running,
@@ -187,6 +192,13 @@ mod tests {
             ("a failure does not change the turn", vec![conv(A, 1), Event::Failed { status: Some(429) }], Turn::Running),
         ] {
             assert_eq!(turn_of(&events, A), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn table_only_the_three_known_words_pass() {
+        for (word, expected) in [("running", Some("running")), ("ended", Some("ended")), ("ended_guess", Some("ended_guess")), ("junk", None), ("", None)] {
+            assert_eq!(known_label(word), expected, "{word}");
         }
     }
 
