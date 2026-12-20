@@ -72,7 +72,10 @@ pub struct Discovery {
     pub read: Vec<String>,
     /// The detail of each chat read that ran out of its wait, by chat id.
     pub details: BTreeMap<String, String>,
+    /// Chats the listing named that wait for a later tick: a sweep reads one chat at a time.
+    pub waiting: Vec<String>,
 }
+
 
 /// Edge: one chat read. The chat's tab is observed, read and closed; a read that is dropped at its
 /// deadline leaves the tab to its lease.
@@ -93,7 +96,7 @@ pub(super) async fn within<T>(stage: &str, deadline: std::time::Duration, future
 }
 
 /// Edge: lists the tabs of the browser that the account's bezbrowser binding names, then reads each
-/// open conversation. A chat read within the last minute (per `pace`) is not read again. The browser
+/// open conversation, but only the one chat `pace::pick_read` allows per tick. The browser
 /// id is the binding's, the same id the ChatGPT adapter lists with; the profile name is not a browser id.
 pub async fn discover(
     mcp: Arc<dyn BrowserMcp + Send + Sync>, identity: CdpTargetIdentity, account: &str, pace: &Pace, now_ms: u64,
@@ -107,20 +110,25 @@ pub async fn discover(
     let listed = joined.map_err(|_| ListingFailure::transport("listing task did not finish"))?;
     let listing = listed.map_err(|error| ListingFailure::from_bridge(&error))?;
     let urls = tab_urls(&listing).ok_or_else(|| ListingFailure::transport("browser_tabs answer has no tab list"))?;
-    let mut discovery = Discovery { chats: Vec::new(), listed: Vec::new(), read: Vec::new(), details: BTreeMap::new() };
+    let mut discovery = Discovery { chats: Vec::new(), listed: Vec::new(), read: Vec::new(), details: BTreeMap::new(), waiting: Vec::new() };
+    let mut reads = Vec::new();
     for candidate in candidates(&urls) {
-        let id = match candidate {
+        match candidate {
             Candidate::Duplicate(id) => {
                 discovery.listed.push(id.clone());
                 discovery.chats.push((id, Err(PassiveError::Duplicate)));
-                continue;
             }
-            Candidate::Read(id) => id,
-        };
-        discovery.listed.push(id.clone());
-        if !pace::may_read(pace, &id, now_ms) {
-            continue;
+            Candidate::Read(id) => {
+                discovery.listed.push(id.clone());
+                reads.push(id);
+            }
         }
+    }
+    // One chat per sweep: the stalest allowed chat. A rate-limited read therefore ends the sweep, and
+    // every other listed chat waits for a later tick.
+    let picked = pace::pick_read(&reads, pace, now_ms);
+    discovery.waiting = pace::waiting_chats(&reads, picked.as_deref());
+    if let Some(id) = picked {
         discovery.read.push(id.clone());
         let result = match within("read", READ_DEADLINE, read_chat(mcp.clone(), identity.clone(), &browser, &id, account)).await {
             Ok(result) => result,

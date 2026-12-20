@@ -206,3 +206,5 @@ pub trait DiscoveryEdge {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod sequential_read_tests;
