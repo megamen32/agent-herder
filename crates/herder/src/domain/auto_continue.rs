@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 pub const PROMPT: &str = "продолжай";
 pub const KEY: &str = "auto-continue:";
 pub const DEFAULT_MAX_CONTINUES: u32 = 20;
-/// Answers in a row that repeat the previous one before a person decides.
+/// Repeated failures or offers to continue before a person decides.
 pub const MAX_STALLED: u32 = 3;
 /// Seconds between checks of a turn that may still finish, and of a settled one.
 pub const POLL: u64 = 10;
@@ -116,6 +116,9 @@ static DONE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+static FAILURE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)^\W*(?:ошибка|сбой|не удалось|не могу|блокер|error|failed|failure|blocked|unable to|cannot|http [45]\d\d)\b").unwrap()
+});
 static OFFER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)^(?:продолж|continue|go on|proceed|go ahead)|(?:хотите|можно|стоит|нужно|должен ли я|могу ли я|хочу|shall i|should i|do you want me to|may i|can i|would you like me to)\b[^.?!\n]{0,24}\b(?:продолж|continue|go on|proceed|go ahead)",
@@ -129,9 +132,7 @@ fn offers_to_continue(answer: &str) -> bool {
     answer
         .split(['.', '!', '?', '？', '…', '\n'])
         .rfind(|part| part.chars().any(char::is_alphanumeric))
-        .is_some_and(|last| {
-            OFFER.is_match(last.trim_start_matches(|c: char| !c.is_alphanumeric()))
-        })
+        .is_some_and(|last| OFFER.is_match(last.trim_start_matches(|c: char| !c.is_alphanumeric())))
 }
 
 /// A final report marker, a pull request link or an explicit completion counts as done.
@@ -162,10 +163,23 @@ pub fn plan(
     if current.status != Status::Idle || current.human_question {
         return (Plan::Wait, history.clone());
     }
-    if reports_done(current.answer) {
+    let repeated =
+        history.fresh && history.continued > 0 && history.answer.as_deref() == Some(digest);
+    if reports_done(current.answer)
+        || (repeated
+            && !current.answer.trim().is_empty()
+            && !trailing_question(current.answer)
+            && !FAILURE.is_match(current.answer))
+    {
         // Keep the order of the input that was answered: a cleared order lets the next tick take
         // the same, already finished input for a fresh one and continue it after its report.
-        return (Plan::Stop, History { order: history.order, ..History::default() });
+        return (
+            Plan::Stop,
+            History {
+                order: history.order,
+                ..History::default()
+            },
+        );
     }
     if !history.fresh {
         return (Plan::Wait, history.clone());
@@ -207,8 +221,17 @@ pub fn tracks_boundary(single_turn: bool, idle_continuation: bool) -> bool {
 
 #[test]
 fn boundary_is_kept_for_single_turn_and_idle_continuation_adapters() {
-    for (single_turn, idle, expected) in [(false, false, false), (true, false, true), (false, true, true), (true, true, true)] {
-        assert_eq!(tracks_boundary(single_turn, idle), expected, "single_turn={single_turn} idle={idle}");
+    for (single_turn, idle, expected) in [
+        (false, false, false),
+        (true, false, true),
+        (false, true, true),
+        (true, true, true),
+    ] {
+        assert_eq!(
+            tracks_boundary(single_turn, idle),
+            expected,
+            "single_turn={single_turn} idle={idle}"
+        );
     }
 }
 
@@ -230,7 +253,11 @@ fn watchdog_first_tick_distinguishes_fast_turn_from_preexisting_idle() {
 
 pub fn fresh_since(known: bool, last: i64, current: i64, initial: Option<i64>) -> bool {
     let baseline = if last > 0 { Some(last) } else { initial };
-    fresh_input(known, baseline.is_some(), baseline.is_some_and(|order| current > order))
+    fresh_input(
+        known,
+        baseline.is_some(),
+        baseline.is_some_and(|order| current > order),
+    )
 }
 
 /// Seconds until the next check: soon while a turn may still finish or a
@@ -263,7 +290,11 @@ pub fn retry_due(enabled: bool, now: u64, interval: u64, failures: u32) -> u64 {
 pub const QUICK_CHECKS: u32 = 10;
 pub fn observation_retry_due(enabled: bool, now: u64, interval: u64, failures: u32) -> u64 {
     if enabled && failures < QUICK_CHECKS {
-        now.saturating_add(interval.min(POLL.saturating_mul(1 << failures)).min(SETTLED))
+        now.saturating_add(
+            interval
+                .min(POLL.saturating_mul(1 << failures))
+                .min(SETTLED),
+        )
     } else {
         retry_due(enabled, now, interval, failures)
     }
@@ -300,7 +331,13 @@ pub const SETTLE_CHECKS: u32 = 4;
 /// stored state of its intent and `receipt` that its native receipt is stored.
 /// A delivery that may have reached the adapter without a receipt is never
 /// resent: a person decides.
-pub fn pending(ours: bool, displaced: bool, delivery: Option<&str>, receipt: bool, waits: u32) -> Pending {
+pub fn pending(
+    ours: bool,
+    displaced: bool,
+    delivery: Option<&str>,
+    receipt: bool,
+    waits: u32,
+) -> Pending {
     use Pending::*;
     if displaced {
         Displaced
@@ -366,7 +403,10 @@ pub fn question(reason: Ask, answer: &str) -> String {
     while !answer.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{head} Автопродолжение остановлено. Последнее сообщение:\n{tail}", tail = &answer[..end])
+    format!(
+        "{head} Автопродолжение остановлено. Последнее сообщение:\n{tail}",
+        tail = &answer[..end]
+    )
 }
 
 #[cfg(test)]
