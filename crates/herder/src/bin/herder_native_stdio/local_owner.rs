@@ -46,6 +46,8 @@ mod registry_cleanup;
 mod archive_fallback;
 #[path = "chat_registry.rs"]
 mod chat_registry;
+#[path = "registry_archive.rs"]
+mod registry_archive;
 
 #[path = "owner_callback_turns.rs"]
 mod owner_callback_turns;

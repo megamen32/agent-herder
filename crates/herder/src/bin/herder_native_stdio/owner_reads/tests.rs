@@ -250,6 +250,8 @@ mod sessions_tests;
 mod links_tests;
 #[path = "tests/history_failure.rs"]
 mod history_failure;
+#[path = "tests/registry_archive_tests.rs"]
+mod registry_archive_tests;
 
     pub(super) fn search(query: &str) -> catalog::Request {
         catalog::Request::Search(catalog::Search::Search {

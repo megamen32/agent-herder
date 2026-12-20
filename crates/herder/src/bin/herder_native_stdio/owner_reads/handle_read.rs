@@ -182,7 +182,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             instance_ref,
             cursor,
             scope,
-            archived: _,
+            archived,
             parent,
             ..
         }) => registered_listing(
@@ -199,7 +199,9 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             CORPUS_LIMIT,
             |corpus| observe(corpus, native),
         )
-        .and_then(|value| {
+        .and_then(|mut value| {
+            let warning =
+                super::super::registry_archive::apply(policy, *archived == Some(true), &mut value);
             paginate_listing(
                 value,
                 identity,
@@ -208,6 +210,12 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 request,
                 cursor.as_deref(),
             )
+            .map(|mut page| {
+                if let Some(warning) = warning {
+                    page["archive_warning"] = json!(warning);
+                }
+                page
+            })
         }),
         Request::Search(search) => {
             let (query, project_ref, cursor, rag) = match search {

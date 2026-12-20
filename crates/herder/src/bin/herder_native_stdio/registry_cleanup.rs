@@ -19,7 +19,7 @@ impl Policy {
         )
     }
 
-    fn parse(hours: Option<&str>, patterns: Option<&str>) -> Self {
+    pub(super) fn parse(hours: Option<&str>, patterns: Option<&str>) -> Self {
         let timeout = hours
             .and_then(|s| s.parse::<i64>().ok())
             .filter(|n| *n > 0)
@@ -37,6 +37,18 @@ impl Policy {
 
     fn stale(&self, status: &str, at: Option<i64>, now: i64) -> bool {
         status == "running" && at.is_some_and(|t| t > 0 && now.saturating_sub(t) > self.timeout)
+    }
+
+    /// An unconfirmed draft that never acted and outlived the cutoff. Fields
+    /// only: unknown age or activity keeps the row visible.
+    pub(super) fn stale_draft(&self, row: &Value, now: i64) -> bool {
+        row["lastActivity"].is_null()
+            && row["pendingRemoteCreation"] == true
+            && row["human_stop"]["held"] != true
+            && row["needsPermission"] != true
+            && row["createdAt"]
+                .as_i64()
+                .is_some_and(|created| now.saturating_sub(created) > self.timeout)
     }
 
     fn matches(&self, text: &str) -> bool {
@@ -219,6 +231,36 @@ mod tests {
         }
         assert_eq!(Policy::parse(Some("2"), None).timeout, 7_200_000);
         assert_eq!(Policy::parse(Some("0"), None).timeout, policy.timeout);
+    }
+
+    #[test]
+    fn stale_draft_rule_reads_fields_only() {
+        let policy = Policy::parse(None, None);
+        let now = 100 * 86_400_000;
+        let row = |created: Option<i64>, last: Option<i64>, pending: bool| {
+            json!({"session_ref":"draft","title":"Herder","status":"idle","createdAt":created,
+                "lastActivity":last,"pendingRemoteCreation":pending,"human_stop":{"held":false}})
+        };
+        let old = Some(now - 86_400_001);
+        for (row, stale) in [
+            (row(old, None, true), true),
+            (row(Some(now - 86_400_000), None, true), false),
+            (row(Some(now - 3_600_000), None, true), false),
+            (row(None, None, true), false),
+            (row(old, Some(now), true), false),
+            (row(old, None, false), false),
+        ] {
+            assert_eq!(policy.stale_draft(&row, now), stale, "{row}");
+        }
+        let mut guarded = row(old, None, true);
+        guarded["human_stop"]["held"] = json!(true);
+        assert!(!policy.stale_draft(&guarded, now));
+        guarded["human_stop"]["held"] = json!(false);
+        guarded["needsPermission"] = json!(true);
+        assert!(!policy.stale_draft(&guarded, now));
+        let two_hours = Policy::parse(Some("2"), None);
+        assert!(two_hours.stale_draft(&row(Some(now - 7_200_001), None, true), now));
+        assert!(!two_hours.stale_draft(&row(Some(now - 7_200_000), None, true), now));
     }
 
     #[test]

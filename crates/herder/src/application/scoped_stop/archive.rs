@@ -43,6 +43,29 @@ impl ScopedAuthority {
         archived: bool,
         native: impl FnOnce(&str) -> Result<Value, ()>,
     ) -> Result<Value, GateError> {
+        self.set_archived_with(
+            identity,
+            grants,
+            session,
+            instance,
+            request_key,
+            archived,
+            |_, id| native(id),
+        )
+    }
+
+    /// `effect` runs once under the authority gate with its open writer: either
+    /// the adapter's native call or a reversible write into the herder registry.
+    pub fn set_archived_with(
+        &self,
+        identity: &ConnectionIdentity,
+        grants: &[Grant],
+        session: &SessionRef,
+        instance: &InstanceRef,
+        request_key: &str,
+        archived: bool,
+        effect: impl FnOnce(&mut crate::store::Writer, &str) -> Result<Value, ()>,
+    ) -> Result<Value, GateError> {
         if request_key.is_empty()
             || request_key.len() > 4096
             || request_key.chars().any(char::is_control)
@@ -117,14 +140,20 @@ impl ScopedAuthority {
         {
             return Err(GateError::Unavailable);
         }
-        let receipt = native(&address.native_session_id);
+        let receipt = effect(&mut writer, &address.native_session_id);
         let confirmed = receipt.as_ref().is_ok_and(|r| {
             r.get("ok") == Some(&Value::Bool(true))
                 && r.get("sessionId").and_then(Value::as_str)
                     == Some(address.native_session_id.as_str())
         });
         let result = if confirmed {
-            json!({"session_ref":session.0,"archived":archived,"effect":"confirmed"})
+            let mut value =
+                json!({"session_ref":session.0,"archived":archived,"effect":"confirmed"});
+            // A registry-level archive names where the row went.
+            if let Some(reason) = receipt.ok().and_then(|r| r.get("reason").cloned()) {
+                value["reason"] = reason;
+            }
+            value
         } else {
             json!({"session_ref":session.0,"code":"archive_outcome_unknown","effect":"unknown"})
         };
