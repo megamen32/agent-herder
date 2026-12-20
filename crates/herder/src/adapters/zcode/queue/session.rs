@@ -13,6 +13,17 @@ impl QueueSubscription {
         Self::subscribe(transport).await
     }
 
+    /// Lease for the cold handoff: subscribes without a prior loaded-runtime read, as the
+    /// TS `openOwnedQueueSubscription` does. Callers must prove the state after it.
+    pub async fn open_cold(
+        instance: ZcodeInstance,
+        workspace: &Path,
+        session_id: &str,
+    ) -> Result<Self, Error> {
+        let transport = Subscription::open_cold(instance, workspace, session_id).await?;
+        Self::subscribe(transport).await
+    }
+
     pub(super) async fn subscribe(mut transport: Subscription) -> Result<Self, Error> {
         match transport.snapshot().await {
             Ok(snapshot) => Ok(Self {

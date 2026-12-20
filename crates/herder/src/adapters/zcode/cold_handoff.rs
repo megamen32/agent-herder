@@ -14,12 +14,12 @@ use super::connection::queue::QueueSubscription;
 use plan::Verdict;
 use std::path::Path;
 
-/// What the edge needs from its process: the native store, the instance, the workspace
-/// and the human-stop hold source. `held` is consulted at every stop check.
+/// What the edge needs from its process: the native store, the instance and the human-stop
+/// hold source. `held` is consulted at every stop check. The workspace is the session's
+/// persisted one (`Preflight::workspace_path`), as in the TS path, never the caller's.
 pub struct Handoff<'a> {
     pub native: &'a Path,
     pub instance: ZcodeInstance,
-    pub cwd: &'a str,
     pub held: &'a dyn Fn(&str) -> bool,
 }
 
@@ -56,17 +56,21 @@ pub async fn prepare(
     refuse(cold_send::admit(supported, request))?;
     refuse(cold_send::pre_stop((handoff.held)(session)))?;
     let before = cold_read::preflight(handoff.native, session).map_err(before_boundary)?;
-    let first = cold_read::read_live(handoff.instance.clone(), handoff.cwd, session).await;
+    let first =
+        cold_read::read_live(handoff.instance.clone(), &before.workspace_path, session).await;
     refuse(cold_send::idle_read(session, &first))?;
     refuse(cold_send::pre_stop((handoff.held)(session)))?;
     plan::guard(&before, cold_read::preflight(handoff.native, session)).map_err(before_boundary)?;
 
-    // The lifecycle boundary: a V4 subscription may restore the session. From here on
-    // every failure means the boundary was crossed and admission is unknown.
-    let mut subscription =
-        QueueSubscription::open(handoff.instance.clone(), Path::new(handoff.cwd), session)
-            .await
-            .map_err(|_| plan::fail(true, None))?;
+    // The lifecycle boundary: subscribing may restore the session. From here on every
+    // failure means the boundary was crossed and admission is unknown.
+    let mut subscription = QueueSubscription::open_cold(
+        handoff.instance.clone(),
+        Path::new(&before.workspace_path),
+        session,
+    )
+    .await
+    .map_err(|_| plan::fail(true, None))?;
     match verify(handoff, session, &before, &mut subscription).await {
         Ok(()) => Ok(Prepared {
             subscription,
