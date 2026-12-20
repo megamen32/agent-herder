@@ -84,6 +84,38 @@ pub fn turn_end(events: &[Event], chat: &str) -> Option<bool> {
     })
 }
 
+/// Where the latest turn of `chat` stands according to the page's own stream, in event order: a
+/// `conversation` event (a new request) means running again after an earlier end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    /// The stream named the chat and has not ended since.
+    Running,
+    /// The stream ended; `sure` is false when the page only stopped seeing signals (a guess).
+    Ended { sure: bool },
+    /// Nothing about this chat (the page has not streamed it, or the script was not there).
+    Unknown,
+}
+
+impl Turn {
+    /// The word the watchdog answer carries; none when the page said nothing about the chat.
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Turn::Running => Some("running"),
+            Turn::Ended { sure: true } => Some("ended"),
+            Turn::Ended { sure: false } => Some("ended_guess"),
+            Turn::Unknown => None,
+        }
+    }
+}
+
+pub fn turn_of(events: &[Event], chat: &str) -> Turn {
+    events.iter().fold(Turn::Unknown, |turn, event| match event {
+        Event::Conversation { id, .. } if id == chat => Turn::Running,
+        Event::Done { id: Some(id), uncertain, .. } if id == chat => Turn::Ended { sure: !uncertain },
+        _ => turn,
+    })
+}
+
 /// A 429 (or any failed answer request) seen on the page: the caller backs off its own reads.
 pub fn rate_limited(events: &[Event]) -> bool {
     events.iter().any(|event| matches!(event, Event::Failed { status: Some(429) }))
@@ -137,6 +169,36 @@ mod tests {
             ("a done is not a start", vec![Event::Done { id: Some(A.into()), reason: "turn_complete".into(), uncertain: false }], 10_000, vec![], Pick::Nothing),
         ] {
             assert_eq!(chat_of_click(&events, clicked, &boundary), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn table_the_turn_of_a_chat_follows_the_event_order() {
+        let done = |id: &str, uncertain| Event::Done { id: Some(id.into()), reason: "turn_complete".into(), uncertain };
+        for (name, events, expected) in [
+            ("nothing", vec![], Turn::Unknown),
+            ("only another chat", vec![conv(B, 1), done(B, false)], Turn::Unknown),
+            ("started", vec![conv(A, 1)], Turn::Running),
+            ("ended", vec![conv(A, 1), done(A, false)], Turn::Ended { sure: true }),
+            ("ended by a guess", vec![conv(A, 1), done(A, true)], Turn::Ended { sure: false }),
+            ("a new turn after an end", vec![conv(A, 1), done(A, false), conv(A, 9)], Turn::Running),
+            ("an end of another chat does not end this one", vec![conv(A, 1), done(B, false)], Turn::Running),
+            ("an aborted end without a chat is not ours", vec![conv(A, 1), Event::Done { id: None, reason: "aborted".into(), uncertain: false }], Turn::Running),
+            ("a failure does not change the turn", vec![conv(A, 1), Event::Failed { status: Some(429) }], Turn::Running),
+        ] {
+            assert_eq!(turn_of(&events, A), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn table_turn_labels() {
+        for (turn, label) in [
+            (Turn::Running, Some("running")),
+            (Turn::Ended { sure: true }, Some("ended")),
+            (Turn::Ended { sure: false }, Some("ended_guess")),
+            (Turn::Unknown, None),
+        ] {
+            assert_eq!(turn.label(), label);
         }
     }
 

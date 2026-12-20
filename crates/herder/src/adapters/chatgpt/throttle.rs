@@ -114,6 +114,14 @@ pub(super) async fn read_admission(profile: &str, op: &str) -> Option<Option<Fil
     admission_with(profile, matches!(op, "read" | "list" | "activity")).await
 }
 
+/// The page itself saw a 429 on its answer stream: back our own reads off like after one of ours.
+/// Does nothing while a cooldown is already running (the answer is `Some(None)` then).
+pub(super) async fn page_rate_limited(profile: &str) {
+    if let Some(Some(file)) = admission(profile).await {
+        let _ = block(file, None, "page");
+    }
+}
+
 /// Minimum time between two network reads of one profile, whatever process makes them. ChatGPT
 /// answers a burst of conversation fetches with 429; a sweep over many chats must not look like one.
 const READ_GAP_MS: u64 = 15_000;
