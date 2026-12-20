@@ -102,6 +102,22 @@ async fn next_response(lines: &mut Lines<BufReader<ChildStdout>>, id: u64) -> Op
     None
 }
 
+/// Where `getSession` answers from: the Gateway row, or the observed conversation.
+#[derive(Debug, PartialEq)]
+pub(super) enum SessionSource {
+    Gateway(Value),
+    Conversation,
+}
+
+/// Pure `getSession` routing. `read` is the Gateway row, or `None` when the lookup failed.
+/// A missing or failed lookup falls back to `conversation_get` (TS catch path).
+pub(super) fn session_source(read: Option<Value>) -> SessionSource {
+    match read {
+        Some(row) if !row.is_null() => SessionSource::Gateway(row),
+        _ => SessionSource::Conversation,
+    }
+}
+
 /// TS `getSession` observation fallback: a `conversation_get` result becomes a session row; errors and nulls are absent.
 pub(crate) fn observed_session(conv: &Value, id: &str, cwd: &str, host: &str) -> Value {
     if conv.is_null() || truthy(&conv["error"]) {
@@ -217,5 +233,18 @@ mod tests {
             observed_session(&Value::Null, "agent:a", "/w", "h"),
             Value::Null
         );
+    }
+
+    #[test]
+    fn session_source_table() {
+        let row = json!({"id":"agent:a","harness":"hermes"});
+        let cases = [
+            (Some(row.clone()), SessionSource::Gateway(row)),
+            (Some(Value::Null), SessionSource::Conversation),
+            (None, SessionSource::Conversation),
+        ];
+        for (read, expected) in cases {
+            assert_eq!(session_source(read.clone()), expected, "{read:?}");
+        }
     }
 }

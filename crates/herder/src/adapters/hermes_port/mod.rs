@@ -190,23 +190,26 @@ impl Gateway {
             json!([session(data, "", host)?])
         })
     }
-    /// TS `sendActiveMessage`: the exact live turn is checked on the row, then one `steer` post.
-    /// The input is claimed first, so an uncertain outcome is only ever answered by receipt.
+    /// TS `sendActiveMessage`: a previously claimed input is receipt-only; otherwise the exact live
+    /// turn is checked on the row, then one `steer` post. The input is claimed before the post.
     async fn steer(&self, id: &str, o: &Value, host: &str, store: &Store) -> Reply {
         let (input, message, expected) = steer::options(o).ok_or(ERR)?;
+        let claimed = store.is_claimed(input)?;
         let row = self
             .post(json!({"op":"session","session_key":id}))
             .await
             .and_then(|d| session(d, id, host))
             .unwrap_or(Value::Null);
-        let body = match steer::plan(id, &row, expected, input, message) {
-            Ok(body) => body,
-            Err(refusal) => return Ok(refusal),
-        };
-        if !store.claim(input)? {
-            return Ok(unknown(input));
+        match steer::step(id, claimed, &row, expected, input, message) {
+            steer::Step::Receipt => Ok(unknown(input)),
+            steer::Step::Refuse(refusal) => Ok(refusal),
+            steer::Step::Submit(body) => {
+                if !store.claim(input)? {
+                    return Ok(unknown(input));
+                }
+                Ok(self.post(body).await.unwrap_or_else(|_| unknown(input)))
+            }
         }
-        Ok(self.post(body).await.unwrap_or_else(|_| unknown(input)))
     }
     async fn call(&self, m: &str, p: &Params, host: &str, store: &Store) -> Reply {
         let id = p.id.as_deref().unwrap_or_default();
@@ -214,18 +217,17 @@ impl Gateway {
         let read = || self.post(json!({"op":"session","session_key":id}));
         match m {
             "getSession" => {
-                let row = read()
-                    .await
-                    .and_then(|d| session(d, id, host))
-                    .unwrap_or(Value::Null);
-                if !row.is_null() {
-                    return Ok(row);
-                }
-                let conv = self
-                    .observed("conversation_get", json!({"session_key": id}))
-                    .await
-                    .unwrap_or(Value::Null);
-                return Ok(observe::observed_session(&conv, id, &self.cwd, host));
+                let row = read().await.and_then(|d| session(d, id, host)).ok();
+                return Ok(match observe::session_source(row) {
+                    observe::SessionSource::Gateway(row) => row,
+                    observe::SessionSource::Conversation => {
+                        let conv = self
+                            .observed("conversation_get", json!({"session_key": id}))
+                            .await
+                            .unwrap_or(Value::Null);
+                        observe::observed_session(&conv, id, &self.cwd, host)
+                    }
+                });
             }
             "sendActiveMessage" => return self.steer(id, o, host, store).await,
             "findNamedSessions" => return self.find(p, host).await,
@@ -326,9 +328,14 @@ impl Gateway {
 // One private, persistent directory per native profile. Never clear an uncertain claim on disconnect.
 struct Store(PathBuf);
 impl Store {
+    fn path(&self, input: &str) -> PathBuf {
+        self.0.join(URL_SAFE_NO_PAD.encode(Sha256::digest(input)))
+    }
+    fn is_claimed(&self, input: &str) -> Result<bool, Fault> {
+        self.path(input).try_exists().map_err(|_| ERR)
+    }
     fn claim(&self, input: &str) -> Result<bool, Fault> {
-        let path = self.0.join(URL_SAFE_NO_PAD.encode(Sha256::digest(input)));
-        match std::fs::File::create_new(path) {
+        match std::fs::File::create_new(self.path(input)) {
             Ok(_) => std::fs::File::open(&self.0)
                 .and_then(|d| d.sync_all())
                 .map(|_| true)
