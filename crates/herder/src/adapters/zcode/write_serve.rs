@@ -208,7 +208,7 @@ impl Writes {
                 &*self.hold,
                 &workspace,
                 session,
-                input,
+                command,
                 content,
             ));
             let settle = write_route::settle(&outcome);

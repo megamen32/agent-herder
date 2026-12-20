@@ -320,7 +320,8 @@ impl Writer<'_> {
         }
         let mut result = None;
         let settled = self.lease.reconcile(j, || {
-            let v = read().ok_or(io::Error::other("unproven"))?;
+            let verdict = || admission_read::events_verdict(rt, self.instance.clone(), self.cwd, sid, input);
+            let v = read().or_else(|| admission::settled_by_events(&verdict(), input)).ok_or(io::Error::other("unproven"))?;
             let receipt = v.to_string();
             result = Some(v);
             Ok(Step::Reconciled { input: k.clone(), receipt })

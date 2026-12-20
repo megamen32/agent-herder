@@ -158,6 +158,14 @@ pub fn verdict(session: &str, input: &str, read: Result<Value, String>) -> Verdi
     }
 }
 
+/// Settles a pending journal entry from the native events alone. Only a proven
+/// admission clears it; absence stays unknown, so the caller never repeats the send.
+pub fn settled_by_events(verdict: &Verdict, input: &str) -> Option<Value> {
+    matches!(verdict, Verdict::Admitted).then(|| {
+        json!({"state": "admitted", "pending": false, "receipt": {"ok": true, "inputId": input}})
+    })
+}
+
 /// Final reply. A proven native receipt from the local DB (`db`) is kept as is,
 /// because only it carries `receipt`. A DB `failed` never downgrades an events `admitted`.
 pub fn settle(verdict: Verdict, db: Option<Value>) -> Value {
@@ -177,6 +185,19 @@ mod tests {
 
     fn ev(kind: &str, payload: Value) -> Value {
         json!({"type": kind, "payload": payload})
+    }
+
+    #[test]
+    fn only_a_proven_admission_settles_a_pending_entry() {
+        let cases = [
+            (Verdict::Admitted, Some(json!({"state": "admitted", "pending": false,
+                "receipt": {"ok": true, "inputId": "i1"}}))),
+            (Verdict::Failed("boom".into()), None),
+            (Verdict::Unknown("no evidence".into()), None),
+        ];
+        for (verdict, expected) in cases {
+            assert_eq!(settled_by_events(&verdict, "i1"), expected, "{verdict:?}");
+        }
     }
 
     #[test]
