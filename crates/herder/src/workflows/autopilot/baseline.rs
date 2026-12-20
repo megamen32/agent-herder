@@ -44,27 +44,34 @@ pub fn boundary_before(messages: &[NormalizedMessage], at_ms: u64) -> String {
     first_new.checked_sub(1).map(|index| messages[index].id.clone()).unwrap_or_default()
 }
 
-/// Pure: the entry cursor of a chat. None for a chat in the baseline that already has a cursor (its
-/// history stays exempt) and for a reading without messages. Otherwise the boundary of its history
-/// that predates the baseline: a baseline chat with no cursor yet is still waiting for its first
-/// read, so its messages after the baseline are new.
+/// Pure: whether a stored cursor is an established boundary. The empty cursor is the saved entry of a
+/// chat still waiting for its first complete read, so it is not established.
+fn established(cursor: Option<&str>) -> bool {
+    cursor.is_some_and(|cursor| !cursor.is_empty())
+}
+
+/// Pure: the entry cursor of a chat. None for a chat in the baseline that already has an established
+/// cursor (its history stays exempt) and for a reading without messages. Otherwise the boundary of its
+/// history that predates the baseline: a baseline chat with no established cursor yet (none, or the
+/// empty one of a truncated first read) is still waiting for its first read, so its messages after
+/// the baseline are new.
 pub fn entry_for(
     baseline: Option<&Baseline>,
     chat: &str,
-    cursored: bool,
+    cursor: Option<&str>,
     reading: &Result<Option<ConversationSnapshot>, PassiveError>,
 ) -> Option<String> {
     let (baseline, Ok(Some(snapshot))) = (baseline?, reading) else { return None };
-    if cursored && baseline.chats.iter().any(|known| known == chat) {
+    if established(cursor) && baseline.chats.iter().any(|known| known == chat) {
         return None;
     }
     Some(boundary_before(&snapshot.messages, baseline.at_ms))
 }
 
 /// Pure: whether a reading holds every message the boundary needs. `fresh` marks a chat first seen
-/// after the baseline (its entry cursor is ""): it fails open, so a reading without `omitted` is
-/// complete, and a reading that omits history is complete when an `/autopilot` command is in its
-/// window. Other chats keep the strict rule of `snapshot_complete`.
+/// after the baseline (its entry cursor is ""), and so does a stored empty cursor: both fail open, so
+/// a reading without `omitted` is complete, and a reading that omits history is complete when an
+/// `/autopilot` command is in its window. Other chats keep the strict rule of `snapshot_complete`.
 pub fn complete_read(
     snapshot: &ConversationSnapshot,
     cursor: Option<&str>,
@@ -73,7 +80,7 @@ pub fn complete_read(
 ) -> bool {
     match cursor {
         None => false,
-        Some(_) if fresh => snapshot.omitted != Some(true) || command_visible(&snapshot.messages, own_ids),
+        Some(_) if fresh || cursor == Some("") => snapshot.omitted != Some(true) || command_visible(&snapshot.messages, own_ids),
         Some(_) => crate::adapters::chatgpt::passive::snapshot_complete(
             snapshot.omitted,
             snapshot.contiguous_tail_start.as_deref(),
@@ -88,9 +95,11 @@ fn command_visible(messages: &[NormalizedMessage], own_ids: &HashSet<String>) ->
     detect_commands(messages, Some(""), own_ids, None).is_ok_and(|(_, commands, _)| !commands.is_empty())
 }
 
-/// Pure: the chat record with the entry cursor applied, only when the record has no cursor yet.
+/// Pure: the chat record with the entry cursor applied, when the record has no established cursor.
+/// An empty stored cursor gives way to the entry; without an entry it is kept.
 pub fn with_entry(chat: &ChatRecord, entry: Option<String>) -> ChatRecord {
-    ChatRecord { cursor: chat.cursor.clone().or(entry), ..chat.clone() }
+    let cursor = if established(chat.cursor.as_deref()) { chat.cursor.clone() } else { entry.or(chat.cursor.clone()) };
+    ChatRecord { cursor, ..chat.clone() }
 }
 
 /// Pure: a missing entry means no baseline yet; a stored value must decode exactly.
@@ -231,20 +240,22 @@ mod tests {
         let known = baseline(300_000, &["old-chat"]);
         let read = |messages: Vec<NormalizedMessage>| Ok(Some(ConversationSnapshot { messages, omitted: Some(false), contiguous_tail_start: None }));
         let history = vec![msg("old", Some(100.0)), msg("cmd", Some(400.0))];
-        // (chat, has a cursor, reading, expected entry)
-        let cases: Vec<(&str, bool, Result<Option<ConversationSnapshot>, PassiveError>, Option<&str>)> = vec![
-            ("old-chat", true, read(history.clone()), None),
-            ("old-chat", false, read(history.clone()), Some("old")),
-            ("new-chat", false, read(history.clone()), Some("old")),
-            ("new-chat", true, read(history.clone()), Some("old")),
-            ("new-chat", false, read(vec![msg("cmd", Some(400.0))]), Some("")),
-            ("new-chat", false, Ok(None), None),
-            ("new-chat", false, Err(PassiveError::Transport), None),
+        // (chat, stored cursor, reading, expected entry)
+        let cases: Vec<(&str, Option<&str>, Result<Option<ConversationSnapshot>, PassiveError>, Option<&str>)> = vec![
+            ("old-chat", Some("kept"), read(history.clone()), None),
+            ("old-chat", None, read(history.clone()), Some("old")),
+            // The empty cursor of a truncated first read is not established: the entry is computed again.
+            ("old-chat", Some(""), read(history.clone()), Some("old")),
+            ("new-chat", None, read(history.clone()), Some("old")),
+            ("new-chat", Some("kept"), read(history.clone()), Some("old")),
+            ("new-chat", None, read(vec![msg("cmd", Some(400.0))]), Some("")),
+            ("new-chat", None, Ok(None), None),
+            ("new-chat", None, Err(PassiveError::Transport), None),
         ];
-        for (chat, cursored, reading, expected) in cases {
-            assert_eq!(entry_for(Some(&known), chat, cursored, &reading).as_deref(), expected, "chat={chat} cursored={cursored} reading={reading:?}");
+        for (chat, cursor, reading, expected) in cases {
+            assert_eq!(entry_for(Some(&known), chat, cursor, &reading).as_deref(), expected, "chat={chat} cursor={cursor:?} reading={reading:?}");
         }
-        assert_eq!(entry_for(None, "new-chat", false, &read(history.clone())), None, "no baseline, no classification");
+        assert_eq!(entry_for(None, "new-chat", None, &read(history.clone())), None, "no baseline, no classification");
     }
 
     fn dated(id: &str, text: &str, create_time: f64) -> NormalizedMessage {
@@ -282,7 +293,7 @@ mod tests {
         let known = baseline(300_000, &["waiting"]);
         let messages = vec![dated("old", "plain history", 100.0), dated("cmd", "/autopilot task", 400.0)];
         let reading = reading_of(messages.clone());
-        let entry = entry_for(Some(&known), "waiting", false, &reading);
+        let entry = entry_for(Some(&known), "waiting", None, &reading);
         assert_eq!(entry.as_deref(), Some("old"), "the boundary is the last message that predates the baseline");
         assert!(first_read_queues(messages, entry), "the first read of the unread chat must start the run");
     }
@@ -292,8 +303,44 @@ mod tests {
         let known = baseline(300_000, &["waiting"]);
         let messages = vec![dated("cmd", "/autopilot task", 100.0)];
         let reading = reading_of(messages.clone());
-        let entry = entry_for(Some(&known), "waiting", false, &reading);
+        let entry = entry_for(Some(&known), "waiting", None, &reading);
         assert!(!first_read_queues(messages, entry), "a command that predates the baseline is history");
+    }
+
+    /// One sweep of a baseline chat through the tick: the entry comes from the record's own cursor.
+    fn tick_sweep(known: &Baseline, record: ChatRecord, snapshot: &ConversationSnapshot) -> ChatRecord {
+        use crate::adapters::chatgpt::autopilot_turn::Status;
+        use crate::workflows::autopilot::{roles::Reservation, tick::{self, Observation}};
+        let reservation = Reservation { worker: "p/c".into(), summarizer: "s".into(), leader: "l".into() };
+        let reading = Ok(Some(snapshot.clone()));
+        let entry_cursor = entry_for(Some(known), &record.chat, record.cursor.as_deref(), &reading);
+        let view = Observation::View {
+            snapshot,
+            status: Status::Ended,
+            roles: &reservation,
+            others: &[],
+            callback: None,
+            receipt: None,
+            entry_cursor,
+        };
+        tick::tick(record, view, 0).0
+    }
+
+    #[test]
+    fn autopilot_baseline_truncated_first_read_keeps_the_fresh_entry_until_a_command_is_visible() {
+        // The baseline chat's first read is truncated and holds no command: its entry "" stays saved.
+        let known = baseline(300_000, &["waiting"]);
+        let truncated = |messages| ConversationSnapshot { messages, omitted: Some(true), contiguous_tail_start: None };
+        let first = tick_sweep(&known, ChatRecord::new("p", "waiting"), &truncated(vec![dated("plain", "plain", 400.0)]));
+        assert_eq!(first.cursor.as_deref(), Some(""), "the failed validation keeps the empty entry");
+        // A later sweep sees a /autopilot while history stays truncated: the run must start.
+        let later = vec![dated("plain", "plain", 400.0), dated("cmd", "/autopilot task", 500.0)];
+        let second = tick_sweep(&known, first, &truncated(later));
+        assert!(
+            second.queue.iter().any(|start| start.command_id == "cmd")
+                || second.active.as_ref().is_some_and(|active| active.start.command_id == "cmd"),
+            "the /autopilot of a truncated unread chat must start the run: {second:?}"
+        );
     }
 
     #[test]
@@ -304,6 +351,11 @@ mod tests {
         assert_eq!(with_entry(&fresh, Some(String::new())).cursor.as_deref(), Some(""));
         assert_eq!(with_entry(&fresh, None).cursor, None);
         assert_eq!(with_entry(&read, Some("other".into())).cursor.as_deref(), Some("kept"));
+        // The empty cursor of a truncated first read gives way to the boundary computed now.
+        let mut empty = ChatRecord::new("p", "c");
+        empty.cursor = Some(String::new());
+        assert_eq!(with_entry(&empty, Some("old".into())).cursor.as_deref(), Some("old"));
+        assert_eq!(with_entry(&empty, None).cursor.as_deref(), Some(""));
     }
 
     fn user_text(id: &str, text: &str) -> NormalizedMessage {
@@ -330,8 +382,9 @@ mod tests {
             (snap(None, command()), Some("cmd"), true, true),
             (snap(Some(true), command()), Some("cmd"), true, true),
             (snap(None, plain()), None, true, false),
-            (snap(None, plain()), Some(""), false, false),
-            (snap(Some(true), command()), Some(""), false, false),
+            (snap(None, plain()), Some(""), false, true),
+            (snap(Some(true), command()), Some(""), false, true),
+            (snap(Some(true), plain()), Some(""), false, false),
             (snap(Some(false), plain()), Some(""), false, true),
             (snap(None, plain()), Some("old"), false, false),
             (snap(Some(false), plain()), Some("old"), false, true),

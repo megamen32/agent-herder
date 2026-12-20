@@ -319,7 +319,7 @@ async fn settle(
     let (record, _): (ChatRecord, _) = edge
         .load(&account.profile, chat)
         .map_err(|error| error.to_string())?;
-    let entry = baseline::entry_for(known, chat, record.cursor.is_some(), reading);
+    let entry = baseline::entry_for(known, chat, record.cursor.as_deref(), reading);
     let effective = baseline::with_entry(&record, entry.clone());
     let mut warnings: Vec<String> = match reading {
         Ok(Some(snapshot)) => {
