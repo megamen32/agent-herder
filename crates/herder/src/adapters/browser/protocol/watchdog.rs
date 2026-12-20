@@ -5,6 +5,26 @@ fn watchdog_id(id: &str) -> Option<&str> {
     (!id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')).then_some(id)
 }
 
+/// One diag line for a status read that ends `Unavailable`: where it ended and the cause's name (never page text).
+fn unavailable_line(site: &str, cause: &dyn std::fmt::Debug) -> String {
+    let cause: String = format!("{cause:?}").chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(80).collect();
+    format!("chatgpt watchdog unavailable site={site} cause={cause}")
+}
+
+fn why<E: std::fmt::Debug>(site: &'static str) -> impl FnOnce(E) -> RpcError {
+    move |cause| {
+        crate::adapters::chatgpt::diag_emit(&unavailable_line(site, &cause));
+        RpcError::Unavailable
+    }
+}
+
+#[test]
+fn the_unavailable_line_names_site_and_cause_without_control_text() {
+    assert_eq!(unavailable_line("preview", &"Transport"), "chatgpt watchdog unavailable site=preview cause=\"Transport\"");
+    assert!(!unavailable_line("x", &"a\nb\u{7}c").contains('\n'));
+    assert!(unavailable_line("x", &"y".repeat(500)).len() < 140);
+}
+
 /// The watchdog's observation. While the profile is in its 429 cooldown the answer carries
 /// `retry_after_ms` (in the body of a miss, in `error.data` of a refusal), so the caller backs off
 /// instead of asking again every tick.
@@ -72,7 +92,7 @@ async fn observe_inner(
     // A finished conversation is sampled through a short lease, never through the cached writer.
     if let Some(sessions) = sessions {
         sessions.release_finished_writer(config).await;
-        if display && let Some(reader) = sessions.watchdog_reader(config, id)? {
+        if display && let Some(reader) = sessions.watchdog_reader(config, id).map_err(why("watchdog_reader"))? {
             // The status answer reads a mounted tab elsewhere; the turn still comes from our own stream.
             turn = reader.page_signals(id).await.and_then(|s| s.turn.label());
         }
@@ -98,7 +118,7 @@ async fn observe_inner(
         Err(_) if !display => {
             return Ok(json!({"id":session,"status":"unknown","cacheMiss":"read_failed"}));
         }
-        Err(_) => return Err(RpcError::Unavailable),
+        Err(error) => return Err(why("observe_cached")(error)),
     };
     let Some(mut reader) = reader else {
         return Ok(json!({"id":session,"status":"unknown","cacheMiss":"no_mounted_tab"}));
@@ -114,13 +134,13 @@ async fn observe_inner(
     let snapshot = reader.cached_preview().await;
     let after = reader.read_cached_activity().await;
     reader.close().await;
-    let assistant = snapshot.map_err(|_| RpcError::Unavailable)?;
+    let assistant = snapshot.map_err(why("preview"))?;
     let activity = match (before, after) {
         (Ok(before), Ok(after)) if before == after => Ok(before),
         (Err(error), _) | (_, Err(error)) => Err(error),
         _ => Ok(crate::adapters::browser::BrowserActivity::Unknown),
     };
-    let status = match activity.map_err(|_| RpcError::Unavailable)? {
+    let status = match activity.map_err(why("activity"))? {
         crate::adapters::browser::BrowserActivity::Busy => "running",
         crate::adapters::browser::BrowserActivity::Idle => "idle",
         crate::adapters::browser::BrowserActivity::Unknown => "unknown",
