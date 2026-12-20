@@ -205,7 +205,7 @@ mod wire_protocol_tests;
 mod wire_tests;
 
 tokio::task_local! {
-    pub(crate) static QUEUED_CREATE: CreateAdmission;
+    pub(crate) static QUEUED_CREATE: (CreateAdmission, Option<tokio::time::Instant>);
     static ACTIVE_REQUEST: Arc<ActiveRequest>;
     static HOLD_ONLY_STOP: ();
 }

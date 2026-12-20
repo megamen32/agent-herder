@@ -134,22 +134,13 @@ impl NativeServer {
                 method: method.unwrap_or("internal").to_owned(),
             },
         };
-        let queue_create = self.create_queue_app.is_some()
-            && matches!(
-                &request.request,
-                catalog::Request::Create(catalog::Create::Create { .. })
-            );
-        // A retry must attach to its accepted ticket even if a slot has since opened.
-        let slots = if queue_create
-            && !isolation
-                .queued_creates
-                .try_lock()
-                .is_ok_and(|queued| queued.is_empty())
-        {
-            Err("owner_queued")
-        } else {
-            admission.try_acquire()
-        };
+        let fresh_create = matches!(
+            &request.request,
+            catalog::Request::Create(catalog::Create::Create { .. })
+        );
+        let queue_create = self.create_queue_app.is_some() && fresh_create;
+        // Both admission paths now attach retries to the same reserved ticket.
+        let slots = admission.try_acquire();
         let (permit, node_permit) = match slots {
             Ok(permits) => permits,
             Err(_) if queue_create => {
@@ -165,7 +156,7 @@ impl NativeServer {
                     let _preflight = preflight;
                     runtime.block_on(
                         QUEUED_CREATE
-                            .scope(admission, application.call(&identity, request.request)),
+                            .scope((admission, None), application.call(&identity, request.request)),
                     )
                 })
                 .await
@@ -238,7 +229,7 @@ impl NativeServer {
         let runtime = tokio::runtime::Handle::current();
         let mut active = ActiveRequest::new(
             (permit, node_permit),
-            admission.label,
+            admission.label.clone(),
             isolation.clone(),
         );
         active.list_permit = list_permit;
@@ -246,9 +237,14 @@ impl NativeServer {
         let mut task = tokio::task::spawn_blocking(move || {
             // Keep admission until the actual work ends, even if its caller
             // times out: an adapter may be joining its own blocking worker.
-            let result = runtime.block_on(
-                ACTIVE_REQUEST.scope(active.clone(), application.call(&identity, request.request)),
-            );
+            let call =
+                ACTIVE_REQUEST.scope(active.clone(), application.call(&identity, request.request));
+            let result = if fresh_create {
+                let deadline = started + Duration::from_secs(35);
+                runtime.block_on(QUEUED_CREATE.scope((admission, Some(deadline)), call))
+            } else {
+                runtime.block_on(call)
+            };
             active.set_reason(match &result {
                 Some(reply) if reply.is_error != Some(true) => "completed",
                 Some(_) => "error",

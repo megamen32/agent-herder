@@ -2,6 +2,22 @@ use super::*;
 
 #[tokio::test]
 async fn scoped_create_application_wire_preserves_session_and_deduplicates_prompt() {
+    create_wire(&[
+        "no_grant",
+        "unknown_create",
+        "unknown_delivery",
+        "not_sent",
+        "confirmed",
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn scoped_create_application_wire_returns_before_slow_receipt() {
+    create_wire(&["slow"]).await;
+}
+
+async fn create_wire(scenarios: &[&'static str]) {
     use herder::{
         application::scoped_stop::{
             create_prompt::FreshSessionGrantPolicy,
@@ -68,6 +84,13 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
             assert_eq!(m, "prompt");
             self.calls.fetch_add(1, Ordering::SeqCst);
             match self.outcome {
+                "slow" => {
+                    std::thread::sleep(std::time::Duration::from_secs(90));
+                    Ok(Admission::from(NativeReceipt {
+                        target: p.target,
+                        native_id: "turn".into(),
+                    }))
+                }
                 "unknown" => Err(SubmitError::OutcomeUnknown {
                     receipt: None,
                     reason: "lost".into(),
@@ -175,13 +198,10 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
         serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap()
     }
     for version in [3, 4] {
-        for scenario in [
-            "no_grant",
-            "unknown_create",
-            "unknown_delivery",
-            "not_sent",
-            "confirmed",
-        ] {
+        for &scenario in scenarios {
+            if scenario == "slow" && version == 3 {
+                continue;
+            }
             let f = Fixture::new();
             if version == 4 {
                 f.migrate_v4();
@@ -241,7 +261,8 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                     reconcile_reader,
                 ),
             );
-            let server = ScopedTaskServer::new(identity(), base.clone(), authority, app)
+            let server = ScopedTaskServer::new(identity(), base.clone(), authority, app.clone())
+                .with_create_queue(app)
                 .with_create_policy(policy.clone())
                 .with_reconciler(reconciler);
             let (client, io) = tokio::io::duplex(65536);
@@ -254,6 +275,52 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
             let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"alice"});
             let args = json!({"instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","request_key":"key"});
             let create = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":args}});
+            if scenario == "slow" {
+                let first = tokio::time::timeout(
+                    std::time::Duration::from_secs(45),
+                    request(&mut w, &mut lines, create(1)),
+                )
+                .await
+                .expect("session_create must return before the client deadline");
+                let task = first["result"]["taskId"].as_str().expect("working handle");
+                let again = request(&mut w, &mut lines, create(2)).await;
+                assert_eq!(again["result"]["taskId"], task, "{again}");
+                let mut ordinary = create(4);
+                ordinary["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
+                    json!({});
+                let pending = request(&mut w, &mut lines, ordinary.clone()).await;
+                let body = &pending["result"]["structuredContent"];
+                assert_eq!(body["task_ref"], task, "{pending}");
+                assert_eq!(body["create"]["effect"], "pending", "{pending}");
+                assert_eq!(body["create"]["session_ref"], "issued", "{pending}");
+                let poll = || json!({"jsonrpc":"2.0","id":3,"method":"tasks/get","params":{"_meta":meta,"taskId":task}});
+                let result = tokio::time::timeout(std::time::Duration::from_secs(100), async {
+                    loop {
+                        let reply = request(&mut w, &mut lines, poll()).await;
+                        if reply["result"]["status"] == "completed" {
+                            break reply;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    result["result"]["result"]["structuredContent"]["create"]["session_ref"],
+                    "issued",
+                    "{result}"
+                );
+                let done = request(&mut w, &mut lines, ordinary).await;
+                assert_eq!(
+                    done["result"]["structuredContent"]["create"]["session_ref"], "issued",
+                    "{done}"
+                );
+                assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
+                assert_eq!(sender.calls.load(Ordering::SeqCst), 1);
+                drop(w);
+                job.abort();
+                continue;
+            }
             let no_tasks_meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"unsupported","version":"1"}});
             // Task support changes the reply envelope, not admission or the request key.
             let no_tasks=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"session_create","arguments":args}})).await;

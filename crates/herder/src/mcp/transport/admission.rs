@@ -20,6 +20,7 @@ impl CreateAdmission {
         &self,
         intent: String,
         payload: String,
+        waiting: bool,
         record: impl FnOnce() -> Result<String, crate::application::scoped_stop::GateError>,
     ) -> Result<(String, Option<CreateReservation>), &'static str> {
         let mut queued = self.isolation.queued_creates.lock().unwrap();
@@ -30,11 +31,9 @@ impl CreateAdmission {
                 Err("idempotency_conflict")
             };
         }
-        let pending = self
-            .isolation
-            .waiters
-            .clone()
-            .try_acquire_owned()
+        let pending = waiting
+            .then(|| self.isolation.waiters.clone().try_acquire_owned())
+            .transpose()
             .map_err(|_| "owner_queue_full")?;
         let task = record().map_err(|error| match error {
             crate::application::scoped_stop::GateError::IdempotencyConflict => {
@@ -93,7 +92,7 @@ impl CreateAdmission {
 pub(crate) struct CreateReservation {
     isolation: Arc<OwnerIsolation>,
     intent: String,
-    _pending: OwnedSemaphorePermit,
+    _pending: Option<OwnedSemaphorePermit>,
 }
 
 impl Drop for CreateReservation {
