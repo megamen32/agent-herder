@@ -25,7 +25,15 @@ impl Wire {
     }
 
     pub(super) fn open_many(profiles: &[&Path]) -> Self {
-        let stderr = profiles[0].with_extension(format!(
+        let mut command = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"));
+        for profile in profiles {
+            command.arg("--trusted-owner-profile").arg(profile);
+        }
+        Self::spawn(&mut command, profiles[0])
+    }
+
+    pub(super) fn spawn(command: &mut Command, path: &Path) -> Self {
+        let stderr = path.with_extension(format!(
             "{}.stderr",
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -38,10 +46,6 @@ impl Wire {
             .mode(0o600)
             .open(&stderr)
             .unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"));
-        for profile in profiles {
-            command.arg("--trusted-owner-profile").arg(profile);
-        }
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

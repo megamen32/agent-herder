@@ -18,6 +18,7 @@ mod attachments;
 mod envelopes;
 mod fixture;
 mod registration;
+mod repeat;
 mod scripts;
 mod wire;
 

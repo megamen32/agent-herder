@@ -212,16 +212,13 @@ pub(super) fn reconcile(
     }
     if outcome == Unproven {
         warn("continuation_unproven; going on");
-        // The page may still show the previous turn, not a repeated reply.
-        s.auto.answer = None;
     }
     match outcome {
         // The continuation is the latest input now; its history carries over.
         Delivered | Unproven => {
             s.pending = None;
             s.input = input.0.clone();
-            s.auto.attempts = 0;
-            s.auto.waits = 0;
+            s.auto = policy::after_delivery(&s.auto, outcome);
             return Ok(Proceed);
         }
         Displaced => {
