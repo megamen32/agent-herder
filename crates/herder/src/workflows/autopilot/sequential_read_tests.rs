@@ -1,6 +1,7 @@
 //! Boundary tests of the sweep read pacing: one chat per tick, stalest first, no overlapping reads,
 //! at most one read per `READ_GAP_MS`, and a rate limit ends the sweep. The fake bezbrowser counts
-//! every read step and detects overlap; the clock is the `now_ms` each tick is given.
+//! every read step and records the clock at each claim. A read can be held open until the test
+//! releases it, so overlap and waiting are ordered by events, never by wall-clock time.
 use super::{
     backoff::Backoff,
     cron::{self, Outcome},
@@ -15,9 +16,10 @@ use std::{
     collections::BTreeMap,
     io,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, mpsc,
         atomic::{AtomicU64, Ordering},
     },
+    thread,
 };
 
 const CHATS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
@@ -31,27 +33,57 @@ enum Reply {
     RateLimited { retry_after_ms: u64 },
 }
 
+/// The fake's next chat step: it reports that it entered, then waits until the test releases it.
+struct Hold {
+    entered: mpsc::Sender<()>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
 /// Fake bezbrowser with the six chats open. Tab `n` holds `CHATS[n - 1]`. A read starts with its
-/// claim step, which is recorded with the sweep time; every read step is counted and checked for overlap.
+/// claim step, which is recorded with the clock at that moment; every chat step is counted and
+/// checked for overlap.
 struct Turns {
     reply: Reply,
-    clock: AtomicU64,
+    clock: Arc<AtomicU64>,
     in_flight: AtomicU64,
     overlaps: AtomicU64,
+    steps: AtomicU64,
+    hold: Mutex<Option<Hold>>,
     reads: Mutex<Vec<(u64, String)>>,
 }
 
 impl Turns {
     fn new(reply: Reply) -> Arc<Self> {
-        Arc::new(Self { reply, clock: AtomicU64::new(0), in_flight: AtomicU64::new(0), overlaps: AtomicU64::new(0), reads: Mutex::new(Vec::new()) })
+        Arc::new(Self {
+            reply,
+            clock: Arc::new(AtomicU64::new(0)),
+            in_flight: AtomicU64::new(0),
+            overlaps: AtomicU64::new(0),
+            steps: AtomicU64::new(0),
+            hold: Mutex::new(None),
+            reads: Mutex::new(Vec::new()),
+        })
     }
 
-    fn at(&self, now_ms: u64) {
+    fn set(&self, now_ms: u64) {
         self.clock.store(now_ms, Ordering::SeqCst);
+    }
+
+    /// Holds the next chat step open. Returns the receiver that reports the step entered, and the
+    /// sender that releases it.
+    fn hold_next_step(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *self.hold.lock().unwrap() = Some(Hold { entered: entered_tx, release: Mutex::new(release_rx) });
+        (entered_rx, release_tx)
     }
 
     fn reads(&self) -> Vec<(u64, String)> {
         self.reads.lock().unwrap().clone()
+    }
+
+    fn steps(&self) -> u64 {
+        self.steps.load(Ordering::SeqCst)
     }
 
     fn overlaps(&self) -> u64 {
@@ -73,15 +105,19 @@ impl BrowserMcp for Turns {
         if tool == "browser_tabs" {
             return Ok(Self::listing());
         }
+        self.steps.fetch_add(1, Ordering::SeqCst);
         if self.in_flight.fetch_add(1, Ordering::SeqCst) != 0 {
             self.overlaps.fetch_add(1, Ordering::SeqCst);
         }
-        // Holds the step open long enough for a second read to show up as an overlap.
-        std::thread::sleep(std::time::Duration::from_millis(2));
         if tool == "browser_tab_claim" {
             let tab = usize::try_from(args["tabId"].as_u64().unwrap_or(0)).unwrap();
             let chat = CHATS[tab - 1].to_owned();
             self.reads.lock().unwrap().push((self.clock.load(Ordering::SeqCst), chat));
+        }
+        let held = self.hold.lock().unwrap().take();
+        if let Some(hold) = held {
+            hold.entered.send(()).unwrap();
+            let _ = hold.release.lock().unwrap().recv();
         }
         let answer = match (self.reply, tool) {
             (Reply::RateLimited { retry_after_ms }, "browser_tab_claim") => Err(ParentSinkError {
@@ -100,18 +136,18 @@ impl BrowserMcp for Turns {
     }
 }
 
-/// Fake per-account store.
+/// Fake per-account store, shareable between threads.
 #[derive(Default)]
 struct Store {
-    paces: std::cell::RefCell<BTreeMap<String, Pace>>,
+    paces: Mutex<BTreeMap<String, Pace>>,
 }
 
 impl PaceStore for Store {
     fn load(&self, profile: &str) -> io::Result<Pace> {
-        Ok(self.paces.borrow().get(profile).cloned().unwrap_or_default())
+        Ok(self.paces.lock().unwrap().get(profile).cloned().unwrap_or_default())
     }
     fn save(&self, profile: &str, pace: &Pace) -> io::Result<()> {
-        self.paces.borrow_mut().insert(profile.to_owned(), pace.clone());
+        self.paces.lock().unwrap().insert(profile.to_owned(), pace.clone());
         Ok(())
     }
 }
@@ -124,9 +160,36 @@ fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
 }
 
+/// The clock the fake holds: each tick reads it when it needs the time.
+fn clock_of(bridge: &Arc<Turns>) -> impl Fn() -> u64 + Sync + Send + 'static {
+    let clock = bridge.clock.clone();
+    move || clock.load(Ordering::SeqCst)
+}
+
+/// One sweep at `now_ms`, on a turn of its own.
 fn tick_at(store: &Store, bridge: &Arc<Turns>, now_ms: u64) -> Outcome {
-    bridge.at(now_ms);
-    runtime().block_on(cron::tick(true, store, now_ms, bridge.clone(), identity(), "maha", "acct")).unwrap()
+    bridge.set(now_ms);
+    runtime()
+        .block_on(cron::tick(true, store, clock_of(bridge), &tokio::sync::Mutex::new(()), bridge.clone(), identity(), "maha", "acct", &[]))
+        .unwrap()
+}
+
+/// Starts a sweep on its own thread, on the turn `turn`, with its first chat step held. Returns
+/// once that step has entered, so the sweep holds the turn; the sender releases the held step.
+fn held_sweep(
+    store: &Arc<Store>,
+    turn: &Arc<tokio::sync::Mutex<()>>,
+    bridge: &Arc<Turns>,
+) -> (thread::JoinHandle<Outcome>, mpsc::Sender<()>) {
+    let (entered, release) = bridge.hold_next_step();
+    let (store, turn, bridge) = (store.clone(), turn.clone(), bridge.clone());
+    let sweep = thread::spawn(move || {
+        runtime()
+            .block_on(cron::tick(true, &*store, clock_of(&bridge), &*turn, bridge.clone(), identity(), "maha", "acct", &[]))
+            .unwrap()
+    });
+    entered.recv().unwrap();
+    (sweep, release)
 }
 
 fn chats(names: &[&str]) -> Vec<String> {
@@ -140,7 +203,7 @@ fn autopilot_sequential_one_read_per_tick_visits_every_chat_stalest_first() {
     let mut per_tick = Vec::new();
     for tick in 0..7u64 {
         let before = bridge.reads().len();
-        tick_at(&store, &bridge, tick * 60_000);
+        tick_at(&store, &bridge, tick * READ_GAP_MS);
         per_tick.push(bridge.reads()[before..].iter().map(|(_, chat)| chat.clone()).collect::<Vec<_>>());
     }
     let expected: Vec<Vec<String>> = ["a", "b", "c", "d", "e", "f", "a"].iter().map(|chat| vec![(*chat).to_owned()]).collect();
@@ -153,7 +216,7 @@ fn autopilot_sequential_reads_keep_the_account_gap_and_never_overlap() {
     let store = Store::default();
     let bridge = Turns::new(Reply::Absent);
     for tick in 0..6u64 {
-        tick_at(&store, &bridge, tick * 60_000);
+        tick_at(&store, &bridge, tick * READ_GAP_MS);
     }
     let reads = bridge.reads();
     assert_eq!(reads.len(), 6);
@@ -165,22 +228,56 @@ fn autopilot_sequential_reads_keep_the_account_gap_and_never_overlap() {
 
 #[test]
 fn autopilot_sequential_two_overlapping_ticks_read_once_and_never_overlap() {
-    let store = Store::default();
+    let store = Arc::new(Store::default());
+    let turn = Arc::new(tokio::sync::Mutex::new(()));
     let bridge = Turns::new(Reply::Absent);
-    bridge.at(0);
-    let first = cron::tick(true, &store, 0, bridge.clone(), identity(), "maha", "acct");
-    let second = cron::tick(true, &store, 0, bridge.clone(), identity(), "maha", "acct");
-    let (first, second) = runtime().block_on(async { tokio::join!(first, second) });
-    assert!(matches!(first.unwrap(), Outcome::Swept(_)));
+    let (first, release) = held_sweep(&store, &turn, &bridge);
+    let steps_while_held = bridge.steps();
+    let second = cron::tick(true, &*store, clock_of(&bridge), &*turn, bridge.clone(), identity(), "maha", "acct", &[]);
+    let (second, ()) = runtime().block_on(async {
+        tokio::join!(second, async {
+            // The second tick has been polled and waits for the turn: no chat step of it has run.
+            assert_eq!(bridge.steps(), steps_while_held, "the second tick must wait for the first sweep's turn");
+            release.send(()).unwrap();
+        })
+    });
+    assert!(matches!(first.join().unwrap(), Outcome::Swept(_)));
     assert!(matches!(second.unwrap(), Outcome::Swept(_)));
     assert_eq!(bridge.reads().len(), 1, "the second tick sees the first tick's stamp and does not read again");
     assert_eq!(bridge.overlaps(), 0);
 }
 
 #[test]
+fn autopilot_sequential_a_tick_that_waited_for_the_turn_stamps_its_read_at_the_clock_after_the_wait() {
+    let store = Arc::new(Store::default());
+    let turn = Arc::new(tokio::sync::Mutex::new(()));
+    let bridge = Turns::new(Reply::Absent);
+    // The first sweep reads "a" at 0 s and holds the turn inside that read.
+    bridge.set(0);
+    let (first, release) = held_sweep(&store, &turn, &bridge);
+    // The second sweep is called at 100 s and waits for the turn. The clock reaches the end of the
+    // account gap before the first read is released, so the second sweep starts its own read then,
+    // not at its call.
+    bridge.set(100_000);
+    let second = cron::tick(true, &*store, clock_of(&bridge), &*turn, bridge.clone(), identity(), "maha", "acct", &[]);
+    let (second, ()) = runtime().block_on(async {
+        tokio::join!(second, async {
+            bridge.set(READ_GAP_MS + 5_000);
+            release.send(()).unwrap();
+        })
+    });
+    assert!(matches!(first.join().unwrap(), Outcome::Swept(_)));
+    assert!(matches!(second.unwrap(), Outcome::Swept(_)));
+    assert_eq!(bridge.reads(), vec![(0, "a".to_owned()), (READ_GAP_MS + 5_000, "b".to_owned())], "the second sweep reads b when its read starts");
+    // One second short of the account gap after b's read started: no third read.
+    let Outcome::Swept(_) = tick_at(&store, &bridge, 2 * READ_GAP_MS + 4_000) else { panic!("the third sweep runs") };
+    assert_eq!(bridge.reads().len(), 2, "no read starts inside {READ_GAP_MS} ms of the previous read's start");
+}
+
+#[test]
 fn autopilot_sequential_first_tick_after_a_pause_reads_exactly_one_chat() {
     let store = Store::default();
-    store.paces.borrow_mut().insert(
+    store.paces.lock().unwrap().insert(
         "maha".into(),
         Pace { backoff: Backoff { failures: 3, until_ms: 300_000 }, ..Pace::default() },
     );
@@ -200,4 +297,3 @@ fn autopilot_sequential_a_rate_limited_read_ends_the_sweep_and_leaves_the_rest_w
     assert!(sweep.backoff.until_ms >= 240_000, "the pause follows the retry: {:?}", sweep.backoff);
     assert_eq!(bridge.overlaps(), 0);
 }
-

@@ -9,8 +9,11 @@ use std::collections::BTreeMap;
 pub const BASE_MS: u64 = 60_000;
 /// Longest pause of the exponential schedule.
 pub const CAP_MS: u64 = 1_800_000;
-/// Fewest milliseconds between two reads of the same chat.
-pub const CHAT_INTERVAL_MS: u64 = 60_000;
+/// Fewest milliseconds between two reads of the same idle chat. Interim throttle: reads hit the
+/// provider until the reader is served from the page cache.
+pub const CHAT_INTERVAL_MS: u64 = 300_000;
+/// Fewest milliseconds between two reads of a chat that has an open autopilot run.
+pub const ACTIVE_CHAT_INTERVAL_MS: u64 = 120_000;
 
 /// What one per-chat read (or the account listing) told the sweep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,14 +106,20 @@ pub fn wait_ms(state: &Pace, now_ms: u64) -> Option<u64> {
     (now_ms < state.backoff.until_ms).then(|| state.backoff.until_ms - now_ms)
 }
 
-/// Pure: whether a chat may be read now: at least `CHAT_INTERVAL_MS` after its last read.
-pub fn may_read(state: &Pace, chat: &str, now_ms: u64) -> bool {
-    state.last_read_ms.get(chat).is_none_or(|last| now_ms >= last.saturating_add(CHAT_INTERVAL_MS))
+/// Pure: the fewest milliseconds between two reads of one chat: shorter while the chat has an open
+/// autopilot run.
+pub fn chat_interval_ms(active: bool) -> u64 {
+    if active { ACTIVE_CHAT_INTERVAL_MS } else { CHAT_INTERVAL_MS }
+}
+
+/// Pure: whether a chat may be read now: at least its interval after its last read.
+pub fn may_read(state: &Pace, chat: &str, now_ms: u64, active: bool) -> bool {
+    state.last_read_ms.get(chat).is_none_or(|last| now_ms >= last.saturating_add(chat_interval_ms(active)))
 }
 
 /// Fewest milliseconds between two chat reads of one account, whichever chat is read. A chat with an
-/// open autopilot run is held to it too.
-pub const READ_GAP_MS: u64 = 20_000;
+/// open autopilot run is held to it too. Interim throttle until reads come from the page cache.
+pub const READ_GAP_MS: u64 = 120_000;
 
 /// Pure: the earliest instant the next chat read of an account may start. An account that has not
 /// read yet may start at once; otherwise the read waits `READ_GAP_MS` after the last one.
@@ -130,13 +139,16 @@ pub fn stalest_first(listed: &[String], last_read_ms: &BTreeMap<String, u64>) ->
 }
 
 /// Pure: the one chat this tick may read. None when the account gap has not passed, or when no
-/// listed chat is allowed by its own minimum interval. Otherwise the stalest allowed chat.
-pub fn pick_read(listed: &[String], state: &Pace, now_ms: u64) -> Option<String> {
+/// listed chat is allowed by its own minimum interval. Otherwise the stalest allowed chat. `active`
+/// lists the chats with an open autopilot run, which have the shorter interval.
+pub fn pick_read(listed: &[String], state: &Pace, now_ms: u64, active: &[String]) -> Option<String> {
     let last_any = state.last_read_ms.values().copied().max();
     if next_read_at(last_any, now_ms) > now_ms {
         return None;
     }
-    stalest_first(listed, &state.last_read_ms).into_iter().find(|chat| may_read(state, chat, now_ms))
+    stalest_first(listed, &state.last_read_ms)
+        .into_iter()
+        .find(|chat| may_read(state, chat, now_ms, active.contains(chat)))
 }
 
 /// Pure: the candidate chats that wait for a later tick: every candidate but the one picked.
@@ -272,15 +284,20 @@ mod tests {
 
     #[test]
     fn autopilot_pace_per_chat_minimum_interval_table() {
+        // (state, chat, now, chat has an open run, expected)
         let cases = [
-            (Pace::default(), "a", 0, true),
-            (with_reads(&[("a", 50_000)]), "a", 60_000, false),
-            (with_reads(&[("a", 50_000)]), "a", 109_999, false),
-            (with_reads(&[("a", 50_000)]), "a", 110_000, true),
-            (with_reads(&[("a", 50_000)]), "b", 60_000, true),
+            (Pace::default(), "a", 0, false, true),
+            (with_reads(&[("a", 50_000)]), "a", 60_000, false, false),
+            (with_reads(&[("a", 50_000)]), "a", 349_999, false, false),
+            (with_reads(&[("a", 50_000)]), "a", 350_000, false, true),
+            (with_reads(&[("a", 50_000)]), "b", 60_000, false, true),
+            // A chat with an open run is read again two minutes after its last read.
+            (with_reads(&[("a", 50_000)]), "a", 169_999, true, false),
+            (with_reads(&[("a", 50_000)]), "a", 170_000, true, true),
+            (with_reads(&[("a", 50_000)]), "b", 60_000, true, true),
         ];
-        for (state, chat, now, expected) in cases {
-            assert_eq!(may_read(&state, chat, now), expected, "state={state:?} chat={chat} now={now}");
+        for (state, chat, now, active, expected) in cases {
+            assert_eq!(may_read(&state, chat, now, active), expected, "state={state:?} chat={chat} now={now}");
         }
     }
 
@@ -330,16 +347,16 @@ mod tests {
         let cases: Vec<(Option<u64>, u64, u64)> = vec![
             (None, 0, 0),
             (None, 90_000, 90_000),
-            (Some(50_000), 60_000, 70_000),
-            (Some(50_000), 69_999, 70_000),
-            (Some(50_000), 70_000, 70_000),
+            (Some(50_000), 60_000, 170_000),
+            (Some(50_000), 169_999, 170_000),
+            (Some(50_000), 170_000, 170_000),
             (Some(50_000), 200_000, 200_000),
             (Some(u64::MAX - 1), 0, u64::MAX),
         ];
         for (last, now, expected) in cases {
             assert_eq!(next_read_at(last, now), expected, "last={last:?} now={now}");
         }
-        assert_eq!(READ_GAP_MS, 20_000);
+        assert_eq!(READ_GAP_MS, 120_000);
     }
 
     #[test]
@@ -363,23 +380,51 @@ mod tests {
     fn autopilot_pace_pick_read_table() {
         let listed = ids(&["a", "b", "c"]);
         let state = |reads: &[(&str, u64)]| with_reads(reads);
+        let none: &[String] = &[];
         let cases: Vec<(Pace, u64, Option<&str>)> = vec![
             // Nothing read yet: the first chat in id order.
             (Pace::default(), 0, Some("a")),
             // Inside the account gap after any read: no chat at all, whatever their own times.
-            (state(&[("a", 0)]), 19_999, None),
+            (state(&[("a", 0)]), 119_999, None),
             // The gap passed: the stalest chat (never read beats read; then least recent).
-            (state(&[("a", 0)]), 20_000, Some("b")),
-            (state(&[("a", 100_000), ("b", 90_000)]), 120_000, Some("c")),
-            (state(&[("a", 10_000), ("b", 20_000), ("c", 30_000)]), 70_000, Some("a")),
-            // The per-chat minute of #810 still holds: every chat was read inside the last minute.
-            (state(&[("a", 30_000), ("b", 40_000), ("c", 40_000)]), 60_000, None),
-            (state(&[("a", 30_000), ("b", 40_000), ("c", 40_000)]), 90_000, Some("a")),
+            (state(&[("a", 0)]), 120_000, Some("b")),
+            (state(&[("a", 100_000), ("b", 90_000)]), 220_000, Some("c")),
+            (state(&[("a", 10_000), ("b", 20_000), ("c", 30_000)]), 310_000, Some("a")),
+            // Every chat was read recently: the gap has passed, but no chat has its interval yet.
+            (state(&[("a", 30_000), ("b", 40_000), ("c", 40_000)]), 170_000, None),
+            (state(&[("a", 30_000), ("b", 40_000), ("c", 40_000)]), 329_999, None),
+            (state(&[("a", 30_000), ("b", 40_000), ("c", 40_000)]), 330_000, Some("a")),
         ];
         for (pace, now, expected) in cases {
-            assert_eq!(pick_read(&listed, &pace, now).as_deref(), expected, "pace={pace:?} now={now}");
+            assert_eq!(pick_read(&listed, &pace, now, none).as_deref(), expected, "pace={pace:?} now={now}");
         }
-        assert_eq!(pick_read(&[], &Pace::default(), 0), None, "no listed chat, nothing to read");
+        assert_eq!(pick_read(&[], &Pace::default(), 0, none), None, "no listed chat, nothing to read");
+    }
+
+    #[test]
+    fn autopilot_pace_pick_read_gives_an_open_run_its_shorter_interval() {
+        let listed = ids(&["a", "b"]);
+        let both_read_at_zero = with_reads(&[("a", 0), ("b", 0)]);
+        let cases: Vec<(Vec<&str>, u64, Option<&str>)> = vec![
+            // Two minutes after the reads: only a chat with an open run is allowed.
+            (vec![], 120_000, None),
+            (vec!["a"], 120_000, Some("a")),
+            (vec!["b"], 120_000, Some("b")),
+            (vec!["a", "b"], 120_000, Some("a")),
+            (vec!["b"], 119_999, None),
+            // Five minutes after the reads every chat is allowed; the stalest, then the id order.
+            (vec![], 300_000, Some("a")),
+        ];
+        for (active, now, expected) in cases {
+            let active = ids(&active);
+            assert_eq!(pick_read(&listed, &both_read_at_zero, now, &active).as_deref(), expected, "active={active:?} now={now}");
+        }
+    }
+
+    #[test]
+    fn autopilot_pace_chat_interval_table() {
+        assert_eq!(chat_interval_ms(false), 300_000);
+        assert_eq!(chat_interval_ms(true), 120_000);
     }
 
     #[test]

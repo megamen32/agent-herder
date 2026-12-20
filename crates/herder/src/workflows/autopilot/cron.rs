@@ -3,6 +3,7 @@
 //! It never creates a tab, navigates, or sends its own requests. Each account has its own pace:
 //! a pause after read pressure (Transport) or a cooldown that names its retry, and the last read time of each chat.
 use super::{
+    ChatRecord,
     backoff::Backoff,
     cron_state::PaceStore,
     discovery::{self, Discovery},
@@ -17,7 +18,8 @@ use std::{io, sync::Arc};
 
 /// One sweep at a time in this process. A tick loads its pace, reads and saves the pace; a second tick
 /// that started meanwhile would load the same stale pace and read the same chats in parallel.
-static SWEEP_TURN: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+/// Production passes this turn to `tick`; tests pass their own, so they never share it.
+pub static SWEEP_TURN: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 /// Pause bounds of the chat-run rate limit (`tick_loop`); the sweep pacing uses `pace::BASE_MS`.
 pub const RATE_BASE_MS: u64 = 60_000;
@@ -111,14 +113,25 @@ pub fn failure_note(found: &[Found], now_ms: u64) -> Option<FailureNote> {
     })
 }
 
+/// Pure: the chats of one profile whose stored record holds an open autopilot run. Records that do not
+/// decode are not chats of the run and are skipped.
+pub fn active_chats(profile: &str, records: &[serde_json::Value]) -> Vec<String> {
+    records
+        .iter()
+        .filter_map(|value| serde_json::from_value::<ChatRecord>(value.clone()).ok())
+        .filter(|record| record.profile == profile && record.active.is_some())
+        .map(|record| record.chat)
+        .collect()
+}
+
 /// Pure: the pace to store after a sweep. The attempted reads are stamped so the same chat is not
-/// read again within a minute; the account pause follows the readings (see `pace::after_sweep`).
+/// read again within its chat interval; the account pause follows the readings (see `pace::after_sweep`).
 /// A sweep with pressure stores its failure; otherwise the last stored failure is kept.
 fn next_pace(
-    pace: Pace, now_ms: u64, readings: &[Reading], read: &[String], listed: &[String], failure: Option<FailureNote>,
+    pace: Pace, now_ms: u64, readings: &[Reading], read: &[String], read_started_ms: u64, listed: &[String], failure: Option<FailureNote>,
 ) -> Pace {
     let backoff = pace::after_sweep(&pace, now_ms, readings);
-    let stamped = pace::record_reads(pace, now_ms, read, listed);
+    let stamped = pace::record_reads(pace, read_started_ms, read, listed);
     Pace { backoff, last_read_ms: stamped.last_read_ms, last_failure: failure.or(stamped.last_failure) }
 }
 
@@ -135,26 +148,33 @@ pub fn paused_sweep_warnings(profile: &str, sweep: &Sweep) -> Vec<String> {
 
 /// Edge: one account's sweep. Off writes nothing; a paused account touches nothing; otherwise the
 /// account is listed, at most one chat is read (the stalest allowed one, see `pace::pick_read`), then the
-/// pace is saved when it changed. Ticks of one process run one at a time (`SWEEP_TURN`).
-pub async fn tick<B: PaceStore>(
+/// pace is saved when it changed. Ticks run one at a time on `turn` (production: `SWEEP_TURN`). The
+/// clock is read after the turn is held, and the read is stamped with the time it starts.
+#[allow(clippy::too_many_arguments)]
+pub async fn tick<B: PaceStore, C: Fn() -> u64 + Sync>(
     enabled: bool,
     store: &B,
-    now_ms: u64,
+    clock: C,
+    turn: &tokio::sync::Mutex<()>,
     mcp: Arc<dyn BrowserMcp + Send + Sync>,
     identity: CdpTargetIdentity,
     profile: &str,
     account: &str,
+    active: &[String],
 ) -> io::Result<Outcome> {
     if !enabled {
         return Ok(Outcome::Off);
     }
-    let _turn = SWEEP_TURN.lock().await;
+    let _turn = turn.lock().await;
+    // The clock is read once the turn is held: a tick that waited behind another sweep judges the pause
+    // and the read gap at the time it may read, not at the time it was called.
+    let now_ms = clock();
     let pace = store.load(profile)?;
     if let Gate::Wait { until_ms } = gate(true, &pace, now_ms) {
         return Ok(Outcome::Paused { until_ms, last_failure: pace.last_failure });
     }
-    let (found, read, named, waiting) = match discovery::discover(mcp, identity, account, &pace, now_ms).await {
-        Ok(Discovery { chats, listed, read, details, waiting }) => {
+    let (found, read, named, waiting, read_started_ms) = match discovery::discover(mcp, identity, account, &pace, &clock, active).await {
+        Ok(Discovery { chats, listed, read, details, waiting, read_started_ms }) => {
             let found: Vec<Found> = chats
                 .into_iter()
                 .map(|(chat, result)| {
@@ -162,15 +182,17 @@ pub async fn tick<B: PaceStore>(
                     Found { profile: profile.to_owned(), chat: Some(chat), result, detail }
                 })
                 .collect();
-            (found, read, listed, waiting)
+            (found, read, listed, waiting, read_started_ms)
         }
         Err(failure) => {
             let found = vec![Found { profile: profile.to_owned(), chat: None, result: Err(failure.error), detail: Some(failure.detail) }];
-            (found, Vec::new(), Vec::new(), Vec::new())
+            (found, Vec::new(), Vec::new(), Vec::new(), None)
         }
     };
+    let ended_ms = clock();
     let readings: Vec<Reading> = found.iter().map(|item| reading(&item.result)).collect();
-    let next = next_pace(pace.clone(), now_ms, &readings, &read, &named, failure_note(&found, now_ms));
+    let started_ms = read_started_ms.unwrap_or(ended_ms);
+    let next = next_pace(pace.clone(), ended_ms, &readings, &read, started_ms, &named, failure_note(&found, ended_ms));
     if next != pace {
         store.save(profile, &next)?;
     }
@@ -264,7 +286,7 @@ mod tests {
     }
 
     fn sweep_at(store: &Store, bridge: &Arc<Bridge>, now_ms: u64, profile: &str) -> Outcome {
-        block(tick(true, store, now_ms, bridge.clone(), identity(), profile, "acct")).unwrap()
+        block(tick(true, store, move || now_ms, &tokio::sync::Mutex::new(()), bridge.clone(), identity(), profile, "acct", &[])).unwrap()
     }
 
     fn paused_until(outcome: &Outcome) -> Option<u64> {
@@ -346,7 +368,7 @@ mod tests {
     fn autopilot_cron_flag_off_neither_reads_nor_writes() {
         let store = Store::holding("maha", Pace { backoff: Backoff { failures: 4, until_ms: 9 }, ..Pace::default() });
         let bridge = Bridge::with_chats(&["a"]);
-        let outcome = block(tick(false, &store, 0, bridge.clone(), identity(), "maha", "acct")).unwrap();
+        let outcome = block(tick(false, &store, || 0, &tokio::sync::Mutex::new(()), bridge.clone(), identity(), "maha", "acct", &[])).unwrap();
         assert!(matches!(outcome, Outcome::Off));
         assert_eq!(store.loads.get(), 0);
         assert!(store.saves.borrow().is_empty());
@@ -384,14 +406,15 @@ mod tests {
         let store = Store::default();
         let bridge = Bridge::with_chats(&["a"]);
         let mut until = Vec::new();
-        // Each sweep runs exactly when the previous pause ends: 1, 2, 4, 8, 16, then the 30-minute cap.
-        for now in [0, 60_000, 180_000, 420_000, 900_000, 1_860_000, 3_660_000] {
+        // Each sweep runs when the previous pause ends, or when the chat may be read again (five minutes
+        // after its last read): the pauses are 1, 2, 4, 8, 16, then the 30-minute cap.
+        for now in [0, 300_000, 600_000, 900_000, 1_380_000, 2_340_000, 4_140_000] {
             match sweep_at(&store, &bridge, now, "maha") {
                 Outcome::Swept(sweep) => until.push(sweep.backoff.until_ms),
                 other => panic!("sweep at {now} must run: {other:?}"),
             }
         }
-        assert_eq!(until, vec![60_000, 180_000, 420_000, 900_000, 1_860_000, 3_660_000, 5_460_000]);
+        assert_eq!(until, vec![60_000, 420_000, 840_000, 1_380_000, 2_340_000, 4_140_000, 5_940_000]);
     }
 
     #[test]
@@ -407,16 +430,16 @@ mod tests {
     }
 
     #[test]
-    fn autopilot_cron_per_chat_minimum_interval_skips_a_chat_read_within_sixty_seconds() {
+    fn autopilot_cron_per_chat_minimum_interval_skips_a_chat_read_within_five_minutes() {
         let recent = BTreeMap::from([("a".to_owned(), 50_000), ("b".to_owned(), 50_000)]);
         let store = Store::holding("maha", Pace { last_read_ms: recent, ..Pace::default() });
         let bridge = Bridge::with_chats(&["a", "b"]);
         let throttled = sweep_at(&store, &bridge, 60_000, "maha");
         assert!(matches!(throttled, Outcome::Swept(_)), "{throttled:?}");
         assert_eq!(bridge.calls(), vec!["browser_tabs".to_owned()], "only the listing; no chat was read");
-        let later = sweep_at(&store, &bridge, 110_000, "maha");
+        let later = sweep_at(&store, &bridge, 350_000, "maha");
         assert!(matches!(later, Outcome::Swept(_)), "{later:?}");
-        assert!(bridge.chat_reads() > 0, "after 60 s the chats are read again");
+        assert!(bridge.chat_reads() > 0, "after five minutes the chats are read again");
     }
 
     #[test]
@@ -434,6 +457,28 @@ mod tests {
         ];
         for (result, expected) in cases {
             assert_eq!(reading(&result), expected, "{result:?}");
+        }
+    }
+
+    #[test]
+    fn autopilot_cron_active_chats_table() {
+        use crate::workflows::autopilot::{Active, Start};
+        let start = Start { command_id: "cmd".into(), manual_key: "key".into(), hint: None, preceding: Vec::new(), previous_answer: None, blocked_reason: None };
+        let idle = |profile: &str, chat: &str| serde_json::to_value(ChatRecord::new(profile, chat)).unwrap();
+        let running = |profile: &str, chat: &str| {
+            let mut record = ChatRecord::new(profile, chat);
+            record.active = Some(Active { start: start.clone(), off_requested: false, run_id: None });
+            serde_json::to_value(record).unwrap()
+        };
+        let cases: Vec<(&str, Vec<Value>, Vec<&str>)> = vec![
+            ("maha", vec![], vec![]),
+            ("maha", vec![idle("maha", "a"), running("maha", "b")], vec!["b"]),
+            ("maha", vec![running("other", "c")], vec![]),
+            ("maha", vec![json!("not a chat record"), running("maha", "d")], vec!["d"]),
+        ];
+        for (profile, records, expected) in cases {
+            let expected: Vec<String> = expected.into_iter().map(str::to_owned).collect();
+            assert_eq!(active_chats(profile, &records), expected, "{profile} {records:?}");
         }
     }
 
@@ -455,7 +500,7 @@ mod tests {
     }
 
     fn cooling_sweep_at(store: &Store, cooler: &Arc<Cooling>, now_ms: u64) -> Outcome {
-        block(tick(true, store, now_ms, cooler.clone(), identity(), "maha", "acct")).unwrap()
+        block(tick(true, store, move || now_ms, &tokio::sync::Mutex::new(()), cooler.clone(), identity(), "maha", "acct", &[])).unwrap()
     }
 
     #[test]
@@ -514,7 +559,7 @@ mod tests {
     fn autopilot_cron_chat_read_cooldown_pauses_for_its_retry_and_counts_no_failure() {
         let store = Store::default();
         let chat_cooler = Arc::new(ChatCooling { retry_after_ms: 240_000 });
-        let Outcome::Swept(sweep) = block(tick(true, &store, 0, chat_cooler, identity(), "maha", "acct")).unwrap() else {
+        let Outcome::Swept(sweep) = block(tick(true, &store, || 0, &tokio::sync::Mutex::new(()), chat_cooler, identity(), "maha", "acct", &[])).unwrap() else {
             panic!("the sweep runs")
         };
         let jitter = cooldown_jitter(0, 240_000);
@@ -538,7 +583,7 @@ mod tests {
             }
         }
         let store = Store::default();
-        let Outcome::Swept(first) = block(tick(true, &store, 0, Arc::new(Unknown), identity(), "maha", "acct")).unwrap() else { panic!("runs") };
+        let Outcome::Swept(first) = block(tick(true, &store, || 0, &tokio::sync::Mutex::new(()), Arc::new(Unknown), identity(), "maha", "acct", &[])).unwrap() else { panic!("runs") };
         assert_eq!(first.backoff, Backoff { failures: 1, until_ms: 60_000 });
     }
 }

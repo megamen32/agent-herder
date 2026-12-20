@@ -74,6 +74,8 @@ pub struct Discovery {
     pub details: BTreeMap<String, String>,
     /// Chats the listing named that wait for a later tick: a sweep reads one chat at a time.
     pub waiting: Vec<String>,
+    /// The clock when the one read of this sweep starts; None when no chat was read.
+    pub read_started_ms: Option<u64>,
 }
 
 
@@ -98,8 +100,9 @@ pub(super) async fn within<T>(stage: &str, deadline: std::time::Duration, future
 /// Edge: lists the tabs of the browser that the account's bezbrowser binding names, then reads each
 /// open conversation, but only the one chat `pace::pick_read` allows per tick. The browser
 /// id is the binding's, the same id the ChatGPT adapter lists with; the profile name is not a browser id.
-pub async fn discover(
-    mcp: Arc<dyn BrowserMcp + Send + Sync>, identity: CdpTargetIdentity, account: &str, pace: &Pace, now_ms: u64,
+pub async fn discover<C: Fn() -> u64 + Sync>(
+    mcp: Arc<dyn BrowserMcp + Send + Sync>, identity: CdpTargetIdentity, account: &str, pace: &Pace, clock: &C,
+    active: &[String],
 ) -> Result<Discovery, ListingFailure> {
     let browser = identity.browser_context_id.clone();
     let transport = mcp.clone();
@@ -110,7 +113,14 @@ pub async fn discover(
     let listed = joined.map_err(|_| ListingFailure::transport("listing task did not finish"))?;
     let listing = listed.map_err(|error| ListingFailure::from_bridge(&error))?;
     let urls = tab_urls(&listing).ok_or_else(|| ListingFailure::transport("browser_tabs answer has no tab list"))?;
-    let mut discovery = Discovery { chats: Vec::new(), listed: Vec::new(), read: Vec::new(), details: BTreeMap::new(), waiting: Vec::new() };
+    let mut discovery = Discovery {
+        chats: Vec::new(),
+        listed: Vec::new(),
+        read: Vec::new(),
+        details: BTreeMap::new(),
+        waiting: Vec::new(),
+        read_started_ms: None,
+    };
     let mut reads = Vec::new();
     for candidate in candidates(&urls) {
         match candidate {
@@ -125,11 +135,14 @@ pub async fn discover(
         }
     }
     // One chat per sweep: the stalest allowed chat. A rate-limited read therefore ends the sweep, and
-    // every other listed chat waits for a later tick.
-    let picked = pace::pick_read(&reads, pace, now_ms);
+    // every other listed chat waits for a later tick. The decision uses the clock right before the
+    // read starts, so the read is stamped with the time it actually begins.
+    let read_started_ms = clock();
+    let picked = pace::pick_read(&reads, pace, read_started_ms, active);
     discovery.waiting = pace::waiting_chats(&reads, picked.as_deref());
     if let Some(id) = picked {
         discovery.read.push(id.clone());
+        discovery.read_started_ms = Some(read_started_ms);
         let result = match within("read", READ_DEADLINE, read_chat(mcp.clone(), identity.clone(), &browser, &id, account)).await {
             Ok(result) => result,
             Err(detail) => {
@@ -246,7 +259,8 @@ mod tests {
     async fn autopilot_listing_answering_after_eleven_seconds_is_not_a_failure() {
         let (release, fake) = gated();
         let pace = Pace::default();
-        let run = discover(fake, bezbrowser_identity(), "acct", &pace, 0);
+        let clock = || 0;
+        let run = discover(fake, bezbrowser_identity(), "acct", &pace, &clock, &[]);
         let answer_after_eleven_seconds = async {
             tokio::time::advance(std::time::Duration::from_secs(11)).await;
             release.send(()).unwrap();
@@ -261,9 +275,10 @@ mod tests {
         // call in flight stops the paused clock from moving on its own.
         let (_release, fake) = gated();
         let pace = Pace::default();
+        let clock = || 0;
         let bounded = tokio::time::timeout(
             std::time::Duration::from_secs(300),
-            discover(fake, bezbrowser_identity(), "acct", &pace, 0),
+            discover(fake, bezbrowser_identity(), "acct", &pace, &clock, &[]),
         );
         let overrun = async { tokio::time::advance(std::time::Duration::from_secs(301)).await };
         let (outcome, ()) = tokio::join!(bounded, overrun);
@@ -295,7 +310,8 @@ mod tests {
             browser_context_id: "bt-1".into(),
             target_id: "bezbrowser".into(),
         };
-        let found = discover(fake.clone(), identity, "acct", &Pace::default(), 0).await;
+        let clock = || 0;
+        let found = discover(fake.clone(), identity, "acct", &Pace::default(), &clock, &[]).await;
         assert!(found.is_ok(), "listing must use the binding browser id: {:?}", fake.calls.lock().unwrap());
         assert!(found.unwrap().chats.is_empty());
     }

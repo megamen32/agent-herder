@@ -7,7 +7,7 @@ use crate::adapters::chatgpt::{
     autopilot_loop::Phase,
     passive::{ConversationSnapshot, PassiveError},
 };
-use super::{baseline, failure_text};
+use super::{baseline, failure_text, pace::READ_GAP_MS};
 use std::collections::HashSet;
 
 /// Pure: a warning for a discovered chat that was not read, or None when it was read.
@@ -69,7 +69,9 @@ pub fn sweep_warning(profile: &str, found: usize) -> Option<String> {
 
 /// Pure: the one summarized line for the chats a sweep left for a later tick. None when none waited.
 pub fn waiting_warning(profile: &str, waiting: usize) -> Option<String> {
-    (waiting > 0).then(|| format!("autopilot account {profile}: {waiting} chats waiting for their turn; one chat is read per tick"))
+    (waiting > 0).then(|| {
+        format!("autopilot account {profile}: {waiting} chats waiting for their turn; one chat is read at most every {} min", READ_GAP_MS / 60_000)
+    })
 }
 
 /// Pure: a first observation (no cursor yet) sets the boundary without starting anything, so a
@@ -125,7 +127,7 @@ mod tests {
         assert_eq!(waiting_warning("maha", 0), None);
         assert_eq!(
             waiting_warning("maha", 5).as_deref(),
-            Some("autopilot account maha: 5 chats waiting for their turn; one chat is read per tick")
+            Some("autopilot account maha: 5 chats waiting for their turn; one chat is read at most every 2 min")
         );
     }
     use crate::workflows::autopilot::{

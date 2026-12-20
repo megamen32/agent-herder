@@ -190,7 +190,8 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
             target_id: "bezbrowser".into(),
         };
         // Each account has its own pace: its pause and its per-chat read times are stored under its profile.
-        let outcome = cron::tick(true, &store, now_ms, binding.mcp.clone(), identity.clone(), &account.profile, &account.account)
+        let active = active_chats(&app.workflows, &account.profile).map_err(|error| error.to_string())?;
+        let outcome = cron::tick(true, &store, crate::workflows::util::unix_ms, &cron::SWEEP_TURN, binding.mcp.clone(), identity.clone(), &account.profile, &account.account, &active)
             .await
             .map_err(|error| error.to_string())?;
         let sweep = match outcome {
@@ -272,6 +273,18 @@ fn selected(repository: &WorkflowRepository) -> Result<WorkflowDefinition, Strin
         .ok_or_else(|| format!("{WORKFLOW} is not registered"))
 }
 
+/// Effect: the chats of one profile that hold an open autopilot run, from the stored chat records.
+fn active_chats(repository: &WorkflowRepository, profile: &str) -> io::Result<Vec<String>> {
+    let file = repository.read()?;
+    let records: Vec<serde_json::Value> = file
+        .state
+        .iter()
+        .filter(|state| state.workflow == WORKFLOW && state.key.starts_with("autopilot/chat/"))
+        .map(|state| state.value.clone())
+        .collect();
+    Ok(cron::active_chats(profile, &records))
+}
+
 /// Effect: the reservations of every other chat record, as the CAS save sees them.
 fn other_reservations(repository: &WorkflowRepository, own_key: &str) -> io::Result<Vec<Reservation>> {
     let file = repository.read()?;
@@ -319,7 +332,7 @@ async fn settle(
     let (record, _): (ChatRecord, _) = edge
         .load(&account.profile, chat)
         .map_err(|error| error.to_string())?;
-    let entry = baseline::entry_for(known, chat, reading);
+    let entry = baseline::entry_for(known, chat, record.cursor.as_deref(), reading);
     let effective = baseline::with_entry(&record, entry.clone());
     let mut warnings: Vec<String> = match reading {
         Ok(Some(snapshot)) => {
