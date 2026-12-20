@@ -175,6 +175,7 @@ pub mod domain {
     pub mod transcript;
     pub mod turn_settings;
     pub mod poll_backoff;
+    pub mod session_title;
     pub mod unobserved;
 }
 
