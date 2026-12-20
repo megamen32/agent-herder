@@ -464,3 +464,21 @@ async fn a_message_to_a_bound_chat_without_a_tab_opens_the_chat_in_a_new_tab_and
     assert_eq!(browser.clicks.load(Ordering::SeqCst), 1);
     sessions.close().await;
 }
+
+/// The runner keeps one `Sessions` for its whole life: a send to a chat nobody has open arrives at it
+/// after an earlier request has already set it up (the other tests build one for the request).
+#[tokio::test]
+async fn a_running_runner_sends_to_a_bound_chat_without_a_tab_too() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-running");
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let draft = sessions.drafts.create("fixture").unwrap();
+    sessions.drafts.begin(&draft.id).unwrap();
+    sessions.drafts.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-404").unwrap();
+    let id = config.provider.public_draft(&draft);
+    let receipt = sessions.send(&config, &id, "followup", "hello", &[], None, None).await;
+    assert_eq!(receipt.unwrap(), "receipt");
+    assert_eq!(browser.clicks.load(Ordering::SeqCst), 1);
+    assert_eq!(browser.created.load(Ordering::SeqCst), 1, "one tab for the chat");
+    sessions.close().await;
+}
