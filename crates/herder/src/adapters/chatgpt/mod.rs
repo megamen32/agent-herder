@@ -628,7 +628,6 @@ fn project_message(message: &Message) -> Option<NormalizedMessage> {
 mod tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
-    use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_async, tungstenite::Message};
 
     const OBSERVED_SHAPE: &str =
@@ -640,7 +639,7 @@ mod tests {
         inject_unmatched_replies: bool,
         disconnect_on_conversation: bool,
     ) -> (String, tokio::task::JoinHandle<Vec<Value>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = crate::test_ports::loopback_listener_async();
         let address = listener.local_addr().unwrap();
         let endpoint = format!("ws://{address}/devtools/browser/chatgpt-fixture");
         let listed_context = listed_context.to_owned();
@@ -735,7 +734,7 @@ mod tests {
     }
 
     async fn fake_page_that_stalls() -> (String, tokio::task::JoinHandle<Vec<Value>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = crate::test_ports::loopback_listener_async();
         let address = listener.local_addr().unwrap();
         let endpoint = format!("ws://{address}/devtools/page/chatgpt-target");
         let task =

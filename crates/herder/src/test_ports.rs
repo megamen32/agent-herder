@@ -31,7 +31,6 @@ pub fn loopback_address(listener: &TcpListener) -> SocketAddr {
 /// Source files that may still bind `127.0.0.1:0` themselves: the ChatGPT adapter belongs to
 /// another thread, and binaries are separate crates that cannot reach this helper.
 const STILL_DIRECT: &[&str] = &[
-    "src/adapters/chatgpt/mod.rs",
     "src/bin/herder/launcher_acceptance.rs",
     "src/bin/herder_native_stdio/outboxes/notices.rs",
     "src/test_ports.rs",
@@ -68,7 +67,7 @@ mod tests {
         let files = vec![
             ("src/a.rs".to_string(), "bind(\"127.0.0.1:0\")".to_string()),
             ("src/b.rs".to_string(), "nothing".to_string()),
-            ("src/adapters/chatgpt/mod.rs".to_string(), "127.0.0.1:0".to_string()),
+            ("src/test_ports.rs".to_string(), "127.0.0.1:0".to_string()),
         ];
         assert_eq!(direct_binders(&files), vec!["src/a.rs"]);
     }
