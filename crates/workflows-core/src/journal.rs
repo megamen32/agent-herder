@@ -5,7 +5,6 @@ use crate::model::PendingCall;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 /// Error text of a journal entry whose external effect has an unknown outcome.
 pub const UNCONFIRMED_EXTERNAL_EFFECT: &str =
@@ -25,8 +24,8 @@ pub fn journal_has_unconfirmed_effect(journal: &Journal) -> bool {
 
 pub type Journal = BTreeMap<String, JournalValue>;
 
-/// Loads the bounded result of a saved execution receipt for a guest replay.
-pub type ReplayLoader = Arc<dyn Fn(&ExecJournal) -> Result<Value, ExecError> + Send + Sync>;
+/// The bounded result of a saved execution receipt, as the host observed it.
+pub type LoadedReceipt = Result<Value, ExecError>;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -121,24 +120,28 @@ pub fn sequence_journal(journal: &mut Journal) {
     }
 }
 
-pub fn journal_response(
-    answer: &JournalValue,
-    args: &Value,
-    native_loader: Option<&ReplayLoader>,
-) -> Value {
+/// The receipt the host must read before this entry can answer the guest.
+/// Pure: the read itself is the host's effect.
+pub fn receipt_to_read<'a>(answer: &'a JournalValue, args: &Value) -> Option<&'a ExecJournal> {
+    match answer {
+        JournalValue::Sequenced { settlement } => receipt_to_read(&settlement.result, args),
+        JournalValue::Exec { native_exec: saved, .. } if should_read_receipt(saved, args) => Some(saved),
+        _ => None,
+    }
+}
+
+/// Builds the guest response. `loaded` is what the host observed for `receipt_to_read`, if anything.
+pub fn journal_response(answer: &JournalValue, args: &Value, loaded: Option<&LoadedReceipt>) -> Value {
     match answer {
         JournalValue::Sequenced { settlement } => {
-            let mut response = journal_response(&settlement.result, args, native_loader);
+            let mut response = journal_response(&settlement.result, args, loaded);
             response["ordered"] = json!(true);
             response["resolutionOrder"] = json!(settlement.order);
             response
         }
         JournalValue::Exec { native_exec: saved, .. } => {
-            let loaded = if should_read_receipt(saved, args) {
-                native_loader.map(|loader| loader(saved))
-            } else { None };
-            let transient = apply_loaded_receipt(saved, loaded);
-            transient.guest_response(args)
+            let loaded = should_read_receipt(saved, args).then_some(loaded).flatten();
+            apply_loaded_receipt(saved, loaded.cloned()).guest_response(args)
         }
         JournalValue::Ok { value, .. } => json!({"done": true, "ok": true, "value": value}),
         JournalValue::Err { error, .. } => json!({"done": true, "ok": false, "error": error}),
@@ -216,23 +219,22 @@ mod tests {
     }
 
     #[test]
-    fn mismatch_never_reads_native_receipt() {
+    fn mismatch_never_requests_a_receipt_read() {
         let args = json!({"argv":["one"]});
         let prepared = PreparedExec { execution_id: "id".into(), options_hash: options_hash(&args), principal: "p".into(), instance: "i".into(), run_id: "r".into(), step_key: "s".into(), policy_generation: "g".into(), timeout_ms: 1 };
         let value = JournalValue::Exec { native_exec: ExecJournal::completed(prepared), rev: 1, issued_rev: 0 };
-        let count = Arc::new(AtomicUsize::new(0));
-        let seen = count.clone();
-        let loader: ReplayLoader = Arc::new(move |_| { seen.fetch_add(1, Ordering::SeqCst); Ok(json!(7)) });
-        for (input, expected, reads) in [(json!({"argv":["other"]}), false, 0), (args, true, 1)] {
-            let response = journal_response(&value, &input, Some(&loader));
-            assert_eq!(response["ok"], expected);
-            if expected { assert_eq!(response["value"], 7); }
-            assert_eq!(count.load(Ordering::SeqCst), reads);
+        let sequenced = JournalValue::Sequenced { settlement: JournalSettlement { order: 3, result: Box::new(value.clone()) } };
+        for entry in [&value, &sequenced] {
+            assert!(receipt_to_read(entry, &json!({"argv":["other"]})).is_none());
+            assert!(receipt_to_read(entry, &args).is_some());
         }
-        let failed: ReplayLoader = Arc::new(|_| Err(ExecError::new("receipt_denied", "no")));
-        let response = journal_response(&value, &json!({"argv":["one"]}), Some(&failed));
-        assert_eq!(response["ok"], false);
-        assert_eq!(response["error"]["code"], "receipt_denied");
+        let mismatched = journal_response(&value, &json!({"argv":["other"]}), Some(&Ok(json!(7))));
+        assert_eq!(mismatched["ok"], false, "a loaded value is ignored when arguments changed");
+        let loaded = journal_response(&value, &args, Some(&Ok(json!(7))));
+        assert_eq!((loaded["ok"].clone(), loaded["value"].clone()), (json!(true), json!(7)));
+        let denied = journal_response(&sequenced, &args, Some(&Err(ExecError::new("receipt_denied", "no"))));
+        assert_eq!((denied["ok"].clone(), denied["error"]["code"].clone(), denied["resolutionOrder"].clone()), (json!(false), json!("receipt_denied"), json!(3)));
+        assert_eq!(journal_response(&value, &args, None)["error"]["code"], "exec_reconcile_required");
     }
 
     #[test]
