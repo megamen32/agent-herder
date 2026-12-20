@@ -46,9 +46,10 @@ impl ProcessResourceApplication {
             Ok(guard) => guard,
             Err(error) => return Ok(declaration_unavailable(error)),
         };
-        // This advisory writer runs on the request path. Never wait for a
-        // competing writer, and never report a skipped declaration as recorded.
-        if let Err(error) = guard.try_lock() {
+        // This advisory writer runs on the request path. Never wait for a competing writer (only the
+        // blip of a forked child's copy of the lock, see `lock_blip`), and never report a skipped
+        // declaration as recorded.
+        if let Err(error) = crate::application::lock_blip::try_lock_within(&guard, std::time::Duration::from_millis(250)) {
             return Ok(declaration_unavailable(error));
         }
         let (current_dir, current_marker) =

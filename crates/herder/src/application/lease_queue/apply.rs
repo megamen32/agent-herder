@@ -54,21 +54,10 @@ pub(super) fn apply_importing(
         let lock = open_lock(dir, resource)?;
         // A second healthy writer should see the first writer's position.
         // Only an unresponsive lock owner turns coordination off.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
         if wait_for_lock {
             lock.lock()?;
         } else {
-            loop {
-                match lock.try_lock() {
-                    Ok(()) => break,
-                    Err(std::fs::TryLockError::WouldBlock)
-                        if std::time::Instant::now() < deadline =>
-                    {
-                        std::thread::sleep(std::time::Duration::from_millis(5))
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
+            crate::application::lock_blip::try_lock(&lock)?;
         }
         // A caller that waited for the lock must judge TTLs by the time it got it.
         let now = if wait_for_lock {

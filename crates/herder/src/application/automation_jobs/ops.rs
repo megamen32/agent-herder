@@ -233,7 +233,7 @@ impl JobRegistry {
             let mut owned = self.owned.lock().map_err(lock_error)?;
             if !owned.contains_key(id) {
                 let owner = self.owner_file(id)?;
-                match owner.try_lock() {
+                match crate::application::lock_blip::try_lock(&owner) {
                     Ok(()) => {
                         owned.insert(id.to_owned(), owner);
                         acquired = true;

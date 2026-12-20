@@ -75,6 +75,7 @@ pub mod adapters {
     }
 }
 pub mod application {
+    pub mod lock_blip;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod adapter_lease;
     pub mod automation_jobs;

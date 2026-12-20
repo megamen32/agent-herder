@@ -376,7 +376,7 @@ mod tests {
         let f = Fixture::new();
         let authority = f.authority();
         let line = line!() + 1;
-        let (_gate, writer) = authority.lock_bounded(std::time::Duration::from_millis(50)).unwrap();
+        let (_gate, writer) = authority.lock_bounded(std::time::Duration::from_secs(2)).unwrap();
         let site = writer.holder_site().expect("site recorded");
         assert!(site.file().ends_with("enroll.rs"), "{}", site.file());
         assert_eq!(site.line(), line);
