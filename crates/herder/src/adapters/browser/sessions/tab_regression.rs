@@ -382,6 +382,8 @@ struct NoTab {
     /// How many readiness probes of a new tab say "still loading" (the home page has no composer yet).
     loading_probes: AtomicUsize,
     probes: AtomicUsize,
+    /// The profile also has a tab showing the chat; its first prompt is this text.
+    chat_tab_says: std::sync::Mutex<Option<String>>,
 }
 
 impl BrowserMcp for NoTab {
@@ -391,7 +393,8 @@ impl BrowserMcp for NoTab {
         Ok(match tool {
             // The one tab the profile has: a blank home page (the anchor).
             "browser_tabs" if args["action"] == "list" => json!({"browserId":args["browserId"],"routeLabelsVersion":1,"leases":[],
-                "tabs":[{"tabId":1,"windowId":7,"routeKey":self.anchor_key,"url":"https://chatgpt.com/"}]}),
+                "tabs":std::iter::once(json!({"tabId":1,"windowId":7,"routeKey":self.anchor_key,"url":"https://chatgpt.com/"}))
+                    .chain(self.chat_tab_says.lock().unwrap().as_ref().map(|_| json!({"tabId":777,"windowId":7,"url":format!("https://chatgpt.com/c/{REMOTE}")}))).collect::<Vec<_>>()}),
             "browser_tabs" if args["action"] == "create" => {
                 let tab = self.created.fetch_add(1, Ordering::SeqCst) as u64 + 100;
                 json!({"tab":{"tabId":tab},"lease":{"leaseId":format!("lease-{tab}")}})
@@ -408,6 +411,10 @@ impl BrowserMcp for NoTab {
                 let path = if on_chat { format!("/c/{REMOTE}") } else { "/".to_owned() };
                 let mut value = json!({"origin":"https://chatgpt.com","scope":"a".repeat(64),
                     "href":format!("https://chatgpt.com{path}"),"path":path});
+                if expr.contains("herder.first-prompt") {
+                    let said = self.chat_tab_says.lock().unwrap().clone();
+                    return Ok(json!({"result":{"value": said.map(|text| json!({"id":"msg-first","text":text}).to_string())}}));
+                }
                 if expr.contains("herder.open-ready") {
                     let seen = self.probes.fetch_add(1, Ordering::SeqCst);
                     let ready = seen >= self.loading_probes.load(Ordering::SeqCst);
@@ -441,7 +448,7 @@ fn no_tab_config(home: &std::path::Path, name: &str) -> (Config, Arc<NoTab>) {
     let mut config = config(home, Arc::new(Browser::default()));
     config.browser_id = Some(name.into());
     let route = DraftStore::target_binding("chatgpt", &config.scope, "fixture", "node", "instance", "anchor");
-    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0) });
+    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default() });
     config.bezbrowser = Some(browser.clone());
     (config, browser)
 }
@@ -511,5 +518,55 @@ async fn a_new_tab_that_has_not_loaded_its_composer_yet_is_waited_for_before_the
     assert_eq!(receipt.unwrap(), "receipt");
     assert_eq!(browser.clicks.load(Ordering::SeqCst), 1);
     assert!(browser.probes.load(Ordering::SeqCst) >= 4, "the tab was probed until its composer was there");
+    sessions.close().await;
+}
+
+#[tokio::test]
+async fn an_uncertain_first_send_is_bound_to_the_open_tab_whose_first_prompt_is_its_text() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-bind");
+    *browser.chat_tab_says.lock().unwrap() = Some("hello  there".into());
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let draft = sessions.drafts.create("fixture").unwrap();
+    sessions.drafts.begin(&draft.id).unwrap();
+    sessions.drafts.arm_chatgpt(&draft.id, "input", "hello there", "ticket", "bezbrowser-tab-1", vec![]).unwrap();
+    sessions.drafts.uncertain(&draft.id).unwrap();
+    assert!(sessions.retry_binding(&config, &draft.id).await, "bound by what the open tab says");
+    let bound = sessions.drafts.get(&draft.id).unwrap();
+    assert_eq!(bound.remote_id.as_deref(), Some(REMOTE));
+    sessions.close().await;
+}
+
+#[tokio::test]
+async fn a_tab_that_opens_with_other_text_binds_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-bind-other");
+    *browser.chat_tab_says.lock().unwrap() = Some("something else".into());
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let draft = sessions.drafts.create("fixture").unwrap();
+    sessions.drafts.begin(&draft.id).unwrap();
+    sessions.drafts.arm_chatgpt(&draft.id, "input", "hello there", "ticket", "bezbrowser-tab-1", vec![]).unwrap();
+    sessions.drafts.uncertain(&draft.id).unwrap();
+    assert!(!sessions.retry_binding(&config, &draft.id).await);
+    assert!(sessions.drafts.get(&draft.id).unwrap().remote_id.is_none());
+    sessions.close().await;
+}
+
+#[tokio::test]
+async fn a_draft_is_described_from_the_store_alone_while_the_runner_is_busy_with_a_write() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-local");
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let draft = sessions.drafts.create("fixture").unwrap();
+    sessions.drafts.begin(&draft.id).unwrap();
+    sessions.drafts.arm_chatgpt(&draft.id, "input", "hello", "ticket", "bezbrowser-tab-1", vec![]).unwrap();
+    sessions.drafts.uncertain(&draft.id).unwrap();
+    let id = config.provider.public_draft(&draft);
+    let created = browser.created.load(Ordering::SeqCst);
+    let row = Sessions::local_row(&config, &id).unwrap();
+    assert_eq!(row["status"], "unknown", "{row}");
+    assert_eq!(row["id"], id.as_str());
+    assert_eq!(browser.created.load(Ordering::SeqCst), created, "no tab is touched");
+    assert!(matches!(Sessions::local_row(&config, REMOTE), Err(RpcError::Unavailable)), "a remote chat needs its tab");
     sessions.close().await;
 }

@@ -68,7 +68,9 @@ pub(super) fn busy_read(config: &Config, method: &str, params: &Value) -> Option
             limit(params.get("options").and_then(|o| o.get("limit")), 100, 100)
                 .and_then(|limit| Sessions::listing(config, limit, Vec::new())),
         ),
-        "getSession" | "getSessionMessages" | "watchdogObserve" => Some(Err(RpcError::Unavailable)),
+        // A draft is described by the store, so a create that is still confirming does not hide the others.
+        "getSession" => Some(super::session_id(params).and_then(|id| Sessions::local_row(config, id))),
+        "getSessionMessages" | "watchdogObserve" => Some(Err(RpcError::Unavailable)),
         _ => None,
     }
 }

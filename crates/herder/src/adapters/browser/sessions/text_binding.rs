@@ -76,6 +76,60 @@ pub(super) async fn find<L: Listing>(page: &mut L, boundary: &[String], text: &s
     pick(&found, text)
 }
 
+/// The first accepted prompt of the chat a tab shows: `{id, text}` as a JSON string, or null.
+pub(super) const FIRST_PROMPT: &str = "/* herder.first-prompt */ (()=>{const n=document.querySelector('main [data-accepted-prompt-id]');return n?JSON.stringify({id:n.getAttribute('data-accepted-prompt-id'),text:(n.innerText||'').trim().slice(0,16000)}):null})()";
+
+/// Pure: `(tab id, chat id)` of the chats the profile's tabs show, newest tab first, one tab per chat.
+pub(super) fn chat_tabs(listing: &serde_json::Value, browser: Option<&str>) -> Vec<(u64, String)> {
+    if listing["browserId"].as_str().is_some_and(|b| Some(b) != browser) {
+        return Vec::new();
+    }
+    let mut tabs: Vec<(u64, String)> = listing["tabs"].as_array().into_iter().flatten().filter_map(|tab| {
+        let id = tab["tabId"].as_u64().or_else(|| tab["id"].as_u64())?;
+        let route = tab["url"].as_str()?.strip_prefix("https://chatgpt.com/c/")?;
+        (route.len() == 36 && route.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())).then(|| (id, route.to_owned()))
+    }).collect();
+    tabs.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut seen = Vec::new();
+    tabs.retain(|(_, route)| if seen.contains(route) { false } else { seen.push(route.clone()); true });
+    tabs
+}
+
+/// Pure: `(message id, text)` out of the page's answer to `FIRST_PROMPT`.
+pub(super) fn first_prompt(answer: &serde_json::Value) -> Option<(String, String)> {
+    let parsed: serde_json::Value = serde_json::from_str(answer.as_str()?).ok()?;
+    let (id, text) = (parsed["id"].as_str()?, parsed["text"].as_str()?);
+    (!id.is_empty() && !text.is_empty()).then(|| (id.to_owned(), text.to_owned()))
+}
+
+/// The conversations our own tabs show, read from the page they have already loaded: no request to the site.
+pub(super) struct Tabs<'a> {
+    config: &'a super::Config,
+    tab_of: std::collections::HashMap<String, u64>,
+}
+
+impl<'a> Tabs<'a> {
+    pub(super) fn new(config: &'a super::Config) -> Self {
+        Self { config, tab_of: Default::default() }
+    }
+}
+
+impl Listing for Tabs<'_> {
+    async fn recent(&mut self) -> Option<Vec<String>> {
+        let listing = super::super::tab_open::list_tabs(self.config).await.ok()?;
+        let tabs = chat_tabs(&listing, self.config.browser_id.as_deref());
+        self.tab_of = tabs.iter().map(|(tab, route)| (route.clone(), *tab)).collect();
+        Some(tabs.into_iter().map(|(_, route)| route).collect())
+    }
+    async fn first_user(&mut self, id: &str) -> Option<(String, String)> {
+        let tab = *self.tab_of.get(id)?;
+        let mut page = super::Page::attach(self.config, &format!("bezbrowser-tab-{tab}")).await.ok()?;
+        let answer = page.connection().evaluate(FIRST_PROMPT).await.ok();
+        page.release().await;
+        first_prompt(&answer?)
+    }
+}
+
 pub(super) struct Reader<'a>(pub &'a mut ChatGptReader);
 
 impl Listing for Reader<'_> {
@@ -94,6 +148,36 @@ mod tests {
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|i| i.to_string()).collect()
+    }
+
+    #[test]
+    fn table_tabs_become_chat_tabs_newest_first() {
+        let route = |c: char| c.to_string().repeat(8) + "-1111-4111-8111-111111111111";
+        let listing = serde_json::json!({"browserId":"b","tabs":[
+            {"tabId":5,"url":format!("https://chatgpt.com/c/{}", route('a'))},
+            {"tabId":9,"url":format!("https://chatgpt.com/c/{}", route('b'))},
+            {"tabId":7,"url":"https://chatgpt.com/"},
+            {"tabId":8,"url":format!("https://chatgpt.com/c/{}", route('b'))},
+            {"tabId":3,"url":"https://chatgpt.com/c/not-an-id"},
+            {"tabId":2,"url":"https://example.org/c/x"},
+        ]});
+        assert_eq!(chat_tabs(&listing, Some("b")), vec![(9, route('b')), (5, route('a'))]);
+        assert!(chat_tabs(&listing, Some("other")).is_empty());
+    }
+
+    #[test]
+    fn table_the_first_prompt_answer() {
+        use serde_json::json;
+        for (answer, expected) in [
+            (json!(r#"{"id":"m1","text":"hi"}"#), Some(("m1", "hi"))),
+            (json!(r#"{"id":"","text":"hi"}"#), None),
+            (json!(r#"{"id":"m1","text":""}"#), None),
+            (json!(null), None),
+            (json!("junk"), None),
+            (json!({"id":"m1","text":"hi"}), None),
+        ] {
+            assert_eq!(first_prompt(&answer), expected.map(|(a, b)| (a.to_owned(), b.to_owned())), "{answer}");
+        }
     }
 
     #[test]
