@@ -78,6 +78,8 @@ def run(bins, output):
             sent = rpc.call("sendMessage", {"id": session, "options": {"queue": True, "activeTurnOnly": False,
                                                                        "message": TEXT, "inputId": "dot-smoke-1"}})
             record["sent"] = sent
+            # The room's own row is the receipt: an "unknown" send would leave callers guessing.
+            check(sent.get("ok") is True, f"the send was not confirmed by its row in the room: {sent}")
             snapshot = fixture.call("snapshot")
             exact(snapshot["dots"]["sends"], [TEXT], "messages the Dot page received")
             for _ in range(30):  # the page reports its composer asynchronously

@@ -37,9 +37,15 @@ function installDot(initial, draft, mountMs) {
     const article = document.createElement("article");
     article.className = "message-row" + (row.own ? " self" : "");
     article.dataset.messageId = row.id;
-    const body = document.createElement("div");
+    // Live shape: the body holds a screen-reader sender heading ("You" in own rows) before the text.
+    const body = document.createElement("div"), sender = document.createElement("h4"), text = document.createElement("div");
     body.className = "message-body";
-    body.textContent = row.text;
+    sender.className = "sr-only";
+    sender.style.cssText = "position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)";
+    sender.textContent = row.own ? "You" : "dot";
+    text.className = "message-text";
+    text.textContent = row.text;
+    body.append(sender, text);
     article.append(body);
     return article;
   }));
