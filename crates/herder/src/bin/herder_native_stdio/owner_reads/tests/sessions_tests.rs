@@ -69,6 +69,22 @@ use super::*;
     }
 
     #[test]
+    fn bounded_corpus_keeps_the_newest_registrations() {
+        // Production 20.12: 279 OpenCode bindings over a 256 bound, cut by
+        // session_ref order, hid a just-registered running session.
+        let f = Fixture::new();
+        for (reference, native) in [("a-old", "native-a"), ("b-old", "native-b"), ("z-new", "native-new")] {
+            f.create("alice", reference, &f.policy.instance, native);
+        }
+        let corpus =
+            registered_corpus_with_limit(&identity("alice"), &f.policy, &f.policy.instance, 2, None)
+                .unwrap();
+        let refs: Vec<_> = corpus.sessions.iter().map(|(r, _)| r.0.as_str()).collect();
+        assert!(corpus.truncated);
+        assert_eq!(refs, ["z-new", "b-old"]);
+    }
+
+    #[test]
     fn mine_limits_native_observation_to_exact_granted_caller_candidates() {
         let f = Fixture::new();
         f.create("alice", "mine", &f.policy.instance, "native-mine");

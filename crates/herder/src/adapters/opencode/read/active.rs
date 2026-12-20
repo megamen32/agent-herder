@@ -8,7 +8,17 @@ struct NativeActivity {
     kind: Option<String>,
 }
 
-fn parse_active(value: BTreeMap<String, NativeActivity>) -> Result<BTreeSet<String>, ReadError> {
+/// The live server answers `{"data":{id:{type}}}`; older builds answered the
+/// bare map. Both shapes are accepted, anything else is unavailable.
+fn parse_active(body: serde_json::Value) -> Result<BTreeSet<String>, ReadError> {
+    let rows = match body {
+        serde_json::Value::Object(mut map) if map.len() == 1 && map.contains_key("data") => {
+            map.remove("data").unwrap_or_default()
+        }
+        other => other,
+    };
+    let value: BTreeMap<String, NativeActivity> = serde_json::from_value(rows)
+        .map_err(|_| ReadError("invalid OpenCode active inventory".into()))?;
     let mut active = BTreeSet::new();
     for (id, value) in value {
         if !valid_native_session_id(&id) {
@@ -129,18 +139,22 @@ impl OpenCodeSessionReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{from_value, json};
+    use serde_json::json;
 
     #[test]
     fn native_active_is_independent_of_recent_history() {
-        let rows = from_value(json!({"ses_external":{"type":"busy"},
-            "ses_retry":{"status":"retry"},"ses_idle":{"type":"idle"}}))
-        .unwrap();
-        assert_eq!(
-            parse_active(rows).unwrap(),
-            BTreeSet::from(["ses_external".into(), "ses_retry".into()])
-        );
-        let rows = from_value(json!({"ses_idle":{"type":"unknown"}})).unwrap();
-        assert!(parse_active(rows).is_err());
+        let rows = json!({"ses_external":{"type":"busy"},
+            "ses_retry":{"status":"retry"},"ses_idle":{"type":"idle"}});
+        let expected = BTreeSet::from(["ses_external".into(), "ses_retry".into()]);
+        assert_eq!(parse_active(rows.clone()).unwrap(), expected);
+        assert_eq!(parse_active(json!({"data": rows})).unwrap(), expected);
+        assert!(parse_active(json!({"data":{}})).unwrap().is_empty());
+        assert!(parse_active(json!({"ses_idle":{"type":"unknown"}})).is_err());
+        assert!(parse_active(json!({"data":{"ses_idle":{"type":"unknown"}}})).is_err());
+        assert!(parse_active(json!([])).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "active_wire_tests.rs"]
+mod active_wire_tests;

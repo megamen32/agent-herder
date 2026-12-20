@@ -71,7 +71,9 @@ pub(in super::super) fn registered_corpus_with_limit(
     let reader = checked_store(policy, || authority.list_read().map_err(|_| "scope_unavailable"), |r| r.connection())?;
     let db = reader.connection();
     let grants = policy.list_grants(db, identity, instance)?;
-    let mut stmt = db.prepare("SELECT b.session_ref,b.native_session_id FROM session_bindings b JOIN lineage l ON l.session_ref=b.session_ref JOIN humanstop_sessions h ON h.session_ref=b.session_ref WHERE l.creator_ref=?1 AND b.node_ref=?2 AND b.instance_id=?3 AND h.authority_generation=?4 ORDER BY b.session_ref LIMIT ?5")
+    // Over the bound, keep the newest registrations: a session started outside
+    // herder is registered last and must not fall off the page.
+    let mut stmt = db.prepare("SELECT b.session_ref,b.native_session_id FROM session_bindings b JOIN lineage l ON l.session_ref=b.session_ref JOIN humanstop_sessions h ON h.session_ref=b.session_ref WHERE l.creator_ref=?1 AND b.node_ref=?2 AND b.instance_id=?3 AND h.authority_generation=?4 ORDER BY b.rowid DESC LIMIT ?5")
         .map_err(|_| "scope_unavailable")?;
     let candidates = stmt
         .query_map(
