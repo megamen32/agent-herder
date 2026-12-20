@@ -1,3 +1,6 @@
+use super::events;
+use super::profile;
+use super::sink::{self, Tx};
 use super::watchdog::{Event, Next, POLICY, after_reap, process_group, ready_to_wait, transition};
 use super::*;
 use std::{
@@ -50,6 +53,7 @@ pub(super) struct Job {
     row: Value,
     messages: Arc<Mutex<Vec<Value>>>,
     running: Option<(oneshot::Sender<()>, JoinHandle<&'static str>)>,
+    sink: Option<Tx>,
 }
 enum Action {
     Create,
@@ -76,6 +80,12 @@ fn plan(m: &str, row: &Value, id: &str, input: Option<&str>) -> Result<Action, F
     }
 }
 impl Job {
+    pub(super) fn new(sink: Tx) -> Self {
+        Self {
+            sink: Some(sink),
+            ..Self::default()
+        }
+    }
     fn owns(&self, id: &str) -> bool {
         self.row.is_object() && self.row["id"] == id
     }
@@ -85,6 +95,10 @@ impl Job {
             Ok(model) => {
                 self.row["model"] = json!(model);
                 self.row["lastActivity"] = json!(chrono::Utc::now().to_rfc3339());
+                sink::emit(
+                    self.sink.as_ref(),
+                    events::model_changed(id, &model, &now()),
+                );
                 methods::control(None)
             }
             Err(error) => methods::control(Some(error)),
@@ -139,9 +153,12 @@ impl Job {
             Action::Create => {
                 let uuid =
                     std::fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| ERR)?;
-                let model = o["model"].as_str().unwrap_or("gpt-5.6-luna");
+                let env_model = env::var("HERMES_HEALTH_MODEL").ok();
+                let model = profile::create_model(env_model.as_deref());
                 self.messages = Default::default();
                 self.row = json!({"id":format!("hermes-job-{}",uuid.trim()),"harness":"hermes","hostId":host,"title":o["name"],"cwd":o["cwd"],"model":model,"status":"idle","needsPermission":false,"lastActivity":chrono::Utc::now().to_rfc3339(),"meta":{"transport":"cli-job"}});
+                let created = self.row["id"].as_str().unwrap_or_default().to_string();
+                sink::emit(self.sink.as_ref(), events::created(&created, &now()));
                 Ok(self.row.clone())
             }
             Action::Read => Ok(self.row.clone()),
@@ -187,20 +204,50 @@ impl Job {
                     .spawn()
                     .map_err(|_| ERR)?;
                 self.messages.lock().unwrap().push(json!({"id":format!("{input}:user"),"role":"user","text":msg,"parts":[{"type":"text","text":msg}],"timestamp":chrono::Utc::now().to_rfc3339()}));
+                let session = self.row["id"].as_str().unwrap_or_default().to_string();
+                sink::emit(self.sink.as_ref(), events::started(&session, &now()));
                 let (tx, rx) = oneshot::channel();
                 self.row["status"] = json!("running");
                 self.row["meta"]["inputId"] = json!(input);
-                self.running = Some((tx, tokio::spawn(monitor(child, rx, self.messages.clone()))));
+                self.running = Some((
+                    tx,
+                    tokio::spawn(monitor(
+                        child,
+                        rx,
+                        self.messages.clone(),
+                        self.sink.clone(),
+                        session,
+                    )),
+                ));
                 Ok(json!({"ok":true,"inputId":input}))
             }
         }
     }
 }
 
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+/// Watches one CLI job and emits its single terminal event, whatever ended it.
 async fn monitor(
+    child: Child,
+    stop: oneshot::Receiver<()>,
+    messages: Arc<Mutex<Vec<Value>>>,
+    tx: Option<Tx>,
+    session: String,
+) -> &'static str {
+    let reason = watch(child, stop, messages, tx.as_ref(), &session).await;
+    sink::emit(tx.as_ref(), events::finished(&session, reason, &now()));
+    reason
+}
+
+async fn watch(
     mut child: Child,
     mut stop: oneshot::Receiver<()>,
     messages: Arc<Mutex<Vec<Value>>>,
+    tx: Option<&Tx>,
+    session: &str,
 ) -> &'static str {
     let mut out = BufReader::new(child.stdout.take().unwrap().take(1048576)).lines();
     let mut err = BufReader::new(child.stderr.take().unwrap().take(1048576)).lines();
@@ -209,14 +256,14 @@ async fn monitor(
     let silence = sleep(POLICY.silence);
     tokio::pin!(wall, silence);
     let reason = loop {
-        let (event, line) = tokio::select! {
+        let (event, line, stream) = tokio::select! {
             biased;
-            _=&mut stop=>(Event::Cancel, None),
-            _=&mut wall=>(Event::Wall, None),
-            _=&mut silence=>(Event::Silence, None),
-            r=out.next_line(),if a=>{a=matches!(r,Ok(Some(_))); line_event(r)},
-            r=err.next_line(),if b=>{b=matches!(r,Ok(Some(_))); line_event(r)},
-            r=child.wait(),if ready_to_wait(a,b)=>(Event::Exited(r.is_ok_and(|s|s.success())), None),
+            _=&mut stop=>(Event::Cancel, None, "stdout"),
+            _=&mut wall=>(Event::Wall, None, "stdout"),
+            _=&mut silence=>(Event::Silence, None, "stdout"),
+            r=out.next_line(),if a=>{a=matches!(r,Ok(Some(_))); let (e,l)=line_event(r); (e,l,"stdout")},
+            r=err.next_line(),if b=>{b=matches!(r,Ok(Some(_))); let (e,l)=line_event(r); (e,l,"stderr")},
+            r=child.wait(),if ready_to_wait(a,b)=>(Event::Exited(r.is_ok_and(|s|s.success())), None, "stdout"),
         };
         match transition(event) {
             Next::Kill(reason) => break reason,
@@ -229,6 +276,8 @@ async fn monitor(
                         let n = msgs.len();
                         if n < 200 {
                             msgs.push(json!({"id":format!("progress:{n}"),"role":"assistant","text":text,"parts":[{"type":"text","text":text}],"timestamp":chrono::Utc::now().to_rfc3339()}));
+                            drop(msgs);
+                            sink::emit(tx, events::output(session, stream, &now()));
                         }
                     }
                 }

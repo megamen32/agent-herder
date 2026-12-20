@@ -2,18 +2,26 @@
 mod tests;
 use super::{
     ahap_contract::{AgentSession, Params},
-    ahap_dispatch::{Fault, Profile, stdio},
+    ahap_dispatch::{
+        Fault, Profile,
+        connection::{Delivery, Observation},
+        stdio::{self, serve_stream},
+    },
 };
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{env, io, path::PathBuf, time::Duration};
+mod events;
 mod job;
 mod methods;
 mod observe;
+mod profile;
 mod raw_transcript;
 mod readiness;
 mod rows;
+mod sink;
+mod steer;
 mod watchdog;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use job::Job;
@@ -182,11 +190,44 @@ impl Gateway {
             json!([session(data, "", host)?])
         })
     }
+    /// TS `sendActiveMessage`: the exact live turn is checked on the row, then one `steer` post.
+    /// The input is claimed first, so an uncertain outcome is only ever answered by receipt.
+    async fn steer(&self, id: &str, o: &Value, host: &str, store: &Store) -> Reply {
+        let (input, message, expected) = steer::options(o).ok_or(ERR)?;
+        let row = self
+            .post(json!({"op":"session","session_key":id}))
+            .await
+            .and_then(|d| session(d, id, host))
+            .unwrap_or(Value::Null);
+        let body = match steer::plan(id, &row, expected, input, message) {
+            Ok(body) => body,
+            Err(refusal) => return Ok(refusal),
+        };
+        if !store.claim(input)? {
+            return Ok(unknown(input));
+        }
+        Ok(self.post(body).await.unwrap_or_else(|_| unknown(input)))
+    }
     async fn call(&self, m: &str, p: &Params, host: &str, store: &Store) -> Reply {
         let id = p.id.as_deref().unwrap_or_default();
         let o = p.options.as_ref().unwrap_or(&Value::Null);
         let read = || self.post(json!({"op":"session","session_key":id}));
         match m {
+            "getSession" => {
+                let row = read()
+                    .await
+                    .and_then(|d| session(d, id, host))
+                    .unwrap_or(Value::Null);
+                if !row.is_null() {
+                    return Ok(row);
+                }
+                let conv = self
+                    .observed("conversation_get", json!({"session_key": id}))
+                    .await
+                    .unwrap_or(Value::Null);
+                return Ok(observe::observed_session(&conv, id, &self.cwd, host));
+            }
+            "sendActiveMessage" => return self.steer(id, o, host, store).await,
             "findNamedSessions" => return self.find(p, host).await,
             "changeModel" => {
                 let row = session(read().await?, id, host)?;
@@ -308,38 +349,10 @@ pub fn serve() -> io::Result<()> {
             .filter(|p| p.is_absolute() && p.is_dir())
             .ok_or(io::ErrorKind::InvalidInput)?,
     );
-    let mut names = vec![
-        "init",
-        "createSession",
-        "getSession",
-        "sendMessage",
-        "listSessions",
-        "findNamedSessions",
-        "getSessionMessages",
-        "getTranscript",
-        "getRawTranscript",
-        "isReady",
-        "getExecutionProfile",
-        "listModels",
-        "respondPermission",
-        "setPermissions",
-        "recover",
-        "forkSession",
-        "resumeSession",
-        "changeModel",
-        "detach",
-        "terminate",
-    ];
     let observe_bin = env::var_os("HERMES_BIN").unwrap_or_else(|| "hermes".into());
     let cwd = env::current_dir()?.to_string_lossy().into_owned();
     let gateway = match env::var("HERMES_AHAP_MODE").as_deref() {
         Ok("gateway") => {
-            names.extend([
-                "getMessageAdmission",
-                "getCoordinationMessageAdmission",
-                "stopSession",
-                "cancelTurn",
-            ]);
             let raw = env::var("AGENT_RESUME_HERMES_ENDPOINT")
                 .unwrap_or_else(|_| "http://127.0.0.1:18791".into());
             Some(Gateway {
@@ -359,12 +372,10 @@ pub fn serve() -> io::Result<()> {
                 cwd,
             })
         }
-        Ok("job") => {
-            names.extend(["stopSession", "cancelTurn"]);
-            None
-        }
+        Ok("job") => None,
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
+    let names = profile::advertised(gateway.is_some());
     let profile = Profile::new("hermes", &names)
         .unwrap()
         .with_launcher_caps(&[
@@ -374,26 +385,42 @@ pub fn serve() -> io::Result<()> {
             "quotaFallback",
         ]);
     let env_of = |key: &str| env::var(key).ok();
-    let mut job = Job::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    pump_stdin(tx.clone());
+    let mut job = Job::new(tx);
+    let inputs = std::iter::from_fn(move || rx.recv().ok().flatten());
+    let mode = Delivery::from_setting(env::var("AHAP_EVENT_DELIVERY").ok().as_deref());
     let handle = rt.handle().clone();
     rt.block_on(async move {
         tokio::task::spawn_blocking(move || {
-            let result = stdio::serve(&profile, io::stdin().lock(), io::stdout().lock(), |c| {
+            let result = serve_stream(&profile, mode, inputs, io::stdout().lock(), |c| {
                 let method = c.method();
                 if method == "init" {
-                    return Ok(Value::Null);
+                    return Observation::Reply(Ok(Value::Null));
                 }
                 if let Some(reply) = methods::stateless(method, gateway.is_some(), &env_of) {
-                    return Ok(reply);
+                    return Observation::Reply(Ok(reply));
                 }
-                match &gateway {
+                Observation::Reply(match &gateway {
                     Some(g) => handle.block_on(g.call(method, &c.params, &host, &store)),
                     None => handle.block_on(job.call(method, &c.params, &host, &store)),
-                }
+                })
             });
             handle.block_on(job.shutdown());
             result
         })
         .await?
     })
+}
+
+/// One thread reads stdin frames into the shared queue; `None` marks EOF.
+fn pump_stdin(tx: sink::Tx) {
+    std::thread::spawn(move || {
+        for frame in stdio::frames(io::stdin().lock()) {
+            if tx.send(Some(frame)).is_err() {
+                return;
+            }
+        }
+        let _ = tx.send(None);
+    });
 }

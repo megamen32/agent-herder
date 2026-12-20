@@ -25,22 +25,22 @@
 | `listModels()` / `readModelCatalog()`: `HERMES_HEALTH_MODEL` | `methods::models`, `stateless` | портировано. `readModelCatalog` не AHAP-метод, отдельно не переносится |
 | `listSessions(options)`: локальные jobs + observed `conversations_list` | gateway: `observe::read_tool` + `rows::observed_sessions`; job: `methods::local_sessions` | портировано для gateway. Расхождение: job-режим не вызывает observation и не добавляет observed rows; `cwd` наблюдаемых строк = текущий каталог процесса |
 | `findNamedSessions(name, cwd)` | gateway: op `find` в `Gateway::find`; job: `methods::named_local` | портировано |
-| `getSession(id)` | gateway: `session` op (`mod.rs`); job: строка | частично. Открыто: fallback на observation `conversation_get`, если Gateway не ответил |
+| `getSession(id)` | gateway: `session` op (`mod.rs`), при пустом результате или сбое observation `conversation_get` → `observe::observed_session`; job: строка | частично. Открыто: job-режим не делает observation fallback для чужого id |
 | `getSessionMessages(id, limit)` | gateway: `messages_read` → `rows::observed_message`; job: `Action::Messages` | портировано. Расхождение: в job-режиме чужой id даёт ошибку, TS идёт в observation |
 | `getTranscript(id)` | gateway: observed messages → `rows::transcript`; job: `transcript` (последние 200) | портировано. Расхождение: job-режим с чужим id возвращает `null`, TS идёт в observation |
 | `getRawTranscript(id)` | gateway: `observed(messages_read, limit 200)` → `rows::observed_message` → `raw_transcript::export`; job: `methods::stateless` → `null` | портировано для gateway. Расхождение: job-режим отдаёт `null` (TS отдаёт trace с stdout/stderr, Rust их не хранит); при превышении кадра 4 MiB отдаётся `null`, а не усечённый архив |
 | `sendMessage(id, options)` | `Gateway::call` / `Job` `Launch` | портировано. Launch теперь записывает user-сообщение в transcript, как TS `sendJob` |
-| `sendActiveMessage(id, options)` | не объявлен | открыто (gateway `steer` с проверкой активного хода) |
+| `sendActiveMessage(id, options)` | gateway: `steer::options` и `steer::plan` (чистые), `Gateway::steer` (op `steer`, claim входа, один post) | портировано для gateway. Расхождения: store HumanStop (`isHeld`) в Rust не читается, учитывается только `human_stop.held` строки сессии; гейт TS-вызывающего (`coordination-active-delivery.ts`) остаётся главным; вход claim-ится до post, повтор отвечает квитанцией, а не вторым steer; job-режим метод не объявляет (TS отвечает отказом-объектом) |
 | `getMessageAdmission(id, inputId)` | `Request::Receipt` | портировано (без изменений) |
 | `getCoordinationMessageAdmission(id, inputId)` | `Request::Receipt` (тот же маршрут) | расхождение: поле `pending` не возвращается; id без префикса `agent:` даёт `unknown`, TS разрешает alias через `getSession` |
-| `createSession(options)` | `Request::Bind` / job `Create` | расхождение: job берёт `options.model`, TS берёт `HERMES_HEALTH_MODEL` или `gpt-5.6-luna` |
+| `createSession(options)` | `Request::Bind` / job `Create` | портировано для job: модель из `HERMES_HEALTH_MODEL` или `gpt-5.6-luna` (`profile::create_model`), `options.model` не используется, как в TS. Gateway: bind без изменений |
 | `changeModel(id, model)` | gateway: `methods::gateway_model` (точное совпадение с выбранной моделью); job: `methods::job_model` | портировано |
 | `stopSession(id)` / `cancelTurn(id)` | job: `plan` `Cancel`; gateway: `stateless` с явной ошибкой | портировано. Расхождение: job вне `running` возвращает ошибку, TS возвращает `ok` |
 | `terminate(id)` | job: `Cancel` (как stop); gateway: `stateless` с явной ошибкой | портировано, та же оговорка по статусу, что у stop |
 | `detach(id)` | job: `methods::detach` + остановка running-job; gateway: `ok` | портировано |
 | `respondPermission` / `setPermissions` | `stateless`, тексты ошибок из TS | портировано (явный отказ, как в TS) |
 | `recover` / `forkSession` / `resumeSession` | `stateless`, тексты ошибок из TS | портировано (явный отказ) |
-| `subscribeEvents` / `pollEvents` / уведомления MCP | не объявлены | открыто |
+| `subscribeEvents` / `pollEvents` | job: `events.rs` (чистые решения), `job.rs` (эффекты монитора), `sink.rs`; один `serve_stream` с общей очередью stdin | портировано для job: `session.created`, `turn.started`, `turn.completed`/`turn.failed` (один раз на монитор), `message.updated` на каждую строку прогресса, `model.changed`. Расхождения: gateway событий не выдаёт (TS берёт их из MCP-уведомлений); `process.connected`/`disconnected` и уведомления MCP не портированы (нет постоянного observation-клиента); `turn.started` после успешного spawn, а не до него |
 | `Gateway` ops `bind`, `send`, `receipt`, `session` | `Gateway::call` | портировано (без изменений) |
 
 ## Проекция сессий (`rows.rs`, чистые функции)
@@ -61,15 +61,16 @@
 - `observe.rs`: кадры JSON-RPC (`initialize`, `notifications/initialized`, `tools/call`), разбор ответа
   и `payload` (TS `unwrap` + `resultJson`) — чистые функции. Единственный эффект — `read_tool`:
   запуск `hermes mcp serve` на один обмен, таймаут 2,5 с, `kill_on_drop`, без `AGENT_RESUME_HERMES_TOKEN`
+- `profile.rs`: advertised-методы по маршруту и модель job `createSession`. `events.rs`: классификация событий CLI-job. `steer.rs`: опции и тело `steer` с проверкой живого хода. `sink.rs`: единственный эффект отправки события в очередь. Все четыре — чистые или тонкие, таблицы в `#[cfg(test)]`.
   в окружении дочернего процесса. Любой сбой даёт `None`, и ответ уходит по ветке TS `catch`.
 
 ## Открыто (не в этом PR)
 
-- `sendActiveMessage` (gateway steer), `subscribeEvents` / `pollEvents`.
-- `getRawTranscript` в job-режиме: нужен буфер stdout/stderr CLI-job (TS `trace`).
-- `init` без probe `conversations_list`; `getSession` без observation fallback.
-- Job-режим: observation для `listSessions` / `getSessionMessages` / `getTranscript` с чужим id.
-- `createSession` в job-режиме: модель из `options.model`, а не из `HERMES_HEALTH_MODEL` (как в TS).
+- Уведомления MCP (`attachNotificationBridge`), `process.connected`/`disconnected`, события gateway-режима.
+- `getRawTranscript` в job-режиме: нужен буфер stdout/stderr CLI-job (TS `trace`) и редакция как TS `redactSensitive`. Сырой буфер без неё утёк бы секреты, поэтому не переносим без редакции.
+- `init` без probe `conversations_list`: проба зависит от необязательного observation-моста, а fail open не даёт отказать из-за него. Открыто.
+- Job-режим: observation для `getSession` / `listSessions` / `getSessionMessages` / `getTranscript` с чужим id.
+- Store HumanStop: Rust-адаптер не читает `human-stop-store` напрямую (см. `sendActiveMessage`).
 - `pending` в ответе `getCoordinationMessageAdmission`.
 - Удаление `src/adapters/hermes/adapter.ts` не делается: TS оставлен по решению владельца, как и для Qoder.
   Правило «PR переноса удаляет свой TS» (`AGENTS.md`) при этом не выполнено, это решить отдельно.
@@ -85,3 +86,10 @@
   затем реализованы.
 - Наблюдение через `hermes mcp serve` проверено вручную на скрипте-заглушке (`initialize`, `tools/call`
   для `conversations_list` и `messages_read`); в PR этот прогон не оставлен.
+
+## Проверка remainder-PR (events, steer)
+
+- Красный прогон: 9 новых таблиц (`events`, `steer`, `profile`, `methods`, `observe`) сначала падали на `todo!()`-заглушках.
+- `cargo test --locked --lib adapters::hermes`: 47 passed. `cargo check --locked --bins` и `cargo build --bin herder_hermes_ahap`: без ошибок.
+- Stdio-проверка бинаря, без живого Hermes: job-режим — `session.created` доходит через `pollEvents` после `subscribeEvents`; gateway-режим с закрытым портом шлюза — `sendActiveMessage` отвечает `skipped_inactive`, `getSession` отдаёт `null`, `subscribeEvents` подтверждается.
+- Живая приёмка против настоящего `hermes mcp serve` и шлюза не проводилась.
