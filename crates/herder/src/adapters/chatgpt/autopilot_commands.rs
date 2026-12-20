@@ -22,9 +22,11 @@ pub struct DetectedCommand {
 pub enum DetectionError {
     BoundaryLost,
 }
+/// The text after the command word. A line break ends the command word: the task pasted below it is
+/// the body of the same message, so the message is still a start.
 pub(super) fn command_prefix(text: &str) -> Option<&str> {
     let rest = text.strip_prefix("/autopilot")?;
-    if rest.is_empty() || rest.starts_with(' ') {
+    if rest.is_empty() || rest.starts_with(' ') || rest.starts_with(['\n', '\r']) {
         Some(rest)
     } else {
         None
@@ -66,7 +68,7 @@ pub fn detect_commands(
             }
             let text = message.text.trim();
             let rest = command_prefix(text)?;
-            let command = if rest.is_empty() {
+            let command = if rest.is_empty() || rest.starts_with(['\n', '\r']) {
                 Command::Start(None)
             } else if rest == " off" {
                 Command::Off
@@ -102,26 +104,63 @@ pub fn detect_commands(
     ))
 }
 
+fn is_result(message: &NormalizedMessage) -> bool {
+    message.role == Role::Assistant
+        && message.end_turn == Some(true)
+        && message.completion_status.as_deref() == Some("finished_successfully")
+}
+
 pub(super) fn latest_result(messages: &[NormalizedMessage]) -> Option<NormalizedMessage> {
-    messages
-        .iter()
-        .rev()
-        .find(|message| {
-            message.role == Role::Assistant
-                && message.end_turn == Some(true)
-                && message.completion_status.as_deref() == Some("finished_successfully")
-        })
-        .cloned()
+    messages.iter().rev().find(|message| is_result(message)).cloned()
+}
+
+/// The first finished answer of `messages`, the answer to a command that opened the chat.
+pub fn first_result(messages: &[NormalizedMessage]) -> Option<NormalizedMessage> {
+    messages.iter().find(|message| is_result(message)).cloned()
+}
+
+/// Pure: the task body of a command message, the text after the command word, trimmed. A body on the
+/// command line and one on the lines below it are both the task.
+pub fn task_body(text: &str) -> Option<&str> {
+    command_prefix(text.trim()).map(str::trim).filter(|body| !body.is_empty())
+}
+
+fn with_goal_text(mut message: NormalizedMessage) -> NormalizedMessage {
+    if message.text.trim().is_empty() {
+        message.text = message
+            .attachments
+            .iter()
+            .map(|file| file.name.as_str())
+            .filter(|name| !name.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if message.text.is_empty() {
+            message.text = "[Attachment]".into();
+        }
+    }
+    message
+}
+
+/// Pure: the goal of a command that opens the chat. The task body is the goal, with attachments
+/// named as the goal when the body is empty. None when the command carries no task.
+fn opening_goal(command: &NormalizedMessage) -> Option<NormalizedMessage> {
+    let mut goal = command.clone();
+    goal.text = task_body(&command.text).unwrap_or_default().to_owned();
+    (!goal.text.is_empty() || !goal.attachments.is_empty()).then(|| with_goal_text(goal))
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct InitialContext {
-    /// Full preceding branch for the summarizer; the hint supplements it.
+    /// Full preceding branch for the summarizer; the hint supplements it. A command that opens the
+    /// chat with a task gives its task body alone.
     pub preceding: Vec<NormalizedMessage>,
     pub hint: Option<String>,
     pub result: Option<NormalizedMessage>,
     pub goal: Option<NormalizedMessage>,
     pub blocked_reason: Option<String>,
+    /// The command has no earlier goal or result and carries its own task: its result is the first
+    /// finished answer after it, and until that answer exists the start waits (no block).
+    pub opens_chat: bool,
 }
 
 /// `previous_result` must be the last saved answer before this command, not its reply.
@@ -147,21 +186,22 @@ pub fn initial_context(
                 && (!message.text.trim().is_empty() || !message.attachments.is_empty())
         })
         .cloned()
-        .map(|mut message| {
-            if message.text.trim().is_empty() {
-                message.text = message
-                    .attachments
-                    .iter()
-                    .map(|file| file.name.as_str())
-                    .filter(|name| !name.trim().is_empty())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if message.text.is_empty() {
-                    message.text = "[Attachment]".into();
-                }
-            }
-            message
+        .map(with_goal_text);
+    // Only the first user message of a chat, with no earlier goal or result, takes its own task body.
+    let opens_chat = !preceding.iter().any(|message| message.role == Role::User);
+    if let (None, None) = (&goal, &result)
+        && opens_chat
+        && let Some(task) = opening_goal(&messages[end])
+    {
+        return Ok(InitialContext {
+            preceding: vec![task.clone()],
+            hint: hint.map(str::to_owned),
+            result: first_result(&messages[end + 1..]),
+            goal: Some(task),
+            blocked_reason: None,
+            opens_chat: true,
         });
+    }
     let blocked_reason = match (goal.is_some(), result.is_some()) {
         (false, false) => Some("Missing goal and result".into()),
         (false, true) => Some("Missing goal".into()),
@@ -174,5 +214,6 @@ pub fn initial_context(
         result,
         goal,
         blocked_reason,
+        opens_chat: false,
     })
 }

@@ -83,6 +83,20 @@ fn exact_start_after_trim() {
     );
 }
 #[test]
+fn command_word_alone_on_its_first_line_starts_with_the_task_below() {
+    // The task pasted under the command word is the body of the same message: the command is still a start.
+    for text in ["/autopilot\nЗадача из трёх шагов\n1. красный", "/autopilot\r\nзадача", "/autopilot\n\nзадача"] {
+        assert_eq!(
+            detect(&[user("a", text)], Some(""), &HashSet::new()).1,
+            vec![command("a", Command::Start(None))],
+            "{text:?}"
+        );
+    }
+    // A hint on the command line stays one line only, and a command that is not on the first line stays ignored.
+    assert!(detect(&[user("a", "/autopilot fix\nmore")], Some(""), &HashSet::new()).1.is_empty());
+    assert!(detect(&[user("a", "/autopilotoff\nx")], Some(""), &HashSet::new()).1.is_empty());
+}
+#[test]
 fn exact_off_after_trim() {
     assert_eq!(
         detect(
@@ -351,4 +365,71 @@ fn missing_command_boundary_is_error() {
         context(&[user("goal", "goal")], &HashSet::new(), None),
         Err(DetectionError::BoundaryLost)
     );
+}
+
+#[test]
+fn command_opening_the_chat_takes_the_task_below_as_goal() {
+    let messages = [user("cmd", "/autopilot\nзадача\n1. шаг"), answer("result")];
+    let ctx = context(&messages, &HashSet::new(), None).unwrap();
+    assert_eq!(ctx.goal.as_ref().map(|m| m.id.as_str()), Some("cmd"));
+    assert_eq!(ctx.goal.as_ref().map(|m| m.text.as_str()), Some("задача\n1. шаг"));
+    assert_eq!(ctx.result.as_ref().map(|m| m.id.as_str()), Some("result"));
+    assert_eq!(ctx.blocked_reason, None);
+    assert_eq!(ctx.preceding.len(), 1, "the summarizer history is the task body alone");
+}
+#[test]
+fn command_opening_the_chat_takes_the_hint_on_its_line_as_goal() {
+    let messages = [user("cmd", "/autopilot fix this"), answer("result")];
+    let ctx = context(&messages, &HashSet::new(), None).unwrap();
+    assert_eq!(ctx.goal.as_ref().map(|m| m.text.as_str()), Some("fix this"));
+    assert_eq!(ctx.blocked_reason, None);
+}
+#[test]
+fn command_opening_the_chat_waits_while_its_answer_runs() {
+    let mut running = answer("running");
+    running.end_turn = Some(false);
+    running.completion_status = None;
+    let ctx = context(
+        &[user("cmd", "/autopilot\nзадача"), running],
+        &HashSet::new(),
+        None,
+    )
+    .unwrap();
+    assert!(ctx.goal.is_some());
+    assert!(ctx.result.is_none());
+    assert_eq!(ctx.blocked_reason, None, "a running answer is a wait, not a block");
+}
+#[test]
+fn command_opening_the_chat_without_task_stays_blocked() {
+    let ctx = context(
+        &[user("cmd", "/autopilot"), answer("result")],
+        &HashSet::new(),
+        None,
+    )
+    .unwrap();
+    assert!(ctx.goal.is_none());
+    assert_eq!(ctx.blocked_reason.unwrap(), "Missing goal and result");
+}
+#[test]
+fn command_later_in_chat_keeps_goal_and_result_rules() {
+    let ctx = context(
+        &[user("goal", "goal"), user("cmd", "/autopilot\nзадача"), answer("reply")],
+        &HashSet::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(ctx.goal.as_ref().map(|m| m.id.as_str()), Some("goal"));
+    assert!(ctx.result.is_none(), "a reply to a command issued mid-chat is not the result");
+    assert!(ctx.blocked_reason.unwrap().contains("result"));
+}
+#[test]
+fn opening_command_is_not_opening_after_an_earlier_user_message() {
+    let ctx = context(
+        &[user("hello", "  "), user("cmd", "/autopilot\nзадача"), answer("reply")],
+        &HashSet::new(),
+        None,
+    )
+    .unwrap();
+    assert!(ctx.result.is_none());
+    assert!(ctx.blocked_reason.is_some());
 }

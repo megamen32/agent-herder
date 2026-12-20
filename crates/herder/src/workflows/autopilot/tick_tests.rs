@@ -419,7 +419,8 @@ fn autopilot_tick_rate_limited() {
 
 #[test]
 fn autopilot_tick_missing_answer_and_role_conflicts() {
-    let h = &history()[1..];
+    // A goal comes first, so this command is not the chat's opening task and still needs an answer.
+    let h = &[msg("goal", "goal"), msg("a", "/autopilot hint"), msg("reply", "ignored")];
     let (_, e) = step(record(), h, None, 0);
     assert!(matches!(&e[..],[Effect::NotifyPaused(reason),..] if reason==MISSING_ANSWER));
     for (s, l, other, ok) in [
@@ -553,4 +554,41 @@ fn autopilot_new_chat_with_truncated_history_keeps_its_entry_until_visible() {
         assert!(next.queue.is_empty() && next.active.is_none());
         c = next;
     }
+}
+
+#[test]
+fn autopilot_new_chat_command_with_task_below_its_word_is_not_skipped() {
+    // The first message of a new chat: the command word on its own line, the task below it, then the
+    // assistant's answer. The read window starts at the chat's beginning (fresh entry).
+    let reservation = roles();
+    let task = "/autopilot\nЗадача из трёх шагов\n1. красный";
+    let snapshot = ConversationSnapshot {
+        messages: vec![msg("cmd", task), msg("r1", "Красный. ШАГ 1 ГОТОВ")],
+        omitted: Some(false),
+        contiguous_tail_start: None,
+    };
+    let (c, _) = tick(ChatRecord::new("p", "c"), view_of(&snapshot, &reservation, Some(String::new())), 0);
+    assert_eq!(c.cursor.as_deref(), Some("r1"), "{c:?}");
+    let queued = c.queue.iter().any(|start| start.command_id == "cmd")
+        || c.active.as_ref().is_some_and(|active| active.start.command_id == "cmd");
+    assert!(queued, "the command on the first line must not be dropped: {c:?}");
+}
+
+#[test]
+fn autopilot_command_opening_the_chat_starts_once_its_first_answer_finished() {
+    let command = msg("cmd", "/autopilot\nсделать X");
+    let mut partial = msg("r1", "часть");
+    (partial.end_turn, partial.completion_status) = (Some(false), None);
+    let (c, e) = step(record(), &[command.clone(), partial], None, 10);
+    // A running first answer is a wait: no block, no claimed run.
+    assert!(e.is_empty() && c.active.is_none() && c.runtime.run.is_none());
+    assert_eq!((c.queue.len(), c.queue[0].blocked_reason.clone()), (1, None));
+    let (c, e) = step(c, &[command, msg("r1", "ответ")], None, 20);
+    assert!(
+        matches!(e.as_slice(), [Effect::AskSummarizer { result_id, prompt, .. }]
+            if result_id == "r1" && prompt.contains("сделать X") && prompt.contains("ответ")),
+        "{e:?}"
+    );
+    assert_eq!(c.runtime.run.as_ref().unwrap().result, "ответ");
+    assert_eq!(c.active.as_ref().unwrap().start.preceding[0].text, "сделать X");
 }

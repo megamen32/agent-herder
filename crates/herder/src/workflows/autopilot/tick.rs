@@ -307,6 +307,10 @@ fn reserve(
             .iter()
             .position(|s| s.blocked_reason.is_none())
             .unwrap_or(0);
+        // A start whose task opened the chat waits for its first answer: no run before it.
+        if chat.queue[index].is_awaiting() {
+            return false;
+        }
         let start = chat.queue.remove(index);
         chat.active = Some(Active {
             start,
