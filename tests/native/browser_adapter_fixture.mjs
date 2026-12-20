@@ -14,8 +14,7 @@ import { build as buildExtension } from "../../integrations/chrome/agent-herder/
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright-core");
 const [harness, originPort, evidenceDir, ...options] = process.argv.slice(2);
-let useExtension = false, modelPicker = false;
-let replyMode;
+let useExtension = false, modelPicker = false, replyMode;
 for (let i = 0; i < options.length; i++) {
   if (["--echo", "--repeat"].includes(options[i])) replyMode = options[i];
   else if (options[i] === "--extension") useExtension = true; else if (options[i] === "--model-picker") modelPicker = true;
