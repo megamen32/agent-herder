@@ -284,3 +284,39 @@ fn transition_guards_and_recovery() {
     j = decide(&j, &j, Observe(READY)).unwrap();
     assert!(decide(&j, &stale, Event).is_err());
 }
+
+#[test]
+fn lock_wait_is_short_and_bounded() {
+    use std::time::Duration;
+    assert_eq!(lock_wait(Duration::ZERO), Some(Duration::from_millis(5)));
+    assert_eq!(lock_wait(Duration::from_millis(249)), Some(Duration::from_millis(5)));
+    assert_eq!(lock_wait(Duration::from_millis(250)), None);
+}
+
+/// A process forked by another thread inherits the open lock descriptor until it execs,
+/// so the lock can look held for a moment after its real holder is gone.
+#[test]
+fn a_fork_in_flight_does_not_make_the_lease_look_held() {
+    use std::os::unix::process::CommandExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::{process::Command, sync::Arc, thread, time::Duration};
+    let dir = tempfile::tempdir().unwrap();
+    let lease = Store::new(dir.path(), "host", "account").unwrap();
+    lease.load().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let forker = {
+        let stop = stop.clone();
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let mut cmd = Command::new("true");
+                // Between fork and exec the child still holds every inherited descriptor.
+                unsafe { cmd.pre_exec(|| Ok(thread::sleep(Duration::from_millis(40)))) };
+                cmd.spawn().unwrap().wait().unwrap();
+            }
+        })
+    };
+    let failures = (0..4000).filter(|_| lease.load().is_err()).count();
+    stop.store(true, Ordering::Relaxed);
+    forker.join().unwrap();
+    assert_eq!(failures, 0);
+}
