@@ -5,16 +5,10 @@
 /// The longest title taken from a first message, in characters, before it is cut on a word.
 pub const TITLE_CHARS: usize = 60;
 
-const GENERIC: [&str; 8] = [
-    "herder",
-    "chatgpt",
-    "new chat",
-    "untitled",
-    "новый чат",
-    "новый чат chatgpt",
-    "новый чат deepseek",
-    "новый чат z.ai",
-];
+/// Placeholder titles. A provider's "New chat <name>" is caught by the prefix rule, so no
+/// provider name appears here.
+const GENERIC: [&str; 4] = ["herder", "new chat", "untitled", "новый чат"];
+const GENERIC_PREFIXES: [&str; 2] = ["new chat ", "новый чат "];
 
 pub fn session_title(
     native_title: Option<&str>,
@@ -36,16 +30,20 @@ fn squash(text: &str) -> String {
 
 fn meaningful(text: &str, id: &str) -> Option<String> {
     let lower = text.to_lowercase();
+    // Only a single identifier-shaped token is an id; prose that mentions `std::sync` is not.
+    let single_token = !text.contains(char::is_whitespace);
     let id_like = text == id
-        || lower.contains("::")
-        || lower.contains("%3a")
-        || lower.starts_with("session:")
-        || (!text.contains(' ')
-            && text.len() >= 16
-            && text
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || matches!(c, '-' | ':' | '%')));
-    (!text.is_empty() && !id_like && !GENERIC.contains(&lower.as_str())).then(|| text.to_owned())
+        || (single_token
+            && (lower.contains("::")
+                || lower.contains("%3a")
+                || lower.starts_with("session:")
+                || (text.len() >= 16
+                    && text
+                        .chars()
+                        .all(|c| c.is_ascii_hexdigit() || matches!(c, '-' | ':' | '%')))));
+    let generic =
+        GENERIC.contains(&lower.as_str()) || GENERIC_PREFIXES.iter().any(|p| lower.starts_with(p));
+    (!text.is_empty() && !id_like && !generic).then(|| text.to_owned())
 }
 
 fn cut_on_word(text: &str, max: usize) -> String {
@@ -96,7 +94,7 @@ mod tests {
                 "Проверка связи",
             ),
             (
-                Some("ChatGPT"),
+                Some("Untitled"),
                 Some("Проверка связи"),
                 "chatgpt::6b20",
                 "Проверка связи",
@@ -151,6 +149,19 @@ mod tests {
             (None, None, "chatgpt::6b2043af", "Чат 6b2043af"),
             (None, None, "", "Чат"),
             (None, Some("chatgpt::6b20"), "chatgpt::6b20", "Чат 6b20"),
+            // Prose that mentions a qualified name is a real first message, not an id.
+            (
+                None,
+                Some("Explain std::sync::Mutex poisoning"),
+                "chatgpt::6b20",
+                "Explain std::sync::Mutex poisoning",
+            ),
+            (
+                None,
+                Some("Почини route draft%3A в листинге"),
+                "chatgpt::6b20",
+                "Почини route draft%3A в листинге",
+            ),
         ];
         for (native, first, id, expected) in cases {
             assert_eq!(
