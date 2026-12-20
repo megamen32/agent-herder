@@ -319,3 +319,60 @@ fn autopilot_admission_retry_keeps_key_and_arguments() {
     assert_eq!(claimed.clone().active, claimed.active);
     assert_ne!(manual_key("p", "c", "a"), manual_key("p", "ca", ""));
 }
+
+fn awaiting_start(command: &str) -> Start {
+    Start {
+        command_id: command.into(),
+        manual_key: manual_key("p", "c", command),
+        hint: None,
+        preceding: vec![],
+        previous_answer: None,
+        blocked_reason: None,
+    }
+}
+fn unfinished(id: &str) -> NormalizedMessage {
+    let mut m = msg(id, Role::Assistant, "partial");
+    m.end_turn = Some(false);
+    m
+}
+
+#[test]
+fn autopilot_awaiting_start_takes_the_first_answer_after_its_command() {
+    let command = user("cmd", "/autopilot\ntask");
+    let cases: Vec<(Vec<NormalizedMessage>, Option<&str>, Option<&str>)> = vec![
+        (vec![command.clone()], None, None),
+        (vec![command.clone(), unfinished("r1")], None, None),
+        (vec![command.clone(), answer("r1"), answer("r2")], Some("r1"), None),
+        (vec![user("other", "hi"), answer("r1")], None, Some(TRUNCATED)),
+    ];
+    for (messages, expected, blocked) in cases {
+        let mut queue = vec![awaiting_start("cmd")];
+        fill_awaiting(&mut queue, &messages);
+        assert_eq!(queue[0].previous_answer.as_ref().map(|m| m.id.as_str()), expected);
+        assert_eq!(queue[0].blocked_reason.as_deref(), blocked);
+        assert_eq!(queue[0].is_awaiting(), expected.is_none() && blocked.is_none());
+    }
+}
+
+#[test]
+fn autopilot_start_answer_table() {
+    let context = |opens_chat: bool, result: Option<NormalizedMessage>, preceding: Vec<NormalizedMessage>| InitialContext {
+        preceding,
+        hint: None,
+        result,
+        goal: None,
+        blocked_reason: None,
+        opens_chat,
+    };
+    let cases = vec![
+        (context(true, None, vec![]), None, None, None),
+        (context(true, Some(answer("r1")), vec![]), None, Some("r1"), None),
+        (context(false, None, vec![answer("r0")]), None, Some("r0"), None),
+        (context(false, None, vec![]), None, None, Some(MISSING_ANSWER)),
+    ];
+    for (ctx, saved, expected, reason) in cases {
+        let (answer_found, blocked) = start_answer(&ctx, saved);
+        assert_eq!(answer_found.as_ref().map(|m| m.id.as_str()), expected);
+        assert_eq!(blocked.as_deref(), reason);
+    }
+}

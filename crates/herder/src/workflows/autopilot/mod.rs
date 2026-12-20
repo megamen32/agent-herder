@@ -4,12 +4,13 @@ mod baseline; mod pace; mod bezbrowser; mod edge; mod off; mod roles; mod discov
 
 use crate::adapters::chatgpt::{
     NormalizedMessage, Role,
-    autopilot_commands::{Command, DetectionError, detect_commands, initial_context},
+    autopilot_commands::{Command, DetectionError, InitialContext, detect_commands, first_result, initial_context},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 pub const MISSING_ANSWER: &str = "не вижу предыдущего ответа в хвосте переписки; отправьте в чат любое сообщение и дождитесь ответа";
+const TRUNCATED: &str = "Предыдущая история переписки усечена";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Start {
@@ -19,6 +20,14 @@ pub struct Start {
     pub preceding: Vec<NormalizedMessage>,
     pub previous_answer: Option<NormalizedMessage>,
     pub blocked_reason: Option<String>,
+}
+
+impl Start {
+    /// A queued start whose task opened the chat and whose first answer has not finished yet: it has
+    /// neither an answer nor a block, and it is not claimed until one of them is known.
+    pub fn is_awaiting(&self) -> bool {
+        self.previous_answer.is_none() && self.blocked_reason.is_none()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -102,6 +111,33 @@ pub fn previous_answer(
         .ok_or(MISSING_ANSWER)
 }
 
+/// Pure: the answer a new start waits for, and its block. A task that opens the chat takes the first
+/// finished answer after its command (None while it runs); any other start takes the last finished
+/// answer before its command, as before.
+fn start_answer(
+    context: &InitialContext,
+    saved: Option<&NormalizedMessage>,
+) -> (Option<NormalizedMessage>, Option<String>) {
+    if context.opens_chat {
+        return (context.result.clone(), None);
+    }
+    match previous_answer(&context.preceding, saved) {
+        Ok(answer) => (Some(answer), None),
+        Err(reason) => (None, Some(reason.to_owned())),
+    }
+}
+
+/// Pure: fills the answer of each awaiting start from the messages, the first finished answer after its
+/// command. A command that has left the messages can no longer find its answer, so it is blocked.
+fn fill_awaiting(queue: &mut [Start], messages: &[NormalizedMessage]) {
+    for start in queue.iter_mut().filter(|start| start.is_awaiting()) {
+        match messages.iter().position(|m| m.id == start.command_id) {
+            Some(end) => start.previous_answer = first_result(&messages[end + 1..]),
+            None => start.blocked_reason = Some(TRUNCATED.into()),
+        }
+    }
+}
+
 fn apply_messages(
     record: &ChatRecord,
     messages: &[NormalizedMessage],
@@ -130,18 +166,20 @@ fn apply_messages(
                     own_ids,
                     record.last_answer.as_ref(),
                 )?;
-                let answer = previous_answer(&context.preceding, record.last_answer.as_ref());
+                let (previous_answer, blocked_reason) =
+                    start_answer(&context, record.last_answer.as_ref());
                 next.queue.push(Start {
                     manual_key: manual_key(&record.profile, &record.chat, &command.id),
                     command_id: command.id,
                     hint,
                     preceding: context.preceding,
-                    previous_answer: answer.as_ref().ok().cloned(),
-                    blocked_reason: answer.err().map(str::to_owned),
+                    previous_answer,
+                    blocked_reason,
                 });
             }
         }
     }
+    fill_awaiting(&mut next.queue, messages);
     next.cursor = cursor;
     next.last_answer = previous_answer(messages, record.last_answer.as_ref()).ok();
     next.version += 1;
