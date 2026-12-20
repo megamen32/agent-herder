@@ -110,6 +110,7 @@ impl ServerHandler for ScopedTaskServer {
         let task_capable = ctx
             .client_capabilities()
             .is_some_and(|capabilities| capabilities.supports_tasks());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(40);
         let response = self.inner.call_tool(request, ctx).await?;
         let CallToolResponse::Complete(result) = &response else {
             return Ok(response);
@@ -131,7 +132,7 @@ impl ServerHandler for ScopedTaskServer {
                         serde_json::to_value(crate::error::Diagnostic::outcome_unknown(None))
                             .expect("static diagnostic");
                     diagnostic["task_ref"] = json!(id);
-                    return Ok(rmcp::model::CallToolResult::structured_error(diagnostic).into());
+                    return Ok(CallToolResult::structured_error(diagnostic).into());
                 }
             };
             let mut handle = CreateTaskResult::new(task.task.task);
@@ -139,11 +140,17 @@ impl ServerHandler for ScopedTaskServer {
             return Ok(handle.into());
         }
 
-        if is_create && content["state"] == "queued" {
-            return Ok(CallToolResult::structured(
-                json!({"state":"queued","effect":"pending","task_ref":id}),
-            )
-            .into());
+        if is_create {
+            if content["state"] != "queued"
+                && let Ok(result) =
+                    tokio::time::timeout_at(deadline, self.completed_tool_result(id, true)).await
+            {
+                return Ok(result.into());
+            }
+            let session = self
+                .authority
+                .create_session_ref(&self.identity, &self.grants, id);
+            return Ok(super::working::pending_create_result(id, session.as_deref()).into());
         }
         Ok(self.completed_tool_result(id, is_create).await.into())
     }

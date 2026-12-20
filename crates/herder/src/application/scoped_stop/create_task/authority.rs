@@ -145,6 +145,20 @@ impl ScopedAuthority {
             ),
         };
         let payload_hash = options.payload_hash(instance, specification);
+        // A conflicting replay can be rejected without waiting for the writer gate.
+        // Recheck under the gate below before publishing any new reservation.
+        if queuing {
+            let snapshot = self.read_snapshot()?;
+            let bound = super::super::create_recovery::queued_create_payload(
+                snapshot.connection(),
+                &principal.id,
+                instance,
+                request_key,
+            )?;
+            if bound.is_some_and(|hash| hash != payload_hash) {
+                return Err(GateError::IdempotencyConflict);
+            }
+        }
         let (_gate, writer) = self.lock_bounded(Self::ADMISSION_WAIT)?;
         let db = writer.connection();
         let bound = super::super::create_recovery::queued_create_payload(

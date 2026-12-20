@@ -3,6 +3,29 @@
 use rmcp::model::CallToolResult;
 use serde_json::json;
 
+pub(super) fn pending_create_result(id: &str, session: Option<&str>) -> CallToolResult {
+    let mut create = json!({"effect":"pending"});
+    if let Some(session) = session {
+        create["session_ref"] = json!(session);
+    }
+    CallToolResult::structured(json!({
+        "state":"queued", "effect":"pending", "task_ref":id, "create":create,
+        "retry":"safe_same_key"
+    }))
+}
+
+#[test]
+fn pending_exposes_only_a_bound_session() {
+    for session in [None, Some("session:bound")] {
+        let body = pending_create_result("ticket", session)
+            .structured_content
+            .unwrap();
+        assert_eq!(body["create"]["session_ref"].as_str(), session);
+        assert_eq!(body["create"]["effect"], "pending");
+        assert_eq!(body["task_ref"], "ticket");
+    }
+}
+
 /// The answer to a session_create whose task is still working. Once the child session
 /// exists the create itself is done: the caller gets the session and reads the
 /// first turn through `session_status`, `wait_await` or the parent callback. Before

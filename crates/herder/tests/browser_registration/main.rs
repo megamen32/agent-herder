@@ -15,9 +15,11 @@ use std::{
 };
 
 mod attachments;
+mod create_deadline;
 mod envelopes;
 mod fixture;
 mod registration;
+mod registration_failure;
 mod repeat;
 mod scripts;
 mod wire;

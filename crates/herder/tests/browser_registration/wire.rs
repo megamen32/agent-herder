@@ -7,6 +7,8 @@ pub(super) struct Wire {
     pub(super) stderr: PathBuf,
     pub(super) sequence: u64,
     pub(super) task_capable: bool,
+    /// Longest wait for one reply; the caller raises it for a slow adapter.
+    pub(super) timeout: Duration,
 }
 
 impl Wire {
@@ -73,6 +75,7 @@ impl Wire {
             stderr,
             sequence: 0,
             task_capable: true,
+            timeout: Duration::from_secs(15),
         }
     }
 
@@ -93,7 +96,7 @@ impl Wire {
         loop {
             let response = self
                 .output
-                .recv_timeout(Duration::from_secs(15))
+                .recv_timeout(self.timeout)
                 .unwrap_or_else(|error| {
                     panic!(
                         "wire response: {error}; stderr: {}",

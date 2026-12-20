@@ -365,7 +365,13 @@ where
             let identity = identity.clone();
             let principal_id = principal.id.clone();
             use super::super::create_prompt::CreatePromptOutcome;
-            let pending = if let Some(admission) = admission {
+            let pending_reply = |task: String| {
+                Some(CallToolResult::structured(with_warnings(
+                    json!({"_herder_create_task":task,"state":"queued"}),
+                    &model_warnings,
+                )))
+            };
+            let pending = if let Some((admission, deadline)) = admission {
                 let payload = match SendPayload::new(&prompt, &attachments) {
                     Ok(payload) => payload.with_settings(delivery_settings.as_ref()),
                     Err(reason) => {
@@ -377,6 +383,7 @@ where
                 let reservation = admission.reserve(
                     intent.clone(),
                     options.payload_hash(&instance, payload),
+                    deadline.is_none(),
                     || {
                         authority.record_create_task(
                             &identity,
@@ -392,10 +399,11 @@ where
                     },
                 );
                 match reservation {
-                    Ok((task, Some(reservation))) => Some((admission, task, reservation)),
-                    Ok((task, None)) => {
-                        return Some(CallToolResult::structured(
-                            with_warnings(json!({"_herder_create_task":task,"state":"queued"}), &model_warnings),
+                    Ok((task, Some(reservation))) => Some((admission, task, reservation, deadline)),
+                    Ok((task, None)) => return pending_reply(task),
+                    Err("idempotency_conflict") => {
+                        return Some(CallToolResult::structured_error(
+                            json!({"code":"idempotency_conflict","effect":"none","retry":"forbidden"}),
                         ));
                     }
                     Err(code) => {
@@ -408,6 +416,7 @@ where
                 None
             };
             let queued = pending.is_some();
+            let inline = matches!(&pending, Some((_, _, _, Some(_))));
             let execute = move || {
                 let payload = SendPayload::new(&prompt, &attachments)
                     .map_err(GateError::InvalidAttachments)?
@@ -471,15 +480,24 @@ where
                 )) {
                     Ok(outcome) => outcome,
                     Err(error) if queued => {
-                        let (code, effect, reason) = match error {
-                            GateError::InvalidAttachments(reason) => ("invalid_attachments", "none", Some(reason)),
-                            GateError::SettingsUnsupported => ("turn_settings_unsupported", "none", Some("turn_settings_unsupported")),
+                        let (code, effect, reason) = match &error {
+                            GateError::InvalidAttachments(reason) => {
+                                ("invalid_attachments", "none", Some(*reason))
+                            }
+                            GateError::SettingsUnsupported => (
+                                "turn_settings_unsupported",
+                                "none",
+                                Some("turn_settings_unsupported"),
+                            ),
                             GateError::AttachmentsUnsupported(reason) => {
-                                ("attachments_unsupported", "none", Some(reason))
+                                ("attachments_unsupported", "none", Some(*reason))
                             }
                             _ => ("create_outcome_unknown", "unknown", None),
                         };
-                        return record(CreatePromptOutcome::CreateQueueFailed { code, effect, reason });
+                        let recorded = record(CreatePromptOutcome::CreateQueueFailed {
+                            code, effect, reason,
+                        });
+                        return if inline { Err(error) } else { recorded };
                     }
                     Err(error) => return Err(error),
                 };
@@ -511,7 +529,18 @@ where
                 }
                 record(outcome)
             };
-            if let Some((admission, task, reservation)) = pending {
+            let run = if let Some((_, task, reservation, Some(deadline))) = pending {
+                // Keep the original slot and key until the worker records its receipt.
+                let active = crate::mcp::transport::retain_admission();
+                let worker = tokio::task::spawn_blocking(move || {
+                    let _guards = (active, reservation);
+                    execute()
+                });
+                match tokio::time::timeout_at(deadline, worker).await {
+                    Ok(run) => run,
+                    Err(_) => return pending_reply(task),
+                }
+            } else if let Some((admission, task, reservation, None)) = pending {
                 tokio::spawn(async move {
                     let active = admission.acquire().await;
                     let _ = tokio::task::spawn_blocking(move || {
@@ -526,11 +555,10 @@ where
                     })
                     .await;
                 });
-                return Some(CallToolResult::structured(
-                    with_warnings(json!({"_herder_create_task":task,"state":"queued"}), &model_warnings),
-                ));
-            }
-            let run = tokio::task::spawn_blocking(execute).await;
+                return pending_reply(task);
+            } else {
+                tokio::task::spawn_blocking(execute).await
+            };
             match run {
                 Ok(Ok(id)) => Some(CallToolResult::structured(
                     with_warnings(json!({"_herder_create_task":id}), &model_warnings),

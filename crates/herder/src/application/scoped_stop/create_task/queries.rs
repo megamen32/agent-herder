@@ -55,7 +55,8 @@ impl ScopedAuthority {
         let Caller::Principal(principal) = identity.caller() else {
             return None;
         };
-        let (_gate, writer) = self.lock().ok()?;
+        let writer = self.read_snapshot().ok()?;
+        writer.connection().execute_batch("BEGIN DEFERRED").ok()?;
         let raw: Option<String> = writer
             .connection()
             .query_row(
@@ -77,7 +78,16 @@ impl ScopedAuthority {
                 Action::Write,
             )
             .ok()?;
-        record.session_ref
+        record.session_ref.clone().or_else(|| {
+            recover_root_session(
+                writer.connection(),
+                &principal.id,
+                &record,
+                &self.generation,
+            )
+            .ok()
+            .flatten()
+        })
     }
 }
 impl ScopedAuthority {

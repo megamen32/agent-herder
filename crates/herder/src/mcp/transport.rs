@@ -191,6 +191,8 @@ pub(crate) struct ActiveRequest {
     id: u64,
     started: std::time::Instant,
     reason: Mutex<&'static str>,
+    /// `code` of an error reply, so the owner journal says why a call failed.
+    code: Mutex<Option<String>>,
 }
 
 mod active_request;
@@ -205,7 +207,7 @@ mod wire_protocol_tests;
 mod wire_tests;
 
 tokio::task_local! {
-    pub(crate) static QUEUED_CREATE: CreateAdmission;
+    pub(crate) static QUEUED_CREATE: (CreateAdmission, Option<tokio::time::Instant>);
     static ACTIVE_REQUEST: Arc<ActiveRequest>;
     static HOLD_ONLY_STOP: ();
 }
