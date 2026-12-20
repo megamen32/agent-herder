@@ -84,8 +84,7 @@ test('pending attachments preserve an empty draft and block navigation, input an
   const {page, call} = await fixture(t);
   const file = page.locator('input[type=file]');
   await file.setInputFiles({name: 'draft.txt', mimeType: 'text/plain', buffer: Buffer.from('draft')});
-  const refused = await call('open', {id: 'old'});
-  assert.deepEqual([refused.error, refused.blocker], ['preflight', 'open_unclean']);
+  assert.deepEqual(await call('open', {id: 'old'}).then(r => [r.error, r.blocker]), ['preflight', 'open_unclean']);
   assert.equal((await call('baseline')).error, 'preflight');
   assert.equal((await call('fill')).value, false);
   assert.equal(page.url(), origin + '/');
