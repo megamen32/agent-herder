@@ -47,6 +47,15 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     const editor = editors();
     return {rows: rows().map(row => row.id), editors: editor.length, text: editor.length === 1 ? editor[0].innerText : null};
   }
+  if (request.op === 'dotClear') {
+    const editor = editors();
+    if (editor.length !== 1 || (editor[0].innerText || '').trim() !== String(request.text).trim()) return {cleared: false};
+    editor[0].focus();
+    document.execCommand('selectAll', false);
+    document.execCommand('delete', false);
+    if ((editor[0].innerText || '').trim()) editor[0].replaceChildren();
+    return {cleared: !(editor[0].innerText || '').trim()};
+  }
   if (request.op === 'dotClick') {
     const editor = editors(), send = sends();
     if (editor.length !== 1 || send.length !== 1) fail('preflight', 'composer');

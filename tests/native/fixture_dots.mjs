@@ -18,8 +18,12 @@ export function said(messages, text, now) {
     { id: next(2), role: "user", account_user_id: DOT_SELF, content: { text: dotReply(text), attachments: [] }, created_at: at, deleted_at: null }];
 }
 
-function installDot(initial) {
+function installDot(initial, draft) {
   const main = document.querySelector("main"), editor = document.querySelector("[role=textbox]");
+  // Somebody's unsent draft, and every change of the composer reported to the fixture.
+  editor.textContent = draft;
+  const report = () => fetch("/__fixture/dots/editor", { method: "POST", body: JSON.stringify({ text: editor.innerText }) });
+  new MutationObserver(report).observe(editor, { childList: true, characterData: true, subtree: true });
   const render = rows => main.replaceChildren(...rows.map(row => {
     const article = document.createElement("article");
     article.className = "message-row" + (row.own ? " self" : "");
@@ -43,13 +47,14 @@ function installDot(initial) {
 export function createDots(enabled, getAccount) {
   let messages = said([], "Fixture Dot, are you there?", Date.UTC(2026, 11, 20, 10));
   const sends = [];
+  let draft = "", editor = null;
   const doc = { id: DOT_TBO, is_primary: true, status: "active", messaging_room_id: DOT_ROOM, owner_account_user_id: DOT_OWNER };
   const rows = () => messages.map(m => ({ id: m.id, own: m.account_user_id === DOT_OWNER, text: m.content.text }));
   const page = () => `<!doctype html><html data-theme-account-id="${getAccount()}" data-theme-user-id="fixture-user">
     <meta charset="utf-8"><title>Dot</title><main></main>
     <div contenteditable="true" role="textbox" aria-label="Message" style="min-height:20px"></div>
     <button type="button" aria-label="Send">Send</button>
-    <script>(${installDot})(${JSON.stringify(rows()).replaceAll("<", "\\u003c")});</script>`;
+    <script>(${installDot})(${JSON.stringify(rows()).replaceAll("<", "\\u003c")}, ${JSON.stringify(draft).replaceAll("<", "\\u003c")});</script>`;
   // Answers one fixture request; false when it is not a Dot request.
   async function route(method, path, request, json, response) {
     if (method === "GET" && path === "/backend-api/tbo") return json({ cursor: null, items: enabled ? [doc] : [] }), true;
@@ -61,15 +66,20 @@ export function createDots(enabled, getAccount) {
     if (method === "GET" && path === "/dots/" + DOT_TBO) {
       return response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(page()), true;
     }
-    if (method === "POST" && path === "/__fixture/dots/send") {
+    const body = async () => {
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk);
-      const { text } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    };
+    if (method === "POST" && path === "/__fixture/dots/editor") return editor = (await body()).text, json({}), true;
+    if (method === "POST" && path === "/__fixture/dots/send") {
+      const { text } = await body();
       sends.push(text);
       messages = said(messages, text, Date.now());
       return json(rows()), true;
     }
     return false;
   }
-  return { route, snapshot: () => ({ sends: [...sends], messages: messages.length }) };
+  // `draft`: what the composer holds when the Dot page next loads.
+  return { route, draft: text => (draft = text, true), snapshot: () => ({ sends: [...sends], messages: messages.length, editor }) };
 }

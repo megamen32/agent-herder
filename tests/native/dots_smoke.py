@@ -4,7 +4,8 @@
 The fixture runs with --dots (fixture_dots.mjs): the account has one Dot whose page is
 /dots/<64 hex>~<32 hex>, like pro100 on 20.12.2026. herder-browser runs on the
 bezbrowser transport (fake_bezbrowser.mjs), as in production. Over AHAP it must list
-the Dot as a session, read its room by author, send one message into the Dot page,
+the Dot as a session, read its room by author, send one message into the Dot page
+(past somebody's draft, which it must save and put back),
 return the room's own message id as the receipt, and read the Dot's reply back.
 Usage mirrors bezbrowser_smoke.py; --output must not exist.
 """
@@ -15,6 +16,7 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+import time
 from contextlib import ExitStack
 
 HERE = Path(__file__).resolve().parent
@@ -27,6 +29,7 @@ from browser_adapter_smoke import INSTANCE, NODE, JsonLines, check, exact, priva
 DOT_SESSION = "dot_" + "0123456789abcdef" * 4 + "_" + "fedcba9876543210" * 2  # DOT_TBO in fixture_dots.mjs
 FIRST = "Fixture Dot, are you there?"
 TEXT = "Dot smoke: one message from herder"
+DRAFT = "somebody's unsent words"
 
 
 def texts(rows):
@@ -70,12 +73,19 @@ def run(bins, output):
             ids = [row["id"] for row in rpc.call("listSessions", {"options": {"limit": 20}})]
             record["sessions"] = ids
             check(session in ids, f"the Dot is not listed: {ids}")
-            record["phase"] = "send into the Dot page"
+            record["phase"] = "send into the Dot page past somebody's draft"
+            fixture.call("dotDraft", {"text": DRAFT})
             sent = rpc.call("sendMessage", {"id": session, "options": {"queue": True, "activeTurnOnly": False,
                                                                        "message": TEXT, "inputId": "dot-smoke-1"}})
             record["sent"] = sent
             snapshot = fixture.call("snapshot")
             exact(snapshot["dots"]["sends"], [TEXT], "messages the Dot page received")
+            for _ in range(30):  # the page reports its composer asynchronously
+                if (snapshot["dots"]["editor"] or "").strip() == DRAFT:
+                    break
+                time.sleep(0.1)
+                snapshot = fixture.call("snapshot")
+            exact((snapshot["dots"]["editor"] or "").strip(), DRAFT, "the draft is back in the composer")
             record["phase"] = "read the reply"
             after = texts(rpc.call("getSessionMessages", {"id": session, "limit": 20}))
             exact(after[-2:], [("user", TEXT), ("assistant", "Dot heard: " + TEXT)], "the send and the Dot's reply")

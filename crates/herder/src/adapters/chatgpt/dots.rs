@@ -117,14 +117,26 @@ pub fn messages(page: &Value, own: &str) -> Vec<NormalizedMessage> {
         .collect()
 }
 
-/// Why the Dot composer (`{editors, text}` as the page reports it) cannot take a message now, as a
-/// composer blocker name; `None` when it is ready. A text already in it is somebody's draft.
-pub fn composer_blocker(state: &Value) -> Option<&'static str> {
+/// What the Dot composer (`{editors, text}` as the page reports it) needs before a send.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ComposerPlan {
+    Ready,
+    /// Somebody's draft is in it: save it, send, put it back (never a refusal).
+    SaveDraft(String),
+    /// No single editor to type into.
+    Unavailable,
+}
+
+pub fn composer_plan(state: &Value) -> ComposerPlan {
     if state["editors"] != 1 {
-        return Some("editor_unavailable");
+        return ComposerPlan::Unavailable;
     }
     let draft = state["text"].as_str().unwrap_or_default();
-    (!draft.chars().all(|c| c.is_whitespace() || c == '\u{200b}')).then_some("draft_foreign")
+    if draft.chars().all(|c| c.is_whitespace() || c == '\u{200b}') {
+        ComposerPlan::Ready
+    } else {
+        ComposerPlan::SaveDraft(draft.trim_end_matches('\n').to_owned())
+    }
 }
 
 /// The room answer has more messages than the page of it that was read.
@@ -282,17 +294,19 @@ mod tests {
     }
 
     #[test]
-    fn table_the_composer_takes_a_message_only_when_single_and_empty() {
+    fn table_a_draft_in_the_composer_is_saved_not_refused() {
+        use ComposerPlan::*;
         for (state, expected) in [
-            (json!({"editors": 1, "text": ""}), None),
-            (json!({"editors": 1, "text": "\n\u{200b} "}), None),
-            (json!({"editors": 1, "text": null}), None),
-            (json!({"editors": 1, "text": "someone typed"}), Some("draft_foreign")),
-            (json!({"editors": 0, "text": null}), Some("editor_unavailable")),
-            (json!({"editors": 2, "text": ""}), Some("editor_unavailable")),
-            (json!({}), Some("editor_unavailable")),
+            (json!({"editors": 1, "text": ""}), Ready),
+            (json!({"editors": 1, "text": "\n\u{200b} "}), Ready),
+            (json!({"editors": 1, "text": null}), Ready),
+            (json!({"editors": 1, "text": "someone typed\n"}), SaveDraft("someone typed".into())),
+            (json!({"editors": 1, "text": "two\nlines"}), SaveDraft("two\nlines".into())),
+            (json!({"editors": 0, "text": null}), Unavailable),
+            (json!({"editors": 2, "text": ""}), Unavailable),
+            (json!({}), Unavailable),
         ] {
-            assert_eq!(composer_blocker(&state), expected, "{state}");
+            assert_eq!(composer_plan(&state), expected, "{state}");
         }
     }
 

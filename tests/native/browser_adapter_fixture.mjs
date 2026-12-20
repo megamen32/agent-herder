@@ -590,7 +590,7 @@ try {
         result = true;
         break;
       case "switchAccount": account = accountName + "-other"; result = true; break;
-      case "holdNext": holdNext = true; result = true; break;
+      case "holdNext": holdNext = true; result = true; break; case "dotDraft": result = dots.draft(params.text); break;
       case "failNext": failNext = true; result = true; break;
       case "supersedeOnInput": supersedeOnInput = params.id; result = true; break;
       case "failedTurn": {

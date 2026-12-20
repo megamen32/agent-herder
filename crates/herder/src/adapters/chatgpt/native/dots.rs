@@ -119,21 +119,46 @@ impl ChatGptReader {
     /// Before the click every failure is `BeforeSend`/`Refused`; after it, only a receipt proves the
     /// send and its absence is `Unknown` (never retried here).
     pub(in crate::adapters::chatgpt) async fn submit_dot(&mut self, remote: &str, text: &str) -> Result<(String, String), BrowserSubmitError> {
-        use BrowserSubmitError::{BeforeSend, Refused, Unknown};
+        use BrowserSubmitError::{BeforeSend, Refused};
         let tbo = dots::tbo_id(remote).ok_or(BeforeSend)?;
         let page = format!("{ORIGIN}{}", dots::path(remote));
         if self.cdp.href().await.ok().as_ref().and_then(Value::as_str) != Some(page.as_str()) {
             return Err(BeforeSend);
         }
         let before = self.dots_op("dotComposer", json!({"tbo": tbo}), None).await.map_err(|_| BeforeSend)?;
-        if let Some(blocker) = dots::composer_blocker(&before) {
-            return Err(Refused(Refusal::composer(Some(blocker))));
+        let draft = match dots::composer_plan(&before) {
+            dots::ComposerPlan::Ready => None,
+            dots::ComposerPlan::Unavailable => return Err(Refused(Refusal::Editor)),
+            dots::ComposerPlan::SaveDraft(draft) => {
+                // Somebody's draft: take it out (only that exact text), send ours, then put it back.
+                let cleared = self.dots_op("dotClear", json!({"tbo": tbo, "text": draft}), None).await;
+                if !cleared.is_ok_and(|v| v["cleared"] == true) {
+                    return Err(Refused(Refusal::ForeignDraftSaveFailed));
+                }
+                eprintln!("warning: chatgpt Dot draft saved for the send; it is put back afterwards");
+                Some(draft)
+            }
+        };
+        let outcome = self.type_and_send_dot(&tbo, text, &before["rows"]).await;
+        if let Some(draft) = draft
+            && !self.restore_dot_draft(&tbo, &draft).await
+        {
+            eprintln!("warning: chatgpt Dot draft was not put back: {} chars", draft.chars().count());
         }
-        let ticket = format!("dot-{}", before["rows"].as_array().map_or(0, Vec::len));
+        outcome.map(|id| (remote.to_owned(), id))
+    }
+
+    async fn type_dot(&mut self, tbo: &str, text: &str, ticket: &str) -> Result<(), ChatGptReadError> {
         let args = json!({"op": "dotComposer", "tbo": tbo, "scope": self.account_scope, "cdpInput": true,
             "text": text, "ticket": ticket, "cachePolicy": {"maxAge": 30_000, "reuse": 15_000}});
         let fill = format!("/* herder.chatgpt.dotFill */\n({NATIVE})({DOTS},\n{args})");
-        self.cdp.site("fill", args, || fill).await.map_err(|_| BeforeSend)?;
+        self.cdp.site("fill", args, || fill).await.map(|_| ()).map_err(ChatGptReadError::Cdp)
+    }
+
+    async fn type_and_send_dot(&mut self, tbo: &str, text: &str, before: &Value) -> Result<String, BrowserSubmitError> {
+        use BrowserSubmitError::{BeforeSend, Refused, Unknown};
+        let ticket = format!("dot-{}", before.as_array().map_or(0, Vec::len));
+        self.type_dot(tbo, text, &ticket).await.map_err(|_| BeforeSend)?;
         let click = self.dots_op("dotClick", json!({"tbo": tbo, "text": text}), None).await.map_err(|error| match error {
             ChatGptReadError::ComposerPreflight(reason) => Refused(reason),
             _ => Unknown,
@@ -146,11 +171,17 @@ impl ChatGptReader {
         while Instant::now() < deadline {
             sleep(RECEIPT_POLL).await;
             if let Ok(rows) = self.dots_op("dotRows", json!({"tbo": tbo}), None).await
-                && let Some(id) = dots::receipt(&before["rows"], &rows["rows"], text)
+                && let Some(id) = dots::receipt(before, &rows["rows"], text)
             {
-                return Ok((remote.to_owned(), id));
+                return Ok(id);
             }
         }
         Err(Unknown)
+    }
+
+    /// Put a saved draft back into the Dot composer, only while it is empty (best effort).
+    async fn restore_dot_draft(&mut self, tbo: &str, draft: &str) -> bool {
+        let Ok(state) = self.dots_op("dotComposer", json!({"tbo": tbo}), None).await else { return false };
+        dots::composer_plan(&state) == dots::ComposerPlan::Ready && self.type_dot(tbo, draft, "dot-draft").await.is_ok()
     }
 }
