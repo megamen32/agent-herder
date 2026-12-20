@@ -4,7 +4,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 #[test]
 fn zcode_launcher_caps_match_its_initialize_handshake() {
     let caps =
-        crate::domain::harness_caps::HarnessCaps::from_init(&profile(false).initialize_result())
+        crate::domain::harness_caps::HarnessCaps::from_init(&profile(false, &[]).initialize_result())
             .unwrap();
     assert!(
         caps.stop_fence
@@ -159,7 +159,7 @@ fn existing_runtime_only() {
 
 #[test]
 fn archive_session_is_advertised_by_the_observer_profile() {
-    let methods = profile(false).initialize_result()["capabilities"]["methods"].clone();
+    let methods = profile(false, &[]).initialize_result()["capabilities"]["methods"].clone();
     assert!(
         methods
             .as_array()
@@ -171,7 +171,7 @@ fn archive_session_is_advertised_by_the_observer_profile() {
 
 #[test]
 fn permission_methods_are_advertised_by_the_observer_profile() {
-    let methods = profile(false).initialize_result()["capabilities"]["methods"].clone();
+    let methods = profile(false, &[]).initialize_result()["capabilities"]["methods"].clone();
     let methods = methods.as_array().unwrap();
     for name in ["getPermissionState", "respondPermission", "setPermissions"] {
         assert!(methods.iter().any(|m| m == name), "{name}");
@@ -265,7 +265,7 @@ fn cold_read_is_advertised_only_with_its_source_and_fails_open_when_runtime_is_a
             .build()
             .unwrap();
         let mut out = vec![];
-        stdio::serve(&profile(cold), &input[..], &mut out, |call| {
+        stdio::serve(&profile(cold, &[]), &input[..], &mut out, |call| {
             rt.block_on(observer.invoke(call, &|_| None))
         })
         .unwrap();

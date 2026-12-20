@@ -171,3 +171,12 @@
 - [ ] `docs/rust-quota.md`: уточнить гарантию частичной инвентаризации OpenCodex (`inventory_too_large` без `inventory_partial`).
 - [ ] OpenCodex остаётся `stale` из-за `hub_relay_credential_unavailable` (herder не получает relay-доступ); неактуально, пока лимиты opencodex недоступны.
 - [ ] Автопилот: роли аккаунта (`session:…` у summarizer и leader) не переводятся в id чатов в `tick_edge.rs` (у `WorkflowApplication` нет доступа к `SessionRegistry`), поэтому защита «чат — служебная роль» неактивна; сейчас это видно предупреждением `role session(s) not resolved` в каждом ответе тика. Нужно передать путь к хранилищу сессий в `WorkflowApplication` и подставить `resolve` вместо `[None, None]`.
+
+# ZCode AHAP: остатки PR-F (Writer в бинаре `herder_zcode_ahap`)
+
+- [ ] Стоп-удержание (human stop) не читается бинарём: `write_serve` передаёт `held = false`. Источник — `human_stop_held` из `application/scoped_stop/authority_scope.rs`, нужен контекст identity и grants. Пока он не подключён, бинарь нельзя регистрировать с записями (PR-I). Это расхождение с TS `isHeld`.
+- [ ] Вложения (`options.images`) не доходят до envelope Writer: `queue/delivery.rs` не расширяется, `send_attachments::with_attachments` ждёт вызова в точке envelope. Пока запрос с картинками отклоняется явно.
+- [ ] Sync-путь (`queue: false`) не ждёт старта хода (`waitForTurnStart`, TS `zcode.ts` 2620-2647) и не возвращает `nativeInputMessageId`.
+- [ ] Наблюдение падения супервизора (`Writer.crash`) и `workspaceCrashBoundary` не подключены: `crash` всегда пусто.
+- [ ] Супервизор должен задавать `AHAP_ZCODE_STATE_DIR` и `AHAP_ZCODE_LEASE_GENERATION` для своего поколения (PR-I). Без них процесс отдаёт только чтение.
+- [ ] Smoke без нативного сервера: отказ записи проверен при владельце журнала не Rust. Живой путь `sendMessage` на dev-инстансе не проверен.

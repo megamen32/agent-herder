@@ -44,6 +44,11 @@ impl QueueSubscription {
         Ok(can_send(&self.transport.read_loaded().await?))
     }
 
+    /// Fresh loaded session document: the runtime and messages for the permission gate.
+    pub async fn loaded(&mut self) -> Result<Value, Error> {
+        self.transport.read_loaded().await
+    }
+
     pub async fn close(self) {
         self.transport.close().await;
     }

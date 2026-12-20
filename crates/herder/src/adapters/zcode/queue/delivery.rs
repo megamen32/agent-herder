@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::io;
 use tokio::runtime::Runtime;
 
-const AUTO: &str = "agent-herder:auto:";
+pub(crate) const AUTO: &str = "agent-herder:auto:";
 const DENIED: Fault = Fault { code: -32000, message: "ZCode precondition failed", data: None };
 const UNKNOWN: Fault = Fault { code: -32001, message: "UNKNOWN: do not retry ZCode mutation", data: None };
 type Reply = Result<Value, Fault>;
@@ -186,7 +186,7 @@ pub struct Writer<'a> {
     pub stopped: &'a dyn Fn(&str) -> bool,
     pub crash: &'a dyn Fn(&str, &str) -> Option<Crash>,
 }
-type Drafts = HashMap<String, (ZcodeConnection, Value)>;
+pub(crate) type Drafts = HashMap<String, (ZcodeConnection, Value)>;
 
 impl Writer<'_> {
     fn interrupted(&self, rt: &Runtime, j: &Journal, sid: &str, b: &Value, now: u64) -> Option<()> {
@@ -223,7 +223,7 @@ impl Writer<'_> {
         stdio::serve(&profile, io::stdin().lock(), io::stdout().lock(), |call| self.invoke(&rt, &mut drafts, call))
     }
 
-    fn invoke(&self, rt: &Runtime, drafts: &mut Drafts, call: &Call) -> Reply {
+    pub(crate) fn invoke(&self, rt: &Runtime, drafts: &mut Drafts, call: &Call) -> Reply {
         let j = self.lease.load().map_err(|_| DENIED)?;
         let p = &call.params;
         let o = p.options.as_ref().unwrap_or(&Value::Null);
