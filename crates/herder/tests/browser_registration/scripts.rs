@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const ADAPTER: &str = r##"import base64,hashlib,json,os,sys
+pub(super) const ADAPTER: &str = r##"import base64,hashlib,json,os,sys,time
 harness=os.environ['AHAP_HARNESS']
 profile=os.environ.get('AHAP_BROWSER_PAGE_ID', harness)
 home=os.environ['HOME']
@@ -38,7 +38,16 @@ for line in sys.stdin:
   value={'ok':True,'admitted':True,'nativeInputMessageId':mid,
          'inputId':p['options']['inputId'],'sessionId':p['id'],'harness':harness}
  elif method=='createSession':
-  assert profile=='uploads' and 'attachments' not in p['options']
+  assert profile in ('uploads','tab-limit') and 'attachments' not in p['options']
+  if profile=='tab-limit':
+   # Live 20.12: a full ChatGPT profile waits for a tab, then asks the owner.
+   time.sleep(50)
+   blocker={'route':'/c/leased','state':'leased','tab_id':7,'title':'busy'}
+   with open(trace,'a') as stream: stream.write(json.dumps(row)+'\n')
+   print(json.dumps({'jsonrpc':'2.0','id':r['id'],'error':{'code':-32000,'message':'ChatGPT tab limit reached',
+    'data':{'outcome':'not_submitted','reason':'chatgpt_tab_limit','ask':True,'details':{'limit':8,'open':8,'manual_tabs':0,
+    'waited_seconds':50,'oldest':blocker,'blockers':[{'route':'/','state':'anchor','tab_id':1,'title':'anchor'},blocker]}}}}),flush=True)
+   continue
   value={'id':'created-native','harness':harness}
  else: raise AssertionError('Unexpected AHAP method '+method)
  with open(trace,'a') as stream: stream.write(json.dumps(row)+'\n')

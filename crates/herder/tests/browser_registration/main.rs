@@ -15,6 +15,7 @@ use std::{
 };
 
 mod attachments;
+mod create_deadline;
 mod envelopes;
 mod fixture;
 mod registration;
