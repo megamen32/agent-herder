@@ -37,6 +37,13 @@ fn scan_interval_retries_gate_contention_on_next_driver_tick() {
     );
 }
 
+/// Owner state is private by contract (0600). A fixture must not inherit the caller's umask:
+/// under 0002 a plain write is group-writable and the guard rightly refuses it.
+fn write_private(path: &Path, contents: &str) {
+    fs::write(path, contents).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
 pub(super) struct TestState(pub(super) PathBuf);
 
 impl TestState {
@@ -53,7 +60,7 @@ impl TestState {
 
     fn write_disarm(&self, document: Value) {
         let temporary = self.0.join("new-disarm.json");
-        fs::write(&temporary, document.to_string()).unwrap();
+        write_private(&temporary, &document.to_string());
         fs::rename(temporary, self.0.join("automation-disarm.json")).unwrap();
     }
 }
@@ -357,11 +364,7 @@ fn recovery_handoff_rereads_owner_disarm_in_native_permit() {
         },
     };
     let settings_path = state.0.join("session-autostart.json");
-    fs::write(
-        &settings_path,
-        r#"{"version": 8, "enabled": true, "sessions": []}"#,
-    )
-    .unwrap();
+    write_private(&settings_path, r#"{"version": 8, "enabled": true, "sessions": []}"#);
     let address = SessionAddress {
         instance: control.instance.clone(),
         native_session_id: "test-session".into(),
