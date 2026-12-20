@@ -389,7 +389,7 @@ struct NoTab {
 impl BrowserMcp for NoTab {
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
         let tab = args["tabId"].as_u64().unwrap_or(0);
-        let on_chat = self.navigated.lock().unwrap().contains(&tab);
+        let on_chat = self.navigated.lock().unwrap().contains(&tab) || tab == 777;
         Ok(match tool {
             // The one tab the profile has: a blank home page (the anchor).
             "browser_tabs" if args["action"] == "list" => json!({"browserId":args["browserId"],"routeLabelsVersion":1,"leases":[],
@@ -568,5 +568,23 @@ async fn a_draft_is_described_from_the_store_alone_while_the_runner_is_busy_with
     assert_eq!(row["id"], id.as_str());
     assert_eq!(browser.created.load(Ordering::SeqCst), created, "no tab is touched");
     assert!(matches!(Sessions::local_row(&config, REMOTE), Err(RpcError::Unavailable)), "a remote chat needs its tab");
+    sessions.close().await;
+}
+
+#[tokio::test]
+async fn the_activity_of_a_chat_is_read_from_an_open_tab_that_shows_it() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-shown");
+    *browser.chat_tab_says.lock().unwrap() = Some("hello".into());
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let draft = sessions.drafts.create("fixture").unwrap();
+    sessions.drafts.begin(&draft.id).unwrap();
+    sessions.drafts.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-404").unwrap();
+    let id = config.provider.public_draft(&draft);
+    let created = browser.created.load(Ordering::SeqCst);
+    let row = sessions.get(&config, &id).await.unwrap();
+    assert_eq!(row["status"], "idle", "a tab shows the chat, so its page is asked: {row}");
+    assert_ne!(row["meta"]["noOpenTab"], true);
+    assert_eq!(browser.created.load(Ordering::SeqCst), created, "a status read opens nothing");
     sessions.close().await;
 }
