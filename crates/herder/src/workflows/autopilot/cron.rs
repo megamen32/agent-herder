@@ -14,7 +14,7 @@ use super::{
 use crate::adapters::cdp::CdpTargetIdentity;
 use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
 use crate::application::browser_chat_parent::BrowserMcp;
-use std::{io, sync::Arc};
+use std::{collections::BTreeMap, io, sync::Arc};
 
 /// One sweep at a time in this process. A tick loads its pace, reads and saves the pace; a second tick
 /// that started meanwhile would load the same stale pace and read the same chats in parallel.
@@ -143,6 +143,16 @@ fn next_pace(
     Pace { backoff, last_read_ms: stamped.last_read_ms, last_failure: failure.or(stamped.last_failure) }
 }
 
+/// Pure: the stored read times a sweep keeps. A successful listing keeps the chats it named; a failed
+/// listing (`None`) names none, so it keeps every stored read time: otherwise the read gap after the
+/// last read would be forgotten during the pause.
+pub fn retained_read_keys(listed: Option<&[String]>, stored: &BTreeMap<String, u64>) -> Vec<String> {
+    match listed {
+        Some(listed) => listed.to_vec(),
+        None => stored.keys().cloned().collect(),
+    }
+}
+
 /// Pure: the warnings of a sweep that leaves its account paused. Each chat keeps its own warning,
 /// then the pause line names the stored reason of the last failure.
 pub fn paused_sweep_warnings(profile: &str, sweep: &Sweep) -> Vec<String> {
@@ -181,10 +191,8 @@ pub async fn tick<B: PaceStore, C: Fn() -> u64 + Sync>(
     if let Gate::Wait { until_ms } = gate(true, &pace, now_ms) {
         return Ok(Outcome::Paused { until_ms, last_failure: pace.last_failure });
     }
-    // `keep` names the chats whose stored read times survive this sweep; `listed` counts the chats the
-    // listing named. A failed listing names none, but it must keep every stored read time: otherwise
-    // the read gap after the last read would be forgotten during the pause.
-    let (found, read, keep, listed, waiting, read_started_ms) = match discovery::discover(mcp, identity, account, &pace, &clock, active).await {
+    // `listing` is the chats the listing named, or None when the listing failed (see `retained_read_keys`).
+    let (found, read, listing, listed, waiting, read_started_ms) = match discovery::discover(mcp, identity, account, &pace, &clock, active).await {
         Ok(Discovery { chats, listed, read, details, waiting, read_started_ms }) => {
             let found: Vec<Found> = chats
                 .into_iter()
@@ -194,17 +202,17 @@ pub async fn tick<B: PaceStore, C: Fn() -> u64 + Sync>(
                 })
                 .collect();
             let count = listed.len();
-            (found, read, listed, count, waiting, read_started_ms)
+            (found, read, Some(listed), count, waiting, read_started_ms)
         }
         Err(failure) => {
             let found = vec![Found { profile: profile.to_owned(), chat: None, result: Err(failure.error), detail: Some(failure.detail) }];
-            let stored: Vec<String> = pace.last_read_ms.keys().cloned().collect();
-            (found, Vec::new(), stored, 0, Vec::new(), None)
+            (found, Vec::new(), None, 0, Vec::new(), None)
         }
     };
     let ended_ms = clock();
     let readings: Vec<Reading> = found.iter().map(|item| reading(&item.result)).collect();
     let started_ms = read_started_ms.unwrap_or(ended_ms);
+    let keep = retained_read_keys(listing.as_deref(), &pace.last_read_ms);
     let next = next_pace(pace.clone(), ended_ms, &readings, &read, started_ms, &keep, failure_note(&found, ended_ms));
     if next != pace {
         store.save(profile, &next)?;

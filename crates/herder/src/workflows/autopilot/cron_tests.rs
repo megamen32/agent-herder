@@ -438,3 +438,22 @@ fn autopilot_cron_owner_cooldown_without_retry_keeps_the_exponential_rule() {
     let Outcome::Swept(first) = block(tick(true, &store, || 0, &tokio::sync::Mutex::new(()), Arc::new(Unknown), identity(), "maha", "acct", &[])).unwrap() else { panic!("runs") };
     assert_eq!(first.backoff, Backoff { failures: 1, until_ms: 60_000 });
 }
+
+#[test]
+fn autopilot_cron_retained_read_keys_table() {
+    let stored = BTreeMap::from([("a".to_owned(), 1_u64), ("b".to_owned(), 2_u64)]);
+    let cases: Vec<(Option<Vec<String>>, Vec<&str>, &str)> = vec![
+        (
+            Some(vec!["a".to_owned(), "c".to_owned()]),
+            vec!["a", "c"],
+            "successful listing keeps the listed chats only",
+        ),
+        (Some(Vec::new()), Vec::new(), "successful empty listing keeps no read time"),
+        (None, vec!["a", "b"], "failed listing keeps every stored read time"),
+    ];
+    for (listing, expected, why) in cases {
+        let expected: Vec<String> = expected.into_iter().map(str::to_owned).collect();
+        assert_eq!(retained_read_keys(listing.as_deref(), &stored), expected, "{why}");
+    }
+    assert_eq!(retained_read_keys(None, &BTreeMap::new()), Vec::<String>::new(), "no stored times, nothing kept");
+}
