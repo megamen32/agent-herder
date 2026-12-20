@@ -114,6 +114,7 @@ async fn a_source_that_stalls_after_a_good_read_keeps_its_rows_for_every_harness
     // One permit: the first read answers, every later read stalls past the 2 s deadline.
     let codex_gate = Arc::new(Semaphore::new(1));
     let opencode_gate = Arc::new(Semaphore::new(1));
+    let strict_gate = Arc::new(Semaphore::new(1));
     let codex = server_with(&authority, Some(codex_gate.clone()));
     let panel = Panel {
         sources: Arc::new(vec![
@@ -124,6 +125,14 @@ async fn a_source_that_stalls_after_a_good_read_keeps_its_rows_for_every_harness
                 "opencode",
                 server_with(&authority, Some(opencode_gate.clone())),
             ),
+            // A source that opted out of the stale fallback disappears instead.
+            Source::new(
+                "strict-1",
+                "node",
+                "zcode",
+                server_with(&authority, Some(strict_gate.clone())),
+            )
+            .with_cache_on_failure(false),
         ]),
         server: codex,
         harness: "codex".into(),
@@ -132,10 +141,11 @@ async fn a_source_that_stalls_after_a_good_read_keeps_its_rows_for_every_harness
     let Json(warm) = chats::list(State(panel.clone()), Query(vec![]))
         .await
         .unwrap();
-    assert_eq!(warm["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(warm["sessions"].as_array().unwrap().len(), 3, "{warm}");
     let Json(page) = chats::list(State(panel), Query(vec![])).await.unwrap();
     codex_gate.close();
     opencode_gate.close();
+    strict_gate.close();
     assert_eq!(page["sessions"].as_array().unwrap().len(), 2, "{page}");
     for instance in ["codex-1", "opencode-1"] {
         let entry = page["degraded"]
@@ -148,4 +158,11 @@ async fn a_source_that_stalls_after_a_good_read_keeps_its_rows_for_every_harness
         assert_eq!(entry["cached"], true);
         assert!(entry["stale_ms"].as_u64().is_some(), "{entry}");
     }
+    let strict = page["degraded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["instance"] == "strict-1")
+        .unwrap_or_else(|| panic!("no degraded entry for strict-1: {page}"));
+    assert_eq!(strict["cached"], false, "{strict}");
 }

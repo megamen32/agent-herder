@@ -1,6 +1,6 @@
-use super::{catalog, json, Arc, Panel, ScopedTaskServer, Value};
+use super::{Arc, Panel, ScopedTaskServer, Value, catalog, json};
 use std::time::{Duration, Instant};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{Mutex, watch};
 
 type Rows = Vec<Value>;
 type Read = Result<Rows, &'static str>;
@@ -36,10 +36,14 @@ pub(super) struct Listing {
 fn wait(elapsed_ms: u128) -> Duration {
     Duration::from_millis(2000u128.saturating_sub(elapsed_ms) as u64)
 }
-// Stale-while-revalidate: a failed read may fall back to the last good snapshot,
-// whatever its age. The source's own flag decides; the harness name never does.
-fn cached_rows(error: &str, cache_on_failure: bool) -> bool {
-    cache_on_failure && transient(error)
+/// How long a last good snapshot may stand in for a stalled read. Cached rows skip the
+/// grant projection of a fresh read, so a revoked session stays visible at most this long.
+const MAX_STALE: Duration = Duration::from_secs(15 * 60);
+
+// Stale-while-revalidate: a failed read may fall back to the last good snapshot for a
+// bounded time. The source's own flag decides; the harness name never does.
+fn cached_rows(error: &str, age: Duration, cache_on_failure: bool) -> bool {
+    cache_on_failure && transient(error) && age <= MAX_STALE
 }
 
 fn merge<'a>(
@@ -63,9 +67,13 @@ fn merge<'a>(
                 list.rows.extend(rows);
             }
             Err(error) => {
-                let fallback = observation
-                    .cache
-                    .filter(|_| cached_rows(error, observation.cache_on_failure));
+                let fallback = observation.cache.filter(|(at, _)| {
+                    cached_rows(
+                        error,
+                        now.saturating_duration_since(*at),
+                        observation.cache_on_failure,
+                    )
+                });
                 list.degraded.push(match &fallback {
                     Some((at, _)) => json!({
                         "instance":instance,
@@ -153,6 +161,13 @@ impl Source {
             cache_on_failure: true,
             state: Arc::default(),
         }
+    }
+
+    /// A source whose rows must never outlive a failed read (its grants cannot be
+    /// re-checked without one) opts out of the stale fallback here.
+    pub fn with_cache_on_failure(mut self, cache_on_failure: bool) -> Self {
+        self.cache_on_failure = cache_on_failure;
+        self
     }
 
     async fn read(&self) -> Result<Snapshot, &'static str> {
@@ -367,17 +382,20 @@ mod tests {
 
     #[test]
     fn cached_rows_table() {
-        for (error, cache_on_failure, expected) in [
-            ("timeout", true, true),
-            ("timeout", false, false),
-            ("session_list_transport", true, true),
-            ("owner_read_timeout", true, true),
-            ("owner_read_timeout", false, false),
-            ("owner_refused", true, false),
-            ("worker_failed", true, false),
+        let fresh = Duration::from_secs(5);
+        for (error, age, cache_on_failure, expected) in [
+            ("timeout", fresh, true, true),
+            ("timeout", fresh, false, false),
+            ("timeout", MAX_STALE, true, true),
+            ("timeout", MAX_STALE + Duration::from_secs(1), true, false),
+            ("session_list_transport", fresh, true, true),
+            ("owner_read_timeout", fresh, true, true),
+            ("owner_read_timeout", fresh, false, false),
+            ("owner_refused", fresh, true, false),
+            ("worker_failed", fresh, true, false),
         ] {
             assert_eq!(
-                cached_rows(error, cache_on_failure),
+                cached_rows(error, age, cache_on_failure),
                 expected,
                 "{error} {cache_on_failure}"
             );
@@ -404,10 +422,10 @@ mod tests {
     }
 
     #[test]
-    fn stale_snapshot_is_served_at_any_age_when_allowed() {
+    fn stale_snapshot_is_served_within_the_bound_when_allowed() {
         let cached = vec![json!({"id":"old"})];
-        let at = Instant::now();
-        let now = at + Duration::from_secs(3600);
+        let at = Instant::now() + MAX_STALE;
+        let now = at + Duration::from_secs(600);
         let list = merge(
             [
                 observed("a", Ok(vec![json!({"id":"fresh"})]), None, true),
@@ -418,7 +436,13 @@ mod tests {
                     Some((at - Duration::from_secs(1), cached.clone())),
                     false,
                 ),
-                observed("d", Err("owner_refused"), Some((at, cached)), true),
+                observed("d", Err("owner_refused"), Some((at, cached.clone())), true),
+                observed(
+                    "e",
+                    Err("timeout"),
+                    Some((now - MAX_STALE - Duration::from_secs(1), cached)),
+                    true,
+                ),
             ],
             now,
         );
@@ -426,9 +450,10 @@ mod tests {
         assert_eq!(
             list.degraded,
             [
-                json!({"instance":"b","error":"timeout","cached":true,"stale_ms":3_600_000u64}),
+                json!({"instance":"b","error":"timeout","cached":true,"stale_ms":600_000u64}),
                 json!({"instance":"c","error":"session_list_transport","cached":false}),
                 json!({"instance":"d","error":"owner_refused","cached":false}),
+                json!({"instance":"e","error":"timeout","cached":false}),
             ]
         );
     }
