@@ -1,5 +1,5 @@
 pub(crate) fn diag_emit(line: &str) { diag::emit(line); }
-mod dots; mod dots_page; mod rendered; mod reopen; mod turn_signals; mod foreign_draft; mod network_step; mod model; mod model_step; mod receipt_step; mod diag;
+mod dots; mod dots_page; mod rendered; mod refresh; mod reopen; mod turn_signals; mod foreign_draft; mod network_step; mod model; mod model_step; mod receipt_step; mod diag;
 use std::{hash::{BuildHasher, RandomState}, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -399,10 +399,10 @@ impl ChatGptReader {
         if conversation_id.is_none() && let Some((priors, until)) = prior_homes {
             baseline["priorHomes"] = json!(priors); baseline["clearBefore"] = until.into();
         }
-        let value = self
-            .native("baseline", baseline)
-            .await
-            .map_err(baseline_error)?;
+        let value = match self.native("baseline", baseline.clone()).await {
+            Err(error) if refresh::should_reload(conversation_id, &error) => self.baseline_after_reload(baseline, error).await,
+            other => other,
+        }.map_err(baseline_error)?;
         let before: Vec<String> = serde_json::from_value(value).map_err(|_| Refused(Refusal::Baseline))?;
         if before.len() > 180
             || before.iter().any(|id| !native_id(id))
