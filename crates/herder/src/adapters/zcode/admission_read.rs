@@ -1,5 +1,6 @@
 //! Effect edge of `getMessageAdmission`: one bounded `readSessionEvents` RPC on a fresh
 //! connection. No resume and no replay: a failed read is reported to the pure verdict as text.
+use super::admission::{self, Verdict};
 use super::connection::{ZcodeConnection, ZcodeInstance};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -25,4 +26,15 @@ pub async fn read_events(
         .map(|r| r.payload);
     let _ = conn.close().await;
     result.map_err(|e| format!("{e:?}"))
+}
+
+/// Verdict of the native events for one input, read once on a fresh connection.
+pub fn events_verdict(
+    rt: &tokio::runtime::Runtime,
+    instance: ZcodeInstance,
+    cwd: &str,
+    session: &str,
+    input: &str,
+) -> Verdict {
+    admission::verdict(session, input, rt.block_on(read_events(instance, cwd, session)))
 }

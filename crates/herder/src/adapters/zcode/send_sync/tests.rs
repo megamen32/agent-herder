@@ -119,7 +119,7 @@ fn gate_table_follows_route_order() {
 #[tokio::test]
 async fn refused_gate_makes_no_native_call() {
     let mut fake = Fake::new(vec![]);
-    let outcome = send(&mut fake, &Gate { held: true, permission: None }, &workspace(), "s1", "i1", "hi").await;
+    let outcome = send(&mut fake, &Gate { held: true, permission: None }, &|_: &str| false, &workspace(), "s1", "i1", "hi").await;
     assert_eq!(outcome, Outcome::Refused(HELD_REFUSAL.into()));
     assert!(fake.calls.is_empty());
 }
@@ -127,7 +127,7 @@ async fn refused_gate_makes_no_native_call() {
 #[tokio::test]
 async fn happy_path_sends_one_prompt_and_admits() {
     let mut fake = Fake::new(vec![Ok(ack("s1"))]);
-    let outcome = send(&mut fake, &Gate { held: false, permission: None }, &workspace(), "s1", "i1", "hi").await;
+    let outcome = send(&mut fake, &Gate { held: false, permission: None }, &|_: &str| false, &workspace(), "s1", "i1", "hi").await;
     assert_eq!(
         outcome,
         Outcome::Admitted(Admitted { turn_id: Some("t1".into()), state_revision: Some(3) })
@@ -145,7 +145,7 @@ async fn happy_path_sends_one_prompt_and_admits() {
 async fn inactive_session_resumes_once_then_sends_again() {
     let resumed = json!({"session": {"sessionId": "s1"}});
     let mut fake = Fake::new(vec![inactive("s1"), Ok(resumed), Ok(ack("s1"))]);
-    let outcome = send(&mut fake, &Gate { held: false, permission: None }, &workspace(), "s1", "i1", "hi").await;
+    let outcome = send(&mut fake, &Gate { held: false, permission: None }, &|_: &str| false, &workspace(), "s1", "i1", "hi").await;
     assert!(matches!(outcome, Outcome::Admitted(_)));
     assert_eq!(methods(&fake), vec!["sendPrompt", "resumeSession", "sendPrompt"]);
     assert_eq!(fake.calls[1].2[0]["sessionId"], "s1");
@@ -154,7 +154,7 @@ async fn inactive_session_resumes_once_then_sends_again() {
 #[tokio::test]
 async fn rejected_resume_fails_without_a_second_prompt() {
     let mut fake = Fake::new(vec![inactive("s1"), Ok(json!({"sessionId": "other"}))]);
-    let outcome = send(&mut fake, &Gate { held: false, permission: None }, &workspace(), "s1", "i1", "hi").await;
+    let outcome = send(&mut fake, &Gate { held: false, permission: None }, &|_: &str| false, &workspace(), "s1", "i1", "hi").await;
     assert_eq!(outcome, Outcome::Failed(RESUME_REJECTED.into()));
     assert_eq!(methods(&fake), vec!["sendPrompt", "resumeSession"]);
 }
@@ -162,7 +162,7 @@ async fn rejected_resume_fails_without_a_second_prompt() {
 #[tokio::test]
 async fn second_inactive_error_is_terminal() {
     let mut fake = Fake::new(vec![inactive("s1"), Ok(json!({"sessionId": "s1"})), inactive("s1")]);
-    let outcome = send(&mut fake, &Gate { held: false, permission: None }, &workspace(), "s1", "i1", "hi").await;
+    let outcome = send(&mut fake, &Gate { held: false, permission: None }, &|_: &str| false, &workspace(), "s1", "i1", "hi").await;
     assert_eq!(outcome, Outcome::Failed("Session is not active: s1".into()));
     assert_eq!(methods(&fake), vec!["sendPrompt", "resumeSession", "sendPrompt"]);
 }
@@ -170,7 +170,25 @@ async fn second_inactive_error_is_terminal() {
 #[tokio::test]
 async fn unknown_outcome_is_never_replayed() {
     let mut fake = Fake::new(vec![Err(ZcodeConnectionError::TimedOut), Ok(ack("s1"))]);
-    let outcome = send(&mut fake, &Gate { held: false, permission: None }, &workspace(), "s1", "i1", "hi").await;
+    let outcome = send(&mut fake, &Gate { held: false, permission: None }, &|_: &str| false, &workspace(), "s1", "i1", "hi").await;
     assert_eq!(outcome, Outcome::Failed(OUTCOME_UNKNOWN.into()));
     assert_eq!(methods(&fake), vec!["sendPrompt"]);
+}
+
+#[tokio::test]
+async fn hold_set_during_resume_refuses_the_second_prompt() {
+    let resumed = json!({"session": {"sessionId": "s1"}});
+    let mut fake = Fake::new(vec![inactive("s1"), Ok(resumed), Ok(ack("s1"))]);
+    let outcome = send(&mut fake, &Gate { held: false, permission: None }, &|_: &str| true, &workspace(), "s1", "i1", "hi").await;
+    assert_eq!(outcome, Outcome::Refused(HELD_REFUSAL.into()));
+    assert_eq!(methods(&fake), vec!["sendPrompt", "resumeSession"]);
+}
+
+#[tokio::test]
+async fn pending_permission_in_resume_snapshot_refuses_the_second_prompt() {
+    let resumed = json!({"session": {"sessionId": "s1"}, "runtime": {"pendingRequestIds": ["r1"]}});
+    let mut fake = Fake::new(vec![inactive("s1"), Ok(resumed), Ok(ack("s1"))]);
+    let outcome = send(&mut fake, &Gate { held: false, permission: None }, &|_: &str| false, &workspace(), "s1", "i1", "hi").await;
+    assert_eq!(outcome, Outcome::Refused(PENDING_PERMISSION.into()));
+    assert_eq!(methods(&fake), vec!["sendPrompt", "resumeSession"]);
 }

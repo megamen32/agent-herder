@@ -1,23 +1,61 @@
 //! Pure decisions for Hermes `sendActiveMessage` on a Gateway session (TS `sendActiveMessage`).
-//! The shell reads the session row, calls `plan`, and posts the body it returns.
+//! The shell checks the persistent claim, reads the session row, calls `step`, and applies the result.
 use serde_json::{Value, json};
 
 const INACTIVE: &str = "skipped_inactive: exact Hermes native turn is unavailable";
 const HELD: &str = "Чат явно остановлен";
 const NO_BINDING: &str = "Resolve the current Hermes task binding before sending";
 
-const OPTION_KEYS: [&str; 5] = [
+const OPTION_KEYS: [&str; 7] = [
     "message",
     "inputId",
     "origin",
     "steer",
     "expectedTaskBinding",
+    "activeTurnOnly",
+    "queue",
 ];
 
+/// What the shell does with one steer input.
+#[derive(Debug, PartialEq)]
+pub(super) enum Step {
+    /// Already claimed earlier: answer by receipt only, whatever the session says now.
+    Receipt,
+    /// Not claimed and not eligible: the refusal is definite, nothing was sent.
+    Refuse(Value),
+    /// Not claimed and eligible: claim the input, then post this Gateway body.
+    Submit(Value),
+}
+
+/// Claim check first. Only an unclaimed input reaches the live-turn check in `plan`.
+pub(super) fn step(
+    id: &str,
+    claimed: bool,
+    row: &Value,
+    expected: Option<&Value>,
+    input: &str,
+    message: &str,
+) -> Step {
+    if claimed {
+        return Step::Receipt;
+    }
+    match plan(id, row, expected, input, message) {
+        Ok(body) => Step::Submit(body),
+        Err(refusal) => Step::Refuse(refusal),
+    }
+}
+
 /// Steer options: `(inputId, trimmed message, explicit expectedTaskBinding)`. Unknown keys refuse.
+/// `activeTurnOnly` is a boolean (always active-only here); `queue` may only be `false`.
 pub(super) fn options(o: &Value) -> Option<(&str, &str, Option<&Value>)> {
     let map = o.as_object()?;
     if map.keys().any(|k| !OPTION_KEYS.contains(&k.as_str())) {
+        return None;
+    }
+    if !o.get("activeTurnOnly").is_none_or(Value::is_boolean) {
+        return None;
+    }
+    if !o.get("queue").is_none_or(|q| *q == json!(false)) {
         return None;
     }
     let message = o["message"].as_str()?.trim();
@@ -169,5 +207,72 @@ mod tests {
             assert_eq!(plan("agent:a", &row, None, "i", "go"), Err(refusal(error)));
         }
         assert!(plan("agent:a", &Value::Null, None, "i", "go").is_err());
+    }
+
+    #[test]
+    fn complete_active_only_shape_is_accepted() {
+        // Exactly what `coordination-active-delivery.ts::sendCurrentTurnOnly` posts:
+        // `{...options, activeTurnOnly: true, steer: true}`, with optional `queue: false`.
+        let full = json!({
+            "message":" go ","inputId":"i","origin":"automation","steer":true,
+            "activeTurnOnly":true,"queue":false,"expectedTaskBinding":binding("2")
+        });
+        assert_eq!(
+            options(&full).map(|(i, m, b)| (i, m, b.cloned())),
+            Some(("i", "go", Some(binding("2"))))
+        );
+        let minimal = json!({"message":"go","inputId":"i","activeTurnOnly":true,"steer":true});
+        assert_eq!(options(&minimal).map(|(i, m, _)| (i, m)), Some(("i", "go")));
+        let queued_off = json!({"message":"go","inputId":"i","queue":false});
+        assert_eq!(
+            options(&queued_off).map(|(i, m, _)| (i, m)),
+            Some(("i", "go"))
+        );
+    }
+
+    #[test]
+    fn queueing_and_non_boolean_active_flags_still_refuse() {
+        for bad in [
+            json!({"message":"go","inputId":"i","queue":true}),
+            json!({"message":"go","inputId":"i","queue":"no"}),
+            json!({"message":"go","inputId":"i","activeTurnOnly":"yes"}),
+            json!({"message":"go","inputId":"i","activeTurnOnly":1}),
+        ] {
+            assert!(options(&bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn existing_claim_is_receipt_only_whatever_the_session_says() {
+        let held = {
+            let mut row = live("running");
+            row["human_stop"] = json!({"held":true});
+            row
+        };
+        let ended = live("idle");
+        for row in [live("running"), held, ended, Value::Null] {
+            assert_eq!(
+                step("agent:a", true, &row, None, "i", "go"),
+                Step::Receipt,
+                "{row}"
+            );
+        }
+    }
+
+    #[test]
+    fn unclaimed_input_follows_the_live_turn_check() {
+        let row = live("running");
+        assert_eq!(
+            step("agent:a", false, &row, None, "i", "go"),
+            Step::Submit(plan("agent:a", &row, None, "i", "go").unwrap())
+        );
+        assert_eq!(
+            step("agent:a", false, &live("idle"), None, "i", "go"),
+            Step::Refuse(plan("agent:a", &live("idle"), None, "i", "go").unwrap_err())
+        );
+        assert_eq!(
+            step("agent:a", false, &Value::Null, None, "i", "go"),
+            Step::Refuse(plan("agent:a", &Value::Null, None, "i", "go").unwrap_err())
+        );
     }
 }

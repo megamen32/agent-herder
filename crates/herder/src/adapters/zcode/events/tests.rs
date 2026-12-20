@@ -184,3 +184,19 @@ fn listen_args_use_only_the_native_workspace_fields() {
             "deliveryKind":"replayable","afterSeq":42,"includeSnapshot":true})
     );
 }
+
+#[test]
+fn a_session_gets_one_listener_even_when_registered_twice() {
+    let registered = vec!["s1".to_owned(), "s2".to_owned()];
+    let cases = [
+        ("s3", true),
+        ("s1", false),
+        ("s2", false),
+        ("", false),
+        ("   ", false),
+    ];
+    for (id, expected) in cases {
+        assert_eq!(needs_listener(&registered, id), expected, "{id:?}");
+    }
+    assert!(needs_listener(&[], "s1"));
+}

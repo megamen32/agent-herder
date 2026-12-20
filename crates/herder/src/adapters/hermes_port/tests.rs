@@ -11,6 +11,16 @@ fn reconnect_never_launches_the_same_input_twice() {
 }
 
 #[test]
+fn existing_claim_is_visible_before_any_new_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let connect = || Store(dir.path().to_owned());
+    assert!(!connect().is_claimed("input/1").unwrap());
+    assert!(connect().claim("input/1").unwrap());
+    assert!(connect().is_claimed("input/1").unwrap());
+    assert!(!connect().is_claimed("input/2").unwrap());
+}
+
+#[test]
 fn gateway_routes_and_unknown_ack() {
     let o = json!({"message":"run","inputId":"i","expectedTaskBinding":{"name":"x","cwd":"/","generation":"1"}});
     assert!(matches!(

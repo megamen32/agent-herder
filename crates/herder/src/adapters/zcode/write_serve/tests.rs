@@ -38,3 +38,48 @@ fn sync_outcomes_map_to_the_exact_reply_or_fault() {
     let failed = sync_reply(Outcome::Failed("boom".into()), "i").unwrap_err();
     assert_eq!(failed.code, DENIED.code);
 }
+
+fn config() -> Config {
+    Config {
+        host: "h".into(),
+        server_root: "/r".into(),
+        cwd: "/w".into(),
+        create_model: None,
+        tasks_index_db: "/t".into(),
+        native_db: "/n".into(),
+        window_ms: 1,
+        state_dir: Some("/s".into()),
+        generation: Some(4),
+    }
+}
+
+#[test]
+fn writer_contract_table() {
+    let ready = Facts { state_dir_is_dir: true, hold_wired: true };
+    let cases: Vec<(Config, Facts, Result<(), &str>)> = vec![
+        (config(), ready, Ok(())),
+        (config(), Facts { hold_wired: false, ..ready }, Err(HOLD_UNWIRED)),
+        (config(), Facts { state_dir_is_dir: false, ..ready }, Err(STORE_UNREADABLE)),
+        (Config { state_dir: None, ..config() }, ready, Err(NO_WRITER_CONTRACT)),
+        (Config { generation: None, ..config() }, ready, Err(NO_WRITER_CONTRACT)),
+        (
+            Config { create_model: Some("m".into()), ..config() },
+            ready,
+            Err(CREATE_MODEL_UNSUPPORTED),
+        ),
+    ];
+    for (config, facts, expected) in cases {
+        assert_eq!(contract(&config, facts), expected, "{config:?}");
+    }
+}
+
+#[test]
+fn sync_refusals_map_to_the_reason_and_invalid_input_to_a_plain_denial() {
+    use crate::adapters::zcode::write_route::Reject;
+    let route = reject(Reject::Route("wait".into()));
+    assert_eq!(route.data, Some(json!({"reason": "wait"})));
+    assert_eq!(reject(Reject::Attachments).data, Some(json!({"reason": ATTACHMENTS_PENDING})));
+    let invalid = reject(Reject::Invalid);
+    assert_eq!(invalid.code, DENIED.code);
+    assert_eq!(invalid.data, None);
+}

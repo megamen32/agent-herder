@@ -182,6 +182,7 @@ async fn queue_wire_cas_and_receipt_after_consumption() {
         socket: Some(socket),
         state: ZcodeConnectionState::Connected,
         next_request_id: 1,
+        buffered: Default::default(),
     };
     let transport = Subscription::attach(conn, json!({"workspaceKey":"/fixture"}), "session")
         .await
