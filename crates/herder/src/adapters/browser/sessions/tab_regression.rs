@@ -384,6 +384,10 @@ struct NoTab {
     probes: AtomicUsize,
     /// The profile also has a tab showing the chat; its first prompt is this text.
     chat_tab_says: std::sync::Mutex<Option<String>>,
+    /// The chat's page failed to load its own data: the baseline misses until the page is reloaded.
+    needs_reload: std::sync::atomic::AtomicBool,
+    keep_broken: std::sync::atomic::AtomicBool,
+    reloads: AtomicUsize,
 }
 
 impl BrowserMcp for NoTab {
@@ -411,6 +415,14 @@ impl BrowserMcp for NoTab {
                 let path = if on_chat { format!("/c/{REMOTE}") } else { "/".to_owned() };
                 let mut value = json!({"origin":"https://chatgpt.com","scope":"a".repeat(64),
                     "href":format!("https://chatgpt.com{path}"),"path":path});
+                if expr.contains("location.reload") {
+                    self.reloads.fetch_add(1, Ordering::SeqCst);
+                    self.needs_reload.store(self.keep_broken.load(Ordering::SeqCst), Ordering::SeqCst);
+                    return Ok(json!({"result":{"value":true}}));
+                }
+                if expr.contains("herder.chatgpt.baseline") && self.needs_reload.load(Ordering::SeqCst) {
+                    return Ok(json!({"result":{"value":{"origin":"https://chatgpt.com","scope":"a".repeat(64),"error":"cache_miss"}}}));
+                }
                 if expr.contains("herder.first-prompt") {
                     let said = self.chat_tab_says.lock().unwrap().clone();
                     return Ok(json!({"result":{"value": said.map(|text| json!({"id":"msg-first","text":text}).to_string())}}));
@@ -448,7 +460,7 @@ fn no_tab_config(home: &std::path::Path, name: &str) -> (Config, Arc<NoTab>) {
     let mut config = config(home, Arc::new(Browser::default()));
     config.browser_id = Some(name.into());
     let route = DraftStore::target_binding("chatgpt", &config.scope, "fixture", "node", "instance", "anchor");
-    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default() });
+    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default(), needs_reload: Default::default(), keep_broken: Default::default(), reloads: AtomicUsize::new(0) });
     config.bezbrowser = Some(browser.clone());
     (config, browser)
 }
@@ -607,5 +619,44 @@ async fn the_receipt_read_of_an_uncertain_send_binds_it_by_the_open_tab_instead_
     assert!(started.elapsed() < std::time::Duration::from_secs(5), "it did not wait out the confirmation");
     assert_eq!(rows[0]["inputId"], "input", "{rows}");
     assert_eq!(sessions.drafts.get(&draft.id).unwrap().remote_id.as_deref(), Some(REMOTE));
+    sessions.close().await;
+}
+
+/// The page of an open chat tab failed to load its own data (its query is in error), so a send finds no
+/// state to compare with. Our own request is not an option; the page loads the chat itself when reloaded.
+#[tokio::test]
+async fn a_send_into_a_tab_whose_page_has_no_data_reloads_the_page_once_and_goes_on() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-reload");
+    *browser.chat_tab_says.lock().unwrap() = Some("hello".into());
+    browser.needs_reload.store(true, Ordering::SeqCst);
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let draft = sessions.drafts.create("fixture").unwrap();
+    sessions.drafts.begin(&draft.id).unwrap();
+    sessions.drafts.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-777").unwrap();
+    let id = config.provider.public_draft(&draft);
+    let receipt = sessions.send(&config, &id, "followup", "hello again", &[], None, None).await;
+    assert_eq!(receipt.unwrap(), "receipt");
+    assert_eq!(browser.reloads.load(Ordering::SeqCst), 1, "reloaded once");
+    assert_eq!(browser.clicks.load(Ordering::SeqCst), 1);
+    sessions.close().await;
+}
+
+#[tokio::test]
+async fn a_page_that_stays_without_data_refuses_the_send_after_one_reload_and_sends_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-reload-stuck");
+    *browser.chat_tab_says.lock().unwrap() = Some("hello".into());
+    browser.needs_reload.store(true, Ordering::SeqCst);
+    // The reload does not cure it in this fixture: the flag is set again by every baseline.
+    browser.keep_broken.store(true, Ordering::SeqCst);
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let draft = sessions.drafts.create("fixture").unwrap();
+    sessions.drafts.begin(&draft.id).unwrap();
+    sessions.drafts.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-777").unwrap();
+    let id = config.provider.public_draft(&draft);
+    let receipt = sessions.send(&config, &id, "followup", "hello again", &[], None, None).await;
+    assert!(receipt.is_err(), "a page without data is refused, not guessed");
+    assert_eq!(browser.clicks.load(Ordering::SeqCst), 0);
     sessions.close().await;
 }
