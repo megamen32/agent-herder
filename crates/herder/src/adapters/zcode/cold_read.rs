@@ -119,6 +119,29 @@ pub fn preflight(db_path: &Path, session: &str) -> Result<Preflight, Failure> {
     cold_continuation::preflight(session, &read_persisted(db_path, session)?)
 }
 
+/// Raw existing-only `readSession` payload for the handoff. A remote error keeps its text,
+/// so `probe_from_remote_error` can name `runtime_not_ready`; any other failure is opaque.
+pub async fn read_live(
+    instance: ZcodeInstance,
+    workspace: &str,
+    session: &str,
+) -> Result<Value, String> {
+    let Ok(mut conn) = ZcodeConnection::open(instance).await else {
+        return Err(UNAVAILABLE.into());
+    };
+    let args = json!([{"workspacePath":workspace,"workspaceKey":workspace,"workspaceIdentity":workspace,
+        "sessionId":session,"runtimePolicy":"existing-only","messageLimit":1}]);
+    let result = conn.request(AGENT, "readSession", args, PROBE_LIMIT).await;
+    let _ = conn.close().await;
+    match result {
+        Ok(response) => Ok(response.payload),
+        Err(ZcodeConnectionError::RemoteRpcError(message)) => Err(message),
+        Err(_) => Err(UNAVAILABLE.into()),
+    }
+}
+
+const UNAVAILABLE: &str = "native_unavailable";
+
 /// Existing-only probe of the live runtime. Opens no workspace and loads nothing.
 pub async fn probe_live(instance: ZcodeInstance, workspace: &str, session: &str) -> Probe {
     let Ok(mut conn) = ZcodeConnection::open(instance).await else {

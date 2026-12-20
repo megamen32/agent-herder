@@ -58,6 +58,7 @@ pub mod adapters {
         pub mod ahap_config;
         pub mod ahap_projection;
         pub mod cold_continuation;
+        pub mod cold_handoff;
         pub mod cold_send;
         pub mod send_attachments;
         pub mod send_plan;
