@@ -8,6 +8,7 @@ use super::native_api;
 use super::native_transcript::{self, Failure};
 use super::native_transcript_db;
 use super::official_overlay;
+use super::permission_rpc;
 use super::official_running_edge;
 use super::raw_transcript;
 use super::read::ZcodeSessionReader;
@@ -33,6 +34,9 @@ const METHODS: &[&str] = &[
     "archiveSession",
     "getSessionMessages",
     "getRawTranscript",
+    "getPermissionState",
+    "respondPermission",
+    "setPermissions",
 ];
 const BAD: Fault = Fault {
     code: -32000,
@@ -306,6 +310,43 @@ impl Observer {
                     call.params.id.as_deref(),
                 )
                 .await;
+            }
+            "getPermissionState" => {
+                let id = call.params.id.as_deref().ok_or(BAD)?;
+                return Ok(
+                    permission_rpc::state(self.instance.clone(), &self.tasks, &self.native, id)
+                        .await,
+                );
+            }
+            "respondPermission" => {
+                let p = &call.params;
+                let (Some(id), Some(request), Some(response)) =
+                    (p.id.as_deref(), p.permission_id.as_deref(), p.response)
+                else {
+                    return Err(BAD);
+                };
+                return Ok(permission_rpc::respond(
+                    self.instance.clone(),
+                    &self.tasks,
+                    &self.native,
+                    id,
+                    request,
+                    response,
+                    p.remember.unwrap_or(false),
+                )
+                .await);
+            }
+            "setPermissions" => {
+                let id = call.params.id.as_deref().ok_or(BAD)?;
+                let options = call.params.options.as_ref().unwrap_or(&Value::Null);
+                return Ok(permission_rpc::set_permissions(
+                    self.instance.clone(),
+                    &self.tasks,
+                    &self.native,
+                    id,
+                    options,
+                )
+                .await);
             }
             "getRawTranscript" => return self.raw_transcript(call, lifecycle).await,
             "getQueuedContinuationState" => return self.cold_state(call, lifecycle).await,

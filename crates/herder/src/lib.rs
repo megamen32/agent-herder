@@ -75,6 +75,8 @@ pub mod adapters {
         pub mod native_transcript;
         pub mod native_transcript_db;
         pub mod official_overlay;
+        pub mod permission_rpc;
+        pub mod permissions;
         pub mod official_running;
         pub mod official_running_edge;
         pub mod raw_transcript;
