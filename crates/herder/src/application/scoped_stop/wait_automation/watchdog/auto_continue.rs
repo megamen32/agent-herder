@@ -124,7 +124,10 @@ impl Watchdog {
         let cloud = cloud_parent(c, session)?;
         Ok(policy::enabled(
             self.auto.mode,
-            super::parent::to_notify(record.as_ref().map(|record| notify_parent(record, cloud)), cloud),
+            super::parent::to_notify(
+                record.as_ref().map(|record| notify_parent(record, cloud)),
+                cloud,
+            ),
         ))
     }
 }
@@ -151,7 +154,17 @@ pub(super) fn reconcile(
     use Reconciled::*;
     use policy::Pending::*;
     let key = s.pending.clone().unwrap_or_default();
-    if super::settle::stale_unknown(writer.connection(), principal, &turn.session, "create-prompt:", turn.now).is_ok_and(|n| n > 0) { warn("continuation_unknown_settled"); }
+    if super::settle::stale_unknown(
+        writer.connection(),
+        principal,
+        &turn.session,
+        "create-prompt:",
+        turn.now,
+    )
+    .is_ok_and(|n| n > 0)
+    {
+        warn("continuation_unknown_settled");
+    }
     let delivery: Option<(String, String)> = writer
         .connection()
         .query_row(
@@ -184,7 +197,19 @@ pub(super) fn reconcile(
         receipt,
         s.auto.waits,
     );
-    if outcome == Unproven && super::refusal::held(writer.connection(), principal, &turn.session, &key, turn.now) { s.due = turn.now.saturating_add(policy::POLL); save(writer, &turn.scope, &turn.session, s, turn.now)?; return Ok(Stop); }
+    if outcome == Unproven
+        && super::refusal::held(
+            writer.connection(),
+            principal,
+            &turn.session,
+            &key,
+            turn.now,
+        )
+    {
+        s.due = turn.now.saturating_add(policy::POLL);
+        save(writer, &turn.scope, &turn.session, s, turn.now)?;
+        return Ok(Stop);
+    }
     if outcome == Unproven {
         warn("continuation_unproven; going on");
         // The page may still show the previous turn, not a repeated reply.
@@ -199,14 +224,20 @@ pub(super) fn reconcile(
             s.auto.waits = 0;
             return Ok(Proceed);
         }
-        Displaced => { s.pending = None; return Ok(Proceed); }
+        Displaced => {
+            s.pending = None;
+            return Ok(Proceed);
+        }
         // Nothing was sent, so the same key may be; the caller decides whether to.
         NotSent => {
             s.auto.waits = 0;
             return Ok(Redeliver);
         }
         Wait => s.due = turn.now.saturating_add(policy::POLL),
-        Settling => { s.auto.waits = s.auto.waits.saturating_add(1); s.due = turn.now.saturating_add(policy::POLL) }
+        Settling => {
+            s.auto.waits = s.auto.waits.saturating_add(1);
+            s.due = turn.now.saturating_add(policy::POLL)
+        }
         // The parent can reconcile this handoff without resending the input.
         HandingOff => {
             s.auto.waits = s.auto.waits.saturating_add(1);
@@ -214,7 +245,13 @@ pub(super) fn reconcile(
                 if !s.auto.asked {
                     warn("handoff_unconfirmed");
                 }
-                record_readiness(writer, &turn.session, &key, turn.now, Readiness::GaveUp(NOT_CONFIRMED));
+                record_readiness(
+                    writer,
+                    &turn.session,
+                    &key,
+                    turn.now,
+                    Readiness::GaveUp(NOT_CONFIRMED),
+                );
                 s.auto.asked = true;
                 s.due = turn
                     .now
@@ -226,7 +263,13 @@ pub(super) fn reconcile(
         Ask => {
             if !s.auto.asked {
                 warn("continuation_unconfirmed");
-                record_readiness(writer, &turn.session, &key, turn.now, Readiness::GaveUp(NOT_CONFIRMED));
+                record_readiness(
+                    writer,
+                    &turn.session,
+                    &key,
+                    turn.now,
+                    Readiness::GaveUp(NOT_CONFIRMED),
+                );
             }
             s.auto.asked = true;
             s.due = turn
@@ -495,22 +538,33 @@ pub(super) fn record_readiness(
         return;
     }
     let scope = json!(["stall-readiness", session]).to_string();
-    let value = json!({"plan": plan, "detail": detail, "name": record.created_by_label}).to_string();
+    let value =
+        json!({"plan": plan, "detail": detail, "name": record.created_by_label}).to_string();
     if writer.get_setting(&scope, event).ok().flatten().as_ref() == Some(&value) {
         return;
     }
     // Only the newest run keeps a record; an older one is settled history.
-    let Ok(tx) = connection.unchecked_transaction() else { return };
-    if tx.execute(
-        "DELETE FROM settings WHERE scope=?1 AND setting_key<>?2",
-        rusqlite::params![scope, event],
-    ).is_err() { return; }
-    if tx.execute(
-        "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
+    let Ok(tx) = connection.unchecked_transaction() else {
+        return;
+    };
+    if tx
+        .execute(
+            "DELETE FROM settings WHERE scope=?1 AND setting_key<>?2",
+            rusqlite::params![scope, event],
+        )
+        .is_err()
+    {
+        return;
+    }
+    if tx
+        .execute(
+            "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
          VALUES(?1,?2,?3,1,?4) ON CONFLICT(scope,setting_key) DO UPDATE SET
          value_json=excluded.value_json,revision=revision+1,updated_at=excluded.updated_at",
-        rusqlite::params![scope, event, value, now.to_string()],
-    ).is_ok() {
+            rusqlite::params![scope, event, value, now.to_string()],
+        )
+        .is_ok()
+    {
         let _ = tx.commit();
     }
 }
@@ -532,6 +586,6 @@ pub(super) fn settled_from_history(
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod terminal_tests;
+#[cfg(test)]
+mod tests;

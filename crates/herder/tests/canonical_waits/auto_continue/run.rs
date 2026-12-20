@@ -57,11 +57,13 @@ pub(super) async fn run(case: Case) {
     }
     let o = Arc::new(o);
     let page = Arc::new(Page {
-        status: Mutex::new(if matches!(case, Case::Resting | Case::Missed | Case::Blind) {
-            "idle"
-        } else {
-            "running"
-        }),
+        status: Mutex::new(
+            if matches!(case, Case::Resting | Case::Missed | Case::Blind) {
+                "idle"
+            } else {
+                "running"
+            },
+        ),
         answer: Mutex::new(
             match case {
                 Case::Question => "Какой вариант: A или B?",
@@ -132,7 +134,21 @@ pub(super) async fn run(case: Case) {
     // A second input of the session, newer than anything the watchdog knew at its start.
     macro_rules! deliver {
         ($message:expr) => {
-            initial.call(&identity(), catalog::Request::Deliver(catalog::Deliver::Session { settings: None, attachments: None, session_ref: o.session.clone(), message: $message.into(), mode: catalog::DeliveryMode::Start, request_key: "second".into(), sender: None, expected_turn: None })).await
+            initial
+                .call(
+                    &identity(),
+                    catalog::Request::Deliver(catalog::Deliver::Session {
+                        settings: None,
+                        attachments: None,
+                        session_ref: o.session.clone(),
+                        message: $message.into(),
+                        mode: catalog::DeliveryMode::Start,
+                        request_key: "second".into(),
+                        sender: None,
+                        expected_turn: None,
+                    }),
+                )
+                .await
         };
     }
     let auto_state = || -> Value {
@@ -199,7 +215,13 @@ pub(super) async fn run(case: Case) {
         tick().tick(&identity()).await;
     }
     let continuations = match case {
-        Case::Continue | Case::Stalled | Case::Limit | Case::LostAck | Case::Progress | Case::Starved | Case::Unproven => 1,
+        Case::Continue
+        | Case::Stalled
+        | Case::Limit
+        | Case::LostAck
+        | Case::Progress
+        | Case::Starved
+        | Case::Unproven => 1,
         Case::CloudParent => 1,
         _ => 0,
     };
@@ -357,7 +379,9 @@ pub(super) async fn run(case: Case) {
             // Until delivery is proven, the unchanged page is not a second answer.
             for _ in 0..4 {
                 // An unknown send older than the settling window no longer blocks the session.
-                o.store.change("UPDATE intents SET updated_at='2000-01-01T00:00:00Z' WHERE state='unknown'");
+                o.store.change(
+                    "UPDATE intents SET updated_at='2000-01-01T00:00:00Z' WHERE state='unknown'",
+                );
                 due();
                 tick().tick(&identity()).await;
             }
@@ -367,7 +391,10 @@ pub(super) async fn run(case: Case) {
             tick().tick(&identity()).await;
             let auto = &auto_state();
             // The unproven continuation is let go and nobody is asked, however the page moves on.
-            assert!(auto["continued"].as_u64() >= Some(1) && auto["asked"] == false, "{auto}");
+            assert!(
+                auto["continued"].as_u64() >= Some(1) && auto["asked"] == false,
+                "{auto}"
+            );
             assert!(requests().is_empty());
             assert!(Connection::open(&o.store.db).unwrap().query_row("SELECT COUNT(*) FROM intents WHERE state='rejected' AND request_key LIKE 'auto-continue:%'", [], |r| r.get::<_, i64>(0)).unwrap() >= 1);
         }
@@ -394,7 +421,8 @@ pub(super) async fn run(case: Case) {
         Case::Flaps => {
             *o.native.turn.lock().unwrap() = Some(NativeTurn {
                 turn_id: "fixture-first".into(),
-                status: herder::application::scoped_stop::wait_automation::NativeTurnStatus::Completed,
+                status:
+                    herder::application::scoped_stop::wait_automation::NativeTurnStatus::Completed,
                 failure: None,
                 last_assistant: Some("ГОТОВО: ✅ всё сделано".into()),
             });
@@ -408,7 +436,10 @@ pub(super) async fn run(case: Case) {
         _ => {}
     }
     let submits = o.native.submits.load(Ordering::SeqCst);
-    assert!(case == Case::Unproven || submits == usize::from(case == Case::Resting) + 1 + sent().len(), "{case:?}");
+    assert!(
+        case == Case::Unproven || submits == usize::from(case == Case::Resting) + 1 + sent().len(),
+        "{case:?}"
+    );
     // A finished turn is never interrupted.
     assert_eq!(browser.interrupts.load(Ordering::SeqCst), 0, "{case:?}");
 }
