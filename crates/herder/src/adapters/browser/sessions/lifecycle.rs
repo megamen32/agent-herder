@@ -126,6 +126,14 @@ impl Sessions {
         Self::listing(config, limit, native)
     }
 
+    /// What the store alone says about a draft: the answer for a status read while a write holds the runner.
+    /// A chat that is not a draft needs its tab, so it is unavailable.
+    pub(in crate::adapters::browser) fn local_row(config: &Config, id: &str) -> Result<Value, RpcError> {
+        let SessionId::Draft(key) = config.provider.parse_id(id)? else { return Err(RpcError::Unavailable) };
+        let draft = Self::store(config).get(&key).map_err(stored_error)?;
+        Ok(observed::session(config, id, &draft.title, local_activity(&draft), draft.remote_id.as_deref()))
+    }
+
     pub(in crate::adapters::browser) fn listing(config: &Config, limit: usize, native: Vec<String>) -> Result<Value, RpcError> {
         let drafts = Self::store(config).list().map_err(stored_error)?;
         let bound: HashSet<_> = drafts.iter().filter_map(|d| d.remote_id.as_deref()).collect();

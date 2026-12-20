@@ -122,6 +122,20 @@ impl Sessions {
                 }
             }
         }
+        // No saved tab of ours: a tab of the profile that shows the chat can still be asked (the page, not the site).
+        if status == BrowserActivity::Unknown && config.provider == Provider::ChatGpt && config.bezbrowser.is_some()
+            && let Some(tab) = super::completed::tab_showing(config, id).await
+            && let Ok(mut page) = Page::attach(config, &format!("bezbrowser-tab-{tab}")).await
+        {
+            let seen = match page.on_route(config.provider, id).await {
+                Ok(true) => page.activity(id).await.ok(),
+                _ => None,
+            };
+            page.release().await;
+            if let Some(observed) = seen {
+                return Ok(observed);
+            }
+        }
         Ok(status)
     }
 

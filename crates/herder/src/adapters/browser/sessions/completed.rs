@@ -257,6 +257,12 @@ async fn wait_for_composer(page: &mut Page) {
     }
 }
 
+/// The newest tab of this profile that shows the chat, if any.
+pub(super) async fn tab_showing(config: &Config, remote: &str) -> Option<u64> {
+    let listing = tab_open::list_tabs(config).await.ok()?;
+    super::text_binding::chat_tabs(&listing, config.browser_id.as_deref()).into_iter().find(|(_, route)| route == remote).map(|(tab, _)| tab)
+}
+
 /// `true` when no tab of this profile shows the chat (a failed listing says `false`: nothing is claimed).
 pub(super) async fn chat_without_tab(config: &Config, remote: &str) -> bool {
     match tab_open::list_tabs(config).await {
