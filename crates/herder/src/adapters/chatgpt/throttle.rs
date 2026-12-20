@@ -24,23 +24,26 @@ pub(super) fn provider_read(op: &str) -> bool {
     )
 }
 
-fn delay(header: Option<&str>, now: u64) -> u64 {
+/// What the server asked for, in seconds (a number or an HTTP date); 0 when absent or unreadable.
+fn server_secs(header: Option<&str>, now: u64) -> u64 {
     let value = header.unwrap_or_default().trim();
-    value
-        .parse()
-        .unwrap_or_else(|_| {
-            chrono::DateTime::parse_from_rfc2822(value)
-                .map(|date| (date.timestamp().max(0) as u64).saturating_sub(now))
-                .unwrap_or_default()
-        })
-        .max(600)
+    value.parse().unwrap_or_else(|_| {
+        chrono::DateTime::parse_from_rfc2822(value)
+            .map(|date| (date.timestamp().max(0) as u64).saturating_sub(now))
+            .unwrap_or_default()
+    })
+}
+
+/// Where the exponential starts: a short server window (up to a minute) is honoured as it is, with a
+/// floor of 30 s; no header or a long one starts at ten minutes.
+fn start(server: u64) -> u64 {
+    if (1..=60).contains(&server) { server.max(30) } else { 600 }
 }
 
 fn backoff(attempt: u8, entropy: u64, header: Option<&str>, time: u64) -> u64 {
-    let base = 600_u64 << attempt.min(4);
-    (base + entropy % (base / 4))
-        .min(9600)
-        .max(delay(header, time))
+    let server = server_secs(header, time);
+    let base = start(server) << attempt.min(4);
+    (base + entropy % (base / 4)).min(9600).max(server)
 }
 
 fn read_allowed(now: u64, until: u64) -> bool {
@@ -102,6 +105,39 @@ async fn acquire(profile: &str) -> Option<File> {
 
 // None means unavailable; only Some(None) proves a persisted cooldown.
 pub(super) async fn admission(profile: &str) -> Option<Option<File>> {
+    admission_with(profile, false).await
+}
+
+/// `admission` for a provider read of `op`: reads of conversations are also spaced `READ_GAP_MS` apart
+/// across every process of the profile (a refused one gets the same answer as a cooldown: no request).
+pub(super) async fn read_admission(profile: &str, op: &str) -> Option<Option<File>> {
+    admission_with(profile, matches!(op, "read" | "list" | "activity")).await
+}
+
+/// Minimum time between two network reads of one profile, whatever process makes them. ChatGPT
+/// answers a burst of conversation fetches with 429; a sweep over many chats must not look like one.
+const READ_GAP_MS: u64 = 15_000;
+
+/// Milliseconds to wait before the next network read may start; 0 when it may start now.
+fn gap_wait_ms(last_ms: Option<u64>, now_ms: u64) -> u64 {
+    last_ms.map_or(0, |at| (at + READ_GAP_MS).saturating_sub(now_ms))
+}
+
+/// Book a read now unless the last one was too recent. Fails open: an unreadable stamp allows it.
+fn book_gap(path: &std::path::Path) -> bool {
+    let now_ms = SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64;
+    let last = std::fs::metadata(path).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
+    if gap_wait_ms(last, now_ms) > 0 {
+        return false;
+    }
+    if let Ok(stamp) = File::create(path) {
+        let _ = stamp.set_modified(SystemTime::now());
+    }
+    true
+}
+
+async fn admission_with(profile: &str, gapped: bool) -> Option<Option<File>> {
     #[cfg(test)]
     let root = {
         thread_local! { static HOME: tempfile::TempDir = tempfile::tempdir().unwrap(); }
@@ -129,6 +165,7 @@ pub(super) async fn admission(profile: &str) -> Option<Option<File>> {
         }
         shared
     };
+    let gap_path = path.with_file_name(format!("{}-gap", path.file_name()?.to_str()?));
     let mut file = File::options()
         .read(true)
         .write(true)
@@ -154,7 +191,8 @@ pub(super) async fn admission(profile: &str) -> Option<Option<File>> {
     let mut text = String::new();
     file.read_to_string(&mut text).ok()?;
     let until = state(&text)?.0;
-    Some(read_allowed(now(), until).then_some(file))
+    let allowed = read_allowed(now(), until) && (!gapped || book_gap(&gap_path));
+    Some(allowed.then_some(file))
 }
 
 /// Seconds left of a persisted cooldown, `None` when the text says reads are allowed (or cannot be read).
@@ -287,6 +325,61 @@ mod tests {
         assert_eq!(backoff(2, 0, Some("12000"), 0), 12000);
     }
 
+    #[test]
+    fn table_the_wait_before_the_next_network_read_of_a_profile() {
+        for (last, now, expected) in [
+            (None, 1_000, 0),
+            (Some(1_000), 1_000, 15_000),
+            (Some(1_000), 11_000, 5_000),
+            (Some(1_000), 16_000, 0),
+            (Some(1_000), 99_000, 0),
+        ] {
+            assert_eq!(gap_wait_ms(last, now), expected, "{last:?} {now}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_conversation_read_inside_the_gap_gets_no_gate_but_other_ops_and_later_reads_do() {
+        let profile = "gap-profile";
+        assert!(read_admission(profile, "read").await.unwrap().is_some());
+        // the previous reader released its lock when it dropped the file
+        assert!(read_admission(profile, "read").await.unwrap().is_none(), "inside the gap");
+        assert!(read_admission(profile, "list").await.unwrap().is_none());
+        assert!(read_admission(profile, "baseline").await.unwrap().is_some(), "sends are never spaced");
+        assert!(admission(profile).await.unwrap().is_some());
+    }
+
+    #[test]
+    fn booking_a_read_stamps_the_file_and_an_old_stamp_lets_the_next_one_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gap");
+        assert!(book_gap(&path), "no stamp yet");
+        assert!(!book_gap(&path), "just booked");
+        File::options().write(true).open(&path).unwrap()
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(20)).unwrap();
+        assert!(book_gap(&path), "20 s old");
+    }
+
+    #[test]
+    fn table_a_short_server_window_starts_the_exponential_low_and_it_still_doubles() {
+        for (attempt, header, expected) in [
+            (0, Some("22"), 30),
+            (0, Some("45"), 45),
+            (0, Some("60"), 60),
+            (1, Some("22"), 60),
+            (2, Some("22"), 120),
+            (4, Some("22"), 480),
+            (0, Some("61"), 600),
+            (0, Some("0"), 600),
+            (0, Some("junk"), 600),
+            (0, None, 600),
+        ] {
+            assert_eq!(backoff(attempt, 0, header, 0), expected, "{attempt} {header:?}");
+        }
+        let jittered = backoff(0, 1_000_003, Some("22"), 0);
+        assert!((30..38).contains(&jittered), "{jittered}");
+    }
+
     #[tokio::test]
     async fn repeated_limits_persist_and_success_resets_the_counter() {
         let file = acquire("reset").await.unwrap();
@@ -386,16 +479,16 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_has_a_ten_minute_floor_and_accepts_http_dates() {
+    fn retry_after_accepts_numbers_and_http_dates() {
         for (header, expected) in [
-            (None, 600),
-            (Some("0"), 600),
-            (Some("20"), 600),
+            (None, 0),
+            (Some("0"), 0),
+            (Some("20"), 20),
             (Some("1200"), 1200),
-            (Some("invalid"), 600),
+            (Some("invalid"), 0),
             (Some("Thu, 01 Jan 1970 00:20:00 GMT"), 1200),
         ] {
-            assert_eq!(delay(header, 0), expected);
+            assert_eq!(server_secs(header, 0), expected);
         }
     }
 

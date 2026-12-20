@@ -322,7 +322,7 @@ pub(super) async fn admit(
         && reader.cdp.is_bezbrowser()
         && throttle::needs_gate(op, !r["recovery"].is_null());
     let admission = if gated {
-        throttle::admission(&reader.cdp.identity().browser_context_id).await
+        throttle::read_admission(&reader.cdp.identity().browser_context_id, op).await
     } else {
         Some(None)
     };
