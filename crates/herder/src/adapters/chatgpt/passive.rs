@@ -102,8 +102,8 @@ mod tests {
             Ok(Some("1".into()))
         );
         assert_eq!(
-            select_target(&[good.clone(), good], &expected),
-            Err(SelectError::Duplicate)
+            select_target(&[tab("bezbrowser-tab-9", "p", &good.url), tab("bezbrowser-tab-12", "p", &good.url)], &expected),
+            Ok(Some("bezbrowser-tab-12".into()))
         );
         assert_eq!(
             select_target(
@@ -200,7 +200,6 @@ pub struct Request<'a> {
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum SelectError {
-    Duplicate,
     AccountChanged,
 }
 
@@ -215,15 +214,13 @@ pub fn select_target(
                 url.origin().ascii_serialization() == "https://chatgpt.com" && url.path() == path
             })
     });
-    let Some(target) = matched.next() else {
+    let Some(first) = matched.next() else {
         return Ok(None);
     };
-    let mut urls = std::collections::HashSet::from([target.url.as_str()]);
-    for other in matched {
-        if !urls.insert(&other.url) {
-            return Err(SelectError::Duplicate);
-        }
-    }
+    // The same chat in two tabs (a writer next to a tab already on it, live pro100 20.12): both show
+    // this account's chat, so read the newest instead of refusing (fail open).
+    let number = |t: &Target| t.id.trim_start_matches("bezbrowser-tab-").parse::<u64>().unwrap_or(0);
+    let target = matched.filter(|o| o.url == first.url).fold(first, |best, o| if number(o) > number(best) { o } else { best });
     if target.account != request.account {
         return Err(SelectError::AccountChanged);
     }

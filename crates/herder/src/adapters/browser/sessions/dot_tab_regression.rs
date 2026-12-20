@@ -53,3 +53,28 @@ async fn full_profile_closes_herder_s_quiet_dot_tab_and_never_the_owner_s() {
     assert!(fresh().await.is_ok());
     assert_eq!(browser.3.load(Ordering::SeqCst), 1, "the Dot tab was not closed");
 }
+
+/// Live pro100, 20.12.2026: a send opened its writer tab next to a tab that already showed the Dot,
+/// and from then on every read and delivery of the Dot failed with identity_mismatch (two tabs, one
+/// chat). Both show the same account's chat: the read takes the newest tab instead of refusing.
+#[tokio::test]
+async fn two_tabs_on_the_dot_are_read_from_the_newest_instead_of_refused() {
+    struct Twice(std::sync::Mutex<Vec<Value>>);
+    impl BrowserMcp for Twice {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            if tool == "browser_tabs" {
+                return Ok(json!({"tabs": [{"tabId": 826, "url": DOT_URL}, {"tabId": 935, "url": DOT_URL}], "leases": []}));
+            }
+            self.0.lock().unwrap().push(json!({"tool": tool, "tabId": args["tabId"]}));
+            Err(ParentSinkError::unknown("fixture stops after the choice"))
+        }
+    }
+    let mcp = Arc::new(Twice(Default::default()));
+    let identity = crate::adapters::cdp::CdpTargetIdentity {
+        node_id: "node".into(), instance_id: "instance".into(), browser_context_id: "profile".into(), target_id: "unused".into(),
+    };
+    let observed = crate::adapters::chatgpt::passive::observe_cached(mcp.clone(), identity, "profile", DOT, "account").await;
+    assert!(!matches!(observed, Err(crate::adapters::chatgpt::passive::PassiveError::Duplicate)), "two tabs on one Dot refused the read");
+    let claims = mcp.0.lock().unwrap();
+    assert_eq!(claims.first().map(|c| c["tabId"].clone()), Some(json!(935)), "{claims:?}");
+}
