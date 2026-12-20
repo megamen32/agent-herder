@@ -72,7 +72,12 @@ async fn observe_inner(
     if let Some(sessions) = sessions {
         sessions.release_finished_writer(config).await;
         if !display && let Some(reader) = sessions.watchdog_reader(config, id)? {
-            return Ok(sample(reader, id, session).await);
+            let mut value = sample(reader, id, session).await;
+            // The page's own stream, when our lease has its script: the turn's end without a guess from the DOM.
+            if let Some(label) = reader.page_signals(id).await.and_then(|s| s.turn.label()) {
+                value["turn"] = json!(label);
+            }
+            return Ok(value);
         }
     }
     let reader = crate::adapters::chatgpt::passive::observe_cached(
