@@ -1,5 +1,3 @@
-use super::*;
-
 pub(super) const ADAPTER: &str = r##"import base64,hashlib,json,os,sys,time
 harness=os.environ['AHAP_HARNESS']
 profile=os.environ.get('AHAP_BROWSER_PAGE_ID', harness)
