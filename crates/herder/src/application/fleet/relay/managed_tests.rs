@@ -1,12 +1,9 @@
 use super::*;
-use std::{
-    io::{Read, Write},
-    net::TcpListener,
-};
+use std::io::{Read, Write};
 
 #[tokio::test]
 async fn managed_descriptor_and_sse_use_authenticated_header_only_binding() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = crate::test_ports::loopback_listener();
     let address = listener.local_addr().unwrap();
     let target = "mcp:shell:fixture:child";
     let binding = "a".repeat(64);
@@ -365,7 +362,11 @@ async fn read_fixture_request(socket: &mut tokio::net::TcpStream) -> Value {
 async fn relay_call_survives_hub_1250_rejecting_empty_search() {
     use tokio::io::AsyncWriteExt;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = {
+        let std = crate::test_ports::loopback_listener();
+        std.set_nonblocking(true).unwrap();
+        tokio::net::TcpListener::from_std(std).unwrap()
+    };
     let address = listener.local_addr().unwrap();
     let mut server = tokio::spawn(async move {
         let mut calls = Vec::new();
@@ -447,7 +448,11 @@ async fn spawn_hub_with_schema(
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<Vec<Value>>) {
     use tokio::io::AsyncWriteExt;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = {
+        let std = crate::test_ports::loopback_listener();
+        std.set_nonblocking(true).unwrap();
+        tokio::net::TcpListener::from_std(std).unwrap()
+    };
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let mut calls = Vec::new();

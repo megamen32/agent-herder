@@ -1,5 +1,7 @@
 //! Shared building blocks for the Herder daemon.
 pub mod pr_patch;
+#[cfg(test)]
+pub(crate) mod test_ports;
 pub mod adapters {
     mod legacy_autopilot;
     pub mod omniroute_credits;

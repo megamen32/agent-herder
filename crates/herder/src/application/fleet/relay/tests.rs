@@ -1,9 +1,6 @@
 use super::*;
 use crate::workflows::WorkflowResourceTransport;
-use std::{
-    io::{Read, Write},
-    net::TcpListener,
-};
+use std::io::{Read, Write};
 
 #[test]
 fn only_a_matching_exec_error_envelope_proves_rejection() {
@@ -168,7 +165,11 @@ async fn relay_exec_rejection_is_distinct_from_job_nested_error_and_lost_respons
     .into_iter()
     .enumerate()
     {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = {
+            let std = crate::test_ports::loopback_listener();
+            std.set_nonblocking(true).unwrap();
+            tokio::net::TcpListener::from_std(std).unwrap()
+        };
         let address = listener.local_addr().unwrap();
         let mut server = tokio::spawn(async move {
             let mut requests = Vec::new();
@@ -355,7 +356,7 @@ async fn workflow_adapter_and_resource_methods_reject_missing_owner_auth() {
 
 #[tokio::test]
 async fn workflow_adapter_exercises_real_http_discovery_list_read_and_wake() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = crate::test_ports::loopback_listener();
     let address = listener.local_addr().unwrap();
     let target = "mcp:shell:fixture:child";
     let path = "/connection/bound.bWNwOnNoZWxsOmZpeHR1cmU6Y2hpbGQ/mcp";
