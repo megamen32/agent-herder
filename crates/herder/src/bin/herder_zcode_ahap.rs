@@ -1,7 +1,8 @@
 //! External ZCode AHAP over stdio: read the environment once, then serve the
-//! read-side observer. Writes (create, send, cancel) join in a later PR.
+//! observer reads and, when the lease contract is present, the Writer methods on
+//! the same loop. Without the contract the process serves reads only (fail open).
 use herder::adapters::ahap_contract::AgentStatus;
-use herder::adapters::zcode::ahap_config;
+use herder::adapters::zcode::{ahap_config, write_serve};
 use std::{env, process::ExitCode};
 
 /// No supervisor lifecycle marks are fed to this process yet; status then
@@ -12,14 +13,28 @@ fn no_lifecycle_mark(_: &str) -> Option<(AgentStatus, i64)> {
 
 fn main() -> ExitCode {
     let vars: Vec<(String, String)> = env::vars().collect();
-    let observer = match ahap_config::parse(&vars).and_then(|c| ahap_config::observer(&c)) {
+    let config = match ahap_config::parse(&vars) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("herder_zcode_ahap: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let observer = match ahap_config::observer(&config) {
         Ok(observer) => observer,
         Err(error) => {
             eprintln!("herder_zcode_ahap: {error}");
             return ExitCode::FAILURE;
         }
     };
-    match observer.serve(no_lifecycle_mark) {
+    let writes = match write_serve::Writes::open(&config, observer.instance.clone()) {
+        Ok(writes) => Some(writes),
+        Err(reason) => {
+            eprintln!("herder_zcode_ahap: writes disabled, reads only: {reason}");
+            None
+        }
+    };
+    match observer.serve_with(writes.as_ref(), no_lifecycle_mark) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("herder_zcode_ahap: {error}");

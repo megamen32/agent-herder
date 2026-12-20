@@ -14,19 +14,21 @@ const DOTS: &str = super::dots_page::PAGE;
 /// How long a clicked message may take to show up in the room before the send is unknown.
 const RECEIPT_WINDOW: Duration = Duration::from_secs(20);
 const RECEIPT_POLL: Duration = Duration::from_millis(500);
+/// The Dot page mounts its composer a while after the URL is already the Dot's (1-3 s live).
+const COMPOSER_WINDOW: Duration = Duration::from_secs(15);
+const COMPOSER_POLL: Duration = Duration::from_millis(250);
 /// How long a tab reuses the account's Dot list before it asks again.
 const DOT_LIST_REUSE_MS: u64 = 600_000;
 
 /// Provider requests go through the profile's gate: `None` means "no gate here" (go on), an `Err`
-/// that the profile is cooling down. A room read is also spaced like a conversation read; the Dot
-/// list (one request per tab per ten minutes) only respects the cooldown.
-async fn gate(reader: &ChatGptReader, op: &str) -> Result<Option<std::fs::File>, ChatGptReadError> {
+/// that the profile is cooling down. Room reads and the Dot list only respect a 429 cooldown: the
+/// 15 s gap guards conversation fetches, and the autopilot's chat reads keep it taken most of the
+/// time, so a gapped Dot read would miss about every second try (pro100, 20.12).
+async fn gate(reader: &ChatGptReader) -> Result<Option<std::fs::File>, ChatGptReadError> {
     if !reader.cdp.is_bezbrowser() {
         return Ok(None);
     }
-    let profile = &reader.cdp.identity().browser_context_id;
-    let admission = if op == "read" { throttle::read_admission(profile, op).await } else { throttle::admission(profile).await };
-    match admission {
+    match throttle::admission(&reader.cdp.identity().browser_context_id).await {
         Some(Some(file)) => Ok(Some(file)),
         Some(None) => Err(ChatGptReadError::ProviderStatus(429)),
         None => Ok(None),
@@ -79,7 +81,7 @@ impl ChatGptReader {
 
     /// The account's Dots as sessions. Fail open: a Dot that cannot be listed now is left out.
     pub(in crate::adapters::chatgpt) async fn dot_sessions(&mut self) -> Vec<String> {
-        let (file, denied) = match gate(self, "list").await {
+        let (file, denied) = match gate(self).await {
             Ok(file) => (file, false),
             Err(_) => (None, true),
         };
@@ -94,7 +96,7 @@ impl ChatGptReader {
 
     pub(in crate::adapters::chatgpt) async fn dot_snapshot(&mut self, remote: &str) -> Result<ConversationSnapshot, ChatGptReadError> {
         let tbo = dots::tbo_id(remote).ok_or(ChatGptReadError::InvalidResponse)?;
-        let file = match gate(self, "read").await {
+        let file = match gate(self).await {
             Ok(file) => file,
             // No request now: the Dot page open in this tab still shows the room.
             Err(error) => {
@@ -127,7 +129,7 @@ impl ChatGptReader {
         if self.cdp.href().await.ok().as_ref().and_then(Value::as_str) != Some(page.as_str()) {
             return Err(BeforeSend);
         }
-        let before = self.dots_op("dotComposer", json!({"tbo": tbo}), None).await.map_err(|_| BeforeSend)?;
+        let before = self.mounted_composer(&tbo).await.map_err(|_| BeforeSend)?;
         let draft = match dots::composer_plan(&before) {
             dots::ComposerPlan::Ready => None,
             dots::ComposerPlan::Unavailable => return Err(Refused(Refusal::Editor)),
@@ -148,6 +150,18 @@ impl ChatGptReader {
             eprintln!("warning: chatgpt Dot draft was not put back: {} chars", draft.chars().count());
         }
         outcome.map(|id| (remote.to_owned(), id))
+    }
+
+    /// The composer state once the page has mounted it, or the last state seen after the window.
+    async fn mounted_composer(&mut self, tbo: &str) -> Result<Value, ChatGptReadError> {
+        let deadline = Instant::now() + COMPOSER_WINDOW;
+        loop {
+            let state = self.dots_op("dotComposer", json!({"tbo": tbo}), None).await?;
+            if dots::composer_plan(&state) != dots::ComposerPlan::Unavailable || Instant::now() >= deadline {
+                return Ok(state);
+            }
+            sleep(COMPOSER_POLL).await;
+        }
     }
 
     async fn type_dot(&mut self, tbo: &str, text: &str, ticket: &str) -> Result<(), ChatGptReadError> {

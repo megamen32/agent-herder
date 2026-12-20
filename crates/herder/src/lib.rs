@@ -59,8 +59,11 @@ pub mod adapters {
         pub mod ahap_projection;
         pub mod cold_continuation;
         pub mod cold_send;
+        pub mod send_attachments;
         pub mod send_plan;
         pub mod send_sync;
+        pub mod write_route;
+        pub mod write_serve;
         pub mod cold_read;
         pub mod app_server;
         pub mod archive;

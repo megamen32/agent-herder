@@ -41,10 +41,10 @@ def write_private(path, value):
         json.dump(value, output)
 
 
-def start_fixture(stack, home, case, *options):
+def start_fixture(stack, home, case):
     env = private_env(home)
     env.update({key: os.environ[key] for key in PLAYWRIGHT_KEYS if key in os.environ})
-    fixture = JsonLines([shutil.which("node"), HERE / "browser_adapter_fixture.mjs", "chatgpt", os.environ.get("FIXTURE_ORIGIN_PORT", "9222"), case, *options],
+    fixture = JsonLines([shutil.which("node"), HERE / "browser_adapter_fixture.mjs", "chatgpt", os.environ.get("FIXTURE_ORIGIN_PORT", "9222"), case],
                         env, home)
     stack.callback(fixture.close)
     setup = fixture.call("setup")
@@ -86,8 +86,8 @@ def owner_profile(bins, home, setup, config):
     return path
 
 
-def start_owner(stack, bins, home, profile, **env):
-    rpc = RpcProcess(bins["herder_native_stdio"], profile, {**private_env(home), **env})
+def start_owner(stack, bins, home, profile):
+    rpc = RpcProcess(bins["herder_native_stdio"], profile, private_env(home))
     stack.callback(rpc.close)
     missing = OWNER_TOOLS - set(rpc.preflight())
     check(not missing, f"owner tools missing: {sorted(missing)}")
@@ -189,33 +189,6 @@ def run_phase(args, name, body):
     return record
 
 
-def repeat_case(stack, bins, home, case):
-    fixture, setup = start_fixture(stack, home, case, "--repeat")
-    protected = home / "bezbrowser"
-    protected.mkdir(mode=0o700)
-    config = write_bezbrowser_config(protected, setup, case / "audit.jsonl", hold=0)
-    profile = owner_profile(bins, home, setup, config)
-    rpc = start_owner(stack, bins, home, profile, AGENT_HERDER_STALL_WATCHDOG="auto")
-    mutate(rpc, "session_create", {"instance_ref": INSTANCE, "request_key": "parent",
-                                   "prompt": "parent", "on_complete": "none"})
-    parent = fixture.call("snapshot")["sends"][0]["id"]
-    mutate(rpc, "session_create", {"instance_ref": INSTANCE, "request_key": "child",
-                                   "prompt": "17+25", "on_complete": "notify_parent",
-                                   "sender": {"hostId": NODE, "harness": "chatgpt", "nativeSessionId": parent}})
-    deadline = time.monotonic() + 90
-    while time.monotonic() < deadline:
-        sends = fixture.call("snapshot")["sends"][1:]
-        child = [s for s in sends if s["id"] != parent]
-        check(len(child) <= 2, "more than one continuation")
-        callbacks = [s["rows"][0]["text"] for s in sends if s["id"] == parent]
-        if callbacks:
-            exact(len(callbacks), 1, "parent callbacks")
-            check("completed" in callbacks[0] and "E2E-OK 42" in callbacks[0], callbacks[0])
-            return {"callback": callbacks[0], "continuations": len(child) - 1}
-        time.sleep(1)
-    raise AssertionError("missing parent callback")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, required=True)
@@ -227,8 +200,8 @@ def main():
     args.output = args.output.resolve()
     args.output.mkdir(mode=0o700, parents=True)
     results = []
-    for name, body in (("delivery", delivery_case), ("repeat", repeat_case)):
-        result = run_phase(args, name, lambda s, h, c: body(s, bins, h, c))
+    for name, body in (("delivery", lambda s, h, c: delivery_case(s, bins, h, c)),):
+        result = run_phase(args, name, body)
         results.append(result)
         print(json.dumps(result, sort_keys=True), flush=True)
     persist_evidence(args.output / "summary.json", {"phases": results})

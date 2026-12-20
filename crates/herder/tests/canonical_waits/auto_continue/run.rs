@@ -68,6 +68,7 @@ pub(super) async fn run(case: Case) {
             match case {
                 Case::Question => "Какой вариант: A или B?",
                 Case::Stalled => "E2E-OK 42",
+                Case::RepeatedFailure => "_Ошибка_: HTTP 503",
                 _ => "шаг один",
             }
             .into(),
@@ -217,6 +218,7 @@ pub(super) async fn run(case: Case) {
     let continuations = match case {
         Case::Continue
         | Case::Stalled
+        | Case::RepeatedFailure
         | Case::Limit
         | Case::LostAck
         | Case::Progress
@@ -276,6 +278,18 @@ pub(super) async fn run(case: Case) {
                 assert_eq!(rows[0].1, "stop");
             }
             assert!(requests().is_empty());
+        }
+        Case::RepeatedFailure => {
+            for expected in [2, 3] {
+                due();
+                tick().tick(&identity()).await;
+                assert_eq!(sent().len(), expected);
+                assert!(readiness().is_empty());
+            }
+            due();
+            tick().tick(&identity()).await;
+            assert_eq!(sent().len(), 3);
+            assert_eq!(readiness()[0].1, "ask");
         }
         // Every answer is new, so only the configured limit stops it.
         Case::Limit => {

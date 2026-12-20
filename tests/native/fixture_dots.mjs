@@ -8,6 +8,8 @@ export const DOT_ROOM = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
 export const DOT_OWNER = "user-fixtureowner000000000000";
 const DOT_SELF = "dot-fixture-member";
 export const dotReply = text => "Dot heard: " + text;
+/** How long after load the composer appears (the live page hydrates it ~1-3 s after navigation). */
+export const DOT_MOUNT_MS = 2500;
 
 /** The room after the person said `text`: their message and the Dot's reply (pure). */
 export function said(messages, text, now) {
@@ -18,8 +20,15 @@ export function said(messages, text, now) {
     { id: next(2), role: "user", account_user_id: DOT_SELF, content: { text: dotReply(text), attachments: [] }, created_at: at, deleted_at: null }];
 }
 
-function installDot(initial, draft) {
-  const main = document.querySelector("main"), editor = document.querySelector("[role=textbox]");
+function installDot(initial, draft, mountMs) {
+  const main = document.querySelector("main"), editor = document.createElement("div"), send = document.createElement("button");
+  Object.assign(editor, { contentEditable: "true", style: "min-height:20px" });
+  editor.setAttribute("role", "textbox");
+  editor.setAttribute("aria-label", "Message");
+  Object.assign(send, { type: "button", textContent: "Send" });
+  send.setAttribute("aria-label", "Send");
+  // Like the live page, the composer mounts a while after the URL is already the Dot's.
+  setTimeout(() => document.body.append(editor, send), mountMs);
   // Somebody's unsent draft, and every change of the composer reported to the fixture.
   editor.textContent = draft;
   const report = () => fetch("/__fixture/dots/editor", { method: "POST", body: JSON.stringify({ text: editor.innerText }) });
@@ -34,7 +43,7 @@ function installDot(initial, draft) {
     article.append(body);
     return article;
   }));
-  document.querySelector("button[aria-label=Send]").onclick = async () => {
+  send.onclick = async () => {
     const text = editor.innerText.trim();
     if (!text) return;
     const response = await fetch("/__fixture/dots/send", { method: "POST", body: JSON.stringify({ text }) });
@@ -52,9 +61,7 @@ export function createDots(enabled, getAccount) {
   const rows = () => messages.map(m => ({ id: m.id, own: m.account_user_id === DOT_OWNER, text: m.content.text }));
   const page = () => `<!doctype html><html data-theme-account-id="${getAccount()}" data-theme-user-id="fixture-user">
     <meta charset="utf-8"><title>Dot</title><main></main>
-    <div contenteditable="true" role="textbox" aria-label="Message" style="min-height:20px"></div>
-    <button type="button" aria-label="Send">Send</button>
-    <script>(${installDot})(${JSON.stringify(rows()).replaceAll("<", "\\u003c")}, ${JSON.stringify(draft).replaceAll("<", "\\u003c")});</script>`;
+    <script>(${installDot})(${JSON.stringify(rows()).replaceAll("<", "\\u003c")}, ${JSON.stringify(draft).replaceAll("<", "\\u003c")}, ${DOT_MOUNT_MS});</script>`;
   // Answers one fixture request; false when it is not a Dot request.
   async function route(method, path, request, json, response) {
     if (method === "GET" && path === "/backend-api/tbo") return json({ cursor: null, items: enabled ? [doc] : [] }), true;

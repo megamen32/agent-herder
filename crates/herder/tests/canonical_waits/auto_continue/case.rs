@@ -4,6 +4,7 @@ use super::*;
 pub(super) enum Case {
     Continue,
     Stalled,
+    RepeatedFailure,
     Limit,
     Question,
     Unattributed,

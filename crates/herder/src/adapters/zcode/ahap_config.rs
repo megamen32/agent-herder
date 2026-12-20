@@ -20,6 +20,10 @@ pub struct Config {
     pub tasks_index_db: PathBuf,
     pub native_db: PathBuf,
     pub window_ms: i64,
+    /// Absolute lease directory for the Writer. Absent: the process serves reads only.
+    pub state_dir: Option<PathBuf>,
+    /// Journal generation this process was started for. Absent: reads only.
+    pub generation: Option<u64>,
 }
 
 /// A refusal with a message the operator can act on. Printed by the edge.
@@ -127,6 +131,11 @@ pub fn parse(vars: &Pairs) -> Result<Config, ConfigError> {
         tasks_index_db,
         native_db,
         window_ms: window(vars),
+        state_dir: trimmed(vars, "AHAP_ZCODE_STATE_DIR")
+            .filter(|dir| Path::new(dir).is_absolute())
+            .map(PathBuf::from),
+        generation: trimmed(vars, "AHAP_ZCODE_LEASE_GENERATION")
+            .and_then(|v| v.parse::<u64>().ok()),
     })
 }
 
@@ -183,6 +192,36 @@ mod tests {
             PathBuf::from("/home/zc/.zcode/cli/db/db.sqlite")
         );
         assert_eq!(config.window_ms, DEFAULT_ACTIVE_WINDOW_MS);
+    }
+
+    #[test]
+    fn writer_state_is_optional_and_only_absolute_state_dir_counts() {
+        let config = parse(&pairs(&[], &[])).unwrap();
+        assert_eq!(config.state_dir, None);
+        assert_eq!(config.generation, None);
+        let config = parse(&pairs(
+            &[
+                ("AHAP_ZCODE_STATE_DIR", "/var/lib/herder/leases"),
+                ("AHAP_ZCODE_LEASE_GENERATION", " 7 "),
+            ],
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(
+            config.state_dir,
+            Some(PathBuf::from("/var/lib/herder/leases"))
+        );
+        assert_eq!(config.generation, Some(7));
+        let config = parse(&pairs(
+            &[
+                ("AHAP_ZCODE_STATE_DIR", "relative/leases"),
+                ("AHAP_ZCODE_LEASE_GENERATION", "seven"),
+            ],
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(config.state_dir, None);
+        assert_eq!(config.generation, None);
     }
 
     #[test]

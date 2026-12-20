@@ -139,6 +139,9 @@ jobs:
           /usr/bin/python3 -uB tests/native/bezbrowser_smoke.py \
             --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
             --output "$RUNNER_TEMP/browser-recovery-bezbrowser"
+          nice -n 19 ionice -c3 cargo test --locked -j 2 --manifest-path crates/herder/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/herder-recovery-core" --test browser_registration \
+            auto_continue_repeat_notifies_parent_after_exactly_one_prompt -- --ignored
       - name: Tab-limit scenarios that pass (full profile is asked, never hangs)
         shell: bash
         run: |

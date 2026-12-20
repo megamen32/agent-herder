@@ -31,9 +31,13 @@ fn poll_returns_only_events_received_after_subscribe() {
         frame(json!({"jsonrpc":"2.0","id":5,"method":"pollEvents","params":{}})),
     ];
     let mut out = Vec::new();
-    serve_stream(&profile(false), Delivery::Poll, inputs, &mut out, |_| {
-        Observation::Reply(Ok(Value::Null))
-    })
+    serve_stream(
+        &profile(false, &[]),
+        Delivery::Poll,
+        inputs,
+        &mut out,
+        |_| Observation::Reply(Ok(Value::Null)),
+    )
     .unwrap();
     let replies: Vec<Value> = String::from_utf8(out)
         .unwrap()
@@ -54,4 +58,33 @@ fn poll_returns_only_events_received_after_subscribe() {
     assert_eq!(first["events"][1]["sessionId"], json!("ses_a"));
     assert_eq!(first["events"].as_array().unwrap().len(), 2);
     assert_eq!(result(5), json!({"events":[],"dropped":0}));
+}
+
+/// Writer methods join the observer profile only with queue and steer delivery; the
+/// read-only profile advertises neither.
+#[test]
+fn writer_methods_join_the_profile_with_queue_and_steer_delivery() {
+    use crate::adapters::zcode::write_serve;
+    let reads = profile(false, &[]).initialize_result();
+    assert!(reads["capabilities"].get("deliveryModes").is_none());
+    assert!(
+        !reads["capabilities"]["methods"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("sendMessage"))
+    );
+    let writes = profile(false, write_serve::METHODS).initialize_result();
+    assert_eq!(
+        writes["capabilities"]["deliveryModes"],
+        json!(["queue", "steer"])
+    );
+    assert_eq!(
+        writes["capabilities"]["nativeAutomaticContinuation"],
+        json!("synthetic-queue-v1")
+    );
+    let methods = writes["capabilities"]["methods"].as_array().unwrap();
+    for method in write_serve::METHODS {
+        assert!(methods.contains(&json!(method)), "{method}");
+    }
+    assert!(methods.contains(&json!("listSessions")));
 }

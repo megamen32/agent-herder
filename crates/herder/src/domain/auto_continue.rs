@@ -117,7 +117,7 @@ static DONE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 static FAILURE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?im)^\W*(?:ошибка|сбой|не удалось|не могу|блокер|error|failed|failure|blocked|unable to|cannot|http [45]\d\d)\b").unwrap()
+    Regex::new(r"(?im)^[\W_]*(?:ошибка|сбой|не удалось|не получилось|не могу|блокер|error|failed|failure|blocked|unable to|cannot|http [45]\d\d)(?:\b|_)").unwrap()
 });
 static OFFER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -321,6 +321,20 @@ pub enum Pending {
     Unproven,
 }
 
+/// An unproven send may still show the previous turn, not a repeated reply.
+pub fn after_delivery(history: &History, outcome: Pending) -> History {
+    History {
+        answer: if outcome == Pending::Unproven {
+            None
+        } else {
+            history.answer.clone()
+        },
+        attempts: 0,
+        waits: 0,
+        ..*history
+    }
+}
+
 /// Checks (one `POLL` apart) to leave an unconfirmed send to that reconcile before a person is
 /// asked. The reconcile starts only after its own grace of 30 s and retries every 30 s, so this
 /// outlasts both; asking earlier reports a delivery that is merely not recorded yet.
@@ -411,3 +425,6 @@ pub fn question(reason: Ask, answer: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod repeat_tests;

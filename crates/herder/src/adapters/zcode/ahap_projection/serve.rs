@@ -3,6 +3,8 @@
 use super::*;
 use crate::adapters::ahap_dispatch::connection::{Delivery, Input, Observation};
 use crate::adapters::ahap_dispatch::{stdio, stdio::serve_stream};
+use crate::adapters::zcode::connection::queue::delivery::Drafts;
+use crate::adapters::zcode::write_serve::{self, Writes};
 use crate::adapters::zcode::{events, events_edge};
 use std::sync::mpsc;
 
@@ -26,14 +28,17 @@ pub(super) const METHODS: &[&str] = &[
 ];
 
 /// The cold read is advertised only with its wired source; otherwise the
-/// method is absent and the continuation capability reports unsupported.
-pub(super) fn profile(cold: bool) -> Profile<'static> {
+/// method is absent and the continuation capability reports unsupported. The
+/// writer methods come with synthetic queue delivery (`queue`, `steer`).
+pub(super) fn profile(cold: bool, writes: &[&'static str]) -> Profile<'static> {
     let mut methods = METHODS.to_vec();
     if cold {
         methods.push("getQueuedContinuationState");
     }
+    methods.extend_from_slice(writes);
     Profile::new("zcode", &methods)
         .expect("known AHAP methods")
+        .with_synthetic_queue(!writes.is_empty())
         .with_launcher_caps(&[
             "quickSnapshot",
             "quickDirectFirst",
@@ -55,7 +60,22 @@ pub(super) fn profile(cold: bool) -> Profile<'static> {
 
 impl Observer {
     pub fn serve(&self, lifecycle: impl Fn(&str) -> Option<(AgentStatus, i64)>) -> io::Result<()> {
-        let profile = profile(self.cold_queue.is_some());
+        self.serve_with(None, lifecycle)
+    }
+
+    /// One stdio loop for reads and, when `writes` is set, for the Writer methods.
+    /// Writer calls go to the Writer first; every other method is an observer read.
+    pub fn serve_with(
+        &self,
+        writes: Option<&Writes>,
+        lifecycle: impl Fn(&str) -> Option<(AgentStatus, i64)>,
+    ) -> io::Result<()> {
+        let writer_methods: &[&'static str] = if writes.is_some() {
+            write_serve::METHODS
+        } else {
+            &[]
+        };
+        let profile = profile(self.cold_queue.is_some(), writer_methods);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -63,9 +83,13 @@ impl Observer {
         pump_stdin(tx.clone());
         let inputs = std::iter::from_fn(move || rx.recv().ok().flatten());
         let mode = Delivery::from_setting(std::env::var("AHAP_EVENT_DELIVERY").ok().as_deref());
+        let mut drafts = Drafts::new();
         serve_stream(&profile, mode, inputs, io::stdout().lock(), |call| {
             if call.method() == "subscribeEvents" {
                 return Observation::Reply(self.subscribe(call, &lifecycle, &tx));
+            }
+            if let Some(writer) = writes.filter(|w| w.handles(call.method())) {
+                return Observation::Reply(writer.invoke(&rt, &mut drafts, call));
             }
             Observation::Reply(rt.block_on(permission_rpc::bounded(
                 call.method(),
