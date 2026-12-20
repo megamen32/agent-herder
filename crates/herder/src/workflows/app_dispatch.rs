@@ -102,6 +102,13 @@ impl WorkflowApplication {
             fail("wall clock limit: ask expired before retry");
             return;
         }
+        let autopilot = saved_job.as_ref().is_some_and(|job| {
+            crate::workflows::autopilot::ask_run::is_ask_job(
+                &job.kind,
+                &job.request_key,
+                job.metadata.as_ref().map_or(&Value::Null, |metadata| &metadata["args"]),
+            )
+        });
         let unrecoverable = session_is_gone(previous["last_error"].as_str().unwrap_or_default());
         let reuse = previous["child_instance"] == instance
             && previous["harness"] == harness
@@ -308,17 +315,15 @@ impl WorkflowApplication {
             session_ref: session_ref.clone(),
             message: prompt,
             attachments: None,
-            mode: if reuse
-                && previous["dispatched"] == true
-                && previous["terminal_turn"] != true
-                && previous["last_error"]
-                    .as_str()
-                    .is_some_and(|error| error.starts_with("idle timeout"))
-            {
-                catalog::DeliveryMode::Current
-            } else {
-                catalog::DeliveryMode::Start
-            },
+            mode: crate::workflows::autopilot::ask_run::send_mode(
+                autopilot,
+                reuse
+                    && previous["dispatched"] == true
+                    && previous["terminal_turn"] != true
+                    && previous["last_error"]
+                        .as_str()
+                        .is_some_and(|error| error.starts_with("idle timeout")),
+            ),
             request_key: request_key.clone(),
             sender: None,
             expected_turn: None,
@@ -345,6 +350,7 @@ impl WorkflowApplication {
             return;
         }
         if result.is_error == Some(true) && !delivery_may_have_landed(&result) {
+            self.record_refusal(&id, &call.key, result.structured_content.clone());
             if mutating
                 && result
                     .structured_content
@@ -416,6 +422,16 @@ impl WorkflowApplication {
                 .as_object_mut()
                 .and_then(|object| object.remove("repair_worker"))
                 .is_some()
+        });
+    }
+
+    /// Keeps the structured refusal of a delivery that did not land, so the autopilot can tell
+    /// a not-sent attempt (`effect: none`) from an unknown one.
+    pub(super) fn record_refusal(&self, id: &str, key: &str, refusal: Option<Value>) {
+        let _ = self.jobs.update(id, |job| {
+            if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
+                result["dispatch"][key]["refusal"] = refusal.clone().unwrap_or(Value::Null);
+            }
         });
     }
 

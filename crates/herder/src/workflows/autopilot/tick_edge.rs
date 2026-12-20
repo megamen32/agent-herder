@@ -3,7 +3,7 @@
 //! sweep through `cron::tick`, then settles each discovered chat with `run_once`. Every decision
 //! is in `settings`, `tick_loop`, `cron` and `live`; this file only loads, calls and saves.
 use super::{
-    ChatRecord, DiscoveryEdge, baseline, bezbrowser,
+    ChatRecord, DiscoveryEdge, ask_delivery, baseline, bezbrowser,
     ask_run::RunView,
     chat_run, cron,
     cron_state::WorkflowPace,
@@ -366,6 +366,7 @@ async fn settle(
         warnings.extend(visibility::blocked_warning(chat, &after));
         warnings.extend(visibility::phase_warning(chat, &after, now_s, visibility::ask_open(&after)));
         warnings.extend(visibility::last_stop_warning(chat, &after, now_s));
+        warnings.extend(ask_delivery::warnings(chat, &after.runtime.pending, runs));
     }
     Ok((settled, warnings))
 }

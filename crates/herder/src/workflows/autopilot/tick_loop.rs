@@ -58,15 +58,13 @@ pub fn is_ask(effect: &Effect) -> bool {
     matches!(effect, Effect::AskSummarizer { .. } | Effect::AskLeader { .. })
 }
 
-/// Pure: a pending ask with no run of its key at all has never been admitted, usually because
-/// its session head was busy. Ended runs are not admitted again; the stall timeout handles them.
+/// Pure: a pending ask that may be admitted now: it was never admitted (usually because its
+/// session head was busy), or its last attempt ended known not sent (`ask_run::next_attempt`).
 pub fn redrive_asks(pending: &[Intent], runs: &[RunView]) -> Vec<Step> {
     pending
         .iter()
         .filter(|intent| intent.receipt.is_none() && is_ask(&intent.effect))
-        .filter(|intent| {
-            !runs.iter().any(|run| ask_run::ask_of_run(run).is_some_and(|ask| ask.key == intent.key))
-        })
+        .filter(|intent| ask_run::next_attempt(runs, &intent.key).is_some())
         .map(executor::step)
         .collect()
 }
@@ -152,9 +150,14 @@ mod tests {
             kind: "workflow".into(),
             request_key: run_request_key(ASK_WORKFLOW, key),
             phase,
-            args: ask_run::ask_args(&ask),
+            args: ask_run::ask_args(&ask, 1),
             result,
+            refusal: Value::Null,
         }
+    }
+
+    fn refused(key: &str, phase: ask_run::Phase, refusal: Value) -> RunView {
+        RunView { refusal, ..run(key, phase, Value::Null) }
     }
 
     fn reservation(worker: &str) -> Reservation {
@@ -195,12 +198,18 @@ mod tests {
             intent("ask-done", ask_effect("s"), None),
             intent("ask-ended", ask_effect("s"), None),
             intent("ask-answered", ask_effect("s"), Some("body")),
+            intent("ask-not-sent", ask_effect("s"), None),
+            intent("ask-unknown", ask_effect("s"), None),
             intent("pause", Effect::NotifyPaused("x".into()), None),
         ];
+        let not_sent = json!({"code": "refused:mode_requires_idle", "effect": "none"});
+        let unknown = json!({"code": "outcome_unknown", "effect": "unknown"});
         let runs = [
             run("ask-open", ask_run::Phase::Open, Value::Null),
             run("ask-done", ask_run::Phase::Completed, json!("answer")),
             run("ask-ended", ask_run::Phase::Ended, Value::Null),
+            refused("ask-not-sent", ask_run::Phase::Ended, not_sent),
+            refused("ask-unknown", ask_run::Phase::Ended, unknown),
         ];
         let keys = |steps: Vec<Step>| -> Vec<String> {
             steps
@@ -211,12 +220,15 @@ mod tests {
                 })
                 .collect()
         };
-        // Only the ask that never got a run is admitted again.
-        assert_eq!(keys(redrive_asks(&pending, &runs)), vec!["ask-behind".to_string()]);
+        // Only a never-admitted ask, or one whose last attempt was known not sent, is admitted again.
+        assert_eq!(
+            keys(redrive_asks(&pending, &runs)),
+            vec!["ask-behind".to_string(), "ask-not-sent".to_string()],
+        );
         // With no run at all, every unanswered ask is admitted again; answered asks and notices are not.
         assert_eq!(
             keys(redrive_asks(&pending, &[])),
-            vec!["ask-behind", "ask-open", "ask-done", "ask-ended"],
+            vec!["ask-behind", "ask-open", "ask-done", "ask-ended", "ask-not-sent", "ask-unknown"],
         );
     }
 
