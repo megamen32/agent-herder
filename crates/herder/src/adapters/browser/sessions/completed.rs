@@ -251,13 +251,20 @@ async fn open_waiting(page: &mut Page, remote: &str) -> Result<(), RpcError> {
 /// Poll the new tab until it is a home page with a composer (best effort: the caller goes on after the allowance).
 async fn wait_for_composer(page: &mut Page) {
     let started = std::time::Instant::now();
+    let mut last = String::from("no answer");
     loop {
-        if page.connection().evaluate(open_wait::PROBE).await.is_ok_and(|answer| open_wait::ready(&answer)) {
-            return;
+        match page.connection().evaluate(open_wait::PROBE).await {
+            Ok(answer) if open_wait::ready(&answer) => return,
+            Ok(answer) => last = open_wait::describe(&answer),
+            Err(error) => last = format!("error {error:?}"),
         }
         match open_wait::pause(started.elapsed()) {
             Some(pause) => tokio::time::sleep(pause).await,
-            None => return,
+            None => {
+                // The wait gave up: the open that follows will probably be refused; say what the page looked like.
+                crate::adapters::chatgpt::diag_emit(&format!("chatgpt open-wait gave_up last={last}"));
+                return;
+            }
         }
     }
 }
