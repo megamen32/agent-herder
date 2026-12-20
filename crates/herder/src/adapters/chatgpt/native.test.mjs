@@ -50,7 +50,7 @@ async function fixture(t, id = null) {
     document.addEventListener('input', e => { if (e.target.matches('textarea')) inputs++; });
     document.querySelector('form').onsubmit = e => { e.preventDefault(); clicks++; };
   });
-  const operations = {activity: read, read, recovery: read, cancel, download};
+  const operations = {list: read, activity: read, read, recovery: read, cancel, download};
   const call = (op, args = {}) => page.evaluate(
     '(' + native + ')(' + (operations[op] || composerOperation) + ',' +
     JSON.stringify({op, id, text, scope, maxBytes: 2 * 1024 * 1024, ...args}) + ')'

@@ -74,7 +74,7 @@ impl Runner {
                     return Ok(json!([]));
                 }
             }
-            let limit = limit(options.and_then(|v| v.get("limit")), 100, 100)?;
+            let limit = limit(options.and_then(|v| v.get("limit")), 100, 256)?;
             if self.sessions.is_none() {
                 match Sessions::open_read_only(config).await {
                     Ok(sessions) => self.sessions = Some(sessions),

@@ -33,10 +33,8 @@ const seedIds = [
 const accountName = "local-" + harness + "-fixture";
 let account = accountName;
 const chats = new Map(), chatCreated = new Map();
-const sends = [];
-const files = new Map();
-const uploads = [];
-const downloads = [];
+const sends = [], files = new Map();
+const uploads = [], downloads = [];
 const stops = [];
 const active = new Map();
 let holdNext = false;
@@ -75,7 +73,9 @@ function zaiRunStatus(id) {
 
 function inventory() {
   return [...chats.keys()].map((id, i) => ({
-    id, title: "Fixture " + (i + 1), create_time: chatCreated.get(id) ?? 1700000000 + i,
+    id, title: harness === 'chatgpt' && !seedIds.includes(id)
+      ? (chats.get(id)[0]?.text === 'A different fixture conversation' ? 'A native fixture title' : null)
+      : "Fixture " + (i + 1), create_time: chatCreated.get(id) ?? 1700000000 + i,
     update_time: chatCreated.get(id) ?? 1700000000 + i, updated_at: chatCreated.get(id) ?? 1700000000 + i,
     ...(harness === "chatgpt" ? { async_status: active.has(id) ? 1 : 0 }
       : { last_run: { status: zaiRunStatus(id) } }),

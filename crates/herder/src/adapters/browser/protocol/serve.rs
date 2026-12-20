@@ -65,7 +65,7 @@ impl Dispatcher for Runner {
 pub(super) fn busy_read(config: &Config, method: &str, params: &Value) -> Option<Result<Value, RpcError>> {
     match method {
         "listSessions" => Some(
-            limit(params.get("options").and_then(|o| o.get("limit")), 100, 100)
+            limit(params.get("options").and_then(|o| o.get("limit")), 100, 256)
                 .and_then(|limit| Sessions::listing(config, limit, Vec::new())),
         ),
         // A draft is described by the store, so a create that is still confirming does not hide the others.

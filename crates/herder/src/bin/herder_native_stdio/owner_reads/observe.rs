@@ -117,6 +117,15 @@ pub(in super::super) fn observe<E>(
             return Err("ambiguous_native_identity");
         }
     }
+    // A provider can bind a draft after registration. Match only already granted addresses.
+    for (_, address) in &corpus.sessions {
+        let alias = &address.native_session_id;
+        if observed.contains_key(alias) { continue; }
+        let mut matches = rows.iter().filter(|row| row["meta"]["routeId"] == *alias);
+        if let Some(row) = matches.next() && matches.next().is_none() {
+            observed.insert(alias.clone(), json!({"id":alias, "title":row["title"], "meta":{"routeId":alias}}));
+        }
+    }
     Ok(observed)
 }
 

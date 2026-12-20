@@ -1,5 +1,33 @@
 use super::*;
 
+#[test]
+fn route_registration_uses_bound_title_without_copying_draft_identity() {
+    let f = Fixture::new();
+    f.own();
+    let row = json!({"id":"draft", "title":"Bound title", "meta":{"routeId":"native-owned"}});
+    let result = payload(f.invoke(sessions(), |_, _| Ok(json!([row]))));
+    assert_eq!(result["sessions"][0]["id"], "native-owned");
+    assert_eq!(result["sessions"][0]["title"], "Bound title");
+}
+
+#[test]
+fn listing_uses_first_indexed_user_message_when_inventory_is_missing() {
+    let f = Fixture::new();
+    f.own();
+    f.index_v5();
+    let session = SessionRef("owned".into());
+    let who = identity("alice");
+    let revision = observation_revision(&who, &f.policy, &session).unwrap();
+    let rows = herder::search::observation::message_observations(&[
+        json!({"id":"a", "role":"assistant", "text":"Greeting"}),
+        json!({"id":"u", "role":"user", "text":"Original question"}),
+        json!({"id":"v", "role":"user", "text":"Follow-up"}),
+    ]);
+    observe_messages_at(&who, &f.policy, &session, &rows, true, &revision);
+    let result = payload(f.invoke(sessions(), |_, _| Ok(json!([]))));
+    assert_eq!(result["sessions"][0]["title"], "Original question", "{result}");
+}
+
     #[test]
     fn qoder_complete_observation_removes_rows_missing_from_the_new_file() {
         use herder::application::scoped_stop::registration::{BoundedSessionProbe, RegistrationRequest};

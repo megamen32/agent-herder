@@ -1,6 +1,20 @@
 use super::*;
 
     #[test]
+    fn native_search_matches_bound_route() {
+        let f = Fixture::new();
+        f.own();
+        f.index(&[]);
+        for query in ["native-owned", "remote-42", "browser::remote-42"] {
+            let result = payload(native_search(
+                &identity("alice"), &search(query), &f.policy, &f.root,
+                |_| Ok((b"unrelated".to_vec(), "text")),
+                |_| Ok(json!({"id":"native-owned", "meta":{"routeId":"browser::remote-42"}})),
+            ).unwrap());
+            assert_eq!(result["hits"][0]["session_ref"], "owned", "{query}: {result}");
+        }
+    }
+    #[test]
     fn native_search_reads_only_registered_metadata() {
         let f = Fixture::new();
         f.own();

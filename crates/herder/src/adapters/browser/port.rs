@@ -338,12 +338,13 @@ impl Page {
         }
     }
 
-    pub(super) async fn list(&mut self, limit: usize) -> Result<Vec<String>, RpcError> {
-        match self {
-            Self::ChatGpt(page) => Ok(page.list_native_ids(limit).await?),
-            Self::DeepSeek(page) => Ok(page.list_native_ids(limit).await?),
-            Self::Zai(page) => Ok(page.list_native_ids(limit).await?),
-        }
+    pub(super) async fn list(&mut self, limit: usize) -> Result<Vec<(String, String)>, RpcError> {
+        let ids = match self {
+            Self::ChatGpt(page) => return Ok(page.conversation_titles(limit).await?),
+            Self::DeepSeek(page) => page.list_native_ids(limit).await?,
+            Self::Zai(page) => page.list_native_ids(limit).await?,
+        };
+        Ok(ids.into_iter().map(|id| (id.clone(), id)).collect())
     }
 
     /// Read-only: the GenUI handoff button of the last assistant turn, if any.

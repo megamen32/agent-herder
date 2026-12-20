@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.request import urlopen
 from contextlib import ExitStack
 
 from ahap_opencode_stand import RpcProcess, parse_fresh_seed, persist_evidence, rpc_tool, wait_task
@@ -151,7 +152,8 @@ def delivery_steps(stack, bins, home, case, fixture, setup):
     protected = home / "bezbrowser"
     protected.mkdir(mode=0o700)
     config = write_bezbrowser_config(protected, setup, audit, hold=0)
-    rpc = start_owner(stack, bins, home, owner_profile(bins, home, setup, config))
+    profile = owner_profile(bins, home, setup, config)
+    rpc = start_owner(stack, bins, home, profile)
     session = mutate(rpc, "session_create", {"instance_ref": INSTANCE, "request_key": "first-input",
                                              "prompt": PROMPT})["create"]["session_ref"]
     after_first = transcript(rpc, session)
@@ -170,8 +172,42 @@ def delivery_steps(stack, bins, home, case, fixture, setup):
     check(len(after_first) == 2, "first readback should hold one exchange")
     exact(snapshot["unexpected"], [], "unexpected browser requests")
     lease = check_lease_discipline(audit)
+    other = "A different fixture conversation"
+    second = mutate(rpc, "session_create", {"instance_ref": INSTANCE, "request_key": "another-chat",
+                                            "prompt": other})["create"]["session_ref"]
+    rows = tool(rpc, "session_list", instance_ref=INSTANCE)["sessions"]
+    selected = {r["session_ref"]: r["title"] for r in rows if r["session_ref"] in (session, second)}
     rpc.close()
-    return {"session": session, "submits": len(sends), **lease}
+    expected = {session: PROMPT, second: "A native fixture title"}
+    panel = panel_chats(stack, bins, home, profile)
+    titles = [r["title"] for r in panel("")]
+    exact(selected, expected, f"session_list titles (panel: {titles})")
+    check(all(t in titles for t in expected.values()), f"panel titles: {titles}")
+    draft = next(r["id"] for r in rows if r["session_ref"] == session)
+    for alias in (draft, sends[0]["id"], "chatgpt::" + sends[0]["id"]):
+        exact([r["title"] for r in panel(alias)], [PROMPT], "panel alias search")
+    final = fixture.call("snapshot")
+    exact(len(final["sends"]), 3, "title reads do not submit messages")
+    exact(final["unexpected"], [], "unexpected browser requests during title reads")
+    return {"session": session, "submits": len(final["sends"]), "titles": titles, **lease}
+
+
+def panel_chats(stack, bins, home, profile):
+    from urllib.parse import quote
+    server = subprocess.Popen([bins["herder-http"], "--listen", "127.0.0.1:0", "--trusted-owner-profile", profile],
+                              env=private_env(home), stderr=subprocess.PIPE, text=True)
+    stack.callback(server.wait, timeout=10)
+    stack.callback(server.terminate)
+    prefix = "herder-http: listening on "
+    address = next(line[len(prefix):].strip() for line in server.stderr if line.startswith(prefix))
+    def chats(search):
+        for _ in range(5):
+            with urlopen(f"http://{address}/api/fleet/chats?scope=all&search={quote(search)}", timeout=30) as response:
+                result = json.load(response)
+            if not result.get("warming"):
+                return result["sessions"]
+        raise AssertionError("panel still warming")
+    return chats
 
 
 def run_phase(args, name, body):
@@ -194,7 +230,7 @@ def main():
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="fresh receipt directory")
     args = parser.parse_args()
-    names = ["herder-browser", "herder_native_stdio", "ahap-owner-bootstrap"]
+    names = ["herder-browser", "herder_native_stdio", "ahap-owner-bootstrap", "herder-http"]
     args.bin_dir = args.bin_dir.resolve(strict=True)
     bins = {name: (args.bin_dir / name).resolve(strict=True) for name in names}
     args.output = args.output.resolve()

@@ -244,13 +244,28 @@ pub(in super::super) fn project_registered_listing(
             .human_stop_held(identity, &[grant], reference, instance)
             .map_err(|_| "scope_unavailable")?;
         let native = metadata.cloned().unwrap_or(Value::Null);
+        // A registered session can outlive the adapter's inventory window.
+        let title = ["name", "title"].into_iter().filter_map(|key| native[key].as_str())
+            .find(|t| !t.trim().is_empty() && *t != address.native_session_id)
+            .map(str::to_owned)
+            .or_else(|| {
+                let key = index::canonical_session_ref(address).ok()?;
+                db.query_row(
+                    "SELECT substr(trim(content),1,60) FROM session_search_messages \
+                     WHERE session_ref=?1 AND role='user' AND message_no>0 AND length(trim(content))>0 \
+                     ORDER BY message_no LIMIT 1",
+                    [key], |row| row.get::<_, String>(0),
+                ).ok()
+            })
+            .or_else(|| db.query_row("SELECT created_at FROM lineage WHERE session_ref=?1",
+                [&reference.0], |row| row.get::<_, String>(0)).ok());
         let snippet = native["assistant"]
             .as_str()
             .map(|text| herder::application::scoped_stop::watchlist::excerpt(text, 256));
         // Activity time comes from the rollout itself; a thread's `updatedAt`
         // only says when the controller last loaded the thread.
         let mut row = json!({"id":address.native_session_id,
-            "title":native.get("name").or_else(||native.get("title")),
+            "title":title,
             "status":native["status"].as_str().unwrap_or("unknown"), "model":native["model"],
             "lastActivity":native.get("lastActivityAt").or_else(||native.get("updated_at_ms")).or_else(||native.get("lastActivity")),
             "cwd":native.get("cwd"),

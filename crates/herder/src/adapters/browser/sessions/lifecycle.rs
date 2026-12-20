@@ -112,7 +112,7 @@ impl Sessions {
         Ok(session(
             config,
             &config.provider.public_draft(&draft),
-            &draft.title,
+            &titles::draft(config.provider, &draft, None),
             BrowserActivity::Idle,
             None,
         ))
@@ -131,29 +131,30 @@ impl Sessions {
     pub(in crate::adapters::browser) fn local_row(config: &Config, id: &str) -> Result<Value, RpcError> {
         let SessionId::Draft(key) = config.provider.parse_id(id)? else { return Err(RpcError::Unavailable) };
         let draft = Self::store(config).get(&key).map_err(stored_error)?;
-        Ok(observed::session(config, id, &draft.title, local_activity(&draft), draft.remote_id.as_deref()))
+        Ok(observed::session(config, id, &titles::draft(config.provider, &draft, None), local_activity(&draft), draft.remote_id.as_deref()))
     }
 
-    pub(in crate::adapters::browser) fn listing(config: &Config, limit: usize, native: Vec<String>) -> Result<Value, RpcError> {
+    pub(in crate::adapters::browser) fn listing(config: &Config, limit: usize, native: Vec<(String, String)>) -> Result<Value, RpcError> {
         let drafts = Self::store(config).list().map_err(stored_error)?;
         let bound: HashSet<_> = drafts.iter().filter_map(|d| d.remote_id.as_deref()).collect();
         let local = drafts.iter().map(|d| {
+            let name = d.remote_id.as_ref().and_then(|route| native.iter().find(|(id, _)| id == route));
             observed::session(
                 config,
                 &config.provider.public_draft(d),
-                &d.title,
+                &titles::draft(config.provider, d, name.map(|(_, title)| title.as_str())),
                 local_activity(d),
                 d.remote_id.as_deref(),
             )
         });
         let remote = native
             .iter()
-            .filter(|id| valid_route(id) && !bound.contains(id.as_str()))
-            .map(|id| {
+            .filter(|(id, _)| valid_route(id) && !bound.contains(id.as_str()))
+            .map(|(id, name)| {
                 observed::session(
                     config,
                     &config.provider.public_route(id),
-                    id,
+                    &titles::remote(config.provider, id, name),
                     BrowserActivity::Unknown,
                     Some(id),
                 )

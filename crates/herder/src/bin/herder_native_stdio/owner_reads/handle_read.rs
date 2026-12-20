@@ -419,8 +419,8 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                     let metadata = observed.get(&address.native_session_id);
                     let matches = address.native_session_id.to_lowercase().contains(&needle)
                         || metadata.is_some_and(|row| {
-                            ["title", "name", "cwd"].iter().any(|field| {
-                                row[*field]
+                            [&row["title"], &row["name"], &row["cwd"], &row["meta"]["routeId"]].iter().any(|field| {
+                                field
                                     .as_str()
                                     .is_some_and(|value| value.to_lowercase().contains(&needle))
                             })

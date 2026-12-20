@@ -5,7 +5,7 @@ impl Sessions {
         match config.provider.parse_id(id)? {
             SessionId::Remote(remote) => {
                 let activity = self.activity(config, remote, None).await?;
-                Ok(session(config, id, remote, activity, Some(remote)))
+                Ok(session(config, id, &titles::remote(config.provider, remote, ""), activity, Some(remote)))
             }
             SessionId::Draft(key) => {
                 self.anchor.verify_scope(config).await?;
@@ -18,7 +18,7 @@ impl Sessions {
                     Some(remote) => self.activity(config, remote, draft.target_id.as_deref()).await?,
                     None => local_activity(&draft),
                 };
-                let mut row = session(config, id, &draft.title, activity, draft.remote_id.as_deref());
+                let mut row = session(config, id, &titles::draft(config.provider, &draft, None), activity, draft.remote_id.as_deref());
                 // Unknown because no tab shows the chat: a send can open it, so say so (the delivery side then
                 // treats the chat as cold instead of refusing it for an unknown activity).
                 if let Some(remote) = draft.remote_id.as_deref()

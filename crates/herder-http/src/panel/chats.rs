@@ -193,6 +193,7 @@ fn page(rows: &[Value], params: &Params, host: &str, now: i64) -> Value {
             || !["id", "title", "harness", "cwd", "lastMessage"]
                 .iter()
                 .any(|k| field(r, k).to_lowercase().contains(&needle))
+                && !field(&r["meta"], "routeId").to_lowercase().contains(&needle)
         {
             continue;
         }

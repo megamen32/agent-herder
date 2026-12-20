@@ -9,18 +9,19 @@ function contiguousTailStart(messages) {
 }
 async function readChatGpt(request, {list, activity, conversation, newestFirst, messageText, validId, publicMessage, readFailedBoundary, filesOf, sameAccount, fail, exact}) {
   if (request.op === 'list') {
-    const ids = new Set();
+    const ids = new Map();
     const size = Math.min(100, request.limit);
     for (let page = 0; ids.size < request.limit && page < 10; ++page) {
       const offset = page * size;
       const {items, total} = await list(offset, size);
       for (const row of items) {
-        if (validId(row?.id) && !row.is_archived && !row.is_temporary_chat) ids.add(row.id);
+        if (validId(row?.id) && !row.is_archived && !row.is_temporary_chat)
+          ids.set(row.id, typeof row.title === 'string' ? [...row.title].slice(0, 256).join('') : '');
         if (ids.size === request.limit) break;
       }
       if (items.length < size || (Number.isInteger(total) && offset + size >= total)) break;
     }
-    return [...ids];
+    return request.titles ? [...ids] : [...ids.keys()];
   }
   const id = request.id;
   if (request.op === 'activity') {

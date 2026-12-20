@@ -14,6 +14,7 @@ mod reservation; pub(in crate::adapters::browser) mod handoff;
 mod tab_regression;
 mod activity;
 mod lifecycle;
+mod titles;
 mod messages;
 mod send;
 #[cfg(test)]
@@ -112,6 +113,7 @@ fn session(
         json!({"pendingRemoteCreation":remote.is_none(),"browserProvider":config.provider.name()});
     if let Some(route) = remote {
         meta["sourceRoute"] = json!(format!("{}/c/{route}", config.provider.origin()));
+        meta["routeId"] = json!(config.provider.public_route(route));
     }
     json!({"id":id,"harness":config.provider.name(),"title":title,"cwd":config.cwd,
         "hostId":config.identity.node_id,"status":status,"needsPermission":false,

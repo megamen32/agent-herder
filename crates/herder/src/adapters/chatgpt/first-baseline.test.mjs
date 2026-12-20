@@ -2,6 +2,11 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 
 export function baselineCases(fixture) {
+  test('conversation list preserves native titles, not the page title', async t => {
+    const {page, call} = await fixture(t);
+    await page.evaluate(() => { inventory[0].title = 'My conversation'; });
+    assert.deepEqual((await call('list', {limit: 10, titles: true})).value, [['old', 'My conversation']]);
+  });
   for (const scenario of ['old outside 100', 'parallel manual', 'missing known', 'stale witness', 'partial matching']) {
     test(`first conversation binding: ${scenario}`, async t => {
       const {page, call} = await fixture(t);

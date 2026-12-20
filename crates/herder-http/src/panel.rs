@@ -114,7 +114,8 @@ impl Panel {
                 fields.insert("humanStopHeld".into(), json!(held));
             }
         }
-        native.entry("title").or_insert(json!(id));
+        let title = row["title"].as_str().or_else(|| native.get("title")?.as_str()).unwrap_or_default();
+        native.insert("title".into(), json!(title));
         native.entry("status").or_insert(json!("unknown"));
         Ok(Value::Object(native))
     }
@@ -206,7 +207,7 @@ fn parent_key_prefers_the_recorded_parent_then_the_native_thread() {
 fn source_row_drops_nulls_of_a_registered_only_row() {
     let row = json!({"id":"chatgpt::c1","native":null,"model":null,"cwd":null,"title":null,"status":"unknown"});
     let session = Panel::source_row(&row, "chatgpt", "h1").unwrap();
-    assert_eq!(session["title"], "chatgpt::c1");
+    assert_ne!(session["title"], "chatgpt::c1");
     assert_eq!(session["status"], "unknown");
     assert_eq!(session["hostId"], "h1");
     for key in ["model", "cwd", "native"] {

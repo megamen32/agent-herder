@@ -114,12 +114,15 @@ impl ChatGptReader {
     }
 
     pub async fn list_native_ids(&mut self, limit: usize) -> Result<Vec<String>, ChatGptReadError> {
+        Ok(self.conversation_titles(limit).await?.into_iter().map(|(id, _)| id).collect())
+    }
+    pub(crate) async fn conversation_titles(&mut self, limit: usize) -> Result<Vec<(String, String)>, ChatGptReadError> {
         let limit = limit.min(1000);
-        let value = self.native("list", json!({"limit": limit})).await?;
-        let ids: Vec<String> =
+        let value = self.native("list", json!({"limit": limit, "titles":true})).await?;
+        let ids: Vec<(String, String)> =
             serde_json::from_value(value).map_err(|_| ChatGptReadError::InvalidResponse)?;
         let mut seen = HashSet::new();
-        if ids.len() > limit || ids.iter().any(|id| !native_id(id) || !seen.insert(id)) {
+        if ids.len() > limit || ids.iter().any(|(id, _)| !native_id(id) || !seen.insert(id)) {
             return Err(ChatGptReadError::InvalidResponse);
         }
         Ok(ids)
