@@ -81,6 +81,9 @@ impl Drop for Fixture {
 }
 impl Fixture {
     fn new(harness: &str) -> Self {
+        Self::with_native_id(&format!("{harness}::draft%3Aisolated"))
+    }
+    fn with_native_id(native_session_id: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "herder-browser-interrupt-{}-{}",
             std::process::id(),
@@ -97,7 +100,7 @@ impl Fixture {
                     node: NodeRef("node".into()),
                     instance_id: "profile".into(),
                 },
-                native_session_id: format!("{harness}::draft%3Aisolated"),
+                native_session_id: native_session_id.into(),
             },
         };
         let mut w = Writer::create_file(&f.dir.join("state.db")).unwrap();
@@ -270,6 +273,7 @@ async fn stop<C: BoundedNativeInterrupt + Send + Sync + 'static>(
         .unwrap()
 }
 
+mod opencode_native;
 mod watchdog;
 
 #[tokio::test]
@@ -299,7 +303,7 @@ async fn browser_interrupt_uses_latest_input_and_replays_its_receipt_after_resta
         let ack = stop(&app, "owner", "arbitrary-stop-key").await;
         assert_eq!(
             ack,
-            json!({"session_ref":"s","hold":"active","native_interrupt":"acknowledged"})
+            json!({"session_ref":"s","hold":"active","native_interrupt":"acknowledged","effect":"confirmed"})
         );
         drop(app);
         let reopened = f.app(harness);

@@ -198,14 +198,9 @@ impl BoundedFreshRootCreate for NativeControl {
 }
 
 impl BoundedNativeInterrupt for NativeControl {
+    // The library impl runs on its own thread: this is called while the MCP
+    // dispatch already drives a runtime, where a nested block_on panics.
     fn interrupt_exact(&self, target: &SessionAddress, native_turn_id: &str) -> InterruptAttempt {
-        match self.block(
-            self.control
-                .interrupt_session(target, native_turn_id.to_owned()),
-        ) {
-            InterruptOutcome::Interrupted => InterruptAttempt::Interrupted,
-            InterruptOutcome::DefinitelyNotSent { .. } => InterruptAttempt::DefinitelyNotSent,
-            InterruptOutcome::OutcomeUnknown { .. } => InterruptAttempt::OutcomeUnknown,
-        }
+        self.control.interrupt_exact(target, native_turn_id)
     }
 }

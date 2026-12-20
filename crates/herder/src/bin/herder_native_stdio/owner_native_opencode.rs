@@ -13,7 +13,7 @@ use super::{
 use herder::{
     adapters::opencode::{
         connection::{OpenCodeAuth, OpenCodeConnection},
-        control::{InterruptOutcome, OpenCodeSessionControl, WAIT_WAKE_PREFIX},
+        control::{OpenCodeSessionControl, WAIT_WAKE_PREFIX},
         create::OpenCodeCreateControl,
         read::{OpenCodeMessage, OpenCodeSessionMessages, OpenCodeSessionReader},
     },

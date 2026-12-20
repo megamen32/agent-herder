@@ -21,6 +21,7 @@ pub enum InterruptOutcome {
 }
 
 use super::connection::{OpenCodeConnection, OpenCodeRequestFailure};
+use super::interrupt::outcome_from_reply;
 
 pub const WAIT_WAKE_PREFIX: &str = "wait-wake:";
 const MAX_REQUEST_KEY_BYTES: usize = 4096;
@@ -101,23 +102,9 @@ impl OpenCodeSessionControl {
                 };
             }
         };
-        if response.status().is_success() {
-            InterruptOutcome::Interrupted
-        } else if response.status().is_client_error() {
-            InterruptOutcome::DefinitelyNotSent {
-                reason: format!(
-                    "OpenCode interrupt returned HTTP {}",
-                    response.status().as_u16()
-                ),
-            }
-        } else {
-            InterruptOutcome::OutcomeUnknown {
-                reason: format!(
-                    "OpenCode interrupt returned HTTP {}",
-                    response.status().as_u16()
-                ),
-            }
-        }
+        let status = response.status().as_u16();
+        let body = response.json::<serde_json::Value>().await.ok();
+        outcome_from_reply(status, body.as_ref())
     }
 }
 
