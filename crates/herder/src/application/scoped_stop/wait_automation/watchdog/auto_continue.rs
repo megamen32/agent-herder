@@ -185,7 +185,11 @@ pub(super) fn reconcile(
         s.auto.waits,
     );
     if outcome == Unproven && super::refusal::held(writer.connection(), principal, &turn.session, &key, turn.now) { s.due = turn.now.saturating_add(policy::POLL); save(writer, &turn.scope, &turn.session, s, turn.now)?; return Ok(Stop); }
-    if outcome == Unproven { warn("continuation_unproven; going on"); }
+    if outcome == Unproven {
+        warn("continuation_unproven; going on");
+        // The page may still show the previous turn, not a repeated reply.
+        s.auto.answer = None;
+    }
     match outcome {
         // The continuation is the latest input now; its history carries over.
         Delivered | Unproven => {

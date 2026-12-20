@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 pub const PROMPT: &str = "продолжай";
 pub const KEY: &str = "auto-continue:";
 pub const DEFAULT_MAX_CONTINUES: u32 = 20;
-/// Answers in a row that repeat the previous one before a person decides.
+/// Repeated failures or offers to continue before a person decides.
 pub const MAX_STALLED: u32 = 3;
 /// Seconds between checks of a turn that may still finish, and of a settled one.
 pub const POLL: u64 = 10;
@@ -116,6 +116,9 @@ static DONE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+static FAILURE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)^\W*(?:ошибка|сбой|не удалось|не могу|блокер|error|failed|failure|blocked|unable to|cannot|http [45]\d\d)\b").unwrap()
+});
 static OFFER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)^(?:продолж|continue|go on|proceed|go ahead)|(?:хотите|можно|стоит|нужно|должен ли я|могу ли я|хочу|shall i|should i|do you want me to|may i|can i|would you like me to)\b[^.?!\n]{0,24}\b(?:продолж|continue|go on|proceed|go ahead)",
@@ -162,7 +165,14 @@ pub fn plan(
     if current.status != Status::Idle || current.human_question {
         return (Plan::Wait, history.clone());
     }
-    if reports_done(current.answer) {
+    let repeated =
+        history.fresh && history.continued > 0 && history.answer.as_deref() == Some(digest);
+    if reports_done(current.answer)
+        || (repeated
+            && !current.answer.trim().is_empty()
+            && !trailing_question(current.answer)
+            && !FAILURE.is_match(current.answer))
+    {
         // Keep the order of the input that was answered: a cleared order lets the next tick take
         // the same, already finished input for a fresh one and continue it after its report.
         return (Plan::Stop, History { order: history.order, ..History::default() });

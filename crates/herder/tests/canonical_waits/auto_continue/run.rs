@@ -65,6 +65,7 @@ pub(super) async fn run(case: Case) {
         answer: Mutex::new(
             match case {
                 Case::Question => "Какой вариант: A или B?",
+                Case::Stalled => "E2E-OK 42",
                 _ => "шаг один",
             }
             .into(),
@@ -242,26 +243,17 @@ pub(super) async fn run(case: Case) {
             assert_eq!(rows.len(), 1, "{rows:?}");
             assert_eq!(rows[0].1, "stop");
         }
-        // The same answer after every «продолжай» is no progress: three, then a person decides.
+        // A repeated answer settles the parent callback, even across another tick.
         Case::Stalled => {
-            for expected in [2, 3] {
+            for _ in 0..2 {
                 due();
                 tick().tick(&identity()).await;
-                assert_eq!(sent().len(), expected);
+                assert_eq!(sent().len(), 1);
+                let rows = readiness();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].1, "stop");
             }
             assert!(requests().is_empty());
-            due();
-            tick().tick(&identity()).await;
-            assert_eq!(
-                sent().len(),
-                3,
-                "the fourth continuation would repeat a stall"
-            );
-            assert!(requests().is_empty());
-            due();
-            tick().tick(&identity()).await;
-            assert!(requests().is_empty());
-            assert_eq!(sent().len(), 3);
         }
         // Every answer is new, so only the configured limit stops it.
         Case::Limit => {
@@ -288,16 +280,17 @@ pub(super) async fn run(case: Case) {
             tick().tick(&identity()).await;
             assert_eq!(sent().len(), 1);
             assert_eq!(sent()[0].0, refused[0]);
+            answer("шаг два");
             due();
             tick().tick(&identity()).await;
             assert_eq!(sent().len(), 2);
             assert_ne!(sent()[1].0, refused[0]);
             assert!(requests().is_empty());
             let auto = &auto_state();
-            // The stored digest is the digest of the known answer, computed once for "шаг один".
+            // The retry must not consume a continuation or count as a repeated answer.
             assert_eq!(
                 auto,
-                &serde_json::json!({"continued": 2, "stalled": 1, "answer": "265c8a947c3ed925b187d0e20663d495a57f7c5121d95f32e2a4f38459d81e71", "asked": false, "fresh": true, "attempts": 1, "waits": 0, "order": auto["order"], "blind_since": 0})
+                &serde_json::json!({"continued": 2, "stalled": 0, "answer": "67b550cd4ec0800a18ebb1d48fae76f5a576444d00985c7f1fcf3b3faf2d27bb", "asked": false, "fresh": true, "attempts": 1, "waits": 0, "order": auto["order"], "blind_since": 0})
             );
         }
         // A new answer each time is progress: the fourth still continues and nobody is asked.
@@ -361,14 +354,14 @@ pub(super) async fn run(case: Case) {
             // The lost acknowledgement never gets a receipt. Once the settling window is over the
             // watchdog goes on, binds the page to the message it shows, and the next answer is
             // continued by the ordinary path: no question to a person, one more «продолжай».
-            // Four checks let the lost acknowledgement go. Each one continues a page that has not
-            // moved, and the third repeat of the same answer is a stall (`MAX_STALLED`), which asks a person.
+            // Until delivery is proven, the unchanged page is not a second answer.
             for _ in 0..4 {
                 // An unknown send older than the settling window no longer blocks the session.
                 o.store.change("UPDATE intents SET updated_at='2000-01-01T00:00:00Z' WHERE state='unknown'");
                 due();
                 tick().tick(&identity()).await;
             }
+            assert!(readiness().is_empty());
             answer("шаг два");
             due();
             tick().tick(&identity()).await;

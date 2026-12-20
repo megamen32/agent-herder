@@ -17,7 +17,7 @@ const [harness, originPort, evidenceDir, ...options] = process.argv.slice(2);
 let useExtension = false, modelPicker = false;
 let replyMode;
 for (let i = 0; i < options.length; i++) {
-  if (options[i] === "--echo") replyMode = options[i];
+  if (["--echo", "--repeat"].includes(options[i])) replyMode = options[i];
   else if (options[i] === "--extension") useExtension = true; else if (options[i] === "--model-picker") modelPicker = true;
   else throw Error("unknown fixture option: " + options[i]);
 }
@@ -337,6 +337,7 @@ async function serve(request, response) {
         { id: randomUUID(), role: "user", text, files: attached, time: now },
         { id: randomUUID(), role: "assistant", text: replyMode === "--echo" ? "Fixture received " + text : "Fixture answer " + turn, files: replyFiles, time: now + 0.001, model },
       ];
+      if (replyMode === "--repeat") rows[1].text = "E2E-OK 42";
       if (failNext) {
         Object.assign(rows[1], {httpStatus: 429, time: Date.now() / 1000, text: "Fixture provider returned HTTP 429"});
         failNext = false;
