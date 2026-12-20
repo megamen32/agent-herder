@@ -98,6 +98,9 @@ pub enum Observation<'a> {
     },
 }
 
+/// Seconds without progress after which a run is stopped (`expiry`). Visibility names it in the sweep.
+pub const PROGRESS_TIMEOUT_S: u64 = 1800;
+
 pub fn tick(
     mut chat: ChatRecord,
     observation: Observation<'_>,
@@ -108,6 +111,9 @@ pub fn tick(
     };
     let effects = decide(&mut chat, observation, now_ms);
     chat.version = version;
+    if let Some(stop) = super::last_stop_of(&effects, now_ms / 1000) {
+        chat.last_stop = Some(stop);
+    }
     for (index, effect) in effects.iter().enumerate() {
         // Backoff is a deadline in the record, not a delivery to acknowledge.
         let key = match effect {
@@ -341,7 +347,7 @@ fn expiry(chat: &mut ChatRecord, at: u64) -> Option<Vec<Effect>> {
             return None;
         }
         Event::PauseExpired { at }
-    } else if at.saturating_sub(state.last_progress_at) < 1800 {
+    } else if at.saturating_sub(state.last_progress_at) < PROGRESS_TIMEOUT_S {
         return None;
     } else if chat
         .runtime

@@ -1,7 +1,7 @@
 //! Pure warnings for every chat the sweep skips or cannot decide. The sweep answer counts only
 //! chats that were settled, so each silent skip must come back here as a `warnings` line.
 
-use super::{ChatRecord, NormalizedMessage};
+use super::{ChatRecord, NormalizedMessage, tick::{Effect, PROGRESS_TIMEOUT_S}};
 use crate::adapters::chatgpt::{
     autopilot_commands::{Command, detect_commands},
     autopilot_loop::Phase,
@@ -117,6 +117,50 @@ pub fn blocked_warning(chat: &str, record: &ChatRecord) -> Option<String> {
     }
 }
 
+/// Seconds without progress after which a waiting run is named; a shorter wait is normal.
+const WAITING_NOTICE_S: u64 = 600;
+/// Seconds after a run stop during which the sweep still names the stop.
+const LAST_STOP_WINDOW_S: u64 = 24 * 3600;
+
+/// Pure: whether the run waits for an autopilot ask: an ask intent with no receipt yet.
+pub fn ask_open(record: &ChatRecord) -> bool {
+    record.runtime.pending.iter().any(|intent| {
+        intent.receipt.is_none()
+            && matches!(intent.effect, Effect::AskSummarizer { .. } | Effect::AskLeader { .. })
+    })
+}
+
+/// Pure: the warning for a run that makes no progress for a while, so the owner sees the wait and
+/// the timeout that stops it. None for a normal short wait, for a pause (`blocked_warning` names
+/// it), and when no run is active.
+pub fn phase_warning(chat: &str, record: &ChatRecord, now_s: u64, ask_open: bool) -> Option<String> {
+    let run = record.runtime.run.as_ref()?;
+    let idle_s = now_s.saturating_sub(run.state.last_progress_at);
+    let idle = idle_s / 60;
+    let tail = format!("the run stops after {} min without progress", PROGRESS_TIMEOUT_S / 60);
+    match &run.state.phase {
+        Phase::Reviewing { .. } if ask_open => Some(format!(
+            "chat {chat}: waiting for the summarizer or leader answer (autopilot-ask open), {idle} min since last progress; {tail}"
+        )),
+        Phase::Reviewing { .. } => Some(format!(
+            "chat {chat}: reviewing the result, no ask open, {idle} min since last progress; {tail}"
+        )),
+        Phase::Waiting if idle_s >= WAITING_NOTICE_S => Some(format!(
+            "chat {chat}: waiting for the assistant's reply, {idle} min since last progress; {tail}"
+        )),
+        Phase::Waiting | Phase::Paused { .. } | Phase::Stopped { .. } => None,
+    }
+}
+
+/// Pure: the warning for the stop of the last run, shown for a day after the stop. None when the
+/// record has no stop or the window has passed.
+pub fn last_stop_warning(chat: &str, record: &ChatRecord, now_s: u64) -> Option<String> {
+    let stop = record.last_stop.as_ref()?;
+    let since_s = now_s.saturating_sub(stop.at);
+    (since_s < LAST_STOP_WINDOW_S)
+        .then(|| format!("chat {chat}: last run stopped {} min ago: {}", since_s / 60, stop.reason))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,8 +175,8 @@ mod tests {
         );
     }
     use crate::workflows::autopilot::{
-        Start,
-        tick::{Run, Runtime},
+        LastStop, Start,
+        tick::{Effect, Intent, Run, Runtime},
     };
 
     fn msg(id: &str, role: Role, text: &str) -> NormalizedMessage {
@@ -292,5 +336,111 @@ mod tests {
             ..Runtime::default()
         };
         assert_eq!(blocked_warning("work", &paused).as_deref(), Some("chat work: paused: needs input"));
+    }
+
+    fn run_in(phase: Phase, last_progress_at: u64, pending: Vec<Intent>) -> ChatRecord {
+        let mut record = ChatRecord::new("maha", "work");
+        let mut state = crate::adapters::chatgpt::autopilot_loop::State::new("k".into(), last_progress_at);
+        state.phase = phase;
+        record.runtime = Runtime {
+            run: Some(Run {
+                state,
+                cursor: "cmd".into(),
+                expected_user: None,
+                human: vec![],
+                goal: None,
+                result: String::new(),
+                callback: None,
+                reservation: crate::workflows::autopilot::roles::Reservation {
+                    worker: "w".into(),
+                    summarizer: "s".into(),
+                    leader: "l".into(),
+                },
+                progress: None,
+            }),
+            pending,
+            ..Runtime::default()
+        };
+        record
+    }
+
+    fn intent(effect: Effect, receipt: Option<&str>) -> Intent {
+        Intent { key: "key".into(), effect, receipt: receipt.map(str::to_owned) }
+    }
+
+    #[test]
+    fn autopilot_visibility_ask_open_table() {
+        let summarizer = || Effect::AskSummarizer { session: "s".into(), result_id: "r".into(), prompt: "p".into() };
+        let leader = || Effect::AskLeader { session: "l".into(), result_id: "r".into(), prompt: "p".into() };
+        let cases: Vec<(Vec<Intent>, bool)> = vec![
+            (vec![], false),
+            (vec![intent(summarizer(), None)], true),
+            (vec![intent(leader(), None)], true),
+            // An answered ask is no longer open: its receipt is being processed.
+            (vec![intent(summarizer(), Some("answer"))], false),
+            (vec![intent(Effect::NotifyPaused("x".into()), None)], false),
+            (vec![intent(Effect::Backoff { until: 1 }, None), intent(leader(), Some("ok"))], false),
+        ];
+        for (pending, expected) in cases {
+            let record = run_in(Phase::Waiting, 0, pending.clone());
+            assert_eq!(ask_open(&record), expected, "{pending:?}");
+        }
+        assert!(!ask_open(&ChatRecord::new("maha", "work")));
+    }
+
+    #[test]
+    fn autopilot_visibility_phase_warning_table() {
+        let minute = 60;
+        let reviewing = || Phase::Reviewing { result_id: "r".into() };
+        let tail = "stops after 30 min without progress";
+        let cases: Vec<(Phase, bool, u64, Option<String>)> = vec![
+            // A normal short wait is not a warning; a long silent wait is named.
+            (Phase::Waiting, false, 5 * minute, None),
+            (
+                Phase::Waiting,
+                false,
+                15 * minute,
+                Some(format!("chat work: waiting for the assistant's reply, 15 min since last progress; the run {tail}")),
+            ),
+            (
+                reviewing(),
+                true,
+                20 * minute,
+                Some(format!("chat work: waiting for the summarizer or leader answer (autopilot-ask open), 20 min since last progress; the run {tail}")),
+            ),
+            (
+                reviewing(),
+                false,
+                20 * minute,
+                Some(format!("chat work: reviewing the result, no ask open, 20 min since last progress; the run {tail}")),
+            ),
+            // A pause already has its own line in `blocked_warning`; a stopped run has none.
+            (Phase::Paused { reason: "needs input".into() }, false, 20 * minute, None),
+            (Phase::Stopped { reason: "done".into() }, false, 20 * minute, None),
+        ];
+        for (phase, ask, now_s, expected) in cases {
+            let record = run_in(phase.clone(), 0, vec![]);
+            assert_eq!(phase_warning("work", &record, now_s, ask).as_deref(), expected.as_deref(), "{phase:?} ask={ask} now={now_s}");
+        }
+        assert_eq!(phase_warning("work", &ChatRecord::new("maha", "work"), 20 * minute, true), None);
+    }
+
+    #[test]
+    fn autopilot_visibility_last_stop_warning_table() {
+        let stop = |at: u64| LastStop { reason: "progress timed out".into(), at };
+        let day = 24 * 3600;
+        let cases: Vec<(Option<LastStop>, u64, Option<&str>)> = vec![
+            (None, 100, None),
+            (Some(stop(0)), 0, Some("chat work: last run stopped 0 min ago: progress timed out")),
+            (Some(stop(1_000)), 1_000 + 90 * 60, Some("chat work: last run stopped 90 min ago: progress timed out")),
+            (Some(stop(0)), day - 1, Some("chat work: last run stopped 1439 min ago: progress timed out")),
+            // The warning lasts 24 h after the stop and then goes away.
+            (Some(stop(0)), day, None),
+        ];
+        for (last_stop, now_s, expected) in cases {
+            let mut record = ChatRecord::new("maha", "work");
+            record.last_stop = last_stop.clone();
+            assert_eq!(last_stop_warning("work", &record, now_s).as_deref(), expected, "{last_stop:?} now={now_s}");
+        }
     }
 }
