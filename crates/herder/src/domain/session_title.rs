@@ -19,7 +19,8 @@ pub fn session_title(
         .and_then(|text| meaningful(&squash(text), id))
         .or_else(|| {
             first_user_text
-                .and_then(|text| meaningful(&cut_on_word(&squash(text), TITLE_CHARS), id))
+                .and_then(|text| meaningful(&squash(text), id))
+                .map(|text| cut_on_word(&text, TITLE_CHARS))
         })
         .unwrap_or_else(|| fallback(id))
 }
@@ -149,6 +150,19 @@ mod tests {
             (None, None, "chatgpt::6b2043af", "Чат 6b2043af"),
             (None, None, "", "Чат"),
             (None, Some("chatgpt::6b20"), "chatgpt::6b20", "Чат 6b20"),
+            // Classification happens before the cut: a long prose message stays a message.
+            (
+                None,
+                Some("std::collections::HashMap<std::string::String,std::vec::Vec<u8>> объясни"),
+                "create",
+                "std::collections::HashMap<std::string::String,std::vec::Vec<…",
+            ),
+            (
+                None,
+                Some("6b2043afed5083eba25252a47172dae76b2043afed5083eba25252a47172dae7"),
+                "chatgpt::6b20",
+                "Чат 6b20",
+            ),
             // Prose that mentions a qualified name is a real first message, not an id.
             (
                 None,
