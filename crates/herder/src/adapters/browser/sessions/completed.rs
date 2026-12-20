@@ -198,6 +198,57 @@ const WARM_POLLS: usize = 20;
 const WARM_POLL: std::time::Duration = std::time::Duration::from_millis(400);
 
 async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit: usize) -> Result<Value, RpcError> {
+    let (chat, session) = (remote.to_owned(), session.to_owned());
+    with_opened_tab(config, remote, "messages", move |page: &mut Page| {
+        Box::pin(async move {
+            let rows = page.messages(&chat, &session, limit).await;
+            if rows.is_err() && let Page::ChatGpt(reader) = &mut *page {
+                // The RPC error hides the cause; look at the page cache once more (no request) for the diag line.
+                let cause = reader.snapshot_mode(&chat, true, true).await.err();
+                crate::adapters::chatgpt::diag_emit(&format!("chatgpt read-open cause={:?}", cause.map(|e| format!("{e:?}").chars().take(160).collect::<String>())));
+            }
+            rows
+        })
+    })
+    .await
+}
+
+/// A new tab of ours on `remote`, for a request that has to write to a chat nobody has open. Marked as a
+/// read-only tab so that eviction may close it once the chat is finished and untouched.
+pub(super) async fn open_chat_tab(config: &Config, remote: &str) -> Result<Page, RpcError> {
+    let mut page = tab_open::open(config, super::super::tab_choice::Intent::Fresh).await?;
+    let opened = async {
+        page.open_conversation(remote).await?;
+        if page.on_route(config.provider, remote).await? { Ok(()) } else { Err(RpcError::Identity) }
+    }
+    .await;
+    if let Err(error) = opened {
+        page.close_created().await;
+        return Err(error);
+    }
+    if let Some(id) = page.target().strip_prefix("bezbrowser-tab-").and_then(|n| n.parse::<u64>().ok())
+        && let Ok(memory) = tab_open::memory(config) {
+        let _ = memory.remember_tab(&format!("readtab:{id}"), id);
+    }
+    Ok(page)
+}
+
+/// `true` when no tab of this profile shows the chat (a failed listing says `false`: nothing is claimed).
+pub(super) async fn chat_without_tab(config: &Config, remote: &str) -> bool {
+    match tab_open::list_tabs(config).await {
+        Ok(listing) => policy::absent(&listing, config.browser_id.as_deref(), u64::MAX, remote),
+        Err(_) => false,
+    }
+}
+
+/// Open (or reuse) a reading tab on `remote`, let the page load the chat itself, run `op` on it and
+/// keep the tab for the next read when `op` worked. `stage` names `op` in the diag lines.
+async fn with_opened_tab<T: Send + 'static>(
+    config: &Config,
+    remote: &str,
+    stage: &'static str,
+    op: impl for<'a> FnOnce(&'a mut Page) -> super::bounded_read::Step<'a, Result<T, RpcError>> + Send + 'static,
+) -> Result<T, RpcError> {
     if config.provider != Provider::ChatGpt || config.bezbrowser.is_none() {
         return Err(RpcError::Missing);
     }
@@ -212,7 +263,7 @@ async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit:
     if let Err(wait) = super::read_gap::book(config.browser_id.as_deref().unwrap_or_default(), remote, now) {
         return Err(RpcError::RateLimited(Some(wait)));
     }
-    let (remote, session) = (remote.to_owned(), session.to_owned());
+    let remote = remote.to_owned();
     let started = std::time::Instant::now();
     let owner = config.browser_id.clone();
     let read_fine = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -254,15 +305,10 @@ async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit:
                         tokio::time::sleep(WARM_POLL).await;
                     }
                 }
-                let rows = page.messages(&remote, &session, limit).await;
-                if rows.is_err() && let Page::ChatGpt(reader) = &mut *page {
-                    // The RPC error hides the cause; look at the page cache once more (no request) for the diag line.
-                    let cause = reader.snapshot_mode(&remote, true, true).await.err();
-                    diag_emit(&format!("chatgpt read-open cause={:?}", cause.map(|e| format!("{e:?}").chars().take(160).collect::<String>())));
-                }
-                diag_emit(&stage_line("messages", started, rows.as_ref().map(|_| ())));
-                flag.store(rows.is_ok(), Ordering::SeqCst);
-                rows
+                let out = op(page).await;
+                diag_emit(&stage_line(stage, started, out.as_ref().map(|_| ())));
+                flag.store(out.is_ok(), Ordering::SeqCst);
+                out
             })
         },
         move |page| Box::pin(async move {

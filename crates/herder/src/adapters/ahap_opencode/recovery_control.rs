@@ -326,8 +326,8 @@ impl AhapOpenCode {
             return Err(ReadError("AHAP session identity mismatch".into()));
         }
         let status = result.get("status").and_then(Value::as_str);
-        let cold_preparable =
-            cold_queue && zcode_cold_preparable(&result, &target.native_session_id);
+        let cold_preparable = (cold_queue && zcode_cold_preparable(&result, &target.native_session_id))
+            || chatgpt_cold_openable(&result, &self.policy.harness);
         // An unloaded catalog status is not an observed user stop when the
         // exact current cold-continuation proof is present. Explicit stop
         // evidence and cancelled native turns still take precedence.

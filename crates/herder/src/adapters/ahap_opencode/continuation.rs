@@ -28,6 +28,30 @@ pub(super) fn automatic_continuation_supported(harness: &str, capabilities: &Val
         admission != Some("unsupported-no-idle-admission-v1")
     }
 }
+/// A browser chat whose tab is closed: its activity cannot be observed, but a send opens the chat in a tab
+/// of its own, so it may be queued to (the adapter checks the page itself before it writes).
+pub(super) fn chatgpt_cold_openable(value: &Value, harness: &str) -> bool {
+    harness == "chatgpt"
+        && value.get("status").and_then(Value::as_str) == Some("unknown")
+        && value.pointer("/meta/noOpenTab").and_then(Value::as_bool) == Some(true)
+}
+
+#[test]
+fn table_only_a_closed_chatgpt_chat_is_cold_openable() {
+    use serde_json::json;
+    for (harness, value, expected) in [
+        ("chatgpt", json!({"status":"unknown","meta":{"noOpenTab":true}}), true),
+        ("chatgpt", json!({"status":"unknown","meta":{"noOpenTab":false}}), false),
+        ("chatgpt", json!({"status":"unknown","meta":{}}), false),
+        ("chatgpt", json!({"status":"running","meta":{"noOpenTab":true}}), false),
+        ("chatgpt", json!({"status":"idle","meta":{"noOpenTab":true}}), false),
+        ("zai", json!({"status":"unknown","meta":{"noOpenTab":true}}), false),
+        ("codex", json!({"status":"unknown","meta":{"noOpenTab":true}}), false),
+    ] {
+        assert_eq!(chatgpt_cold_openable(&value, harness), expected, "{harness} {value}");
+    }
+}
+
 pub(super) fn zcode_cold_preparable(value: &Value, session_id: &str) -> bool {
     value.pointer("/meta/nativeLoaded").and_then(Value::as_bool) == Some(false)
         && value
