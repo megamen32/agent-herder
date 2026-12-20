@@ -60,6 +60,13 @@ pub(super) fn valid_remote(provider: Provider, raw: &str) -> bool {
 }
 
 impl Record {
+    pub(super) fn with_title(self, provider: Provider, remote: &str, title: &str) -> Option<Self> {
+        (self.raw_remote(provider) == Some(remote) && self.title != title).then(|| Self {
+            title: title.to_owned(),
+            ..self
+        })
+    }
+
     pub(super) fn pending(provider: Provider, title: &str, uuid: String, now: SystemTime) -> Self {
         let mut units = 0;
         let mut title: String = title

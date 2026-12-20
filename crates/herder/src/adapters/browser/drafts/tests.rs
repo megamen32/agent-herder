@@ -15,15 +15,17 @@ const MESSAGE: &str = "f0010000-0000-4000-8000-000000000001";
 const LEGACY: &str = "draft:d0010000-0000-4000-8000-000000000001";
 
 #[test]
-fn native_title_survives_a_throttled_list_and_never_rebinds_the_draft() {
-    let home = Home::new();
-    let store = home.store("chatgpt");
-    let draft = store.create("Herder").unwrap();
-    store.begin(&draft.id).unwrap();
-    store.bind(&draft.id, REMOTE, MESSAGE, "tab").unwrap();
-    store.remember_title(&draft.id, REMOTE, "Real title").unwrap();
-    store.remember_title(&draft.id, "another", "Wrong title").unwrap();
-    assert_eq!(home.store("chatgpt").get(&draft.id).unwrap().title, "Real title");
+fn native_title_only_updates_a_matching_draft_when_changed() {
+    for (route, name, changed) in [
+        (REMOTE, "Real title", true),
+        (REMOTE, "Herder", false),
+        (MESSAGE, "Wrong title", false),
+    ] {
+        let mut record = Record::pending(Provider::ChatGpt, "Herder", LEGACY.into(), SystemTime::UNIX_EPOCH);
+        record.remote_id = Some(REMOTE.into());
+        let update = record.with_title(Provider::ChatGpt, route, name);
+        assert_eq!(update.map(|r| r.title), changed.then(|| name.to_owned()));
+    }
 }
 
 struct Home(PathBuf);

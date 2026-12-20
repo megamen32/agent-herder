@@ -321,14 +321,18 @@ impl DraftStore {
     }
 
     // The next inventory read may be throttled or served by a different runner.
-    pub(in super::super) fn remember_title(&self, id: &str, remote: &str, title: &str) -> io::Result<()> {
+    pub(in super::super) fn remember_title(
+        &self,
+        id: &str,
+        remote: &str,
+        title: &str,
+    ) -> io::Result<()> {
         let (provider, dir, guard) = self.directory(false)?;
         guard.try_lock().map_err(io::Error::from)?;
-        let mut record = read_record(&dir, provider, id)?;
-        if record.raw_remote(provider) == Some(remote) && record.title != title {
-            record.title = title.to_owned();
-            record.validate(provider, id)?;
-            save(&dir, &guard, &record)?;
+        let record = read_record(&dir, provider, id)?;
+        if let Some(updated) = record.with_title(provider, remote, title) {
+            updated.validate(provider, id)?;
+            save(&dir, &guard, &updated)?;
         }
         Ok(())
     }
