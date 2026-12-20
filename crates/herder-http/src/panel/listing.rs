@@ -20,7 +20,12 @@ fn refresh(result: &Snapshot) -> Refresh {
         _ => Refresh::Clear,
     }
 }
-type Observation<'a> = (&'a str, Read, Option<(Instant, Rows)>);
+struct Observation<'a> {
+    instance: &'a str,
+    read: Read,
+    cache: Option<(Instant, Rows)>,
+    cache_on_failure: bool,
+}
 
 pub(super) struct Listing {
     pub rows: Rows,
@@ -31,8 +36,10 @@ pub(super) struct Listing {
 fn wait(elapsed_ms: u128) -> Duration {
     Duration::from_millis(2000u128.saturating_sub(elapsed_ms) as u64)
 }
-fn allow_cached(harness: &str, failed: bool) -> bool {
-    failed && harness != "opencode"
+// Stale-while-revalidate: a failed read may fall back to the last good snapshot,
+// whatever its age. The source's own flag decides; the harness name never does.
+fn cached_rows(error: &str, cache_on_failure: bool) -> bool {
+    cache_on_failure && transient(error)
 }
 
 fn merge<'a>(
@@ -44,9 +51,10 @@ fn merge<'a>(
         degraded: vec![],
         warming: false,
     };
-    for ((instance, result, cache), partial, warming) in sources {
+    for (observation, partial, warming) in sources {
         list.warming |= warming;
-        match result {
+        let instance = observation.instance;
+        match observation.read {
             Ok(rows) => {
                 if partial {
                     list.degraded
@@ -55,11 +63,18 @@ fn merge<'a>(
                 list.rows.extend(rows);
             }
             Err(error) => {
-                let fallback = cache.filter(|(at, _)| {
-                    now.duration_since(*at) <= Duration::from_secs(60) && transient(error)
+                let fallback = observation
+                    .cache
+                    .filter(|_| cached_rows(error, observation.cache_on_failure));
+                list.degraded.push(match &fallback {
+                    Some((at, _)) => json!({
+                        "instance":instance,
+                        "error":error,
+                        "cached":true,
+                        "stale_ms":now.saturating_duration_since(*at).as_millis() as u64
+                    }),
+                    None => json!({"instance":instance,"error":error,"cached":false}),
                 });
-                list.degraded
-                    .push(json!({"instance":instance,"error":error,"cached":fallback.is_some()}));
                 if let Some((_, rows)) = fallback {
                     list.rows.extend(rows);
                 }
@@ -102,6 +117,9 @@ pub struct Source {
     pub(super) host: String,
     pub(super) harness: String,
     pub(super) server: Arc<ScopedTaskServer>,
+    // Whether the last good snapshot may stand in for a failed read. Every source
+    // starts with true; a source whose access cannot be re-checked may set false.
+    cache_on_failure: bool,
     state: Arc<Mutex<State>>,
 }
 
@@ -132,6 +150,7 @@ impl Source {
             host: host.into(),
             harness: harness.into(),
             server,
+            cache_on_failure: true,
             state: Arc::default(),
         }
     }
@@ -191,13 +210,13 @@ impl Source {
                 }
                 Err(_) => (Err("timeout"), false, false),
             };
-        // OpenCode's current grants cannot be checked when its native list fails.
-        let cache = if allow_cached(&self.harness, rows.is_err()) {
-            self.state.lock().await.cache.clone()
-        } else {
-            None
+        let observation = Observation {
+            instance: &self.instance,
+            read: rows,
+            cache: self.state.lock().await.cache.clone(),
+            cache_on_failure: self.cache_on_failure,
         };
-        ((&self.instance, rows, cache), partial, warming)
+        (observation, partial, warming)
     }
 }
 
@@ -213,7 +232,10 @@ pub(super) fn snapshot_request() -> catalog::Dispatched {
 
 fn transient(code: &str) -> bool {
     // An unfinished read can still return an access refusal.
-    code == "session_list_transport"
+    matches!(
+        code,
+        "session_list_transport" | "timeout" | "owner_read_timeout"
+    )
 }
 
 fn failure(value: &Value) -> &'static str {
@@ -241,11 +263,30 @@ impl Panel {
 mod tests {
     use super::*;
 
+    fn observed(
+        instance: &str,
+        read: Read,
+        cache: Option<(Instant, Rows)>,
+        cache_on_failure: bool,
+    ) -> (Observation<'_>, bool, bool) {
+        (
+            Observation {
+                instance,
+                read,
+                cache,
+                cache_on_failure,
+            },
+            false,
+            false,
+        )
+    }
+
     #[test]
     fn refresh_policy() {
         for (result, expected) in [
             ((Ok(vec![]), false, false), Refresh::Replace),
             ((Err("session_list_transport"), false, false), Refresh::Keep),
+            ((Err("owner_read_timeout"), false, false), Refresh::Keep),
             ((Err("owner_refused"), false, false), Refresh::Clear),
             ((Ok(vec![json!(1)]), true, false), Refresh::Clear),
             ((Ok(vec![]), true, true), Refresh::Clear),
@@ -279,16 +320,19 @@ mod tests {
         assert!(partial && !warm);
         assert!(project(&Value::Null, "x", "y").0.is_err());
         let now = Instant::now();
-        assert!(merge(
-            [(
-                ("a", Err("owner_refused"), Some((now, vec![json!(1)]))),
-                false,
-                false
-            )],
-            now
-        )
-        .rows
-        .is_empty());
+        assert!(
+            merge(
+                [observed(
+                    "a",
+                    Err("owner_refused"),
+                    Some((now, vec![json!(1)])),
+                    true
+                )],
+                now
+            )
+            .rows
+            .is_empty()
+        );
     }
 
     #[test]
@@ -297,12 +341,8 @@ mod tests {
         let other = json!({"hostId":"b","harness":"codex","id":"same"});
         let result = merge(
             [
-                (
-                    ("first", Ok(vec![row.clone(), other.clone()]), None),
-                    false,
-                    false,
-                ),
-                (("second", Ok(vec![row]), None), false, false),
+                observed("first", Ok(vec![row.clone(), other.clone()]), None, true),
+                observed("second", Ok(vec![row]), None, true),
             ],
             Instant::now(),
         );
@@ -311,19 +351,41 @@ mod tests {
     }
 
     #[test]
-    fn deadline_and_cache_boundaries() {
-        for (harness, failed, expected) in [
-            ("opencode", true, false),
-            ("codex", true, true),
-            ("codex", false, false),
+    fn transient_codes_are_timeouts_and_transport_drops() {
+        for (code, expected) in [
+            ("session_list_transport", true),
+            ("timeout", true),
+            ("owner_read_timeout", true),
+            ("owner_busy", false),
+            ("owner_refused", false),
+            ("worker_failed", false),
+            ("source_unavailable", false),
         ] {
-            assert_eq!(allow_cached(harness, failed), expected);
+            assert_eq!(transient(code), expected, "{code}");
         }
-        assert!(transient("session_list_transport"));
-        assert!(!transient("timeout"));
-        assert!(!transient("owner_read_timeout"));
-        assert!(!transient("source_unavailable"));
-        assert!(!transient("owner_busy"));
+    }
+
+    #[test]
+    fn cached_rows_table() {
+        for (error, cache_on_failure, expected) in [
+            ("timeout", true, true),
+            ("timeout", false, false),
+            ("session_list_transport", true, true),
+            ("owner_read_timeout", true, true),
+            ("owner_read_timeout", false, false),
+            ("owner_refused", true, false),
+            ("worker_failed", true, false),
+        ] {
+            assert_eq!(
+                cached_rows(error, cache_on_failure),
+                expected,
+                "{error} {cache_on_failure}"
+            );
+        }
+    }
+
+    #[test]
+    fn failure_mapping_and_wait_deadline() {
         assert_eq!(
             failure(&json!({"code":"session_list_transport"})),
             "session_list_transport"
@@ -339,24 +401,24 @@ mod tests {
         assert_eq!(failure(&json!({"code":"unauthorized"})), "owner_refused");
         assert_eq!(wait(1999), Duration::from_millis(1));
         assert_eq!(wait(2001), Duration::ZERO);
+    }
+
+    #[test]
+    fn stale_snapshot_is_served_at_any_age_when_allowed() {
         let cached = vec![json!({"id":"old"})];
-        let good = Ok(vec![json!({"id":"fresh"})]);
-        let bad = Err("session_list_transport");
         let at = Instant::now();
-        let now = at + Duration::from_secs(60);
+        let now = at + Duration::from_secs(3600);
         let list = merge(
             [
-                (("a", good, None), false, false),
-                (("b", bad, Some((at, cached.clone()))), false, false),
-                (
-                    (
-                        "c",
-                        Err("session_list_transport"),
-                        Some((at - Duration::from_secs(1), cached)),
-                    ),
-                    false,
+                observed("a", Ok(vec![json!({"id":"fresh"})]), None, true),
+                observed("b", Err("timeout"), Some((at, cached.clone())), true),
+                observed(
+                    "c",
+                    Err("session_list_transport"),
+                    Some((at - Duration::from_secs(1), cached.clone())),
                     false,
                 ),
+                observed("d", Err("owner_refused"), Some((at, cached)), true),
             ],
             now,
         );
@@ -364,16 +426,34 @@ mod tests {
         assert_eq!(
             list.degraded,
             [
-                json!({"instance":"b","error":"session_list_transport","cached":true}),
-                json!({"instance":"c","error":"session_list_transport","cached":false})
+                json!({"instance":"b","error":"timeout","cached":true,"stale_ms":3_600_000u64}),
+                json!({"instance":"c","error":"session_list_transport","cached":false}),
+                json!({"instance":"d","error":"owner_refused","cached":false}),
             ]
         );
+    }
+
+    #[test]
+    fn empty_fresh_read_and_warming_flags() {
+        let now = Instant::now();
         let empty = merge(
-            [(("a", Ok(vec![]), Some((now, vec![json!(1)]))), false, false)],
+            [observed("a", Ok(vec![]), Some((now, vec![json!(1)])), true)],
             now,
         );
         assert!(empty.rows.is_empty() && empty.degraded.is_empty());
-        let warm = merge([(("b", Ok(vec![]), None), true, true)], now);
+        let warm = merge(
+            [(
+                Observation {
+                    instance: "b",
+                    read: Ok(vec![]),
+                    cache: None,
+                    cache_on_failure: true,
+                },
+                true,
+                true,
+            )],
+            now,
+        );
         assert!(warm.warming && warm.degraded[0]["error"] == "partial");
     }
 }
