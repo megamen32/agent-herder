@@ -126,6 +126,9 @@ impl WorkflowApplication {
                 dispatch["slot"] = slot;
                 dispatch["attempts"] = json!(attempts + 1);
                 dispatch["dispatched"] = json!(false);
+                // The refusal of an earlier delivery is not this attempt's: until it is recorded, the
+                // attempt is in flight and its outcome unknown, so it must not read as not sent.
+                dispatch["refusal"] = Value::Null;
                 admitted = true;
             })
             .is_ok()

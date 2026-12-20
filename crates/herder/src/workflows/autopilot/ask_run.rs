@@ -2,20 +2,25 @@
 //! whether its session head may start, and how a finished run becomes a tick receipt.
 //! The edge that admits and reads those runs is `production_ask.rs`.
 use super::{
+    ask_delivery::{self, Delivery},
     ask_queue::{self, Ask, Queue, Role},
     executor,
     production_edges::run_request_key,
     tick::Receipt,
 };
 use crate::application::automation_jobs::JobState;
+use crate::mcp::catalog::DeliveryMode;
 use serde_json::{Value, json};
 
 /// Label of the admitted run; its request key is `{ASK_WORKFLOW}:manual:{digest(ask key)}`.
 pub const ASK_WORKFLOW: &str = "autopilot-ask";
-/// Guest body of the run: one `ask` with the workflow route defaults, answer as the run result.
-pub const ASK_SOURCE: &str =
-    "export default async function main(args) {\n  return await ask(args.prompt);\n}\n";
+/// Guest body of the run: one `ask` to the role session of the run, answer as the run result.
+/// The parameter is typed: the workflow compiler rejects an implicit `any` (TS7006), so an
+/// untyped body would never be admitted.
+pub const ASK_SOURCE: &str = "export default async function main(args: { prompt: string; session: string }) {\n  return await ask(args.prompt, { session: args.session });\n}\n";
 pub const BEHIND: &str = "ask waits behind the session head; not admitted";
+/// Admissions of one ask in total. Only a not-sent attempt is admitted again.
+pub const MAX_ATTEMPTS: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -33,6 +38,8 @@ pub struct RunView {
     pub phase: Phase,
     pub args: Value,
     pub result: Value,
+    /// The dispatch entries of every delivery this run made (`result.dispatch`), empty when none.
+    pub dispatches: Vec<Value>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,6 +54,27 @@ pub fn phase(state: &JobState) -> Phase {
         JobState::Failed | JobState::Cancelled => Phase::Ended,
         _ => Phase::Open,
     }
+}
+
+/// Pure: how an ask's send is delivered. A new ask into a cold or busy role chat queues behind
+/// the chat's own turn (`start` needs an idle chat). A continuation keeps `current`, as before.
+pub fn send_mode(autopilot: bool, continuing: bool) -> DeliveryMode {
+    match (autopilot, continuing) {
+        (_, true) => DeliveryMode::Current,
+        (true, false) => DeliveryMode::Queue,
+        (false, false) => DeliveryMode::Start,
+    }
+}
+
+/// Pure: the manual key of attempt `attempt`. Attempt 1 keeps the ask key, so runs admitted
+/// before attempts existed keep their identity.
+pub fn run_key(ask_key: &str, attempt: u32) -> String {
+    if attempt <= 1 { ask_key.to_owned() } else { format!("{ask_key}:attempt:{attempt}") }
+}
+
+/// Pure: the attempt a run was admitted as; a run without the field is attempt 1.
+pub fn attempt_of(run: &RunView) -> u32 {
+    run.args["autopilot_attempt"].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(1)
 }
 
 pub fn role_name(role: &Role) -> &'static str {
@@ -64,14 +92,28 @@ fn role_from_name(name: &str) -> Option<Role> {
     }
 }
 
-/// Args of the admitted run. The ask key is also the manual key, so a retry returns the same run.
-pub fn ask_args(ask: &Ask) -> Value {
+/// Args of the admitted run of `attempt`. The run's manual key is `run_key(ask.key, attempt)`.
+pub fn ask_args(ask: &Ask, attempt: u32) -> Value {
     json!({
         "autopilot_ask": ask.key,
+        "autopilot_attempt": attempt,
         "session": ask.session,
         "role": role_name(&ask.role),
         "prompt": ask.prompt,
     })
+}
+
+/// Pure: whether a job is an admitted autopilot ask, read from its kind, request key and args.
+pub fn is_ask_job(kind: &str, request_key: &str, args: &Value) -> bool {
+    let run = RunView {
+        kind: kind.to_owned(),
+        request_key: request_key.to_owned(),
+        phase: Phase::Open,
+        args: args.clone(),
+        result: Value::Null,
+        dispatches: Vec::new(),
+    };
+    ask_of_run(&run).is_some()
 }
 
 /// The ask a run was admitted for, if the run is an autopilot ask.
@@ -80,7 +122,7 @@ pub fn ask_of_run(run: &RunView) -> Option<Ask> {
         return None;
     }
     let key = run.args["autopilot_ask"].as_str().filter(|key| !key.is_empty())?;
-    if run.request_key != run_request_key(ASK_WORKFLOW, key) {
+    if run.request_key != run_request_key(ASK_WORKFLOW, &run_key(key, attempt_of(run))) {
         return None;
     }
     Some(Ask {
@@ -114,11 +156,35 @@ fn answer_text(value: &Value) -> String {
     value.as_str().map_or_else(|| value.to_string(), str::to_owned)
 }
 
-/// The receipt for the ask `key`, once its run completed. Open and ended runs yield nothing.
+/// The runs of the ask `key`, one per attempt.
+fn attempts<'a>(runs: &'a [RunView], key: &str) -> impl Iterator<Item = &'a RunView> {
+    let key = key.to_owned();
+    runs.iter().filter(move |run| ask_of_run(run).is_some_and(|ask| ask.key == key))
+}
+
+/// Pure: the newest attempt of the ask `key`, if it was ever admitted.
+pub fn latest_attempt<'a>(runs: &'a [RunView], key: &str) -> Option<&'a RunView> {
+    attempts(runs, key).max_by_key(|run| attempt_of(run))
+}
+
+/// Pure: the attempt to admit for the ask `key` now, or `None` when nothing may be admitted.
+/// A never admitted ask gets attempt 1. Only an ended attempt that is known not sent (`effect:
+/// none`) gets the next one, up to `MAX_ATTEMPTS`; an open, answered or unknown attempt is never
+/// admitted again.
+pub fn next_attempt(runs: &[RunView], key: &str) -> Option<u32> {
+    match latest_attempt(runs, key) {
+        None => Some(1),
+        Some(run) => match ask_delivery::delivery_of(run.phase, &run.dispatches) {
+            Delivery::NotSent => Some(attempt_of(run) + 1).filter(|next| *next <= MAX_ATTEMPTS),
+            Delivery::Sent | Delivery::Unknown => None,
+        },
+    }
+}
+
+/// The receipt for the ask `key`, once one of its attempts completed. Open and ended attempts yield nothing.
 pub fn receipt_for(runs: &[RunView], key: &str) -> Option<Receipt> {
-    runs.iter()
-        .find(|run| ask_of_run(run).is_some_and(|ask| ask.key == key))
-        .filter(|run| run.phase == Phase::Completed)
+    attempts(runs, key)
+        .find(|run| run.phase == Phase::Completed)
         .map(|run| Receipt { key: key.to_owned(), body: answer_text(&run.result) })
 }
 
@@ -135,8 +201,9 @@ mod tests {
             kind: "workflow".into(),
             request_key: run_request_key(ASK_WORKFLOW, &ask.key),
             phase,
-            args: ask_args(ask),
+            args: ask_args(ask, 1),
             result,
+            dispatches: Vec::new(),
         }
     }
 
@@ -147,7 +214,7 @@ mod tests {
             (ask("k2", "t", Role::Leader), "leader"),
         ];
         for (item, role) in cases {
-            let args = ask_args(&item);
+            let args = ask_args(&item, 1);
             assert_eq!(args["autopilot_ask"], item.key);
             assert_eq!(args["session"], item.session);
             assert_eq!(args["role"], role);
@@ -248,10 +315,108 @@ mod tests {
         }
     }
 
+    fn attempt(item: &Ask, number: u32, phase: Phase, dispatches: Vec<Value>) -> RunView {
+        RunView {
+            kind: "workflow".into(),
+            request_key: run_request_key(ASK_WORKFLOW, &run_key(&item.key, number)),
+            phase,
+            args: ask_args(item, number),
+            result: Value::Null,
+            dispatches,
+        }
+    }
+
+    fn not_sent() -> Value {
+        json!({"dispatched": false, "refusal": {"code": "delivery_refused", "effect": "none", "reason": "mode_requires_idle"}})
+    }
+
+    fn unknown() -> Value {
+        json!({"dispatched": false, "refusal": {"code": "outcome_unknown", "effect": "unknown"}})
+    }
+
+    fn landed() -> Value {
+        json!({"dispatched": true, "refusal": null, "turn_id": "t1"})
+    }
+
+    #[test]
+    fn autopilot_ask_run_send_mode_table() {
+        let cases = [
+            (false, false, DeliveryMode::Start),
+            (false, true, DeliveryMode::Current),
+            (true, false, DeliveryMode::Queue),
+            (true, true, DeliveryMode::Current),
+        ];
+        for (autopilot, continuing, expected) in cases {
+            assert_eq!(send_mode(autopilot, continuing), expected, "autopilot={autopilot} continuing={continuing}");
+        }
+    }
+
+    #[test]
+    fn autopilot_ask_run_attempt_keys_table() {
+        let item = ask("k", "s", Role::Leader);
+        let cases = [(1, "k"), (2, "k:attempt:2"), (3, "k:attempt:3")];
+        for (number, key) in cases {
+            assert_eq!(run_key(&item.key, number), key, "attempt {number}");
+            let run = attempt(&item, number, Phase::Open, Vec::new());
+            assert_eq!(ask_of_run(&run), Some(item.clone()), "attempt {number} identity");
+            assert_eq!(attempt_of(&run), number);
+        }
+        let legacy = RunView { args: json!({"autopilot_ask": "k", "session": "s", "role": "leader", "prompt": "p"}), ..attempt(&item, 1, Phase::Open, Vec::new()) };
+        assert_eq!(attempt_of(&legacy), 1, "a run admitted before attempts existed is attempt 1");
+    }
+
+    #[test]
+    fn autopilot_ask_run_next_attempt_table() {
+        let item = ask("k", "s", Role::Leader);
+        let cases: [(&str, Vec<RunView>, Option<u32>); 10] = [
+            ("never admitted", vec![], Some(1)),
+            ("first attempt open", vec![attempt(&item, 1, Phase::Open, vec![])], None),
+            ("first attempt completed", vec![attempt(&item, 1, Phase::Completed, vec![])], None),
+            ("first attempt not sent", vec![attempt(&item, 1, Phase::Ended, vec![not_sent()])], Some(2)),
+            ("second attempt not sent", vec![
+                attempt(&item, 1, Phase::Ended, vec![not_sent()]),
+                attempt(&item, 2, Phase::Ended, vec![not_sent()]),
+            ], Some(3)),
+            ("last attempt not sent", vec![
+                attempt(&item, 1, Phase::Ended, vec![not_sent()]),
+                attempt(&item, 2, Phase::Ended, vec![not_sent()]),
+                attempt(&item, 3, Phase::Ended, vec![not_sent()]),
+            ], None),
+            ("unknown outcome is never resent", vec![attempt(&item, 1, Phase::Ended, vec![unknown()])], None),
+            ("ended without delivery is never resent", vec![attempt(&item, 1, Phase::Ended, vec![])], None),
+            (
+                "refused then landed in the same run is never resent",
+                vec![attempt(&item, 1, Phase::Ended, vec![not_sent(), landed()])],
+                None,
+            ),
+            (
+                "refused then unknown in the same run is never resent",
+                vec![attempt(&item, 1, Phase::Ended, vec![not_sent(), unknown()])],
+                None,
+            ),
+        ];
+        for (name, runs, expected) in cases {
+            assert_eq!(next_attempt(&runs, "k"), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn autopilot_ask_run_receipt_uses_the_completed_attempt() {
+        let item = ask("k", "s", Role::Leader);
+        let runs = [
+            attempt(&item, 1, Phase::Ended, vec![not_sent()]),
+            RunView { result: json!("late answer"), ..attempt(&item, 2, Phase::Completed, vec![]) },
+        ];
+        assert_eq!(
+            receipt_for(&runs, "k").map(|receipt| receipt.body),
+            Some("late answer".to_owned()),
+        );
+    }
+
     #[test]
     fn autopilot_ask_run_source_and_workflow_name_are_stable() {
         assert_eq!(ASK_WORKFLOW, "autopilot-ask");
-        assert!(ASK_SOURCE.contains("ask(args.prompt)"));
-        assert!(ASK_SOURCE.starts_with("export default async function main(args)"));
+        assert!(ASK_SOURCE.contains("ask(args.prompt, { session: args.session })"));
+        assert!(ASK_SOURCE.starts_with("export default async function main(args: { prompt: string; session: string })"));
     }
 }
