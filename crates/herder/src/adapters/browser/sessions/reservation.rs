@@ -83,6 +83,13 @@ impl Sessions {
                 Err(RpcError::Missing | RpcError::Unavailable) => (),
                 Err(error) => return Err(error),
             }
+            // No tab of that chat anywhere (closed, evicted without a note, a restart): a send opens the chat
+            // in a tab of its own under our lease; it is released when the request is done.
+            if sending && config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
+                let mut sessions = Self::with_anchor(config, super::completed::open_chat_tab(config, &remote).await?)?;
+                sessions.anchor_slot = anchor::Slot::Reader;
+                return Ok(sessions);
+            }
         }
         // A home tab cannot prove ownership of the requested conversation.
         if sending { return Err(RpcError::Unavailable); }

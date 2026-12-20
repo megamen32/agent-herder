@@ -371,3 +371,96 @@ async fn send_without_a_reserved_tab_never_creates() {
     let _ = sessions.send(&config, &id, "input", "hello", &[], None, None).await;
     assert_eq!(browser.0.load(Ordering::SeqCst), 1, "only the explicit anchor setup creates");
 }
+
+/// A bound chat whose tab is gone: the profile lists no tab, a new tab shows the chat once it is
+/// navigated there. Tab 1 is the anchor (a home page that says nothing about the chat).
+struct NoTab {
+    created: AtomicUsize,
+    navigated: std::sync::Mutex<std::collections::HashSet<u64>>,
+    clicks: AtomicUsize,
+    anchor_key: String,
+}
+
+impl BrowserMcp for NoTab {
+    fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+        let tab = args["tabId"].as_u64().unwrap_or(0);
+        let on_chat = self.navigated.lock().unwrap().contains(&tab);
+        Ok(match tool {
+            // The one tab the profile has: a blank home page (the anchor).
+            "browser_tabs" if args["action"] == "list" => json!({"browserId":args["browserId"],"routeLabelsVersion":1,"leases":[],
+                "tabs":[{"tabId":1,"windowId":7,"routeKey":self.anchor_key,"url":"https://chatgpt.com/"}]}),
+            "browser_tabs" if args["action"] == "create" => {
+                let tab = self.created.fetch_add(1, Ordering::SeqCst) as u64 + 100;
+                json!({"tab":{"tabId":tab},"lease":{"leaseId":format!("lease-{tab}")}})
+            }
+            "browser_tabs" => json!({"closed":true}),
+            // The tab the chat was bound to was closed.
+            "browser_tab_claim" if tab == 404 => return Err(ParentSinkError { code: "browser_chat_tool_error", message: "TAB_NOT_FOUND".into(), retry_at: None, retry_after_ms: None }),
+            "browser_tab_claim" => json!({"lease":{"leaseId":"lease-claim"}}),
+            "browser_cdp" if args["method"] == "Runtime.evaluate" => {
+                let expr = args["params"]["expression"].as_str().unwrap();
+                if expr.contains("__herderCdpInsertTextTicket") && !expr.starts_with("/* herder.chatgpt.") {
+                    return Ok(json!({"result":{"value":true}}));
+                }
+                let path = if on_chat { format!("/c/{REMOTE}") } else { "/".to_owned() };
+                let mut value = json!({"origin":"https://chatgpt.com","scope":"a".repeat(64),
+                    "href":format!("https://chatgpt.com{path}"),"path":path});
+                value["value"] = if expr.contains("herder.chatgpt.opened") { json!(on_chat) }
+                    else if expr.contains("herder.chatgpt.open") { self.navigated.lock().unwrap().insert(tab); json!(true) }
+                    else if expr.contains("herder.chatgpt.activity") {
+                        json!({"id":REMOTE,"activity": if on_chat { "idle" } else { "unknown" }})
+                    }
+                    else if expr.contains("herder.chatgpt.baseline") { json!([]) }
+                    else if expr.contains("herder.chatgpt.click") { self.clicks.fetch_add(1, Ordering::SeqCst); json!(true) }
+                    else if expr.contains("herder.chatgpt.receipt") { json!({"id":REMOTE,"messageId":"receipt"}) }
+                    else if expr == "location.href" { json!(format!("https://chatgpt.com{path}")) }
+                    else { json!(true) };
+                json!({"result":{"value":value}})
+            }
+            "browser_cdp" => json!({"result":{"value":true}}),
+            _ => Value::Null,
+        })
+    }
+}
+
+fn no_tab_config(home: &std::path::Path, name: &str) -> (Config, Arc<NoTab>) {
+    let mut config = config(home, Arc::new(Browser::default()));
+    config.browser_id = Some(name.into());
+    let route = DraftStore::target_binding("chatgpt", &config.scope, "fixture", "node", "instance", "anchor");
+    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), anchor_key: format!("chatgpt:{route}") });
+    config.bezbrowser = Some(browser.clone());
+    (config, browser)
+}
+
+fn bound_draft(config: &Config) -> String {
+    let store = Sessions::store(config);
+    let draft = store.create("fixture").unwrap();
+    store.begin(&draft.id).unwrap();
+    store.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-404").unwrap();
+    config.provider.public_draft(&draft)
+}
+
+#[tokio::test]
+async fn a_bound_chat_without_a_tab_is_reported_unknown_but_openable_and_a_read_opens_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-activity");
+    let id = bound_draft(&config);
+    let mut sessions = Sessions::for_request(&config, &id, false).await.unwrap();
+    let row = sessions.get(&config, &id).await.unwrap();
+    assert_eq!(row["status"], "unknown", "{row}");
+    assert_eq!(row["meta"]["noOpenTab"], true, "the delivery side must be told the chat is only closed: {row}");
+    assert_eq!(browser.created.load(Ordering::SeqCst), 0, "a status read never opens a tab");
+    sessions.close().await;
+}
+
+#[tokio::test]
+async fn a_message_to_a_bound_chat_without_a_tab_opens_the_chat_in_a_new_tab_and_sends() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-send");
+    let id = bound_draft(&config);
+    let mut sessions = Sessions::for_request(&config, &id, true).await.unwrap();
+    let receipt = sessions.send(&config, &id, "followup", "hello", &[], None, None).await;
+    assert_eq!(receipt.unwrap(), "receipt");
+    assert_eq!(browser.clicks.load(Ordering::SeqCst), 1);
+    sessions.close().await;
+}
