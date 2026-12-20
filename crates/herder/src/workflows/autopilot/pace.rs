@@ -108,6 +108,42 @@ pub fn may_read(state: &Pace, chat: &str, now_ms: u64) -> bool {
     state.last_read_ms.get(chat).is_none_or(|last| now_ms >= last.saturating_add(CHAT_INTERVAL_MS))
 }
 
+/// Fewest milliseconds between two chat reads of one account, whichever chat is read. A chat with an
+/// open autopilot run is held to it too.
+pub const READ_GAP_MS: u64 = 20_000;
+
+/// Pure: the earliest instant the next chat read of an account may start. An account that has not
+/// read yet may start at once; otherwise the read waits `READ_GAP_MS` after the last one.
+pub fn next_read_at(last_read_ms: Option<u64>, now_ms: u64) -> u64 {
+    last_read_ms.map_or(now_ms, |last| now_ms.max(last.saturating_add(READ_GAP_MS)))
+}
+
+/// Pure: the listed chats in read order: never read first, then the least recently read; ties keep
+/// the chat id order. A chat listed twice is ordered once.
+pub fn stalest_first(listed: &[String], last_read_ms: &BTreeMap<String, u64>) -> Vec<String> {
+    let mut chats: Vec<String> = listed.to_vec();
+    chats.sort();
+    chats.dedup();
+    // A stable sort keeps the id order inside each key: never read sorts first, then the oldest read.
+    chats.sort_by_key(|chat| last_read_ms.get(chat).map_or((0, 0), |last| (1, *last)));
+    chats
+}
+
+/// Pure: the one chat this tick may read. None when the account gap has not passed, or when no
+/// listed chat is allowed by its own minimum interval. Otherwise the stalest allowed chat.
+pub fn pick_read(listed: &[String], state: &Pace, now_ms: u64) -> Option<String> {
+    let last_any = state.last_read_ms.values().copied().max();
+    if next_read_at(last_any, now_ms) > now_ms {
+        return None;
+    }
+    stalest_first(listed, &state.last_read_ms).into_iter().find(|chat| may_read(state, chat, now_ms))
+}
+
+/// Pure: the candidate chats that wait for a later tick: every candidate but the one picked.
+pub fn waiting_chats(candidates: &[String], picked: Option<&str>) -> Vec<String> {
+    candidates.iter().filter(|chat| Some(chat.as_str()) != picked).cloned().collect()
+}
+
 /// Pure: the pace after a sweep that attempted `read` chats out of `listed` chats. Attempts are
 /// stamped with `now_ms`; entries of chats no longer listed are dropped.
 pub fn record_reads(state: Pace, now_ms: u64, read: &[String], listed: &[String]) -> Pace {
@@ -283,6 +319,75 @@ mod tests {
         assert_eq!(old.last_failure, None);
         let idle = serde_json::to_value(Pace::default()).unwrap();
         assert!(idle.get("last_failure").is_none(), "{idle}");
+    }
+
+    fn ids(chats: &[&str]) -> Vec<String> {
+        chats.iter().map(|chat| (*chat).to_owned()).collect()
+    }
+
+    #[test]
+    fn autopilot_pace_next_read_at_table() {
+        let cases: Vec<(Option<u64>, u64, u64)> = vec![
+            (None, 0, 0),
+            (None, 90_000, 90_000),
+            (Some(50_000), 60_000, 70_000),
+            (Some(50_000), 69_999, 70_000),
+            (Some(50_000), 70_000, 70_000),
+            (Some(50_000), 200_000, 200_000),
+            (Some(u64::MAX - 1), 0, u64::MAX),
+        ];
+        for (last, now, expected) in cases {
+            assert_eq!(next_read_at(last, now), expected, "last={last:?} now={now}");
+        }
+        assert_eq!(READ_GAP_MS, 20_000);
+    }
+
+    #[test]
+    fn autopilot_pace_stalest_first_table() {
+        let stamps = |reads: &[(&str, u64)]| -> BTreeMap<String, u64> { reads.iter().map(|(c, t)| ((*c).to_owned(), *t)).collect() };
+        let cases: Vec<(Vec<&str>, Vec<(&str, u64)>, Vec<&str>)> = vec![
+            (vec![], vec![], vec![]),
+            (vec!["c", "a", "b"], vec![], vec!["a", "b", "c"]),
+            (vec!["a", "b", "c"], vec![("a", 300), ("b", 100), ("c", 200)], vec!["b", "c", "a"]),
+            (vec!["a", "b", "c"], vec![("a", 100), ("c", 50)], vec!["b", "c", "a"]),
+            (vec!["a", "b", "a"], vec![("a", 10)], vec!["b", "a"]),
+            (vec!["a", "b"], vec![("a", 5), ("b", 5)], vec!["a", "b"]),
+        ];
+        for (listed, reads, expected) in cases {
+            let got = stalest_first(&ids(&listed), &stamps(&reads));
+            assert_eq!(got, ids(&expected), "listed={listed:?} reads={reads:?}");
+        }
+    }
+
+    #[test]
+    fn autopilot_pace_pick_read_table() {
+        let listed = ids(&["a", "b", "c"]);
+        let state = |reads: &[(&str, u64)]| with_reads(reads);
+        let cases: Vec<(Pace, u64, Option<&str>)> = vec![
+            // Nothing read yet: the first chat in id order.
+            (Pace::default(), 0, Some("a")),
+            // Inside the account gap after any read: no chat at all, whatever their own times.
+            (state(&[("a", 0)]), 19_999, None),
+            // The gap passed: the stalest chat (never read beats read; then least recent).
+            (state(&[("a", 0)]), 20_000, Some("b")),
+            (state(&[("a", 100_000), ("b", 90_000)]), 120_000, Some("c")),
+            (state(&[("a", 10_000), ("b", 20_000), ("c", 30_000)]), 70_000, Some("a")),
+            // The per-chat minute of #810 still holds: every chat was read inside the last minute.
+            (state(&[("a", 30_000), ("b", 40_000), ("c", 40_000)]), 60_000, None),
+            (state(&[("a", 30_000), ("b", 40_000), ("c", 40_000)]), 90_000, Some("a")),
+        ];
+        for (pace, now, expected) in cases {
+            assert_eq!(pick_read(&listed, &pace, now).as_deref(), expected, "pace={pace:?} now={now}");
+        }
+        assert_eq!(pick_read(&[], &Pace::default(), 0), None, "no listed chat, nothing to read");
+    }
+
+    #[test]
+    fn autopilot_pace_waiting_chats_table() {
+        let candidates = ids(&["a", "b", "c"]);
+        assert_eq!(waiting_chats(&candidates, Some("b")), ids(&["a", "c"]));
+        assert_eq!(waiting_chats(&candidates, None), ids(&["a", "b", "c"]));
+        assert_eq!(waiting_chats(&[], None), Vec::<String>::new());
     }
 
     #[test]

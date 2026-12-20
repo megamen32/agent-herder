@@ -133,6 +133,16 @@ mod startup_tests {
     }
 }
 
+/// Pure: every chat the sweep listed, in sweep order: the read ones first, then the waiting ones.
+fn listed_chats(sweep: &cron::Sweep) -> Vec<Option<String>> {
+    sweep
+        .found
+        .iter()
+        .map(|found| found.chat.clone())
+        .chain(sweep.waiting.iter().map(|chat| Some(chat.clone())))
+        .collect()
+}
+
 /// Pure: the answer of a tick while autopilot is off. Nothing was read or written; the warnings of
 /// the settings document are still reported.
 pub(super) fn disabled_answer(warnings: &[String]) -> Value {
@@ -200,7 +210,8 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         }
         // The first listed sweep of an account stores its chats as the baseline. Those chats keep the
         // first-observation exemption; a chat first seen later is new and its history is read.
-        let listed = baseline::listed_chats(&sweep.found.iter().map(|found| found.chat.clone()).collect::<Vec<_>>());
+        // The baseline holds every listed chat, the ones waiting for their turn included.
+        let listed = baseline::listed_chats(&listed_chats(&sweep));
         let stored = baselines.load(&account.profile).map_err(|error| error.to_string())?;
         let fresh = baseline::first_sweep(stored.as_ref(), now_ms, listed.as_deref());
         if let Some(created) = &fresh
@@ -222,7 +233,8 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         warnings.extend(role_guard::unresolved_warning(&account.profile, &role_chats::unresolved_reasons(&roles)));
         let role_ids = role_guard::role_chats(&role_chats::chats_of(&roles));
         warnings.extend(visibility::sweep_warning(&account.profile, sweep.listed));
-        let discovered: Vec<Option<String>> = sweep.found.iter().map(|found| found.chat.clone()).collect();
+        warnings.extend(visibility::waiting_warning(&account.profile, sweep.waiting.len()));
+        let discovered = listed_chats(&sweep);
         let (to_settle, guard_warnings) = role_chats::settle_chats(&discovered, &role_ids);
         warnings.extend(guard_warnings);
         for found in &sweep.found {
@@ -233,6 +245,18 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
             }
             let (_, chat_warnings) =
                 settle(app, &definition, account, &binding.mcp, &identity, chat, &found.result, &runs, now_ms, known.as_ref()).await?;
+            warnings.extend(chat_warnings);
+            settled += 1;
+        }
+        // A chat left for a later tick settles from its stored record alone: no observation, so its run
+        // keeps the pending steps and the time limits it already has.
+        let unobserved: Result<Option<ConversationSnapshot>, PassiveError> = Ok(None);
+        for chat in &sweep.waiting {
+            if !to_settle.contains(chat) {
+                continue;
+            }
+            let (_, chat_warnings) =
+                settle(app, &definition, account, &binding.mcp, &identity, chat, &unobserved, &runs, now_ms, known.as_ref()).await?;
             warnings.extend(chat_warnings);
             settled += 1;
         }
@@ -374,6 +398,24 @@ mod tests {
         assert_eq!(settle.len(), 1, "only the work chat is counted as settled");
         assert_eq!(warnings, vec!["chat leader-chat is a configured autopilot role; not started".to_owned()]);
         assert_eq!(role_guard::unresolved_warning(&account.profile, &role_chats::unresolved_reasons(&roles)), None);
+    }
+
+    #[test]
+    fn autopilot_tick_edge_listed_chats_keep_the_waiting_ones_for_the_baseline() {
+        let found = |chat: Option<&str>| cron::Found { profile: "maha".into(), chat: chat.map(str::to_owned), result: Err(PassiveError::Duplicate), detail: None };
+        let sweep = cron::Sweep {
+            backoff: crate::workflows::autopilot::backoff::Backoff::default(),
+            found: vec![found(Some("read")), found(None)],
+            listed: 3,
+            last_failure: None,
+            waiting: vec!["waiting-a".to_owned(), "waiting-b".to_owned()],
+        };
+        assert_eq!(
+            listed_chats(&sweep),
+            vec![Some("read".to_owned()), None, Some("waiting-a".to_owned()), Some("waiting-b".to_owned())]
+        );
+        let idle = cron::Sweep { found: Vec::new(), waiting: Vec::new(), ..sweep };
+        assert_eq!(listed_chats(&idle), Vec::<Option<String>>::new());
     }
 
     #[test]

@@ -67,6 +67,11 @@ pub fn sweep_warning(profile: &str, found: usize) -> Option<String> {
     })
 }
 
+/// Pure: the one summarized line for the chats a sweep left for a later tick. None when none waited.
+pub fn waiting_warning(profile: &str, waiting: usize) -> Option<String> {
+    (waiting > 0).then(|| format!("autopilot account {profile}: {waiting} chats waiting for their turn; one chat is read per tick"))
+}
+
 /// Pure: a first observation (no cursor yet) sets the boundary without starting anything, so a
 /// `/autopilot` already in the history is reported here instead of vanishing.
 pub fn first_sweep_warning(
@@ -114,6 +119,15 @@ pub fn blocked_warning(chat: &str, record: &ChatRecord) -> Option<String> {
 mod tests {
     use super::*;
     use crate::adapters::chatgpt::Role;
+
+    #[test]
+    fn autopilot_visibility_waiting_chats_are_one_summarized_line() {
+        assert_eq!(waiting_warning("maha", 0), None);
+        assert_eq!(
+            waiting_warning("maha", 5).as_deref(),
+            Some("autopilot account maha: 5 chats waiting for their turn; one chat is read per tick")
+        );
+    }
     use crate::workflows::autopilot::{
         Start,
         tick::{Run, Runtime},

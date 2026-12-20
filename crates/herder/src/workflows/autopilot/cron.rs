@@ -15,6 +15,10 @@ use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
 use crate::application::browser_chat_parent::BrowserMcp;
 use std::{io, sync::Arc};
 
+/// One sweep at a time in this process. A tick loads its pace, reads and saves the pace; a second tick
+/// that started meanwhile would load the same stale pace and read the same chats in parallel.
+static SWEEP_TURN: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 /// Pause bounds of the chat-run rate limit (`tick_loop`); the sweep pacing uses `pace::BASE_MS`.
 pub const RATE_BASE_MS: u64 = 60_000;
 pub const RATE_CAP_MS: u64 = 900_000;
@@ -74,6 +78,8 @@ pub struct Sweep {
     pub listed: usize,
     /// The last read failure of the account, as stored in its pace after this sweep.
     pub last_failure: Option<FailureNote>,
+    /// Listed chats this sweep did not read: they wait for a later tick (one chat is read per tick).
+    pub waiting: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -128,8 +134,8 @@ pub fn paused_sweep_warnings(profile: &str, sweep: &Sweep) -> Vec<String> {
 }
 
 /// Edge: one account's sweep. Off writes nothing; a paused account touches nothing; otherwise the
-/// account is listed and its chats are read as far as their own minute allows, then the pace is saved
-/// when it changed.
+/// account is listed, at most one chat is read (the stalest allowed one, see `pace::pick_read`), then the
+/// pace is saved when it changed. Ticks of one process run one at a time (`SWEEP_TURN`).
 pub async fn tick<B: PaceStore>(
     enabled: bool,
     store: &B,
@@ -142,12 +148,13 @@ pub async fn tick<B: PaceStore>(
     if !enabled {
         return Ok(Outcome::Off);
     }
+    let _turn = SWEEP_TURN.lock().await;
     let pace = store.load(profile)?;
     if let Gate::Wait { until_ms } = gate(true, &pace, now_ms) {
         return Ok(Outcome::Paused { until_ms, last_failure: pace.last_failure });
     }
-    let (found, read, named) = match discovery::discover(mcp, identity, account, &pace, now_ms).await {
-        Ok(Discovery { chats, listed, read, details }) => {
+    let (found, read, named, waiting) = match discovery::discover(mcp, identity, account, &pace, now_ms).await {
+        Ok(Discovery { chats, listed, read, details, waiting }) => {
             let found: Vec<Found> = chats
                 .into_iter()
                 .map(|(chat, result)| {
@@ -155,11 +162,11 @@ pub async fn tick<B: PaceStore>(
                     Found { profile: profile.to_owned(), chat: Some(chat), result, detail }
                 })
                 .collect();
-            (found, read, listed)
+            (found, read, listed, waiting)
         }
         Err(failure) => {
             let found = vec![Found { profile: profile.to_owned(), chat: None, result: Err(failure.error), detail: Some(failure.detail) }];
-            (found, Vec::new(), Vec::new())
+            (found, Vec::new(), Vec::new(), Vec::new())
         }
     };
     let readings: Vec<Reading> = found.iter().map(|item| reading(&item.result)).collect();
@@ -167,7 +174,7 @@ pub async fn tick<B: PaceStore>(
     if next != pace {
         store.save(profile, &next)?;
     }
-    Ok(Outcome::Swept(Sweep { backoff: next.backoff, found, listed: named.len(), last_failure: next.last_failure }))
+    Ok(Outcome::Swept(Sweep { backoff: next.backoff, found, listed: named.len(), last_failure: next.last_failure, waiting }))
 }
 
 #[cfg(test)]
