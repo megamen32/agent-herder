@@ -170,7 +170,7 @@ fn clock_of(bridge: &Arc<Turns>) -> impl Fn() -> u64 + Sync + Send + 'static {
 fn tick_at(store: &Store, bridge: &Arc<Turns>, now_ms: u64) -> Outcome {
     bridge.set(now_ms);
     runtime()
-        .block_on(cron::tick(true, store, clock_of(bridge), &tokio::sync::Mutex::new(()), bridge.clone(), identity(), "maha", "acct"))
+        .block_on(cron::tick(true, store, clock_of(bridge), &tokio::sync::Mutex::new(()), bridge.clone(), identity(), "maha", "acct", &[]))
         .unwrap()
 }
 
@@ -185,7 +185,7 @@ fn held_sweep(
     let (store, turn, bridge) = (store.clone(), turn.clone(), bridge.clone());
     let sweep = thread::spawn(move || {
         runtime()
-            .block_on(cron::tick(true, &*store, clock_of(&bridge), &*turn, bridge.clone(), identity(), "maha", "acct"))
+            .block_on(cron::tick(true, &*store, clock_of(&bridge), &*turn, bridge.clone(), identity(), "maha", "acct", &[]))
             .unwrap()
     });
     entered.recv().unwrap();
@@ -203,7 +203,7 @@ fn autopilot_sequential_one_read_per_tick_visits_every_chat_stalest_first() {
     let mut per_tick = Vec::new();
     for tick in 0..7u64 {
         let before = bridge.reads().len();
-        tick_at(&store, &bridge, tick * 60_000);
+        tick_at(&store, &bridge, tick * READ_GAP_MS);
         per_tick.push(bridge.reads()[before..].iter().map(|(_, chat)| chat.clone()).collect::<Vec<_>>());
     }
     let expected: Vec<Vec<String>> = ["a", "b", "c", "d", "e", "f", "a"].iter().map(|chat| vec![(*chat).to_owned()]).collect();
@@ -216,7 +216,7 @@ fn autopilot_sequential_reads_keep_the_account_gap_and_never_overlap() {
     let store = Store::default();
     let bridge = Turns::new(Reply::Absent);
     for tick in 0..6u64 {
-        tick_at(&store, &bridge, tick * 60_000);
+        tick_at(&store, &bridge, tick * READ_GAP_MS);
     }
     let reads = bridge.reads();
     assert_eq!(reads.len(), 6);
@@ -233,7 +233,7 @@ fn autopilot_sequential_two_overlapping_ticks_read_once_and_never_overlap() {
     let bridge = Turns::new(Reply::Absent);
     let (first, release) = held_sweep(&store, &turn, &bridge);
     let steps_while_held = bridge.steps();
-    let second = cron::tick(true, &*store, clock_of(&bridge), &*turn, bridge.clone(), identity(), "maha", "acct");
+    let second = cron::tick(true, &*store, clock_of(&bridge), &*turn, bridge.clone(), identity(), "maha", "acct", &[]);
     let (second, ()) = runtime().block_on(async {
         tokio::join!(second, async {
             // The second tick has been polled and waits for the turn: no chat step of it has run.
@@ -255,21 +255,22 @@ fn autopilot_sequential_a_tick_that_waited_for_the_turn_stamps_its_read_at_the_c
     // The first sweep reads "a" at 0 s and holds the turn inside that read.
     bridge.set(0);
     let (first, release) = held_sweep(&store, &turn, &bridge);
-    // The second sweep is called at 20 s and waits for the turn. The clock reaches 25 s before the
-    // first read is released, so the second sweep starts its own read at 25 s, not at its call.
-    bridge.set(20_000);
-    let second = cron::tick(true, &*store, clock_of(&bridge), &*turn, bridge.clone(), identity(), "maha", "acct");
+    // The second sweep is called at 100 s and waits for the turn. The clock reaches the end of the
+    // account gap before the first read is released, so the second sweep starts its own read then,
+    // not at its call.
+    bridge.set(100_000);
+    let second = cron::tick(true, &*store, clock_of(&bridge), &*turn, bridge.clone(), identity(), "maha", "acct", &[]);
     let (second, ()) = runtime().block_on(async {
         tokio::join!(second, async {
-            bridge.set(25_000);
+            bridge.set(READ_GAP_MS + 5_000);
             release.send(()).unwrap();
         })
     });
     assert!(matches!(first.join().unwrap(), Outcome::Swept(_)));
     assert!(matches!(second.unwrap(), Outcome::Swept(_)));
-    assert_eq!(bridge.reads(), vec![(0, "a".to_owned()), (25_000, "b".to_owned())], "the second sweep reads b when its read starts");
-    // 17 s after b's read started, the account gap has not passed: no third read.
-    let Outcome::Swept(_) = tick_at(&store, &bridge, 42_000) else { panic!("the third sweep runs") };
+    assert_eq!(bridge.reads(), vec![(0, "a".to_owned()), (READ_GAP_MS + 5_000, "b".to_owned())], "the second sweep reads b when its read starts");
+    // One second short of the account gap after b's read started: no third read.
+    let Outcome::Swept(_) = tick_at(&store, &bridge, 2 * READ_GAP_MS + 4_000) else { panic!("the third sweep runs") };
     assert_eq!(bridge.reads().len(), 2, "no read starts inside {READ_GAP_MS} ms of the previous read's start");
 }
 

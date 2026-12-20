@@ -102,6 +102,7 @@ pub(super) async fn within<T>(stage: &str, deadline: std::time::Duration, future
 /// id is the binding's, the same id the ChatGPT adapter lists with; the profile name is not a browser id.
 pub async fn discover<C: Fn() -> u64 + Sync>(
     mcp: Arc<dyn BrowserMcp + Send + Sync>, identity: CdpTargetIdentity, account: &str, pace: &Pace, clock: &C,
+    active: &[String],
 ) -> Result<Discovery, ListingFailure> {
     let browser = identity.browser_context_id.clone();
     let transport = mcp.clone();
@@ -137,7 +138,7 @@ pub async fn discover<C: Fn() -> u64 + Sync>(
     // every other listed chat waits for a later tick. The decision uses the clock right before the
     // read starts, so the read is stamped with the time it actually begins.
     let read_started_ms = clock();
-    let picked = pace::pick_read(&reads, pace, read_started_ms);
+    let picked = pace::pick_read(&reads, pace, read_started_ms, active);
     discovery.waiting = pace::waiting_chats(&reads, picked.as_deref());
     if let Some(id) = picked {
         discovery.read.push(id.clone());
@@ -259,7 +260,7 @@ mod tests {
         let (release, fake) = gated();
         let pace = Pace::default();
         let clock = || 0;
-        let run = discover(fake, bezbrowser_identity(), "acct", &pace, &clock);
+        let run = discover(fake, bezbrowser_identity(), "acct", &pace, &clock, &[]);
         let answer_after_eleven_seconds = async {
             tokio::time::advance(std::time::Duration::from_secs(11)).await;
             release.send(()).unwrap();
@@ -277,7 +278,7 @@ mod tests {
         let clock = || 0;
         let bounded = tokio::time::timeout(
             std::time::Duration::from_secs(300),
-            discover(fake, bezbrowser_identity(), "acct", &pace, &clock),
+            discover(fake, bezbrowser_identity(), "acct", &pace, &clock, &[]),
         );
         let overrun = async { tokio::time::advance(std::time::Duration::from_secs(301)).await };
         let (outcome, ()) = tokio::join!(bounded, overrun);
@@ -310,7 +311,7 @@ mod tests {
             target_id: "bezbrowser".into(),
         };
         let clock = || 0;
-        let found = discover(fake.clone(), identity, "acct", &Pace::default(), &clock).await;
+        let found = discover(fake.clone(), identity, "acct", &Pace::default(), &clock, &[]).await;
         assert!(found.is_ok(), "listing must use the binding browser id: {:?}", fake.calls.lock().unwrap());
         assert!(found.unwrap().chats.is_empty());
     }

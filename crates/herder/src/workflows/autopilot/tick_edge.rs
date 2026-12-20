@@ -190,7 +190,8 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
             target_id: "bezbrowser".into(),
         };
         // Each account has its own pace: its pause and its per-chat read times are stored under its profile.
-        let outcome = cron::tick(true, &store, crate::workflows::util::unix_ms, &cron::SWEEP_TURN, binding.mcp.clone(), identity.clone(), &account.profile, &account.account)
+        let active = active_chats(&app.workflows, &account.profile).map_err(|error| error.to_string())?;
+        let outcome = cron::tick(true, &store, crate::workflows::util::unix_ms, &cron::SWEEP_TURN, binding.mcp.clone(), identity.clone(), &account.profile, &account.account, &active)
             .await
             .map_err(|error| error.to_string())?;
         let sweep = match outcome {
@@ -270,6 +271,18 @@ fn selected(repository: &WorkflowRepository) -> Result<WorkflowDefinition, Strin
         .into_iter()
         .find(|item| item.name == WORKFLOW)
         .ok_or_else(|| format!("{WORKFLOW} is not registered"))
+}
+
+/// Effect: the chats of one profile that hold an open autopilot run, from the stored chat records.
+fn active_chats(repository: &WorkflowRepository, profile: &str) -> io::Result<Vec<String>> {
+    let file = repository.read()?;
+    let records: Vec<serde_json::Value> = file
+        .state
+        .iter()
+        .filter(|state| state.workflow == WORKFLOW && state.key.starts_with("autopilot/chat/"))
+        .map(|state| state.value.clone())
+        .collect();
+    Ok(cron::active_chats(profile, &records))
 }
 
 /// Effect: the reservations of every other chat record, as the CAS save sees them.
