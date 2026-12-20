@@ -170,6 +170,15 @@ fn archive_session_is_advertised_by_the_observer_profile() {
 }
 
 #[test]
+fn permission_methods_are_advertised_by_the_observer_profile() {
+    let methods = profile(false).initialize_result()["capabilities"]["methods"].clone();
+    let methods = methods.as_array().unwrap();
+    for name in ["getPermissionState", "respondPermission", "setPermissions"] {
+        assert!(methods.iter().any(|m| m == name), "{name}");
+    }
+}
+
+#[test]
 fn stdio_serves_native_transcript_and_refuses_out_of_range_limit() {
     let reference = serde_json::from_value(json!({"node":"local","instance_id":"test"})).unwrap();
     let dir = tempfile::tempdir().unwrap();
