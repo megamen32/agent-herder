@@ -220,6 +220,13 @@ impl Sessions {
                 if Instant::now() >= deadline {
                     break;
                 }
+                // The page of an open tab may already say which chat this is (no request; at most every 30 s).
+                if remote.is_none() && self.retry_binding(config, &key).await
+                    && let Ok(bound) = self.drafts.get(&key)
+                    && let (Some(message), true) = (bound.first_message.as_deref(), bound.remote_id.is_some())
+                {
+                    return Ok(json!([{"id":message,"nativeMessageId":message,"role":"user","sessionId":id,"inputId":input}]));
+                }
                 if remote.is_none()
                     && let Ok(Ok(mut page)) =
                         timeout_at(deadline, Page::attach(config, &target)).await

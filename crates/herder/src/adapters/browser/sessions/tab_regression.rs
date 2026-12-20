@@ -588,3 +588,24 @@ async fn the_activity_of_a_chat_is_read_from_an_open_tab_that_shows_it() {
     assert_eq!(browser.created.load(Ordering::SeqCst), created, "a status read opens nothing");
     sessions.close().await;
 }
+
+/// The long receipt read of an uncertain first send (the caller repeats it for as long as the draft is
+/// unbound) must not keep the chat from being bound by what an open tab shows.
+#[tokio::test]
+async fn the_receipt_read_of_an_uncertain_send_binds_it_by_the_open_tab_instead_of_waiting() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-receipt");
+    *browser.chat_tab_says.lock().unwrap() = Some("hello there".into());
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let draft = sessions.drafts.create("fixture").unwrap();
+    sessions.drafts.begin(&draft.id).unwrap();
+    sessions.drafts.arm_chatgpt(&draft.id, "input", "hello there", "ticket", "bezbrowser-tab-1", vec![]).unwrap();
+    sessions.drafts.uncertain(&draft.id).unwrap();
+    let id = config.provider.public_draft(&draft);
+    let started = std::time::Instant::now();
+    let rows = sessions.chatgpt_receipt_messages(&config, &id, "input").await.unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "it did not wait out the confirmation");
+    assert_eq!(rows[0]["inputId"], "input", "{rows}");
+    assert_eq!(sessions.drafts.get(&draft.id).unwrap().remote_id.as_deref(), Some(REMOTE));
+    sessions.close().await;
+}
