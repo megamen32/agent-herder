@@ -10,8 +10,9 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
 pub(super) const LIMIT: usize = 8;
-/// How long a full profile is polled for a lease to clear before the owner is asked.
-pub(super) const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a full profile is polled for a lease to clear before the owner is asked. With the page probes of
+/// `tab_room` on top it must stay far below the owner's 60 s create deadline, or the answer is lost.
+pub(super) const WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 pub(super) const POLL: std::time::Duration = std::time::Duration::from_millis(500);
 const HERDER_OWNER: &str = "herder-chatgpt";
 const TITLE_CHARS: usize = 120;
@@ -535,7 +536,7 @@ mod tests {
         let tabs = vec![anchor, reserved, leased_new, leased_old, free, manual, manual_leased];
         let ask = ask_details(&tabs);
         assert_eq!(ask["oldest"], json!({"tab_id": 2, "title": "tab 2", "route": "/", "state": "reserved"}));
-        assert_eq!((ask["manual_tabs"].as_u64(), ask["open"].as_u64(), ask["limit"].as_u64(), ask["waited_seconds"].as_u64()), (Some(2), Some(7), Some(8), Some(60)));
+        assert_eq!((ask["manual_tabs"].as_u64(), ask["open"].as_u64(), ask["limit"].as_u64(), ask["waited_seconds"].as_u64()), (Some(2), Some(7), Some(8), Some(WAIT.as_secs())));
         let blockers: Vec<_> = ask["blockers"]
             .as_array()
             .unwrap()

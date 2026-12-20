@@ -79,3 +79,16 @@ pub(in crate::adapters::browser) async fn make_room(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A create that finds the profile full must answer ("the profile is full: close a tab") well inside the owner's
+    /// 60 s deadline: a create that finishes after the client gave up is a create nobody registers.
+    #[test]
+    fn a_full_profile_answers_a_create_inside_the_owner_deadline() {
+        let longest = tab_capacity::WAIT + PROBE_BUDGET;
+        assert!(longest <= Duration::from_secs(40), "{longest:?}");
+    }
+}
