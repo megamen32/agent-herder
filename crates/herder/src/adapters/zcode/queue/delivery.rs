@@ -118,12 +118,12 @@ fn receipt(a: &Value, command: &str, sid: &str, input: &str) -> Option<Value> {
     .then(|| json!({"ok":true,"admitted":true,"inputId":input,"pending":r["delivery"]=="queue","nonRetryable":true}))
 }
 
-fn hash(v: Value) -> String {
+pub(crate) fn hash(v: Value) -> String {
     Sha256::digest(v.to_string()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 // Persist a content commitment, never the prompt. A different body cannot reuse an input id.
-fn key(input: &str, cwd: &str, command: &Value, text: &Value, mode: &Value) -> String {
+pub(crate) fn key(input: &str, cwd: &str, command: &Value, text: &Value, mode: &Value) -> String {
     format!("send:{}:{}", hash(json!(input)), hash(json!([cwd, command, text, mode])))
 }
 

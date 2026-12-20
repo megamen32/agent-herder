@@ -198,6 +198,11 @@ pub fn listen_targets(rows: &[(String, AgentStatus)]) -> Vec<String> {
     ids
 }
 
+/// A session that still needs a live listener: non-blank and not registered yet.
+pub fn needs_listener(registered: &[String], id: &str) -> bool {
+    !id.trim().is_empty() && !registered.iter().any(|known| known == id)
+}
+
 /// Native event sequence of a readSession snapshot; listeners start after it.
 pub fn baseline_seq(snapshot: &Value) -> u64 {
     snapshot["runtime"]["eventSeq"].as_u64().unwrap_or(0)

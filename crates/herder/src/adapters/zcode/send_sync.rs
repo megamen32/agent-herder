@@ -140,10 +140,13 @@ fn reply(result: &Result<Value, ZcodeConnectionError>) -> Reply<'_> {
     }
 }
 
-/// Edge: check the gate, send once, resume once on an inactive session, send again.
+/// Edge: check the gate, send once, resume once on an inactive session. After the
+/// resume the gate is observed again (stop hold and the snapshot's pending permissions)
+/// and admitted before the second send, so a resume cannot bypass a new hold.
 pub async fn send<T: SyncTransport>(
     transport: &mut T,
     gate: &Gate<'_>,
+    held_now: &dyn Fn(&str) -> bool,
     workspace: &Value,
     session: &str,
     input_id: &str,
@@ -155,10 +158,19 @@ pub async fn send<T: SyncTransport>(
     let params = send_plan::sync_params(workspace, session, input_id, content);
     let first = step(reply(&prompt(transport, &params).await), session, true);
     let last = match first {
-        Step::Resume if resumed(transport, workspace, session).await => {
-            step(reply(&prompt(transport, &params).await), session, false)
-        }
-        Step::Resume => Step::Fail(RESUME_REJECTED.into()),
+        Step::Resume => match resumed(transport, workspace, session).await {
+            Some(snapshot) => {
+                let fresh = Gate {
+                    held: held_now(session),
+                    permission: pending_permission(&snapshot),
+                };
+                if let Some(refusal) = admit_gate(&fresh) {
+                    return Outcome::Refused(refusal);
+                }
+                step(reply(&prompt(transport, &params).await), session, false)
+            }
+            None => Step::Fail(RESUME_REJECTED.into()),
+        },
         other => other,
     };
     match last {
@@ -175,11 +187,13 @@ async fn prompt<T: SyncTransport>(
     transport.call(SERVICE, "sendPrompt", json!([params])).await
 }
 
-async fn resumed<T: SyncTransport>(transport: &mut T, workspace: &Value, session: &str) -> bool {
+/// The resume snapshot when `resumeSession` confirms this session.
+async fn resumed<T: SyncTransport>(transport: &mut T, workspace: &Value, session: &str) -> Option<Value> {
     let mut args = workspace.as_object().cloned().unwrap_or_default();
     args.insert("sessionId".into(), json!(session));
     transport
         .call(SERVICE, "resumeSession", json!([Value::Object(args)]))
         .await
-        .is_ok_and(|payload| resume_matches(&payload, session))
+        .ok()
+        .filter(|payload| resume_matches(payload, session))
 }

@@ -84,11 +84,21 @@ impl Observer {
         let inputs = std::iter::from_fn(move || rx.recv().ok().flatten());
         let mode = Delivery::from_setting(std::env::var("AHAP_EVENT_DELIVERY").ok().as_deref());
         let mut drafts = Drafts::new();
+        let mut registrar: Option<events_edge::Registrar> = None;
         serve_stream(&profile, mode, inputs, io::stdout().lock(), |call| {
             if call.method() == "subscribeEvents" {
-                return Observation::Reply(self.subscribe(call, &lifecycle, &tx));
+                let (reply, edge) = self.subscribe(call, &lifecycle, &tx);
+                registrar = Some(edge);
+                return Observation::Reply(reply);
             }
             if let Some(writer) = writes.filter(|w| w.handles(call.method())) {
+                // A session that became active after subscribe gets its listener before
+                // the native send, so the turn's first events are not lost.
+                if let (Some(edge), Some(session)) = (&registrar, call.params.id.as_deref())
+                    && call.method() == "sendMessage"
+                {
+                    edge.ensure(session);
+                }
                 return Observation::Reply(writer.invoke(&rt, &mut drafts, call));
             }
             Observation::Reply(rt.block_on(permission_rpc::bounded(
@@ -99,28 +109,29 @@ impl Observer {
         })
     }
 
-    /// Starts the native listeners for the sessions active now. Fail open: an
-    /// unreadable index subscribes with no listeners instead of refusing.
+    /// Starts the native listeners for the sessions active now, and returns the
+    /// handle that registers later sessions. Fail open: an unreadable index
+    /// subscribes with no listeners instead of refusing.
     fn subscribe(
         &self,
         call: &Call,
         lifecycle: &impl Fn(&str) -> Option<(AgentStatus, i64)>,
         tx: &events_edge::Tx,
-    ) -> Reply {
+    ) -> (Reply, events_edge::Registrar) {
         let rows = self.session_rows(call, lifecycle).unwrap_or_default();
         let active: Vec<(String, AgentStatus)> = self
             .official_rows(rows)
             .into_iter()
             .map(|s| (s.id, s.status))
             .collect();
-        events_edge::spawn(
+        let edge = events_edge::spawn(
             self.instance.clone(),
             self.tasks.clone(),
             self.native.clone(),
             events::listen_targets(&active),
             tx.clone(),
         );
-        Ok(Value::Null)
+        (Ok(Value::Null), edge)
     }
 }
 

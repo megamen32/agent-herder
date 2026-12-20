@@ -115,3 +115,87 @@ fn workspace_names_the_cwd_three_ways_like_the_writer() {
         json!({"workspacePath": "/w", "workspaceIdentity": "/w", "workspaceKey": "/w"})
     );
 }
+
+#[test]
+fn empty_images_are_dropped_and_non_empty_images_are_kept() {
+    let cases = [
+        (json!({"message": "m", "images": []}), json!({"message": "m"})),
+        (json!({"images": [{"path": "/a.png"}]}), json!({"images": [{"path": "/a.png"}]})),
+        (json!({"queue": true}), json!({"queue": true})),
+        (json!({"images": null}), json!({"images": null})),
+        (Value::Null, Value::Null),
+    ];
+    for (raw, expected) in cases {
+        assert_eq!(normalize_options(&raw), expected, "{raw}");
+    }
+}
+
+#[test]
+fn plan_table_covers_routes_attachments_and_sync_arguments() {
+    let sync = |command: &str| Plan::Sync {
+        input: "i1".into(),
+        content: "hi".into(),
+        command: command.into(),
+    };
+    let cases: Vec<(Value, bool, Option<&str>, Result<Plan, Reject>)> = vec![
+        (json!({"inputId": "i1", "message": "hi"}), false, None, Ok(sync("agent-herder:auto:i1"))),
+        (
+            json!({"inputId": "i1", "message": "hi", "origin": "automation"}),
+            false,
+            None,
+            Ok(sync("agent-herder:auto:i1")),
+        ),
+        (
+            json!({"inputId": "i1", "message": "hi", "origin": "human"}),
+            false,
+            None,
+            Ok(sync("i1")),
+        ),
+        (json!({"inputId": "i1", "message": "hi", "queue": true}), false, None, Ok(Plan::Writer)),
+        (json!({"inputId": "i1", "message": "hi", "steer": true}), false, None, Ok(Plan::Writer)),
+        (json!({"inputId": "i1", "message": "hi", "images": []}), false, None, Ok(sync("agent-herder:auto:i1"))),
+        (
+            json!({"inputId": "i1", "message": "hi", "images": [{"path": "/a.png"}]}),
+            false,
+            None,
+            Err(Reject::Attachments),
+        ),
+        (json!({"message": "hi"}), false, None, Err(Reject::Invalid)),
+        (json!({"inputId": "  ", "message": "hi"}), false, None, Err(Reject::Invalid)),
+        (json!({"inputId": "i1"}), false, None, Err(Reject::Invalid)),
+        (json!({"inputId": "i1", "message": "   "}), false, None, Err(Reject::Invalid)),
+        (
+            json!({"inputId": "i1", "message": "hi"}),
+            true,
+            None,
+            Err(Reject::Route(crate::adapters::zcode::send_sync::HELD_REFUSAL.into())),
+        ),
+        (
+            json!({"inputId": "i1", "message": "hi"}),
+            false,
+            Some("wait"),
+            Err(Reject::Route("wait".into())),
+        ),
+        (
+            json!({"inputId": "i1", "message": "hi", "queue": true, "durableUserDelivery": {"mode": "queue"}}),
+            false,
+            None,
+            Err(Reject::Route(crate::adapters::zcode::send_plan::DURABLE_QUEUE_REFUSAL.into())),
+        ),
+    ];
+    for (options, held, permission, expected) in cases {
+        assert_eq!(plan(&options, held, permission), expected, "{options}");
+    }
+}
+
+#[test]
+fn settle_records_definitive_outcomes_and_leaves_ambiguous_ones_pending() {
+    use crate::adapters::zcode::send_plan::Admitted;
+    use crate::adapters::zcode::send_sync::{OTHER_SESSION, OUTCOME_UNKNOWN};
+    let admitted = Outcome::Admitted(Admitted { turn_id: None, state_revision: None });
+    assert!(matches!(settle(&admitted), Settle::Record(_)));
+    assert!(matches!(settle(&Outcome::Refused("held".into())), Settle::Record(_)));
+    assert!(matches!(settle(&Outcome::Failed("boom".into())), Settle::Record(_)));
+    assert_eq!(settle(&Outcome::Failed(OUTCOME_UNKNOWN.into())), Settle::Pending);
+    assert_eq!(settle(&Outcome::Failed(OTHER_SESSION.into())), Settle::Pending);
+}

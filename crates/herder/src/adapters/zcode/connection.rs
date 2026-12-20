@@ -4,6 +4,7 @@
 //! supervisor owns the short-lived host capability and the authenticated
 //! loopback WebSocket.
 use std::{
+    collections::VecDeque,
     fs,
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
@@ -25,11 +26,13 @@ use tokio_tungstenite::{
 };
 
 use crate::domain::address::InstanceRef;
+use frames::Frame;
 
 #[path = "queue/mod.rs"]
 pub mod queue;
 #[path = "workspace.rs"]
 pub mod workspace;
+mod frames;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_STATUS_BYTES: u64 = 64 * 1024;
@@ -89,6 +92,8 @@ pub struct ZcodeConnection {
     socket: Option<WebSocketStream<MaybeTlsStream<TcpStream>>>,
     state: ZcodeConnectionState,
     next_request_id: u64,
+    /// Listener payloads that arrived while an RPC was in flight, in arrival order.
+    buffered: VecDeque<(u64, Value)>,
 }
 
 impl ZcodeConnection {
@@ -196,6 +201,7 @@ impl ZcodeConnection {
             socket: Some(socket),
             state: ZcodeConnectionState::Connected,
             next_request_id: 1,
+            buffered: VecDeque::new(),
         })
     }
 
@@ -249,18 +255,14 @@ impl ZcodeConnection {
                     .map_err(|_| ZcodeConnectionError::OutcomeUnknown)?;
                 if let Message::Binary(bytes) = message {
                     let (header, payload) = decode_frame(&bytes)?;
-                    let Some(message_type) = header.first().and_then(Value::as_u64) else {
-                        return Err(ZcodeConnectionError::ProtocolError);
+                    let message_type = match frames::route(&header, request_id, FIRE_TYPE)? {
+                        Frame::Ignore => continue,
+                        Frame::Fire(id) => {
+                            self.buffered.push_back((id, payload));
+                            continue;
+                        }
+                        Frame::Reply(message_type) => message_type,
                     };
-                    if message_type == 200 {
-                        continue;
-                    }
-                    let Some(response_id) = header.get(1).and_then(Value::as_u64) else {
-                        return Err(ZcodeConnectionError::ProtocolError);
-                    };
-                    if response_id != request_id {
-                        continue;
-                    }
                     return match message_type {
                         201 => Ok(ZcodeRpcResponse {
                             request_id,
@@ -314,6 +316,9 @@ impl ZcodeConnection {
     /// Next listener payload as `(listen id, payload)`. Other frames are
     /// skipped; a closed or broken socket ends the stream with an error.
     pub async fn next_fire(&mut self) -> Result<(u64, Value), ZcodeConnectionError> {
+        if let Some(fired) = self.buffered.pop_front() {
+            return Ok(fired);
+        }
         loop {
             let socket = self
                 .socket

@@ -27,7 +27,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let writes = match write_serve::Writes::open(&config, observer.instance.clone()) {
+    // The human-stop hold source (application::scoped_stop::authority_scope) is not
+    // reachable from this binary yet, so writes stay disabled and reads keep working.
+    let writes = match write_serve::Writes::open(&config, observer.instance.clone(), None) {
         Ok(writes) => Some(writes),
         Err(reason) => {
             eprintln!("herder_zcode_ahap: writes disabled, reads only: {reason}");

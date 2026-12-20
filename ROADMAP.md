@@ -174,9 +174,13 @@
 
 # ZCode AHAP: остатки PR-F (Writer в бинаре `herder_zcode_ahap`)
 
-- [ ] Стоп-удержание (human stop) не читается бинарём: `write_serve` передаёт `held = false`. Источник — `human_stop_held` из `application/scoped_stop/authority_scope.rs`, нужен контекст identity и grants. Пока он не подключён, бинарь нельзя регистрировать с записями (PR-I). Это расхождение с TS `isHeld`.
+- [ ] Стоп-удержание (human stop) не подключено к бинарю. Источник — `human_stop_held` из `application/scoped_stop/authority_scope.rs`, нужны ScopedAuthority (DB, gate, generation), identity и grants, которых в процессе нет. Пока источника нет, `write_serve::Writes::open` получает `hold = None` и отказывает в записи (fail closed только для записи, чтение работает). Все три маршрута (queue, steer, sync) уже читают этот источник. Подключить до PR-I.
 - [ ] Вложения (`options.images`) не доходят до envelope Writer: `queue/delivery.rs` не расширяется, `send_attachments::with_attachments` ждёт вызова в точке envelope. Пока запрос с картинками отклоняется явно.
-- [ ] Sync-путь (`queue: false`) не ждёт старта хода (`waitForTurnStart`, TS `zcode.ts` 2620-2647) и не возвращает `nativeInputMessageId`.
+- [x] Sync-путь (`queue: false`) идёт через fenced `Store::send`: pending/Draining/стейл-журнал блокируют отправку, запись остаётся для `getMessageAdmission`. Неоднозначный исход (timeout, потеря сокета, ack другой сессии) остаётся pending и сверяется, не повторяется. Ограничение: pending без подтверждения держит журнал занятым до сверки.
+- [ ] Sync-путь не ждёт старта хода (`waitForTurnStart`, TS `zcode.ts` 2620-2647) и не возвращает `nativeInputMessageId`.
+- [ ] Драфт-authority в `queue/delivery.rs` (`invoke`) удаляется до успешного `Subscription::attach`. Отказ attach до native send теряет draft, повтор приходит без proof. Нужно восстанавливать authority при доказанном отказе; `Subscription::attach` забирает соединение, поэтому правка требует возврата соединения из attach. Файл на 591 строке, лимит 600.
 - [ ] Наблюдение падения супервизора (`Writer.crash`) и `workspaceCrashBoundary` не подключены: `crash` всегда пусто.
-- [ ] Супервизор должен задавать `AHAP_ZCODE_STATE_DIR` и `AHAP_ZCODE_LEASE_GENERATION` для своего поколения (PR-I). Без них процесс отдаёт только чтение.
+- [ ] Супервизор должен задавать `AHAP_ZCODE_STATE_DIR` и `AHAP_ZCODE_LEASE_GENERATION` для своего поколения (PR-I). Без них процесс отдаёт только чтение. `AHAP_ZCODE_CREATE_MODEL` тоже отключает запись: Writer не передаёт pin модели в `createSession`.
 - [ ] Smoke без нативного сервера: отказ записи проверен при владельце журнала не Rust. Живой путь `sendMessage` на dev-инстансе не проверен.
+- [ ] Живая приёмка не пройдена: follow-up PR (review-fixes для #855, #862, #864) проверен юнит-тестами и `cargo check --bins`, но не на dev-инстансе ZCode. Приёмка выполняется отдельно через тред выкатки. Не объявлять ZCode writer готовым до неё.
+- [x] Follow-up ревью #855/#862/#864: буферизация кадров слушателей во время RPC (`connection/frames.rs`), регистрация новых сессий до native-отправки (`Registrar`, дедуп по id), повторная проверка gate после resume в `send_sync`, пустой `images: []` нормализуется, `AHAP_ZCODE_CREATE_MODEL` и не-каталог `state_dir` отключают запись. Решения вынесены в чистые функции `write_route::plan` и `write_route::settle`.
