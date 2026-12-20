@@ -1,6 +1,7 @@
 //! Observation-only bridge to `hermes mcp serve` (TS `StdioHermesToolClient` + `observe`).
 //! Pure frame building and response decoding sit above the single process effect in `read_tool`.
 //! Every failure fails open to `None`; the caller then answers like TS's catch path.
+use super::rows::session_row;
 use serde_json::{Value, json};
 use std::{ffi::OsStr, process::Stdio, time::Duration};
 use tokio::{
@@ -101,6 +102,25 @@ async fn next_response(lines: &mut Lines<BufReader<ChildStdout>>, id: u64) -> Op
     None
 }
 
+/// TS `getSession` observation fallback: a `conversation_get` result becomes a session row; errors and nulls are absent.
+pub(crate) fn observed_session(conv: &Value, id: &str, cwd: &str, host: &str) -> Value {
+    if conv.is_null() || truthy(&conv["error"]) {
+        return Value::Null;
+    }
+    session_row(conv, id, cwd, host)
+}
+
+/// JS truthiness, as the TS `data.error ? ... : ...` check reads it.
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.is_empty(),
+        Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +191,31 @@ mod tests {
         assert_eq!(
             read_tool(missing, "conversations_list", json!({"limit": 1})).await,
             None
+        );
+    }
+
+    #[test]
+    fn observed_session_table() {
+        let conv = json!({"session_key":"agent:a","display_name":"Named","updated_at":"2026-12-20T00:00:00Z"});
+        assert_eq!(
+            observed_session(&conv, "agent:a", "/w", "h"),
+            session_row(&conv, "agent:a", "/w", "h")
+        );
+        assert_eq!(
+            observed_session(&json!({"error":"gone"}), "agent:a", "/w", "h"),
+            Value::Null
+        );
+        assert_eq!(
+            observed_session(&json!({"error":1}), "agent:a", "/w", "h"),
+            Value::Null
+        );
+        assert_eq!(
+            observed_session(&json!({"error":false}), "agent:a", "/w", "h"),
+            session_row(&json!({"error":false}), "agent:a", "/w", "h")
+        );
+        assert_eq!(
+            observed_session(&Value::Null, "agent:a", "/w", "h"),
+            Value::Null
         );
     }
 }
