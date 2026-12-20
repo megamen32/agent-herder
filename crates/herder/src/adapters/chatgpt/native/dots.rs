@@ -14,6 +14,8 @@ const DOTS: &str = super::dots_page::PAGE;
 /// How long a clicked message may take to show up in the room before the send is unknown.
 const RECEIPT_WINDOW: Duration = Duration::from_secs(20);
 const RECEIPT_POLL: Duration = Duration::from_millis(500);
+/// How long a tab reuses the account's Dot list before it asks again.
+const DOT_LIST_REUSE_MS: u64 = 600_000;
 
 /// Provider requests go through the profile's gate: `None` means "no gate here" (go on), an `Err`
 /// that the profile is cooling down. A room read is also spaced like a conversation read; the Dot
@@ -81,7 +83,7 @@ impl ChatGptReader {
             Ok(file) => (file, false),
             Err(_) => (None, true),
         };
-        match self.dots_op("dotList", json!({"gateDenied": denied}), file).await {
+        match self.dots_op("dotList", json!({"gateDenied": denied, "reuseMs": DOT_LIST_REUSE_MS}), file).await {
             Ok(list) => dots::sessions(&list),
             Err(error) => {
                 eprintln!("warning: chatgpt Dots not listed: {error:?}");
@@ -149,6 +151,9 @@ impl ChatGptReader {
     }
 
     async fn type_dot(&mut self, tbo: &str, text: &str, ticket: &str) -> Result<(), ChatGptReadError> {
+        if !self.cdp.is_bezbrowser() {
+            return self.dots_op("dotFill", json!({"tbo": tbo, "text": text}), None).await.map(|_| ());
+        }
         let args = json!({"op": "dotComposer", "tbo": tbo, "scope": self.account_scope, "cdpInput": true,
             "text": text, "ticket": ticket, "cachePolicy": {"maxAge": 30_000, "reuse": 15_000}});
         let fill = format!("/* herder.chatgpt.dotFill */\n({NATIVE})({DOTS},\n{args})");

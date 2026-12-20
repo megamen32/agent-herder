@@ -5,11 +5,14 @@ pub(super) const PAGE: &str = r#"(() => {
 // ChatGPT Dots: list the account's Dots, read one room, or look at and use the Dot page. Runs inside
 // chatGptNative: only the projection below crosses the CDP boundary. Decisions are made in dots.rs.
 async function chatGptDots(request, {get, fail, sameAccount, visible}) {
-  const memo = globalThis[Symbol.for('agent-herder.chatgpt.dots')] ||= {list: null, docs: new Map()};
+  // One memo per account scope: an account switch inside the tab never reuses another account's Dots.
+  const memos = globalThis[Symbol.for('agent-herder.chatgpt.dots')] ||= new Map();
+  if (!memos.has(request.scope)) memos.set(request.scope, {list: null, docs: new Map()});
+  const memo = memos.get(request.scope);
   const validTbo = tbo => typeof tbo === 'string' && /^[0-9a-f-]{36,64}~[0-9a-f]{32}$/.test(tbo);
   if (request.op === 'dotList') {
-    // The account's Dots change rarely: one request per tab per ten minutes, none while reads are gated.
-    if (!memo.list || performance.now() - memo.list.time > 600000) {
+    // The account's Dots change rarely: reuse the list for request.reuseMs (set by herder), none while gated.
+    if (!memo.list || !(performance.now() - memo.list.time < request.reuseMs)) {
       if (request.gateDenied) return memo.list?.data ?? {items: []};
       const data = await get('/backend-api/tbo');
       const items = Array.isArray(data?.items) ? data.items.map(({id, is_primary, status}) => ({id, is_primary, status})) : [];
@@ -46,6 +49,14 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
   if (request.op === 'dotComposer') {
     const editor = editors();
     return {rows: rows().map(row => row.id), editors: editor.length, text: editor.length === 1 ? editor[0].innerText : null};
+  }
+  if (request.op === 'dotFill') {
+    // The direct CDP transport has no Input.insertText step: type through the editing API.
+    const editor = editors();
+    if (editor.length !== 1) fail('preflight', 'editor_unavailable');
+    editor[0].focus();
+    document.execCommand('insertText', false, request.text);
+    return {typed: true};
   }
   if (request.op === 'dotClear') {
     const editor = editors();
