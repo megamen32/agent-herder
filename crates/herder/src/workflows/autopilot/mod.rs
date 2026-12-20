@@ -50,6 +50,24 @@ pub struct ChatRecord {
     pub roles: Option<roles::Reservation>,
     #[serde(default)]
     pub runtime: tick::Runtime,
+    /// The reason and the second of the last run stop, kept on the record so that the sweep can name
+    /// it after the run's job is gone (the job cancel does not carry the reason).
+    #[serde(default)]
+    pub last_stop: Option<LastStop>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastStop {
+    pub reason: String,
+    pub at: u64,
+}
+
+/// Pure: the stop a tick ended its run with, stamped at `at` seconds. None when no run was stopped.
+pub fn last_stop_of(effects: &[tick::Effect], at: u64) -> Option<LastStop> {
+    effects.iter().find_map(|effect| match effect {
+        tick::Effect::StopRun { reason, .. } => Some(LastStop { reason: reason.clone(), at }),
+        _ => None,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +102,7 @@ impl ChatRecord {
             queue: Vec::new(),
             roles: None,
             runtime: Default::default(),
+            last_stop: None,
         }
     }
 }
@@ -246,3 +265,5 @@ pub trait DiscoveryEdge {
 mod tests;
 #[cfg(test)]
 mod sequential_read_tests;
+#[cfg(test)]
+mod last_stop_tests;

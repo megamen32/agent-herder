@@ -362,7 +362,10 @@ async fn settle(
         warnings.push(format!("chat {chat}: state changed during the sweep; retried on the next minute"));
     }
     if let Ok((after, _)) = edge.load(&account.profile, chat) {
+        let now_s = now_ms / 1000;
         warnings.extend(visibility::blocked_warning(chat, &after));
+        warnings.extend(visibility::phase_warning(chat, &after, now_s, visibility::ask_open(&after)));
+        warnings.extend(visibility::last_stop_warning(chat, &after, now_s));
     }
     Ok((settled, warnings))
 }
