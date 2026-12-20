@@ -8,7 +8,7 @@ use crate::{
 use std::sync::{Arc, Mutex};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
 };
 
 #[derive(Clone, Copy)]
@@ -159,7 +159,7 @@ async fn serve_recovery_wire(stream: TcpStream, state: &Mutex<RecoveryWire>) {
 async fn unknown_synthetic_ack_is_reconciled_by_exact_reads_without_replay() {
     for ack in [Ack::Lost, Ack::Conflicting] {
         let directory = tempfile::TempDir::new().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = crate::test_ports::loopback_listener_async();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let state = Arc::new(Mutex::new(RecoveryWire {
             directory: "/tmp/recovery-fixture".into(),

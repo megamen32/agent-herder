@@ -1,7 +1,7 @@
 use super::super::{InstanceRef, ZcodeConnectionState};
 use super::*;
 use crate::domain::address::NodeRef;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, accept_async, connect_async};
 
 fn logical(revision: u64, drained: bool) -> Value {
@@ -65,7 +65,7 @@ async fn reply(socket: &mut WebSocketStream<TcpStream>, kind: u64, id: u64, payl
 
 #[tokio::test]
 async fn queue_wire_cas_and_receipt_after_consumption() {
-    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = crate::test_ports::loopback_listener_async();
     let addr = server.local_addr().unwrap();
     let fixture = tokio::spawn(async move {
         let mut socket = accept_async(server.accept().await.unwrap().0)

@@ -1,7 +1,6 @@
 //! Unit tests for Z.ai normalization, projection and account-scope checks.
 use super::*;
 use futures_util::{SinkExt, StreamExt};
-use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 const OBSERVED_SHAPE: &str =
@@ -11,7 +10,7 @@ const RECENT_TWO_CHATS: &str =
     include_str!("../../../../../acceptance/native/z-ai/recent-two-chats.json");
 
 async fn fake_cdp(listed_scope: Option<String>) -> (String, tokio::task::JoinHandle<usize>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = crate::test_ports::loopback_listener_async();
     let address = listener.local_addr().unwrap();
     let endpoint = format!("ws://{address}/devtools/page/target-1");
     let task = tokio::spawn(async move {

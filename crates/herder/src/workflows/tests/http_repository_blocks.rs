@@ -4,7 +4,7 @@ use super::*;
 async fn http_retries_bounds_sizes_and_redacts_headers_cookies_and_secret_echoes() {
     use tokio::io::AsyncWriteExt;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = crate::test_ports::loopback_listener_async();
     let address = listener.local_addr().unwrap();
     let observed = Arc::new(Mutex::new(Vec::<String>::new()));
     let server_observed = Arc::clone(&observed);
@@ -110,7 +110,7 @@ async fn http_retries_bounds_sizes_and_redacts_headers_cookies_and_secret_echoes
         materialize_http_request(too_many_retries, |_| Err("unused".into()), false).is_err()
     );
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = crate::test_ports::loopback_listener_async();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();

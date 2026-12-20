@@ -3,7 +3,7 @@ use super::*;
     #[test]
     fn http_client_sends_bearer_from_file_and_parses_the_stream() {
         use std::io::{BufRead, BufReader, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_ports::loopback_listener();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
@@ -68,7 +68,7 @@ use super::*;
     #[test]
     fn http_response_body_loss_is_an_unknown_result_after_dispatch() {
         use std::io::Write;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_ports::loopback_listener();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();

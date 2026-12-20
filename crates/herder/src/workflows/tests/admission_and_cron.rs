@@ -260,7 +260,7 @@ async fn credentials_require_https_before_dispatch() {
 #[tokio::test]
 async fn safe_http_retries_timeout_but_mutation_does_not() {
     for (method, expected) in [("GET", 2), ("POST", 1)] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = crate::test_ports::loopback_listener_async();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let mut sockets = Vec::new();
