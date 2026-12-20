@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use std::time::Duration;
 
 #[test]
 fn option_id_denies_first_then_remembers_allow() {
@@ -23,8 +24,29 @@ fn native_mode_accepts_yolo_aliases_and_refuses_everything_else_before_io() {
         (json!({"mode": "yolo"}), Ok("yolo")),
         (json!({"mode": "fullAuto"}), Ok("yolo")),
         (json!({"mode": "yolo", "allowedTools": ""}), Ok("yolo")),
+        (json!({"mode": "yolo", "allowedTools": null}), Ok("yolo")),
         (
             json!({"mode": "yolo", "allowedTools": "Read,Edit"}),
+            Err(PER_TOOL_RULES),
+        ),
+        (
+            json!({"mode": "yolo", "allowedTools": ["Read"]}),
+            Err(PER_TOOL_RULES),
+        ),
+        (
+            json!({"mode": "yolo", "allowedTools": []}),
+            Err(PER_TOOL_RULES),
+        ),
+        (
+            json!({"mode": "yolo", "allowedTools": {"Read": true}}),
+            Err(PER_TOOL_RULES),
+        ),
+        (
+            json!({"mode": "yolo", "allowedTools": true}),
+            Err(PER_TOOL_RULES),
+        ),
+        (
+            json!({"mode": "yolo", "allowedTools": 0}),
             Err(PER_TOOL_RULES),
         ),
         (json!({"allowedTools": "Read"}), Err(PER_TOOL_RULES)),
@@ -245,4 +267,50 @@ fn failure_reply_matches_the_respond_classification() {
         failure_reply(&ZcodeConnectionError::TimedOut),
         refusal(UNKNOWN)
     );
+}
+
+#[test]
+fn readback_reply_confirms_only_a_matching_reread_and_is_unknown_when_reread_failed() {
+    let yolo = json!({"sessionId": "s1", "settings": {"permission": {"mode": "yolo"}}});
+    let other = json!({"sessionId": "s1", "settings": {"permission": {"mode": "default"}}});
+    let cases = [
+        (Some(&yolo), json!({"ok": true})),
+        (Some(&other), refusal(READBACK)),
+        (None, refusal(UNKNOWN)),
+    ];
+    for (after, want) in cases {
+        assert_eq!(readback_reply(after, "s1", YOLO), want, "{after:?}");
+    }
+}
+
+#[test]
+fn outer_deadline_exempts_mutations_and_bounds_reads() {
+    let cases = [
+        ("respondPermission", None),
+        ("setPermissions", None),
+        ("getPermissionState", Some(Duration::from_secs(15))),
+        ("listSessions", Some(Duration::from_secs(15))),
+    ];
+    for (method, want) in cases {
+        assert_eq!(outer_deadline(method), want, "{method}");
+    }
+}
+
+#[test]
+fn timeout_reply_is_null_for_permission_state_and_bad_otherwise() {
+    let cases = [
+        ("getPermissionState", Some(Value::Null)),
+        ("listSessions", None),
+        ("respondPermission", None),
+        ("setPermissions", None),
+    ];
+    for (method, want) in cases {
+        assert_eq!(timeout_reply(method), want, "{method}");
+    }
+}
+
+#[test]
+fn mode_budget_covers_the_four_stage_timeouts() {
+    assert_eq!(MODE_BUDGET, Duration::from_secs(20));
+    assert_eq!(budget_reply(), refusal(UNKNOWN));
 }

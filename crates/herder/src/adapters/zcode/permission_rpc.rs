@@ -8,7 +8,8 @@ use super::permissions::{self as perm, failure_reply, refusal};
 use crate::adapters::ahap_contract::PermissionResponse;
 use chrono::{SecondsFormat, Utc};
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{future::Future, path::Path, time::Duration};
+use tokio::time::timeout;
 
 const IO: Duration = Duration::from_secs(5);
 const TASK: &str = "zcode-task";
@@ -32,6 +33,22 @@ async fn read_snapshot(
         .request(AGENT, "readSession", json!([args]), IO)
         .await?
         .payload)
+}
+
+/// Runs one observer method under its outer deadline, from `permissions`.
+/// Mutations have no outer deadline: their stages carry their own timeouts, so
+/// a sent write is never reported as a fault.
+pub async fn bounded<E>(
+    method: &str,
+    run: impl Future<Output = Result<Value, E>>,
+    fault: E,
+) -> Result<Value, E> {
+    let Some(limit) = perm::outer_deadline(method) else {
+        return run.await;
+    };
+    timeout(limit, run)
+        .await
+        .unwrap_or_else(|_| perm::timeout_reply(method).ok_or(fault))
 }
 
 /// Observed permission state. Any failure reads as null (fail open).
@@ -100,7 +117,9 @@ pub async fn set_permissions(
     let Ok(mut conn) = ZcodeConnection::open(instance).await else {
         return failure_reply(&ZcodeConnectionError::ServerUnavailable);
     };
-    let reply = change_mode(&mut conn, &t, id, mode).await;
+    let reply = timeout(perm::MODE_BUDGET, change_mode(&mut conn, &t, id, mode))
+        .await
+        .unwrap_or_else(|_| perm::budget_reply());
     let _ = conn.close().await;
     reply
 }
@@ -123,9 +142,6 @@ async fn change_mode(conn: &mut ZcodeConnection, t: &Target, id: &str, mode: &st
     if !perm::mode_confirmed(&ack, id, mode) {
         return refusal(perm::NOT_CONFIRMED);
     }
-    match read_snapshot(conn, t, id).await {
-        Ok(after) if perm::mode_confirmed(&after, id, mode) => json!({"ok": true}),
-        Ok(_) => refusal(perm::READBACK),
-        Err(error) => failure_reply(&error),
-    }
+    let after = read_snapshot(conn, t, id).await.ok();
+    perm::readback_reply(after.as_ref(), id, mode)
 }

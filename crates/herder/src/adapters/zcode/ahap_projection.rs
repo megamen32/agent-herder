@@ -8,8 +8,8 @@ use super::native_api;
 use super::native_transcript::{self, Failure};
 use super::native_transcript_db;
 use super::official_overlay;
-use super::permission_rpc;
 use super::official_running_edge;
+use super::permission_rpc;
 use super::raw_transcript;
 use super::read::ZcodeSessionReader;
 use crate::adapters::ahap_contract::{AgentSession, AgentStatus, Project};
@@ -270,11 +270,11 @@ impl Observer {
             .enable_all()
             .build()?;
         stdio::serve(&profile, io::stdin().lock(), io::stdout().lock(), |call| {
-            rt.block_on(async {
-                tokio::time::timeout(Duration::from_secs(15), self.invoke(call, &lifecycle))
-                    .await
-                    .map_err(|_| BAD)?
-            })
+            rt.block_on(permission_rpc::bounded(
+                call.method(),
+                self.invoke(call, &lifecycle),
+                BAD,
+            ))
         })
     }
 
@@ -313,10 +313,13 @@ impl Observer {
             }
             "getPermissionState" => {
                 let id = call.params.id.as_deref().ok_or(BAD)?;
-                return Ok(
-                    permission_rpc::state(self.instance.clone(), &self.tasks, &self.native, id)
-                        .await,
-                );
+                return Ok(permission_rpc::state(
+                    self.instance.clone(),
+                    &self.tasks,
+                    &self.native,
+                    id,
+                )
+                .await);
             }
             "respondPermission" => {
                 let p = &call.params;

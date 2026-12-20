@@ -6,6 +6,7 @@
 use super::archive::{Failure, rpc_failure};
 use super::connection::ZcodeConnectionError;
 use serde_json::{Value, json};
+use std::time::Duration;
 
 #[cfg(test)]
 mod tests;
@@ -13,6 +14,11 @@ mod tests;
 pub const NATIVE_HARNESS: &str = "zcode";
 pub const NATIVE_METHOD: &str = "zcode-agent.respondPermission";
 pub const YOLO: &str = "yolo";
+
+/// Shared budget for `setPermissions`: four native stages of at most 5s each.
+pub const MODE_BUDGET: Duration = Duration::from_secs(20);
+/// Outer bound for observer reads; mutations are bounded by their stages.
+const READ_DEADLINE: Duration = Duration::from_secs(15);
 
 pub const PER_TOOL_RULES: &str =
     "ZCode exposes native mode switching, not per-tool permission rules";
@@ -40,7 +46,7 @@ pub fn option_id(deny: bool, remember: bool) -> &'static str {
 /// Native mode for a setPermissions request, or the refusal message. Per-tool
 /// rules are refused first, then a missing mode, then any unknown mode.
 pub fn native_mode(options: &Value) -> Result<&'static str, String> {
-    if non_empty(options.get("allowedTools")).is_some() {
+    if has_tool_rules(options.get("allowedTools")) {
         return Err(PER_TOOL_RULES.into());
     }
     match options.get("mode") {
@@ -156,6 +162,49 @@ pub fn failure_reply(err: &ZcodeConnectionError) -> Value {
         Failure::Unknown(_) => UNKNOWN,
     };
     refusal(message)
+}
+
+/// Only an absent value, null or an empty string leaves per-tool rules unset.
+/// Any other value (array, object, number, bool, non-empty text) is a rule.
+fn has_tool_rules(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// Reply after a confirmed mode change, from the re-read that follows it. A
+/// failed re-read is unknown: the native mode may already have changed.
+pub fn readback_reply(after: Option<&Value>, id: &str, mode: &str) -> Value {
+    match after {
+        Some(snapshot) if mode_confirmed(snapshot, id, mode) => json!({"ok": true}),
+        Some(_) => refusal(READBACK),
+        None => refusal(UNKNOWN),
+    }
+}
+
+/// Outer deadline for a method in the observer. `None` leaves mutations to
+/// their own per-stage timeouts, so a sent write is never reported as BAD.
+pub fn outer_deadline(method: &str) -> Option<Duration> {
+    match method {
+        "respondPermission" | "setPermissions" => None,
+        _ => Some(READ_DEADLINE),
+    }
+}
+
+/// Reply when the outer deadline fires: `null` for a permission read, or
+/// `None` for the caller to report as an observer fault.
+pub fn timeout_reply(method: &str) -> Option<Value> {
+    match method {
+        "getPermissionState" => Some(Value::Null),
+        _ => None,
+    }
+}
+
+/// Reply when the `setPermissions` budget runs out: the write may have landed.
+pub fn budget_reply() -> Value {
+    refusal(UNKNOWN)
 }
 
 fn non_empty(value: Option<&Value>) -> Option<&str> {
