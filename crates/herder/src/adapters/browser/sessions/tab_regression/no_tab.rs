@@ -289,3 +289,21 @@ async fn a_page_that_stays_without_data_refuses_the_send_after_one_reload_and_se
     assert_eq!(browser.clicks.load(Ordering::SeqCst), 0);
     sessions.close().await;
 }
+
+/// A read of a chat nobody has open uses a new tab too: its `open` is refused (`open_not_home`) while the tab is
+/// still on its way from `/chat` to the home page, so the read waits for the composer like a send does.
+#[tokio::test]
+async fn a_read_of_a_chat_without_a_tab_waits_for_the_new_tab_before_opening_the_chat() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-read-wait");
+    browser.loading_probes.store(3, Ordering::SeqCst);
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let draft = sessions.drafts.create("fixture").unwrap();
+    sessions.drafts.begin(&draft.id).unwrap();
+    sessions.drafts.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-404").unwrap();
+    let id = config.provider.public_draft(&draft);
+    let _ = sessions.messages(&config, &id, 10).await;
+    assert_eq!(browser.navigated.lock().unwrap().len(), 1, "the chat was opened once the tab was ready");
+    assert!(browser.probes.load(Ordering::SeqCst) >= 4);
+    sessions.close().await;
+}
