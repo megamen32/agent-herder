@@ -451,6 +451,9 @@ async fn serve_http<H: ServerHandler + 'static>(
         }).collect()
     };
     let production = ownership.bind(&fleet.peers[0], &readers).await?;
+    for source in &sources {
+        source.warm();
+    }
     let guard_sessions = auth_mode == "oauth" || (auth_mode == "none" && sources.len() > 1);
     let mut routes = Router::new()
         .nest_service("/mcp", service)

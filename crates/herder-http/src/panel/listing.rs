@@ -1,6 +1,6 @@
-use super::{catalog, json, Arc, Panel, ScopedTaskServer, Value};
+use super::{Arc, Panel, ScopedTaskServer, Value, catalog, json};
 use std::time::{Duration, Instant};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{Mutex, watch};
 
 type Rows = Vec<Value>;
 type Read = Result<Rows, &'static str>;
@@ -15,12 +15,14 @@ enum Refresh {
 
 fn refresh(result: &Snapshot) -> Refresh {
     match result {
-        (Ok(_), false, _) => Refresh::Replace,
+        // Registered rows remain useful even when native metadata is incomplete.
+        (Ok(rows), true, _) if rows.is_empty() => Refresh::Keep,
+        (Ok(_), _, _) => Refresh::Replace,
         (Err(code), _, _) if transient(code) => Refresh::Keep,
         _ => Refresh::Clear,
     }
 }
-type Observation<'a> = (&'a str, Read, Option<(Instant, Rows)>);
+type Observation<'a> = (&'a str, Read, Option<Rows>);
 
 pub(super) struct Listing {
     pub rows: Rows,
@@ -31,14 +33,8 @@ pub(super) struct Listing {
 fn wait(elapsed_ms: u128) -> Duration {
     Duration::from_millis(2000u128.saturating_sub(elapsed_ms) as u64)
 }
-fn allow_cached(harness: &str, failed: bool) -> bool {
-    failed && harness != "opencode"
-}
 
-fn merge<'a>(
-    sources: impl IntoIterator<Item = (Observation<'a>, bool, bool)>,
-    now: Instant,
-) -> Listing {
+fn merge<'a>(sources: impl IntoIterator<Item = (Observation<'a>, bool, bool)>) -> Listing {
     let mut list = Listing {
         rows: vec![],
         degraded: vec![],
@@ -55,12 +51,10 @@ fn merge<'a>(
                 list.rows.extend(rows);
             }
             Err(error) => {
-                let fallback = cache.filter(|(at, _)| {
-                    now.duration_since(*at) <= Duration::from_secs(60) && transient(error)
-                });
+                let fallback = cache.filter(|_| transient(error));
                 list.degraded
-                    .push(json!({"instance":instance,"error":error,"cached":fallback.is_some()}));
-                if let Some((_, rows)) = fallback {
+                    .push(json!({"instance":instance,"error":error,"cached":fallback.is_some(),"stale":fallback.is_some()}));
+                if let Some(rows) = fallback {
                     list.rows.extend(rows);
                 }
             }
@@ -93,7 +87,7 @@ fn merge<'a>(
 #[derive(Default)]
 struct State {
     pending: Option<watch::Receiver<Option<Snapshot>>>,
-    cache: Option<(Instant, Rows)>,
+    cache: Option<Rows>,
 }
 
 #[derive(Clone)]
@@ -147,38 +141,41 @@ impl Source {
     }
 
     // Both endpoints share one admitted refresh. A late success warms the next request.
+    async fn start_refresh(&self) -> watch::Receiver<Option<Snapshot>> {
+        let mut state = self.state.lock().await;
+        state
+            .pending
+            .get_or_insert_with(|| {
+                let (tx, rx) = watch::channel(None);
+                let source = self.clone();
+                tokio::spawn(async move {
+                    let result = source
+                        .read()
+                        .await
+                        .unwrap_or_else(|e| (Err(e), false, false));
+                    let mut state = source.state.lock().await;
+                    match refresh(&result) {
+                        Refresh::Replace => state.cache = result.0.as_ref().ok().cloned(),
+                        Refresh::Keep => (),
+                        Refresh::Clear => state.cache = None,
+                    }
+                    tx.send_replace(Some(result));
+                    state.pending = None;
+                });
+                rx
+            })
+            .clone()
+    }
+
+    pub(crate) fn warm(&self) {
+        let source = self.clone();
+        tokio::spawn(async move {
+            source.start_refresh().await;
+        });
+    }
+
     async fn observe(&self, start: Instant) -> (Observation<'_>, bool, bool) {
-        let mut rx = {
-            let mut state = self.state.lock().await;
-            state
-                .pending
-                .get_or_insert_with(|| {
-                    let (tx, rx) = watch::channel(None);
-                    let source = self.clone();
-                    tokio::spawn(async move {
-                        let result = source
-                            .read()
-                            .await
-                            .unwrap_or_else(|e| (Err(e), false, false));
-                        let mut state = source.state.lock().await;
-                        match refresh(&result) {
-                            Refresh::Replace => {
-                                state.cache = result
-                                    .0
-                                    .as_ref()
-                                    .ok()
-                                    .map(|rows| (Instant::now(), rows.clone()))
-                            }
-                            Refresh::Keep => (),
-                            Refresh::Clear => state.cache = None,
-                        }
-                        tx.send_replace(Some(result));
-                        state.pending = None;
-                    });
-                    rx
-                })
-                .clone()
-        };
+        let mut rx = self.start_refresh().await;
         let (rows, partial, warming) =
             match tokio::time::timeout(wait(start.elapsed().as_millis()), rx.changed()).await {
                 Ok(Ok(())) => rx.borrow().clone().unwrap(),
@@ -191,8 +188,7 @@ impl Source {
                 }
                 Err(_) => (Err("timeout"), false, false),
             };
-        // OpenCode's current grants cannot be checked when its native list fails.
-        let cache = if allow_cached(&self.harness, rows.is_err()) {
+        let cache = if rows.is_err() {
             self.state.lock().await.cache.clone()
         } else {
             None
@@ -212,8 +208,15 @@ pub(super) fn snapshot_request() -> catalog::Dispatched {
 }
 
 fn transient(code: &str) -> bool {
-    // An unfinished read can still return an access refusal.
-    code == "session_list_transport"
+    matches!(
+        code,
+        "session_list_transport"
+            | "timeout"
+            | "owner_read_timeout"
+            | "owner_busy"
+            | "owner_adapter_unavailable"
+            | "worker_failed"
+    )
 }
 
 fn failure(value: &Value) -> &'static str {
@@ -233,7 +236,7 @@ impl Panel {
         let start = Instant::now();
         let results =
             futures_util::future::join_all(self.sources.iter().map(|s| s.observe(start))).await;
-        merge(results, Instant::now())
+        merge(results)
     }
 }
 
@@ -247,8 +250,11 @@ mod tests {
             ((Ok(vec![]), false, false), Refresh::Replace),
             ((Err("session_list_transport"), false, false), Refresh::Keep),
             ((Err("owner_refused"), false, false), Refresh::Clear),
-            ((Ok(vec![json!(1)]), true, false), Refresh::Clear),
-            ((Ok(vec![]), true, true), Refresh::Clear),
+            ((Ok(vec![json!(1)]), true, false), Refresh::Replace),
+            ((Ok(vec![]), true, true), Refresh::Keep),
+            ((Ok(vec![]), true, false), Refresh::Keep),
+            ((Err("owner_read_timeout"), false, false), Refresh::Keep),
+            ((Err("invalid_sessions"), false, false), Refresh::Clear),
         ] {
             assert_eq!(refresh(&result), expected);
         }
@@ -278,52 +284,38 @@ mod tests {
         assert_eq!(rows[0]["harness"], "codex");
         assert!(partial && !warm);
         assert!(project(&Value::Null, "x", "y").0.is_err());
-        let now = Instant::now();
-        assert!(merge(
-            [(
-                ("a", Err("owner_refused"), Some((now, vec![json!(1)]))),
-                false,
-                false
-            )],
-            now
-        )
-        .rows
-        .is_empty());
     }
 
     #[test]
     fn ambiguous_panel_addresses_are_not_offered_as_clickable_chats() {
         let row = json!({"hostId":"a","harness":"codex","id":"same"});
         let other = json!({"hostId":"b","harness":"codex","id":"same"});
-        let result = merge(
-            [
-                (
-                    ("first", Ok(vec![row.clone(), other.clone()]), None),
-                    false,
-                    false,
-                ),
-                (("second", Ok(vec![row]), None), false, false),
-            ],
-            Instant::now(),
-        );
+        let result = merge([
+            (
+                ("first", Ok(vec![row.clone(), other.clone()]), None),
+                false,
+                false,
+            ),
+            (("second", Ok(vec![row]), None), false, false),
+        ]);
         assert_eq!(result.rows, [other]);
         assert_eq!(result.degraded[0]["error"], "ambiguous_instance");
     }
 
     #[test]
     fn deadline_and_cache_boundaries() {
-        for (harness, failed, expected) in [
-            ("opencode", true, false),
-            ("codex", true, true),
-            ("codex", false, false),
+        for (code, expected) in [
+            ("session_list_transport", true),
+            ("timeout", true),
+            ("owner_read_timeout", true),
+            ("owner_busy", true),
+            ("owner_adapter_unavailable", true),
+            ("worker_failed", true),
+            ("owner_refused", false),
+            ("source_unavailable", false),
         ] {
-            assert_eq!(allow_cached(harness, failed), expected);
+            assert_eq!(transient(code), expected);
         }
-        assert!(transient("session_list_transport"));
-        assert!(!transient("timeout"));
-        assert!(!transient("owner_read_timeout"));
-        assert!(!transient("source_unavailable"));
-        assert!(!transient("owner_busy"));
         assert_eq!(
             failure(&json!({"code":"session_list_transport"})),
             "session_list_transport"
@@ -342,38 +334,22 @@ mod tests {
         let cached = vec![json!({"id":"old"})];
         let good = Ok(vec![json!({"id":"fresh"})]);
         let bad = Err("session_list_transport");
-        let at = Instant::now();
-        let now = at + Duration::from_secs(60);
-        let list = merge(
-            [
-                (("a", good, None), false, false),
-                (("b", bad, Some((at, cached.clone()))), false, false),
-                (
-                    (
-                        "c",
-                        Err("session_list_transport"),
-                        Some((at - Duration::from_secs(1), cached)),
-                    ),
-                    false,
-                    false,
-                ),
-            ],
-            now,
-        );
+        let list = merge([
+            (("a", good, None), false, false),
+            (("b", bad, Some(cached.clone())), false, false),
+            (("c", Err("owner_refused"), Some(cached)), false, false),
+        ]);
         assert_eq!(list.rows, [json!({"id":"fresh"}), json!({"id":"old"})]);
         assert_eq!(
             list.degraded,
             [
-                json!({"instance":"b","error":"session_list_transport","cached":true}),
-                json!({"instance":"c","error":"session_list_transport","cached":false})
+                json!({"instance":"b","error":"session_list_transport","cached":true,"stale":true}),
+                json!({"instance":"c","error":"owner_refused","cached":false,"stale":false})
             ]
         );
-        let empty = merge(
-            [(("a", Ok(vec![]), Some((now, vec![json!(1)]))), false, false)],
-            now,
-        );
+        let empty = merge([(("a", Ok(vec![]), Some(vec![json!(1)])), false, false)]);
         assert!(empty.rows.is_empty() && empty.degraded.is_empty());
-        let warm = merge([(("b", Ok(vec![]), None), true, true)], now);
+        let warm = merge([(("b", Ok(vec![]), None), true, true)]);
         assert!(warm.warming && warm.degraded[0]["error"] == "partial");
     }
 }
