@@ -6,7 +6,6 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use tokio::net::TcpListener;
 use tokio_tungstenite::{
     accept_async, connect_async,
     tungstenite::{Message, client::IntoClientRequest},
@@ -345,7 +344,7 @@ async fn bezbrowser_click_does_not_dispatch_enter_when_composer_rejects() {
 #[tokio::test]
 async fn direct_and_extension_sites_never_issue_bezbrowser_cdp_commands() {
     let direct_methods = Arc::new(Mutex::new(Vec::new()));
-    let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let direct_listener = crate::test_ports::loopback_listener_async();
     let direct_address = direct_listener.local_addr().unwrap();
     let direct_methods_for_server = Arc::clone(&direct_methods);
     let direct_server = tokio::spawn(async move {
@@ -436,9 +435,7 @@ async fn direct_and_extension_sites_never_issue_bezbrowser_cdp_commands() {
         std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    let extension_address = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
+    let extension_address = crate::test_ports::loopback_listener_async()
         .local_addr()
         .unwrap();
     let link = ExtensionLink::bind(extension_address, &token_path, "chatgpt")

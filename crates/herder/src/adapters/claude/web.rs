@@ -206,7 +206,7 @@ pub(in crate::adapters) async fn request(
 async fn web_interrupt_posts_once_to_the_selected_session() {
     use crate::adapters::ahap_dispatch::{Action, Phase, Profile};
     use std::io::{BufRead, BufReader, Read, Write};
-    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = crate::test_ports::loopback_listener();
     let api = format!("http://{}/v1/sessions/", socket.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         let (mut stream, _) = socket.accept().unwrap();

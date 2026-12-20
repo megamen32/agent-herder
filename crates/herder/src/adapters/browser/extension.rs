@@ -307,7 +307,7 @@ mod listener_tests {
 
     #[tokio::test]
     async fn busy_port_preserves_startup_and_recovers_on_demand() {
-        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied = crate::test_ports::loopback_listener_async();
         let address = occupied.local_addr().unwrap();
         let link = ExtensionLink::open_listener(address, [0; 32], "chatgpt")
             .await

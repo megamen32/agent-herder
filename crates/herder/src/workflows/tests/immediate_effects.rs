@@ -406,7 +406,7 @@ fn http_and_browser_are_native_journalled_primitives() {
 #[tokio::test]
 async fn http_304_is_returned_without_redirect() {
     use tokio::io::AsyncWriteExt;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = crate::test_ports::loopback_listener_async();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
@@ -429,7 +429,7 @@ async fn redaction_never_expands_inserted_markers() {
 async fn http_mutations_do_not_retry_ambiguous_responses() {
     use tokio::io::AsyncWriteExt;
     for method in ["POST", "PUT", "PATCH", "DELETE"] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = crate::test_ports::loopback_listener_async();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let mut count = 0;
@@ -451,8 +451,8 @@ async fn http_mutations_do_not_retry_ambiguous_responses() {
 async fn http_cross_origin_redirect_never_forwards_secrets() {
     use tokio::io::AsyncWriteExt;
     for credential in ["body", "custom", "authorization", "cookie"] {
-        let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let destination = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = crate::test_ports::loopback_listener_async();
+        let destination = crate::test_ports::loopback_listener_async();
         let target = destination.local_addr().unwrap();
         let destination_task = tokio::spawn(async move {
             if let Ok(Ok((mut socket, _))) = tokio::time::timeout(Duration::from_secs(2), destination.accept()).await {
