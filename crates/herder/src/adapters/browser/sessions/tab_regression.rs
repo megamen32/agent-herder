@@ -379,6 +379,9 @@ struct NoTab {
     navigated: std::sync::Mutex<std::collections::HashSet<u64>>,
     clicks: AtomicUsize,
     anchor_key: String,
+    /// How many readiness probes of a new tab say "still loading" (the home page has no composer yet).
+    loading_probes: AtomicUsize,
+    probes: AtomicUsize,
 }
 
 impl BrowserMcp for NoTab {
@@ -405,8 +408,19 @@ impl BrowserMcp for NoTab {
                 let path = if on_chat { format!("/c/{REMOTE}") } else { "/".to_owned() };
                 let mut value = json!({"origin":"https://chatgpt.com","scope":"a".repeat(64),
                     "href":format!("https://chatgpt.com{path}"),"path":path});
+                if expr.contains("herder.open-ready") {
+                    let seen = self.probes.fetch_add(1, Ordering::SeqCst);
+                    let ready = seen >= self.loading_probes.load(Ordering::SeqCst);
+                    return Ok(json!({"result":{"value":json!({"path": if ready { "/" } else { "/chat" }, "editor": ready}).to_string()}}));
+                }
                 value["value"] = if expr.contains("herder.chatgpt.opened") { json!(on_chat) }
-                    else if expr.contains("herder.chatgpt.open") { self.navigated.lock().unwrap().insert(tab); json!(true) }
+                    else if expr.contains("herder.chatgpt.open") {
+                        // The page refuses to leave a home that has no composer yet.
+                        if self.probes.load(Ordering::SeqCst) < self.loading_probes.load(Ordering::SeqCst) + 1 && self.loading_probes.load(Ordering::SeqCst) > 0 {
+                            return Ok(json!({"result":{"value":{"origin":"https://chatgpt.com","scope":"a".repeat(64),"error":"preflight"}}}));
+                        }
+                        self.navigated.lock().unwrap().insert(tab); json!(true)
+                    }
                     else if expr.contains("herder.chatgpt.activity") {
                         json!({"id":REMOTE,"activity": if on_chat { "idle" } else { "unknown" }})
                     }
@@ -427,7 +441,7 @@ fn no_tab_config(home: &std::path::Path, name: &str) -> (Config, Arc<NoTab>) {
     let mut config = config(home, Arc::new(Browser::default()));
     config.browser_id = Some(name.into());
     let route = DraftStore::target_binding("chatgpt", &config.scope, "fixture", "node", "instance", "anchor");
-    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), anchor_key: format!("chatgpt:{route}") });
+    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0) });
     config.bezbrowser = Some(browser.clone());
     (config, browser)
 }
@@ -480,5 +494,22 @@ async fn a_running_runner_sends_to_a_bound_chat_without_a_tab_too() {
     assert_eq!(receipt.unwrap(), "receipt");
     assert_eq!(browser.clicks.load(Ordering::SeqCst), 1);
     assert_eq!(browser.created.load(Ordering::SeqCst), 1, "one tab for the chat");
+    sessions.close().await;
+}
+
+#[tokio::test]
+async fn a_new_tab_that_has_not_loaded_its_composer_yet_is_waited_for_before_the_chat_is_opened() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-loading");
+    browser.loading_probes.store(3, Ordering::SeqCst);
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let draft = sessions.drafts.create("fixture").unwrap();
+    sessions.drafts.begin(&draft.id).unwrap();
+    sessions.drafts.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-404").unwrap();
+    let id = config.provider.public_draft(&draft);
+    let receipt = sessions.send(&config, &id, "followup", "hello", &[], None, None).await;
+    assert_eq!(receipt.unwrap(), "receipt");
+    assert_eq!(browser.clicks.load(Ordering::SeqCst), 1);
+    assert!(browser.probes.load(Ordering::SeqCst) >= 4, "the tab was probed until its composer was there");
     sessions.close().await;
 }

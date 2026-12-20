@@ -292,7 +292,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
     for (let i = 0; i < 120 && exact(target) && waitForComposer(target === null, surface(), !!controls(target).editor); ++i) await pause(100);
     const {editor, form} = controls(target);
     if (request.op === 'open') {
-      if (!editor || !clean(form) || unsettled(target, editor)) fail('preflight');
+      if (!editor || !clean(form) || unsettled(target, editor)) fail('preflight', !editor ? (exact(null) ? 'open_no_editor' : 'open_not_home') : !clean(form) ? 'open_unclean' : 'open_unsettled');
       location.assign('/c/' + encodeURIComponent(id));
       return true;
     }

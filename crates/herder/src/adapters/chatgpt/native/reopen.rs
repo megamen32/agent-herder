@@ -11,6 +11,11 @@ pub(super) fn assign_script(id: &str) -> String {
 }
 
 impl ChatGptReader {
+    /// A tab whose `open_conversation` was refused before it navigated is still a blank tab: allow one more try.
+    pub(crate) fn rearm_blank(&mut self) {
+        if self.cdp.owns_target() { self.fresh_blank = true; }
+    }
+
     pub async fn reopen_conversation(&mut self, id: &str) -> Result<(), ChatGptReadError> {
         super::super::read_error::check_id(id)?;
         if self.fresh_blank || !self.cdp.owns_target() {

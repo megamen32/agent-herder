@@ -2,6 +2,7 @@ use super::super::{tab_memory::TabMemory, tab_open};
 use super::*;
 pub(in crate::adapters::browser) mod evict;
 mod observation;
+mod open_wait;
 mod policy;
 mod read_tab;
 
@@ -217,8 +218,17 @@ async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit:
 /// read-only tab so that eviction may close it once the chat is finished and untouched.
 pub(super) async fn open_chat_tab(config: &Config, remote: &str) -> Result<Page, RpcError> {
     let mut page = tab_open::open(config, super::super::tab_choice::Intent::Fresh).await?;
+    // The page script refuses to leave a home page that has no composer yet: wait for it, and once more after a refusal.
     let opened = async {
-        page.open_conversation(remote).await?;
+        wait_for_composer(&mut page).await;
+        let first = page.open_conversation(remote).await;
+        if first.is_err() && let Page::ChatGpt(reader) = &mut page {
+            reader.rearm_blank();
+            wait_for_composer(&mut page).await;
+            page.open_conversation(remote).await?;
+        } else {
+            first?;
+        }
         if page.on_route(config.provider, remote).await? { Ok(()) } else { Err(RpcError::Identity) }
     }
     .await;
@@ -231,6 +241,20 @@ pub(super) async fn open_chat_tab(config: &Config, remote: &str) -> Result<Page,
         let _ = memory.remember_tab(&format!("readtab:{id}"), id);
     }
     Ok(page)
+}
+
+/// Poll the new tab until it is a home page with a composer (best effort: the caller goes on after the allowance).
+async fn wait_for_composer(page: &mut Page) {
+    let started = std::time::Instant::now();
+    loop {
+        if page.connection().evaluate(open_wait::PROBE).await.is_ok_and(|answer| open_wait::ready(&answer)) {
+            return;
+        }
+        match open_wait::pause(started.elapsed()) {
+            Some(pause) => tokio::time::sleep(pause).await,
+            None => return,
+        }
+    }
 }
 
 /// `true` when no tab of this profile shows the chat (a failed listing says `false`: nothing is claimed).
