@@ -10,6 +10,8 @@ const DOT_SELF = "dot-fixture-member";
 export const dotReply = text => "Dot heard: " + text;
 /** How long after load the composer appears (the live page hydrates it ~1-3 s after navigation). */
 export const DOT_MOUNT_MS = 2500;
+/** How long the own row keeps its client UUID before it takes the room's message id. */
+export const DOT_ACK_MS = 1500;
 
 /** The room after the person said `text`: their message and the Dot's reply (pure). */
 export function said(messages, text, now) {
@@ -20,7 +22,7 @@ export function said(messages, text, now) {
     { id: next(2), role: "user", account_user_id: DOT_SELF, content: { text: dotReply(text), attachments: [] }, created_at: at, deleted_at: null }];
 }
 
-function installDot(initial, draft, mountMs) {
+function installDot(initial, draft, mountMs, ackMs) {
   const main = document.querySelector("main"), editor = document.createElement("div"), send = document.createElement("button");
   Object.assign(editor, { contentEditable: "true", style: "min-height:20px" });
   editor.setAttribute("role", "textbox");
@@ -49,12 +51,17 @@ function installDot(initial, draft, mountMs) {
     article.append(body);
     return article;
   }));
+  let shown = initial;
   send.onclick = async () => {
     const text = editor.innerText.trim();
     if (!text) return;
-    const response = await fetch("/__fixture/dots/send", { method: "POST", body: JSON.stringify({ text }) });
     editor.replaceChildren();
-    render(await response.json());
+    // Like the live page: the own row shows at once under a client UUID, and only takes the room's
+    // message id when the server has stored it.
+    render(shown = [...shown, { id: crypto.randomUUID(), own: true, text }]);
+    const response = await fetch("/__fixture/dots/send", { method: "POST", body: JSON.stringify({ text }) });
+    const rows = await response.json();
+    setTimeout(() => render(shown = rows), ackMs);
   };
   render(initial);
 }
@@ -67,7 +74,7 @@ export function createDots(enabled, getAccount) {
   const rows = () => messages.map(m => ({ id: m.id, own: m.account_user_id === DOT_OWNER, text: m.content.text }));
   const page = () => `<!doctype html><html data-theme-account-id="${getAccount()}" data-theme-user-id="fixture-user">
     <meta charset="utf-8"><title>Dot</title><main></main>
-    <script>(${installDot})(${JSON.stringify(rows()).replaceAll("<", "\\u003c")}, ${JSON.stringify(draft).replaceAll("<", "\\u003c")}, ${DOT_MOUNT_MS});</script>`;
+    <script>(${installDot})(${JSON.stringify(rows()).replaceAll("<", "\\u003c")}, ${JSON.stringify(draft).replaceAll("<", "\\u003c")}, ${DOT_MOUNT_MS}, ${DOT_ACK_MS});</script>`;
   // Answers one fixture request; false when it is not a Dot request.
   async function route(method, path, request, json, response) {
     if (method === "GET" && path === "/backend-api/tbo") return json({ cursor: null, items: enabled ? [doc] : [] }), true;

@@ -5,7 +5,7 @@ use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 const REMOTE: &str = "c0010000-0000-4000-8000-000000000001";
 
 #[derive(Default)]
-struct Browser(AtomicUsize, std::sync::atomic::AtomicBool, AtomicUsize, AtomicUsize);
+pub(super) struct Browser(pub(super) AtomicUsize, std::sync::atomic::AtomicBool, AtomicUsize, pub(super) AtomicUsize);
 
 #[tokio::test]
 async fn cold_send_uses_bound_conversation_without_home_or_new_tab() {
@@ -219,7 +219,7 @@ async fn repeated_drafts_evict_reserved_tabs_before_opening_more() {
     assert_eq!(sessions.reserved.len(), 1);
 }
 
-fn config(home: &std::path::Path, browser: Arc<Browser>) -> Config {
+pub(super) fn config(home: &std::path::Path, browser: Arc<Browser>) -> Config {
     Config {
         provider: Provider::ChatGpt,
         identity: crate::adapters::cdp::CdpTargetIdentity {

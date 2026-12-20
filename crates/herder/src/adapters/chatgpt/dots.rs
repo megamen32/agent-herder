@@ -166,7 +166,8 @@ fn squash(text: &str) -> String {
 
 /// The id of the message a send put into the room: the first own row of `rows` (`[{id, own, text}]`,
 /// as the page renders them, oldest first) that was not there `before` and says `text` (whitespace
-/// aside). `None` while it has not shown up.
+/// aside). `None` while it has not shown up, and while it still carries the page's client UUID: the
+/// room renames the row to its own message id once stored, and only that id is found by later reads.
 pub fn receipt(before: &Value, rows: &Value, text: &str) -> Option<String> {
     let known: std::collections::HashSet<&str> =
         before.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -175,7 +176,7 @@ pub fn receipt(before: &Value, rows: &Value, text: &str) -> Option<String> {
         .iter()
         .filter(|row| row["own"] == true)
         .filter_map(|row| Some((row["id"].as_str()?, row["text"].as_str()?)))
-        .find(|(id, said)| !id.is_empty() && !known.contains(id) && squash(said) == wanted)
+        .find(|(id, said)| !id.is_empty() && !uuid(id) && !known.contains(id) && squash(said) == wanted)
         .map(|(id, _)| id.to_owned())
 }
 
@@ -374,6 +375,11 @@ mod tests {
         ] {
             assert_eq!(receipt(&before, &rows, text).as_deref(), expected, "{before} {text}");
         }
+        // A row still under the page's client UUID is not the room's message yet.
+        let pending = json!([{"id": "c00f2df6-5cf8-46ff-813b-81c88feb7d70", "own": true, "text": "x"}]);
+        assert_eq!(receipt(&json!([]), &pending, "x"), None);
+        let stored = json!([{"id": "room~room~CalpicoMessage~Sentinel_5a27", "own": true, "text": "x"}]);
+        assert_eq!(receipt(&json!([]), &stored, "x").as_deref(), Some("room~room~CalpicoMessage~Sentinel_5a27"));
         assert_eq!(receipt(&json!([]), &json!({}), "x"), None);
         assert_eq!(receipt(&json!(null), &json!([{"id": "", "own": true, "text": "x"}]), "x"), None);
     }

@@ -12,6 +12,8 @@ mod normalize;
 mod reservation; pub(in crate::adapters::browser) mod handoff;
 #[cfg(test)]
 mod tab_regression;
+#[cfg(test)]
+mod dot_tab_regression;
 mod activity;
 mod lifecycle;
 mod messages;

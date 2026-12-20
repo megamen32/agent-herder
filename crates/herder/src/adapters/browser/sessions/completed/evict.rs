@@ -48,6 +48,17 @@ fn read_page(v: &Value) -> bool {
     settled(v) && empty_composer(v) && v["href"].as_str().is_some_and(|href| href.starts_with("https://chatgpt.com/c/"))
 }
 
+/// A Dot page herder opened: the room lives on the server, so a quiet page with an empty composer
+/// loses nothing when closed. It never carries a draft marker; the owner's own Dot tab (not
+/// `herder`'s) is never one.
+fn dot_page(v: &Value, remote: &str, herder: bool) -> bool {
+    herder
+        && crate::adapters::chatgpt::dots::is_session(remote)
+        && settled(v)
+        && empty_composer(v)
+        && v["href"] == format!("https://chatgpt.com{}", crate::adapters::chatgpt::dots::path(remote))
+}
+
 /// `last` is the conversation's last message as read now (`None` inside: unreadable).
 /// The answer must be the one herder already read (`expected`), or any final
 /// answer when herder read none; an unreadable conversation is trusted only
@@ -104,6 +115,9 @@ pub(in crate::adapters::browser) async fn one(
         let Some(remote) = remote.as_deref() else {
             return Ok((home(&v), v));
         };
+        if crate::adapters::chatgpt::dots::is_session(remote) {
+            return Ok((dot_page(&v, remote, slot.herder), v));
+        }
         if memory.remembered_tab(&format!("readtab:{}", slot.id)).ok().flatten().is_some() {
             return Ok((read_page(&v), v));
         }
@@ -152,6 +166,24 @@ mod tests {
     fn probe(href: &str) -> Value {
         json!({"href": href, "marker": "draft:one", "user": false, "role": "assistant", "id": "answer",
             "editors": [0], "files": 0, "stop": []})
+    }
+
+    #[test]
+    fn table_a_dot_page_closes_only_when_herder_s_quiet_and_empty() {
+        let dot = "dot_35ff2d12a14b7a36af7b888a77fa7c540775de6088f229e28fa98cd2db28cf17_6b194f3b506081929df3a21f625fe807";
+        let page = "https://chatgpt.com/dots/35ff2d12a14b7a36af7b888a77fa7c540775de6088f229e28fa98cd2db28cf17~6b194f3b506081929df3a21f625fe807";
+        let quiet = json!({"href": page, "marker": null, "editors": [0], "files": 0, "stop": []});
+        let typing = json!({"href": page, "marker": null, "editors": [5], "files": 0, "stop": []});
+        let elsewhere = json!({"href": format!("https://chatgpt.com/c/{REMOTE}"), "marker": null, "editors": [0], "files": 0, "stop": []});
+        for (v, remote, herder, expected) in [
+            (&quiet, dot, true, true),
+            (&quiet, dot, false, false),
+            (&typing, dot, true, false),
+            (&elsewhere, dot, true, false),
+            (&elsewhere, REMOTE, true, false),
+        ] {
+            assert_eq!(dot_page(v, remote, herder), expected, "{v} {remote} {herder}");
+        }
     }
 
     #[test]

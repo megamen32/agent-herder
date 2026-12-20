@@ -1,0 +1,55 @@
+//! A full profile frees the tab herder opened for a Dot (live pro100, 20.12.2026: such tabs were
+//! kept forever because only pages with herder's draft marker could close). A Dot tab herder never
+//! opened (the owner's own) stays.
+use super::tab_regression::{Browser, config};
+use super::*;
+use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
+use std::sync::{Arc, atomic::Ordering};
+
+const DOT: &str = "dot_35ff2d12a14b7a36af7b888a77fa7c540775de6088f229e28fa98cd2db28cf17_6b194f3b506081929df3a21f625fe807";
+const DOT_URL: &str = "https://chatgpt.com/dots/35ff2d12a14b7a36af7b888a77fa7c540775de6088f229e28fa98cd2db28cf17~6b194f3b506081929df3a21f625fe807";
+
+/// Eight ChatGPT tabs: seven of somebody's chats and the Dot page in tab 7.
+struct Full(Arc<Browser>);
+
+impl BrowserMcp for Full {
+    fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+        if tool == "browser_tabs" && args["action"] == "list" {
+            let tabs: Vec<_> = (1..=8)
+                .filter(|id| *id != 7 || self.0.3.load(Ordering::SeqCst) == 0)
+                .map(|id| {
+                    let url = if id == 7 { DOT_URL.to_owned() } else { format!("https://chatgpt.com/c/c0010000-0000-4000-8000-00000000000{id}") };
+                    json!({"tabId": id, "windowId": 1, "url": url})
+                })
+                .collect();
+            return Ok(json!({"tabs": tabs, "leases": []}));
+        }
+        if tool == "browser_tabs" && args["action"] == "close" {
+            assert_eq!(args["tabId"], 7, "only the Dot tab may close");
+        }
+        if let Some(expr) = args["params"]["expression"].as_str()
+            && expr.contains("data-chatgpt-selection-message-id")
+        {
+            // The Dot page as observed live: no draft marker, an empty composer, nothing generating.
+            let href = if args["tabId"] == 7 { DOT_URL.to_owned() } else { format!("https://chatgpt.com/c/c0010000-0000-4000-8000-00000000000{}", args["tabId"]) };
+            return Ok(json!({"result": {"value": {"marker": null, "href": href, "editors": [0], "files": 0, "stop": [false], "user": false}}}));
+        }
+        self.0.call(tool, args)
+    }
+}
+
+#[tokio::test]
+async fn full_profile_closes_herder_s_quiet_dot_tab_and_never_the_owner_s() {
+    let home = tempfile::tempdir().unwrap();
+    let browser = Arc::new(Browser::default());
+    let mut config = config(home.path(), browser.clone());
+    config.bezbrowser = Some(Arc::new(Full(browser.clone())));
+    let fresh = || super::super::tab_open::open_now(&config, super::super::tab_choice::Intent::Fresh, &[]);
+    // Nobody's record names the Dot tab: it is the owner's, herder asks instead of closing it.
+    assert!(matches!(fresh().await, Err(RpcError::TabAsk)));
+    assert_eq!(browser.3.load(Ordering::SeqCst), 0, "a tab herder did not open was closed");
+    // Herder opened it for the Dot session: quiet and empty, it goes to make room.
+    super::super::tab_open::memory(&config).unwrap().remember_tab(&format!("conversation/{DOT}"), 7).unwrap();
+    assert!(fresh().await.is_ok());
+    assert_eq!(browser.3.load(Ordering::SeqCst), 1, "the Dot tab was not closed");
+}
