@@ -41,7 +41,8 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
   if (!onPage) fail('identity');
   const rows = () => Array.from(document.querySelectorAll('article.message-row[data-message-id]')).map(row => ({
     id: row.getAttribute('data-message-id'), own: row.classList.contains('self'),
-    text: (row.querySelector('.message-body')?.innerText ?? '').trim(),
+    // The body also holds a screen-reader sender heading ("You"); the words are in .message-text.
+    text: ((row.querySelector('.message-text') ?? row.querySelector('.message-body'))?.innerText ?? '').trim(),
   }));
   const editors = () => Array.from(document.querySelectorAll('[contenteditable="true"][role="textbox"]')).filter(visible);
   const sends = () => Array.from(document.querySelectorAll('button[aria-label="Send"],button[aria-label="Отправить"]')).filter(visible);
