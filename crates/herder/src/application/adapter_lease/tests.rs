@@ -285,14 +285,6 @@ fn transition_guards_and_recovery() {
     assert!(decide(&j, &stale, Event).is_err());
 }
 
-#[test]
-fn lock_wait_is_short_and_bounded() {
-    use std::time::Duration;
-    assert_eq!(lock_wait(Duration::ZERO), Some(Duration::from_millis(5)));
-    assert_eq!(lock_wait(Duration::from_millis(249)), Some(Duration::from_millis(5)));
-    assert_eq!(lock_wait(Duration::from_millis(250)), None);
-}
-
 /// A process forked by another thread inherits the open lock descriptor until it execs,
 /// so the lock can look held for a moment after its real holder is gone.
 #[test]

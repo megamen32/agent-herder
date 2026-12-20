@@ -44,7 +44,7 @@ impl JobRegistry {
                 continue;
             }
             let owner = registry.owner_file(&job.id)?;
-            match owner.try_lock() {
+            match crate::application::lock_blip::try_lock_within(&owner, std::time::Duration::from_millis(250)) {
                 Ok(()) => {
                     if job.kind == "workflow" && job.state == JobState::Cancelling {
                         continue;
@@ -174,7 +174,7 @@ impl JobRegistry {
             error: None,
         };
         let owner = self.owner_file(&job.id)?;
-        owner.try_lock().map_err(io::Error::from)?;
+        crate::application::lock_blip::try_lock(&owner).map_err(io::Error::from)?;
         store.jobs.push(job.clone());
         self.persist(&store)?;
         self.owned

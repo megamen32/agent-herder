@@ -239,15 +239,6 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
     Ok(next)
 }
 
-/// How long to wait before retrying a lock that looks held. A process forked by another
-/// thread keeps the descriptor (and so the lock) until it execs, so a short bounded wait
-/// separates that blip from a real holder.
-fn lock_wait(waited: std::time::Duration) -> Option<std::time::Duration> {
-    const STEP: std::time::Duration = std::time::Duration::from_millis(5);
-    const LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
-    (waited < LIMIT).then_some(STEP)
-}
-
 pub struct Store {
     dir: PathBuf,
     resource: String,
@@ -265,19 +256,10 @@ impl Store {
 
     fn locked<T>(&self, f: impl FnOnce(Journal) -> io::Result<T>) -> io::Result<T> {
         let lock = lease_queue::open_lock(&self.dir, &self.resource)?;
-        let started = std::time::Instant::now();
-        loop {
-            match lock.try_lock() {
-                Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    let Some(pause) = lock_wait(started.elapsed()) else {
-                        return Err(io::ErrorKind::WouldBlock.into());
-                    };
-                    std::thread::sleep(pause);
-                }
-                Err(other) => return Err(io::Error::from(other)),
-            }
-        }
+        crate::application::lock_blip::try_lock(&lock).map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => io::ErrorKind::WouldBlock.into(),
+            std::fs::TryLockError::Error(other) => other,
+        })?;
         let path = self.dir.join(&self.resource);
         let journal: Journal = match fs::File::open(path) {
             Ok(file) => serde_json::from_reader(file)?,
