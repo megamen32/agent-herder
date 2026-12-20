@@ -1,0 +1,85 @@
+// Fake ChatGPT Dot for browser_adapter_fixture.mjs (enabled by --dots). Shapes follow the live
+// pro100 page of 20.12.2026: `/backend-api/tbo` lists the account's Dots, `/backend-api/tbo/<id>`
+// names the room and its owner, the room's `/messages` answer is the newest page oldest first,
+// and `/dots/<64 hex>~<32 hex>` renders `article.message-row` rows with a "Message" textbox and a
+// "Send" button. Without --dots the account has no Dot (an empty list, never an unexpected request).
+export const DOT_TBO = "0123456789abcdef".repeat(4) + "~" + "fedcba9876543210".repeat(2);
+export const DOT_ROOM = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+export const DOT_OWNER = "user-fixtureowner000000000000";
+const DOT_SELF = "dot-fixture-member";
+export const dotReply = text => "Dot heard: " + text;
+
+/** The room after the person said `text`: their message and the Dot's reply (pure). */
+export function said(messages, text, now) {
+  const at = new Date(now).toISOString();
+  const next = n => DOT_ROOM + "~m" + String(messages.length + n).padStart(4, "0");
+  return [...messages,
+    { id: next(1), role: "user", account_user_id: DOT_OWNER, content: { text, attachments: [] }, created_at: at, deleted_at: null },
+    { id: next(2), role: "user", account_user_id: DOT_SELF, content: { text: dotReply(text), attachments: [] }, created_at: at, deleted_at: null }];
+}
+
+function installDot(initial, draft) {
+  const main = document.querySelector("main"), editor = document.querySelector("[role=textbox]");
+  // Somebody's unsent draft, and every change of the composer reported to the fixture.
+  editor.textContent = draft;
+  const report = () => fetch("/__fixture/dots/editor", { method: "POST", body: JSON.stringify({ text: editor.innerText }) });
+  new MutationObserver(report).observe(editor, { childList: true, characterData: true, subtree: true });
+  const render = rows => main.replaceChildren(...rows.map(row => {
+    const article = document.createElement("article");
+    article.className = "message-row" + (row.own ? " self" : "");
+    article.dataset.messageId = row.id;
+    const body = document.createElement("div");
+    body.className = "message-body";
+    body.textContent = row.text;
+    article.append(body);
+    return article;
+  }));
+  document.querySelector("button[aria-label=Send]").onclick = async () => {
+    const text = editor.innerText.trim();
+    if (!text) return;
+    const response = await fetch("/__fixture/dots/send", { method: "POST", body: JSON.stringify({ text }) });
+    editor.replaceChildren();
+    render(await response.json());
+  };
+  render(initial);
+}
+
+export function createDots(enabled, getAccount) {
+  let messages = said([], "Fixture Dot, are you there?", Date.UTC(2026, 11, 20, 10));
+  const sends = [];
+  let draft = "", editor = null;
+  const doc = { id: DOT_TBO, is_primary: true, status: "active", messaging_room_id: DOT_ROOM, owner_account_user_id: DOT_OWNER };
+  const rows = () => messages.map(m => ({ id: m.id, own: m.account_user_id === DOT_OWNER, text: m.content.text }));
+  const page = () => `<!doctype html><html data-theme-account-id="${getAccount()}" data-theme-user-id="fixture-user">
+    <meta charset="utf-8"><title>Dot</title><main></main>
+    <div contenteditable="true" role="textbox" aria-label="Message" style="min-height:20px"></div>
+    <button type="button" aria-label="Send">Send</button>
+    <script>(${installDot})(${JSON.stringify(rows()).replaceAll("<", "\\u003c")}, ${JSON.stringify(draft).replaceAll("<", "\\u003c")});</script>`;
+  // Answers one fixture request; false when it is not a Dot request.
+  async function route(method, path, request, json, response) {
+    if (method === "GET" && path === "/backend-api/tbo") return json({ cursor: null, items: enabled ? [doc] : [] }), true;
+    if (!enabled) return false;
+    if (method === "GET" && path === "/backend-api/tbo/" + DOT_TBO) return json(doc), true;
+    if (method === "GET" && path === "/backend-api/messaging/rooms/" + DOT_ROOM + "/messages") {
+      return json({ items: messages.slice(-10), prev_cursor: null, next_cursor: null }), true;
+    }
+    if (method === "GET" && path === "/dots/" + DOT_TBO) {
+      return response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(page()), true;
+    }
+    const body = async () => {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    };
+    if (method === "POST" && path === "/__fixture/dots/editor") return editor = (await body()).text, json({}), true;
+    if (method === "POST" && path === "/__fixture/dots/send") {
+      const { text } = await body();
+      sends.push(text);
+      messages = said(messages, text, Date.now());
+      return json(rows()), true;
+    }
+    return false;
+  }
+  // `draft`: what the composer holds when the Dot page next loads.
+  return { route, draft: text => (draft = text, true), snapshot: () => ({ sends: [...sends], messages: messages.length, editor }) };
+}

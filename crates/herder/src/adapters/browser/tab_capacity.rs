@@ -58,8 +58,9 @@ pub(super) struct Slot {
 }
 
 impl Slot {
-    pub(super) fn remote(&self) -> Option<&str> {
-        self.route.strip_prefix("/c/").filter(|r| valid_route(r))
+    /// The conversation or Dot the tab shows.
+    pub(super) fn remote(&self) -> Option<String> {
+        crate::adapters::chatgpt::dots::remote_of_path(&self.route).filter(|r| valid_route(r))
     }
 }
 
@@ -209,6 +210,7 @@ pub(super) fn slots(
                 lease_id: own_lease,
             };
             let remote = slot.remote();
+            let remote = remote.as_deref();
             let read = remote.and_then(|remote| {
                 memory
                     .iter()

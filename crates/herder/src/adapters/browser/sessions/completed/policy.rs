@@ -61,7 +61,7 @@ pub(super) fn binding<'a>(
 }
 
 pub(super) fn absent(listing: &Value, browser: Option<&str>, tab: u64, remote: &str) -> bool {
-    let url = format!("https://chatgpt.com/c/{remote}");
+    let url = format!("https://chatgpt.com{}", crate::adapters::chatgpt::dots::path(remote));
     browser.is_some()
         && listing["browserId"]
             .as_str()

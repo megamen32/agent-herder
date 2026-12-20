@@ -38,7 +38,7 @@ fn home(v: &Value) -> bool {
 fn conversation_page(v: &Value, remote: &str) -> bool {
     settled(v)
         && empty_composer(v)
-        && v["href"] == format!("https://chatgpt.com/c/{remote}")
+        && v["href"] == format!("https://chatgpt.com{}", crate::adapters::chatgpt::dots::path(remote))
         && v["marker"].as_str().is_some_and(|marker| marker.starts_with("draft:"))
 }
 
@@ -97,7 +97,7 @@ pub(in crate::adapters::browser) async fn one(
     let Ok(mut page) = Page::attach(config, &target).await else {
         return Ok(false);
     };
-    let remote = slot.remote().map(str::to_owned);
+    let remote = slot.remote();
     let expected = remote.as_deref().and_then(|remote| expected_answer(memory, remote));
     let probe: Result<(bool, Value), RpcError> = async {
         let v = page.connection().evaluate(super::observation::READ).await.map_err(|_| RpcError::Unavailable)?;

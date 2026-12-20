@@ -45,7 +45,7 @@ fn choose(intent: &Intent<'_>, scope: &Scope<'_>, remembered: Option<u64>, facts
         let candidate = match intent {
             Intent::Anchor => existing_home(facts, scope, remembered, labels),
             Intent::Conversation(remote) => facts.iter().find(|t| Some(t.id) == remembered && !t.leased
-                && t.browser == scope.browser && t.origin == scope.origin && t.path.strip_prefix("/c/") == Some(*remote)).map(|t| t.id),
+                && t.browser == scope.browser && t.origin == scope.origin && t.path == crate::adapters::chatgpt::dots::path(remote)).map(|t| t.id),
             _ => None,
         };
         if let Some(id) = candidate { return TabChoice::Exact(id); }

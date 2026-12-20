@@ -9,10 +9,13 @@ use super::native_transcript::{self, Failure};
 use super::native_transcript_db;
 use super::official_overlay;
 use super::official_running_edge;
+use super::permission_rpc;
 use super::raw_transcript;
 use super::read::ZcodeSessionReader;
 use crate::adapters::ahap_contract::{AgentSession, AgentStatus, Project};
-use crate::adapters::ahap_dispatch::{Call, Fault, Profile, stdio};
+#[cfg(test)]
+use crate::adapters::ahap_dispatch::stdio;
+use crate::adapters::ahap_dispatch::{Call, Fault, Profile};
 use crate::domain::address::SessionAddress;
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -21,53 +24,18 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+mod serve;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+use serve::{METHODS, profile};
 
-const METHODS: &[&str] = &[
-    "init",
-    "listSessions",
-    "getSession",
-    "listActiveSessions",
-    "listProjects",
-    "archiveSession",
-    "getSessionMessages",
-    "getRawTranscript",
-];
 const BAD: Fault = Fault {
     code: -32000,
     message: "Invalid or unavailable ZCode observation",
     data: None,
 };
 type Reply = Result<Value, Fault>;
-
-/// The cold read is advertised only with its wired source; otherwise the
-/// method is absent and the continuation capability reports unsupported.
-fn profile(cold: bool) -> Profile<'static> {
-    let mut methods = METHODS.to_vec();
-    if cold {
-        methods.push("getQueuedContinuationState");
-    }
-    Profile::new("zcode", &methods)
-        .expect("known AHAP methods")
-        .with_launcher_caps(&[
-            "quickSnapshot",
-            "quickDirectFirst",
-            "noSessionConvert",
-            "coldTransportRecovery",
-            "stopFence",
-            "stopCheckIdle",
-            "observeHeld",
-            "resumeLoaded",
-            "fleetBypass",
-            "semanticRecovery",
-            "quotaFallback",
-            "inventory",
-            "nativeInventory",
-            "reconcileInventory",
-        ])
-        .with_native_continuation(cold_continuation::native_continuation(cold))
-}
 
 fn status(
     raw: &str,
@@ -260,20 +228,6 @@ fn summary(
 }
 
 impl Observer {
-    pub fn serve(&self, lifecycle: impl Fn(&str) -> Option<(AgentStatus, i64)>) -> io::Result<()> {
-        let profile = profile(self.cold_queue.is_some());
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        stdio::serve(&profile, io::stdin().lock(), io::stdout().lock(), |call| {
-            rt.block_on(async {
-                tokio::time::timeout(Duration::from_secs(15), self.invoke(call, &lifecycle))
-                    .await
-                    .map_err(|_| BAD)?
-            })
-        })
-    }
-
     async fn invoke(
         &self,
         call: &Call,
@@ -306,6 +260,46 @@ impl Observer {
                     call.params.id.as_deref(),
                 )
                 .await;
+            }
+            "getPermissionState" => {
+                let id = call.params.id.as_deref().ok_or(BAD)?;
+                return Ok(permission_rpc::state(
+                    self.instance.clone(),
+                    &self.tasks,
+                    &self.native,
+                    id,
+                )
+                .await);
+            }
+            "respondPermission" => {
+                let p = &call.params;
+                let (Some(id), Some(request), Some(response)) =
+                    (p.id.as_deref(), p.permission_id.as_deref(), p.response)
+                else {
+                    return Err(BAD);
+                };
+                return Ok(permission_rpc::respond(
+                    self.instance.clone(),
+                    &self.tasks,
+                    &self.native,
+                    id,
+                    request,
+                    response,
+                    p.remember.unwrap_or(false),
+                )
+                .await);
+            }
+            "setPermissions" => {
+                let id = call.params.id.as_deref().ok_or(BAD)?;
+                let options = call.params.options.as_ref().unwrap_or(&Value::Null);
+                return Ok(permission_rpc::set_permissions(
+                    self.instance.clone(),
+                    &self.tasks,
+                    &self.native,
+                    id,
+                    options,
+                )
+                .await);
             }
             "getRawTranscript" => return self.raw_transcript(call, lifecycle).await,
             "getQueuedContinuationState" => return self.cold_state(call, lifecycle).await,

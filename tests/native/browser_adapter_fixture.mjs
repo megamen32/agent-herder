@@ -10,14 +10,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { buffer as readBytes, json as readJson } from "node:stream/consumers";
-import { build as buildExtension } from "../../integrations/chrome/agent-herder/build.mjs"; import { initialPickerState, modelPickerHtml } from "./fixture_model_picker.mjs";
+import { build as buildExtension } from "../../integrations/chrome/agent-herder/build.mjs"; import { initialPickerState, modelPickerHtml } from "./fixture_model_picker.mjs"; import { createDots } from "./fixture_dots.mjs";
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright-core");
 const [harness, originPort, evidenceDir, ...options] = process.argv.slice(2);
-let useExtension = false, modelPicker = false, replyMode;
+let useExtension = false, modelPicker = false, dotsOn = false, replyMode;
 for (let i = 0; i < options.length; i++) {
   if (["--echo", "--repeat"].includes(options[i])) replyMode = options[i];
-  else if (options[i] === "--extension") useExtension = true; else if (options[i] === "--model-picker") modelPicker = true;
+  else if (options[i] === "--extension") useExtension = true; else if (options[i] === "--model-picker") modelPicker = true; else if (options[i] === "--dots") dotsOn = true;
   else throw Error("unknown fixture option: " + options[i]);
 }
 const origin = { chatgpt: "https://chatgpt.com", zai: "https://chat.z.ai" }[harness];
@@ -30,7 +30,7 @@ const seedIds = [
   "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
 ];
 const accountName = "local-" + harness + "-fixture";
-let account = accountName;
+let account = accountName; const dots = createDots(dotsOn, () => account);
 const chats = new Map(), chatCreated = new Map();
 const sends = [];
 const files = new Map();
@@ -287,7 +287,7 @@ async function serve(request, response) {
     count("withheldReceipt");
     return json({ error: "fixture receipt unavailable" }, 503);
   };
-  if (url.origin === origin) {
+  if (url.origin === origin) { if (harness === "chatgpt" && await dots.route(method, path, request, json, response)) return;
     if (method === "GET" && path === "/chat") return response.writeHead(302, { location: "/" }).end();
     if (method === "GET" && (path === "/" || /^\/c\/[a-f\d-]+$/.test(path))) {
       count("document");
@@ -570,7 +570,7 @@ try {
         }
         break;
       }
-      case "snapshot": result = { sends, requests, uploads, downloads, stops, active: Object.fromEntries(active),
+      case "snapshot": result = { dots: dots.snapshot(), sends, requests, uploads, downloads, stops, active: Object.fromEntries(active),
         chatIds: [...chats.keys()], submitClicks: await page.evaluate(() => Number(localStorage.getItem("fixtureSubmitClicks"))),
         extensionCalls: worker ? await worker.evaluate(() => globalThis.fixtureCalls) : null,
         documents, unexpected, extension: useExtension, superseded, pinnedRoute: new URL(page.url()).pathname }; break;
@@ -590,7 +590,7 @@ try {
         result = true;
         break;
       case "switchAccount": account = accountName + "-other"; result = true; break;
-      case "holdNext": holdNext = true; result = true; break;
+      case "holdNext": holdNext = true; result = true; break; case "dotDraft": result = dots.draft(params.text); break;
       case "failNext": failNext = true; result = true; break;
       case "supersedeOnInput": supersedeOnInput = params.id; result = true; break;
       case "failedTurn": {

@@ -124,6 +124,9 @@ impl ChatGptReader {
     /// Read-only, and only in a tab that already shows the conversation.
     pub async fn pending_handoff(&mut self, id: &str) -> Result<Option<Handoff>, ChatGptReadError> {
         super::native::check_id(id)?;
+        if super::dots::is_session(id) {
+            return Ok(None);
+        }
         handoff(&self.native("handoff", json!({"id": id})).await?)
             .ok_or(ChatGptReadError::InvalidResponse)
     }
