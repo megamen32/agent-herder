@@ -62,7 +62,12 @@ pub mod adapters {
         pub mod archive;
         pub mod connection;
         pub mod create;
+        pub mod create_args;
+        pub mod create_flow;
+        pub mod create_mcp;
+        pub mod create_model;
         pub mod create_pin;
+        pub mod create_project;
         pub mod message_view;
         pub mod native_api;
         pub mod native_transcript;
