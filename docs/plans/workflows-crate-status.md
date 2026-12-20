@@ -19,7 +19,7 @@
 2. C05: `JournalValue`, `JournalSettlement`, `Journal`, чистые части `journal.rs` (`sequence_journal`, `stamp_journal`, `journal_revision`, `should_read_receipt`); `native_exec::ReplayLoader` остаётся в хосте, в ядро идёт через параметр-функцию. Сделано.
 3. C06: `resume` (чистая логика поверх `Journal`), `state`, `schedule` (чистые вычисления), `graph`, `definition`. (resume — сделано; state, schedule, graph, definition — дальше). + store_model (определения, триггеры, WorkflowFile, state-записи), graph, schedule (чистые решения; cron — порт `next_fire`), state_write (планирование записи state).
 4. C07: порты хоста (трейты ask/exec/wait/state) и модель эффектов.
-5. C08: редьюсер `step` и барьеры квитанций (B01–B05).
+5. C08: редьюсер: `reducer::ReplayState` (решение по каждому эффекту: ответ из журнала или pending с issued_rev) и `reducer::finish` (итог шага). Сделано; QuickJS-адаптер в herder теперь только вызывает их. Дальше: барьеры квитанций B01–B05 (порядок settlement при resume) и C09–C11 (гость/VM как опциональный адаптер, автономный потребитель).
 Каждый шаг: re-export в `herder::workflows`, тесты переезжают, JSON не меняется.
 
 ## Правила

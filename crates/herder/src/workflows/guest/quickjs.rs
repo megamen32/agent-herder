@@ -1,15 +1,7 @@
 use super::super::*;
 use super::prelude::PRELUDE;
+use workflows_core::reducer::ReplayState;
 use rquickjs::{Context, Runtime, Value as JsValue, function::Func};
-#[cfg(test)]
-#[path = "quickjs_tests.rs"]
-mod tests;
-
-#[derive(Default)]
-struct HostState {
-    journal: Journal,
-    pending: Vec<PendingCall>,
-}
 
 /// One replay step: `args` is what `main` receives; a missing journal entry suspends the step.
 pub fn run_step(source: &str, journal: &Journal, args: &Value) -> StepResult {
@@ -75,45 +67,22 @@ fn run_replay(input: ReplayInput<'_>, controls: ReplayControls) -> StepResult {
         Ok(context) => context,
         Err(error) => return StepResult::Failed(error.to_string()),
     };
-    let state = Arc::new(Mutex::new(HostState {
-        journal: journal.clone(),
-        pending: Vec::new(),
-    }));
+    let state = Arc::new(Mutex::new(ReplayState::new(journal.clone())));
     let host_state = Arc::clone(&state);
     let host_call = Func::from(move |key: String, kind: String, args: String| -> String {
         let parsed_args = serde_json::from_str(&args).unwrap_or(Value::Null);
         let mut state = host_state
             .lock()
             .expect("workflow host state is not poisoned");
-        if let Some(result) = state.journal.get(&key) {
-            return serde_json::to_string(&journal_response(
-                result,
-                &parsed_args,
-                native_loader.as_ref(),
-            ))
-            .expect("workflow journal result serializes");
-        }
-        if !state.pending.iter().any(|call| call.key == key) {
-            let issued_rev = journal_revision(&state.journal);
-            state.pending.push(PendingCall {
-                key,
-                kind,
-                args: parsed_args,
-                issued_rev,
-            });
-        }
-        r#"{"done":false}"#.to_owned()
+        serde_json::to_string(&state.call(key, kind, parsed_args, native_loader.as_ref()))
+            .expect("workflow journal result serializes")
     });
     let lookup_state = Arc::clone(&state);
     let host_lookup = Func::from(move |key: String| -> String {
         let state = lookup_state
             .lock()
             .expect("workflow host state is not poisoned");
-        serde_json::to_string(&match state.journal.get(&key) {
-            Some(value) => journal_response(value, &Value::Null, None),
-            None => json!({"done": false}),
-        })
-        .expect("workflow journal lookup serializes")
+        serde_json::to_string(&state.lookup(&key)).expect("workflow journal lookup serializes")
     });
 
     let result = context.with(|ctx| {
@@ -205,23 +174,7 @@ if (typeof limits !== "undefined" && limits && Number.isSafeInteger(limits.cpuMs
         return StepResult::Failed(format!("cpu_budget_exceeded: {limit}"));
     }
     let pending = if matches!(result, Ok((None, None))) {
-        state.lock().expect("workflow host state is not poisoned").pending.clone()
+        state.lock().expect("workflow host state is not poisoned").pending().to_vec()
     } else { Vec::new() };
-    replay_result(result, pending)
+    workflows_core::reducer::finish(result, pending)
 }
-fn replay_result(result: Result<(Option<String>, Option<Value>), String>, pending: Vec<PendingCall>) -> StepResult {
-    match result {
-        Err(error) => StepResult::Failed(error),
-        Ok((Some(error), _)) => StepResult::Failed(error),
-        Ok((None, Some(value))) => StepResult::Completed(value),
-        // No result and nothing pending means main returned undefined: the run is complete.
-        Ok((None, None)) => {
-            if pending.is_empty() {
-                StepResult::Completed(Value::Null)
-            } else {
-                StepResult::Suspended(pending)
-            }
-        }
-    }
-}
-
