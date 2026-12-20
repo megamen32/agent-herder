@@ -35,6 +35,8 @@ pub(crate) fn stateless(method: &str, gateway: bool, env: Env) -> Option<Value> 
         "resumeSession" => Some(control(Some(
             "Hermes public MCP surface does not expose session resume",
         ))),
+        // Events are pushed by the shell's job lifecycle; the subscription itself needs no reply.
+        "subscribeEvents" => Some(Value::Null),
         "listModels" => Some(json!(models(env("HERMES_HEALTH_MODEL").as_deref()))),
         "getExecutionProfile" => Some(execution_profile(env)),
         "detach" if gateway => Some(detach(false)),
@@ -138,6 +140,16 @@ pub(crate) fn detach(owned: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscribe_is_acknowledged_by_both_routes() {
+        let none = env_of(&[]);
+        assert_eq!(
+            stateless("subscribeEvents", false, &none),
+            Some(Value::Null)
+        );
+        assert_eq!(stateless("subscribeEvents", true, &none), Some(Value::Null));
+    }
 
     #[test]
     fn raw_transcript_is_gateway_only() {

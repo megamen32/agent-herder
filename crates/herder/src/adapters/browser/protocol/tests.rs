@@ -101,7 +101,6 @@ async fn pending_answer_hint_does_not_block_cancel_on_the_same_ahap_connection()
             (1, "initialize", json!({"harness":"chatgpt","ahapVersion":"0.1"})),
             (2, "init", json!({})),
             (7, "createSession", json!({"options":{"name":"fixture","cwd":"/fixture"}})),
-            (6, "archiveSession", json!({"id":REMOTE})),
             (3, "getSession", json!({"id":REMOTE})),
         ] {
             let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
@@ -114,12 +113,10 @@ async fn pending_answer_hint_does_not_block_cancel_on_the_same_ahap_connection()
             "params":{"id":REMOTE,"inputMessageId":"input"}});
         write.write_all(format!("{cancel}\n").as_bytes()).await.unwrap();
         let mut lines = BufReader::new(read).lines();
-        let mut archived = Value::Null;
         let response = timeout(Duration::from_secs(5), async {
             loop {
                 let line = lines.next_line().await.unwrap().expect("AHAP reply");
                 let value: Value = serde_json::from_str(&line).unwrap();
-                if value["id"] == 6 { archived = value["result"].clone(); }
                 if value["id"] == 4 { break value; }
             }
         }).await;
@@ -129,7 +126,6 @@ async fn pending_answer_hint_does_not_block_cancel_on_the_same_ahap_connection()
         write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
         let finished = timeout(Duration::from_secs(5), serving).await;
         assert!(entered.is_ok(), "fixture never reached the optional poll");
-        assert_eq!(archived, json!({"ok":true,"sessionId":REMOTE}));
         let response = response.expect("cancel must finish while the optional poll is held");
         assert_eq!(response["result"]["cancelled"], true);
         assert!(browser.cancelled_before_release.load(Ordering::SeqCst));

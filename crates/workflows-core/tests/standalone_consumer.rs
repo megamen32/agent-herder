@@ -5,16 +5,23 @@
 use serde_json::{Value, json};
 use workflows_core::journal::{Journal, JournalValue, journal_revision, sequence_journal, stamp_journal};
 use workflows_core::model::{PendingCall, StepResult};
-use workflows_core::reducer::{ReplayState, finish};
+use workflows_core::reducer::{Call, ReplayState, finish};
 use workflows_core::resume::resume_journal;
 
 /// Program: `a = ask("one"); b = ask("two", a); return [a, b]`.
+fn ask(state: &mut ReplayState, key: &str, args: Value) -> Value {
+    match state.call(key.into(), "ask".into(), args) {
+        Call::Answer(value) => value,
+        Call::ReadReceipt(_) => unreachable!("plain answers need no receipt"),
+    }
+}
+
 fn program(state: &mut ReplayState) -> Result<(Option<String>, Option<Value>), String> {
-    let first = state.call("1:ask".into(), "ask".into(), json!("one"), None);
+    let first = ask(state, "1:ask", json!("one"));
     if first["done"] != true {
         return Ok((None, None));
     }
-    let second = state.call("2:ask".into(), "ask".into(), json!(["two", first["value"]]), None);
+    let second = ask(state, "2:ask", json!(["two", first["value"]]));
     if second["done"] != true {
         return Ok((None, None));
     }

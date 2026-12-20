@@ -7,7 +7,7 @@ use tokio::time::{sleep, timeout};
 
 /// The script that moves the page to the conversation (the id was checked: hex and dashes only).
 pub(super) fn assign_script(id: &str) -> String {
-    format!("(()=>{{location.assign({});return true}})()", json!(format!("/c/{id}")))
+    format!("(()=>{{location.assign({});return true}})()", json!(super::super::dots::path(id)))
 }
 
 impl ChatGptReader {
@@ -21,7 +21,7 @@ impl ChatGptReader {
         if self.fresh_blank || !self.cdp.owns_target() {
             return Err(ChatGptReadError::InvalidResponse);
         }
-        let url = format!("https://chatgpt.com/c/{id}");
+        let url = format!("https://chatgpt.com{}", super::super::dots::path(id));
         let before: Option<String> = self.cdp.href().await.ok().and_then(|v| v.as_str().map(str::to_owned));
         if before.as_deref() != Some(url.as_str()) {
             // The navigation can destroy the evaluation context before it is acknowledged.

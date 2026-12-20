@@ -78,6 +78,7 @@ Other capability fields are optional:
 - `stopHook: {"ingressId":"example-v1"}` identifies the adapter's stop ingress for judge selectors. Omission disables stop-hook judging.
 - `singleTurn: true` declares single-turn operation. Omission means false. This flag alone does not enable automatic continuation.
 - `genUiHandoff: true` declares that a finished turn can end in a GenUI handoff button which the owner may click through `sessionHandoff` / `clickHandoff`. Omission means false.
+- `registryArchive: true` declares that `session_archive` / `session_unarchive` are served by the owner as a reversible hide of the registry row with a stored reason. The adapter is not called and the remote chat stays as it is. Omission means false.
 
 - `deliveryModes`: subset of `queue`, `sync`, `steer`, `start`.
 - `controlCapabilities`: partial boolean map of `stableInputIdRequired`,

@@ -212,7 +212,7 @@ fn read_rows(
     Ok(Some((task, native)))
 }
 
-fn locate(tasks: &Path, native: &Path, id: &str) -> Result<Target, Failure> {
+pub fn locate(tasks: &Path, native: &Path, id: &str) -> Result<Target, Failure> {
     let unreadable = Failure::NotAttempted {
         reason: "index_unreadable",
         retryable: true,

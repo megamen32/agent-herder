@@ -208,7 +208,7 @@ pub fn select_target(
     targets: &[Target],
     request: &Request<'_>,
 ) -> Result<Option<String>, SelectError> {
-    let path = format!("/c/{}", request.conversation);
+    let path = super::dots::path(request.conversation);
     let mut matched = targets.iter().filter(|target| {
         target.profile == request.profile
             && reqwest::Url::parse(&target.url).is_ok_and(|url| {
@@ -376,6 +376,9 @@ impl ChatGptReader {
         cache_only: bool,
     ) -> Result<(ConversationSnapshot, Option<(String,String)>), ChatGptReadError> {
         super::native::check_id(id)?;
+        if super::dots::is_session(id) {
+            return if cache_only { Err(ChatGptReadError::InvalidResponse) } else { Ok((self.dot_snapshot(id).await?, None)) };
+        }
         let mut value = self
             .native(
                 "read",

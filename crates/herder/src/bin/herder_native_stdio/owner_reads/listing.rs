@@ -230,6 +230,9 @@ pub(in super::super) fn project_registered_listing(
     let db = reader.connection();
     let grants = policy.list_grants(db, identity, instance)?;
     let mut sessions = Vec::with_capacity(corpus.sessions.len());
+    let mut recorded = db
+        .prepare("SELECT created_at FROM lineage WHERE session_ref=?1")
+        .map_err(|_| "scope_unavailable")?;
     for (reference, address) in &corpus.sessions {
         let metadata = observed.get(&address.native_session_id);
         let workspace =
@@ -249,10 +252,18 @@ pub(in super::super) fn project_registered_listing(
             .map(|text| herder::application::scoped_stop::watchlist::excerpt(text, 256));
         // Activity time comes from the rollout itself; a thread's `updatedAt`
         // only says when the controller last loaded the thread.
+        // The record's age and an unconfirmed remote creation feed the stale-draft rule.
+        let created: Option<String> = recorded
+            .query_row([&reference.0], |row| row.get(0))
+            .optional()
+            .map_err(|_| "scope_unavailable")?;
         let mut row = json!({"id":address.native_session_id,
             "title":native.get("name").or_else(||native.get("title")),
             "status":native["status"].as_str().unwrap_or("unknown"), "model":native["model"],
             "lastActivity":native.get("lastActivityAt").or_else(||native.get("updated_at_ms")).or_else(||native.get("lastActivity")),
+            "createdAt":created.and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
+                .map_or(Value::Null, |at| json!(at.timestamp_millis())),
+            "pendingRemoteCreation":native["meta"]["pendingRemoteCreation"],
             "cwd":native.get("cwd"),
             "parent":native.get("parentThreadId"),
             "lastAssistant":snippet, "session_ref":reference.0, "needsPermission":native["needsPermission"], "human_stop":{"held":held}});

@@ -2,6 +2,7 @@
 use super::super::owner_enroll::profiles::profile;
 use super::bound::merge_wait_status;
 use super::deliver::{deliver_to_owner, zcode_queue_request};
+use super::super::registry_archive::{self, Route};
 use super::*;
 use herder::{
     application::automation_jobs::JobRegistry,
@@ -326,7 +327,8 @@ impl ApplicationPort for App {
                 catalog::Request::Session(
                     catalog::Session::Messages { session_ref, .. }
                     | catalog::Session::Attachment { session_ref, .. }
-                    | catalog::Session::Archive { session_ref, .. },
+                    | catalog::Session::Archive { session_ref, .. }
+                    | catalog::Session::Unarchive { session_ref, .. },
                 )
                 | catalog::Request::Stop(catalog::Stop::Stop { session_ref, .. })
                 | catalog::Request::Deliver(catalog::Deliver::Session { session_ref, .. }) => {
@@ -368,40 +370,71 @@ impl ApplicationPort for App {
                 )
             };
             match &request {
-                catalog::Request::Session(catalog::Session::Archive {
-                    session_ref,
-                    request_key,
-                }) => {
-                    let supported = self
-                        .adapter
-                        .capabilities()
-                        .get("methods")
-                        .and_then(serde_json::Value::as_array)
-                        .is_some_and(|m| m.iter().any(|v| v.as_str() == Some("archiveSession")));
-                    if !supported {
-                        return Some(rmcp::model::CallToolResult::structured_error(
-                            serde_json::json!({"code":"unsupported_archive","effect":"none"}),
-                        ));
+                catalog::Request::Session(
+                    catalog::Session::Archive {
+                        session_ref,
+                        request_key,
                     }
+                    | catalog::Session::Unarchive {
+                        session_ref,
+                        request_key,
+                    },
+                ) => {
+                    let archived = matches!(
+                        &request,
+                        catalog::Request::Session(catalog::Session::Archive { .. })
+                    );
+                    // The adapter's declared capabilities choose the effect: a
+                    // registry write never touches the remote chat.
+                    let reference = session_ref.clone();
+                    let method = if archived {
+                        "archiveSession"
+                    } else {
+                        "unarchiveSession"
+                    };
+                    let effect: Box<
+                        dyn FnOnce(&mut herder::store::Writer, &str) -> Result<serde_json::Value, ()>
+                            + 'a,
+                    > = match registry_archive::route(self.adapter.capabilities(), !archived) {
+                        Route::Registry => Box::new(move |writer, id| {
+                            registry_archive::store(
+                                writer,
+                                &principal.id.0,
+                                &[(
+                                    reference,
+                                    registry_archive::marker(archived, registry_archive::OPERATOR),
+                                )],
+                            )
+                            .map(|_| {
+                                serde_json::json!({"ok":true,"sessionId":id,
+                                    "reason":registry_archive::OPERATOR})
+                            })
+                        }),
+                        Route::Native => Box::new(move |_, id| {
+                            self.adapter
+                                .raw_call(method, serde_json::json!({"id":id}))
+                                .map_err(|_| ())
+                        }),
+                        Route::Unsupported => {
+                            return Some(rmcp::model::CallToolResult::structured_error(
+                                serde_json::json!({"code":if archived {"unsupported_archive"} else {"unsupported_unarchive"},"effect":"none"}),
+                            ));
+                        }
+                    };
                     let result = authority().and_then(|a| {
-                        a.archive_session(
+                        a.set_archived_with(
                             identity,
                             &grants,
                             &SessionRef(session_ref.clone()),
                             &self.instance,
                             request_key,
-                            |id| {
-                                self.adapter
-                                    .raw_call("archiveSession", serde_json::json!({"id":id}))
-                                    .map_err(|_| ())
-                            },
+                            archived,
+                            effect,
                         )
                     });
                     Some(match result {
-                        Ok(value)
-                            if value.get("archived") == Some(&serde_json::Value::Bool(true)) =>
-                        {
-                            rmcp::model::CallToolResult::structured(value)
+                        Ok(ref value) if value["effect"] == "confirmed" => {
+                            rmcp::model::CallToolResult::structured(value.clone())
                         }
                         Ok(value) => rmcp::model::CallToolResult::structured_error(value),
                         Err(_) => rmcp::model::CallToolResult::structured_error(

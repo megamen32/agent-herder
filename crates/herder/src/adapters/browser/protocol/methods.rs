@@ -40,7 +40,7 @@ pub(super) fn message_response(mut messages: super::Value, include_observation: 
     }
 }
 
-pub(super) fn available(provider: Provider, bezbrowser: bool) -> &'static [&'static str] {
+pub(super) fn available(provider: Provider, bezbrowser: bool) -> Vec<&'static str> {
     const METHODS: &[&str] = &[
         "init",
         "listSessions",
@@ -57,24 +57,35 @@ pub(super) fn available(provider: Provider, bezbrowser: bool) -> &'static [&'sta
         "sessionHandoff",
         "clickHandoff",
     ];
-    if bezbrowser && provider == Provider::ChatGpt {
-        METHODS
-    } else if bezbrowser && provider == Provider::Zai {
-        &METHODS[..METHODS.len() - 4]
-    } else {
-        &METHODS[..METHODS.len() - 5]
-    }
+    METHODS
+        .iter()
+        .copied()
+        .filter(|method| match *method {
+            // Only Z.ai archives its own conversation; ChatGPT is hidden in the herder registry.
+            "archiveSession" => bezbrowser && provider == Provider::Zai,
+            "watchdogObserve" | "sessionHandoff" | "clickHandoff" => {
+                bezbrowser && provider == Provider::ChatGpt
+            }
+            _ => true,
+        })
+        .collect()
+}
+
+/// The owner hides this provider's rows in its registry; the chat itself is never archived.
+pub(super) fn registry_archive(provider: Provider) -> bool {
+    provider == Provider::ChatGpt
 }
 
 #[test]
-fn archive_only_on_verified_transport_and_provider() {
+fn archive_follows_the_transport_and_the_provider() {
     for provider in [Provider::ChatGpt, Provider::Zai, Provider::DeepSeek] {
         for bez in [false, true] {
             let methods = available(provider, bez);
             assert_eq!(
                 methods.contains(&"archiveSession"),
-                bez && provider != Provider::DeepSeek
+                bez && provider == Provider::Zai
             );
+            assert_eq!(registry_archive(provider), provider == Provider::ChatGpt);
             assert!(methods.contains(&"cancelTurn"));
         }
     }

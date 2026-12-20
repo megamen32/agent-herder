@@ -1,21 +1,89 @@
 //! ChatGPT "Dots": a messaging room, not a `/c/<id>` conversation. The page is
-//! `/dots/<uuid>~<id>` (title "Dot"); its transcript comes from
-//! `GET /backend-api/messaging/rooms/<messaging_room_id>/messages` (the room id is the
-//! `messaging_room_id` of `GET /backend-api/tbo/<uuid>~<id>`). Both sides of a room are `role:"user"`:
-//! the author is told apart by `account_user_id`. Everything here is a pure function over JSON the
-//! page already loaded; nothing makes a request.
+//! `/dots/<prefix>~<id>` (title "Dot"); the prefix is a UUID on some accounts and 64 hex digits on
+//! others. Its transcript comes from `GET /backend-api/messaging/rooms/<messaging_room_id>/messages`
+//! (the room id is the `messaging_room_id` of `GET /backend-api/tbo/<prefix>~<id>`; the account's Dots
+//! are listed by `GET /backend-api/tbo`). Both sides of a room are `role:"user"`: the author is told
+//! apart by `account_user_id` (the person's is the Dot's `owner_account_user_id`).
+//!
+//! In herder a Dot is the session `dot_<prefix>_<id>`: a `~` is not a valid route, `_` never occurs in
+//! either part. Every function here is pure: it decides over JSON the page already loaded.
 use super::{NormalizedMessage, Role};
 use serde_json::Value;
 
-/// The `<uuid>~<id>` of a Dot page path, `None` for anything else (including a classic `/c/<id>`).
+const SESSION: &str = "dot_";
+
+fn lower_hex(s: &str, n: usize) -> bool {
+    s.len() == n && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && s.bytes().all(|b| b == b'-' || b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// `<prefix>~<id>` as the two parts, when it names a Dot (prefix: UUID or 64 hex; id: 32 hex).
+fn tbo_parts(tbo: &str) -> Option<(&str, &str)> {
+    let (prefix, id) = tbo.split_once('~')?;
+    ((uuid(prefix) || lower_hex(prefix, 64)) && lower_hex(id, 32)).then_some((prefix, id))
+}
+
+/// The `<prefix>~<id>` of a Dot page path, `None` for anything else (including a classic `/c/<id>`).
 pub fn parse_path(path: &str) -> Option<&str> {
     let rest = path.strip_prefix("/dots/")?;
-    let (uuid, id) = rest.split_once('~')?;
-    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
-    let uuid_ok = uuid.len() == 36
-        && uuid.split('-').map(str::len).eq([8, 4, 4, 4, 12])
-        && uuid.bytes().all(|b| b == b'-' || (b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
-    (uuid_ok && hex(id, 32)).then_some(rest)
+    tbo_parts(rest).map(|_| rest)
+}
+
+/// The herder session id of a Dot (`<prefix>~<id>` → `dot_<prefix>_<id>`).
+pub fn session_id(tbo: &str) -> Option<String> {
+    tbo_parts(tbo).map(|(prefix, id)| format!("{SESSION}{prefix}_{id}"))
+}
+
+/// The `<prefix>~<id>` a Dot session names, `None` for every other session id.
+pub fn tbo_id(session: &str) -> Option<String> {
+    let (prefix, id) = session.strip_prefix(SESSION)?.split_once('_')?;
+    let tbo = format!("{prefix}~{id}");
+    tbo_parts(&tbo).is_some().then_some(tbo)
+}
+
+pub fn is_session(id: &str) -> bool {
+    tbo_id(id).is_some()
+}
+
+/// The page path of a ChatGPT session: `/dots/<prefix>~<id>` for a Dot, `/c/<id>` for a chat.
+pub fn path(remote: &str) -> String {
+    match tbo_id(remote) {
+        Some(tbo) => format!("/dots/{tbo}"),
+        None => format!("/c/{remote}"),
+    }
+}
+
+/// The session a ChatGPT page path shows (the inverse of [`path`]); `None` for home and other pages.
+pub fn remote_of_path(path: &str) -> Option<String> {
+    if let Some(tbo) = parse_path(path) {
+        return session_id(tbo);
+    }
+    let id = path.strip_prefix("/c/")?;
+    let valid = !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    (valid && !is_session(id)).then(|| id.to_owned())
+}
+
+/// The Dot sessions of `GET /backend-api/tbo` (the primary one first). Unknown shapes list nothing.
+pub fn sessions(list: &Value) -> Vec<String> {
+    let Some(items) = list["items"].as_array() else { return Vec::new() };
+    let mut rows: Vec<_> = items
+        .iter()
+        .filter(|item| item["status"].as_str().is_none_or(|s| s == "active"))
+        .filter_map(|item| Some((item["is_primary"] != true, session_id(item["id"].as_str()?)?)))
+        .collect();
+    rows.sort_by_key(|(secondary, _)| *secondary);
+    let mut seen = std::collections::HashSet::new();
+    rows.into_iter().map(|(_, id)| id).filter(|id| seen.insert(id.clone())).collect()
+}
+
+/// The person's `account_user_id` in the room of a `tbo` document.
+pub fn owner(tbo: &Value) -> Option<&str> {
+    tbo["owner_account_user_id"].as_str().filter(|id| !id.is_empty())
 }
 
 /// The room id of the `tbo` document of a Dot.
@@ -49,6 +117,91 @@ pub fn messages(page: &Value, own: &str) -> Vec<NormalizedMessage> {
         .collect()
 }
 
+/// What the Dot composer (`{editors, text}` as the page reports it) needs before a send.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ComposerPlan {
+    Ready,
+    /// Somebody's draft is in it: save it, send, put it back (never a refusal).
+    SaveDraft(String),
+    /// No single editor to type into.
+    Unavailable,
+}
+
+pub fn composer_plan(state: &Value) -> ComposerPlan {
+    if state["editors"] != 1 {
+        return ComposerPlan::Unavailable;
+    }
+    let draft = state["text"].as_str().unwrap_or_default();
+    if draft.chars().all(|c| c.is_whitespace() || c == '\u{200b}') {
+        ComposerPlan::Ready
+    } else {
+        ComposerPlan::SaveDraft(draft.trim_end_matches('\n').to_owned())
+    }
+}
+
+/// The room answer has more messages than the page of it that was read.
+pub fn more_before(page: &Value) -> bool {
+    !page["prev_cursor"].is_null() || !page["next_cursor"].is_null()
+}
+
+/// The session list with the account's Dots first, no id twice, at most `limit` rows.
+pub fn with_dots(dots: Vec<String>, chats: Vec<String>, limit: usize) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    dots.into_iter().chain(chats).filter(|id| seen.insert(id.clone())).take(limit).collect()
+}
+
+/// The listing answer: the chats that could not be listed (a cooldown, a cache miss) do not hide
+/// the Dots that could (fail open); with no Dot the chat error stands.
+pub fn listing<E>(dots: Vec<String>, chats: Result<Vec<String>, E>, limit: usize) -> Result<Vec<String>, E> {
+    match chats {
+        Ok(chats) => Ok(with_dots(dots, chats, limit)),
+        Err(_) if !dots.is_empty() => Ok(with_dots(dots, Vec::new(), limit)),
+        Err(error) => Err(error),
+    }
+}
+
+fn squash(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The id of the message a send put into the room: the first own row of `rows` (`[{id, own, text}]`,
+/// as the page renders them, oldest first) that was not there `before` and says `text` (whitespace
+/// aside). `None` while it has not shown up.
+pub fn receipt(before: &Value, rows: &Value, text: &str) -> Option<String> {
+    let known: std::collections::HashSet<&str> =
+        before.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let wanted = squash(text);
+    rows.as_array()?
+        .iter()
+        .filter(|row| row["own"] == true)
+        .filter_map(|row| Some((row["id"].as_str()?, row["text"].as_str()?)))
+        .find(|(id, said)| !id.is_empty() && !known.contains(id) && squash(said) == wanted)
+        .map(|(id, _)| id.to_owned())
+}
+
+/// The rows the Dot page renders (`[{id, own, text}]`, oldest first) as transcript rows: the read that
+/// needs no request. Rows the page has not rendered (off screen, no text yet) are left out.
+pub fn rendered(rows: &Value) -> Vec<NormalizedMessage> {
+    rows.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let (id, text) = (row["id"].as_str().filter(|s| !s.is_empty())?, row["text"].as_str().filter(|s| !s.trim().is_empty())?);
+            Some(NormalizedMessage {
+                id: id.to_owned(),
+                role: if row["own"] == true { Role::User } else { Role::Assistant },
+                text: text.to_owned(),
+                attachments: Vec::new(),
+                create_time: None,
+                model: None,
+                phase: None,
+                completion_status: None,
+                end_turn: None,
+            })
+        })
+        .collect()
+}
+
 /// `2026-12-19T14:32:11.123456Z` as Unix seconds (None when it does not parse).
 fn seconds(stamp: &str) -> Option<f64> {
     let date = chrono::DateTime::parse_from_rfc3339(stamp).ok()?;
@@ -63,21 +216,166 @@ mod tests {
     const UUID: &str = "11111111-2222-4333-8444-555555555555";
     const TAIL: &str = "0123456789abcdef0123456789abcdef";
 
+    const HEX64: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     #[test]
     fn table_only_a_dots_path_names_a_dot() {
         let ok = format!("/dots/{UUID}~{TAIL}");
+        // The prefix is 64 hex digits on some accounts (pro100, 20.12), a UUID on others (maha).
+        let hex = format!("/dots/{HEX64}~{TAIL}");
         for (path, expected) in [
             (ok.clone(), Some(format!("{UUID}~{TAIL}"))),
+            (hex.clone(), Some(format!("{HEX64}~{TAIL}"))),
             ("/dots/home".to_owned(), None),
             (format!("/dots/{UUID}"), None),
             (format!("/dots/{UUID}~short"), None),
             (format!("/dots/{UUID}~{}", TAIL.to_uppercase()), None),
+            (format!("/dots/{}~{TAIL}", &HEX64[1..]), None),
             (format!("/c/{UUID}"), None),
             (format!("/dots/{UUID}~{TAIL}/extra"), None),
             ("/".to_owned(), None),
         ] {
             assert_eq!(parse_path(&path).map(str::to_owned), expected, "{path}");
         }
+    }
+
+    #[test]
+    fn table_a_dot_is_a_session_that_maps_to_its_page_and_back() {
+        for tbo in [format!("{UUID}~{TAIL}"), format!("{HEX64}~{TAIL}")] {
+            let session = session_id(&tbo).unwrap();
+            assert!(session.starts_with("dot_") && !session.contains('~'), "{session}");
+            assert!(session.len() <= 128 && session.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+            assert_eq!(tbo_id(&session).as_deref(), Some(tbo.as_str()));
+            assert!(is_session(&session));
+            assert_eq!(path(&session), format!("/dots/{tbo}"));
+            assert_eq!(remote_of_path(&path(&session)).as_deref(), Some(session.as_str()));
+        }
+        assert_eq!(session_id("nope~nope"), None);
+        for other in [UUID, "dot_x_y", "dot_", &format!("dot_{UUID}")] {
+            assert!(!is_session(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn table_classic_chats_keep_their_c_path() {
+        assert_eq!(path(UUID), format!("/c/{UUID}"));
+        for (page, expected) in [
+            (format!("/c/{UUID}"), Some(UUID.to_owned())),
+            ("/".to_owned(), None),
+            ("/dots/home".to_owned(), None),
+            ("/c/".to_owned(), None),
+            ("/c/a~b".to_owned(), None),
+            ("/space".to_owned(), None),
+        ] {
+            assert_eq!(remote_of_path(&page), expected, "{page}");
+        }
+    }
+
+    #[test]
+    fn table_the_tbo_list_names_the_dots_primary_first() {
+        let list = json!({"cursor": null, "items": [
+            {"id": format!("{UUID}~{TAIL}"), "is_primary": false, "status": "active"},
+            {"id": format!("{HEX64}~{TAIL}"), "is_primary": true, "status": "active"},
+            {"id": format!("{HEX64}~{TAIL}"), "is_primary": true},
+            {"id": "broken", "is_primary": true},
+            {"id": format!("{UUID}~{}", "f".repeat(32)), "status": "deleted"},
+        ]});
+        assert_eq!(sessions(&list), vec![session_id(&format!("{HEX64}~{TAIL}")).unwrap(), session_id(&format!("{UUID}~{TAIL}")).unwrap()]);
+        for bad in [json!({}), json!({"items": 3}), json!(null)] {
+            assert!(sessions(&bad).is_empty(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_owner_comes_from_the_tbo_document() {
+        assert_eq!(owner(&json!({"owner_account_user_id": "user-abc"})), Some("user-abc"));
+        assert_eq!(owner(&json!({"owner_account_user_id": ""})), None);
+        assert_eq!(owner(&json!({})), None);
+    }
+
+    #[test]
+    fn table_a_draft_in_the_composer_is_saved_not_refused() {
+        use ComposerPlan::*;
+        for (state, expected) in [
+            (json!({"editors": 1, "text": ""}), Ready),
+            (json!({"editors": 1, "text": "\n\u{200b} "}), Ready),
+            (json!({"editors": 1, "text": null}), Ready),
+            (json!({"editors": 1, "text": "someone typed\n"}), SaveDraft("someone typed".into())),
+            (json!({"editors": 1, "text": "two\nlines"}), SaveDraft("two\nlines".into())),
+            (json!({"editors": 0, "text": null}), Unavailable),
+            (json!({"editors": 2, "text": ""}), Unavailable),
+            (json!({}), Unavailable),
+        ] {
+            assert_eq!(composer_plan(&state), expected, "{state}");
+        }
+    }
+
+    #[test]
+    fn table_dots_lead_the_session_list_within_the_limit() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        for (dots, chats, limit, expected) in [
+            (s(&["d"]), s(&["a", "b"]), 10, s(&["d", "a", "b"])),
+            (s(&["d"]), s(&["a", "b"]), 2, s(&["d", "a"])),
+            (s(&[]), s(&["a"]), 5, s(&["a"])),
+            (s(&["d", "d"]), s(&["d", "a"]), 5, s(&["d", "a"])),
+            (s(&["d"]), s(&[]), 0, s(&[])),
+        ] {
+            assert_eq!(with_dots(dots.clone(), chats.clone(), limit), expected, "{dots:?} {chats:?} {limit}");
+        }
+    }
+
+    #[test]
+    fn table_a_failed_chat_listing_does_not_hide_the_dots() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(listing(s(&["d"]), Ok::<_, &str>(s(&["a"])), 5), Ok(s(&["d", "a"])));
+        assert_eq!(listing(s(&["d"]), Err("cooldown"), 5), Ok(s(&["d"])));
+        assert_eq!(listing(s(&[]), Err::<Vec<String>, _>("cooldown"), 5), Err("cooldown"));
+        assert_eq!(listing(s(&[]), Ok::<_, &str>(s(&["a"])), 5), Ok(s(&["a"])));
+    }
+
+    #[test]
+    fn table_rendered_rows_become_a_transcript_without_blanks() {
+        let rows = json!([
+            {"id": "a", "own": true, "text": "hi"},
+            {"id": "b", "own": false, "text": "hello"},
+            {"id": "c", "own": false, "text": "  "},
+            {"id": "", "own": true, "text": "x"},
+            {"own": true, "text": "x"},
+        ]);
+        let got: Vec<_> = rendered(&rows).into_iter().map(|m| (m.id, m.role, m.text)).collect();
+        assert_eq!(got, vec![("a".into(), Role::User, "hi".into()), ("b".into(), Role::Assistant, "hello".into())]);
+        assert!(rendered(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn table_a_cursor_means_older_messages_were_left_out() {
+        for (page, expected) in [
+            (json!({"items": [], "prev_cursor": null, "next_cursor": null}), false),
+            (json!({"items": []}), false),
+            (json!({"prev_cursor": "abc"}), true),
+            (json!({"next_cursor": "abc"}), true),
+        ] {
+            assert_eq!(more_before(&page), expected, "{page}");
+        }
+    }
+
+    #[test]
+    fn table_the_receipt_is_the_new_own_row_with_the_sent_text() {
+        let rows = json!([
+            {"id": "old", "own": true, "text": "hello  there"},
+            {"id": "dot1", "own": false, "text": "hello there"},
+            {"id": "new", "own": true, "text": "hello\nthere "},
+        ]);
+        for (before, text, expected) in [
+            (json!(["old"]), "hello there", Some("new")),
+            (json!([]), "hello there", Some("old")),
+            (json!(["old", "new"]), "hello there", None),
+            (json!(["old"]), "other", None),
+        ] {
+            assert_eq!(receipt(&before, &rows, text).as_deref(), expected, "{before} {text}");
+        }
+        assert_eq!(receipt(&json!([]), &json!({}), "x"), None);
+        assert_eq!(receipt(&json!(null), &json!([{"id": "", "own": true, "text": "x"}]), "x"), None);
     }
 
     #[test]

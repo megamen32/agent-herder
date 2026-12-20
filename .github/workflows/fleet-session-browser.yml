@@ -116,6 +116,17 @@ jobs:
           /usr/bin/python3 -uB tests/native/model_picker_smoke.py \
             --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
             --output "$RUNNER_TEMP/browser-model-picker"
+      - name: Unit-test the fake ChatGPT Dot (pure room state, no I/O)
+        run: node --test tests/native/fixture_dots.test.mjs
+      - name: List, read and send into a ChatGPT Dot through the fake bezbrowser
+        shell: bash
+        run: |
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/index.mjs"
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/herder-playwright-browsers"
+          sudo install -d -m 700 -o "$(id -u)" "/run/user/$(id -u)"
+          /usr/bin/python3 -uB tests/native/dots_smoke.py \
+            --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
+            --output "$RUNNER_TEMP/browser-dots"
       - name: Unit-test the fake bezbrowser decisions (pure core, no I/O)
         run: node --test tests/native/fake_bezbrowser_core.test.mjs
       - name: Two turns through the fake bezbrowser (the server transport)
