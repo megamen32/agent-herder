@@ -53,6 +53,11 @@ async fn auto_continue_settles_a_flapping_page_probe_from_history() {
 }
 
 #[tokio::test]
+async fn auto_continue_repeated_markdown_failure_does_not_complete() {
+    run(Case::RepeatedFailure).await;
+}
+
+#[tokio::test]
 async fn auto_continue_reports_to_parent_without_owner_gate() {
     run(Case::Limit).await;
     run(Case::Question).await;
