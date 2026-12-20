@@ -16,7 +16,8 @@ pub(super) fn capabilities(config: &Config) -> Value {
     let methods = methods::available(provider, transport == "bezbrowser");
     crate::adapters::ahap_dispatch::manifest::browser_init(
         json!({"harness":provider.name(),"name":match provider { Provider::ChatGpt => "ChatGPT", Provider::DeepSeek => "DeepSeek", Provider::Zai => "Z.ai" },
-        "capabilities":{"concurrentReads":true,"singleTurn":false,"liveEmptyValid":matches!(provider, Provider::ChatGpt | Provider::Zai),"liveCache":matches!(provider, Provider::ChatGpt | Provider::Zai),"noSessionConvert":matches!(provider, Provider::ChatGpt | Provider::Zai),"quotaFallback":true,"nativeProtocol":transport,"methods":methods,"deliveryModes":["queue"],
+        "capabilities":{"concurrentReads":true,"singleTurn":false,"liveEmptyValid":matches!(provider, Provider::ChatGpt | Provider::Zai),"liveCache":matches!(provider, Provider::ChatGpt | Provider::Zai),"noSessionConvert":matches!(provider, Provider::ChatGpt | Provider::Zai),"quotaFallback":true,"nativeProtocol":transport,"methods":&methods,"deliveryModes":["queue"],
+        "registryArchive":methods::registry_archive(provider),
         "controlCapabilities":{"cancelTurn":true,"permissionReply":false,"steer":false},
         "browserFeatures":{"projects":false,"modelSwitch":matches!(provider, Provider::ChatGpt),"attachments":true,
             "accountArchiveViaCdp":methods.contains(&"archiveSession"),
@@ -24,4 +25,23 @@ pub(super) fn capabilities(config: &Config) -> Value {
             "attachmentCaptionRequired":provider.requires_attachment_caption(),
             "maxAttachments":crate::domain::attachment::MAX_ATTACHMENTS,"maxAttachmentBytes":super::super::MAX_ATTACHMENT_BYTES}}}),
     )
+}
+
+#[test]
+fn chatgpt_archive_is_declared_as_a_registry_hide() {
+    for provider in [Provider::ChatGpt, Provider::Zai, Provider::DeepSeek] {
+        let manifest = capabilities(&super::tests::config(provider));
+        let declared = &manifest["capabilities"];
+        let native: Vec<&str> = declared["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|method| method.as_str().unwrap())
+            .collect();
+        assert_eq!(declared["registryArchive"], provider == Provider::ChatGpt);
+        // A direct-cdp adapter archives nothing natively, on any provider.
+        assert!(!native.contains(&"archiveSession"));
+        assert_eq!(declared["browserFeatures"]["accountArchiveViaCdp"], false);
+        assert!(native.contains(&"sendMessage"));
+    }
 }
