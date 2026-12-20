@@ -4,15 +4,24 @@
 use std::time::Duration;
 
 /// What the probe asks the page; the JSON string it answers is read by `ready`.
-pub(super) const PROBE: &str = "/* herder.open-ready */ JSON.stringify({path: location.pathname, editor: !!document.querySelector('[contenteditable=\"true\"][role=\"textbox\"],#prompt-textarea,textarea#prompt-textarea')})";
+pub(super) const PROBE: &str = "/* herder.open-ready */ JSON.stringify({path: location.pathname, rs: document.readyState, form: !!document.querySelector('form'), editor: !!document.querySelector('[contenteditable=\"true\"][role=\"textbox\"],#prompt-textarea,textarea#prompt-textarea')})";
 
 const STEP: Duration = Duration::from_millis(250);
 const LIMIT: Duration = Duration::from_secs(12);
 
-/// Pure: the probe's answer says the tab is a home page with a composer.
+/// Pure: the probe's answer (a JSON string, or the object itself) says the tab is a home page with a composer.
 pub(super) fn ready(answer: &serde_json::Value) -> bool {
-    let parsed: Option<serde_json::Value> = answer.as_str().and_then(|text| serde_json::from_str(text).ok());
+    let parsed: Option<serde_json::Value> = match answer {
+        serde_json::Value::String(text) => serde_json::from_str(text).ok(),
+        serde_json::Value::Object(_) => Some(answer.clone()),
+        _ => None,
+    };
     parsed.is_some_and(|v| v["path"] == "/" && v["editor"] == true)
+}
+
+/// Pure: what the diag line says about the last answer when the wait gives up (printable ASCII, short).
+pub(super) fn describe(answer: &serde_json::Value) -> String {
+    answer.to_string().chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(160).collect()
 }
 
 /// Pure: how long to sleep before the next probe; `None` once the allowance is spent.
@@ -35,10 +44,19 @@ mod tests {
             (json!(r#"{"path":"/dots/home","editor":true}"#), false),
             (json!("not json"), false),
             (json!(null), false),
-            (json!({"path":"/","editor":true}), false),
+            (json!({"path":"/","editor":true}), true),
+            (json!({"path":"/chat","editor":true}), false),
         ] {
             assert_eq!(ready(&answer), expected, "{answer}");
         }
+    }
+
+    #[test]
+    fn table_the_last_answer_is_described_short_and_printable() {
+        assert_eq!(describe(&serde_json::json!(r#"{"path":"/","editor":false}"#)), r#""{\"path\":\"/\",\"editor\":false}""#);
+        assert_eq!(describe(&serde_json::json!(null)), "null");
+        assert!(describe(&serde_json::json!("x\n".repeat(400))).len() <= 160);
+        assert!(!describe(&serde_json::json!("a\u{7}b")).contains('\u{7}'));
     }
 
     #[test]
