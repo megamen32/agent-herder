@@ -68,9 +68,14 @@ async fn observe_inner(
     let browser = config.browser_id.as_deref().ok_or(RpcError::Unavailable)?;
     let display = params["statusOnly"] == true;
     let session = session_id(params)?;
+    let mut turn = None;
     // A finished conversation is sampled through a short lease, never through the cached writer.
     if let Some(sessions) = sessions {
         sessions.release_finished_writer(config).await;
+        if display && let Some(reader) = sessions.watchdog_reader(config, id)? {
+            // The status answer reads a mounted tab elsewhere; the turn still comes from our own stream.
+            turn = reader.page_signals(id).await.and_then(|s| s.turn.label());
+        }
         if !display && let Some(reader) = sessions.watchdog_reader(config, id)? {
             let mut value = sample(reader, id, session).await;
             // The page's own stream, when our lease has its script: the turn's end without a guess from the DOM.
@@ -120,7 +125,11 @@ async fn observe_inner(
         crate::adapters::browser::BrowserActivity::Idle => "idle",
         crate::adapters::browser::BrowserActivity::Unknown => "unknown",
     };
-    Ok(json!({"id":session,"status":status,"input":null,"assistant":assistant}))
+    let mut value = json!({"id":session,"status":status,"input":null,"assistant":assistant});
+    if let Some(label) = turn {
+        value["turn"] = json!(label);
+    }
+    Ok(value)
 }
 
 async fn sample(

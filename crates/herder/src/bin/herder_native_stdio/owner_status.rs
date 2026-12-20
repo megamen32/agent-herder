@@ -37,9 +37,14 @@ pub(super) fn snapshot(
         .as_str()
         .filter(|s| !s.is_empty())
         .map(|s| excerpt(s, 160));
-    json!({"status":status, "runtimeStatus":status, "assistant":assistant,
+    let mut out = json!({"status":status, "runtimeStatus":status, "assistant":assistant,
         "provider":provider, "source":"page_cache", "complete":false,
-        "limitations":["Page cache only; provider failure history is unavailable."]})
+        "limitations":["Page cache only; provider failure history is unavailable."]});
+    // The turn as the page's own stream reports it, when the runner holds that tab.
+    if let Some(turn) = value["turn"].as_str().and_then(herder::adapters::chatgpt::network_events::known_label) {
+        out["turn"] = json!(turn);
+    }
+    out
 }
 
 #[test]
