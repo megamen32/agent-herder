@@ -21,7 +21,7 @@ pub fn run_views(app: &WorkflowApplication) -> Result<Vec<RunView>, String> {
             phase: ask_run::phase(&job.state),
             args: job.metadata.as_ref().map_or(serde_json::Value::Null, |metadata| metadata["args"].clone()),
             result: job.result.clone().unwrap_or(serde_json::Value::Null),
-            refusal: job.result.as_ref().map_or(serde_json::Value::Null, ask_delivery::refusal_in),
+            dispatches: job.result.as_ref().map_or_else(Vec::new, ask_delivery::dispatches_of),
         })
         .collect())
 }

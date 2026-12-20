@@ -46,7 +46,10 @@ impl ApplicationPort for Port {
             };
             self.log.lock().expect("log is not poisoned").push(record);
             Some(if self.refuse {
-                CallToolResult::structured_error(json!({"code": "session_unbound"}))
+                // The production shape: `delivery_refused` with the actionable reason in `reason`.
+                CallToolResult::structured_error(
+                    json!({"code": "delivery_refused", "effect": "none", "reason": "mode_requires_idle"}),
+                )
             } else {
                 CallToolResult::structured(json!({"outcome": "confirmed"}))
             })
@@ -173,13 +176,45 @@ async fn autopilot_ask_refused_by_the_role_session_is_recorded_as_not_sent_witho
     );
     assert_eq!(sent[0]["kind"], "deliver");
     assert_eq!(sent[0]["session_ref"], ROLE);
+    let refusal = json!({"code": "delivery_refused", "effect": "none", "reason": "mode_requires_idle"});
+    assert_eq!(result["dispatch"]["0:agent.ask"]["refusal"], refusal);
+    assert_eq!(ask_delivery::refusal_of(&ask_delivery::dispatches_of(&result)), refusal);
     assert_eq!(
-        result["dispatch"]["0:agent.ask"]["refusal"],
-        json!({"code": "session_unbound", "effect": "none"}),
+        ask_delivery::delivery_of(ask_run::Phase::Ended, &ask_delivery::dispatches_of(&result)),
+        ask_delivery::Delivery::NotSent,
     );
+}
+
+#[tokio::test]
+async fn autopilot_ask_retry_admitted_in_the_same_run_drops_the_earlier_refusal() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let application = application(directory.path(), true, log.clone());
+    let args = ask_run::ask_args(&ask("ask-4", ROLE), 1);
+    let source = compile_workflow(ASK_SOURCE).unwrap();
+    let StepResult::Suspended(pending) = run_step(&source, &Journal::new(), &args) else {
+        panic!("the autopilot ask source must suspend on agent.ask");
+    };
+    // The run waits on its `agent.ask` with one earlier delivery refused and not sent.
+    let refused = json!({"dispatched": false, "refusal": {"code": "delivery_refused", "effect": "none", "reason": "mode_requires_idle"}});
+    let job = application.jobs.start("workflow", run_request_key(ASK_WORKFLOW, &ask_run::run_key("ask-4", 1)), None).unwrap();
+    application
+        .jobs
+        .update(&job.id, |job| {
+            job.state = JobState::Waiting;
+            job.metadata = Some(json!({"args": args}));
+            job.result = Some(json!({"pending": [pending[0].clone()], "dispatch": {"0:agent.ask": refused}, "journal": {}}));
+        })
+        .unwrap();
+    let run_id = job.id.clone();
+    // A later delivery of the same run is admitted: its outcome is not known until it is recorded,
+    // so the earlier refusal must not still read as "not sent" while it is in flight.
+    assert!(application.record_dispatch_attempt(&run_id, &pending[0], json!({"lane": "retry"})));
+    let retried = application.jobs.get(&run_id).unwrap().unwrap().result.unwrap();
+    assert!(retried["dispatch"]["0:agent.ask"]["refusal"].is_null());
     assert_eq!(
-        ask_delivery::refusal_in(&result),
-        json!({"code": "session_unbound", "effect": "none"}),
+        ask_delivery::delivery_of(ask_run::Phase::Ended, &ask_delivery::dispatches_of(&retried)),
+        ask_delivery::Delivery::Unknown,
     );
 }
 

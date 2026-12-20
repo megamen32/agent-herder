@@ -152,12 +152,12 @@ mod tests {
             phase,
             args: ask_run::ask_args(&ask, 1),
             result,
-            refusal: Value::Null,
+            dispatches: Vec::new(),
         }
     }
 
     fn refused(key: &str, phase: ask_run::Phase, refusal: Value) -> RunView {
-        RunView { refusal, ..run(key, phase, Value::Null) }
+        RunView { dispatches: vec![json!({"dispatched": false, "refusal": refusal})], ..run(key, phase, Value::Null) }
     }
 
     fn reservation(worker: &str) -> Reservation {

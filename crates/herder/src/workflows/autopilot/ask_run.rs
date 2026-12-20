@@ -38,8 +38,8 @@ pub struct RunView {
     pub phase: Phase,
     pub args: Value,
     pub result: Value,
-    /// The structured refusal the delivery of this run got (`code`, `effect`), or `Null`.
-    pub refusal: Value,
+    /// The dispatch entries of every delivery this run made (`result.dispatch`), empty when none.
+    pub dispatches: Vec<Value>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -111,7 +111,7 @@ pub fn is_ask_job(kind: &str, request_key: &str, args: &Value) -> bool {
         phase: Phase::Open,
         args: args.clone(),
         result: Value::Null,
-        refusal: Value::Null,
+        dispatches: Vec::new(),
     };
     ask_of_run(&run).is_some()
 }
@@ -174,7 +174,7 @@ pub fn latest_attempt<'a>(runs: &'a [RunView], key: &str) -> Option<&'a RunView>
 pub fn next_attempt(runs: &[RunView], key: &str) -> Option<u32> {
     match latest_attempt(runs, key) {
         None => Some(1),
-        Some(run) => match ask_delivery::delivery_of(run.phase, &run.refusal) {
+        Some(run) => match ask_delivery::delivery_of(run.phase, &run.dispatches) {
             Delivery::NotSent => Some(attempt_of(run) + 1).filter(|next| *next <= MAX_ATTEMPTS),
             Delivery::Sent | Delivery::Unknown => None,
         },
@@ -203,7 +203,7 @@ mod tests {
             phase,
             args: ask_args(ask, 1),
             result,
-            refusal: Value::Null,
+            dispatches: Vec::new(),
         }
     }
 
@@ -315,15 +315,27 @@ mod tests {
         }
     }
 
-    fn attempt(item: &Ask, number: u32, phase: Phase, refusal: Value) -> RunView {
+    fn attempt(item: &Ask, number: u32, phase: Phase, dispatches: Vec<Value>) -> RunView {
         RunView {
             kind: "workflow".into(),
             request_key: run_request_key(ASK_WORKFLOW, &run_key(&item.key, number)),
             phase,
             args: ask_args(item, number),
             result: Value::Null,
-            refusal,
+            dispatches,
         }
+    }
+
+    fn not_sent() -> Value {
+        json!({"dispatched": false, "refusal": {"code": "delivery_refused", "effect": "none", "reason": "mode_requires_idle"}})
+    }
+
+    fn unknown() -> Value {
+        json!({"dispatched": false, "refusal": {"code": "outcome_unknown", "effect": "unknown"}})
+    }
+
+    fn landed() -> Value {
+        json!({"dispatched": true, "refusal": null, "turn_id": "t1"})
     }
 
     #[test]
@@ -345,35 +357,43 @@ mod tests {
         let cases = [(1, "k"), (2, "k:attempt:2"), (3, "k:attempt:3")];
         for (number, key) in cases {
             assert_eq!(run_key(&item.key, number), key, "attempt {number}");
-            let run = attempt(&item, number, Phase::Open, Value::Null);
+            let run = attempt(&item, number, Phase::Open, Vec::new());
             assert_eq!(ask_of_run(&run), Some(item.clone()), "attempt {number} identity");
             assert_eq!(attempt_of(&run), number);
         }
-        let legacy = RunView { args: json!({"autopilot_ask": "k", "session": "s", "role": "leader", "prompt": "p"}), ..attempt(&item, 1, Phase::Open, Value::Null) };
+        let legacy = RunView { args: json!({"autopilot_ask": "k", "session": "s", "role": "leader", "prompt": "p"}), ..attempt(&item, 1, Phase::Open, Vec::new()) };
         assert_eq!(attempt_of(&legacy), 1, "a run admitted before attempts existed is attempt 1");
     }
 
     #[test]
     fn autopilot_ask_run_next_attempt_table() {
         let item = ask("k", "s", Role::Leader);
-        let not_sent = json!({"code": "refused:mode_requires_idle", "effect": "none"});
-        let unknown = json!({"code": "outcome_unknown", "effect": "unknown"});
-        let cases: [(&str, Vec<RunView>, Option<u32>); 8] = [
+        let cases: [(&str, Vec<RunView>, Option<u32>); 10] = [
             ("never admitted", vec![], Some(1)),
-            ("first attempt open", vec![attempt(&item, 1, Phase::Open, Value::Null)], None),
-            ("first attempt completed", vec![attempt(&item, 1, Phase::Completed, Value::Null)], None),
-            ("first attempt not sent", vec![attempt(&item, 1, Phase::Ended, not_sent.clone())], Some(2)),
+            ("first attempt open", vec![attempt(&item, 1, Phase::Open, vec![])], None),
+            ("first attempt completed", vec![attempt(&item, 1, Phase::Completed, vec![])], None),
+            ("first attempt not sent", vec![attempt(&item, 1, Phase::Ended, vec![not_sent()])], Some(2)),
             ("second attempt not sent", vec![
-                attempt(&item, 1, Phase::Ended, not_sent.clone()),
-                attempt(&item, 2, Phase::Ended, not_sent.clone()),
+                attempt(&item, 1, Phase::Ended, vec![not_sent()]),
+                attempt(&item, 2, Phase::Ended, vec![not_sent()]),
             ], Some(3)),
             ("last attempt not sent", vec![
-                attempt(&item, 1, Phase::Ended, not_sent.clone()),
-                attempt(&item, 2, Phase::Ended, not_sent.clone()),
-                attempt(&item, 3, Phase::Ended, not_sent.clone()),
+                attempt(&item, 1, Phase::Ended, vec![not_sent()]),
+                attempt(&item, 2, Phase::Ended, vec![not_sent()]),
+                attempt(&item, 3, Phase::Ended, vec![not_sent()]),
             ], None),
-            ("unknown outcome is never resent", vec![attempt(&item, 1, Phase::Ended, unknown)], None),
-            ("ended without refusal is never resent", vec![attempt(&item, 1, Phase::Ended, Value::Null)], None),
+            ("unknown outcome is never resent", vec![attempt(&item, 1, Phase::Ended, vec![unknown()])], None),
+            ("ended without delivery is never resent", vec![attempt(&item, 1, Phase::Ended, vec![])], None),
+            (
+                "refused then landed in the same run is never resent",
+                vec![attempt(&item, 1, Phase::Ended, vec![not_sent(), landed()])],
+                None,
+            ),
+            (
+                "refused then unknown in the same run is never resent",
+                vec![attempt(&item, 1, Phase::Ended, vec![not_sent(), unknown()])],
+                None,
+            ),
         ];
         for (name, runs, expected) in cases {
             assert_eq!(next_attempt(&runs, "k"), expected, "{name}");
@@ -384,8 +404,8 @@ mod tests {
     fn autopilot_ask_run_receipt_uses_the_completed_attempt() {
         let item = ask("k", "s", Role::Leader);
         let runs = [
-            attempt(&item, 1, Phase::Ended, json!({"code": "refused:mode_requires_idle", "effect": "none"})),
-            RunView { result: json!("late answer"), ..attempt(&item, 2, Phase::Completed, Value::Null) },
+            attempt(&item, 1, Phase::Ended, vec![not_sent()]),
+            RunView { result: json!("late answer"), ..attempt(&item, 2, Phase::Completed, vec![]) },
         ];
         assert_eq!(
             receipt_for(&runs, "k").map(|receipt| receipt.body),
