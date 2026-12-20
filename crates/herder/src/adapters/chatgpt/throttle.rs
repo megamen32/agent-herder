@@ -114,6 +114,13 @@ pub(super) async fn read_admission(profile: &str, op: &str) -> Option<Option<Fil
     admission_with(profile, matches!(op, "read" | "list" | "activity")).await
 }
 
+/// A conversation read through a browser profile never makes a request of its own: the site answers
+/// our own `GET conversations/<id>` with 429 (a `Retry-After` of ~20 s on every one), while the page's
+/// own load of the same chat passes. It takes what the page has already loaded and otherwise misses.
+pub(super) fn read_cache_only(op: &str, watchdog_cache_only: bool, bezbrowser: bool) -> bool {
+    op == "read" && (watchdog_cache_only || bezbrowser)
+}
+
 /// The page itself saw a 429 on its answer stream: back our own reads off like after one of ours.
 /// Does nothing while a cooldown is already running (the answer is `Some(None)` then).
 pub(super) async fn page_rate_limited(profile: &str) {
@@ -331,6 +338,22 @@ mod tests {
         assert!(backoff(1, 42, None, 0) > 1200);
         assert_eq!(backoff(255, u64::MAX, None, 0), 9600);
         assert_eq!(backoff(2, 0, Some("12000"), 0), 12000);
+    }
+
+    #[test]
+    fn table_a_browser_read_of_a_conversation_never_fetches_by_itself() {
+        for (op, watchdog, bezbrowser, expected) in [
+            ("read", false, true, true),
+            ("read", true, true, true),
+            ("read", true, false, true),
+            ("read", false, false, false),
+            ("list", false, true, false),
+            ("activity", false, true, false),
+            ("baseline", false, true, false),
+            ("receipt", false, true, false),
+        ] {
+            assert_eq!(read_cache_only(op, watchdog, bezbrowser), expected, "{op} {watchdog} {bezbrowser}");
+        }
     }
 
     #[test]

@@ -315,9 +315,7 @@ pub(super) async fn admit(
     if reader.cdp.is_bezbrowser() && request::mounted_followup(r) {
         return Ok(Admission::Native(None));
     }
-    let cache_only = op == "read"
-        && (r["watchdogCacheOnly"] == true
-            || (reader.cdp.is_bezbrowser() && r["displayOnly"] == true));
+    let cache_only = throttle::read_cache_only(op, r["watchdogCacheOnly"] == true, reader.cdp.is_bezbrowser());
     let gated = !cache_only
         && reader.cdp.is_bezbrowser()
         && throttle::needs_gate(op, !r["recovery"].is_null());
