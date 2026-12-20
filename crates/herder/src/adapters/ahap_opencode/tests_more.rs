@@ -88,7 +88,7 @@ fn remote_codex_create_options_reach_only_a_capable_executor() {
         serde_json::from_slice(&fs::read(current.0.join("trace.create")).unwrap()).unwrap();
     assert_eq!(
         wire,
-        json!({"name":"fixture","cwd":"/target/project","model":"gpt-6.2-sol","reasoningEffort":"low","serviceTier":"normal"})
+        json!({"name":"Чат key","cwd":"/target/project","model":"gpt-6.2-sol","reasoningEffort":"low","serviceTier":"normal"})
     );
 }
 #[test]
@@ -117,7 +117,7 @@ fn opencode_model_and_cwd_use_create_session() {
         serde_json::from_slice(&fs::read(fixture.0.join("trace.create")).unwrap()).unwrap();
     assert_eq!(
         wire,
-        json!({"name":"fixture","cwd":"/target/project","model":"opencodex/gpt-5.6-sol"})
+        json!({"name":"Чат key","cwd":"/target/project","model":"opencodex/gpt-5.6-sol"})
     );
     assert!(
         fs::read_to_string(fixture.0.join("trace"))
@@ -573,5 +573,26 @@ async fn zcode_lost_ack_recovery_uses_only_bounded_native_reads() {
             .filter(|method| *method == "getSessionMessages")
             .count(),
         2
+    );
+}
+
+#[test]
+fn chats_created_with_different_first_prompts_get_their_own_titles() {
+    let mut titles = Vec::new();
+    for (session, prompt) in [
+        ("chat-a", "Проверь очередь релизов на сервере"),
+        ("chat-b", "Сравни тарифы облака для отдела"),
+    ] {
+        let (fixture, adapter) =
+            setup_with_policy("success", "chatgpt", SendMode::Queue, session).unwrap();
+        adapter.create_root_bounded("create", prompt).unwrap();
+        let options: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(fixture.0.join("trace.create")).unwrap())
+                .unwrap();
+        titles.push(options["name"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(
+        titles,
+        ["Проверь очередь релизов на сервере", "Сравни тарифы облака для отдела"]
     );
 }

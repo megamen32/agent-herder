@@ -153,7 +153,7 @@ impl Sessions {
                 observed::session(
                     config,
                     &config.provider.public_route(id),
-                    id,
+                    &crate::domain::session_title::session_title(None, None, id),
                     BrowserActivity::Unknown,
                     Some(id),
                 )

@@ -12,7 +12,7 @@ impl BoundedFreshRootCreate for AhapOpenCode {
     fn create_root_with_options(
         &self,
         key: &str,
-        _prompt: &str,
+        prompt: &str,
         options: &crate::application::scoped_stop::CodexCreateOptions,
     ) -> Result<SessionAddress, SubmitError> {
         if !self.mutation_ready() || !self.client.supports("createSession") || !valid_native_id(key)
@@ -21,7 +21,10 @@ impl BoundedFreshRootCreate for AhapOpenCode {
                 reason: "invalid request key".into(),
             });
         }
-        let mut native = json!({"name":options.name.as_ref().unwrap_or(&self.name), "cwd":options.cwd.as_deref().map(std::path::Path::new).unwrap_or(self.cwd.as_path())});
+        let name = options.name.clone().unwrap_or_else(|| {
+            crate::domain::session_title::session_title(None, Some(prompt), key)
+        });
+        let mut native = json!({"name":name, "cwd":options.cwd.as_deref().map(std::path::Path::new).unwrap_or(self.cwd.as_path())});
         if self.policy.harness == "opencode"
             && options.model.is_some()
             && self.capabilities()["nativeProtocol"].as_str() != Some("v2")
