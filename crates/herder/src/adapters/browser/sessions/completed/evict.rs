@@ -30,7 +30,7 @@ fn empty_composer(v: &Value) -> bool {
 /// Herder's orphaned draft (its marker is set and no record is left) or an untouched home page.
 fn home(v: &Value) -> bool {
     settled(v)
-        && v["href"] == "https://chatgpt.com/"
+        && matches!(v["href"].as_str(), Some("https://chatgpt.com/" | "https://chatgpt.com/chat"))
         && (v["marker"].is_string() || empty_composer(v))
 }
 
@@ -168,6 +168,9 @@ mod tests {
             (json!({"marker": null, "editors": []}), false),
             (json!({"href": format!("https://chatgpt.com/c/{REMOTE}")}), false),
             (json!({"href": "https://chatgpt.com/?model=x"}), false),
+            (json!({"href": "https://chatgpt.com/chat"}), true),
+            (json!({"href": "https://chatgpt.com/chat", "marker": null, "editors": [12]}), false),
+            (json!({"href": "https://chatgpt.com/chatx"}), false),
             (json!({"href": "https://example.org/"}), false),
         ] {
             let mut v = probe(home);
