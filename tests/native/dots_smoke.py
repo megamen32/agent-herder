@@ -89,7 +89,11 @@ def run(bins, output):
                 snapshot = fixture.call("snapshot")
             exact((snapshot["dots"]["editor"] or "").strip(), DRAFT, "the draft is back in the composer")
             record["phase"] = "read the reply"
-            after = texts(rpc.call("getSessionMessages", {"id": session, "limit": 20}))
+            rows = rpc.call("getSessionMessages", {"id": session, "limit": 20})
+            after = texts(rows)
+            # herder confirms a delivery by finding its receipt id in a later read of the room.
+            check(sent["nativeInputMessageId"] in [row.get("id") for row in rows],
+                  f"the receipt {sent['nativeInputMessageId']} is not a message of the room")
             exact(after[-2:], [("user", TEXT), ("assistant", "Dot heard: " + TEXT)], "the send and the Dot's reply")
             exact(snapshot["unexpected"], [], "unexpected browser requests")
             record.update(status="PASS", phase="complete")
