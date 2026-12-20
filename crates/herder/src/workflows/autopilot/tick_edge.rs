@@ -190,6 +190,9 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
             target_id: "bezbrowser".into(),
         };
         // Each account has its own pace: its pause and its per-chat read times are stored under its profile.
+        // `active` is read before the sweep turn is waited for, so it can be a little stale: a run that starts
+        // while this tick waits is seen by the next sweep. It only picks the per-chat interval of this sweep
+        // (the shorter one for an open run), so a stale list delays or shortens one read at most.
         let active = active_chats(&app.workflows, &account.profile).map_err(|error| error.to_string())?;
         let outcome = cron::tick(true, &store, crate::workflows::util::unix_ms, &cron::SWEEP_TURN, binding.mcp.clone(), identity.clone(), &account.profile, &account.account, &active)
             .await
@@ -205,7 +208,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         swept = true;
         // A paused account settles no chat: the failed reads of this sweep send nothing and write nothing.
         // The sweep that starts the pause still warns about each chat, then names the pause and its reason.
-        if sweep.backoff.until_ms > now_ms {
+        if cron::paused_after_sweep(&sweep) {
             warnings.extend(cron::paused_sweep_warnings(&account.profile, &sweep));
             continue;
         }
@@ -353,7 +356,7 @@ async fn settle(
     })
     .await
     .map_err(|error| error.to_string())?;
-    let fresh = entry.as_deref() == Some("");
+    let fresh = baseline::fresh_read(record.cursor.as_deref(), entry.as_deref());
     warnings.extend(visibility::incomplete_warning(chat, reading, effective.cursor.as_deref(), fresh, &record.runtime.own_ids));
     if settled == Settled::Conflict {
         warnings.push(format!("chat {chat}: state changed during the sweep; retried on the next minute"));
@@ -422,6 +425,7 @@ mod tests {
             listed: 3,
             last_failure: None,
             waiting: vec!["waiting-a".to_owned(), "waiting-b".to_owned()],
+            at_ms: 0,
         };
         assert_eq!(
             listed_chats(&sweep),
