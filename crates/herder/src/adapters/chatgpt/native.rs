@@ -1,6 +1,6 @@
 pub(crate) fn diag_emit(line: &str) { diag::emit(line); }
-mod rendered; mod reopen; mod turn_signals; mod foreign_draft; mod network_step; mod model; mod model_step; mod receipt_step; mod diag;
-use std::{collections::HashSet, hash::{BuildHasher, RandomState}, time::Duration};
+mod dots; mod dots_page; mod rendered; mod reopen; mod turn_signals; mod foreign_draft; mod network_step; mod model; mod model_step; mod receipt_step; mod diag;
+use std::{hash::{BuildHasher, RandomState}, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -113,23 +113,12 @@ impl ChatGptReader {
         }
     }
 
-    pub async fn list_native_ids(&mut self, limit: usize) -> Result<Vec<String>, ChatGptReadError> {
-        let limit = limit.min(1000);
-        let value = self.native("list", json!({"limit": limit})).await?;
-        let ids: Vec<String> =
-            serde_json::from_value(value).map_err(|_| ChatGptReadError::InvalidResponse)?;
-        let mut seen = HashSet::new();
-        if ids.len() > limit || ids.iter().any(|id| !native_id(id) || !seen.insert(id)) {
-            return Err(ChatGptReadError::InvalidResponse);
-        }
-        Ok(ids)
-    }
-
     pub async fn session_activity(
         &mut self,
         id: &str,
     ) -> Result<BrowserActivity, ChatGptReadError> {
         check_id(id)?;
+        if super::dots::is_session(id) { return Ok(Self::dot_activity()); }
         let value = self.native("activity", json!({"id": id})).await?;
         if value["id"].as_str() != Some(id) {
             return Err(ChatGptReadError::Normalize(
@@ -148,6 +137,7 @@ impl ChatGptReader {
     /// parent on the current conversation branch. Absence is not inferred.
     pub async fn recovery_boundary(&mut self, id: &str) -> Result<Option<Value>, ChatGptReadError> {
         check_id(id)?;
+        if super::dots::is_session(id) { return Ok(None); }
         let value = self.native("recovery", json!({"id": id})).await?;
         if value.is_null() {
             return Ok(None);
@@ -169,6 +159,7 @@ impl ChatGptReader {
     ) -> Result<bool, ChatGptReadError> {
         check_id(remote)?;
         check_id(input_message_id)?;
+        if super::dots::is_session(remote) { return Ok(false); }
         let value = self
             .native(
                 "cancel",
@@ -283,6 +274,7 @@ impl ChatGptReader {
         if !self.fresh_blank || !self.cdp.owns_target() {
             return Err(ChatGptReadError::InvalidResponse);
         }
+        if super::dots::is_session(id) { self.fresh_blank = false; return self.reopen_conversation(id).await; } // no home composer needed
         self.fresh_blank = false;
         match self.native("open", json!({"id": id})).await {
             Ok(Value::Bool(true)) | Err(ChatGptReadError::Cdp(CdpError::Protocol)) => {}
@@ -370,6 +362,9 @@ impl ChatGptReader {
             return Err(BeforeSend);
         }
         validate_attachments(attachments).map_err(|_| BeforeSend)?;
+        if let Some(remote) = conversation_id.filter(|id| super::dots::is_session(id)) {
+            return if attachments.is_empty() && recovery.is_none() { self.submit_dot(remote, text).await } else { Err(BeforeSend) };
+        }
         self.verify_chat_mode().await.map_err(|_| BeforeSend)?;
         if let Some(recovery) = recovery
             && self.cdp.is_extension()
