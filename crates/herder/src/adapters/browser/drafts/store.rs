@@ -320,6 +320,19 @@ impl DraftStore {
         self.update(id, Transition::MarkUncertain)
     }
 
+    // The next inventory read may be throttled or served by a different runner.
+    pub(in super::super) fn remember_title(&self, id: &str, remote: &str, title: &str) -> io::Result<()> {
+        let (provider, dir, guard) = self.directory(false)?;
+        guard.try_lock().map_err(io::Error::from)?;
+        let mut record = read_record(&dir, provider, id)?;
+        if record.raw_remote(provider) == Some(remote) && record.title != title {
+            record.title = title.to_owned();
+            record.validate(provider, id)?;
+            save(&dir, &guard, &record)?;
+        }
+        Ok(())
+    }
+
     /// Point a confirmed ChatGPT chat at the Herder tab that now shows it, so
     /// a later owner process attaches to it for status and sends.
     pub(in super::super) fn retarget(

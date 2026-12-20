@@ -26,25 +26,19 @@ assert.ok(origin && /^[1-9]\d*$/.test(originPort));
 const { hostname } = new URL(origin);
 const fixtures = new URL("../../acceptance/native/", import.meta.url);
 const seeds = JSON.parse(await readFile(new URL("z-ai/recent-two-chats.json", fixtures)));
-const seedIds = [
-  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-];
+const seedIds = ["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"];
 const accountName = "local-" + harness + "-fixture";
 let account = accountName;
 const chats = new Map(), chatCreated = new Map();
 const sends = [], files = new Map();
 const uploads = [], downloads = [];
-const stops = [];
-const active = new Map();
+const stops = [], active = new Map();
 let holdNext = false;
 let withholdAfter = null;
 let failNext = false;
 let supersedeOnInput = null;
 let superseded = false;
-const requests = {};
-const documents = [];
-const unexpected = [];
+const requests = {}, documents = [], unexpected = [];
 for (const [i, seed] of seeds.entries()) {
   chats.set(seedIds[i], Object.values(seed.data).map(row => ({
     id: row.id, role: row.role, text: row.content,
@@ -231,6 +225,10 @@ function installPage(harness, initialRows, activeInput, supersede) {
       id: chatId(), text: composer.value ?? composer.innerText, files: uploaded.slice(), model: document.querySelector("[data-model-slug]")?.dataset.modelSlug ?? null,
     });
     history.replaceState({}, "", "/c/" + result.id);
+    if (result.sidebarHistory) {
+      localStorage.setItem('fixtureSidebar', JSON.stringify(result.sidebarHistory));
+      window.__reactRouterDataRouter = {state: {loaderData: {root: {get sidebarHistory() { return JSON.parse(localStorage.fixtureSidebar); }}}}};
+    }
     if ("value" in composer) composer.value = ""; else composer.textContent = "";
     uploaded.length = 0;
     chips.replaceChildren();
@@ -346,7 +344,8 @@ async function serve(request, response) {
       chats.get(id).push(...rows);
       if (holdNext) active.set(id, rows[0].id);
       holdNext = false;
-      return json({ id, rows, activeInput: active.get(id) ?? null });
+      const sidebarHistory = harness === 'chatgpt' && {accountId: account, chats: {offset: 0, items: inventory(), total: chats.size}};
+      return json({ id, rows, activeInput: active.get(id) ?? null, sidebarHistory });
     }
     // Both download services identify the original by file ID alone. The
     // adapter must prove chat/message membership before contacting one.

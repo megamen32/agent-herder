@@ -135,14 +135,22 @@ impl Sessions {
     }
 
     pub(in crate::adapters::browser) fn listing(config: &Config, limit: usize, native: Vec<(String, String)>) -> Result<Value, RpcError> {
-        let drafts = Self::store(config).list().map_err(stored_error)?;
+        let store = Self::store(config);
+        let drafts = store.list().map_err(stored_error)?;
         let bound: HashSet<_> = drafts.iter().filter_map(|d| d.remote_id.as_deref()).collect();
         let local = drafts.iter().map(|d| {
             let name = d.remote_id.as_ref().and_then(|route| native.iter().find(|(id, _)| id == route));
+            let title = titles::draft(config.provider, d, name.map(|(_, title)| title.as_str()));
+            if let Some((route, raw)) = name && config.provider == Provider::ChatGpt
+                && !title.is_empty() && title == raw.trim() && title != d.title
+                && store.remember_title(&d.id, route, &title).is_err()
+            {
+                eprintln!("warning: could not cache conversation title");
+            }
             observed::session(
                 config,
                 &config.provider.public_draft(d),
-                &titles::draft(config.provider, d, name.map(|(_, title)| title.as_str())),
+                &title,
                 local_activity(d),
                 d.remote_id.as_deref(),
             )
