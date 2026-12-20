@@ -1,19 +1,20 @@
 //! Writer half of the combined ZCode AHAP binary. One lease store and one generation
 //! per process; decisions come from `write_route`, and this edge only sequences I/O.
 //! Queue and steer go to the Writer; the synchronous `queue: false` path goes to
-//! `send_sync`. Until the stop-hold and supervisor crash sources reach this process,
-//! both report not held and no crash, so the Writer's own gates are the only ones.
+//! `send_sync` inside the lease journal's fence (`Store::send`), so it leaves the same
+//! journal evidence as the Writer. Writes are declared only when the human-stop hold
+//! source is wired; without it the process serves reads only (no silent write on stop).
 use super::ahap_config::Config;
 use super::connection::queue::QueueSubscription;
-use super::connection::queue::delivery::{Crash, Drafts, Writer};
+use super::connection::queue::delivery::{Crash, Drafts, Writer, hash, key};
 use super::connection::{ZcodeConnection, ZcodeInstance};
 use super::create::ZcodeCreateTransport;
-use super::send_plan::Route;
 use super::send_sync::{self, Gate, Outcome};
-use super::write_route;
+use super::write_route::{self, Plan, Reject, Settle};
 use crate::adapters::ahap_dispatch::{Call, Fault};
-use crate::application::adapter_lease::Store;
+use crate::application::adapter_lease::{Journal, Store};
 use serde_json::{Value, json};
+use std::io;
 use std::path::{Path, PathBuf};
 use tokio::runtime::Runtime;
 
@@ -41,8 +42,44 @@ const ATTACHMENTS_PENDING: &str =
 const NO_WRITER_CONTRACT: &str =
     "AHAP_ZCODE_STATE_DIR and AHAP_ZCODE_LEASE_GENERATION are required for writes";
 const STORE_UNREADABLE: &str = "AHAP_ZCODE_STATE_DIR is not an existing directory";
+const CREATE_MODEL_UNSUPPORTED: &str =
+    "AHAP_ZCODE_CREATE_MODEL is not supported by the Writer: createSession would ignore the pin; writes disabled";
+const HOLD_UNWIRED: &str =
+    "human-stop hold source is not wired to this process: writes disabled";
 
 type Reply = Result<Value, Fault>;
+
+/// What the writer contract reads from the filesystem and from the wiring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Facts {
+    pub state_dir_is_dir: bool,
+    pub hold_wired: bool,
+}
+
+/// Pure writer contract: every condition must hold, or the process serves reads only.
+pub fn contract(config: &Config, facts: Facts) -> Result<(), &'static str> {
+    if config.state_dir.is_none() || config.generation.is_none() {
+        return Err(NO_WRITER_CONTRACT);
+    }
+    if !facts.state_dir_is_dir {
+        return Err(STORE_UNREADABLE);
+    }
+    if config.create_model.is_some() {
+        return Err(CREATE_MODEL_UNSUPPORTED);
+    }
+    if !facts.hold_wired {
+        return Err(HOLD_UNWIRED);
+    }
+    Ok(())
+}
+
+fn reject(rejection: Reject) -> Fault {
+    match rejection {
+        Reject::Route(reason) => refused(&reason),
+        Reject::Attachments => refused(ATTACHMENTS_PENDING),
+        Reject::Invalid => DENIED,
+    }
+}
 
 fn refused(reason: &str) -> Fault {
     Fault {
@@ -57,14 +94,25 @@ pub struct Writes {
     native: PathBuf,
     store: Store,
     generation: u64,
+    hold: Box<dyn Fn(&str) -> bool>,
 }
 
 impl Writes {
-    /// Fail open: an error names the missing contract, and the caller serves reads only.
-    pub fn open(config: &Config, instance: ZcodeInstance) -> Result<Self, &'static str> {
-        let (Some(dir), Some(generation)) = (config.state_dir.as_deref(), config.generation) else {
-            return Err(NO_WRITER_CONTRACT);
+    /// Fail open: an unmet contract names its reason, and the caller serves reads only.
+    /// `hold` is the human-stop source; `None` means no source is wired to this process.
+    pub fn open(
+        config: &Config,
+        instance: ZcodeInstance,
+        hold: Option<Box<dyn Fn(&str) -> bool>>,
+    ) -> Result<Self, &'static str> {
+        let facts = Facts {
+            state_dir_is_dir: config.state_dir.as_deref().is_some_and(Path::is_dir),
+            hold_wired: hold.is_some(),
         };
+        contract(config, facts)?;
+        let dir = config.state_dir.as_deref().ok_or(NO_WRITER_CONTRACT)?;
+        let generation = config.generation.ok_or(NO_WRITER_CONTRACT)?;
+        let hold = hold.ok_or(HOLD_UNWIRED)?;
         let cwd = config.cwd.to_str().ok_or(NO_WRITER_CONTRACT)?.to_owned();
         let store = Store::new(dir, &config.host, &instance.reference.instance_id)
             .map_err(|_| STORE_UNREADABLE)?;
@@ -74,6 +122,7 @@ impl Writes {
             native: config.native_db.clone(),
             store,
             generation,
+            hold,
         })
     }
 
@@ -89,7 +138,6 @@ impl Writes {
     }
 
     fn with_writer<T>(&self, f: impl FnOnce(&Writer<'_>) -> T) -> T {
-        let stopped = |_: &str| false;
         let crash = |_: &str, _: &str| None::<Crash>;
         let writer = Writer {
             instance: self.instance.clone(),
@@ -97,7 +145,7 @@ impl Writes {
             native: &self.native,
             lease: &self.store,
             generation: self.generation,
-            stopped: &stopped,
+            stopped: &*self.hold,
             crash: &crash,
         };
         f(&writer)
@@ -108,34 +156,73 @@ impl Writes {
         if !write_route::writable(journal.owner, journal.generation, self.generation) {
             return Err(DENIED);
         }
-        let options = call.params.options.as_ref().unwrap_or(&Value::Null);
-        let session = call.params.id.as_deref().unwrap_or_default();
-        let permission = rt.block_on(self.permission(session))?;
-        let route = write_route::route(options, false, permission.as_deref())
-            .map_err(|r| refused(r.reason()))?;
-        if options["images"]
-            .as_array()
-            .is_some_and(|items| !items.is_empty())
-        {
-            return Err(refused(ATTACHMENTS_PENDING));
+        let mut call = call.clone();
+        let options = write_route::normalize_options(call.params.options.as_ref().unwrap_or(&Value::Null));
+        let session = call.params.id.clone().unwrap_or_default();
+        let permission = rt.block_on(self.permission(&session))?;
+        let held = (self.hold)(&session);
+        match write_route::plan(&options, held, permission.as_deref()).map_err(reject)? {
+            Plan::Writer => {
+                call.params.options = Some(options);
+                self.with_writer(|writer| writer.invoke(rt, drafts, &call))
+            }
+            Plan::Sync {
+                input,
+                content,
+                command,
+            } => {
+                let gate = Gate {
+                    held,
+                    permission: permission.as_deref(),
+                };
+                self.sync(rt, &journal, &session, &gate, &input, &command, &content)
+            }
         }
-        match route {
-            Route::Queue | Route::Steer => {
-                self.with_writer(|writer| writer.invoke(rt, drafts, call))
+    }
+
+    /// Synchronous send inside the journal fence. A definitive outcome is recorded;
+    /// an ambiguous one stays pending for `getMessageAdmission` and is never repeated.
+    #[allow(clippy::too_many_arguments)]
+    fn sync(
+        &self,
+        rt: &Runtime,
+        journal: &Journal,
+        session: &str,
+        gate: &Gate<'_>,
+        input: &str,
+        command: &str,
+        content: &str,
+    ) -> Reply {
+        let prefix = format!("send:{}:", hash(json!(input)));
+        if journal.sessions.keys().any(|k| k.starts_with(&prefix)) {
+            return Err(DENIED);
+        }
+        let journal_key = key(input, &self.cwd, &json!(command), &json!(content), &json!("sync"));
+        let mut conn = rt.block_on(self.connect())?;
+        let workspace = write_route::workspace(&self.cwd);
+        let mut result = None;
+        let settled = self.store.send(journal, session, &journal_key, || {
+            let outcome = rt.block_on(send_sync::send(
+                &mut conn,
+                gate,
+                &*self.hold,
+                &workspace,
+                session,
+                command,
+                content,
+            ));
+            let settle = write_route::settle(&outcome);
+            result = Some(outcome);
+            match settle {
+                Settle::Record(receipt) => Ok(receipt),
+                Settle::Pending => Err(io::Error::other("sync outcome pending")),
             }
-            Route::Sync => {
-                let input = options["inputId"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or(DENIED)?;
-                let content = options["message"]
-                    .as_str()
-                    .filter(|m| !m.trim().is_empty())
-                    .ok_or(DENIED)?;
-                let command = write_route::command_input(&options["origin"], input);
-                let outcome = rt.block_on(self.prompt(session, &command, content))?;
-                sync_reply(outcome, input)
-            }
+        });
+        let _ = rt.block_on(conn.close());
+        match (settled.is_ok(), result) {
+            (true, Some(outcome)) => sync_reply(outcome, input),
+            (false, Some(_)) => Err(UNKNOWN),
+            (_, None) => Err(DENIED),
         }
     }
 
@@ -150,7 +237,7 @@ impl Writes {
         Ok(send_sync::pending_permission(&loaded).map(str::to_owned))
     }
 
-    async fn prompt(&self, session: &str, command: &str, content: &str) -> Result<Outcome, Fault> {
+    async fn connect(&self) -> Result<ZcodeConnection, Fault> {
         let mut conn = ZcodeConnection::open(self.instance.clone())
             .await
             .map_err(|_| DENIED)?;
@@ -158,21 +245,7 @@ impl Writes {
             let _ = conn.close().await;
             return Err(DENIED);
         }
-        let gate = Gate {
-            held: false,
-            permission: None,
-        };
-        let outcome = send_sync::send(
-            &mut conn,
-            &gate,
-            &write_route::workspace(&self.cwd),
-            session,
-            command,
-            content,
-        )
-        .await;
-        let _ = conn.close().await;
-        Ok(outcome)
+        Ok(conn)
     }
 }
 

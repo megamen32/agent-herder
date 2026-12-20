@@ -2,11 +2,94 @@
 //! Reads the options as TS `SendMessageOptions` does and decides the route; the
 //! Writer and the sync edge only sequence the native calls.
 use super::send_plan::{self, Admitted, Refusal, Request, Route};
+use super::send_sync::{OTHER_SESSION, OUTCOME_UNKNOWN, Outcome};
 use crate::adapters::external_registry::Backend;
 use serde_json::{Value, json};
 
 #[cfg(test)]
 mod tests;
+
+/// The write the edge performs, decided before any native call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Plan {
+    /// Queue or steer: the Writer takes the normalized options as they are.
+    Writer,
+    /// Synchronous `sendPrompt` with these exact native arguments.
+    Sync {
+        input: String,
+        content: String,
+        command: String,
+    },
+}
+
+/// A refusal before any write. `Route` carries the user-facing text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reject {
+    Route(String),
+    Attachments,
+    Invalid,
+}
+
+/// What the journal records after a sync send: a receipt when the native side gave a
+/// definitive answer, or pending when the outcome is ambiguous (reconcile, never repeat).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Settle {
+    Record(String),
+    Pending,
+}
+
+/// An empty `images` list is the same request as no `images`; the strict Writer
+/// rejects the key, so it is removed here. Non-empty lists are left for `plan`.
+pub fn normalize_options(options: &Value) -> Value {
+    let mut normalized = options.clone();
+    if let Some(map) = normalized.as_object_mut()
+        && map.get("images").is_some_and(|v| v.as_array().is_some_and(Vec::is_empty))
+    {
+        map.remove("images");
+    }
+    normalized
+}
+
+fn has_images(options: &Value) -> bool {
+    options["images"].as_array().is_some_and(|items| !items.is_empty())
+}
+
+fn present(value: &Value) -> Option<&str> {
+    value.as_str().filter(|s| !s.trim().is_empty())
+}
+
+/// Route first, then attachments, then the sync arguments, as the TS path orders them.
+/// `options` must already be normalized.
+pub fn plan(options: &Value, held: bool, permission: Option<&str>) -> Result<Plan, Reject> {
+    let route = route(options, held, permission).map_err(|r| Reject::Route(r.reason().to_owned()))?;
+    if has_images(options) {
+        return Err(Reject::Attachments);
+    }
+    match route {
+        Route::Queue | Route::Steer => Ok(Plan::Writer),
+        Route::Sync => {
+            let input = present(&options["inputId"]).ok_or(Reject::Invalid)?;
+            let content = present(&options["message"]).ok_or(Reject::Invalid)?;
+            Ok(Plan::Sync {
+                input: input.to_owned(),
+                content: content.to_owned(),
+                command: command_input(&options["origin"], input),
+            })
+        }
+    }
+}
+
+/// Journal decision for one sync outcome. Definitive answers (admitted, refused,
+/// rejected by the native side) are recorded so the journal does not stay pending.
+/// A timeout, a lost socket or an acknowledgement for another session is pending.
+pub fn settle(outcome: &Outcome) -> Settle {
+    match outcome {
+        Outcome::Admitted(_) => Settle::Record("sync-admitted".into()),
+        Outcome::Refused(_) => Settle::Record("sync-refused".into()),
+        Outcome::Failed(message) if message == OUTCOME_UNKNOWN || message == OTHER_SESSION => Settle::Pending,
+        Outcome::Failed(_) => Settle::Record("sync-rejected".into()),
+    }
+}
 
 /// Automation command prefix, as TS `AGENT_HERDER_AUTOMATION_INPUT_PREFIX`.
 pub const AUTOMATION_PREFIX: &str = "agent-herder:auto:";
