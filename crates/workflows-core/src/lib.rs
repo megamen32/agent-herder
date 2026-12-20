@@ -20,3 +20,4 @@ pub mod store_model;
 pub mod graph;
 pub mod schedule;
 pub mod state_write;
+pub mod reducer;
