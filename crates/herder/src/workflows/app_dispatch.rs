@@ -176,6 +176,8 @@ impl WorkflowApplication {
         } else {
             inherited
         };
+        let given = ask_target::target(args["session"].as_str());
+        let role_session = matches!(given, ask_target::Target::Existing(_));
         let (session_ref, native_session_id) = if let Some(session_ref) =
             existing["session_ref"].as_str()
         {
@@ -183,6 +185,9 @@ impl WorkflowApplication {
                 session_ref.to_owned(),
                 existing["native_session_id"].as_str().map(str::to_owned),
             )
+        } else if let ask_target::Target::Existing(session) = &given {
+            // An autopilot ask goes to its role session: no child is created for it.
+            (session.clone(), None)
         } else {
             let request = catalog::Request::Create(catalog::Create::Named {
                 instance_ref: instance.to_owned(),
@@ -332,6 +337,9 @@ impl WorkflowApplication {
             return;
         }
         let Some(result) = deliver_port.call(&host.identity, deliver).await else {
+            if role_session {
+                self.record_refusal(&id, &call.key, Some(ask_target::not_sent(None)));
+            }
             fail("deliver unsupported");
             return;
         };
@@ -350,7 +358,13 @@ impl WorkflowApplication {
             return;
         }
         if result.is_error == Some(true) && !delivery_may_have_landed(&result) {
-            self.record_refusal(&id, &call.key, result.structured_content.clone());
+            let refusal = result.structured_content.clone();
+            let refusal = if role_session {
+                Some(ask_target::not_sent(refusal))
+            } else {
+                refusal
+            };
+            self.record_refusal(&id, &call.key, refusal);
             if mutating
                 && result
                     .structured_content

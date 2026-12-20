@@ -14,9 +14,10 @@ use serde_json::{Value, json};
 
 /// Label of the admitted run; its request key is `{ASK_WORKFLOW}:manual:{digest(ask key)}`.
 pub const ASK_WORKFLOW: &str = "autopilot-ask";
-/// Guest body of the run: one `ask` with the workflow route defaults, answer as the run result.
-pub const ASK_SOURCE: &str =
-    "export default async function main(args) {\n  return await ask(args.prompt);\n}\n";
+/// Guest body of the run: one `ask` to the role session of the run, answer as the run result.
+/// The parameter is typed: the workflow compiler rejects an implicit `any` (TS7006), so an
+/// untyped body would never be admitted.
+pub const ASK_SOURCE: &str = "export default async function main(args: { prompt: string; session: string }) {\n  return await ask(args.prompt, { session: args.session });\n}\n";
 pub const BEHIND: &str = "ask waits behind the session head; not admitted";
 /// Admissions of one ask in total. Only a not-sent attempt is admitted again.
 pub const MAX_ATTEMPTS: u32 = 3;
@@ -395,7 +396,7 @@ mod tests {
     #[test]
     fn autopilot_ask_run_source_and_workflow_name_are_stable() {
         assert_eq!(ASK_WORKFLOW, "autopilot-ask");
-        assert!(ASK_SOURCE.contains("ask(args.prompt)"));
-        assert!(ASK_SOURCE.starts_with("export default async function main(args)"));
+        assert!(ASK_SOURCE.contains("ask(args.prompt, { session: args.session })"));
+        assert!(ASK_SOURCE.starts_with("export default async function main(args: { prompt: string; session: string })"));
     }
 }
