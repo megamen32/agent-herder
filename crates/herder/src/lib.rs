@@ -42,6 +42,7 @@ pub mod adapters {
     pub mod opencode {
         pub mod connection;
         pub mod control;
+        pub mod interrupt;
         pub mod create;
         pub mod read;
         mod recovery_quota;

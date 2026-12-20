@@ -209,7 +209,7 @@ impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
                 )),
                 Ok(InterruptDisposition::InterruptAcknowledged) => {
                     Some(CallToolResult::structured(
-                        json!({"session_ref":session.0,"hold":"active","native_interrupt":"acknowledged"}),
+                        json!({"session_ref":session.0,"hold":"active","native_interrupt":"acknowledged","effect":"confirmed"}),
                     ))
                 }
                 Ok(InterruptDisposition::InterruptNotSent) => Some(CallToolResult::structured(
