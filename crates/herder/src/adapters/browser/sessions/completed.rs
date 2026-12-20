@@ -217,11 +217,14 @@ async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit:
     let owner = config.browser_id.clone();
     let read_fine = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = read_fine.clone();
+    let reused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reused_flag = reused.clone();
     use std::sync::atomic::Ordering;
     let result = super::bounded_read::within(
         super::bounded_read::BUDGET,
         async {
             let kept = config.browser_id.as_deref().and_then(read_tab::take);
+            reused_flag.store(kept.is_some(), Ordering::SeqCst);
             let page = match kept {
                 Some(page) => Ok(page),
                 None => tab_open::open(config, super::super::tab_choice::Intent::Fresh).await,
@@ -236,7 +239,10 @@ async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit:
         },
         move |page: &mut Page| {
             Box::pin(async move {
-                let opened = page.open_conversation(&remote).await;
+                let opened = match &mut *page {
+                    Page::ChatGpt(reader) if reused.load(Ordering::SeqCst) => reader.reopen_conversation(&remote).await.map_err(Into::into),
+                    _ => page.open_conversation(&remote).await,
+                };
                 diag_emit(&stage_line("navigate", started, opened.as_ref().map(|_| ())));
                 opened?;
                 // The page loads the chat itself right after the navigation. Read what it loaded, not
