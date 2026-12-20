@@ -13,9 +13,13 @@ enum Refresh {
     Clear,
 }
 
+// Owners list only registered sessions, so most real pages are partial: a partial page
+// with rows is still the best known answer, and an empty one while warming says nothing new.
 fn refresh(result: &Snapshot) -> Refresh {
     match result {
         (Ok(_), false, _) => Refresh::Replace,
+        (Ok(rows), true, _) if !rows.is_empty() => Refresh::Replace,
+        (Ok(_), true, true) => Refresh::Keep,
         (Err(code), _, _) if transient(code) => Refresh::Keep,
         _ => Refresh::Clear,
     }
@@ -303,8 +307,10 @@ mod tests {
             ((Err("session_list_transport"), false, false), Refresh::Keep),
             ((Err("owner_read_timeout"), false, false), Refresh::Keep),
             ((Err("owner_refused"), false, false), Refresh::Clear),
-            ((Ok(vec![json!(1)]), true, false), Refresh::Clear),
-            ((Ok(vec![]), true, true), Refresh::Clear),
+            ((Ok(vec![json!(1)]), true, false), Refresh::Replace),
+            ((Ok(vec![json!(1)]), true, true), Refresh::Replace),
+            ((Ok(vec![]), true, true), Refresh::Keep),
+            ((Ok(vec![]), true, false), Refresh::Clear),
         ] {
             assert_eq!(refresh(&result), expected);
         }

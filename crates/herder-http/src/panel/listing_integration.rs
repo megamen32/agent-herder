@@ -22,6 +22,20 @@ impl ApplicationPort for Adapter {
     }
 }
 
+/// The page production owners return: only registered sessions, so native coverage is incomplete.
+struct RegisteredOnly(Arc<Semaphore>);
+
+impl ApplicationPort for RegisteredOnly {
+    fn call<'a>(&'a self, _: &'a ConnectionIdentity, _: catalog::Request) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            self.0.acquire().await.ok()?.forget();
+            Some(CallToolResult::structured(json!({
+                "sessions":[{"id":"live"}],"complete":true,"native_coverage_complete":false
+            })))
+        })
+    }
+}
+
 #[tokio::test]
 async fn both_handlers_keep_the_healthy_owner_while_primary_is_held() {
     let dir = tempfile::tempdir().unwrap();
@@ -165,4 +179,45 @@ async fn a_source_that_stalls_after_a_good_read_keeps_its_rows_for_every_harness
         .find(|d| d["instance"] == "strict-1")
         .unwrap_or_else(|| panic!("no degraded entry for strict-1: {page}"));
     assert_eq!(strict["cached"], false, "{strict}");
+}
+
+#[tokio::test]
+async fn a_partial_page_is_kept_when_the_next_read_stalls() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = Arc::new(
+        ScopedAuthority::new(
+            dir.path().join("db"),
+            dir.path().join("gate"),
+            "test".into(),
+        )
+        .unwrap(),
+    );
+    let gate = Arc::new(Semaphore::new(1));
+    let server = Arc::new(ScopedTaskServer::new(
+        ConnectionIdentity::new(
+            Caller::Principal(VerifiedPrincipal {
+                id: PrincipalId("test".into()),
+            }),
+            None,
+        ),
+        vec![],
+        authority.clone(),
+        Arc::new(RegisteredOnly(gate.clone())),
+    ));
+    let panel = Panel {
+        sources: Arc::new(vec![Source::new("opencode-1", "node", "opencode", server.clone())]),
+        server,
+        harness: "opencode".into(),
+        host: "node".into(),
+    };
+    let Json(warm) = chats::list(State(panel.clone()), Query(vec![]))
+        .await
+        .unwrap();
+    assert_eq!(warm["sessions"].as_array().unwrap().len(), 1, "{warm}");
+    let Json(page) = chats::list(State(panel), Query(vec![])).await.unwrap();
+    gate.close();
+    assert_eq!(page["sessions"].as_array().unwrap().len(), 1, "{page}");
+    let entry = &page["degraded"][0];
+    assert_eq!(entry["error"], "timeout", "{page}");
+    assert_eq!(entry["cached"], true, "{page}");
 }
