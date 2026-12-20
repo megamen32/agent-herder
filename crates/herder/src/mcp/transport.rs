@@ -191,6 +191,8 @@ pub(crate) struct ActiveRequest {
     id: u64,
     started: std::time::Instant,
     reason: Mutex<&'static str>,
+    /// `code` of an error reply, so the owner journal says why a call failed.
+    code: Mutex<Option<String>>,
 }
 
 mod active_request;

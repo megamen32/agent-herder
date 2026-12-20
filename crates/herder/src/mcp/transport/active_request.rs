@@ -15,6 +15,7 @@ impl ActiveRequest {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             started: std::time::Instant::now(),
             reason: Mutex::new("worker_interrupted"),
+            code: Mutex::new(None),
         };
         request
             .isolation
@@ -38,6 +39,17 @@ impl ActiveRequest {
     pub(crate) fn set_reason(&self, reason: &'static str) {
         *self.reason.lock().unwrap() = reason;
     }
+
+    /// Only a short machine code reaches the journal, never message text.
+    pub(crate) fn set_error_code(&self, reply: &CallToolResult) {
+        *self.code.lock().unwrap() = reply
+            .structured_content
+            .as_ref()
+            .and_then(|value| value.get("code"))
+            .and_then(Value::as_str)
+            .filter(|code| (1..=64).contains(&code.len()) && !code.chars().any(char::is_control))
+            .map(str::to_owned);
+    }
 }
 
 impl Drop for ActiveRequest {
@@ -45,10 +57,11 @@ impl Drop for ActiveRequest {
         self.isolation.active.lock().unwrap().remove(&self.id);
         drop(self.permits.take());
         if let Some(owner) = &self.label.owner {
-            eprintln!(
-                "herder_owner_admission {}",
-                json!({"event":"end","request":self.id,"owner":owner.as_ref(),"caller":self.label.caller,"method":self.label.method,"elapsed_ms":self.started.elapsed().as_millis(),"reason":*self.reason.get_mut().unwrap()})
-            );
+            let mut line = json!({"event":"end","request":self.id,"owner":owner.as_ref(),"caller":self.label.caller,"method":self.label.method,"elapsed_ms":self.started.elapsed().as_millis(),"reason":*self.reason.get_mut().unwrap()});
+            if let Some(code) = self.code.get_mut().unwrap().as_deref() {
+                line["code"] = json!(code);
+            }
+            eprintln!("herder_owner_admission {line}");
         }
     }
 }

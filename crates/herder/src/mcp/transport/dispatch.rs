@@ -250,6 +250,9 @@ impl NativeServer {
                 Some(_) => "error",
                 None => "unsupported",
             });
+            if let Some(reply) = result.as_ref().filter(|reply| reply.is_error == Some(true)) {
+                active.set_error_code(reply);
+            }
             result
         });
         let result = if read {
