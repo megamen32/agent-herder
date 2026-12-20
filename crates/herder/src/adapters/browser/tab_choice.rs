@@ -31,7 +31,7 @@ pub(super) enum TabChoice {
 pub(super) fn post_claim_matches(intent: &Intent<'_>, scope: &Scope<'_>, tab: &TabFact<'_>, expected_window: u64, window: Option<u64>) -> bool {
     let route = match intent {
         Intent::Anchor => tab.path == "/",
-        Intent::Conversation(id) => tab.path.strip_prefix("/c/") == Some(*id),
+        Intent::Conversation(id) => tab.path == crate::adapters::chatgpt::dots::path(id),
         _ => false,
     };
     tab.browser == scope.browser && tab.origin == scope.origin && tab.owner == Some(scope.owner) && window == Some(expected_window) && route
@@ -49,7 +49,7 @@ pub(super) fn resolve_tab(
     let matches_scope = |tab: &&TabFact<'_>| tab.browser == scope.browser && tab.origin == scope.origin;
     let route_matches = |tab: &&TabFact<'_>| match intent {
         Intent::Anchor => tab.path == "/",
-        Intent::Conversation(remote) => tab.path.strip_prefix("/c/") == Some(*remote),
+        Intent::Conversation(remote) => tab.path == crate::adapters::chatgpt::dots::path(remote),
         _ => false,
     };
     let candidates = || tabs.iter().filter(matches_scope).filter(route_matches);

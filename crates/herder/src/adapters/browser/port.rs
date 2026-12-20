@@ -263,15 +263,7 @@ impl Page {
         if location["origin"].as_str() != Some(provider.origin()) {
             return Err(RpcError::Identity);
         }
-        let prefix = if matches!(provider, Provider::DeepSeek) {
-            "/a/chat/s/"
-        } else {
-            "/c/"
-        };
-        Ok(location["path"]
-            .as_str()
-            .and_then(|path| path.strip_prefix(prefix))
-            == Some(id))
+        Ok(location["path"].as_str() == Some(provider.route_path(id).as_str()))
     }
 
     /// Recover a pre-existing chat tab after the subprocess restarts. Never
@@ -281,11 +273,7 @@ impl Page {
         config: &Config,
         remote: &str,
     ) -> Result<String, RpcError> {
-        let route = if matches!(config.provider, Provider::DeepSeek) {
-            format!("/a/chat/s/{remote}")
-        } else {
-            format!("/c/{remote}")
-        };
+        let route = config.provider.route_path(remote);
         let targets = self
             .connection()
             .list_targets()

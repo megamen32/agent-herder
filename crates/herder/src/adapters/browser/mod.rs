@@ -100,6 +100,27 @@ impl Provider {
             Self::Zai => "https://chat.z.ai",
         }
     }
+
+    /// The page path that shows a remote session (a ChatGPT Dot has its own `/dots/…` page).
+    fn route_path(self, remote: &str) -> String {
+        match self {
+            Self::DeepSeek => format!("/a/chat/s/{remote}"),
+            Self::ChatGpt | Self::Zai => crate::adapters::chatgpt::dots::path(remote),
+        }
+    }
+}
+
+#[test]
+fn route_paths_name_each_provider_page() {
+    let dot = format!("dot_{}_{}", "a".repeat(64), "b".repeat(32));
+    for (provider, remote, expected) in [
+        (Provider::ChatGpt, "abc-1", "/c/abc-1".to_owned()),
+        (Provider::ChatGpt, dot.as_str(), format!("/dots/{}~{}", "a".repeat(64), "b".repeat(32))),
+        (Provider::Zai, "abc-1", "/c/abc-1".to_owned()),
+        (Provider::DeepSeek, "abc-1", "/a/chat/s/abc-1".to_owned()),
+    ] {
+        assert_eq!(provider.route_path(remote), expected);
+    }
 }
 
 /// Owner setting read by the ChatGPT adapter (`chatgpt/native/model.rs`).
