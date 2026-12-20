@@ -22,9 +22,11 @@ pub struct DetectedCommand {
 pub enum DetectionError {
     BoundaryLost,
 }
+/// The text after the command word. A line break ends the command word: the task pasted below it is
+/// the body of the same message, so the message is still a start.
 pub(super) fn command_prefix(text: &str) -> Option<&str> {
     let rest = text.strip_prefix("/autopilot")?;
-    if rest.is_empty() || rest.starts_with(' ') {
+    if rest.is_empty() || rest.starts_with(' ') || rest.starts_with(['\n', '\r']) {
         Some(rest)
     } else {
         None
@@ -66,7 +68,7 @@ pub fn detect_commands(
             }
             let text = message.text.trim();
             let rest = command_prefix(text)?;
-            let command = if rest.is_empty() {
+            let command = if rest.is_empty() || rest.starts_with(['\n', '\r']) {
                 Command::Start(None)
             } else if rest == " off" {
                 Command::Off

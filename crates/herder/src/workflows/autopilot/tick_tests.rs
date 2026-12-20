@@ -554,3 +554,21 @@ fn autopilot_new_chat_with_truncated_history_keeps_its_entry_until_visible() {
         c = next;
     }
 }
+
+#[test]
+fn autopilot_new_chat_command_with_task_below_its_word_is_not_skipped() {
+    // The first message of a new chat: the command word on its own line, the task below it, then the
+    // assistant's answer. The read window starts at the chat's beginning (fresh entry).
+    let reservation = roles();
+    let task = "/autopilot\nЗадача из трёх шагов\n1. красный";
+    let snapshot = ConversationSnapshot {
+        messages: vec![msg("cmd", task), msg("r1", "Красный. ШАГ 1 ГОТОВ")],
+        omitted: Some(false),
+        contiguous_tail_start: None,
+    };
+    let (c, _) = tick(ChatRecord::new("p", "c"), view_of(&snapshot, &reservation, Some(String::new())), 0);
+    assert_eq!(c.cursor.as_deref(), Some("r1"), "{c:?}");
+    let queued = c.queue.iter().any(|start| start.command_id == "cmd")
+        || c.active.as_ref().is_some_and(|active| active.start.command_id == "cmd");
+    assert!(queued, "the command on the first line must not be dropped: {c:?}");
+}

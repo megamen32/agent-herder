@@ -83,6 +83,20 @@ fn exact_start_after_trim() {
     );
 }
 #[test]
+fn command_word_alone_on_its_first_line_starts_with_the_task_below() {
+    // The task pasted under the command word is the body of the same message: the command is still a start.
+    for text in ["/autopilot\nЗадача из трёх шагов\n1. красный", "/autopilot\r\nзадача", "/autopilot\n\nзадача"] {
+        assert_eq!(
+            detect(&[user("a", text)], Some(""), &HashSet::new()).1,
+            vec![command("a", Command::Start(None))],
+            "{text:?}"
+        );
+    }
+    // A hint on the command line stays one line only, and a command that is not on the first line stays ignored.
+    assert!(detect(&[user("a", "/autopilot fix\nmore")], Some(""), &HashSet::new()).1.is_empty());
+    assert!(detect(&[user("a", "/autopilotoff\nx")], Some(""), &HashSet::new()).1.is_empty());
+}
+#[test]
 fn exact_off_after_trim() {
     assert_eq!(
         detect(
