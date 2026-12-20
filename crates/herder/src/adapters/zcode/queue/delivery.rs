@@ -2,7 +2,7 @@ use super::*;
 use crate::adapters::{
     ahap_dispatch::{Call, Fault, Profile, stdio},
     external_registry::Backend,
-    zcode::create::ZcodeCreateTransport,
+    zcode::{admission, admission_read, create::ZcodeCreateTransport},
 };
 use crate::application::adapter_lease::{Journal, Step, Store};
 use rusqlite::{Connection, OpenFlags};
@@ -189,12 +189,12 @@ pub struct Writer<'a> {
 type Drafts = HashMap<String, (ZcodeConnection, Value)>;
 
 impl Writer<'_> {
-    fn interrupted(&self, j: &Journal, sid: &str, b: &Value, now: u64) -> Option<()> {
+    fn interrupted(&self, rt: &Runtime, j: &Journal, sid: &str, b: &Value, now: u64) -> Option<()> {
         let c = (self.crash)(sid, self.cwd)?;
         if !qualifies(&c, b, now) || (self.stopped)(sid) {
             return None;
         }
-        let admission = self.recover(j, sid, &c.input).ok()?;
+        let admission = self.recover(rt, j, sid, &c.input).ok()?;
         let mid = id(&b["userMessageId"])?;
         if admission["receipt"]["nativeInputMessageId"] != mid {
             return None;
@@ -239,7 +239,7 @@ impl Writer<'_> {
         match call.method() {
             "init" => return Ok(Value::Null),
             "createSession" => return self.create(rt, drafts, &j, o),
-            "getMessageAdmission" => return self.recover(&j, sid, p.input_id.as_deref().ok_or(DENIED)?),
+            "getMessageAdmission" => return self.recover(rt, &j, sid, p.input_id.as_deref().ok_or(DENIED)?),
             _ => {}
         }
         let owned = drafts.remove(sid);
@@ -307,7 +307,7 @@ impl Writer<'_> {
             "status":"idle","needsPermission":false,"title":o["name"],"lastActivity":chrono::Utc::now().to_rfc3339()}))
     }
 
-    fn recover(&self, j: &Journal, sid: &str, input: &str) -> Reply {
+    fn recover(&self, rt: &Runtime, j: &Journal, sid: &str, input: &str) -> Reply {
         let prefix = format!("send:{}:", hash(json!(input)));
         let unknown = json!({"state":"unknown"});
         let Some((k, _)) = j.sessions.iter().find(|(k, s)| k.starts_with(&prefix) && *s == sid) else {
@@ -315,7 +315,8 @@ impl Writer<'_> {
         };
         let read = || lookup(self.native, sid, self.cwd, input, k);
         if j.pending.as_ref() != Some(k) {
-            return Ok(read().unwrap_or(unknown));
+            let events = rt.block_on(admission_read::read_events(self.instance.clone(), self.cwd, sid));
+            return Ok(admission::settle(admission::verdict(sid, input, events), read()));
         }
         let mut result = None;
         let settled = self.lease.reconcile(j, || {
@@ -399,7 +400,7 @@ impl Writer<'_> {
             if !can_send(&v) || !fresh.queue.items.is_empty() || j.pending.is_some() {
                 return Err(DENIED);
             }
-            self.interrupted(j, &sid, b, env["issuedAt"].as_u64().ok_or(DENIED)?).ok_or(DENIED)?;
+            self.interrupted(rt, j, &sid, b, env["issuedAt"].as_u64().ok_or(DENIED)?).ok_or(DENIED)?;
         }
         if j.sessions.keys().any(|s| s.starts_with(&prefix))
             || (mode == "guide" && id(turn).is_none())
@@ -570,9 +571,9 @@ mod tests {
             insert into message values('s','u','{"role":"user","anchor":{"sourceCommandId":"agent-herder:auto:i","turnId":"t"}}',1),
             ('s','a','{"role":"assistant","parentID":"u","anchor":{"turnId":"t"}}',2);"#).unwrap();
         let b=json!({"turnId":"t","userMessageId":"u","completedAt":4});
-        assert!(writer.interrupted(&settled,"s",&b,5).is_some());
+        assert!(writer.interrupted(&rt,&settled,"s",&b,5).is_some());
         db.execute_batch(r#"insert into message values('s','x','{"role":"user"}',3)"#).unwrap();
-        assert!(writer.interrupted(&settled,"s",&b,5).is_none());
+        assert!(writer.interrupted(&rt,&settled,"s",&b,5).is_none());
     }
 
     #[test]

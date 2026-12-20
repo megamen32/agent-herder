@@ -53,6 +53,8 @@ pub mod adapters {
     pub mod legacy_launcher;
     pub mod zai;
     pub mod zcode {
+        pub mod admission;
+        pub mod admission_read;
         pub mod ahap_config;
         pub mod ahap_projection;
         pub mod cold_continuation;
