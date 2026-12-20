@@ -184,3 +184,12 @@
 - [ ] Smoke без нативного сервера: отказ записи проверен при владельце журнала не Rust. Живой путь `sendMessage` на dev-инстансе не проверен.
 - [ ] Живая приёмка не пройдена: follow-up PR (review-fixes для #855, #862, #864) проверен юнит-тестами и `cargo check --bins`, но не на dev-инстансе ZCode. Приёмка выполняется отдельно через тред выкатки. Не объявлять ZCode writer готовым до неё.
 - [x] Follow-up ревью #855/#862/#864: буферизация кадров слушателей во время RPC (`connection/frames.rs`), регистрация новых сессий до native-отправки (`Registrar`, дедуп по id), повторная проверка gate после resume в `send_sync`, пустой `images: []` нормализуется, `AHAP_ZCODE_CREATE_MODEL` и не-каталог `state_dir` отключают запись. Решения вынесены в чистые функции `write_route::plan` и `write_route::settle`.
+
+# ZCode AHAP: остатки PR-G (холодный handoff `sendHerderQueuedMessage`)
+
+Покрыто: чистые решения в `cold_send.rs` (допуск запроса, стоп-удержание, idle-проба, prepared-доказательство, `after_send`), план порядка доказательств и формы квитанций в `cold_handoff/plan.rs`, эффект-край `cold_handoff.rs::prepare` (preflight, live-проба, стоп, `QueueSubscription::open` как граница, два post-boundary доказательства с `fresh_queue` между ними), `cold_read::read_live` и `QueueSubscription::{open_cold, queue_json, fresh_queue}`. `open_cold` подписывается без предварительного чтения загруженного рантайма, как TS `openOwnedQueueSubscription`. Внутри lease отправки нет: `prepare` возвращает `Prepared` с открытой подпиской.
+
+- [ ] Отправка внутри lease не подключена. Нужно выполнить Writer-путь (`queue/delivery.rs` `mutate`) на подписке из `Prepared`, затем `cold_send::after_send` и закрыть lease на всех путях. `delivery.rs` 592 строки и не расширяется: нужен отдельный небольшой модуль, который принимает подписку и вызывает уже существующую точку. До этого `prepare` не вызывается ни одним маршрутом.
+- [ ] Маршрут `sendMessage` для холодных сессий (`queue: true`, без steer) не переключён на handoff. Это зависит от пункта про стоп-удержание ниже: без источника удержания запись в бинаре выключена, и маршрут не меняется.
+- [ ] Ветка черновика (`sendOwnedDraftInitialInput`, `ownedDrafts`, `firstInputId`, `generation`) не портирована. Покрыта только холодная ветка `prepareZcodeContinuationSubscription`.
+- [ ] Живая проверка `prepare` на dev-инстансе не выполнена. Юнит-тестов на край нет (нужен настоящий WebSocket-сервер ZCode); покрыты решения `plan.rs`, `cold_send.rs`, `queue_json` и `snapshot_json`.

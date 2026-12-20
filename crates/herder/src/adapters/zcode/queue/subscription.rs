@@ -6,36 +6,62 @@ pub(super) struct Subscription {
     pub(super) listener: u64,
     pub(super) sub: Option<String>,
 }
+/// Workspace keys of one session. The path must be absolute and the session id non-blank.
+fn workspace_of(path: &Path, session: &str) -> Result<Value, Error> {
+    let path = path
+        .to_str()
+        .filter(|_| path.is_absolute())
+        .ok_or(Error::InvalidInstance)?;
+    if session.trim().is_empty() {
+        return Err(Error::InvalidInstance);
+    }
+    Ok(json!({"workspacePath":path,"workspaceKey":path,"workspaceIdentity":path}))
+}
+
 impl Subscription {
-    pub(super) async fn open(instance: ZcodeInstance, path: &Path, session: &str) -> Result<Self, Error> {
-        let path = path
-            .to_str()
-            .filter(|_| path.is_absolute())
-            .ok_or(Error::InvalidInstance)?;
-        if session.trim().is_empty() {
-            return Err(Error::InvalidInstance);
-        }
-        let workspace = json!({"workspacePath":path,"workspaceKey":path,"workspaceIdentity":path});
+    pub(super) async fn open(
+        instance: ZcodeInstance,
+        path: &Path,
+        session: &str,
+    ) -> Result<Self, Error> {
+        let workspace = workspace_of(path, session)?;
         let conn = ZcodeConnection::open(instance).await?;
         Self::attach(conn, workspace, session).await
     }
+    /// Cold preparation: the same subscription without the loaded-runtime read that `open`
+    /// requires. Subscribing is the lifecycle boundary that may restore a cold session, so
+    /// a read that needs a loaded runtime would refuse exactly the sessions to restore.
+    pub(super) async fn open_cold(
+        instance: ZcodeInstance,
+        path: &Path,
+        session: &str,
+    ) -> Result<Self, Error> {
+        let workspace = workspace_of(path, session)?;
+        let conn = ZcodeConnection::open(instance).await?;
+        let mut me = Self::unread(conn, workspace, session);
+        me.listener_frame(true).await?;
+        Ok(me)
+    }
     pub(super) async fn attach(
-        mut conn: ZcodeConnection,
+        conn: ZcodeConnection,
         workspace: Value,
         session: &str,
     ) -> Result<Self, Error> {
+        let mut me = Self::unread(conn, workspace, session);
+        me.read_loaded().await?;
+        me.listener_frame(true).await?;
+        Ok(me)
+    }
+    fn unread(mut conn: ZcodeConnection, workspace: Value, session: &str) -> Self {
         let listener = conn.next_request_id;
         conn.next_request_id += 1;
-        let mut me = Self {
+        Self {
             conn,
             workspace,
             session: session.into(),
             listener,
             sub: None,
-        };
-        me.read_loaded().await?;
-        me.listener_frame(true).await?;
-        Ok(me)
+        }
     }
     pub(super) fn args(&self, extra: Value) -> Value {
         let mut p = self.workspace.clone();
@@ -221,5 +247,27 @@ impl Subscription {
         } else {
             Err(Error::ProtocolError)
         }
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_needs_an_absolute_path_and_a_session_id() {
+        let ok = workspace_of(Path::new("/repo"), "s1").expect("absolute workspace");
+        assert_eq!(
+            ok,
+            json!({"workspacePath":"/repo","workspaceKey":"/repo","workspaceIdentity":"/repo"})
+        );
+        assert!(matches!(
+            workspace_of(Path::new("repo"), "s1"),
+            Err(Error::InvalidInstance)
+        ));
+        assert!(matches!(
+            workspace_of(Path::new("/repo"), "  "),
+            Err(Error::InvalidInstance)
+        ));
     }
 }

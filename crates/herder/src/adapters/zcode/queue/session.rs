@@ -13,6 +13,17 @@ impl QueueSubscription {
         Self::subscribe(transport).await
     }
 
+    /// Lease for the cold handoff: subscribes without a prior loaded-runtime read, as the
+    /// TS `openOwnedQueueSubscription` does. Callers must prove the state after it.
+    pub async fn open_cold(
+        instance: ZcodeInstance,
+        workspace: &Path,
+        session_id: &str,
+    ) -> Result<Self, Error> {
+        let transport = Subscription::open_cold(instance, workspace, session_id).await?;
+        Self::subscribe(transport).await
+    }
+
     pub(super) async fn subscribe(mut transport: Subscription) -> Result<Self, Error> {
         match transport.snapshot().await {
             Ok(snapshot) => Ok(Self {
@@ -28,6 +39,18 @@ impl QueueSubscription {
 
     pub fn state(&self) -> QueueState {
         self.snapshot.state()
+    }
+
+    /// The snapshot of the lease, in the native frame shape the cold handoff proves.
+    pub fn queue_json(&self) -> Value {
+        snapshot_json(&self.snapshot)
+    }
+
+    /// Re-syncs the held subscription and returns the fresh snapshot as JSON. The lease's
+    /// own snapshot is kept, as the TS `lease.fresh()` returns the next snapshot only.
+    pub async fn fresh_queue(&mut self) -> Result<Value, Error> {
+        let fresh = self.transport.snapshot().await?;
+        Ok(snapshot_json(&fresh))
     }
     pub fn log_epoch(&self) -> &str {
         &self.snapshot.log_epoch
@@ -139,6 +162,28 @@ impl QueueSubscription {
     }
 }
 
+/// Native snapshot as the JSON frame shape: session, revision, queue (items and auto-drain)
+/// and control, where the untyped control fields are kept verbatim from the frame.
+fn snapshot_json(snapshot: &Snapshot) -> Value {
+    let mut control = match &snapshot.control.extra {
+        Value::Object(fields) => fields.clone(),
+        _ => serde_json::Map::new(),
+    };
+    control.insert("phase".into(), json!(snapshot.control.phase));
+    let items: Vec<Value> = snapshot
+        .queue
+        .items
+        .iter()
+        .map(|item| json!({"queueItemId": item.queue_item_id}))
+        .collect();
+    json!({
+        "sessionId": snapshot.session_id,
+        "revision": snapshot.revision,
+        "queue": {"items": items, "autoDrain": snapshot.queue.auto_drain},
+        "control": control,
+    })
+}
+
 pub(super) fn can_send(loaded: &Value) -> bool {
     let runtime = &loaded["runtime"];
     matches!(
@@ -150,4 +195,41 @@ pub(super) fn can_send(loaded: &Value) -> bool {
         && ["activeTurnId", "activeTurnKind"]
             .iter()
             .all(|k| runtime[k].is_null() || runtime[k] == "")
+}
+
+#[cfg(test)]
+mod snapshot_json_tests {
+    use super::*;
+
+    fn snapshot(items: Value, control: Value) -> Snapshot {
+        serde_json::from_value(json!({"sessionId":"s1","revision":4,"seq":5,"logEpoch":"e",
+            "control": control, "queue": {"autoDrain": false, "items": items}}))
+        .expect("snapshot fixture")
+    }
+
+    #[test]
+    fn snapshot_json_keeps_items_auto_drain_and_every_control_field_of_the_frame() {
+        let settled = json!({"phase":"draft","sessionEnded":false,"activeWorks":[],
+            "apiRetry":null,"stopState":"idle","canStop":false});
+        let cases = [
+            (json!([]), settled.clone(), json!([])),
+            (
+                json!([{"queueItemId":"x"}]),
+                settled.clone(),
+                json!([{"queueItemId":"x"}]),
+            ),
+        ];
+        for (items, control, expected_items) in cases {
+            let out = snapshot_json(&snapshot(items, control.clone()));
+            assert_eq!(out["sessionId"], "s1");
+            assert_eq!(out["revision"], 4);
+            assert_eq!(
+                out["queue"],
+                json!({"items": expected_items, "autoDrain": false})
+            );
+            let mut expected_control = control.as_object().cloned().unwrap();
+            expected_control.insert("phase".into(), json!("draft"));
+            assert_eq!(out["control"], Value::Object(expected_control));
+        }
+    }
 }
