@@ -27,3 +27,6 @@
 
 ## C11: автономный потребитель
 `crates/workflows-core/tests/standalone_consumer.rs` ведёт workflow только на API крейта (без herder и QuickJS): replay → pending → ответ хоста → replay до завершения, плюс сериализация журнала и resume. Это контракт для внешних потребителей (GPT Admin). Остаются: барьеры квитанций B01–B05 как отдельные тесты порядка settlement, QuickJS-гость как опциональный адаптер (C09–C10), деплой main.
+
+## B01: редьюсер без I/O
+`ReplayState::call` возвращает `Call::Answer` или `Call::ReadReceipt`; хост сам читает квитанцию (порт `ReplayLoader` живёт в herder) и передаёт результат в `answer_receipt`. Крейт больше не вызывает загрузчик (замечание Codex к #846).

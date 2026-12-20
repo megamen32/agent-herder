@@ -1,6 +1,6 @@
 use super::super::*;
 use super::prelude::PRELUDE;
-use workflows_core::reducer::ReplayState;
+use workflows_core::reducer::{Call, ReplayState};
 use rquickjs::{Context, Runtime, Value as JsValue, function::Func};
 
 /// One replay step: `args` is what `main` receives; a missing journal entry suspends the step.
@@ -74,8 +74,14 @@ fn run_replay(input: ReplayInput<'_>, controls: ReplayControls) -> StepResult {
         let mut state = host_state
             .lock()
             .expect("workflow host state is not poisoned");
-        serde_json::to_string(&state.call(key, kind, parsed_args, native_loader.as_ref()))
-            .expect("workflow journal result serializes")
+        let answer = match state.call(key, kind, parsed_args) {
+            Call::Answer(answer) => answer,
+            Call::ReadReceipt(read) => {
+                let loaded = native_loader.as_ref().map(|load| load(&read.saved));
+                state.answer_receipt(&read, loaded.as_ref())
+            }
+        };
+        serde_json::to_string(&answer).expect("workflow journal result serializes")
     });
     let lookup_state = Arc::clone(&state);
     let host_lookup = Func::from(move |key: String| -> String {
