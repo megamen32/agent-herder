@@ -220,15 +220,7 @@ pub(super) async fn open_chat_tab(config: &Config, remote: &str) -> Result<Page,
     let mut page = tab_open::open(config, super::super::tab_choice::Intent::Fresh).await?;
     // The page script refuses to leave a home page that has no composer yet: wait for it, and once more after a refusal.
     let opened = async {
-        wait_for_composer(&mut page).await;
-        let first = page.open_conversation(remote).await;
-        if first.is_err() && let Page::ChatGpt(reader) = &mut page {
-            reader.rearm_blank();
-            wait_for_composer(&mut page).await;
-            page.open_conversation(remote).await?;
-        } else {
-            first?;
-        }
+        open_waiting(&mut page, remote).await?;
         if page.on_route(config.provider, remote).await? { Ok(()) } else { Err(RpcError::Identity) }
     }
     .await;
@@ -241,6 +233,19 @@ pub(super) async fn open_chat_tab(config: &Config, remote: &str) -> Result<Page,
         let _ = memory.remember_tab(&format!("readtab:{id}"), id);
     }
     Ok(page)
+}
+
+/// Open `remote` in a tab that was just created: wait until the tab is a home page with a composer, and once more
+/// after a refusal (the page script refuses to leave a home that is not ready: `open_not_home`, `open_no_editor`).
+async fn open_waiting(page: &mut Page, remote: &str) -> Result<(), RpcError> {
+    wait_for_composer(page).await;
+    let first = page.open_conversation(remote).await;
+    if first.is_err() && let Page::ChatGpt(reader) = &mut *page {
+        reader.rearm_blank();
+        wait_for_composer(page).await;
+        return page.open_conversation(remote).await;
+    }
+    first
 }
 
 /// Poll the new tab until it is a home page with a composer (best effort: the caller goes on after the allowance).
@@ -322,7 +327,7 @@ async fn with_opened_tab<T: Send + 'static>(
             Box::pin(async move {
                 let opened = match &mut *page {
                     Page::ChatGpt(reader) if reused.load(Ordering::SeqCst) => reader.reopen_conversation(&remote).await.map_err(Into::into),
-                    _ => page.open_conversation(&remote).await,
+                    _ => open_waiting(page, &remote).await,
                 };
                 diag_emit(&stage_line("navigate", started, opened.as_ref().map(|_| ())));
                 opened?;
