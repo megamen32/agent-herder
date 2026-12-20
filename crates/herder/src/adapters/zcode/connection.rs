@@ -286,6 +286,62 @@ impl ZcodeConnection {
         .map_err(|_| ZcodeConnectionError::OutcomeUnknown)?
     }
 
+    /// Start a native listener on this socket and return its id. Payloads
+    /// arrive later through `next_fire`; nothing is replayed by this call.
+    pub async fn listen(
+        &mut self,
+        channel: &str,
+        event: &str,
+        arg: Value,
+    ) -> Result<u64, ZcodeConnectionError> {
+        if self.state != ZcodeConnectionState::Connected {
+            return Err(ZcodeConnectionError::ServerUnavailable);
+        }
+        let listen_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.saturating_add(1);
+        let frame = encode_message(LISTEN_TYPE, listen_id, channel, event, arg)?;
+        let socket = self
+            .socket
+            .as_mut()
+            .ok_or(ZcodeConnectionError::ServerUnavailable)?;
+        timeout(IO_TIMEOUT, socket.send(Message::Binary(frame.into())))
+            .await
+            .map_err(|_| ZcodeConnectionError::TimedOut)?
+            .map_err(|_| ZcodeConnectionError::ServerUnavailable)?;
+        Ok(listen_id)
+    }
+
+    /// Next listener payload as `(listen id, payload)`. Other frames are
+    /// skipped; a closed or broken socket ends the stream with an error.
+    pub async fn next_fire(&mut self) -> Result<(u64, Value), ZcodeConnectionError> {
+        loop {
+            let socket = self
+                .socket
+                .as_mut()
+                .ok_or(ZcodeConnectionError::ServerUnavailable)?;
+            let message = socket
+                .next()
+                .await
+                .ok_or(ZcodeConnectionError::ServerUnavailable)?
+                .map_err(|_| ZcodeConnectionError::ServerUnavailable)?;
+            match message {
+                Message::Binary(bytes) => {
+                    let (header, payload) = decode_frame(&bytes)?;
+                    if header.first().and_then(Value::as_u64) != Some(FIRE_TYPE) {
+                        continue;
+                    }
+                    let id = header
+                        .get(1)
+                        .and_then(Value::as_u64)
+                        .ok_or(ZcodeConnectionError::ProtocolError)?;
+                    return Ok((id, payload));
+                }
+                Message::Close(_) => return Err(ZcodeConnectionError::ServerUnavailable),
+                _ => {}
+            }
+        }
+    }
+
     /// Close only this WebSocket. The supervisor and other profiles remain up.
     pub async fn close(&mut self) -> Result<(), ZcodeConnectionError> {
         let Some(mut socket) = self.socket.take() else {
@@ -301,6 +357,10 @@ impl ZcodeConnection {
 }
 
 const PROTOCOL_HEADER_SIZE: usize = 13;
+const REQUEST_TYPE: u64 = 100;
+/// Listener subscription and the server frames that carry its payloads.
+const LISTEN_TYPE: u64 = 102;
+const FIRE_TYPE: u64 = 204;
 
 fn encode_request(
     request_id: u64,
@@ -308,8 +368,19 @@ fn encode_request(
     method: &str,
     args: Value,
 ) -> Result<Vec<u8>, ZcodeConnectionError> {
+    encode_message(REQUEST_TYPE, request_id, channel, method, args)
+}
+
+/// One framed message: `[kind, id, channel, method]` header, then the args.
+fn encode_message(
+    kind: u64,
+    request_id: u64,
+    channel: &str,
+    method: &str,
+    args: Value,
+) -> Result<Vec<u8>, ZcodeConnectionError> {
     let mut body = encode_value(&Value::Array(vec![
-        Value::from(100),
+        Value::from(kind),
         Value::from(request_id),
         Value::String(channel.to_owned()),
         Value::String(method.to_owned()),
@@ -500,32 +571,4 @@ fn read_bounded_regular_file(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::domain::address::NodeRef;
-
-    #[test]
-    fn instance_requires_absolute_profile_and_explicit_identity() {
-        let valid = InstanceRef {
-            node: NodeRef("local".into()),
-            instance_id: "profile-a".into(),
-        };
-        assert!(ZcodeInstance::new(valid.clone(), PathBuf::from("relative")).is_err());
-        assert!(
-            ZcodeInstance::new(
-                InstanceRef {
-                    instance_id: " ".into(),
-                    ..valid.clone()
-                },
-                PathBuf::from("/srv/zcode-a"),
-            )
-            .is_err()
-        );
-        assert_eq!(
-            ZcodeInstance::new(valid, PathBuf::from("/srv/zcode-a"))
-                .unwrap()
-                .server_root,
-            PathBuf::from("/srv/zcode-a")
-        );
-    }
-}
+mod tests;

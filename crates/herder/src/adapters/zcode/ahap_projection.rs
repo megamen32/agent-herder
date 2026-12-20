@@ -13,7 +13,9 @@ use super::permission_rpc;
 use super::raw_transcript;
 use super::read::ZcodeSessionReader;
 use crate::adapters::ahap_contract::{AgentSession, AgentStatus, Project};
-use crate::adapters::ahap_dispatch::{Call, Fault, Profile, stdio};
+#[cfg(test)]
+use crate::adapters::ahap_dispatch::stdio;
+use crate::adapters::ahap_dispatch::{Call, Fault, Profile};
 use crate::domain::address::SessionAddress;
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -22,56 +24,18 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+mod serve;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+use serve::{METHODS, profile};
 
-const METHODS: &[&str] = &[
-    "init",
-    "listSessions",
-    "getSession",
-    "listActiveSessions",
-    "listProjects",
-    "archiveSession",
-    "getSessionMessages",
-    "getRawTranscript",
-    "getPermissionState",
-    "respondPermission",
-    "setPermissions",
-];
 const BAD: Fault = Fault {
     code: -32000,
     message: "Invalid or unavailable ZCode observation",
     data: None,
 };
 type Reply = Result<Value, Fault>;
-
-/// The cold read is advertised only with its wired source; otherwise the
-/// method is absent and the continuation capability reports unsupported.
-fn profile(cold: bool) -> Profile<'static> {
-    let mut methods = METHODS.to_vec();
-    if cold {
-        methods.push("getQueuedContinuationState");
-    }
-    Profile::new("zcode", &methods)
-        .expect("known AHAP methods")
-        .with_launcher_caps(&[
-            "quickSnapshot",
-            "quickDirectFirst",
-            "noSessionConvert",
-            "coldTransportRecovery",
-            "stopFence",
-            "stopCheckIdle",
-            "observeHeld",
-            "resumeLoaded",
-            "fleetBypass",
-            "semanticRecovery",
-            "quotaFallback",
-            "inventory",
-            "nativeInventory",
-            "reconcileInventory",
-        ])
-        .with_native_continuation(cold_continuation::native_continuation(cold))
-}
 
 fn status(
     raw: &str,
@@ -264,20 +228,6 @@ fn summary(
 }
 
 impl Observer {
-    pub fn serve(&self, lifecycle: impl Fn(&str) -> Option<(AgentStatus, i64)>) -> io::Result<()> {
-        let profile = profile(self.cold_queue.is_some());
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        stdio::serve(&profile, io::stdin().lock(), io::stdout().lock(), |call| {
-            rt.block_on(permission_rpc::bounded(
-                call.method(),
-                self.invoke(call, &lifecycle),
-                BAD,
-            ))
-        })
-    }
-
     async fn invoke(
         &self,
         call: &Call,

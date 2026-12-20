@@ -1,0 +1,113 @@
+//! AHAP stdio shell for the ZCode observer: method profile and serve loop.
+//! Dispatch and native reads stay in the parent module.
+use super::*;
+use crate::adapters::ahap_dispatch::connection::{Delivery, Input, Observation};
+use crate::adapters::ahap_dispatch::{stdio, stdio::serve_stream};
+use crate::adapters::zcode::{events, events_edge};
+use std::sync::mpsc;
+
+#[cfg(test)]
+mod tests;
+
+pub(super) const METHODS: &[&str] = &[
+    "init",
+    "listSessions",
+    "getSession",
+    "listActiveSessions",
+    "listProjects",
+    "archiveSession",
+    "getSessionMessages",
+    "getRawTranscript",
+    "getPermissionState",
+    "respondPermission",
+    "setPermissions",
+    "subscribeEvents",
+    "pollEvents",
+];
+
+/// The cold read is advertised only with its wired source; otherwise the
+/// method is absent and the continuation capability reports unsupported.
+pub(super) fn profile(cold: bool) -> Profile<'static> {
+    let mut methods = METHODS.to_vec();
+    if cold {
+        methods.push("getQueuedContinuationState");
+    }
+    Profile::new("zcode", &methods)
+        .expect("known AHAP methods")
+        .with_launcher_caps(&[
+            "quickSnapshot",
+            "quickDirectFirst",
+            "noSessionConvert",
+            "coldTransportRecovery",
+            "stopFence",
+            "stopCheckIdle",
+            "observeHeld",
+            "resumeLoaded",
+            "fleetBypass",
+            "semanticRecovery",
+            "quotaFallback",
+            "inventory",
+            "nativeInventory",
+            "reconcileInventory",
+        ])
+        .with_native_continuation(cold_continuation::native_continuation(cold))
+}
+
+impl Observer {
+    pub fn serve(&self, lifecycle: impl Fn(&str) -> Option<(AgentStatus, i64)>) -> io::Result<()> {
+        let profile = profile(self.cold_queue.is_some());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (tx, rx) = mpsc::channel::<Option<io::Result<Input>>>();
+        pump_stdin(tx.clone());
+        let inputs = std::iter::from_fn(move || rx.recv().ok().flatten());
+        let mode = Delivery::from_setting(std::env::var("AHAP_EVENT_DELIVERY").ok().as_deref());
+        serve_stream(&profile, mode, inputs, io::stdout().lock(), |call| {
+            if call.method() == "subscribeEvents" {
+                return Observation::Reply(self.subscribe(call, &lifecycle, &tx));
+            }
+            Observation::Reply(rt.block_on(permission_rpc::bounded(
+                call.method(),
+                self.invoke(call, &lifecycle),
+                BAD,
+            )))
+        })
+    }
+
+    /// Starts the native listeners for the sessions active now. Fail open: an
+    /// unreadable index subscribes with no listeners instead of refusing.
+    fn subscribe(
+        &self,
+        call: &Call,
+        lifecycle: &impl Fn(&str) -> Option<(AgentStatus, i64)>,
+        tx: &events_edge::Tx,
+    ) -> Reply {
+        let rows = self.session_rows(call, lifecycle).unwrap_or_default();
+        let active: Vec<(String, AgentStatus)> = self
+            .official_rows(rows)
+            .into_iter()
+            .map(|s| (s.id, s.status))
+            .collect();
+        events_edge::spawn(
+            self.instance.clone(),
+            self.tasks.clone(),
+            self.native.clone(),
+            events::listen_targets(&active),
+            tx.clone(),
+        );
+        Ok(Value::Null)
+    }
+}
+
+/// One thread reads stdin frames into the shared queue; `None` marks EOF.
+fn pump_stdin(tx: events_edge::Tx) {
+    std::thread::spawn(move || {
+        for frame in stdio::frames(io::stdin().lock()) {
+            if tx.send(Some(frame)).is_err() {
+                return;
+            }
+        }
+        let _ = tx.send(None);
+    });
+}
