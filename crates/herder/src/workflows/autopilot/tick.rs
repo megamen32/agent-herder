@@ -165,11 +165,12 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
                 chat.runtime.own_ids.insert(id.clone());
             }
         }
-        // The entry cursor is kept on failure: a new chat must not lose its boundary between ticks.
-        let fresh = entry_cursor.as_deref() == Some("");
-        let entered = with_entry(chat, entry_cursor);
+        // A read that is not accepted keeps the fresh marker, never its boundary: the boundary would become an
+        // established cursor, and the next read would lose the fresh rule (`baseline::unaccepted`).
+        let fresh = baseline::fresh_read(chat.cursor.as_deref(), entry_cursor.as_deref());
+        let entered = with_entry(chat, entry_cursor.clone());
         let Ok(next) = apply_complete_snapshot(&entered, snapshot, fresh, &chat.runtime.own_ids) else {
-            *chat = entered;
+            *chat = baseline::unaccepted(chat, entry_cursor);
             return fail(chat);
         };
         *chat = next;

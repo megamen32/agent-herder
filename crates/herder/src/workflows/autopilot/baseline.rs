@@ -102,6 +102,20 @@ pub fn with_entry(chat: &ChatRecord, entry: Option<String>) -> ChatRecord {
     ChatRecord { cursor, ..chat.clone() }
 }
 
+/// Pure: whether a chat's read still follows the fresh rule. It does while its entry is the fresh
+/// marker, and while the stored cursor is that marker: a first read that was not accepted keeps the
+/// marker, so the next read is judged fresh too, until one is accepted.
+pub fn fresh_read(cursor: Option<&str>, entry: Option<&str>) -> bool {
+    entry == Some("") || cursor == Some("")
+}
+
+/// Pure: the chat record kept when a read of the chat is not accepted. A boundary computed from an
+/// unaccepted read is not an established cursor: it is held as the fresh marker "", so the next read
+/// computes it again under the fresh rule. An established cursor and an empty entry are kept as usual.
+pub fn unaccepted(chat: &ChatRecord, entry: Option<String>) -> ChatRecord {
+    with_entry(chat, entry.map(|boundary| if boundary.is_empty() { boundary } else { String::new() }))
+}
+
 /// Pure: a missing entry means no baseline yet; a stored value must decode exactly.
 pub fn decode(stored: Option<&serde_json::Value>) -> Result<Option<Baseline>, String> {
     match stored {
@@ -341,6 +355,60 @@ mod tests {
                 || second.active.as_ref().is_some_and(|active| active.start.command_id == "cmd"),
             "the /autopilot of a truncated unread chat must start the run: {second:?}"
         );
+    }
+
+    #[test]
+    fn autopilot_baseline_rejected_first_read_keeps_the_boundary_out_of_the_cursor() {
+        // The first read of the unread chat is truncated and holds a message before the baseline, then
+        // the tail. The read is not accepted, so its boundary "old" must not become the chat's cursor.
+        let known = baseline(300_000, &["waiting"]);
+        let truncated = |messages| ConversationSnapshot { messages, omitted: Some(true), contiguous_tail_start: None };
+        let history = vec![dated("old", "plain history", 100.0), dated("plain", "plain", 400.0)];
+        let first = tick_sweep(&known, ChatRecord::new("p", "waiting"), &truncated(history.clone()));
+        assert_eq!(first.cursor.as_deref(), Some(""), "the rejected read holds the fresh marker, not the boundary");
+        // The /autopilot arrives in the next read while history is still truncated: the run must start.
+        let mut later = history;
+        later.push(dated("cmd", "/autopilot task", 500.0));
+        let second = tick_sweep(&known, first, &truncated(later));
+        assert!(
+            second.queue.iter().any(|start| start.command_id == "cmd")
+                || second.active.as_ref().is_some_and(|active| active.start.command_id == "cmd"),
+            "a command after a rejected first read must still be honoured: {second:?}"
+        );
+    }
+
+    #[test]
+    fn autopilot_baseline_fresh_read_table() {
+        // (stored cursor, entry, expected fresh)
+        let cases: Vec<(Option<&str>, Option<&str>, bool)> = vec![
+            (None, None, false),
+            (None, Some("old"), false),
+            (None, Some(""), true),
+            (Some("kept"), Some("other"), false),
+            (Some(""), None, true),
+            (Some(""), Some("old"), true),
+            (Some(""), Some(""), true),
+        ];
+        for (cursor, entry, expected) in cases {
+            assert_eq!(fresh_read(cursor, entry), expected, "cursor={cursor:?} entry={entry:?}");
+        }
+    }
+
+    #[test]
+    fn autopilot_baseline_unaccepted_table() {
+        let stored = |cursor: Option<&str>| ChatRecord { cursor: cursor.map(str::to_owned), ..ChatRecord::new("p", "c") };
+        // (stored cursor, entry, expected cursor after an unaccepted read)
+        let cases: Vec<(Option<&str>, Option<&str>, Option<&str>)> = vec![
+            (None, None, None),
+            (None, Some(""), Some("")),
+            (None, Some("old"), Some("")),
+            (Some(""), Some("old"), Some("")),
+            (Some("kept"), Some("old"), Some("kept")),
+        ];
+        for (cursor, entry, expected) in cases {
+            let got = unaccepted(&stored(cursor), entry.map(str::to_owned));
+            assert_eq!(got.cursor.as_deref(), expected, "cursor={cursor:?} entry={entry:?}");
+        }
     }
 
     #[test]
