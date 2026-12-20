@@ -1,7 +1,8 @@
 //! Per-profile sweep baseline. The first completed sweep of an account records the chats it saw.
-//! A chat in that baseline keeps the first-observation exemption of its old history. A chat first
-//! seen later is new: its history is read from the start, except messages known to predate the
-//! baseline. Every decision here is pure; `WorkflowBaseline` is the only I/O.
+//! A baseline chat that already has a cursor keeps the first-observation exemption of its old history.
+//! A baseline chat still waiting for its first read, and a chat first seen later, are new: their
+//! history is read from the start, except messages known to predate the baseline. Every decision
+//! here is pure; `WorkflowBaseline` is the only I/O.
 use super::{ChatRecord, NormalizedMessage};
 use crate::adapters::chatgpt::autopilot_commands::detect_commands;
 use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
@@ -43,15 +44,18 @@ pub fn boundary_before(messages: &[NormalizedMessage], at_ms: u64) -> String {
     first_new.checked_sub(1).map(|index| messages[index].id.clone()).unwrap_or_default()
 }
 
-/// Pure: the entry cursor of a chat. None for a chat in the baseline (its history stays exempt) and
-/// for a reading without messages; otherwise the boundary of its new history.
+/// Pure: the entry cursor of a chat. None for a chat in the baseline that already has a cursor (its
+/// history stays exempt) and for a reading without messages. Otherwise the boundary of its history
+/// that predates the baseline: a baseline chat with no cursor yet is still waiting for its first
+/// read, so its messages after the baseline are new.
 pub fn entry_for(
     baseline: Option<&Baseline>,
     chat: &str,
+    cursored: bool,
     reading: &Result<Option<ConversationSnapshot>, PassiveError>,
 ) -> Option<String> {
     let (baseline, Ok(Some(snapshot))) = (baseline?, reading) else { return None };
-    if baseline.chats.iter().any(|known| known == chat) {
+    if cursored && baseline.chats.iter().any(|known| known == chat) {
         return None;
     }
     Some(boundary_before(&snapshot.messages, baseline.at_ms))
@@ -227,17 +231,69 @@ mod tests {
         let known = baseline(300_000, &["old-chat"]);
         let read = |messages: Vec<NormalizedMessage>| Ok(Some(ConversationSnapshot { messages, omitted: Some(false), contiguous_tail_start: None }));
         let history = vec![msg("old", Some(100.0)), msg("cmd", Some(400.0))];
-        let cases: Vec<(&str, Result<Option<ConversationSnapshot>, PassiveError>, Option<&str>)> = vec![
-            ("old-chat", read(history.clone()), None),
-            ("new-chat", read(history.clone()), Some("old")),
-            ("new-chat", read(vec![msg("cmd", Some(400.0))]), Some("")),
-            ("new-chat", Ok(None), None),
-            ("new-chat", Err(PassiveError::Transport), None),
+        // (chat, has a cursor, reading, expected entry)
+        let cases: Vec<(&str, bool, Result<Option<ConversationSnapshot>, PassiveError>, Option<&str>)> = vec![
+            ("old-chat", true, read(history.clone()), None),
+            ("old-chat", false, read(history.clone()), Some("old")),
+            ("new-chat", false, read(history.clone()), Some("old")),
+            ("new-chat", true, read(history.clone()), Some("old")),
+            ("new-chat", false, read(vec![msg("cmd", Some(400.0))]), Some("")),
+            ("new-chat", false, Ok(None), None),
+            ("new-chat", false, Err(PassiveError::Transport), None),
         ];
-        for (chat, reading, expected) in cases {
-            assert_eq!(entry_for(Some(&known), chat, &reading).as_deref(), expected, "chat={chat} reading={reading:?}");
+        for (chat, cursored, reading, expected) in cases {
+            assert_eq!(entry_for(Some(&known), chat, cursored, &reading).as_deref(), expected, "chat={chat} cursored={cursored} reading={reading:?}");
         }
-        assert_eq!(entry_for(None, "new-chat", &read(history.clone())), None, "no baseline, no classification");
+        assert_eq!(entry_for(None, "new-chat", false, &read(history.clone())), None, "no baseline, no classification");
+    }
+
+    fn dated(id: &str, text: &str, create_time: f64) -> NormalizedMessage {
+        NormalizedMessage { text: text.into(), ..msg(id, Some(create_time)) }
+    }
+
+    fn reading_of(messages: Vec<NormalizedMessage>) -> Result<Option<ConversationSnapshot>, PassiveError> {
+        Ok(Some(ConversationSnapshot { messages, omitted: Some(false), contiguous_tail_start: None }))
+    }
+
+    /// Runs the first observation of an unread chat through the tick, as the edge does.
+    fn first_read_queues(messages: Vec<NormalizedMessage>, entry: Option<String>) -> bool {
+        use crate::adapters::chatgpt::autopilot_turn::Status;
+        use crate::workflows::autopilot::{roles::Reservation, tick::{self, Observation}};
+        let reservation = Reservation { worker: "p/c".into(), summarizer: "s".into(), leader: "l".into() };
+        let snapshot = ConversationSnapshot { messages, omitted: Some(false), contiguous_tail_start: None };
+        let view = Observation::View {
+            snapshot: &snapshot,
+            status: Status::Ended,
+            roles: &reservation,
+            others: &[],
+            callback: None,
+            receipt: None,
+            entry_cursor: entry,
+        };
+        let (chat, _) = tick::tick(ChatRecord::new("p", "c"), view, 0);
+        chat.queue.iter().any(|start| start.command_id == "cmd")
+            || chat.active.as_ref().is_some_and(|active| active.start.command_id == "cmd")
+    }
+
+    #[test]
+    fn autopilot_baseline_unread_chat_command_sent_after_the_baseline_starts_the_run() {
+        // The baseline was taken at 300 s while the chat still waited for its first read. The
+        // /autopilot sent at 400 s arrives before that read: it is new, not exempt history.
+        let known = baseline(300_000, &["waiting"]);
+        let messages = vec![dated("old", "plain history", 100.0), dated("cmd", "/autopilot task", 400.0)];
+        let reading = reading_of(messages.clone());
+        let entry = entry_for(Some(&known), "waiting", false, &reading);
+        assert_eq!(entry.as_deref(), Some("old"), "the boundary is the last message that predates the baseline");
+        assert!(first_read_queues(messages, entry), "the first read of the unread chat must start the run");
+    }
+
+    #[test]
+    fn autopilot_baseline_unread_chat_old_command_before_the_baseline_stays_exempt() {
+        let known = baseline(300_000, &["waiting"]);
+        let messages = vec![dated("cmd", "/autopilot task", 100.0)];
+        let reading = reading_of(messages.clone());
+        let entry = entry_for(Some(&known), "waiting", false, &reading);
+        assert!(!first_read_queues(messages, entry), "a command that predates the baseline is history");
     }
 
     #[test]

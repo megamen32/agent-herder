@@ -190,7 +190,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
             target_id: "bezbrowser".into(),
         };
         // Each account has its own pace: its pause and its per-chat read times are stored under its profile.
-        let outcome = cron::tick(true, &store, now_ms, binding.mcp.clone(), identity.clone(), &account.profile, &account.account)
+        let outcome = cron::tick(true, &store, crate::workflows::util::unix_ms, &cron::SWEEP_TURN, binding.mcp.clone(), identity.clone(), &account.profile, &account.account)
             .await
             .map_err(|error| error.to_string())?;
         let sweep = match outcome {
@@ -319,7 +319,7 @@ async fn settle(
     let (record, _): (ChatRecord, _) = edge
         .load(&account.profile, chat)
         .map_err(|error| error.to_string())?;
-    let entry = baseline::entry_for(known, chat, reading);
+    let entry = baseline::entry_for(known, chat, record.cursor.is_some(), reading);
     let effective = baseline::with_entry(&record, entry.clone());
     let mut warnings: Vec<String> = match reading {
         Ok(Some(snapshot)) => {
