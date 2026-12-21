@@ -3,7 +3,8 @@ use super::*;
 /// Production incident 21.12: one owner's workspace directory was deleted, so
 /// its default native exec policy failed with `exec_invalid_cwd` and the whole
 /// multi-owner core exited. A missing exec workspace must only remove native
-/// exec from that owner; every owner keeps serving.
+/// exec from the offline fallback of that owner; the other owners keep serving.
+/// Run it unprivileged (as CI does): root skips the default native exec.
 #[test]
 fn missing_owner_workspace_does_not_stop_multi_owner_startup() {
     let fixtures = [Fixture::new(), Fixture::new()];
@@ -62,12 +63,21 @@ try:
  assert sorted(row['instance_ref'] for row in rows)==['cwd-0','cwd-1'],rows
  healthy=next(row for row in rows if row['instance_ref']=='cwd-1')
  assert healthy.get('availability','available')!='unavailable',healthy
+ degraded=next(row for row in rows if row['instance_ref']=='cwd-0')
+ assert degraded['availability']=='unavailable' and degraded.get('reason'),degraded
  result=call('tools/call',{'name':'session_list','arguments':{'instance_ref':'cwd-1','node_ref':'node'}})
  assert not result.get('isError'),result
+ result=call('tools/call',{'name':'session_create','arguments':{'instance_ref':'cwd-0','prompt':'must not be sent','request_key':'offline-once'}})
+ assert result['isError'] and result['structuredContent']['code']=='owner_adapter_unavailable',result
 finally:
  try:os.killpg(p.pid,signal.SIGKILL)
  except ProcessLookupError:pass
  p.wait(timeout=5)
+# Native exec is only reached for an unprivileged service account; as root the
+# default policy is skipped before the cwd check, so the warning is absent.
+if os.geteuid()!=0 and os.getegid()!=0:
+ err=p.stderr.read().decode()
+ assert 'owner native exec unavailable instance=cwd-0 cause=exec_invalid_cwd' in err,err
 "#).unwrap();
     let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_herder_native_stdio").into());

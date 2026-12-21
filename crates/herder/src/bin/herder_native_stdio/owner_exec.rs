@@ -22,9 +22,8 @@ use std::{
     sync::Arc,
 };
 
-/// Native exec is an optional owner capability: when it cannot open (for
-/// example the owner's workspace directory was deleted), the owner keeps
-/// serving without workflows exec instead of stopping every owner (fail open).
+/// Open native exec for an owner that stays available. Errors stop this
+/// owner's normal build so the caller falls back to the offline owner.
 pub(super) fn open(
     selection: (Option<NativeExecConfig>, Option<&Path>),
     runtime: Option<&ProcessRuntimeConfig>,
@@ -32,6 +31,21 @@ pub(super) fn open(
     authority: &Arc<ScopedAuthority>,
     identity: &ConnectionIdentity,
 ) -> io::Result<Option<Arc<NativeExec>>> {
+    open_strict(selection, runtime, owner, authority, identity)
+}
+
+/// The offline owner is the last fallback: when native exec cannot open (for
+/// example the owner's workspace directory was deleted) it runs without
+/// workflows instead of stopping every owner in the process (fail open).
+/// Without native exec it opens no workflow engine, so no accepted exec step
+/// is answered while the executor is missing.
+pub(super) fn open_or_degrade(
+    selection: (Option<NativeExecConfig>, Option<&Path>),
+    runtime: Option<&ProcessRuntimeConfig>,
+    owner: &Arc<OwnerPolicy>,
+    authority: &Arc<ScopedAuthority>,
+    identity: &ConnectionIdentity,
+) -> Option<Arc<NativeExec>> {
     let (native, warning) = degrade(
         &owner.instance.instance_id,
         open_strict(selection, runtime, owner, authority, identity),
@@ -39,7 +53,7 @@ pub(super) fn open(
     if let Some(warning) = warning {
         eprintln!("{warning}");
     }
-    Ok(native)
+    native
 }
 
 /// Pure decision: an exec failure removes the capability and yields a warning.

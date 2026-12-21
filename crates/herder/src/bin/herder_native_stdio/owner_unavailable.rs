@@ -281,13 +281,18 @@ pub(super) fn build_with_reason(
             .authority
             .with_caller_session(opened.owner.caller_session.clone()),
     );
-    let native_exec = super::owner_exec::open(
-        (opened.owner.native_exec.clone(), opened.owner_host_exec.then_some(opened.owner.cwd.as_path())),
+    let native_exec = super::owner_exec::open_or_degrade(
+        (
+            opened.owner.native_exec.clone(),
+            opened
+                .owner_host_exec
+                .then_some(opened.owner.cwd.as_path()),
+        ),
         runtime.as_ref(),
         &policy,
         &authority,
         &identity,
-    )?;
+    );
     let workflows = native_exec
         .map(|native| {
             let application = Arc::new(
