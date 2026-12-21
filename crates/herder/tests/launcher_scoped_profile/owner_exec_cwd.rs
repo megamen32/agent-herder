@@ -1,0 +1,86 @@
+use super::*;
+
+/// Production incident 21.12: one owner's workspace directory was deleted, so
+/// its default native exec policy failed with `exec_invalid_cwd` and the whole
+/// multi-owner core exited. A missing exec workspace must only remove native
+/// exec from that owner; every owner keeps serving.
+#[test]
+fn missing_owner_workspace_does_not_stop_multi_owner_startup() {
+    let fixtures = [Fixture::new(), Fixture::new()];
+    for (i, f) in fixtures.iter().enumerate() {
+        f.migrate_v4();
+        let adapter = f.root.join("ready-adapter.py");
+        fs::write(&adapter, r#"import json,os,sys
+home=os.environ['HOME']
+for line in sys.stdin:
+ r=json.loads(line);m=r['method']
+ if m=='initialize':v={'harness':'codex','capabilities':{'methods':['init','listSessions','getSession','getSessionMessages','sendMessage','createSession'],'deliveryModes':['queue']}}
+ elif m=='init':v=None
+ elif m=='getSession':v={'id':r['params']['id'],'harness':'codex','status':'idle','cwd':home}
+ elif m in ('listSessions','getSessionMessages'):v=[]
+ else:raise Exception(m)
+ print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
+"#).unwrap();
+        fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+        let cwd = if i == 0 {
+            f.root.join("deleted-workspace")
+        } else {
+            f.root.clone()
+        };
+        fs::write(
+            &f.profile,
+            serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
+            "kind":"codex","principal":"owner","node":"node","instance":format!("cwd-{i}"),
+            "executable":fs::canonicalize("/usr/bin/python3").unwrap(),"ahap_script":adapter,
+            "code_home":f.root,"cwd":cwd}})
+            .to_string(),
+        )
+        .unwrap();
+    }
+    let driver = fixtures[1].root.join("probe-cwd.py");
+    fs::write(&driver, r#"import json,os,select,signal,subprocess,sys,time
+args=[sys.argv[1]]
+for profile in sys.argv[2:]:args+=['--trusted-owner-profile',profile]
+p=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+pending=b'';seq=0
+meta={'io.modelcontextprotocol/protocolVersion':'2026-07-28','io.modelcontextprotocol/clientCapabilities':{},'io.modelcontextprotocol/clientInfo':{'name':'cwd-fixture','version':'1'}}
+def call(method,params,timeout=5):
+ global seq,pending
+ seq+=1;params['_meta']=meta
+ p.stdin.write((json.dumps({'jsonrpc':'2.0','id':seq,'method':method,'params':params})+'\n').encode());p.stdin.flush()
+ deadline=time.monotonic()+timeout
+ while b'\n' not in pending:
+  assert select.select([p.stdout],[],[],max(0,deadline-time.monotonic()))[0],'no reply'
+  chunk=os.read(p.stdout.fileno(),65536);assert chunk,'core exited before reply: '+p.stderr.read().decode()
+  pending+=chunk
+ line,pending=pending.split(b'\n',1)
+ reply=json.loads(line);assert reply['id']==seq and 'result' in reply,reply
+ return reply['result']
+try:
+ call('server/discover',{},timeout=17)
+ rows=call('tools/call',{'name':'discover_instances','arguments':{}})['structuredContent']['instances']
+ assert sorted(row['instance_ref'] for row in rows)==['cwd-0','cwd-1'],rows
+ healthy=next(row for row in rows if row['instance_ref']=='cwd-1')
+ assert healthy.get('availability','available')!='unavailable',healthy
+ result=call('tools/call',{'name':'session_list','arguments':{'instance_ref':'cwd-1','node_ref':'node'}})
+ assert not result.get('isError'),result
+finally:
+ try:os.killpg(p.pid,signal.SIGKILL)
+ except ProcessLookupError:pass
+ p.wait(timeout=5)
+"#).unwrap();
+    let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_herder_native_stdio").into());
+    let result = Command::new("/usr/bin/python3")
+        .env_remove("CODEX_THREAD_ID")
+        .arg(driver)
+        .arg(binary)
+        .args(fixtures.iter().map(|f| &f.profile))
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
