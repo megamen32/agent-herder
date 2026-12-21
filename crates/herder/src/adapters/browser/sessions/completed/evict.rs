@@ -2,7 +2,7 @@
 //! safety net: a page that is not what herder's records say is kept.
 use super::*;
 use crate::adapters::browser::page::call_mcp;
-use crate::adapters::browser::tab_capacity::{Lease, Slot};
+use crate::adapters::browser::tab_capacity::{Lease, Slot, Use};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 
@@ -57,6 +57,14 @@ fn dot_page(v: &Value, remote: &str, herder: bool) -> bool {
         && settled(v)
         && empty_composer(v)
         && v["href"] == format!("https://chatgpt.com{}", crate::adapters::chatgpt::dots::path(remote))
+}
+
+/// A conversation tab herder tracks goes on the idle test alone. Closing it loses nothing: the chat lives on the
+/// site, and a read or a send opens it again (a tab of ours, under a lease). What must stay is a page that is
+/// generating, holds typed text or attachments, or is not a chat page: `read_page` says exactly that.
+/// A tab whose answer herder already read keeps its stricter rule: a newer answer than the one read stays.
+fn judged_by_idleness(used: &Use, ours: bool, answer_known: bool) -> bool {
+    ours && !answer_known && matches!(used, Use::Read | Use::Unread)
 }
 
 /// `last` is the conversation's last message as read now (`None` inside: unreadable).
@@ -119,6 +127,9 @@ pub(in crate::adapters::browser) async fn one(
             return Ok((dot_page(&v, remote, slot.herder), v));
         }
         if memory.remembered_tab(&format!("readtab:{}", slot.id)).ok().flatten().is_some() {
+            return Ok((read_page(&v), v));
+        }
+        if judged_by_idleness(&slot.used, slot.herder, expected.is_some()) {
             return Ok((read_page(&v), v));
         }
         if !conversation_page(&v, remote) {
@@ -247,6 +258,24 @@ mod tests {
             let mut v = probe(&href);
             v.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
             assert_eq!(read_page(&v), closes, "{change}");
+        }
+    }
+
+    #[test]
+    fn table_only_conversation_tabs_herder_tracks_are_judged_by_idleness() {
+        for (used, ours, known, expected) in [
+            (Use::Read, true, false, true),
+            (Use::Unread, true, false, true),
+            (Use::Read, true, true, false),
+            (Use::Unread, true, true, false),
+            (Use::Read, false, false, false),
+            (Use::Unread, false, false, false),
+            (Use::Foreign, true, false, false),
+            (Use::Home, true, false, false),
+            (Use::Anchor, true, false, false),
+            (Use::Reserved, true, false, false),
+        ] {
+            assert_eq!(judged_by_idleness(&used, ours, known), expected, "{used:?} {ours} {known}");
         }
     }
 
