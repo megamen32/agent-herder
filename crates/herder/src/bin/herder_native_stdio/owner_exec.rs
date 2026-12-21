@@ -43,12 +43,17 @@ pub(super) fn open(
 }
 
 /// Pure decision: an exec failure removes the capability and yields a warning.
-pub(super) fn degrade<T>(instance: &str, opened: io::Result<Option<T>>) -> (Option<T>, Option<String>) {
+pub(super) fn degrade<T>(
+    instance: &str,
+    opened: io::Result<Option<T>>,
+) -> (Option<T>, Option<String>) {
     match opened {
         Ok(native) => (native, None),
         Err(error) => (
             None,
-            Some(format!("owner native exec unavailable instance={instance} cause={error}")),
+            Some(format!(
+                "owner native exec unavailable instance={instance} cause={error}"
+            )),
         ),
     }
 }
@@ -209,7 +214,10 @@ mod degrade_tests {
 
     #[test]
     fn exec_failure_removes_capability_with_warning() {
-        let (native, warning) = degrade::<u8>("opencode-1", Err(io::Error::other("exec_invalid_cwd: gone")));
+        let (native, warning) = degrade::<u8>(
+            "opencode-1",
+            Err(io::Error::other("exec_invalid_cwd: gone")),
+        );
         assert_eq!(native, None);
         assert_eq!(
             warning.as_deref(),
