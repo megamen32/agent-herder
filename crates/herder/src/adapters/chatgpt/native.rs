@@ -453,6 +453,7 @@ impl ChatGptReader {
         match self.native("fill", fill).await {
             Ok(Value::Bool(true)) => {}
             Ok(Value::String(status)) if status == "unknown" => {
+                diag::emit(&diag::unknown_step("fill", &status));
                 self.fresh_blank = false;
                 return Err(Unknown);
             }
@@ -474,7 +475,7 @@ impl ChatGptReader {
                 self.fresh_blank = fresh;
                 return Err(Refused(Refusal::Click));
             }
-            _ => return Err(Unknown),
+            other => { diag::emit(&diag::unknown_step("click", &other)); return Err(Unknown) }
         }
         // Every remaining operation is read-only, including after an
         // ambiguous acknowledgment. Never issue a second click.
