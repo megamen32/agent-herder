@@ -19,6 +19,23 @@ pub(super) fn ready(answer: &serde_json::Value) -> bool {
     parsed.is_some_and(|v| v["path"] == "/" && v["editor"] == true)
 }
 
+/// Pure: the page is a finished Dot (`/dots/<id>…`), where a new tab of an account that resumes its last Dot lands:
+/// it never turns into a home page, so waiting for a composer there only burns the read's deadline.
+pub(super) fn landed_on_a_dot(answer: &serde_json::Value) -> bool {
+    let parsed: Option<serde_json::Value> = match answer {
+        serde_json::Value::String(text) => serde_json::from_str(text).ok(),
+        serde_json::Value::Object(_) => Some(answer.clone()),
+        _ => None,
+    };
+    parsed.is_some_and(|v| {
+        let path = v["path"].as_str().unwrap_or("");
+        path.starts_with("/dots/") && path != "/dots/home" && v["rs"] == "complete"
+    })
+}
+
+/// How long a finished Dot page is given to redirect before the wait gives up on it.
+pub(super) const DOT_GRACE: Duration = Duration::from_millis(1500);
+
 /// Pure: what the diag line says about the last answer when the wait gives up (printable ASCII, short).
 pub(super) fn describe(answer: &serde_json::Value) -> String {
     answer.to_string().chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(160).collect()
@@ -48,6 +65,21 @@ mod tests {
             (json!({"path":"/chat","editor":true}), false),
         ] {
             assert_eq!(ready(&answer), expected, "{answer}");
+        }
+    }
+
+    #[test]
+    fn table_a_finished_dot_page_is_not_a_home_page_to_wait_for() {
+        for (answer, expected) in [
+            (json!(r#"{"path":"/dots/35ff~6b19","rs":"complete","form":false,"editor":false}"#), true),
+            (json!({"path":"/dots/35ff~6b19","rs":"complete"}), true),
+            (json!({"path":"/dots/35ff~6b19","rs":"loading"}), false),
+            (json!({"path":"/dots/home","rs":"complete"}), false),
+            (json!({"path":"/","rs":"complete"}), false),
+            (json!({"path":"/chat","rs":"complete"}), false),
+            (json!(null), false),
+        ] {
+            assert_eq!(landed_on_a_dot(&answer), expected, "{answer}");
         }
     }
 
