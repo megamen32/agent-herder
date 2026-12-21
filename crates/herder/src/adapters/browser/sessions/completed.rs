@@ -238,32 +238,45 @@ pub(super) async fn open_chat_tab(config: &Config, remote: &str) -> Result<Page,
 /// Open `remote` in a tab that was just created: wait until the tab is a home page with a composer, and once more
 /// after a refusal (the page script refuses to leave a home that is not ready: `open_not_home`, `open_no_editor`).
 async fn open_waiting(page: &mut Page, remote: &str) -> Result<(), RpcError> {
-    wait_for_composer(page).await;
-    let first = page.open_conversation(remote).await;
-    if first.is_err() && let Page::ChatGpt(reader) = &mut *page {
-        reader.rearm_blank();
-        wait_for_composer(page).await;
-        return page.open_conversation(remote).await;
+    if wait_for_composer(page).await {
+        let first = page.open_conversation(remote).await;
+        if first.is_ok() {
+            return first;
+        }
+        if let Page::ChatGpt(reader) = &mut *page {
+            reader.rearm_blank();
+            if wait_for_composer(page).await {
+                return page.open_conversation(remote).await;
+            }
+        }
     }
-    first
+    // The tab never became a home page with a composer (an account that resumes its last Dot lands on `/dots/…`):
+    // the page script has nothing to start from, so the chat is opened by navigating the tab itself.
+    match page {
+        Page::ChatGpt(reader) => {
+            reader.mark_navigated();
+            reader.reopen_conversation(remote).await.map_err(Into::into)
+        }
+        _ => Err(RpcError::Unavailable),
+    }
 }
 
 /// Poll the new tab until it is a home page with a composer (best effort: the caller goes on after the allowance).
-async fn wait_for_composer(page: &mut Page) {
+async fn wait_for_composer(page: &mut Page) -> bool {
     let started = std::time::Instant::now();
     let mut last = String::from("no answer");
     loop {
         match page.connection().evaluate(open_wait::PROBE).await {
-            Ok(answer) if open_wait::ready(&answer) => return,
+            Ok(answer) if open_wait::ready(&answer) => return true,
             Ok(answer) => last = open_wait::describe(&answer),
             Err(error) => last = format!("error {error:?}"),
         }
         match open_wait::pause(started.elapsed()) {
             Some(pause) => tokio::time::sleep(pause).await,
             None => {
-                // The wait gave up: the open that follows will probably be refused; say what the page looked like.
+                // The wait gave up: say what the page looked like.
                 crate::adapters::chatgpt::diag_emit(&format!("chatgpt open-wait gave_up last={last}"));
-                return;
+                return false;
             }
         }
     }

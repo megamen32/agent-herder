@@ -44,6 +44,10 @@ impl BrowserMcp for NoTab {
                 let path = if on_chat { format!("/c/{REMOTE}") } else { "/".to_owned() };
                 let mut value = json!({"origin":"https://chatgpt.com","scope":"a".repeat(64),
                     "href":format!("https://chatgpt.com{path}"),"path":path});
+                if expr.starts_with("(()=>{location.assign(") {
+                    self.navigated.lock().unwrap().insert(tab);
+                    return Ok(json!({"result":{"value":true}}));
+                }
                 if expr.contains("location.reload") {
                     self.reloads.fetch_add(1, Ordering::SeqCst);
                     self.needs_reload.store(self.keep_broken.load(Ordering::SeqCst), Ordering::SeqCst);
@@ -305,5 +309,22 @@ async fn a_read_of_a_chat_without_a_tab_waits_for_the_new_tab_before_opening_the
     let _ = sessions.messages(&config, &id, 10).await;
     assert_eq!(browser.navigated.lock().unwrap().len(), 1, "the chat was opened once the tab was ready");
     assert!(browser.probes.load(Ordering::SeqCst) >= 4);
+    sessions.close().await;
+}
+
+/// An account that resumes its last Dot opens every new tab on `/dots/…`: the tab never becomes a home page with a
+/// composer, the page script refuses to leave it, and the chat has to be opened by navigating the tab.
+#[tokio::test]
+async fn a_new_tab_that_never_becomes_a_home_page_is_navigated_to_the_chat_directly() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-dot-home");
+    browser.loading_probes.store(1_000_000, Ordering::SeqCst);
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let draft = sessions.drafts.create("fixture").unwrap();
+    sessions.drafts.begin(&draft.id).unwrap();
+    sessions.drafts.bind(&draft.id, REMOTE, "input", "bezbrowser-tab-404").unwrap();
+    let id = config.provider.public_draft(&draft);
+    let _ = sessions.messages(&config, &id, 10).await;
+    assert_eq!(browser.navigated.lock().unwrap().len(), 1, "the chat was opened by navigating the tab");
     sessions.close().await;
 }
