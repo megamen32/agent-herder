@@ -11,19 +11,15 @@ const SNAPSHOT: &str = r#"(request,{surface}) => JSON.stringify({href: location.
     text: (node.querySelector('[data-user-message-bubble] [data-thread-reading-passage]') ??
       node.querySelector('[data-user-message-bubble]'))?.innerText ?? null}))})"#;
 
-/// Pure: the id of the one prompt that is new (not among `before`), has exactly our text and sits in this chat's tab.
+/// Pure: the id of the newest prompt the tab draws when it is new (not among `before`), has exactly our text and sits in
+/// this chat's tab. `before` is only the page's recent turns, so older prompts missing from it must not count.
 pub(super) fn confirmed(snapshot: &Value, route: &str, before: &[String], text: &str) -> Option<String> {
     if snapshot["href"] != format!("{ORIGIN}/c/{route}") || text.trim().is_empty() {
         return None;
     }
-    let mut fresh = snapshot["prompts"].as_array()?.iter().filter(|p| {
-        p["id"].as_str().is_some_and(|id| native_id(id) && !before.iter().any(|old| old == id))
-    });
-    let prompt = fresh.next()?;
-    if fresh.next().is_some() || prompt["text"].as_str()?.trim() != text.trim() {
-        return None;
-    }
-    prompt["id"].as_str().map(str::to_owned)
+    let prompt = snapshot["prompts"].as_array()?.last()?;
+    let id = prompt["id"].as_str().filter(|id| native_id(id) && !before.iter().any(|old| old == id))?;
+    (prompt["text"].as_str()?.trim() == text.trim()).then(|| id.to_owned())
 }
 
 /// The page's receipt read, or, for an existing chat whose page read has no message yet (a failed read, or cached data
@@ -69,7 +65,7 @@ pub(super) fn unmatched(snapshot: &Value, route: &str, before: &[String], text: 
     } else if !prompts.iter().any(|p| p["text"].as_str().is_some_and(|t| t.trim() == text.trim())) {
         "text_differs"
     } else {
-        "ambiguous"
+        "not_the_newest"
     }
 }
 
@@ -92,7 +88,7 @@ mod tests {
             (json!({"href":href,"prompts":[]}), "no_prompts"),
             (json!({"href":href,"prompts":[{"id":"old","text":"x"}]}), "all_prompts_before"),
             (json!({"href":href,"prompts":[{"id":"new","text":"y"}]}), "text_differs"),
-            (json!({"href":href,"prompts":[{"id":"new","text":"x"},{"id":"new2","text":"x"}]}), "ambiguous"),
+            (json!({"href":href,"prompts":[{"id":"new","text":"x"},{"id":"new2","text":"z"}]}), "not_the_newest"),
         ] {
             assert_eq!(unmatched(&snapshot, ROUTE, &before, "x"), reason);
         }
@@ -108,7 +104,9 @@ mod tests {
             ("new prompt", json!({"href":href,"prompts":[{"id":"old-1","text":"a"},{"id":"old-2","text":"b"},{"id":"new-3","text":"привет\n"}]}), Some("new-3")),
             ("not drawn yet", json!({"href":href,"prompts":[{"id":"old-1","text":"a"},{"id":"old-2","text":"b"}]}), None),
             ("other text", json!({"href":href,"prompts":[{"id":"new-3","text":"чужое"}]}), None),
-            ("two new prompts", json!({"href":href,"prompts":[{"id":"new-3","text":"привет"},{"id":"new-4","text":"привет"}]}), None),
+            ("older prompts missing from `before` do not hide the newest", json!({"href":href,"prompts":[{"id":"older-0","text":"x"},{"id":"old-1","text":"a"},{"id":"new-3","text":"привет"}]}), Some("new-3")),
+            ("the newest prompt is another one", json!({"href":href,"prompts":[{"id":"new-3","text":"привет"},{"id":"new-4","text":"чужое"}]}), None),
+            ("the newest prompt is already known", json!({"href":href,"prompts":[{"id":"new-3","text":"привет"},{"id":"old-2","text":"привет"}]}), None),
             ("another chat", json!({"href":"https://chatgpt.com/c/other","prompts":[{"id":"new-3","text":"привет"}]}), None),
             ("a home page", json!({"href":"https://chatgpt.com/","prompts":[{"id":"new-3","text":"привет"}]}), None),
             ("bad id", json!({"href":href,"prompts":[{"id":"new 3","text":"привет"}]}), None),
