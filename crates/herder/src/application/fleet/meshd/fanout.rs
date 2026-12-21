@@ -76,6 +76,62 @@ pub fn source_complete(data: &Value, adapter_available: bool, hits: bool) -> boo
         }
 }
 
+#[derive(Clone, Default)]
+pub struct Pages {
+    data: Value,
+    seen: std::collections::BTreeSet<String>,
+}
+
+pub enum Page {
+    Next(Pages, String),
+    Done(Result<Value, &'static str>),
+}
+
+impl Pages {
+    /// The final page decides completeness. A failed continuation keeps prior rows.
+    pub fn accept(mut self, reply: Result<Value, &'static str>) -> Page {
+        let partial = |mut data: Value, code: &'static str| {
+            if data.is_null() {
+                return Page::Done(Err(code));
+            }
+            data["complete"] = json!(false);
+            data["error"] = json!(code);
+            Page::Done(Ok(data))
+        };
+        let mut page = match reply {
+            Ok(Value::Object(page)) => page,
+            Ok(_) => return partial(self.data, "fleet_invalid_response"),
+            Err(code) => return partial(self.data, code),
+        };
+        let cursor = page.remove("next_cursor").unwrap_or_default();
+        if let Value::Object(previous) = &mut self.data {
+            if !previous
+                .iter()
+                .any(|(key, value)| value.is_array() && page.get(key).is_some_and(Value::is_array))
+            {
+                return partial(self.data, "fleet_invalid_response");
+            }
+            for (key, value) in page {
+                match (previous.get_mut(&key), value) {
+                    (Some(Value::Array(rows)), Value::Array(items)) => merge_rows(rows, &items),
+                    (_, value) => {
+                        previous.insert(key, value);
+                    }
+                }
+            }
+        } else {
+            self.data = Value::Object(page);
+        }
+        match cursor {
+            Value::Null => Page::Done(Ok(self.data)),
+            Value::String(id) if !id.is_empty() && self.seen.insert(id.clone()) => {
+                Page::Next(self, id)
+            }
+            _ => partial(self.data, "invalid_cursor"),
+        }
+    }
+}
+
 pub fn merge<'a>(
     replies: impl IntoIterator<Item = (&'a str, Result<Value, &'static str>)>,
 ) -> Value {

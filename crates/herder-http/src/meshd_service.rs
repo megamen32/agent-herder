@@ -25,6 +25,34 @@ struct Owner {
     knows: SessionLookup,
 }
 
+async fn listing(
+    call: &service::Dispatch,
+    tool: &str,
+    mut args: serde_json::Value,
+) -> Result<serde_json::Value, &'static str> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut pages = fanout::Pages::default();
+    loop {
+        let reply = if tokio::time::Instant::now() >= deadline {
+            Err("owner_deadline")
+        } else {
+            let request = AssertUnwindSafe(async { call(tool.to_owned(), args.clone()).await })
+                .catch_unwind();
+            tokio::time::timeout_at(deadline, request)
+                .await
+                .map(|r| r.unwrap_or(Err("owner_failed")))
+                .unwrap_or(Err("owner_deadline"))
+        };
+        match pages.accept(reply) {
+            fanout::Page::Done(result) => return result,
+            fanout::Page::Next(state, cursor) => {
+                pages = state;
+                args["cursor"] = cursor.into();
+            }
+        }
+    }
+}
+
 fn compose(owners: Vec<Owner>, primary: service::Dispatch) -> service::Dispatch {
     let owners = Arc::new(owners);
     Arc::new(move |tool, args| {
@@ -43,14 +71,9 @@ fn compose(owners: Vec<Owner>, primary: service::Dispatch) -> service::Dispatch 
                     let replies = join_all(owners.iter().map(|owner| {
                         let args =
                             fanout::owner_args(&tool, args.clone(), &owner.instance, &owner.node);
-                        let tool = tool.clone();
+                        let tool = &tool;
                         async move {
-                            let call = AssertUnwindSafe(async { (owner.call)(tool, args).await })
-                                .catch_unwind();
-                            let reply = tokio::time::timeout(Duration::from_secs(2), call)
-                                .await
-                                .map(|r| r.unwrap_or(Err("owner_failed")))
-                                .unwrap_or(Err("owner_deadline"));
+                            let reply = listing(&owner.call, tool, args).await;
                             (owner.instance.as_str(), reply)
                         }
                     }))

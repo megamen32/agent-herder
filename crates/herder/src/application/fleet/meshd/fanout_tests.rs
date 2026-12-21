@@ -1,6 +1,39 @@
 use super::*;
 
 #[test]
+fn pages_keep_rows_and_use_final_completion_or_failure() {
+    let first = json!({"sessions":[1],"next_cursor":"c","complete":false});
+    let Page::Next(pages, cursor) = Pages::default().accept(Ok(first)) else {
+        panic!()
+    };
+    assert_eq!(cursor, "c");
+    let Page::Done(Ok(data)) = pages
+        .clone()
+        .accept(Ok(json!({"sessions":[2],"complete":true})))
+    else {
+        panic!()
+    };
+    assert_eq!(data["sessions"], json!([1, 2]));
+    assert_eq!(data["complete"], true);
+    assert!(data["next_cursor"].is_null());
+    for (reply, reason) in [
+        (Err("owner_deadline"), "owner_deadline"),
+        (
+            Ok(json!({"sessions":[1],"next_cursor":"c"})),
+            "invalid_cursor",
+        ),
+        (Ok(json!({"complete":true})), "fleet_invalid_response"),
+    ] {
+        let Page::Done(Ok(data)) = pages.clone().accept(reply) else {
+            panic!()
+        };
+        assert_eq!(data["sessions"], json!([1]));
+        assert_eq!(data["complete"], false);
+        assert_eq!(data["error"], reason);
+    }
+}
+
+#[test]
 fn only_unaddressed_listings_go_to_all() {
     for tool in [
         "discover_instances",
