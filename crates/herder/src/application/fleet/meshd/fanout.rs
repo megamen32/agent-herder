@@ -76,59 +76,142 @@ pub fn source_complete(data: &Value, adapter_available: bool, hits: bool) -> boo
         }
 }
 
-#[derive(Clone, Default)]
-pub struct Pages {
-    data: Value,
-    seen: std::collections::BTreeSet<String>,
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use std::collections::BTreeMap;
+
+/// Native page to request and row offset within that page, never the rows themselves.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Position(Option<String>, usize);
+
+impl Position {
+    pub fn request(&self, mut args: Value) -> Value {
+        if let Some(fields) = args.as_object_mut() {
+            fields.remove("cursor");
+            if let Some(cursor) = &self.0 {
+                fields.insert("cursor".into(), json!(cursor));
+            }
+        }
+        args
+    }
+}
+type Pending = BTreeMap<String, Position>;
+type Reply<'a> = (&'a str, Position, Result<Value, &'static str>);
+
+fn encode(tool: &str, pending: &Pending) -> Value {
+    if pending.is_empty() {
+        return Value::Null;
+    }
+    json!(URL_SAFE_NO_PAD.encode(json!([tool, pending]).to_string()))
 }
 
-pub enum Page {
-    Next(Pages, String),
-    Done(Result<Value, &'static str>),
+pub fn plan<'a>(
+    tool: &str,
+    args: &Value,
+    owners: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<(usize, Position)>, &'static str> {
+    let owners = owners.into_iter().enumerate();
+    if args["cursor"].is_null() {
+        return Ok(owners.map(|(i, _)| (i, Position::default())).collect());
+    }
+    let invalid = "invalid_cursor";
+    let bytes = URL_SAFE_NO_PAD
+        .decode(args["cursor"].as_str().ok_or(invalid)?)
+        .map_err(|_| invalid)?;
+    let (name, mut pending): (String, Pending) =
+        serde_json::from_slice(&bytes).map_err(|_| invalid)?;
+    if name != tool || pending.is_empty() || pending.values().any(|p| p.0.as_deref() == Some("")) {
+        return Err(invalid);
+    }
+    let targets = owners
+        .filter_map(|(i, id)| pending.remove(id).map(|p| (i, p)))
+        .collect();
+    if !pending.is_empty() {
+        return Err(invalid);
+    }
+    Ok(targets)
 }
 
-impl Pages {
-    /// The final page decides completeness. A failed continuation keeps prior rows.
-    pub fn accept(mut self, reply: Result<Value, &'static str>) -> Page {
-        let partial = |mut data: Value, code: &'static str| {
-            if data.is_null() {
-                return Page::Done(Err(code));
+/// Use one row index across parallel arrays (e.g. models and modelDetails).
+/// Retry a smaller prefix if the actual JSON envelope including cursors does not fit.
+pub fn bounded(tool: &str, mut replies: Vec<Reply<'_>>) -> Result<Value, &'static str> {
+    let mut limit = usize::MAX;
+    loop {
+        let mut pending = Pending::new();
+        let mut used = 0;
+        let mut first_row = None;
+        let mut parts = Vec::new();
+        for (id, position, reply) in &replies {
+            let Ok(Value::Object(fields)) = reply else {
+                parts.push((*id, reply.clone()));
+                continue;
+            };
+            let mut page = serde_json::Map::new();
+            let mut count = 0;
+            for (key, value) in fields {
+                if key == "sources" || key == "next_cursor" {
+                    continue;
+                }
+                let value = if let Value::Array(rows) = value {
+                    count = count.max(rows.len());
+                    Value::Array(
+                        rows.iter()
+                            .skip(position.1)
+                            .take(limit - used)
+                            .cloned()
+                            .collect(),
+                    )
+                } else {
+                    value.clone()
+                };
+                page.insert(key.clone(), value);
             }
-            data["complete"] = json!(false);
-            data["error"] = json!(code);
-            Page::Done(Ok(data))
-        };
-        let mut page = match reply {
-            Ok(Value::Object(page)) => page,
-            Ok(_) => return partial(self.data, "fleet_invalid_response"),
-            Err(code) => return partial(self.data, code),
-        };
-        let cursor = page.remove("next_cursor").unwrap_or_default();
-        if let Value::Object(previous) = &mut self.data {
-            if !previous
-                .iter()
-                .any(|(key, value)| value.is_array() && page.get(key).is_some_and(Value::is_array))
-            {
-                return partial(self.data, "fleet_invalid_response");
+            if position.1 > 0 && position.1 >= count {
+                return Err("invalid_cursor");
             }
-            for (key, value) in page {
-                match (previous.get_mut(&key), value) {
-                    (Some(Value::Array(rows)), Value::Array(items)) => merge_rows(rows, &items),
-                    (_, value) => {
-                        previous.insert(key, value);
-                    }
+            let take = (count - position.1).min(limit - used);
+            if take > 0 && used == 0 {
+                first_row = Some(parts.len());
+            }
+            used += take;
+            let end = position.1 + take;
+            if end < count {
+                pending.insert(id.to_string(), Position(position.0.clone(), end));
+            } else if let Some(cursor) = fields.get("next_cursor").filter(|c| !c.is_null()) {
+                let native = cursor
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("invalid_cursor")?;
+                pending.insert(id.to_string(), Position(Some(native.into()), 0));
+            }
+            if pending.contains_key(*id) {
+                page.insert("complete".into(), json!(false));
+            }
+            parts.push((*id, Ok(Value::Object(page))));
+        }
+        let mut result = merge(parts);
+        result["next_cursor"] = encode(tool, &pending);
+        if super::wire::success_bytes(&result).len() <= super::wire::LIMIT {
+            return Ok(result);
+        }
+        // Drop optional metadata before reducing rows; retain every source status.
+        if let Some(sources) = result["sources"].as_array_mut() {
+            for source in sources {
+                if let Some(fields) = source.as_object_mut() {
+                    fields.remove("result");
                 }
             }
-        } else {
-            self.data = Value::Object(page);
         }
-        match cursor {
-            Value::Null => Page::Done(Ok(self.data)),
-            Value::String(id) if !id.is_empty() && self.seen.insert(id.clone()) => {
-                Page::Next(self, id)
-            }
-            _ => partial(self.data, "invalid_cursor"),
+        if super::wire::success_bytes(&result).len() <= super::wire::LIMIT {
+            return Ok(result);
         }
+        if used <= 1 {
+            // A single indivisible row cannot be paginated. Keep other owners usable.
+            let index = first_row.ok_or("fleet_reply_too_large")?;
+            replies[index].2 = Err("owner_row_too_large");
+            limit = usize::MAX;
+            continue;
+        }
+        limit = used / 2;
     }
 }
 

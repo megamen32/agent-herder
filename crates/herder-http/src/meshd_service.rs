@@ -28,29 +28,13 @@ struct Owner {
 async fn listing(
     call: &service::Dispatch,
     tool: &str,
-    mut args: serde_json::Value,
+    args: serde_json::Value,
 ) -> Result<serde_json::Value, &'static str> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    let mut pages = fanout::Pages::default();
-    loop {
-        let reply = if tokio::time::Instant::now() >= deadline {
-            Err("owner_deadline")
-        } else {
-            let request = AssertUnwindSafe(async { call(tool.to_owned(), args.clone()).await })
-                .catch_unwind();
-            tokio::time::timeout_at(deadline, request)
-                .await
-                .map(|r| r.unwrap_or(Err("owner_failed")))
-                .unwrap_or(Err("owner_deadline"))
-        };
-        match pages.accept(reply) {
-            fanout::Page::Done(result) => return result,
-            fanout::Page::Next(state, cursor) => {
-                pages = state;
-                args["cursor"] = cursor.into();
-            }
-        }
-    }
+    let request = AssertUnwindSafe(async { call(tool.to_owned(), args).await }).catch_unwind();
+    tokio::time::timeout(Duration::from_secs(2), request)
+        .await
+        .map(|r| r.unwrap_or(Err("owner_failed")))
+        .unwrap_or(Err("owner_deadline"))
 }
 
 fn compose(owners: Vec<Owner>, primary: service::Dispatch) -> service::Dispatch {
@@ -68,17 +52,24 @@ fn compose(owners: Vec<Owner>, primary: service::Dispatch) -> service::Dispatch 
             }
             let index = match fanout::route(&tool, &args) {
                 Route::All if !owners.is_empty() => {
-                    let replies = join_all(owners.iter().map(|owner| {
-                        let args =
-                            fanout::owner_args(&tool, args.clone(), &owner.instance, &owner.node);
+                    let targets =
+                        fanout::plan(&tool, &args, owners.iter().map(|o| o.instance.as_str()))?;
+                    let replies = join_all(targets.into_iter().map(|(index, position)| {
+                        let owner = &owners[index];
+                        let args = fanout::owner_args(
+                            &tool,
+                            position.request(args.clone()),
+                            &owner.instance,
+                            &owner.node,
+                        );
                         let tool = &tool;
                         async move {
                             let reply = listing(&owner.call, tool, args).await;
-                            (owner.instance.as_str(), reply)
+                            (owner.instance.as_str(), position, reply)
                         }
                     }))
                     .await;
-                    return Ok(fanout::merge(replies));
+                    return fanout::bounded(&tool, replies);
                 }
                 Route::Instance(id) => {
                     fanout::unique(owners.iter().map(|o| Some(o.instance == id)))

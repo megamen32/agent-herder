@@ -1,36 +1,81 @@
 use super::*;
 
 #[test]
-fn pages_keep_rows_and_use_final_completion_or_failure() {
-    let first = json!({"sessions":[1],"next_cursor":"c","complete":false});
-    let Page::Next(pages, cursor) = Pages::default().accept(Ok(first)) else {
-        panic!()
-    };
-    assert_eq!(cursor, "c");
-    let Page::Done(Ok(data)) = pages
-        .clone()
-        .accept(Ok(json!({"sessions":[2],"complete":true})))
-    else {
-        panic!()
-    };
-    assert_eq!(data["sessions"], json!([1, 2]));
-    assert_eq!(data["complete"], true);
-    assert!(data["next_cursor"].is_null());
-    for (reply, reason) in [
-        (Err("owner_deadline"), "owner_deadline"),
-        (
-            Ok(json!({"sessions":[1],"next_cursor":"c"})),
-            "invalid_cursor",
-        ),
-        (Ok(json!({"complete":true})), "fleet_invalid_response"),
-    ] {
-        let Page::Done(Ok(data)) = pages.clone().accept(reply) else {
-            panic!()
-        };
-        assert_eq!(data["sessions"], json!([1]));
-        assert_eq!(data["complete"], false);
-        assert_eq!(data["error"], reason);
+fn composite_cursor_selects_only_remaining_owners() {
+    let token = encode(
+        "session_list",
+        &[("b".into(), Position(Some("native".into()), 0))].into(),
+    );
+    let args = json!({"cursor":token});
+    assert_eq!(Position::default().request(args.clone()), json!({}));
+    assert_eq!(
+        Position(Some("native".into()), 1).request(args.clone()),
+        json!({"cursor":"native"})
+    );
+    let plans = plan("session_list", &args, ["a", "b"]).unwrap();
+    assert_eq!(plans, vec![(1, Position(Some("native".into()), 0))]);
+    assert_eq!(plan("session_list", &args, ["a"]), Err("invalid_cursor"));
+    assert_eq!(plan("discover_nodes", &args, ["b"]), Err("invalid_cursor"));
+    for bad in [json!("%%%"), json!("e30"), json!(1), json!("")] {
+        assert_eq!(
+            plan("session_list", &json!({"cursor":bad}), ["a"]),
+            Err("invalid_cursor")
+        );
     }
+}
+
+#[test]
+fn an_indivisible_row_does_not_hide_other_owners() {
+    let huge = json!({"sessions":["x".repeat(super::super::wire::LIMIT)],"complete":true});
+    let small = json!({"sessions":[1],"complete":true});
+    let result = bounded(
+        "session_list",
+        vec![
+            ("a", Position::default(), Ok(huge)),
+            ("b", Position::default(), Ok(small)),
+        ],
+    )
+    .unwrap();
+    assert_eq!(result["sessions"], json!([1]));
+    assert_eq!(result["sources"][0]["error"], "owner_row_too_large");
+    assert_eq!(result["complete"], false);
+}
+
+#[test]
+fn bounded_page_replays_trimmed_rows_before_advancing_native_cursor() {
+    let rows = ["a".repeat(70000), "b".repeat(70000)];
+    let page = json!({"sessions":rows,"next_cursor":"later","complete":false});
+    let first = bounded(
+        "session_list",
+        vec![
+            ("a", Position::default(), Ok(page.clone())),
+            ("b", Position::default(), Err("owner_deadline")),
+        ],
+    )
+    .unwrap();
+    assert_eq!(first["sessions"], json!([rows[0]]));
+    assert_eq!(first["sources"][1]["error"], "owner_deadline");
+    assert_eq!(first["complete"], false);
+    assert!(
+        serde_json::to_vec(&json!({"ok":true,"result":first}))
+            .unwrap()
+            .len()
+            <= super::super::wire::LIMIT
+    );
+    let resume = |data: &Value| {
+        plan(
+            "session_list",
+            &json!({"cursor":data["next_cursor"]}),
+            ["a", "b"],
+        )
+        .unwrap()
+        .remove(0)
+        .1
+    };
+    assert_eq!(resume(&first), Position(None, 1));
+    let second = bounded("session_list", vec![("a", resume(&first), Ok(page))]).unwrap();
+    assert_eq!(second["sessions"], json!([rows[1]]));
+    assert_eq!(resume(&second), Position(Some("later".into()), 0));
 }
 
 #[test]

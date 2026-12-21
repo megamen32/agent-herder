@@ -192,6 +192,7 @@ pub fn refusal_code(code: Option<&str>) -> &'static str {
         "human_stop_active" => "human_stop_active",
         "request_key_conflict" => "request_key_conflict",
         "invalid_request" => "invalid_request",
+        "invalid_cursor" => "invalid_cursor",
         "unsupported" => "unsupported",
         "fleet_invalid_response" => "fleet_invalid_response",
         "owner_deadline" => "fleet_read_deadline",
@@ -258,10 +259,16 @@ pub fn parse_allowed(raw: Option<&str>) -> BTreeSet<String> {
         .collect()
 }
 
+pub(super) fn success_bytes(result: &Value) -> Vec<u8> {
+    #[derive(serde::Serialize)]
+    struct Success<'a> { ok: bool, result: &'a Value }
+    serde_json::to_vec(&Success { ok: true, result }).unwrap_or_default()
+}
+
 /// The reply written back through the service socket; must stay within [`LIMIT`].
 pub fn encode_reply(outcome: Result<Value, &str>) -> Vec<u8> {
     let encoded = match outcome {
-        Ok(result) => serde_json::to_vec(&json!({"ok": true, "result": result})),
+        Ok(result) => Ok(success_bytes(&result)),
         Err(code) => serde_json::to_vec(&json!({"ok": false, "code": code})),
     }
     .unwrap_or_default();
