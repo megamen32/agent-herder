@@ -70,7 +70,8 @@ pub(super) fn busy_read(config: &Config, method: &str, params: &Value) -> Option
         ),
         // A draft is described by the store, so a create that is still confirming does not hide the others.
         "getSession" => Some(super::session_id(params).and_then(|id| Sessions::local_row(config, id))),
-        "getSessionMessages" | "watchdogObserve" => Some(Err(RpcError::Unavailable)),
+        "watchdogObserve" => Some(super::watchdog::while_busy(params)),
+        "getSessionMessages" => Some(Err(RpcError::Unavailable)),
         _ => None,
     }
 }

@@ -25,6 +25,18 @@ fn the_unavailable_line_names_site_and_cause_without_control_text() {
     assert!(unavailable_line("x", &"y".repeat(500)).len() < 140);
 }
 
+/// A status read that arrives while a send is in flight: the runner cannot touch the tab now, so it says so
+/// (an unknown status with its cause) instead of failing the read.
+pub(super) fn while_busy(params: &Value) -> Result<Value, RpcError> {
+    Ok(json!({"id": session_id(params)?, "status": "unknown", "cacheMiss": "write_in_flight"}))
+}
+
+#[test]
+fn a_status_read_during_a_send_is_an_unknown_status_with_its_cause() {
+    let answer = while_busy(&json!({"id": "chatgpt::abc"}));
+    assert!(matches!(answer, Ok(ref v) if v["status"] == "unknown" && v["cacheMiss"] == "write_in_flight"), "{answer:?}");
+}
+
 /// The watchdog's observation. While the profile is in its 429 cooldown the answer carries
 /// `retry_after_ms` (in the body of a miss, in `error.data` of a refusal), so the caller backs off
 /// instead of asking again every tick.
