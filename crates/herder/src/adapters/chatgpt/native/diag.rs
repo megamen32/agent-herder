@@ -73,6 +73,11 @@ pub(super) fn fill_refused(result: &dyn std::fmt::Debug) -> String {
     format!("chatgpt native op=fill refused result={}", clean(&format!("{result:?}")))
 }
 
+/// The line for a send step whose outcome is unknown (the page said "unknown", or a click answered something else).
+pub(super) fn unknown_step(step: &str, result: &dyn std::fmt::Debug) -> String {
+    format!("chatgpt native op={} unknown result={}", clean(step), clean(&format!("{result:?}")))
+}
+
 /// The line for a failed CDP call.
 pub(super) fn cdp(op: &str, error: &dyn std::fmt::Debug) -> Option<String> {
     send_step(op).then(|| format!("chatgpt native op={} cdp_error={}", clean(op), clean(&format!("{error:?}"))))
@@ -114,5 +119,13 @@ fn a_refused_fill_names_its_answer_and_stays_short() {
     let ok: Result<serde_json::Value, ()> = Ok(serde_json::json!(false));
     assert_eq!(fill_refused(&ok), "chatgpt native op=fill refused result=Ok(Bool(false))");
     let long = fill_refused(&"x\n".repeat(400));
+    assert!(long.len() < 200 && !long.contains('\n'));
+}
+
+#[test]
+fn an_unknown_step_names_itself_and_stays_short() {
+    let click: Result<serde_json::Value, ()> = Ok(serde_json::json!("unknown"));
+    assert_eq!(unknown_step("click", &click), "chatgpt native op=click unknown result=Ok(String(\"unknown\"))");
+    let long = unknown_step("fill", &"x\n".repeat(400));
     assert!(long.len() < 200 && !long.contains('\n'));
 }
