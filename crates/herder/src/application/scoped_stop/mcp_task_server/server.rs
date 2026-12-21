@@ -307,7 +307,11 @@ impl ScopedTaskServer {
         // durable task before returning, then project its completed tool
         // result into the normal `tools/call` envelope. The reconciler only
         // reads native evidence and never submits a second mutation.
-        self.reconcile_task(id).await;
+        super::settle::until_settled(super::settle::pauses(is_create), || async {
+            self.reconcile_task(id).await;
+            self.task_result(id, is_create).ok().flatten().is_some_and(|task| matches!(task.task.payload, TaskPayload::Completed { .. }))
+        })
+        .await;
         let task = self.task_result(id, is_create).ok().flatten();
         let still_working = task
             .as_ref()

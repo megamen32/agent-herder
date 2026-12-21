@@ -5,6 +5,7 @@ use std::sync::Arc;
 mod handler;
 mod resolver;
 mod server;
+mod settle;
 mod types;
 mod working;
 #[cfg(test)]
