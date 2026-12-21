@@ -31,22 +31,45 @@ pub(super) fn confirmed(snapshot: &Value, route: &str, before: &[String], text: 
 pub(in crate::adapters::chatgpt) async fn upgrade(
     reader: &mut ChatGptReader, read: Option<Value>, route: Option<&str>, before: &[String], text: &str,
 ) -> Option<Value> {
-    let Some(route) = route else { return read };
+    let Some(route) = route else {
+        crate::adapters::chatgpt::diag_emit("chatgpt native op=receipt-dom reason=no_route");
+        return read;
+    };
     if read.as_ref().is_some_and(|value| !value["messageId"].is_null()) {
         return read;
     }
     let request = json!({"scope": reader.account_scope, "gateDenied": true, "cachePolicy": super::super::super::passive::watchdog_cache_policy()});
     let expression = format!("/* herder.chatgpt.rendered */\n({NATIVE})({SNAPSHOT},{request})");
     let shown = async {
-        let mut result = reader.cdp.evaluate(&expression).await.ok()?;
-        validate(&result, &reader.account_scope).ok()?;
-        let snapshot: Value = serde_json::from_str(result.get_mut("value")?.take().as_str()?).ok()?;
-        confirmed(&snapshot, route, before, text)
+        let mut result = reader.cdp.evaluate(&expression).await.map_err(|_| "evaluate")?;
+        validate(&result, &reader.account_scope).map_err(|_| "validate")?;
+        let value = result.get_mut("value").map(Value::take).ok_or("no_value")?;
+        let snapshot: Value = serde_json::from_str(value.as_str().ok_or("not_string")?).map_err(|_| "parse")?;
+        confirmed(&snapshot, route, before, text).ok_or_else(|| unmatched(&snapshot, route, before, text))
     }
     .await;
     match shown {
-        Some(message) => Some(json!({"id": route, "messageId": message})),
-        None => read,
+        Ok(message) => Some(json!({"id": route, "messageId": message})),
+        Err(reason) => {
+            crate::adapters::chatgpt::diag_emit(&format!("chatgpt native op=receipt-dom reason={reason}"));
+            read
+        }
+    }
+}
+
+/// Pure: why the tab's prompts are not our receipt (counts and flags only, never page text).
+pub(super) fn unmatched(snapshot: &Value, route: &str, before: &[String], text: &str) -> &'static str {
+    let prompts = snapshot["prompts"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if snapshot["href"] != format!("{ORIGIN}/c/{route}") {
+        "other_page"
+    } else if prompts.is_empty() {
+        "no_prompts"
+    } else if prompts.iter().all(|p| p["id"].as_str().is_some_and(|id| before.iter().any(|old| old == id))) {
+        "all_prompts_before"
+    } else if !prompts.iter().any(|p| p["text"].as_str().is_some_and(|t| t.trim() == text.trim())) {
+        "text_differs"
+    } else {
+        "ambiguous"
     }
 }
 
@@ -58,6 +81,21 @@ mod tests {
     fn the_prompt_text_falls_back_to_the_bubble_when_the_page_has_no_reading_passage() {
         // Live (22.12): the user bubble has no `data-thread-reading-passage`, its text is the bubble's own.
         assert!(SNAPSHOT.contains("querySelector('[data-user-message-bubble]'))?.innerText"));
+    }
+
+    #[test]
+    fn table_the_reason_a_prompt_is_not_a_receipt() {
+        let href = format!("https://chatgpt.com/c/{ROUTE}");
+        let before = vec!["old".to_string()];
+        for (snapshot, reason) in [
+            (json!({"href":"https://chatgpt.com/","prompts":[]}), "other_page"),
+            (json!({"href":href,"prompts":[]}), "no_prompts"),
+            (json!({"href":href,"prompts":[{"id":"old","text":"x"}]}), "all_prompts_before"),
+            (json!({"href":href,"prompts":[{"id":"new","text":"y"}]}), "text_differs"),
+            (json!({"href":href,"prompts":[{"id":"new","text":"x"},{"id":"new2","text":"x"}]}), "ambiguous"),
+        ] {
+            assert_eq!(unmatched(&snapshot, ROUTE, &before, "x"), reason);
+        }
     }
 
     const ROUTE: &str = "6b27aa31-f990-83ed-a017-3b52bf8f7535";
