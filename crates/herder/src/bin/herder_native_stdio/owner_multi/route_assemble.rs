@@ -121,24 +121,7 @@ pub(super) fn wait_status_answer(
     Ok(value)
 }
 
-/// Adds the rows of one owner's answer, skipping rows already merged.
-pub(super) fn merge_rows(rows: &mut Vec<Value>, items: &[Value]) {
-    for item in items {
-        if !rows.contains(item) {
-            rows.push(item.clone());
-        }
-    }
-}
-
-/// Whether one owner's answer counts as complete for the merged listing.
-pub(super) fn source_complete(data: &Value, adapter_available: bool, hits: bool) -> bool {
-    adapter_available
-        && if hits {
-            data.get("coverage") == Some(&json!("complete"))
-        } else {
-            data.get("complete") == Some(&Value::Bool(true))
-        }
-}
+pub(super) use herder::application::fleet::meshd::fanout::{merge_rows, source_complete};
 
 /// A paged listing: the cursor must match the snapshot and page boundary.
 /// Err carries the denial code.

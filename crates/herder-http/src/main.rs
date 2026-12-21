@@ -435,7 +435,7 @@ async fn serve_http<H: ServerHandler + 'static>(
         peers.push(fleet_api::Peer::configured(peer));
     }
     #[cfg(unix)]
-    meshd_service::serve(server.clone());
+    meshd_service::serve(server.clone(), &readers);
     let fleet = Arc::new(fleet_api::Fleet {
         local_host: node.clone(),
         profile: instance,
