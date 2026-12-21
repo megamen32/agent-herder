@@ -25,7 +25,9 @@ struct Book {
 pub(super) fn book(profile: &str, chat: &str, now: u64) -> Result<(), u64> {
     static BOOK: OnceLock<Mutex<Book>> = OnceLock::new();
     let Ok(mut book) = BOOK.get_or_init(Default::default).lock() else { return Ok(()) };
-    let wait = wait_ms(book.profile.get(profile).copied(), book.chat.get(chat).copied(), now);
+    // A chat id is only unique within its profile.
+    let chat = &format!("{profile}/{chat}");
+    let wait = wait_ms(book.profile.get(profile).copied(), book.chat.get(chat.as_str()).copied(), now);
     if wait > 0 {
         return Err(wait);
     }
@@ -33,7 +35,7 @@ pub(super) fn book(profile: &str, chat: &str, now: u64) -> Result<(), u64> {
         book.chat.retain(|_, at| now.saturating_sub(*at) < CHAT_GAP_MS);
     }
     book.profile.insert(profile.to_owned(), now);
-    book.chat.insert(chat.to_owned(), now);
+    book.chat.insert(chat.clone(), now);
     Ok(())
 }
 
@@ -65,5 +67,11 @@ mod tests {
         assert_eq!(book("p-test", "c1", 130_000), Err(30_000));
         assert_eq!(book("p-test", "c1", 160_000), Ok(()));
         assert_eq!(book("p-other", "c3", 160_001), Ok(()));
+    }
+
+    #[test]
+    fn the_same_chat_id_in_another_profile_is_another_chat() {
+        assert_eq!(book("q-one", "same-chat", 500_000), Ok(()));
+        assert_eq!(book("q-two", "same-chat", 500_001), Ok(()), "only the profile gap would apply across profiles, and these are different profiles");
     }
 }

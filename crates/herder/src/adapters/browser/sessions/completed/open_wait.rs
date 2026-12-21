@@ -7,7 +7,7 @@ use std::time::Duration;
 pub(super) const PROBE: &str = "/* herder.open-ready */ JSON.stringify({path: location.pathname, rs: document.readyState, form: !!document.querySelector('form'), editor: !!document.querySelector('[contenteditable=\"true\"][role=\"textbox\"],#prompt-textarea,textarea#prompt-textarea')})";
 
 const STEP: Duration = Duration::from_millis(250);
-const LIMIT: Duration = Duration::from_secs(12);
+const LIMIT: Duration = if cfg!(test) { Duration::from_secs(3) } else { Duration::from_secs(12) };
 
 /// Pure: the probe's answer (a JSON string, or the object itself) says the tab is a home page with a composer.
 pub(super) fn ready(answer: &serde_json::Value) -> bool {
@@ -60,8 +60,9 @@ mod tests {
     }
 
     #[test]
-    fn table_the_wait_is_short_steps_up_to_twelve_seconds() {
-        for (waited_ms, expected) in [(0, Some(250)), (11_999, Some(250)), (12_000, None), (60_000, None)] {
+    fn table_the_wait_is_short_steps_up_to_the_limit() {
+        let ms = |d: Duration| d.as_millis() as u64;
+        for (waited_ms, expected) in [(0, Some(250)), (ms(LIMIT) - 1, Some(250)), (ms(LIMIT), None), (ms(LIMIT) * 10, None)] {
             assert_eq!(pause(Duration::from_millis(waited_ms)), expected.map(Duration::from_millis), "{waited_ms}");
         }
     }

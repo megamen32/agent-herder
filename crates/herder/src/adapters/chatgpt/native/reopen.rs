@@ -11,6 +11,11 @@ pub(super) fn assign_script(id: &str) -> String {
 }
 
 impl ChatGptReader {
+    /// A tab that is not a blank home any more (it is navigated by `reopen_conversation`, not by the page script).
+    pub(crate) fn mark_navigated(&mut self) {
+        self.fresh_blank = false;
+    }
+
     /// A tab whose `open_conversation` was refused before it navigated is still a blank tab: allow one more try.
     pub(crate) fn rearm_blank(&mut self) {
         if self.cdp.owns_target() { self.fresh_blank = true; }
