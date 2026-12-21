@@ -5,7 +5,7 @@ use super::*;
 use ChatGptReadError::InvalidResponse;
 use std::fs::File;
 mod attachments;
-mod candidate;
+mod candidate; pub(super) mod receipt_dom;
 use candidate::{candidate, witness_intact};
 
 pub(super) enum Admission {

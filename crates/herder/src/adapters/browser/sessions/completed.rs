@@ -265,11 +265,19 @@ async fn open_waiting(page: &mut Page, remote: &str) -> Result<(), RpcError> {
 async fn wait_for_composer(page: &mut Page) -> bool {
     let started = std::time::Instant::now();
     let mut last = String::from("no answer");
+    let mut on_a_dot_since: Option<std::time::Instant> = None;
     loop {
         match page.connection().evaluate(open_wait::PROBE).await {
             Ok(answer) if open_wait::ready(&answer) => return true,
-            Ok(answer) => last = open_wait::describe(&answer),
+            Ok(answer) => {
+                last = open_wait::describe(&answer);
+                on_a_dot_since = if open_wait::landed_on_a_dot(&answer) { on_a_dot_since.or_else(|| Some(std::time::Instant::now())) } else { None };
+            }
             Err(error) => last = format!("error {error:?}"),
+        }
+        if on_a_dot_since.is_some_and(|since| since.elapsed() >= open_wait::DOT_GRACE) {
+            crate::adapters::chatgpt::diag_emit(&format!("chatgpt open-wait gave_up_on_dot last={last}"));
+            return false;
         }
         match open_wait::pause(started.elapsed()) {
             Some(pause) => tokio::time::sleep(pause).await,

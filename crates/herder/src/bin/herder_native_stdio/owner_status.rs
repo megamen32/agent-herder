@@ -33,6 +33,11 @@ pub(super) fn snapshot(
             "complete":false,"cacheMiss":"no_mounted_tab","assistant":null,
             "limitations":["Нет открытой вкладки этого чата. Текущий статус и ответ недоступны."]});
     }
+    if status == "unknown" && value["cacheMiss"] == "write_in_flight" {
+        return json!({"status":"unknown","runtimeStatus":"unknown","provider":provider,
+            "complete":false,"cacheMiss":"write_in_flight","assistant":null,
+            "limitations":["В этот профиль сейчас идёт отправка сообщения: статус временно недоступен, повторите чтение."]});
+    }
     let assistant = value["assistant"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -45,6 +50,14 @@ pub(super) fn snapshot(
         out["turn"] = json!(turn);
     }
     out
+}
+
+#[test]
+fn a_status_read_during_a_send_says_so_and_stays_unknown() {
+    let r = snapshot("web", "a", "x", Ok(json!({"id":"x","status":"unknown","cacheMiss":"write_in_flight"})));
+    assert_eq!(r["status"], "unknown");
+    assert_eq!(r["cacheMiss"], "write_in_flight");
+    assert!(r["limitations"][0].as_str().is_some_and(|l| l.contains("отправка")));
 }
 
 #[test]
