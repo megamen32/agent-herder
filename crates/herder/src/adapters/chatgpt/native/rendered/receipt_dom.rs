@@ -8,7 +8,8 @@ use super::*;
 const SNAPSHOT: &str = r#"(request,{surface}) => JSON.stringify({href: location.href,
   prompts: [...document.querySelectorAll('main [data-accepted-prompt-id]')].map(node => ({
     id: node.getAttribute('data-accepted-prompt-id'),
-    text: node.querySelector('[data-user-message-bubble] [data-thread-reading-passage]')?.innerText ?? null}))})"#;
+    text: (node.querySelector('[data-user-message-bubble] [data-thread-reading-passage]') ??
+      node.querySelector('[data-user-message-bubble]'))?.innerText ?? null}))})"#;
 
 /// Pure: the id of the one prompt that is new (not among `before`), has exactly our text and sits in this chat's tab.
 pub(super) fn confirmed(snapshot: &Value, route: &str, before: &[String], text: &str) -> Option<String> {
@@ -52,6 +53,12 @@ pub(in crate::adapters::chatgpt) async fn upgrade(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_prompt_text_falls_back_to_the_bubble_when_the_page_has_no_reading_passage() {
+        // Live (22.12): the user bubble has no `data-thread-reading-passage`, its text is the bubble's own.
+        assert!(SNAPSHOT.contains("querySelector('[data-user-message-bubble]'))?.innerText"));
+    }
 
     const ROUTE: &str = "6b27aa31-f990-83ed-a017-3b52bf8f7535";
 
