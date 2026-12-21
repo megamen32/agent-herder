@@ -15,6 +15,22 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 impl ScopedTaskServer {
+    /// Same per-instance read grant as the multi-owner MCP router.
+    pub fn knows_session(
+        &self,
+        instance: &crate::domain::address::InstanceRef,
+        session: &str,
+    ) -> Option<bool> {
+        let crate::auth::identity::Caller::Principal(principal) = self.identity.caller() else {
+            return None;
+        };
+        self.create_policy
+            .as_ref()?
+            .session_read_grant(&principal.id, instance, &SessionRef(session.into()))
+            .ok()
+            .map(|grant| grant.is_some())
+    }
+
     /// Identity and grants are issued by the same trusted ingress as the inner
     /// NativeServer; request metadata is never used to establish either.
     pub fn new(

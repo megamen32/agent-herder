@@ -4,6 +4,7 @@
 pub mod client;
 #[cfg(unix)]
 pub mod service;
+pub mod fanout;
 pub mod wire;
 
 #[cfg(test)]
