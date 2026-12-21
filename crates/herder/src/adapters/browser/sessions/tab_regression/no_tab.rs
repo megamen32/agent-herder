@@ -16,6 +16,8 @@ struct NoTab {
     /// The chat's page failed to load its own data: the baseline misses until the page is reloaded.
     needs_reload: std::sync::atomic::AtomicBool,
     keep_broken: std::sync::atomic::AtomicBool,
+    /// The tab that shows the chat cannot tell its activity (the page is not readable).
+    unreadable: std::sync::atomic::AtomicBool,
     reloads: AtomicUsize,
 }
 
@@ -74,7 +76,7 @@ impl BrowserMcp for NoTab {
                         self.navigated.lock().unwrap().insert(tab); json!(true)
                     }
                     else if expr.contains("herder.chatgpt.activity") {
-                        json!({"id":REMOTE,"activity": if on_chat { "idle" } else { "unknown" }})
+                        json!({"id":REMOTE,"activity": if on_chat && !self.unreadable.load(Ordering::SeqCst) { "idle" } else { "unknown" }})
                     }
                     else if expr.contains("herder.chatgpt.baseline") { json!([]) }
                     else if expr.contains("herder.chatgpt.click") { self.clicks.fetch_add(1, Ordering::SeqCst); json!(true) }
@@ -93,7 +95,7 @@ fn no_tab_config(home: &std::path::Path, name: &str) -> (Config, Arc<NoTab>) {
     let mut config = config(home, Arc::new(Browser::default()));
     config.browser_id = Some(name.into());
     let route = DraftStore::target_binding("chatgpt", &config.scope, "fixture", "node", "instance", "anchor");
-    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default(), needs_reload: Default::default(), keep_broken: Default::default(), reloads: AtomicUsize::new(0) });
+    let browser = Arc::new(NoTab { created: AtomicUsize::new(0), navigated: Default::default(), clicks: AtomicUsize::new(0), anchor_key: format!("chatgpt:{route}"), loading_probes: AtomicUsize::new(0), probes: AtomicUsize::new(0), chat_tab_says: Default::default(), needs_reload: Default::default(), keep_broken: Default::default(), unreadable: Default::default(), reloads: AtomicUsize::new(0) });
     config.bezbrowser = Some(browser.clone());
     (config, browser)
 }
@@ -231,6 +233,22 @@ async fn the_activity_of_a_chat_is_read_from_an_open_tab_that_shows_it() {
     assert_eq!(row["status"], "idle", "a tab shows the chat, so its page is asked: {row}");
     assert_ne!(row["meta"]["noOpenTab"], true);
     assert_eq!(browser.created.load(Ordering::SeqCst), created, "a status read opens nothing");
+    sessions.close().await;
+}
+
+/// A tab shows the chat but its page cannot tell the activity: the delivery side must not refuse the chat for an
+/// unknown activity (the send's own preflight still refuses a busy chat), so it is reported as openable.
+#[tokio::test]
+async fn a_chat_whose_open_tab_cannot_tell_its_activity_is_reported_openable_not_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-unreadable");
+    *browser.chat_tab_says.lock().unwrap() = Some("hello".into());
+    browser.unreadable.store(true, Ordering::SeqCst);
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let id = bound_draft(&config);
+    let row = sessions.get(&config, &id).await.unwrap();
+    assert_eq!(row["status"], "unknown", "{row}");
+    assert_eq!(row["meta"]["noOpenTab"], true, "fail open: an unreadable tab does not refuse the delivery: {row}");
     sessions.close().await;
 }
 

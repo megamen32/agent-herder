@@ -19,13 +19,13 @@ impl Sessions {
                     None => local_activity(&draft),
                 };
                 let mut row = session(config, id, &draft.title, activity, draft.remote_id.as_deref());
-                // Unknown because no tab shows the chat: a send can open it, so say so (the delivery side then
-                // treats the chat as cold instead of refusing it for an unknown activity).
-                if let Some(remote) = draft.remote_id.as_deref()
+                // Unknown because no tab shows the chat, or the tab that does cannot tell: a send can still open
+                // or use the chat, so say so (the delivery side then treats the chat as cold instead of refusing
+                // it for an unknown activity; the send's own preflight still refuses a busy chat).
+                if draft.remote_id.is_some()
                     && activity == BrowserActivity::Unknown
                     && config.provider == Provider::ChatGpt
                     && config.bezbrowser.is_some()
-                    && super::completed::chat_without_tab(config, remote).await
                 {
                     row["meta"]["noOpenTab"] = json!(true);
                 }

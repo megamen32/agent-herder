@@ -296,14 +296,6 @@ pub(super) async fn tab_showing(config: &Config, remote: &str) -> Option<u64> {
     super::text_binding::chat_tabs(&listing, config.browser_id.as_deref()).into_iter().find(|(_, route)| route == remote).map(|(tab, _)| tab)
 }
 
-/// `true` when no tab of this profile shows the chat (a failed listing says `false`: nothing is claimed).
-pub(super) async fn chat_without_tab(config: &Config, remote: &str) -> bool {
-    match tab_open::list_tabs(config).await {
-        Ok(listing) => policy::absent(&listing, config.browser_id.as_deref(), u64::MAX, remote),
-        Err(_) => false,
-    }
-}
-
 /// Open (or reuse) a reading tab on `remote`, let the page load the chat itself, run `op` on it and
 /// keep the tab for the next read when `op` worked. `stage` names `op` in the diag lines.
 async fn with_opened_tab<T: Send + 'static>(
