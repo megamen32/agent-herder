@@ -22,7 +22,57 @@ use std::{
     sync::Arc,
 };
 
+/// Open native exec for an owner that stays available. Errors stop this
+/// owner's normal build so the caller falls back to the offline owner.
 pub(super) fn open(
+    selection: (Option<NativeExecConfig>, Option<&Path>),
+    runtime: Option<&ProcessRuntimeConfig>,
+    owner: &Arc<OwnerPolicy>,
+    authority: &Arc<ScopedAuthority>,
+    identity: &ConnectionIdentity,
+) -> io::Result<Option<Arc<NativeExec>>> {
+    open_strict(selection, runtime, owner, authority, identity)
+}
+
+/// The offline owner is the last fallback: when native exec cannot open (for
+/// example the owner's workspace directory was deleted) it runs without
+/// workflows instead of stopping every owner in the process (fail open).
+/// Without native exec it opens no workflow engine, so no accepted exec step
+/// is answered while the executor is missing.
+pub(super) fn open_or_degrade(
+    selection: (Option<NativeExecConfig>, Option<&Path>),
+    runtime: Option<&ProcessRuntimeConfig>,
+    owner: &Arc<OwnerPolicy>,
+    authority: &Arc<ScopedAuthority>,
+    identity: &ConnectionIdentity,
+) -> Option<Arc<NativeExec>> {
+    let (native, warning) = degrade(
+        &owner.instance.instance_id,
+        open_strict(selection, runtime, owner, authority, identity),
+    );
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    native
+}
+
+/// Pure decision: an exec failure removes the capability and yields a warning.
+pub(super) fn degrade<T>(
+    instance: &str,
+    opened: io::Result<Option<T>>,
+) -> (Option<T>, Option<String>) {
+    match opened {
+        Ok(native) => (native, None),
+        Err(error) => (
+            None,
+            Some(format!(
+                "owner native exec unavailable instance={instance} cause={error}"
+            )),
+        ),
+    }
+}
+
+fn open_strict(
     selection: (Option<NativeExecConfig>, Option<&Path>),
     runtime: Option<&ProcessRuntimeConfig>,
     owner: &Arc<OwnerPolicy>,
@@ -169,4 +219,29 @@ fn open_configured(
             owner.instance.instance_id.clone(),
         ),
     )))
+}
+
+#[cfg(test)]
+mod degrade_tests {
+    use super::degrade;
+    use std::io;
+
+    #[test]
+    fn exec_failure_removes_capability_with_warning() {
+        let (native, warning) = degrade::<u8>(
+            "opencode-1",
+            Err(io::Error::other("exec_invalid_cwd: gone")),
+        );
+        assert_eq!(native, None);
+        assert_eq!(
+            warning.as_deref(),
+            Some("owner native exec unavailable instance=opencode-1 cause=exec_invalid_cwd: gone")
+        );
+    }
+
+    #[test]
+    fn opened_or_absent_exec_passes_through_silently() {
+        assert_eq!(degrade("a", Ok(Some(7u8))), (Some(7), None));
+        assert_eq!(degrade::<u8>("a", Ok(None)), (None, None));
+    }
 }
