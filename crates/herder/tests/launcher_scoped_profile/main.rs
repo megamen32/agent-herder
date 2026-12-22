@@ -21,6 +21,7 @@ mod ahap_isolation;
 mod ahap_public;
 mod authority_store;
 mod chatgpt_vibe;
+mod claude_web_listing;
 mod codex_cloud;
 mod codex_links;
 mod codex_primary_shared;
