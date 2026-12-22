@@ -445,14 +445,18 @@ pub(super) fn admit(
         &hex(&Sha256::digest(answer.as_bytes())),
         &s.auto,
         turn.max,
+        !idle_only,
     );
-    record_readiness(
-        writer,
-        &turn.session,
-        intent,
-        turn.now,
-        finished_readiness(plan, answer, idle_only),
-    );
+    // A later Wait of the same input never replaces the result already settled for it.
+    if !(plan == Plan::Wait && readiness_recorded(writer, &turn.session, intent)) {
+        record_readiness(
+            writer,
+            &turn.session,
+            intent,
+            turn.now,
+            finished_readiness(plan, policy::callback_text(answer, &s.auto), idle_only),
+        );
+    }
     let asked = std::mem::replace(&mut s.auto, history).asked;
     s.due = turn
         .now
@@ -505,6 +509,12 @@ fn readiness_callback(readiness: Readiness<'_>) -> Option<(&'static str, String)
         }
         Readiness::GaveUp(question) => Some(("ask", question.to_owned())),
     }
+}
+
+/// Whether a callback is already settled for this input.
+fn readiness_recorded(writer: &Writer, session: &str, event: &str) -> bool {
+    let scope = json!(["stall-readiness", session]).to_string();
+    writer.get_setting(&scope, event).ok().flatten().is_some()
 }
 
 /// The run reached readiness: the parent hears one callback, not one per turn.

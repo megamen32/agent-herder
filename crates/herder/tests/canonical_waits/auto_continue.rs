@@ -23,6 +23,16 @@ async fn auto_continue_sends_continue_until_the_turn_reports_completion() {
 }
 
 #[tokio::test]
+async fn auto_continue_completes_with_the_real_answer_when_asked_what_to_continue() {
+    run(Case::Unclear).await;
+}
+
+#[tokio::test]
+async fn auto_continue_reports_a_finished_opencode_answer_at_once() {
+    run(Case::LoopFinished).await;
+}
+
+#[tokio::test]
 async fn auto_continue_queues_behind_a_busy_gate_instead_of_missing_every_check() {
     run(Case::Starved).await;
 }

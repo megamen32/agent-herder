@@ -5,7 +5,12 @@ pub(super) async fn run(case: Case) {
     o.source = Arc::new(DependencySource::new(
         o.store.authority(),
         o.instance.clone(),
-        "chatgpt".into(),
+        if case == Case::LoopFinished {
+            "opencode"
+        } else {
+            "chatgpt"
+        }
+        .into(),
         PrincipalId("alice".into()),
         Owner::grants_for(&o.instance),
         o.policy.clone(),
@@ -67,7 +72,7 @@ pub(super) async fn run(case: Case) {
         answer: Mutex::new(
             match case {
                 Case::Question => "Какой вариант: A или B?",
-                Case::Stalled => "E2E-OK 42",
+                Case::Stalled | Case::Unclear | Case::LoopFinished => "E2E-OK 42",
                 Case::RepeatedFailure => "_Ошибка_: HTTP 503",
                 _ => "шаг один",
             }
@@ -219,6 +224,7 @@ pub(super) async fn run(case: Case) {
         Case::Continue
         | Case::Stalled
         | Case::RepeatedFailure
+        | Case::Unclear
         | Case::Limit
         | Case::LostAck
         | Case::Progress
@@ -279,6 +285,46 @@ pub(super) async fn run(case: Case) {
             }
             assert!(requests().is_empty());
         }
+        // No «продолжай»: the parent hears the answer as soon as the turn is idle.
+        Case::LoopFinished => {
+            let rows: Vec<(String, String)> = Connection::open(&o.store.db)
+                .unwrap()
+                .prepare("SELECT json_extract(value_json,'$.plan'), json_extract(value_json,'$.detail') FROM settings WHERE scope LIKE '%stall-readiness%'")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(rows, vec![("stop".to_owned(), "E2E-OK 42".to_owned())]);
+            // A later look at the same input never replaces the settled result.
+            answer("Что именно продолжить?");
+            due();
+            tick().tick(&identity()).await;
+            assert!(sent().is_empty(), "nothing follows a finished answer");
+            let detail: String = Connection::open(&o.store.db)
+                .unwrap()
+                .query_row("SELECT json_extract(value_json,'$.detail') FROM settings WHERE scope LIKE '%stall-readiness%'", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(detail, "E2E-OK 42");
+        }
+        // «Что именно продолжить?» after a finished answer: the run is complete, and the parent
+        // reads the answer that finished it, not a question about the continuation.
+        Case::Unclear => {
+            answer("Что именно продолжить?");
+            due();
+            tick().tick(&identity()).await;
+            assert_eq!(sent().len(), 1, "nothing follows");
+            let rows: Vec<(String, String)> = Connection::open(&o.store.db)
+                .unwrap()
+                .prepare("SELECT json_extract(value_json,'$.plan'), json_extract(value_json,'$.detail') FROM settings WHERE scope LIKE '%stall-readiness%'")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(rows, vec![("stop".to_owned(), "E2E-OK 42".to_owned())]);
+            assert!(requests().is_empty(), "no question to a person");
+        }
         Case::RepeatedFailure => {
             for expected in [2, 3] {
                 due();
@@ -326,7 +372,7 @@ pub(super) async fn run(case: Case) {
             // The retry must not consume a continuation or count as a repeated answer.
             assert_eq!(
                 auto,
-                &serde_json::json!({"continued": 2, "stalled": 0, "answer": "67b550cd4ec0800a18ebb1d48fae76f5a576444d00985c7f1fcf3b3faf2d27bb", "asked": false, "fresh": true, "attempts": 1, "waits": 0, "order": auto["order"], "blind_since": 0})
+                &serde_json::json!({"continued": 2, "stalled": 0, "answer": "67b550cd4ec0800a18ebb1d48fae76f5a576444d00985c7f1fcf3b3faf2d27bb", "asked": false, "fresh": true, "attempts": 1, "waits": 0, "order": auto["order"], "blind_since": 0, "finished": "шаг два"})
             );
         }
         // A new answer each time is progress: the fourth still continues and nobody is asked.

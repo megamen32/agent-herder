@@ -484,7 +484,7 @@ fn plan_covers_every_outcome() {
             ),
         ),
     ] {
-        let actual = plan(current, digest, history, max);
+        let actual = forget(continued_plan(current, digest, history, max));
         assert_eq!(actual, expected, "{name}");
         if matches!(actual.0, Plan::Continue | Plan::Ask(_)) {
             assert_eq!(actual.1.answer.as_deref(), Some(digest), "{name}");
@@ -660,7 +660,7 @@ fn cadence_pending_and_question() {
 fn a_finished_input_is_not_fresh_again_after_its_report() {
     // The history `plan` leaves after a completion report, read again on the next ticks (also when
     // the page cannot be read): the same input never becomes fresh, a newer one does.
-    let (_, after) = plan(
+    let (_, after) = continued_plan(
         Observation {
             status: Status::Idle,
             answer: "ГОТОВО: ✅",
