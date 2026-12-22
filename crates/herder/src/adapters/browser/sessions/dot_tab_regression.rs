@@ -9,16 +9,16 @@ use std::sync::{Arc, atomic::Ordering};
 const DOT: &str = "dot_35ff2d12a14b7a36af7b888a77fa7c540775de6088f229e28fa98cd2db28cf17_6b194f3b506081929df3a21f625fe807";
 const DOT_URL: &str = "https://chatgpt.com/dots/35ff2d12a14b7a36af7b888a77fa7c540775de6088f229e28fa98cd2db28cf17~6b194f3b506081929df3a21f625fe807";
 
-/// Eight ChatGPT tabs: seven of somebody's chats and the Dot page in tab 7.
+/// A full profile of ChatGPT tabs: the others are somebody's chats and the Dot page in tab 7.
 struct Full(Arc<Browser>);
 
 impl BrowserMcp for Full {
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
         if tool == "browser_tabs" && args["action"] == "list" {
-            let tabs: Vec<_> = (1..=8)
+            let tabs: Vec<_> = (1..=super::super::tab_capacity::LIMIT as u64)
                 .filter(|id| *id != 7 || self.0.3.load(Ordering::SeqCst) == 0)
                 .map(|id| {
-                    let url = if id == 7 { DOT_URL.to_owned() } else { format!("https://chatgpt.com/c/c0010000-0000-4000-8000-00000000000{id}") };
+                    let url = if id == 7 { DOT_URL.to_owned() } else { format!("https://chatgpt.com/c/c0010000-0000-4000-8000-{id:012}") };
                     json!({"tabId": id, "windowId": 1, "url": url})
                 })
                 .collect();
@@ -31,7 +31,7 @@ impl BrowserMcp for Full {
             && expr.contains("data-chatgpt-selection-message-id")
         {
             // The Dot page as observed live: no draft marker, an empty composer, nothing generating.
-            let href = if args["tabId"] == 7 { DOT_URL.to_owned() } else { format!("https://chatgpt.com/c/c0010000-0000-4000-8000-00000000000{}", args["tabId"]) };
+            let href = if args["tabId"] == 7 { DOT_URL.to_owned() } else { format!("https://chatgpt.com/c/c0010000-0000-4000-8000-{:012}", args["tabId"]) };
             return Ok(json!({"result": {"value": {"marker": null, "href": href, "editors": [0], "files": 0, "stop": [false], "user": false}}}));
         }
         self.0.call(tool, args)
