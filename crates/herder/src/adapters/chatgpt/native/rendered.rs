@@ -5,7 +5,7 @@ use super::*;
 use ChatGptReadError::InvalidResponse;
 use std::fs::File;
 mod attachments;
-mod candidate; pub(super) mod receipt_dom;
+mod candidate; mod display; pub(super) mod receipt_dom;
 use candidate::{candidate, witness_intact};
 
 pub(super) enum Admission {
@@ -127,9 +127,7 @@ fn turn(r: &Value, s: &Value) -> Option<Value> {
         && (s["renderedId"].is_null() || s["renderedId"] == user)
         && (s["renderedId"].is_null() || s["text"].as_str().is_none_or(str::is_empty))
     {
-        return Some(
-            json!({"id":route,"omitted":true,"messages":[{"id":answer,"role":"assistant","text":body}]}),
-        );
+        return Some(json!({"id":route,"omitted":true,"messages":display::rows(user, s["text"].as_str().filter(|_| s["renderedId"].is_null()), answer, body)}));
     }
     let text = s["text"].as_str().filter(|v| !v.is_empty())?;
     if first(r)
@@ -159,7 +157,7 @@ const DOM: &str = r#"(request,{surface}) => {
   const p = one(document,'main [data-accepted-prompt-id]');
   const r = one(document,'main [data-response-body]');
   const a = one(r,'[data-dil-response][data-dil-message-id]');
-  const passage = one(p,'[data-user-message-bubble] [data-thread-reading-passage]');
+  const passage = one(p,'[data-user-message-bubble] [data-thread-reading-passage]') ?? one(p,'[data-user-message-bubble]');
   const shown = [...(p?.querySelectorAll('[data-file-id],[data-attachment-id],[data-file-name],[data-filename]') ?? [])]
     .filter(el=>!el.parentElement?.closest('[data-file-id],[data-attachment-id],[data-file-name],[data-filename]'))
     .map(({dataset:d})=>({id:d.fileId??d.attachmentId,name:d.fileName??d.filename,mime_type:d.mimeType,size:Number(d.fileSize)}));
