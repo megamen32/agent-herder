@@ -27,10 +27,8 @@ pub(super) fn confirmed(snapshot: &Value, route: &str, before: &[String], text: 
 pub(in crate::adapters::chatgpt) async fn upgrade(
     reader: &mut ChatGptReader, read: Option<Value>, route: Option<&str>, before: &[String], text: &str,
 ) -> Option<Value> {
-    let Some(route) = route else {
-        crate::adapters::chatgpt::diag_emit("chatgpt native op=receipt-dom reason=no_route");
-        return read;
-    };
+    // A first send has no chat id yet: nothing to look for (and nothing to say about it every few seconds).
+    let Some(route) = route else { return read };
     if read.as_ref().is_some_and(|value| !value["messageId"].is_null()) {
         return read;
     }
