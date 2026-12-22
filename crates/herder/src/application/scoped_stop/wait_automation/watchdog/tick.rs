@@ -73,7 +73,7 @@ impl Watchdog {
         if log.report(Instant::now(), failure)
             && let Some((stage, code)) = failure
         {
-            eprintln!("stall watchdog: {code} owner={owner:?} stage={stage}; retrying next tick");
+            crate::application::log_queue::line(format!("stall watchdog: {code} owner={owner:?} stage={stage}; retrying next tick"));
         }
     }
 }
@@ -140,7 +140,7 @@ impl WaitAutomationApplication {
                 if let Some(scope) = target_failure(failure, code) {
                     failure = Some(scope);
                 } else {
-                    eprintln!("stall watchdog: {code} owner={owner:?} stage=target");
+                    crate::application::log_queue::line(format!("stall watchdog: {code} owner={owner:?} stage=target"));
                 }
             }
         }
@@ -154,7 +154,7 @@ impl WaitAutomationApplication {
             0
         };
         if let Some(line) = log.line(empty_tick) {
-            eprintln!("{line}");
+            crate::application::log_queue::line(format!("{line}"));
         }
     }
 }
