@@ -291,7 +291,7 @@ impl WorkflowApplication {
                     status["status"].as_str(),
                     Some("running" | "active")
                 ),
-                read_error: workflow_read_error_code(messages["code"].as_str()),
+                read_error: remote_read_error(&messages),
                 outcome: remote_answer(
                     &status,
                     &messages,
