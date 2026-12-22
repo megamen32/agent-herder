@@ -193,3 +193,7 @@
 - [ ] Маршрут `sendMessage` для холодных сессий (`queue: true`, без steer) не переключён на handoff. Это зависит от пункта про стоп-удержание ниже: без источника удержания запись в бинаре выключена, и маршрут не меняется.
 - [ ] Ветка черновика (`sendOwnedDraftInitialInput`, `ownedDrafts`, `firstInputId`, `generation`) не портирована. Покрыта только холодная ветка `prepareZcodeContinuationSubscription`.
 - [ ] Живая проверка `prepare` на dev-инстансе не выполнена. Юнит-тестов на край нет (нужен настоящий WebSocket-сервер ZCode); покрыты решения `plan.rs`, `cold_send.rs`, `queue_json` и `snapshot_json`.
+
+### Tab capacity vs the autopilot (22.12)
+- ChatGPT profile tab limit is 12 (was 8): at eight, a chat created for the autopilot lost its tab to capacity eviction before the autopilot's one-chat-per-sweep read reached it (maha -8, `tab-capacity.log` 06:12:45Z `close … (Unread)`).
+- Proposed: the autopilot writes its active chats into the profile (a "protected chats" record) and capacity eviction never closes those; the autopilot reads a chat right after its create, while the tab still exists. Until then the limit is the only guard.
