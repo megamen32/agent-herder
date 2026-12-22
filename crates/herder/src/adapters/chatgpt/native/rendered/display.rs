@@ -32,9 +32,10 @@ pub(super) fn from_dom(r: &Value, s: &Value) -> Option<Value> {
 
 /// Pure: the rows of a display-only turn. `user` and `answer` are the checked native ids of the accepted prompt
 /// and of the reply, `body` the reply's text, `text` the prompt's text read from the DOM (absent or empty when the
-/// page has no readable prompt: then only the answer is shown, as before).
+/// page has no readable prompt: then only the answer is shown, as before). `from_dom` admits a reply only when the
+/// page shows it finished, so the reply row carries that status: the autopilot takes only a finished turn as an answer.
 pub(super) fn rows(user: &str, text: Option<&str>, answer: &str, body: &str) -> Value {
-    let reply = json!({"id": answer, "role": "assistant", "text": body});
+    let reply = json!({"id": answer, "role": "assistant", "text": body, "completionStatus": "finished_successfully", "endTurn": true});
     match text.filter(|text| !text.trim().is_empty()) {
         Some(text) => json!([{"id": user, "role": "user", "text": text}, reply]),
         None => json!([reply]),
@@ -44,6 +45,7 @@ pub(super) fn rows(user: &str, text: Option<&str>, answer: &str, body: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::chatgpt::{NormalizedMessage, Role};
 
     fn live_page() -> (Value, Value) {
         // A page reloaded after the send: no witness at all, no local route.
@@ -93,9 +95,24 @@ mod tests {
     }
 
     #[test]
+    fn a_displayed_reply_is_a_finished_turn_for_the_autopilot() {
+        // The autopilot takes a start's answer only from a finished assistant turn (`endTurn` and
+        // `finished_successfully`, as `autopilot::previous_answer` checks). The page proves the reply is
+        // finished (not busy, still followed, not interrupted), so the display rows must carry that status.
+        // Without it a `/autopilot` start waits for an answer forever and never runs.
+        let (r, s) = live_page();
+        let shown = from_dom(&r, &s).unwrap();
+        let messages: Vec<NormalizedMessage> = serde_json::from_value(shown["messages"].clone()).unwrap();
+        let reply = messages.last().unwrap();
+        assert_eq!(reply.role, Role::Assistant);
+        assert_eq!(reply.end_turn, Some(true));
+        assert_eq!(reply.completion_status.as_deref(), Some("finished_successfully"));
+    }
+
+    #[test]
     fn table_the_prompt_is_shown_when_the_dom_has_its_text() {
-        let both = json!([{"id":"prompt","role":"user","text":"hello"},{"id":"reply","role":"assistant","text":"world"}]);
-        let answer = json!([{"id":"reply","role":"assistant","text":"world"}]);
+        let both = json!([{"id":"prompt","role":"user","text":"hello"},{"id":"reply","role":"assistant","text":"world","completionStatus":"finished_successfully","endTurn":true}]);
+        let answer = json!([{"id":"reply","role":"assistant","text":"world","completionStatus":"finished_successfully","endTurn":true}]);
         for (text, expected) in [
             (Some("hello"), &both),
             (Some(""), &answer),
