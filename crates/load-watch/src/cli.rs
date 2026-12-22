@@ -10,7 +10,8 @@ pub enum Action {
     Stop,
     Install,
     Run,
-    Sample,
+    /// One record of 10 seconds, or of the time until standard input ends.
+    Sample { until_eof: bool },
     /// `ttl_ms: None`: no end date, only when asked for in words.
     Allow { pattern: String, ttl_ms: Option<i64>, why: String },
     Deny { pattern: String },
@@ -66,7 +67,8 @@ pub fn action(args: &[String]) -> Result<Action, String> {
         ["stop"] => Ok(Action::Stop),
         ["install"] => Ok(Action::Install),
         ["run"] => Ok(Action::Run),
-        ["sample"] => Ok(Action::Sample),
+        ["sample"] => Ok(Action::Sample { until_eof: false }),
+        ["sample", "--until-eof"] => Ok(Action::Sample { until_eof: true }),
         ["allowed"] => Ok(Action::Allowed),
         ["deny", pattern] => Ok(Action::Deny { pattern: pattern.to_string() }),
         ["allow", pattern, options @ ..] if pattern.trim().len() >= 2 && !pattern.starts_with("--") => {

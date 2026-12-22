@@ -74,8 +74,18 @@ fn perform(action: Action, store: &Store) -> Fallible<String> {
             service::install(&exe.to_string_lossy(), &store.dir.to_string_lossy())?;
             status(store)
         }
-        Action::Run => watch::run(store, None, false).map(|()| String::new()).map_err(Into::into),
-        Action::Sample => watch::run(store, Some(Duration::from_secs(10)), true).map(|()| String::new()).map_err(Into::into),
+        Action::Run => watch::run(store),
+        Action::Sample { until_eof } => {
+            let record = watch::sample(|| {
+                if until_eof {
+                    eprintln!("ready");
+                    let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+                } else {
+                    std::thread::sleep(Duration::from_secs(10));
+                }
+            });
+            Ok(serde_json::to_string(&record)? + "\n")
+        }
     }
 }
 

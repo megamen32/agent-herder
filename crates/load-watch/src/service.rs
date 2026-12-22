@@ -38,6 +38,7 @@ pub fn launchd_plist(exe: &str, state: &str) -> String {
 <plist version="1.0"><dict>
 <key>Label</key><string>com.bezrabotnyi.loadwatch</string>
 <key>ProgramArguments</key><array><string>{exe}</string><string>run</string></array>
+<key>EnvironmentVariables</key><dict><key>LOADWATCH_STATE</key><string>{state}</string></dict>
 <key>RunAtLoad</key><true/>
 <key>KeepAlive</key><true/>
 <key>ProcessType</key><string>Background</string>
@@ -133,3 +134,14 @@ mod os {
 }
 
 pub use os::{install, running, start, stop};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_services_keep_their_files_where_the_commands_look_for_them() {
+        assert!(systemd_unit("u", "/x", "/st").contains("Environment=LOADWATCH_STATE=/st\n"));
+        assert!(launchd_plist("/x", "/st").contains("<key>LOADWATCH_STATE</key><string>/st</string>"));
+    }
+}
