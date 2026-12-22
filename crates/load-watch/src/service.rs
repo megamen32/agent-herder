@@ -96,10 +96,10 @@ mod os {
         format!("{}/Library/LaunchAgents/{LABEL}.plist", std::env::var("HOME").unwrap_or_default())
     }
 
-    /// `user/` also works over ssh, when nobody is logged in to the desktop.
+    /// Agents of a logged-in user live in his desktop domain, also when asked over ssh.
     fn domain() -> String {
         // SAFETY: getuid has no preconditions.
-        format!("user/{}", unsafe { libc::getuid() })
+        format!("gui/{}", unsafe { libc::getuid() })
     }
 
     pub fn install(exe: &str, state: &str) -> io::Result<()> {
