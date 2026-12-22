@@ -504,3 +504,20 @@ fn concurrent_creates_share_the_last_slot_and_overfull_legacy_lists_stay_bounded
     assert_eq!(list[0].id, LEGACY);
     assert!(store.create("overflow").is_err());
 }
+
+#[test]
+fn a_send_left_in_flight_by_an_earlier_process_becomes_uncertain_once() {
+    let home = Home::new();
+    let store = home.store("chatgpt");
+    let sending = store.create("sent").unwrap();
+    store.begin(&sending.id).unwrap();
+    let pending = store.create("not sent").unwrap();
+    assert_eq!(store.recover_orphaned_sends(), 1, "the one draft in flight");
+    assert_eq!(store.get(&sending.id).unwrap().state, DraftState::Uncertain);
+    assert_eq!(store.get(&pending.id).unwrap().state, DraftState::Pending, "an unsent draft stays");
+    // A send of this process, after the first look, is its own.
+    let mine = store.create("mine").unwrap();
+    store.begin(&mine.id).unwrap();
+    assert_eq!(store.recover_orphaned_sends(), 0);
+    assert_eq!(store.get(&mine.id).unwrap().state, DraftState::Sending);
+}

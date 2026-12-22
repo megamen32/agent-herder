@@ -8,6 +8,7 @@ impl Sessions {
 
     pub(super) fn with_anchor(config: &Config, mut anchor: Page) -> Result<Self, RpcError> {
         let drafts = Self::store(config);
+        drafts.recover_orphaned_sends();
         Ok(Self {
             anchor_slot: anchor::Slot::new(config, &mut anchor),
             anchor,
