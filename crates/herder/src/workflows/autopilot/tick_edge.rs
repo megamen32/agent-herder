@@ -217,12 +217,9 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
             cron::Outcome::Swept(sweep) => sweep,
         };
         swept = true;
-        // A paused account settles no chat: the failed reads of this sweep send nothing and write nothing.
-        // The sweep that starts the pause still warns about each chat, then names the pause and its reason.
-        if cron::paused_after_sweep(&sweep) {
-            warnings.extend(cron::paused_sweep_warnings(&account.profile, &sweep));
-            continue;
-        }
+        // A paused account keeps its pause, but the chats read successfully in this sweep are still settled
+        // (`cron::settles`); the failed reads send nothing and write nothing.
+        let paused = cron::paused_after_sweep(&sweep);
         // The first listed sweep of an account stores its chats as the baseline. Those chats keep the
         // first-observation exemption; a chat first seen later is new and its history is read.
         // The baseline holds every listed chat, the ones waiting for their turn included.
@@ -247,15 +244,19 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         let roles = role_chats::inspect_roles(&resolver, account);
         warnings.extend(role_guard::unresolved_warning(&account.profile, &role_chats::unresolved_reasons(&roles)));
         let role_ids = role_guard::role_chats(&role_chats::chats_of(&roles));
-        warnings.extend(visibility::sweep_warning(&account.profile, sweep.listed));
-        warnings.extend(visibility::waiting_warning(&account.profile, sweep.waiting.len()));
+        if paused {
+            warnings.extend(cron::paused_sweep_warnings(&account.profile, &sweep));
+        } else {
+            warnings.extend(visibility::sweep_warning(&account.profile, sweep.listed));
+            warnings.extend(visibility::waiting_warning(&account.profile, sweep.waiting.len()));
+            warnings.extend(cron::found_warnings(&account.profile, &sweep.found));
+        }
         let discovered = listed_chats(&sweep);
         let (to_settle, guard_warnings) = role_chats::settle_chats(&discovered, &role_ids);
         warnings.extend(guard_warnings);
         for found in &sweep.found {
-            warnings.extend(visibility::found_warning(&account.profile, found.chat.as_deref(), &found.result, found.detail.as_deref()));
             let Some(chat) = &found.chat else { continue };
-            if !to_settle.contains(chat) {
+            if !to_settle.contains(chat) || !cron::settles(paused, &found.result) {
                 continue;
             }
             let (_, chat_warnings) =
@@ -267,7 +268,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         // keeps the pending steps and the time limits it already has.
         let unobserved: Result<Option<ConversationSnapshot>, PassiveError> = Ok(None);
         for chat in &sweep.waiting {
-            if !to_settle.contains(chat) {
+            if paused || !to_settle.contains(chat) {
                 continue;
             }
             let (_, chat_warnings) =

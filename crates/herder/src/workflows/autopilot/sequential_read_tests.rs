@@ -307,9 +307,11 @@ fn autopilot_sequential_a_dead_tab_is_penalised_and_the_next_chat_is_read_in_the
     let Outcome::Swept(_) = tick_at(&store, &bridge, 0) else { panic!("the sweep runs") };
     let claimed: Vec<String> = bridge.reads().into_iter().map(|(_, chat)| chat).collect();
     assert_eq!(claimed, chats(&["a", "b"]), "the dead chat is tried, then the next chat is read in the same tick");
-    // The successful read of "b" is the account's last read; the failed "a" does not hold the gap.
+    // The failed "a" holds neither the read gap nor its chat slot beyond its penalty.
     let Outcome::Swept(_) = tick_at(&store, &bridge, READ_GAP_MS) else { panic!("the sweep runs") };
-    assert_eq!(bridge.reads()[2].1, "c", "the never-read chat goes before the dead chat, which waits at the end");
+    // "b" was refused while the dead tab paused the account: it was not processed, so it is not stamped
+    // as read and is the stalest chat again. The dead chat "a" keeps its penalty and waits at the end.
+    assert_eq!(bridge.reads()[2].1, "b", "the unprocessed chat is not stamped, so it is read again before the others");
     assert_eq!(bridge.overlaps(), 0);
 }
 
