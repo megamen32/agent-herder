@@ -114,7 +114,10 @@ impl Sessions {
                     None => match super::super::tab_open::open(config, super::super::tab_choice::Intent::Conversation(remote)).await {
                         Ok(page) => page,
                         // Nobody has the chat open (closed, evicted without a note): open it in a tab of ours.
-                        Err(RpcError::Missing | RpcError::Unavailable) => completed::open_chat_tab(config, remote).await?,
+                        Err(RpcError::Missing | RpcError::Unavailable) => match completed::attach_showing(config, remote).await {
+                            Some(page) => page,
+                            None => completed::open_chat_tab(config, remote).await?,
+                        },
                         Err(error) => return Err(error),
                     },
                 }

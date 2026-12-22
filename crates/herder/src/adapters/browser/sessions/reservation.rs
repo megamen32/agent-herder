@@ -86,7 +86,11 @@ impl Sessions {
             // No tab of that chat anywhere (closed, evicted without a note, a restart): a send opens the chat
             // in a tab of its own under our lease; it is released when the request is done.
             if sending && config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
-                let mut sessions = Self::with_anchor(config, super::completed::open_chat_tab(config, &remote).await?)?;
+                let page = match super::completed::attach_showing(config, &remote).await {
+                    Some(page) => page,
+                    None => super::completed::open_chat_tab(config, &remote).await?,
+                };
+                let mut sessions = Self::with_anchor(config, page)?;
                 sessions.anchor_slot = anchor::Slot::Reader;
                 return Ok(sessions);
             }
