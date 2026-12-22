@@ -155,3 +155,32 @@ impl Default for AskObservation {
         }
     }
 }
+
+/// How long a run of failed reads of one ask is retried before the ask itself fails. A child on another owner is
+/// read through that owner's serial runner, which refuses reads while it sends or inside its per-chat read gap (a
+/// minute): a window of the ask's own 30 s ran out inside one gap and failed asks whose chat had answered
+/// (`Codex read connection unavailable` for an autopilot ask to a maha role chat, 22.12).
+pub(crate) fn read_retry_window_ms(timeout_ms: Option<u64>, remote: bool) -> u64 {
+    const OWNER_RUNNER_MS: u64 = 300_000;
+    let own = timeout_ms.unwrap_or(30_000);
+    if remote { own.max(OWNER_RUNNER_MS) } else { own }
+}
+
+#[cfg(test)]
+mod retry_window_tests {
+    use super::*;
+
+    #[test]
+    fn table_a_child_on_another_owner_is_read_for_five_minutes_before_the_ask_fails() {
+        for (timeout, remote, expected) in [
+            (None, false, 30_000),
+            (Some(10_000), false, 10_000),
+            (Some(600_000), false, 600_000),
+            (None, true, 300_000),
+            (Some(10_000), true, 300_000),
+            (Some(900_000), true, 900_000),
+        ] {
+            assert_eq!(read_retry_window_ms(timeout, remote), expected, "{timeout:?} {remote}");
+        }
+    }
+}
