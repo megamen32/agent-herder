@@ -1,0 +1,185 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Longest letter text accepted from any path (MCP, HTTP, file).
+pub const MAX_TEXT_BYTES: usize = 16 * 1024;
+
+/// What a record is for. Plain letters are `message`; the rest are the
+/// coordination note kinds, kept so the old note tools read the same channel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    #[default]
+    Message,
+    Working,
+    Avoid,
+    Handoff,
+    Info,
+    Question,
+}
+
+/// Where a channel lives: a named topic or a working folder on a host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum Address {
+    Topic { topic: String },
+    Workspace { host: String, cwd: String },
+}
+
+/// One line of a channel file. `type` is optional on disk: a bare
+/// `{"from":…,"text":…}` written by hand is a post.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Entry {
+    /// First line of a workspace channel, which is stored under a hashed name.
+    Address(Address),
+    Post(Post),
+    Edit(Edit),
+    Delete(Target),
+    Claim(Target),
+    Answer(Answer),
+    Join(Member),
+    Read {
+        from: String,
+        #[serde(rename = "upTo")]
+        up_to: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<String>,
+    },
+    Share {
+        #[serde(rename = "keyHash", default, skip_serializing_if = "Option::is_none")]
+        key_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        revoked: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Post {
+    /// Position among the channel's posts, from 1. Derived from file order on
+    /// every fold; a value written in the file is informational only.
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    pub from: String,
+    #[serde(default, skip_serializing_if = "is_message")]
+    pub kind: Kind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<u64>,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
+    /// Which transport carried the record (audit, not identity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// The author was a herder session bound to this connection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified: bool,
+}
+
+fn is_message(kind: &Kind) -> bool {
+    *kind == Kind::Message
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Edit {
+    pub from: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Target {
+    pub from: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Answer {
+    pub from: String,
+    pub id: String,
+    pub text: String,
+    #[serde(default = "yes")]
+    pub close: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Member {
+    pub from: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    /// A herder session reference to wake on new letters, when the member is
+    /// a session herder knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+}
+
+/// State of an ownership question, folded from claim and answer lines.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Question {
+    pub claimed_by: Option<String>,
+    pub answer: Option<String>,
+    pub answered_by: Option<String>,
+    pub closed: bool,
+}
+
+/// The whole state of one channel, rebuilt from its file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Channel {
+    pub address: Option<Address>,
+    /// Live posts in file order; deleted ones are gone, expired ones stay
+    /// here and are hidden by the views that take `now`.
+    pub posts: Vec<Post>,
+    pub members: BTreeMap<String, Member>,
+    /// Highest seq each member marked as read.
+    pub read: BTreeMap<String, u64>,
+    pub questions: BTreeMap<String, Question>,
+    #[serde(skip)]
+    pub key_hash: Option<String>,
+    /// 1-based line numbers that could not be used. They stay in the file.
+    pub skipped: Vec<usize>,
+    /// Number of posts ever written, deleted ones included; the next post
+    /// gets `last_seq + 1`.
+    pub last_seq: u64,
+}
