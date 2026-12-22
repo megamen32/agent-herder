@@ -30,12 +30,22 @@ pub(in crate::adapters::chatgpt::native) fn prepare(
     }
 }
 
+/// Pure: the arguments of a read that falls back to the page's display.
+pub(super) fn display_args(args: &Value) -> Value {
+    let mut shown = args.clone();
+    shown["displayOnly"] = json!(true);
+    shown["gateDenied"] = json!(true);
+    shown
+}
+
 pub(in crate::adapters::chatgpt::native) async fn cache_miss(
     reader: &mut ChatGptReader,
     args: &Value,
 ) -> Result<Value, ChatGptReadError> {
     match args["op"].as_str() {
-        Some("read") => display_turn(reader, args).await,
+        // Whatever asked (the autopilot's snapshot is not `displayOnly`), a read without the page's cached conversation
+        // can only show what the page displays.
+        Some("read") => display_turn(reader, &display_args(args)).await,
         Some("receipt") => Ok(json!({"id":args["id"],"messageId":null})),
         _ => Err(InvalidResponse),
     }
@@ -53,4 +63,13 @@ fn existing_chat_uses_page_data_without_relaxing_recovery() {
         assert!(!mounted_followup(&json!({"op":op,"id":null})));
     }
     assert!(!mounted_followup(&json!({"op":"download","id":"existing"})));
+}
+
+#[test]
+fn a_read_that_misses_the_cache_falls_back_to_the_display_whoever_asked() {
+    let asked = json!({"op":"read","id":"chat","scope":"a","displayOnly":false,"watchdogCacheOnly":false,"cachePolicy":{"mounted":true}});
+    let shown = display_args(&asked);
+    assert_eq!((shown["displayOnly"].clone(), shown["gateDenied"].clone()), (json!(true), json!(true)));
+    assert_eq!((shown["id"].clone(), shown["scope"].clone(), shown["cachePolicy"].clone()), (asked["id"].clone(), asked["scope"].clone(), asked["cachePolicy"].clone()));
+    assert_eq!(asked["displayOnly"], json!(false), "the original is not changed");
 }
