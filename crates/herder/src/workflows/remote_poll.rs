@@ -98,7 +98,10 @@ pub(crate) fn remote_answer(
     {
         return Ok(None);
     }
-    let reply_ended = message["endTurn"] == true && message["completionStatus"] == "finished_successfully";
+    let reply_ended = message["endTurn"] == true && message["completionStatus"] == "finished_successfully"
+        || message["id"].as_str().is_some_and(|id| {
+            messages["page"]["ended_message_ids"].as_array().is_some_and(|ids| ids.iter().any(|ended| ended == id))
+        });
     if text.is_empty()
         || unmounted && !reply_ended
         || message["role"] != "assistant"
@@ -237,6 +240,8 @@ mod chatgpt_turn_tests {
         for (status, messages, expected) in [
             (unmounted.clone(), reply(finished.clone()), done()),
             (unmounted.clone(), reply(json!({})), Ok(None)),
+            (unmounted.clone(), json!({"page": {"messages": [{"role": "user", "id": "prompt", "text": "prompt"}, {"role": "assistant", "id": "answer-1", "text": "Цель: X"}], "ended_message_ids": ["answer-1"]}}), done()),
+            (unmounted.clone(), json!({"page": {"messages": [{"role": "user", "id": "prompt", "text": "prompt"}, {"role": "assistant", "id": "answer-1", "text": "Цель: X"}], "ended_message_ids": ["other"]}}), Ok(None)),
             (unmounted.clone(), reply(json!({"endTurn": true})), Ok(None)),
             (unmounted.clone(), reply(json!({"completionStatus": "in_progress", "endTurn": true})), Ok(None)),
             (unmounted.clone(), reply(json!({"completionStatus": "finished_successfully", "endTurn": false})), Ok(None)),

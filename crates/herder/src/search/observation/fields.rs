@@ -27,6 +27,23 @@ pub(super) fn native_fields(row: &Value) -> Cow<'_, Value> {
     Cow::Owned(value)
 }
 
+/// Pure: the ids of the assistant messages of a page whose own evidence says the turn finished. The evidence
+/// (`_herder_index`) is private and leaves the public page; a reader that cannot ask for it (an ask waiting on a
+/// chat that has no tab of ours) learns only which replies are final, never the evidence itself.
+pub fn ended_message_ids(page: &Value) -> Vec<String> {
+    page["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["role"] == "assistant")
+        .filter(|row| {
+            let evidence = native_fields(row);
+            evidence["completionStatus"] == "finished_successfully" && evidence["endTurn"] == true
+        })
+        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
 /// Internal adapter evidence is consumed before presenting the unchanged legacy page.
 pub fn public_page(mut page: Value) -> Value {
     if let Some(rows) = page["messages"].as_array_mut() {
@@ -114,4 +131,26 @@ pub(super) fn message_time(value: &Value, row: &Value) -> Option<i64> {
                 .and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok())
                 .map(|value| value.timestamp_millis())
         })
+}
+
+#[cfg(test)]
+mod ended_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn table_only_a_finished_assistant_reply_is_named_ended() {
+        let page = |evidence: Value, role: &str| json!({"messages": [{"id": "m", "role": role, "text": "x", "_herder_index": evidence}]});
+        for (evidence, role, expected) in [
+            (json!({"completionStatus": "finished_successfully", "endTurn": true}), "assistant", vec!["m"]),
+            (json!({"completionStatus": "finished_successfully", "endTurn": true}), "user", vec![]),
+            (json!({"completionStatus": "in_progress", "endTurn": true}), "assistant", vec![]),
+            (json!({"completionStatus": "finished_successfully", "endTurn": false}), "assistant", vec![]),
+            (json!({"completionStatus": "finished_successfully"}), "assistant", vec![]),
+            (Value::Null, "assistant", vec![]),
+        ] {
+            assert_eq!(ended_message_ids(&page(evidence.clone(), role)), expected, "{evidence} {role}");
+        }
+        assert!(ended_message_ids(&json!({"messages": "x"})).is_empty());
+    }
 }
