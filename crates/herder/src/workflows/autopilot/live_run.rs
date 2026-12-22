@@ -1,7 +1,7 @@
 //! One run step per chat: load, plan (pure), commit by CAS, then execute the Steps.
 //! Steps run only after the new record is durably saved, so a lost CAS never sends anything.
 use super::{
-    CasToken, ChatRecord, DiscoveryEdge, live_admit, stop_receipt,
+    CasToken, ChatRecord, DiscoveryEdge, effect_receipt::{self, Confirmed}, live_admit,
     executor::Step,
     live::{self, Edges},
     tick::Observation,
@@ -61,7 +61,9 @@ where
         let saved = store.compare_and_set(&next, token)?;
         match commit_decision(saved, attempt) {
             Commit::Saved => {
-                let mut results = live::execute(edges, &steps).await;
+                let outcomes = live::execute(edges, &steps).await;
+                let confirmed = effect_receipt::confirmed(&steps, &outcomes);
+                let mut results: Vec<Result<(), String>> = outcomes.into_iter().map(|outcome| outcome.map(|_| ())).collect();
                 // The admit Step is performed here, where the store is: its result takes the
                 // Step's own position so results still line up with the steps.
                 if let Some(index) = steps.iter().position(|step| matches!(step, Step::Admit { .. })) {
@@ -70,7 +72,7 @@ where
                         Err(error) => Err(error.to_string()),
                     };
                 }
-                settle_stops(store, profile, chat, &steps, &mut results).await?;
+                settle_effects(store, profile, chat, &steps, &confirmed, &mut results).await?;
                 return Ok(Settled::Ran(results));
             }
             Commit::Retry => continue,
@@ -80,31 +82,24 @@ where
     Ok(Settled::Conflict)
 }
 
-/// Records the confirmed stops in the chat record, so the roles are released only after the job
-/// was cancelled. A stop whose record save loses every CAS keeps its owed intent and turns its
-/// step result into an error; the next tick hands the same stop out again.
-async fn settle_stops<S: DiscoveryEdge>(
+/// Records what the steps confirmed (stops, callbacks and delivery receipts) in the chat record with
+/// one CAS. A stop or callback whose record save loses every CAS keeps its owed intent and turns its
+/// step result into an error; the next tick hands it out again.
+async fn settle_effects<S: DiscoveryEdge>(
     store: &S,
     profile: &str,
     chat: &str,
     steps: &[Step],
+    confirmed: &Confirmed,
     results: &mut [Result<(), String>],
 ) -> Result<(), S::Error> {
-    let confirmed: Vec<String> = steps
-        .iter()
-        .zip(results.iter())
-        .filter_map(|(step, result)| match (step, result) {
-            (Step::Stop { run_key, .. }, Ok(())) => Some(run_key.clone()),
-            _ => None,
-        })
-        .collect();
-    if confirmed.is_empty() {
+    if *confirmed == Confirmed::default() {
         return Ok(());
     }
     let mut saved = false;
     for attempt in 0..ATTEMPTS {
         let (record, token): (ChatRecord, CasToken) = store.load(profile, chat)?;
-        let Some(next) = stop_receipt::record_stops(&record, &confirmed) else {
+        let Some(next) = effect_receipt::record(&record, confirmed) else {
             saved = true;
             break;
         };
@@ -118,11 +113,7 @@ async fn settle_stops<S: DiscoveryEdge>(
         }
     }
     if !saved {
-        for (step, result) in steps.iter().zip(results.iter_mut()) {
-            if matches!(step, Step::Stop { .. }) && result.is_ok() {
-                *result = Err("stop receipt not saved; the next tick confirms it again".into());
-            }
-        }
+        effect_receipt::unsaved(steps, confirmed, results);
     }
     Ok(())
 }
@@ -189,13 +180,13 @@ mod tests {
             self.0.borrow_mut().push(format!("enqueue:{}", ask.key));
             Ok(())
         }
-        async fn deliver(&self, key: &str, _: &str) -> Result<(), String> {
+        async fn deliver(&self, key: &str, _: &str) -> Result<Option<String>, String> {
             self.0.borrow_mut().push(format!("deliver:{key}"));
-            Ok(())
+            Ok(Some(format!("msg-{key}")))
         }
-        async fn notify(&self, key: &str, _: &str) -> Result<(), String> {
+        async fn notify(&self, key: &str, _: &str) -> Result<Option<String>, String> {
             self.0.borrow_mut().push(format!("notify:{key}"));
-            Ok(())
+            Ok(None)
         }
         async fn callback(&self, key: &str, _: &str, _: &str) -> Result<(), String> {
             self.0.borrow_mut().push(format!("callback:{key}"));
@@ -336,8 +327,8 @@ mod tests {
 
     impl Edges for FlakyStop {
         async fn enqueue(&self, _: &Ask) -> Result<(), String> { Ok(()) }
-        async fn deliver(&self, _: &str, _: &str) -> Result<(), String> { Ok(()) }
-        async fn notify(&self, _: &str, _: &str) -> Result<(), String> { Ok(()) }
+        async fn deliver(&self, _: &str, _: &str) -> Result<Option<String>, String> { Ok(None) }
+        async fn notify(&self, _: &str, _: &str) -> Result<Option<String>, String> { Ok(None) }
         async fn callback(&self, _: &str, _: &str, _: &str) -> Result<(), String> { Ok(()) }
         async fn stop(&self, run_key: &str, _: &str) -> Result<(), String> {
             self.stops.borrow_mut().push(run_key.to_owned());

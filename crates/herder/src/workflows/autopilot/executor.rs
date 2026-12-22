@@ -15,8 +15,8 @@ pub enum Step {
     Deliver { key: String, text: String },
     /// Post the pause notice into the working chat under the intent's key.
     Notify { key: String, text: String },
-    /// Callback to the Claude project thread, keyed by the pause episode.
-    Callback { key: String, thread: String, reason: String },
+    /// Callback to the Claude project thread: the pause notice or the end-of-run text.
+    Callback { key: String, thread: String, text: String },
     /// Release the run through the existing cancel path.
     Stop { run_key: String, reason: String },
     /// Wait on the stored backoff deadline; no request is made before it.
@@ -45,7 +45,12 @@ pub fn step(intent: &Intent) -> Step {
         Effect::CallbackClaude { thread, reason } => Step::Callback {
             key: intent.key.clone(),
             thread: thread.clone(),
-            reason: reason.clone(),
+            text: pause_text(reason),
+        },
+        Effect::CallbackFinish { thread, text, .. } => Step::Callback {
+            key: intent.key.clone(),
+            thread: thread.clone(),
+            text: text.clone(),
         },
         Effect::StopRun { run_key, reason } => Step::Stop {
             run_key: run_key.clone(),
@@ -107,7 +112,11 @@ mod tests {
             ),
             (
                 Effect::CallbackClaude { thread: "th".into(), reason: "why".into() },
-                Step::Callback { key: "k".into(), thread: "th".into(), reason: "why".into() },
+                Step::Callback { key: "k".into(), thread: "th".into(), text: "Автопилот на паузе: why".into() },
+            ),
+            (
+                Effect::CallbackFinish { run_key: "rk".into(), thread: "th".into(), text: "end".into() },
+                Step::Callback { key: "k".into(), thread: "th".into(), text: "end".into() },
             ),
             (
                 Effect::StopRun { run_key: "rk".into(), reason: "off".into() },

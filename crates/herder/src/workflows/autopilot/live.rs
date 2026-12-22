@@ -5,24 +5,28 @@
 use super::{
     ask_queue::Ask,
     executor::{self, Step},
-    live_admit, stop_receipt,
+    effect_receipt, live_admit, stop_receipt,
     tick::{self, Effect, Intent, Observation},
     ChatRecord,
 };
 use std::collections::HashSet;
 
 /// Pure: returns the next record and the Steps for intents this tick produced, in order, then an
-/// `Admit` Step when the record holds a claimed start without a job record. Stops owed by an
-/// earlier save come first, so an unfinished stop is handed out again on the next tick.
+/// `Admit` Step when the record holds a claimed start without a job record. Stops and callbacks owed
+/// by an earlier save come first, so an unfinished one is handed out again on the next tick.
 /// Other intents already pending before the tick are not returned again: they were handed out earlier.
 pub fn plan(chat: ChatRecord, observation: Observation<'_>, now_ms: u64) -> (ChatRecord, Vec<Step>) {
-    let known: HashSet<String> = chat.runtime.pending.iter().map(|intent| intent.key.clone()).collect();
-    let owed = stop_receipt::owed_steps(&chat.runtime.pending);
+    let known: HashSet<String> = chat.runtime.pending.iter().chain(&chat.runtime.callbacks).map(|intent| intent.key.clone()).collect();
+    let owed: Vec<Step> = stop_receipt::owed_steps(&chat.runtime.pending)
+        .into_iter()
+        .chain(effect_receipt::owed_callbacks(&chat.runtime.callbacks))
+        .collect();
     let (next, effects) = tick::tick(chat, observation, now_ms);
     let fresh: Vec<Step> = next
         .runtime
         .pending
         .iter()
+        .chain(&next.runtime.callbacks)
         .filter(|intent| !known.contains(&intent.key))
         .map(executor::step)
         .collect();
@@ -37,27 +41,29 @@ pub fn plan(chat: ChatRecord, observation: Observation<'_>, now_ms: u64) -> (Cha
 
 /// One method per Step kind. Each implementation wraps an existing function and must be
 /// idempotent by key: a Step may be handed out again after a crash, never resent blindly.
+/// `deliver` and `notify` answer with the id of the message the chat accepted, when they have one.
 pub trait Edges {
     async fn enqueue(&self, ask: &Ask) -> Result<(), String>;
-    async fn deliver(&self, key: &str, text: &str) -> Result<(), String>;
-    async fn notify(&self, key: &str, text: &str) -> Result<(), String>;
-    async fn callback(&self, key: &str, thread: &str, reason: &str) -> Result<(), String>;
+    async fn deliver(&self, key: &str, text: &str) -> Result<Option<String>, String>;
+    async fn notify(&self, key: &str, text: &str) -> Result<Option<String>, String>;
+    async fn callback(&self, key: &str, thread: &str, text: &str) -> Result<(), String>;
     async fn stop(&self, run_key: &str, reason: &str) -> Result<(), String>;
 }
 
-/// Runs every step in order. A failed step does not stop later steps: each carries its own key.
-pub async fn execute<E: Edges>(edges: &E, steps: &[Step]) -> Vec<Result<(), String>> {
+/// Runs every step in order, one outcome per step: the message id of a delivery, or nothing.
+/// A failed step does not stop later steps: each carries its own key.
+pub async fn execute<E: Edges>(edges: &E, steps: &[Step]) -> Vec<Result<Option<String>, String>> {
     let mut results = Vec::with_capacity(steps.len());
     for step in steps {
         results.push(match step {
-            Step::Enqueue(ask) => edges.enqueue(ask).await,
+            Step::Enqueue(ask) => edges.enqueue(ask).await.map(|()| None),
             Step::Deliver { key, text } => edges.deliver(key, text).await,
             Step::Notify { key, text } => edges.notify(key, text).await,
-            Step::Callback { key, thread, reason } => edges.callback(key, thread, reason).await,
-            Step::Stop { run_key, reason } => edges.stop(run_key, reason).await,
+            Step::Callback { key, thread, text } => edges.callback(key, thread, text).await.map(|()| None),
+            Step::Stop { run_key, reason } => edges.stop(run_key, reason).await.map(|()| None),
             // Wait is a timer owned by the caller; Admit needs the workflow store and is run by
             // `live_run::run_once` after the save, so `execute` has nothing to do for either.
-            Step::Wait { .. } | Step::Admit { .. } => Ok(()),
+            Step::Wait { .. } | Step::Admit { .. } => Ok(None),
         });
     }
     results
@@ -150,16 +156,16 @@ mod tests {
             self.calls.borrow_mut().push(format!("enqueue:{}:{:?}", ask.key, ask.role));
             Ok(())
         }
-        async fn deliver(&self, key: &str, text: &str) -> Result<(), String> {
+        async fn deliver(&self, key: &str, text: &str) -> Result<Option<String>, String> {
             self.calls.borrow_mut().push(format!("deliver:{key}:{text}"));
-            if self.fail_deliver { Err("refused".into()) } else { Ok(()) }
+            if self.fail_deliver { Err("refused".into()) } else { Ok(Some("msg-1".into())) }
         }
-        async fn notify(&self, key: &str, text: &str) -> Result<(), String> {
+        async fn notify(&self, key: &str, text: &str) -> Result<Option<String>, String> {
             self.calls.borrow_mut().push(format!("notify:{key}:{text}"));
-            Ok(())
+            Ok(None)
         }
-        async fn callback(&self, key: &str, thread: &str, reason: &str) -> Result<(), String> {
-            self.calls.borrow_mut().push(format!("callback:{key}:{thread}:{reason}"));
+        async fn callback(&self, key: &str, thread: &str, text: &str) -> Result<(), String> {
+            self.calls.borrow_mut().push(format!("callback:{key}:{thread}:{text}"));
             Ok(())
         }
         async fn stop(&self, run_key: &str, reason: &str) -> Result<(), String> {
@@ -179,18 +185,36 @@ mod tests {
             Step::Enqueue(Ask { key: "a".into(), session: "s".into(), role: Role::Leader, prompt: String::new() }),
             Step::Deliver { key: "d".into(), text: "fix".into() },
             Step::Notify { key: "n".into(), text: "pause".into() },
-            Step::Callback { key: "c".into(), thread: "t".into(), reason: "why".into() },
+            Step::Callback { key: "c".into(), thread: "t".into(), text: "why".into() },
             Step::Stop { run_key: "r".into(), reason: "off".into() },
             Step::Wait { until_ms: 9 },
         ];
         let results = block(execute(&log, &steps));
         assert_eq!(
             results,
-            vec![Ok(()), Err("refused".to_string()), Ok(()), Ok(()), Ok(()), Ok(())],
+            vec![Ok(None), Err("refused".to_string()), Ok(None), Ok(None), Ok(None), Ok(None)],
         );
         assert_eq!(
             *log.calls.borrow(),
             vec!["enqueue:a:Leader", "deliver:d:fix", "notify:n:pause", "callback:c:t:why", "stop:r:off"],
         );
+    }
+
+    #[test]
+    fn autopilot_live_plan_hands_out_an_owed_callback_until_it_is_settled() {
+        let callback = Intent {
+            key: "run-a:finish".into(),
+            effect: Effect::CallbackFinish { run_key: "run-a".into(), thread: "th".into(), text: "end".into() },
+            receipt: None,
+        };
+        let owed = Step::Callback { key: "run-a:finish".into(), thread: "th".into(), text: "end".into() };
+        let mut chat = empty();
+        chat.runtime.callbacks = vec![callback.clone()];
+        let (next, steps) = plan(chat.clone(), Observation::Missing, 0);
+        assert_eq!(steps, vec![owed.clone()]);
+        assert_eq!(next.runtime.callbacks, vec![callback]);
+        chat.runtime.callbacks.clear();
+        let (_, steps) = plan(chat, Observation::Missing, 0);
+        assert!(steps.is_empty());
     }
 }
