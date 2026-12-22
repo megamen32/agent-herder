@@ -35,15 +35,19 @@ fn server_secs(header: Option<&str>, now: u64) -> u64 {
 }
 
 /// Where the exponential starts: a short server window (up to a minute) is honoured as it is, with a
-/// floor of 30 s; no header or a long one starts at ten minutes.
+/// floor of 30 s; no header or a long one starts at two minutes.
 fn start(server: u64) -> u64 {
-    if (1..=60).contains(&server) { server.max(30) } else { 600 }
+    if (1..=60).contains(&server) { server.max(30) } else { 120 }
 }
+
+/// What a 429 without a long server window parks the profile for, at most: five minutes. (Ten minutes
+/// doubling to 160 turned four limits in a day into a 90 minute outage of every read.)
+const CAP_SECS: u64 = 300;
 
 fn backoff(attempt: u8, entropy: u64, header: Option<&str>, time: u64) -> u64 {
     let server = server_secs(header, time);
     let base = start(server) << attempt.min(4);
-    (base + entropy % (base / 4)).min(9600).max(server)
+    (base + entropy % (base / 4)).min(CAP_SECS).max(server)
 }
 
 fn read_allowed(now: u64, until: u64) -> bool {
@@ -333,11 +337,16 @@ mod tests {
 
     #[test]
     fn exponential_delay_caps_jitters_and_respects_longer_server_windows() {
-        assert_eq!(backoff(0, 0, None, 0), 600);
-        assert_eq!(backoff(1, 0, None, 0), 1200);
-        assert!(backoff(1, 42, None, 0) > 1200);
-        assert_eq!(backoff(255, u64::MAX, None, 0), 9600);
+        // No server window: two minutes, doubling, never above five (a 429 without Retry-After must not park the
+        // profile for an hour: that is how four of them in a day became a 90 minute outage).
+        assert_eq!(backoff(0, 0, None, 0), 120);
+        assert_eq!(backoff(1, 0, None, 0), 240);
+        assert_eq!(backoff(2, 0, None, 0), 300);
+        assert!((120..150).contains(&backoff(0, 42, None, 0)));
+        assert_eq!(backoff(255, u64::MAX, None, 0), 300);
+        // A long window the server asked for is still honoured in full.
         assert_eq!(backoff(2, 0, Some("12000"), 0), 12000);
+        assert_eq!(backoff(0, 0, Some("900"), 0), 900);
     }
 
     #[test]
@@ -399,11 +408,11 @@ mod tests {
             (0, Some("60"), 60),
             (1, Some("22"), 60),
             (2, Some("22"), 120),
-            (4, Some("22"), 480),
-            (0, Some("61"), 600),
-            (0, Some("0"), 600),
-            (0, Some("junk"), 600),
-            (0, None, 600),
+            (4, Some("22"), 300),
+            (0, Some("61"), 120),
+            (0, Some("0"), 120),
+            (0, Some("junk"), 120),
+            (0, None, 120),
         ] {
             assert_eq!(backoff(attempt, 0, header, 0), expected, "{attempt} {header:?}");
         }
