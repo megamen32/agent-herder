@@ -1,12 +1,12 @@
 //! A polled child (ChatGPT) whose thread read keeps failing is read less and less often. The scan of a chat parent's children
 //! reads every bound chat on every tick, and each read of a chat that is not open is a tab opened by the browser
 //! runner (10-18 s when it fails). Dozens of stale children kept the serial runner busy all day and a `session_create`
-//! queued behind them timed out. A failure postpones the next read (30 s, doubling to 8 min); a good read clears it.
+//! queued behind them timed out. A failure postpones the next read (30 s, doubling to about an hour: a dead chat costs a tab only once an hour); a good read clears it.
 use super::{BoundOwner, RegistrationKey, profiles};
 use std::{collections::HashMap, sync::{Mutex, OnceLock}};
 
 const BASE_MS: u64 = 30_000;
-const MAX_DOUBLINGS: u32 = 4;
+const MAX_DOUBLINGS: u32 = 7;
 
 /// Pure: the pause after `failures` failed reads in a row (at least one).
 pub(super) fn gap_ms(failures: u32) -> u64 {
@@ -51,7 +51,7 @@ mod tests {
 
     #[test]
     fn table_the_pause_after_failed_reads() {
-        for (failures, expected) in [(0, 30_000), (1, 30_000), (2, 60_000), (3, 120_000), (5, 480_000), (6, 480_000), (40, 480_000)] {
+        for (failures, expected) in [(0, 30_000), (1, 30_000), (2, 60_000), (3, 120_000), (5, 480_000), (6, 960_000), (8, 3_840_000), (9, 3_840_000), (40, 3_840_000)] {
             assert_eq!(gap_ms(failures), expected, "{failures}");
         }
     }
@@ -64,6 +64,8 @@ mod tests {
             (Some((1, 1_000)), 31_000, true),
             (Some((3, 1_000)), 100_000, false),
             (Some((3, 1_000)), 121_000, true),
+            (Some((9, 1_000)), 3_000_000, false),
+            (Some((9, 1_000)), 3_841_000, true),
         ] {
             assert_eq!(due(entry, now), expected, "{entry:?} {now}");
         }
