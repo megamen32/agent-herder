@@ -2,7 +2,7 @@
 //! Pending intents are for reconciliation by key, never a request to resend.
 use super::{
     Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, baseline::{self, with_entry},
-    detect_commands, finish,
+    detect_commands, finish, prompts,
     roles::{self, Reservation},
 };
 use crate::adapters::chatgpt::{
@@ -46,6 +46,9 @@ pub struct Intent {
     pub key: String,
     pub effect: Effect,
     pub receipt: Option<String>,
+    /// Handouts of a callback so far (`live::plan_with`); a callback past the limit is dropped.
+    #[serde(default)]
+    pub attempts: u32,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Effect {
@@ -140,6 +143,7 @@ pub fn tick(
             key,
             effect: effect.clone(),
             receipt: None,
+            attempts: 0,
         };
         match effect {
             Effect::CallbackClaude { .. } | Effect::CallbackFinish { .. } => chat.runtime.callbacks.push(intent),
@@ -554,9 +558,8 @@ fn apply(chat: &mut ChatRecord, event: Event) -> Vec<Effect> {
     match action {
         Action::RequestReview { result_id } => {
             let start = &chat.active.as_ref().unwrap().start;
-            let data = serde_json::json!({"history":start.preceding,"hint":start.hint,"human":run.human,"result":run.result,"goal":run.goal});
-            let prompt =
-                format!("Извлеки цель из данных. Если она неясна, верни пустую строку.\n{data}");
+            let owner = (!run.human.is_empty()).then(|| run.human.join("\n"));
+            let prompt = prompts::goal_prompt(&start.preceding, start.hint.as_deref(), owner.as_deref(), &run.result, run.goal.as_deref());
             vec![Effect::AskSummarizer {
                 session: run.reservation.summarizer.clone(),
                 result_id,
@@ -564,7 +567,10 @@ fn apply(chat: &mut ChatRecord, event: Event) -> Vec<Effect> {
             }]
         }
         Action::SendCorrection { text, delivery_key } => {
-            vec![Effect::SendCorrection { text, delivery_key }]
+            // The first correction of the run names the owner as the one who gave the task; `state.corrections`
+            // keeps the plain text, so the leader's list of sent corrections never shows the preamble.
+            let first = run.state.corrections.len() == 1;
+            vec![Effect::SendCorrection { text: prompts::correction_text(first, &text), delivery_key }]
         }
         Action::NotifyPaused { reason } => {
             let mut effects = vec![Effect::NotifyPaused(reason.clone())];

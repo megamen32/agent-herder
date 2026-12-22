@@ -51,13 +51,35 @@ where
     E: Edges,
     F: Fn(&ChatRecord) -> Observation<'a>,
 {
+    run_once_with(enabled, store, edges, profile, chat, now_ms, false, observe).await
+}
+
+/// `run_once` with the delivery policy of the transport: `redeliver` hands out again the deliveries
+/// without a receipt (`live::plan_with`). The session transport is the only caller that sets it.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_once_with<'a, S, E, F>(
+    enabled: bool,
+    store: &S,
+    edges: &E,
+    profile: &str,
+    chat: &str,
+    now_ms: u64,
+    redeliver: bool,
+    observe: F,
+) -> Result<Settled, S::Error>
+where
+    S: DiscoveryEdge,
+    S::Error: std::fmt::Display,
+    E: Edges,
+    F: Fn(&ChatRecord) -> Observation<'a>,
+{
     if !enabled {
         return Ok(Settled::Disabled);
     }
     for attempt in 0..ATTEMPTS {
         let (record, token): (ChatRecord, CasToken) = store.load(profile, chat)?;
         let observation = observe(&record);
-        let (next, steps) = live::plan(record, observation, now_ms);
+        let (next, steps) = live::plan_with(record, observation, now_ms, redeliver);
         let saved = store.compare_and_set(&next, token)?;
         match commit_decision(saved, attempt) {
             Commit::Saved => {

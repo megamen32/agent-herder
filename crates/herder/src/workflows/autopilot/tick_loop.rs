@@ -27,6 +27,9 @@ pub struct Account {
     pub leader: String,
     #[serde(default)]
     pub callback: Option<String>,
+    /// Session transport: the herder instance whose sessions are the chats of this account.
+    #[serde(default)]
+    pub instance: Option<String>,
 }
 
 impl Account {
@@ -137,7 +140,7 @@ mod tests {
     }
 
     fn intent(key: &str, effect: Effect, receipt: Option<&str>) -> Intent {
-        Intent { key: key.into(), effect, receipt: receipt.map(str::to_owned) }
+        Intent { key: key.into(), effect, receipt: receipt.map(str::to_owned), attempts: 0 }
     }
 
     fn ask_effect(session: &str) -> Effect {

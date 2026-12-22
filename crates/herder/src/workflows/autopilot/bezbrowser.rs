@@ -151,6 +151,7 @@ mod tests {
             summarizer: "summarizer".into(),
             leader: "leader".into(),
             callback: None,
+            instance: None,
         }
     }
 

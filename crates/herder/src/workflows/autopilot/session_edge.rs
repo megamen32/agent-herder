@@ -1,0 +1,183 @@
+//! Effects of the session transport. Each function makes one catalog call through the
+//! `ApplicationPort` the tick was given (FLEET, or the host's reads and deliver ports). The
+//! decisions are in `session_source`; the chat's `Edges` (`SessionChat`) performs the steps.
+use super::{ask_queue::Ask, ask_run, live::Edges, production_ask, production_callback, production_edges, session_source};
+use crate::auth::identity::ConnectionIdentity;
+use crate::mcp::{catalog, transport::ApplicationPort};
+use crate::workflows::{WorkflowApplication, callbacks::WorkflowCallback};
+use rmcp::model::CallToolResult;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+/// The chat of one session: the Edges of its steps. Deliveries go to the session through the deliver
+/// request keyed by the intent key; callbacks go to a Claude thread (native `session_…` ids through the
+/// callback sender, anything else through the deliver port as the browser transport does).
+pub struct SessionChat<'a> {
+    pub app: &'a WorkflowApplication,
+    pub port: Arc<dyn ApplicationPort>,
+    pub identity: ConnectionIdentity,
+    pub session_ref: String,
+    pub workflow: &'a str,
+}
+
+/// Pure: the sessions request of one instance, newest rows first.
+pub fn list_request(instance: &str) -> catalog::Request {
+    catalog::Request::Sessions(catalog::Sessions::List {
+        project_ref: None,
+        node_ref: None,
+        instance_ref: Some(instance.to_owned()),
+        cursor: None,
+        scope: None,
+        archived: None,
+        parent: None,
+        panel_snapshot: false,
+        limit: Some(session_source::LIST_LIMIT),
+        status: None,
+    })
+}
+
+/// Pure: the status request of one session.
+pub fn status_request(session_ref: &str) -> catalog::Request {
+    catalog::Request::Session(catalog::Session::Status { session_ref: session_ref.to_owned() })
+}
+
+/// Pure: the first page of one session's messages.
+pub fn messages_request(session_ref: &str) -> catalog::Request {
+    catalog::Request::Session(catalog::Session::Messages { session_ref: session_ref.to_owned(), cursor: None })
+}
+
+/// Pure: the deliver request of one message. The key makes a repeated send the same delivery.
+pub fn deliver_request(session_ref: &str, key: &str, text: &str, mode: catalog::DeliveryMode) -> catalog::Request {
+    catalog::Request::Deliver(catalog::Deliver::Session {
+        settings: None,
+        session_ref: session_ref.to_owned(),
+        message: text.to_owned(),
+        attachments: None,
+        mode,
+        request_key: key.to_owned(),
+        sender: None,
+        expected_turn: None,
+    })
+}
+
+/// Pure: the structured answer of one call. A call without a handler answers a code, so the reader
+/// reports it and reads again on the next tick.
+pub fn answer_of(received: Option<&CallToolResult>) -> Value {
+    match received {
+        None => json!({"code": "no_port"}),
+        Some(result) => result.structured_content.clone().unwrap_or_else(|| json!({"code": "unstructured"})),
+    }
+}
+
+/// Pure: the outcome of one deliver call as the step reports it. An error answer is never a receipt;
+/// the step is handed out again with the same key, and the chat dedups it.
+pub fn deliver_outcome(received: Option<&CallToolResult>) -> Result<Option<String>, String> {
+    match received {
+        None => Err("session deliver unavailable: no port".into()),
+        Some(result) if result.is_error == Some(true) => {
+            let code = result.structured_content.as_ref().and_then(|content| content["code"].as_str()).unwrap_or("refused");
+            Err(format!("session deliver not confirmed ({code}); repeated with the same key"))
+        }
+        Some(result) => Ok(result.structured_content.as_ref().and_then(session_source::receipt_of)),
+    }
+}
+
+/// Effect: the list of one instance's sessions, as the answer of the list call.
+pub async fn list_sessions(port: &dyn ApplicationPort, identity: &ConnectionIdentity, instance: &str) -> Value {
+    answer_of(port.call(identity, list_request(instance)).await.as_ref())
+}
+
+/// Effect: the status and the first messages page of one session, as the two answers.
+pub async fn read_session(port: &dyn ApplicationPort, identity: &ConnectionIdentity, session_ref: &str) -> (Value, Value) {
+    let status = answer_of(port.call(identity, status_request(session_ref)).await.as_ref());
+    let messages = answer_of(port.call(identity, messages_request(session_ref)).await.as_ref());
+    (status, messages)
+}
+
+impl SessionChat<'_> {
+    /// Effect: one delivery into the session, in the mode of an autopilot send.
+    async fn send(&self, key: &str, text: &str) -> Result<Option<String>, String> {
+        let mode = ask_run::send_mode(true, false);
+        let received = self.port.call(&self.identity, deliver_request(&self.session_ref, key, text, mode)).await;
+        deliver_outcome(received.as_ref())
+    }
+}
+
+impl Edges for SessionChat<'_> {
+    async fn enqueue(&self, ask: &Ask) -> Result<(), String> {
+        production_ask::admit_ask(self.app, ask)
+    }
+
+    async fn deliver(&self, key: &str, text: &str) -> Result<Option<String>, String> {
+        self.send(key, text).await
+    }
+
+    async fn notify(&self, key: &str, text: &str) -> Result<Option<String>, String> {
+        self.send(key, text).await
+    }
+
+    async fn callback(&self, key: &str, thread: &str, text: &str) -> Result<(), String> {
+        if !session_source::native_callback(thread) {
+            return production_callback::deliver(self.app, key, thread, text).await;
+        }
+        let host = self.app.host.as_ref().ok_or(production_callback::UNREACHABLE)?;
+        let sender: &Arc<dyn WorkflowCallback> = host.callback.as_ref().ok_or(production_callback::UNREACHABLE)?;
+        // The input id is the intent key: a repeated send of the same callback is the same input.
+        sender.send(thread, text, key).map(|_| ()).map_err(|error| format!("callback not confirmed: {error}"))
+    }
+
+    async fn stop(&self, run_key: &str, reason: &str) -> Result<(), String> {
+        production_edges::stop_admitted_run(self.app, self.workflow, run_key, reason)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_edge_requests_table() {
+        let list = list_request("opencode-local");
+        assert!(matches!(
+            list,
+            catalog::Request::Sessions(catalog::Sessions::List { ref instance_ref, limit: Some(50), .. }) if instance_ref.as_deref() == Some("opencode-local")
+        ));
+        assert!(matches!(status_request("session:a"), catalog::Request::Session(catalog::Session::Status { ref session_ref }) if session_ref == "session:a"));
+        assert!(matches!(messages_request("session:a"), catalog::Request::Session(catalog::Session::Messages { cursor: None, .. })));
+        match deliver_request("session:a", "key-1", "продолжай", catalog::DeliveryMode::Queue) {
+            catalog::Request::Deliver(catalog::Deliver::Session { session_ref, message, request_key, mode, expected_turn, .. }) => {
+                assert_eq!((session_ref.as_str(), message.as_str(), request_key.as_str()), ("session:a", "продолжай", "key-1"));
+                assert!(matches!(mode, catalog::DeliveryMode::Queue));
+                assert!(expected_turn.is_none());
+            }
+            _ => panic!("not a session deliver"),
+        }
+    }
+
+    #[test]
+    fn session_edge_answer_table() {
+        let plain = CallToolResult::structured(json!({"status": "idle"}));
+        let cases: Vec<(Option<CallToolResult>, Value)> = vec![
+            (None, json!({"code": "no_port"})),
+            (Some(plain), json!({"status": "idle"})),
+        ];
+        for (received, expected) in cases {
+            assert_eq!(answer_of(received.as_ref()), expected);
+        }
+    }
+
+    #[test]
+    fn session_edge_deliver_outcome_table() {
+        let accepted = CallToolResult::structured(json!({"native_receipt_id": "msg_1"}));
+        let queued = CallToolResult::structured(json!({"native_receipt_id": "queued:x"}));
+        let mut refused = CallToolResult::structured(json!({"code": "outcome_unknown"}));
+        refused.is_error = Some(true);
+        let mut bare = CallToolResult::structured(json!({}));
+        bare.is_error = Some(true);
+        assert_eq!(deliver_outcome(Some(&accepted)), Ok(Some("msg_1".to_owned())));
+        assert_eq!(deliver_outcome(Some(&queued)), Ok(None));
+        assert!(deliver_outcome(Some(&refused)).unwrap_err().contains("outcome_unknown"));
+        assert!(deliver_outcome(Some(&bare)).unwrap_err().contains("refused"));
+        assert!(deliver_outcome(None).is_err());
+    }
+}
