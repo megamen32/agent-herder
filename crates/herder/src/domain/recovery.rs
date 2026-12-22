@@ -15,12 +15,26 @@ pub struct RecoveryBoundary {
     pub provider: String,
     pub model: Option<String>,
     pub started_at_ms: u64,
+    /// Last human input or agent output. Failed recovery attempts do not count,
+    /// so they cannot keep an old session young. `None`: none was found.
+    pub last_work_at_ms: Option<u64>,
     pub failure: RecoveryFailure,
     /// Native parents, nearest first, verified against this turn's root.
     pub ancestors: Vec<RecoveryAncestor>,
 }
 
+/// How long after its last work a session may still be continued automatically.
+pub const DEFAULT_RECOVER_WITHIN_MINUTES: u64 = 60;
+/// Discovery reads the last 48 hours, so a longer limit would have no effect.
+pub const MAX_RECOVER_WITHIN_MINUTES: u64 = 48 * 60;
+
 impl RecoveryBoundary {
+    /// An old session is left to its owner: its context is stale.
+    pub(crate) fn worked_within(&self, minutes: u64, now_ms: u64) -> bool {
+        self.last_work_at_ms
+            .is_some_and(|at| now_ms.saturating_sub(at) <= minutes.saturating_mul(60_000))
+    }
+
     /// Codex starts turns directly. Queued native recovery receipts identify the input.
     pub(crate) fn receipt_id(&self, harness: &str) -> &str {
         if crate::adapters::ahap_dispatch::manifest::caps(harness).turn_receipt {
@@ -120,4 +134,38 @@ pub trait RecoveryControl: Send + Sync {
         message: &str,
         key: &RequestKey,
     ) -> Result<Admission, SubmitError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_recent_work_may_be_continued() {
+        let hour = 60 * 60_000;
+        let boundary = |last_work_at_ms| RecoveryBoundary {
+            turn_id: "turn".into(),
+            input_item_id: "input".into(),
+            cwd: "/work".into(),
+            provider: "provider".into(),
+            model: None,
+            // The turn itself is fresh: a failed recovery started it.
+            started_at_ms: 10 * hour,
+            last_work_at_ms,
+            failure: RecoveryFailure::Retryable,
+            ancestors: vec![],
+        };
+        let now = 10 * hour;
+        for (last_work, minutes, expected) in [
+            (Some(now), 60, true),
+            (Some(now - hour), 60, true),
+            (Some(now - hour - 1), 60, false),
+            (Some(now - hour - 1), 61, true),
+            (Some(now + 5), 60, true),
+            (None, 60, false),
+        ] {
+            let got = boundary(last_work).worked_within(minutes, now);
+            assert_eq!(got, expected, "{last_work:?} within {minutes} min");
+        }
+    }
 }

@@ -1,0 +1,43 @@
+//! Reads the unfinished work each local harness stores. One module per harness knows
+//! its file format; callers see only `Source`. Every read is read-only: no harness is
+//! started and no session gets a message.
+mod codex;
+mod opencode;
+mod sqlite;
+mod zcode;
+
+use crate::domain::unfinished::{Evidence, Unfinished, row};
+use std::path::Path;
+
+pub type Read = Result<Vec<Evidence>, &'static str>;
+
+/// The unfinished work of one harness on this machine.
+pub struct Source {
+    pub harness: &'static str,
+    read: Box<dyn Fn() -> Read + Send + Sync>,
+}
+
+impl Source {
+    pub fn new(harness: &'static str, read: impl Fn() -> Read + Send + Sync + 'static) -> Self {
+        Self { harness, read: Box::new(read) }
+    }
+
+    /// Blocking: the stores are files. A harness that is not installed has no rows.
+    pub fn read(&self) -> Result<Vec<Unfinished>, &'static str> {
+        let evidence = (self.read)()?;
+        Ok(evidence.into_iter().filter_map(|e| row(self.harness, e)).collect())
+    }
+}
+
+/// The harnesses that keep goals or to-do items in the home folder `home`.
+pub fn local(home: &Path) -> Vec<Source> {
+    let codex_home = home.join(".codex");
+    let zcode_db = home.join(".zcode/cli/db/db.sqlite");
+    let opencode_db = home.join(".local/share/opencode/opencode.db");
+    let objectives = home.join(".config/openchamber/goals");
+    vec![
+        Source::new("codex", move || codex::read(&codex_home)),
+        Source::new("zcode", move || zcode::read(&zcode_db)),
+        Source::new("opencode", move || opencode::read(&opencode_db, &objectives)),
+    ]
+}

@@ -258,27 +258,13 @@ fn native_opencode_route_loss_replays_confirmed_wait() {
     );
 }
 
-#[test]
-fn native_opencode_owner_discovers_and_recovers_an_unregistered_session_once() {
+/// A loopback OpenCode and an owner profile that recovers its listed sessions.
+fn start_opencode_recovery(f: &Fixture) -> FixtureChild {
     use serde_json::json;
-    use std::{
-        io::{BufRead, BufReader},
-        process::Child,
-        thread,
-        time::{Duration, Instant},
-    };
-
-    struct Server(Child);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let f = Fixture::new();
+    use std::io::{BufRead, BufReader};
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/opencode_recovery_listing.py");
-    let mut server = Server(
+    let mut server = FixtureChild(
         Command::new("/usr/bin/python3")
             .arg(script)
             .current_dir(&f.root)
@@ -308,6 +294,61 @@ fn native_opencode_owner_discovers_and_recovers_an_unregistered_session_once() {
             "instance_wide":true,"activation_file":activation,"human_stops":stops,
             "unfinished_sessions":stops,"human_requests":requests,"choices":requests}}
     }}).to_string()).unwrap();
+    server
+}
+
+#[test]
+fn native_opencode_owner_leaves_a_failing_session_alone_after_its_last_work_ages() {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    let f = Fixture::new();
+    fs::write(f.root.join("recovery-loop"), "").unwrap();
+    let _server = start_opencode_recovery(&f);
+    fs::write(f.root.join("activation"), "true").unwrap();
+    // Each attempt touches the session, but its last work is five hours old.
+    for (settings, expected) in [
+        (r#"{"version":8,"enabled":true,"sessions":[]}"#, 0),
+        (
+            r#"{"version":8,"enabled":true,"sessions":[],"recoverWithinMinutes":600}"#,
+            1,
+        ),
+    ] {
+        fs::write(f.root.join("session-autostart.json"), settings).unwrap();
+        let _ = fs::remove_file(f.root.join("history-read"));
+        let mut owner = launch_recovery_owner(&f);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let reached = || match expected {
+            0 => f.root.join("history-read").exists(),
+            _ => f.root.join("native-sends").exists(),
+        };
+        while !reached() {
+            assert!(
+                owner.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "limit={settings}: {}",
+                fs::read_to_string(f.root.join("owner-stderr.log")).unwrap_or_default()
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+        // Leave time for the send that follows the history read.
+        thread::sleep(Duration::from_secs(1));
+        drop(owner.stdin.take());
+        assert!(owner.wait().unwrap().success());
+        let sends = fs::read_to_string(f.root.join("native-sends")).unwrap_or_default();
+        assert_eq!(sends.lines().count(), expected, "{settings}");
+    }
+}
+
+#[test]
+fn native_opencode_owner_discovers_and_recovers_an_unregistered_session_once() {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    let f = Fixture::new();
+    let _server = start_opencode_recovery(&f);
+    let activation = f.root.join("activation");
     let db = Connection::open(&f.db).unwrap();
     for restart in [false, true] {
         if restart {

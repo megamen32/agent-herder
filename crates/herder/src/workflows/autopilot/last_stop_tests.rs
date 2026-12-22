@@ -15,8 +15,8 @@ fn autopilot_last_stop_of_table() {
         (vec![], None),
         (vec![backoff.clone()], None),
         (vec![Effect::NotifyPaused("paused".into())], None),
-        (vec![stop("k", "progress timed out")], Some(LastStop { reason: "progress timed out".into(), at: 1_800 })),
-        (vec![backoff, stop("k", "disabled by human")], Some(LastStop { reason: "disabled by human".into(), at: 1_800 })),
+        (vec![stop("k", "progress timed out")], Some(LastStop { reason: "progress timed out".into(), at: 1_800, task: None })),
+        (vec![backoff, stop("k", "disabled by human")], Some(LastStop { reason: "disabled by human".into(), at: 1_800, task: None })),
     ];
     for (effects, expected) in cases {
         assert_eq!(last_stop_of(&effects, 1_800), expected, "{effects:?}");
@@ -32,7 +32,7 @@ fn running(run_key: &str) -> ChatRecord {
         start: Start {
             command_id: "cmd".into(),
             manual_key: run_key.into(),
-            hint: None,
+            hint: Some("three steps".into()),
             preceding: vec![],
             previous_answer: None,
             blocked_reason: None,
@@ -62,7 +62,8 @@ fn autopilot_last_stop_timed_out_run_keeps_its_reason() {
     assert!(matches!(effects.as_slice(), [Effect::StopRun { reason, .. }] if reason == "progress timed out"));
     // The record is saved and read back before anyone asks why the run ended.
     let restored: ChatRecord = serde_json::from_slice(&serde_json::to_vec(&chat).unwrap()).unwrap();
-    assert_eq!(restored.last_stop, Some(LastStop { reason: "progress timed out".into(), at: 1_800 }));
+    let task = Some("three steps".into());
+    assert_eq!(restored.last_stop, Some(LastStop { reason: "progress timed out".into(), at: 1_800, task }));
     assert!(restored.runtime.run.is_none() && restored.active.is_none());
 }
 

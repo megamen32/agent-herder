@@ -84,6 +84,27 @@ fn parse_file_overlays_defaults_and_forces_version_8() {
     );
 }
 #[test]
+fn recovery_age_limit_is_an_hour_until_the_owner_changes_it() {
+    let old_file = json!({"version": 8, "enabled": true, "sessions": []});
+    let saved = parse_file(&no_env, &old_file).expect("parses");
+    assert_eq!(saved.recover_within_minutes, 60);
+    let put = |body: Value| match parse_global(&body).expect("valid edit") {
+        GlobalPut::Options(options) => set_global(saved.clone(), &options),
+        GlobalPut::Runtime(runtime) => set_runtime(saved.clone(), &runtime),
+    };
+    assert_eq!(put(json!({"recoverWithinMinutes": 15})).recover_within_minutes, 15);
+    let mut whole_form = runtime_body();
+    assert_eq!(put(whole_form.clone()).recover_within_minutes, 60);
+    whole_form["recoverWithinMinutes"] = json!(240);
+    assert_eq!(put(whole_form).recover_within_minutes, 240);
+    for wrong in [json!(0), json!(2881), json!(1.5)] {
+        assert_eq!(
+            parse_global(&json!({"recoverWithinMinutes": wrong})),
+            Err(invalid("recoverWithinMinutes must be an integer from 1 to 2880"))
+        );
+    }
+}
+#[test]
 fn parse_json_table() {
     assert_eq!(parse_json(b""), Ok(json!({})));
     assert_eq!(parse_json(b"  \n"), Ok(json!({})));
@@ -102,6 +123,7 @@ fn parse_global_chooses_form_by_runtime_keys() {
             enabled: Some(false),
             wait_for_quota: None,
             fallback_for_quota: None,
+            recover_within_minutes: None,
         }))
     );
     assert_eq!(

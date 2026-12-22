@@ -46,6 +46,8 @@ mod control;
 mod failure;
 #[path = "recovery/helpers.rs"]
 mod helpers;
+#[path = "recovery/last_work.rs"]
+mod last_work;
 #[path = "recovery/input.rs"]
 mod input;
 #[path = "recovery/observation.rs"]

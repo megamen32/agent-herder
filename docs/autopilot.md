@@ -140,6 +140,12 @@ default). A timeout is an explicit heuristic for a turn with no observed
 progress, not proof that every long model call has failed. Existing explicit
 watchdog settings are preserved.
 
+`recoverWithinMinutes` (default 60, at most 2880) limits recovery by the age of
+the session's last work: a human message or agent output. A failed recovery
+attempt is not work, so a session that keeps failing also ages out. The owner
+reads the setting before every start and before every send; no restart is needed.
+`PUT /api/session-autostart` with only this field changes it.
+
 Recovery requires observed native turn identity and durable failure evidence.
 Normal completion supersedes that evidence. Running sessions, pending human
 input or approvals, human-stop holds, non-retryable admissions, and native

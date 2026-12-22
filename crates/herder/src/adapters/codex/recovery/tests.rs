@@ -108,6 +108,7 @@ fn retry_429_requires_the_same_terminal_failure_and_cooldown_from_completion() {
         provider: "opencodex".into(),
         model: Some("saved".into()),
         started_at_ms: 1000,
+        last_work_at_ms: Some(1000),
         failure: RecoveryFailure::Throttled,
         ancestors: vec![],
     };

@@ -25,6 +25,7 @@ pub(super) fn derive_observation(
     if !stable_history(recent, &session.id) {
         return None;
     }
+    let history = recent;
     let source = switched_from.unwrap_or(&model);
     let recent = if let Some(old) = switched_from {
         let (audit, tail) = recent.split_first()?;
@@ -151,6 +152,7 @@ pub(super) fn derive_observation(
         provider: source.provider.clone(),
         model: Some(source.id.clone()),
         started_at_ms: busy,
+        last_work_at_ms: last_work_at_ms(history),
         failure,
         ancestors: Vec::new(),
     };
@@ -159,6 +161,30 @@ pub(super) fn derive_observation(
         model,
         idle_at: session.time.idle,
         project_id: session.project_id,
+    })
+}
+
+/// The newest human input, agent output or non-recovery wake in a newest-first history.
+/// A recovery continuation and its empty failed answer are not work.
+pub(super) fn last_work_at_ms(recent: &[Value]) -> Option<u64> {
+    recent.iter().find_map(|row| {
+        let worked = match row["type"].as_str()? {
+            "user" => true,
+            "assistant" => row["content"]
+                .as_array()
+                .is_some_and(|parts| !parts.is_empty()),
+            "synthetic" => !row["metadata"]["agentHerderInputId"]
+                .as_str()
+                .is_some_and(|key| key.starts_with(KEY_PREFIX)),
+            _ => false,
+        };
+        worked
+            .then(|| {
+                row["time"]["completed"]
+                    .as_u64()
+                    .or_else(|| row["time"]["created"].as_u64())
+            })
+            .flatten()
     })
 }
 
