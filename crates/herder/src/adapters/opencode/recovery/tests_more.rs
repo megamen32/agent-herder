@@ -128,6 +128,28 @@ fn failed_scoped_synthetic_is_the_next_exact_input() {
 }
 
 #[test]
+fn failed_recovery_attempts_do_not_refresh_the_last_work() {
+    let own = |at: u64| {
+        json!({"id":format!("msg_Own{at}"),"type":"synthetic","time":{"created":at},
+               "metadata":{"agentHerderInputId":KEY}})
+    };
+    let empty = |at: u64| {
+        json!({"id":format!("msg_Empty{at}"),"type":"assistant","content":[],
+               "time":{"created":at,"completed":at + 1}})
+    };
+    let mut looped = vec![empty(50), own(49), empty(40), own(39)];
+    assert_eq!(last_work_at_ms(&looped), None);
+    looped.push(input());
+    assert_eq!(last_work_at_ms(&looped), Some(1010));
+    let answered = json!({"id":"msg_Answer","type":"assistant","time":{"created":30,"completed":35},
+        "content":[{"type":"text","text":"done"}]});
+    looped.insert(4, answered);
+    assert_eq!(last_work_at_ms(&looped), Some(35));
+    looped[3]["metadata"]["agentHerderInputId"] = json!("wait-wake:timer");
+    assert_eq!(last_work_at_ms(&looped), Some(39));
+}
+
+#[test]
 fn quota_requires_exact_failed_packet_and_matching_history_model() {
     let error = json!({"type":"provider.quota","status":429,"message":"fixture only"});
     let mut recent = failed_history(error);

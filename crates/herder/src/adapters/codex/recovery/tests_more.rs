@@ -53,6 +53,7 @@ fn retry_429_without_a_meter_requires_a_configured_custom_responses_route() {
             provider: provider.into(),
             model: Some("old-model".into()),
             started_at_ms: 100_000,
+            last_work_at_ms: Some(101_000),
             failure: RecoveryFailure::Throttled,
             ancestors: vec![],
         };

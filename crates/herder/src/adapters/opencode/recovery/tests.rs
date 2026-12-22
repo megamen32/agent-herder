@@ -9,6 +9,7 @@ pub(super) fn recovery_gate_observation() -> Observation {
             provider: "fixture".into(),
             model: Some("main".into()),
             started_at_ms: 100,
+            last_work_at_ms: Some(100),
             failure: RecoveryFailure::Interrupted,
             ancestors: Vec::new(),
         },

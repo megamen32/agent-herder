@@ -339,6 +339,8 @@ describe("mobile chat and session controls", () => {
     expect(autocontinue).toContain("recoverOnFailure: event.target.checked");
     expect(autocontinue).toContain("recoverOnDisconnect: event.target.checked");
     expect(autocontinue).toContain("runtimeDraft.watchdogEnabled ?? false");
+    expect(autocontinue).toContain("runtimeDraft.recoverWithinMinutes ?? 60");
+    expect(runtimeSave).toContain("recoverWithinMinutes: runtimeSettingsDraft.recoverWithinMinutes");
     expect(autocontinue).toContain("Завершённые и работающие сессии");
     expect(autocontinue).not.toContain("Продолжить задачу в новой сессии");
     expect(autocontinue).not.toContain("MiniMax проверяет оборванные задачи");

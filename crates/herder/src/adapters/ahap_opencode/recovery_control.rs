@@ -62,6 +62,7 @@ impl RecoveryControl for AhapOpenCode {
                 provider: self.policy.harness.clone(),
                 model: None,
                 started_at_ms: timestamp,
+                last_work_at_ms: Some(timestamp),
                 failure: crate::domain::recovery::RecoveryFailure::Retryable,
                 ancestors: vec![],
             }));

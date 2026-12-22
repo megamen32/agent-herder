@@ -85,7 +85,7 @@ impl BoundedNativeHandoff for RecoveryHandoff<'_> {
             .ok()
             .map(|settings| (settings, quota_policy(self.profile, harness)))
             .filter(|(settings, _)| {
-                settings.admits(harness, &plan.target.native_session_id, &self.boundary)
+                settings.admits(harness, &plan.target.native_session_id, &self.boundary, now_ms())
             })
             .and_then(|(settings, policy)| {
                 select_route(
@@ -177,7 +177,7 @@ impl BoundedNativeHandoff for RecoveryHandoff<'_> {
                             model: self.boundary.model.clone(),
                         };
                         let alternate = self.route != saved_route;
-                        settings.admits(harness, &plan.target.native_session_id, &self.boundary)
+                        settings.admits(harness, &plan.target.native_session_id, &self.boundary, now_ms())
                             && (alternate
                                 || self.boundary.failure != RecoveryFailure::Quota
                                 || wait

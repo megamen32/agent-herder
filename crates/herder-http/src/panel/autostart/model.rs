@@ -4,6 +4,7 @@
 //! No I/O, clock or environment reads: callers pass those in.
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
+use herder::domain::recovery::{DEFAULT_RECOVER_WITHIN_MINUTES, MAX_RECOVER_WITHIN_MINUTES};
 use serde_json::{Map, Value, json};
 mod edit;
 #[cfg(test)]
@@ -71,6 +72,7 @@ pub struct File {
     pub evidence_message_count: u64,
     pub recover_on_failure: bool,
     pub recover_on_disconnect: bool,
+    pub recover_within_minutes: u64,
     pub watchdog_enabled: bool,
     pub watchdog_interval_seconds: u64,
     pub stalled_turn_minutes: u64,
@@ -137,6 +139,7 @@ pub struct GlobalOptions {
     pub enabled: Option<bool>,
     pub wait_for_quota: Option<bool>,
     pub fallback_for_quota: Option<bool>,
+    pub recover_within_minutes: Option<u64>,
 }
 #[derive(Debug, PartialEq)]
 pub struct Runtime {
@@ -150,6 +153,7 @@ pub struct Runtime {
     pub evidence_message_count: u64,
     pub recover_on_failure: Option<bool>,
     pub recover_on_disconnect: Option<bool>,
+    pub recover_within_minutes: Option<u64>,
     pub watchdog_enabled: bool,
     pub watchdog_interval_seconds: u64,
     pub stalled_turn_minutes: u64,
@@ -187,6 +191,10 @@ pub fn defaults(env: Env) -> File {
         evidence_message_count: number("AGENT_HERDER_UNFINISHED_EVIDENCE_MESSAGES", 200),
         recover_on_failure: on_unless_false("AGENT_HERDER_UNFINISHED_RECOVER_ON_FAILURE"),
         recover_on_disconnect: on_unless_false("AGENT_HERDER_UNFINISHED_RECOVER_ON_DISCONNECT"),
+        recover_within_minutes: number(
+            "AGENT_HERDER_UNFINISHED_RECOVER_WITHIN_MINUTES",
+            DEFAULT_RECOVER_WITHIN_MINUTES,
+        ),
         watchdog_enabled: env("AGENT_HERDER_UNFINISHED_WATCHDOG").as_deref() == Some("true"),
         watchdog_interval_seconds: number("AGENT_HERDER_UNFINISHED_WATCHDOG_INTERVAL_SECONDS", 10),
         stalled_turn_minutes: number("AGENT_HERDER_UNFINISHED_STALLED_TURN_MINUTES", 2),
@@ -238,14 +246,28 @@ fn parse_options(fields: &Map<String, Value>) -> Result<GlobalOptions, Failure> 
     {
         return Err(invalid("enabled and waitForQuota must be booleans"));
     }
-    if enabled.is_none() && wait.is_none() && fallback.is_none() {
+    let recover_within_minutes = recover_within(fields)?;
+    if enabled.is_none()
+        && wait.is_none()
+        && fallback.is_none()
+        && recover_within_minutes.is_none()
+    {
         return Err(invalid("enabled or waitForQuota is required"));
     }
     Ok(GlobalOptions {
         enabled: boolean(enabled),
         wait_for_quota: boolean(wait),
         fallback_for_quota: boolean(fallback),
+        recover_within_minutes,
     })
+}
+/// How long after its last work a session may still be recovered. Absent keeps the saved value.
+fn recover_within(fields: &Map<String, Value>) -> Result<Option<u64>, Failure> {
+    const KEY: &str = "recoverWithinMinutes";
+    fields
+        .get(KEY)
+        .map(|value| bounded_integer(Some(value), 1, MAX_RECOVER_WITHIN_MINUTES, KEY))
+        .transpose()
 }
 fn parse_runtime(fields: &Map<String, Value>) -> Result<Runtime, Failure> {
     Ok(Runtime {
@@ -281,6 +303,7 @@ fn parse_runtime(fields: &Map<String, Value>) -> Result<Runtime, Failure> {
             "recoverOnDisconnect",
             "autocontinue recovery settings must be boolean",
         )?,
+        recover_within_minutes: recover_within(fields)?,
         watchdog_enabled: required_bool(fields, "watchdogEnabled")?,
         watchdog_interval_seconds: bounded_integer(
             fields.get("watchdogIntervalSeconds"),
