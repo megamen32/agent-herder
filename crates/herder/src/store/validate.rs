@@ -1,10 +1,19 @@
 use super::*;
 
 /// Indexes a store may have without another version: they change no meaning,
-/// only the cost of a read. This release accepts them and does not create them,
-/// so the release that does can be rolled back to this one.
+/// only the cost of a read. Releases before #930 refuse a store with one, so a
+/// rollback past it must drop the index first.
 pub(super) const OPTIONAL_INDEXES: &[(&str, &str)] =
-    &[("intents_target", "CREATE INDEX intents_target ON intents(target)")];
+    &[("intents_target", INTENTS_TARGET)];
+pub(crate) const INTENTS_TARGET: &str = "CREATE INDEX intents_target ON intents(target)";
+
+pub(crate) fn has_intents_target(connection: &Connection) -> Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='intents_target')",
+        [],
+        |row| row.get(0),
+    )
+}
 
 /// Device, inode, birth, schema cookie, store version.
 type SchemaStamp = (u64, u64, std::time::SystemTime, i64, i32);
@@ -104,6 +113,13 @@ impl Writer {
             ));
         }
         Self::validate_schema(connection, 3)
+    }
+    /// Most questions about a session start from the sends to it.
+    pub(crate) fn ensure_intents_target(&self) -> Result<()> {
+        if has_intents_target(&self.connection)? {
+            return Ok(());
+        }
+        self.connection.execute_batch(INTENTS_TARGET)
     }
     /// SQLite counts every schema change of a file in `schema_version`. The
     /// file is known by inode and birth, so neither a replaced nor a changed

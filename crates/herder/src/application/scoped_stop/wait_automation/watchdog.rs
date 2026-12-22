@@ -21,6 +21,7 @@ use crate::application::{
 use crate::domain::auto_continue::{delay, retry_due};
 use crate::domain::stall_watchdog::{Action, Config, History, Snapshot, Status, Strategy, decide};
 
+mod candidates;
 mod handoff;
 mod idle;
 mod targets;
@@ -191,37 +192,17 @@ impl WaitAutomationApplication {
             .authority
             .read_snapshot()
             .map_err(|_| "scope_unavailable")?;
-        let mut stmt = writer
-            .connection()
-            .prepare(
-                "SELECT b.session_ref, json_extract(s.value_json,'$.pending') IS NOT NULL
-             FROM session_bindings b
-             JOIN lineage l USING(session_ref) JOIN humanstop_sessions h USING(session_ref)
-             LEFT JOIN settings s ON s.scope=?5 AND s.setting_key=b.session_ref
-             WHERE l.creator_ref=?1 AND b.node_ref=?2 AND b.instance_id=?3
-               AND h.authority_generation=?4
-               AND b.session_ref IN (SELECT target FROM intents WHERE principal=?1
-                   AND state IN ('dispatching','admitted','confirmed','unknown'))
-               AND COALESCE(json_extract(s.value_json,'$.due'),0)<=?6
-             ORDER BY b.session_ref",
-            )
-            .map_err(|_| "store_unavailable")?;
-        let rows = stmt
-            .query_map(
-                rusqlite::params![
-                    principal,
-                    instance.node.0,
-                    instance.instance_id,
-                    self.authority.generation,
-                    json!(["stall", principal, instance.instance_id]).to_string(),
-                    Utc::now().timestamp()
-                ],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
-            )
+        let owner = candidates::Owner {
+            principal,
+            node: &instance.node.0,
+            instance: &instance.instance_id,
+            generation: &self.authority.generation,
+        };
+        let scope = json!(["stall", principal, instance.instance_id]).to_string();
+        let rows = candidates::due(writer.connection(), &owner, &scope, Utc::now().timestamp())
             .map_err(|_| "store_unavailable")?;
         let mut queues = [Vec::new(), Vec::new()];
-        for row in rows {
-            let (id, pending) = row.map_err(|_| "store_unavailable")?;
+        for (id, pending) in rows {
             queues[usize::from(!pending)].push(id);
         }
         w.idle_stall.filter(&mut queues[1], Utc::now().timestamp() as u64);

@@ -546,3 +546,21 @@ fn a_store_may_have_the_known_optional_index_and_no_other_under_its_name() {
         assert_eq!(Writer::validate_scoped_schema(&db).is_ok(), valid, "{script}");
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_owner_adds_the_target_index_once_and_the_store_stays_valid() {
+    let (_root, path, _gate) = test_support::v4_fixture();
+    let writer = Writer::open_file(&path).unwrap();
+    assert!(!has_intents_target(writer.connection()).unwrap());
+    writer.ensure_intents_target().unwrap();
+    writer.ensure_intents_target().unwrap();
+    drop(writer);
+    let reopened = Writer::open_file(&path).unwrap();
+    assert!(has_intents_target(reopened.connection()).unwrap());
+    let plan: String = reopened
+        .connection()
+        .query_row("EXPLAIN QUERY PLAN SELECT 1 FROM intents WHERE target='s'", [], |r| r.get(3))
+        .unwrap();
+    assert!(plan.contains("intents_target"), "{plan}");
+}
