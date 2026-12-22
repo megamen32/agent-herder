@@ -5,6 +5,7 @@
 use super::{
     ChatRecord,
     backoff::Backoff,
+    baseline::Baseline,
     cron_state::PaceStore,
     discovery::{self, Discovery, is_failed_read},
     failure_text,
@@ -102,6 +103,18 @@ pub fn paused_at(backoff: &Backoff, at_ms: u64) -> bool {
 /// the chats read successfully in it, and nothing else.
 pub fn settles(paused: bool, result: &Result<Option<ConversationSnapshot>, PassiveError>) -> bool {
     !paused || matches!(result, Ok(Some(_)))
+}
+
+/// Pure: the baseline a sweep saves. A paused account saves none; its first listed sweep stays unsaved,
+/// so the next unpaused listed sweep creates the baseline. The unsaved baseline still judges the settles.
+pub fn baseline_to_save(paused: bool, fresh: Option<Baseline>) -> Option<Baseline> {
+    if paused { None } else { fresh }
+}
+
+/// Pure: whether the sweep needs the roles and the ask runs to settle a chat. An unpaused sweep always
+/// does. A paused one does only when it reads a chat successfully: only those chats are settled.
+pub fn needs_settle_context(paused: bool, found: &[Found]) -> bool {
+    !paused || found.iter().any(|item| item.chat.is_some() && settles(paused, &item.result))
 }
 
 /// Pure: the chats of a sweep whose read is processed, so only they take the read stamp. A read that

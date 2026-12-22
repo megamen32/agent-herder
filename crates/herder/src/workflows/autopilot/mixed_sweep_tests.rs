@@ -3,6 +3,7 @@
 //! tool calls, so the pace that `cron::tick` saves is the one production stores.
 use crate::workflows::autopilot::{
     backoff::Backoff,
+    baseline::Baseline,
     cron::{self, Found, Outcome},
     cron_state::PaceStore,
     pace::Pace,
@@ -171,6 +172,34 @@ fn autopilot_mixed_sweep_settles_and_stamps_only_the_processed_reads_table() {
         let stamp = cron::processed_reads(paused, found, &read);
         let stamp: Vec<&str> = stamp.iter().map(String::as_str).collect();
         assert_eq!(stamp, stamped, "{name}: stamped");
+    }
+}
+
+#[test]
+fn autopilot_mixed_sweep_paused_effects_table() {
+    let snapshot = || ConversationSnapshot { messages: Vec::new(), omitted: None, contiguous_tail_start: None };
+    let baseline = || Baseline { at_ms: 5, chats: vec!["a".to_owned()] };
+    let found = |chat: &str, result: Result<Option<ConversationSnapshot>, PassiveError>| Found {
+        profile: "maha".into(),
+        chat: Some(chat.to_owned()),
+        result,
+        detail: None,
+    };
+    // A paused sweep saves no baseline; an unpaused one saves the fresh one, and nothing is fresh otherwise.
+    let baselines = [(false, Some(baseline()), Some(baseline())), (true, Some(baseline()), None), (false, None, None), (true, None, None)];
+    for (paused, fresh, expected) in baselines {
+        assert_eq!(cron::baseline_to_save(paused, fresh), expected, "paused={paused}");
+    }
+    // The roles and the ask runs are read for an unpaused sweep, and for a paused one only with a successful read to settle.
+    let contexts: Vec<(&str, bool, Vec<Found>, bool)> = vec![
+        ("unpaused no read", false, vec![], true),
+        ("unpaused refused", false, vec![found("a", Err(PassiveError::Transport))], true),
+        ("paused successful read", true, vec![found("b", Ok(Some(snapshot())))], true),
+        ("paused refused", true, vec![found("a", Err(PassiveError::Transport))], false),
+        ("paused no read", true, vec![], false),
+    ];
+    for (name, paused, found, expected) in contexts {
+        assert_eq!(cron::needs_settle_context(paused, &found), expected, "{name}");
     }
 }
 

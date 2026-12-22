@@ -226,24 +226,31 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         let listed = baseline::listed_chats(&listed_chats(&sweep));
         let stored = baselines.load(&account.profile).map_err(|error| error.to_string())?;
         let fresh = baseline::first_sweep(stored.as_ref(), now_ms, listed.as_deref());
-        if let Some(created) = &fresh
-            && let Err(error) = baselines.save(&account.profile, created)
+        // A paused account saves no baseline; the unsaved one still judges the settles of this sweep.
+        if let Some(created) = cron::baseline_to_save(paused, fresh.clone())
+            && let Err(error) = baselines.save(&account.profile, &created)
         {
             warnings.push(format!("autopilot account {}: baseline not saved: {error}", account.profile));
         }
         let known = fresh.or(stored);
         let definition = selected(&app.workflows)?;
-        let runs = production_ask::run_views(app)?;
-        // The configured summarizer and leader are resolved through the owner's session registry on
-        // every sweep. The draft root comes from the instance profile, as its runner derives it, not
-        // from this process's HOME. An unresolved reference only warns, with the reason (fail open).
-        let resolver = role_chats::RegistryRoleChats {
-            db: app.session_db.clone(),
-            drafts: role_chats::draft_routes(&account.profile, &sources),
+        // The roles and the ask runs are read only when a chat is settled: a paused sweep settles its successful
+        // reads alone, and that settle needs them to skip role chats and to redrive asks. The configured summarizer
+        // and leader are resolved through the owner's session registry. The draft root comes from the instance
+        // profile, as its runner derives it, not from this process's HOME. An unresolved reference only warns,
+        // with the reason (fail open).
+        let (runs, role_ids) = if cron::needs_settle_context(paused, &sweep.found) {
+            let runs = production_ask::run_views(app)?;
+            let resolver = role_chats::RegistryRoleChats {
+                db: app.session_db.clone(),
+                drafts: role_chats::draft_routes(&account.profile, &sources),
+            };
+            let roles = role_chats::inspect_roles(&resolver, account);
+            warnings.extend(role_guard::unresolved_warning(&account.profile, &role_chats::unresolved_reasons(&roles)));
+            (runs, role_guard::role_chats(&role_chats::chats_of(&roles)))
+        } else {
+            (Vec::new(), Vec::new())
         };
-        let roles = role_chats::inspect_roles(&resolver, account);
-        warnings.extend(role_guard::unresolved_warning(&account.profile, &role_chats::unresolved_reasons(&roles)));
-        let role_ids = role_guard::role_chats(&role_chats::chats_of(&roles));
         if paused {
             warnings.extend(cron::paused_sweep_warnings(&account.profile, &sweep));
         } else {
