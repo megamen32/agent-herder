@@ -47,8 +47,10 @@ pub(crate) fn remote_answer(
     if matches!(state, "failed" | "error" | "systemError") {
         return Err(format!("child session reported {state}"));
     }
+    // A browser chat has no `event`: its own stream reports `turn` (ended, or ended by a guess) next to `idle`.
+    let chat_turn_ended = matches!(status["turn"].as_str(), Some("ended" | "ended_guess"));
     if !(matches!(state, "completed" | "finished")
-        || state == "idle" && status["event"] == "completed")
+        || state == "idle" && (status["event"] == "completed" || chat_turn_ended))
     {
         return Ok(None);
     }
@@ -148,4 +150,34 @@ pub(crate) fn delivery_requires_receipt(result: &CallToolResult) -> bool {
             .structured_content
             .as_ref()
             .is_some_and(|content| !content["_herder_delivery_task"].is_null())
+}
+
+#[cfg(test)]
+mod chatgpt_turn_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn page() -> Value {
+        json!({"page": {"messages": [
+            {"role": "user", "id": "prompt", "text": "prompt"},
+            {"role": "assistant", "id": "answer-1", "text": "Москва, Париж, Токио.\n\nШАГ 1 ГОТОВ"},
+        ]}})
+    }
+
+    #[test]
+    fn table_a_chatgpt_status_without_an_event_completes_the_ask_when_its_turn_ended() {
+        // A ChatGPT chat reports `turn` (its own stream's signal), never the codex `event`.
+        let done = || Ok(Some(WorkflowCompletion { message_id: "answer-1".into(), text: "Москва, Париж, Токио.\n\nШАГ 1 ГОТОВ".into() }));
+        for (status, expected) in [
+            (json!({"status": "idle", "turn": "ended"}), done()),
+            (json!({"status": "idle", "turn": "ended_guess"}), done()),
+            (json!({"status": "idle", "turn": "running"}), Ok(None)),
+            (json!({"status": "running", "turn": "ended"}), Ok(None)),
+            (json!({"status": "unknown", "turn": "ended"}), Ok(None)),
+            (json!({"status": "idle"}), Ok(None)),
+            (json!({"status": "idle", "event": "completed"}), done()),
+        ] {
+            assert_eq!(remote_answer(&status, &page(), None, None), expected, "{status}");
+        }
+    }
 }
