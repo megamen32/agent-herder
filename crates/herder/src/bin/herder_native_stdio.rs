@@ -21,7 +21,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match args.next() {
         None => transport::serve_stdio().await,
         Some(flag) if flag == "--harness" => {
-            herder::adapters::browser::run(std::iter::once(flag).chain(args)).await
+            let rest: Vec<_> = std::iter::once(flag).chain(args).collect();
+            let text: Vec<String> = rest.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            if herder::adapters::claude::runner_args(&text) {
+                return Ok(herder::adapters::claude::serve().await?);
+            }
+            herder::adapters::browser::run(rest.into_iter()).await
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some(flag) if flag == "--run-codex-recovery" => {

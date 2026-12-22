@@ -4,6 +4,7 @@
 pub mod inventory;
 pub(super) mod native;
 mod web;
+pub(crate) use web::web_dirs;
 // The SDK owns a persistent query, canUseTool callbacks and per-input replay
 // receipts. A spawned CLI child proves neither admission nor turn ownership.
 pub(crate) fn cli_selected(sdk: Option<&str>) -> bool {
@@ -23,6 +24,14 @@ pub async fn serve() -> std::io::Result<()> {
 mod native_tests;
 pub const HARNESS: &str = "claude";
 
+/// The shipped runner binary serves Claude when the owner launches it with
+/// `--harness claude --node N --instance I`, like the browser harnesses.
+pub fn runner_args(args: &[String]) -> bool {
+    args.len() == 6
+        && args.chunks(2).all(|pair| matches!(pair[0].as_str(), "--harness" | "--node" | "--instance"))
+        && args.chunks(2).any(|pair| pair[0] == "--harness" && pair[1] == HARNESS)
+}
+
 pub fn supported_models(methods: &[String]) -> bool {
     methods.iter().any(|method| method == "supportedModels")
 }
@@ -30,6 +39,16 @@ pub fn supported_models(methods: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::supported_models;
+
+    #[test]
+    fn only_a_claude_launch_selects_the_claude_runner() {
+        let args = |h: &str| ["--harness", h, "--node", "n", "--instance", "i"].map(String::from).to_vec();
+        assert!(super::runner_args(&args("claude")));
+        assert!(!super::runner_args(&args("chatgpt")));
+        assert!(!super::runner_args(&args("claude")[..2]));
+        let odd = ["--harness", "claude", "--cwd", "/x", "--instance", "i"].map(String::from).to_vec();
+        assert!(!super::runner_args(&odd));
+    }
 
     #[test]
     fn model_discovery_requires_runner_capability() {

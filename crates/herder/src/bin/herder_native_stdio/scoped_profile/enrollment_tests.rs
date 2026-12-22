@@ -200,3 +200,21 @@ use std::collections::BTreeMap;
         profile.kind = "codex".into();
         assert!(validate_existing_sessions(&profile).is_ok());
     }
+    #[test]
+    fn claude_runs_on_the_shipped_runner_with_its_documented_env() {
+        let mut profile = owner();
+        profile.kind = "claude".into();
+        profile.ahap_script = None;
+        profile.existing_sessions.clear();
+        profile.ahap_env = BTreeMap::from([
+            ("ENABLE_CLAUDE_SDK".into(), "false".into()),
+            ("HERDER_CLAUDE_WEB_CONFIG_DIRS".into(), "/h/.claude-rc2:/h/.claude-web".into()),
+        ]);
+        assert!(profile.has_ahap_runner());
+        assert!(super::launch::validate_adapter_env(&profile).is_ok());
+        profile.ahap_env.insert("LD_PRELOAD".into(), "/x.so".into());
+        assert!(super::launch::validate_adapter_env(&profile).is_err());
+        profile.kind = "zcode".into();
+        profile.ahap_env.clear();
+        assert!(!profile.has_ahap_runner());
+    }

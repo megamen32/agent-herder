@@ -37,6 +37,8 @@ pub struct AdapterProfile {
     pub native_queue: bool,
     pub task_index: bool,
     pub web_inventory: bool,
+    /// The shipped Rust runner serves this harness without a separate script.
+    pub native_runner: bool,
     pub thread_binding: bool,
     pub http_binding: bool,
     pub reference: bool,
@@ -84,6 +86,7 @@ pub fn profile(name: &str) -> AdapterProfile {
             session_keys: true,
             registration: true,
             web_inventory: true,
+            native_runner: true,
             reference: true,
             ..P::default()
         },
@@ -233,6 +236,8 @@ fn offline_sources_and_reader_aliases() {
     }
     assert!(profile("codex").rollout);
     assert!(profile("claude").web_inventory);
+    assert!(profile("claude").native_runner);
+    assert!(!profile("chatgpt").native_runner);
     for (name, env) in [("opencode", "OPENCODE_DB_PATH"), ("zcode", "ZCODE_DB_PATH")] {
         assert_eq!(profile(name).sqlite.unwrap().0, env);
         assert!(profile(name).indexed_search);

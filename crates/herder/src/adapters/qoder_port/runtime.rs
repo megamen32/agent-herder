@@ -159,10 +159,11 @@ pub async fn serve_claude() -> io::Result<()> {
     serve_cli(true).await
 }
 async fn serve_cli(claude: bool) -> io::Result<()> {
-    let web = env::var_os("HERDER_CLAUDE_WEB_CONFIG_DIR")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from);
-    let methods = method_names(claude, web.is_some());
+    let web = crate::adapters::claude::web_dirs(
+        env::var("HERDER_CLAUDE_WEB_CONFIG_DIRS").ok().as_deref(),
+        env::var("HERDER_CLAUDE_WEB_CONFIG_DIR").ok().as_deref(),
+    );
+    let methods = method_names(claude, !web.is_empty());
     let (harness, dir, bin_key, executable) = if claude {
         ("claude", "CLAUDE_CONFIG_DIR", "CLAUDE_BIN", "claude")
     } else {
@@ -276,10 +277,10 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
                 "stopSession" | "init" | "listModels" => Sessions::new(),
                 _ => state.sessions(&key, &external),
             };
-            if route == Route::Web || (route == Route::Both && web.is_some()) {
-                if let Some(dir) = web.as_ref().filter(|_| requests.len() < 4) {
+            if route == Route::Web || (route == Route::Both && !web.is_empty()) {
+                if !web.is_empty() && requests.len() < 4 {
                     requests.push(native::request(
-                        dir,
+                        web.clone(),
                         rpc,
                         call,
                         rows.into_values().map(|r| r.0).collect(),

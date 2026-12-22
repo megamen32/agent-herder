@@ -123,6 +123,10 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
                 }
             }
         }
+        _ if caps.native_runner && owner.ahap_script.is_none() && owner.ahap_base_url.is_none() => {
+            trusted_executable(&owner.executable)?;
+            validate_adapter_env(&owner)?;
+        }
         _ if caps.http_binding || caps.thread_binding || caps.native_queue || caps.web_inventory || caps.browser => {
             trusted_executable(&owner.executable)?;
             if !owner.ahap_script.as_ref().is_some_and(|p| p.is_absolute()) {
@@ -366,4 +370,15 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile), Box<dyn std::
         }
     }
     Ok((authority, p))
+}
+
+/// Every configured key is one the selected harness documents.
+pub(super) fn validate_adapter_env(owner: &OwnerProfile) -> io::Result<()> {
+    for (key, value) in &owner.ahap_env {
+        if !allowed_adapter_env(&owner.kind, key) || value.contains('\0') || value.len() > 8192 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                format!("unsupported adapter environment key {key}; use the documented keys for owner.kind, without process loader or identity overrides")));
+        }
+    }
+    Ok(())
 }

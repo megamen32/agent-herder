@@ -93,3 +93,40 @@ fn owned_cli_over_stdio() {
     drop(input);
     assert!(child.wait().unwrap().success());
 }
+
+/// The owner launches the shipped runner the way it launches browser
+/// harnesses; with several Claude Web accounts it still offers the web reads.
+#[test]
+fn shipped_runner_serves_claude_with_several_accounts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let accounts = format!("{}:{}", root.join("rc2").display(), root.join("web").display());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
+        .args(["--harness", "claude", "--node", "node", "--instance", "claude-web"])
+        .env_clear()
+        .env("HOME", root)
+        .env("ENABLE_CLAUDE_SDK", "false")
+        .env("CLAUDE_CONFIG_DIR", root)
+        .env("HERDER_CLAUDE_WEB_CONFIG_DIRS", accounts)
+        .env("AHAP_VERSION", "0.1")
+        .env("AHAP_HARNESS", "claude")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"harness":"claude","ahapVersion":"0.1"}});
+    writeln!(input, "{request}").unwrap();
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    let response: Value = serde_json::from_str(&line).unwrap();
+    let methods = response["result"]["capabilities"]["methods"].as_array().unwrap();
+    for method in ["getSession", "getSessionMessages", "listChildren", "cancelTurn"] {
+        assert!(methods.contains(&json!(method)), "{method} missing: {response}");
+    }
+    drop(input);
+    child.kill().ok();
+    child.wait().unwrap();
+}
