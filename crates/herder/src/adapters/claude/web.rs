@@ -5,7 +5,7 @@ use crate::{
 };
 use reqwest::{Client, redirect::Policy};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{collections::BTreeMap, path::{Path, PathBuf}, time::Duration};
 
 const API: &str = "https://api.anthropic.com/v1/sessions/";
 const ERROR: Fault = Fault { code: -32000, message: "Claude Web unavailable or result unknown", data: None };
@@ -177,29 +177,147 @@ pub(super) fn merge(mut local: Vec<Value>, remote: Result<Value, Fault>, cwd: Op
     Value::Array(local)
 }
 
+/// Claude Web profiles, in the order they are tried: the plural setting
+/// (colon-separated, like the callback transport) wins over the single one.
+pub(crate) fn web_dirs(plural: Option<&str>, single: Option<&str>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let listed = plural.filter(|s| !s.trim().is_empty()).map(|s| s.split(':').collect::<Vec<_>>());
+    for dir in listed.unwrap_or_else(|| single.into_iter().collect()) {
+        let dir = PathBuf::from(dir.trim());
+        if dir.is_absolute() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// One listing over every account: rows of the accounts that answered.
+/// It fails only when no account answered, so one expired login does not
+/// hide the sessions of the others.
+pub(super) fn combine(results: Vec<Result<Value, Fault>>) -> Result<Value, Fault> {
+    let mut rows = Vec::new();
+    let mut answered = false;
+    for result in results {
+        if let Ok(Value::Array(found)) = result {
+            answered = true;
+            rows.extend(found);
+        }
+    }
+    if answered { Ok(Value::Array(rows)) } else { Err(ERROR) }
+}
+
+async fn one(api: &str, dir: &Path, call: &Call) -> Result<Value, Fault> {
+    let bytes = tokio::fs::read(dir.join(".credentials.json")).await.map_err(|_| ERROR)?;
+    let auth: Value = serde_json::from_slice(&bytes).map_err(|_| ERROR)?;
+    let token = auth["claudeAiOauth"]["accessToken"].as_str().filter(|s| !s.is_empty()).ok_or(ERROR)?.to_owned();
+    let client =
+        Client::builder().redirect(Policy::none()).retry(reqwest::retry::never()).build().map_err(|_| ERROR)?;
+    Web { client, token, api: api.into() }.execute(call, &chrono::Utc::now().to_rfc3339()).await
+}
+
 pub(in crate::adapters) async fn request(
-    dir: &Path,
+    dirs: Vec<PathBuf>,
     rpc: Value,
     call: Call,
     local: Vec<Value>,
 ) -> (Value, Call, Result<Value, Fault>) {
-    let task = async {
-        let bytes = tokio::fs::read(dir.join(".credentials.json")).await.map_err(|_| ERROR)?;
-        let auth: Value = serde_json::from_slice(&bytes).map_err(|_| ERROR)?;
-        let token =
-            auth["claudeAiOauth"]["accessToken"].as_str().filter(|s| !s.is_empty()).ok_or(ERROR)?.to_owned();
-        let client = Client::builder()
-            .redirect(Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .map_err(|_| ERROR)?;
-        Web { client, token, api: API.into() }.execute(&call, &chrono::Utc::now().to_rfc3339()).await
+    let result = across(API, &dirs, &call).await;
+    let result = if call.method() == "listSessions" {
+        Ok(merge(local, result, call.params.options.as_ref().and_then(|o| o["cwd"].as_str())))
+    } else {
+        result
     };
-    let mut result = tokio::time::timeout(Duration::from_secs(30), task).await.unwrap_or(Err(ERROR));
-    if call.method() == "listSessions" {
-        result = Ok(merge(local, result, call.params.options.as_ref().and_then(|o| o["cwd"].as_str())));
-    }
     (rpc, call, result)
+}
+
+async fn across(api: &str, dirs: &[PathBuf], call: &Call) -> Result<Value, Fault> {
+    let task = async {
+        if call.method() == "listSessions" {
+            let mut results = Vec::new();
+            for dir in dirs {
+                results.push(one(api, dir, call).await);
+            }
+            return combine(results);
+        }
+        // A session belongs to exactly one account: the first that knows it answers.
+        for dir in dirs {
+            if let Ok(value) = one(api, dir, call).await {
+                return Ok(value);
+            }
+        }
+        Err(ERROR)
+    };
+    tokio::time::timeout(Duration::from_secs(30), task).await.unwrap_or(Err(ERROR))
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+
+    #[test]
+    fn plural_profiles_win_and_keep_their_order() {
+        let dirs = web_dirs(Some("/a/.claude-rc2:/a/.claude-web: :/a/.claude-rc2"), Some("/single"));
+        assert_eq!(dirs, vec![PathBuf::from("/a/.claude-rc2"), PathBuf::from("/a/.claude-web")]);
+        assert_eq!(web_dirs(None, Some("/single")), vec![PathBuf::from("/single")]);
+        assert_eq!(web_dirs(Some(""), Some("/single")), vec![PathBuf::from("/single")]);
+        assert!(web_dirs(Some("relative"), None).is_empty());
+        assert!(web_dirs(None, None).is_empty());
+    }
+
+    #[test]
+    fn listing_keeps_the_accounts_that_answered() {
+        let rows = combine(vec![Err(ERROR), Ok(json!([{"id":"session_A"}])), Ok(json!([{"id":"session_B"}]))]);
+        assert_eq!(rows.unwrap(), json!([{"id":"session_A"},{"id":"session_B"}]));
+        assert!(combine(vec![Err(ERROR), Err(ERROR)]).is_err());
+        assert!(combine(vec![]).is_err());
+    }
+
+    /// The session lives in the second account: the first answers 404.
+    #[tokio::test]
+    async fn a_session_is_read_from_the_account_that_owns_it() {
+        use crate::adapters::ahap_dispatch::{Action, Phase, Profile};
+        use std::io::{BufRead, BufReader, Write};
+        let root = tempfile::tempdir().unwrap();
+        let mut dirs = vec![];
+        for (name, token) in [("rc2", "first"), ("web", "second")] {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let creds = json!({"claudeAiOauth":{"accessToken":token}}).to_string();
+            std::fs::write(dir.join(".credentials.json"), creds).unwrap();
+            dirs.push(dir);
+        }
+        let socket = crate::test_ports::loopback_listener();
+        let api = format!("http://{}/v1/sessions/", socket.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut seen = vec![];
+            for _ in 0..2 {
+                let (mut stream, _) = socket.accept().unwrap();
+                let reader = BufReader::new(&stream);
+                let lines: Vec<_> = reader.lines().map(Result::unwrap).take_while(|s| !s.is_empty()).collect();
+                let second = lines.iter().any(|h| h.eq_ignore_ascii_case("authorization: Bearer second"));
+                seen.push((lines[0].clone(), second));
+                let body = if second {
+                    json!({"id":"session_ABC","title":"Duet thread","connection_status":"connected",
+                        "updated_at":"2026-12-22T21:00:00Z","session_context":{"cwd":"/w"}}).to_string()
+                } else {
+                    String::new()
+                };
+                let status = if second { "200 OK" } else { "404 Not Found" };
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+            seen
+        });
+        let profile = Profile::new("claude", &["init", "getSession"]).unwrap();
+        let input = br#"{"jsonrpc":"2.0","id":1,"method":"getSession","params":{"id":"session_ABC"}}"#;
+        let (_, Ok(Action::Invoke(call))) = profile.dispatch(Phase::Ready, input) else { panic!() };
+        let row = across(&api, &dirs, &call).await.unwrap();
+        assert_eq!(row["id"], "session_ABC");
+        assert_eq!(row["title"], "Duet thread");
+        assert_eq!(row["status"], "running");
+        let seen = server.join().unwrap();
+        assert_eq!(seen[0], ("GET /v1/sessions/session_ABC HTTP/1.1".to_owned(), false));
+        assert_eq!(seen[1].1, true);
+    }
 }
 
 #[tokio::test]

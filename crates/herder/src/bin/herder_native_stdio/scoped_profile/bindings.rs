@@ -27,6 +27,15 @@ pub(super) fn allowed_adapter_env(kind: &str, name: &str) -> bool {
                 | "AHAP_ZCODE_TRANSPORT"
                 | "AHAP_ZCODE_CREATE_MODEL"
         ),
+        p if p.native_runner => matches!(
+            name,
+            "ENABLE_CLAUDE_SDK"
+                | "HERDER_CLAUDE_WEB_CONFIG_DIR"
+                | "HERDER_CLAUDE_WEB_CONFIG_DIRS"
+                | "CLAUDE_CONFIG_DIR"
+                | "CLAUDE_BIN"
+                | "CLAUDE_CWD"
+        ),
         p if p.browser => herder::adapters::browser::is_owner_env(name) || matches!(
             name,
             "AHAP_BROWSER_TRANSPORT"
