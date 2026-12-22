@@ -10,6 +10,8 @@ pub(super) struct Autostart {
     recover_on_disconnect: bool,
     #[serde(default = "recovery_enabled_by_default")]
     recover_on_failure: bool,
+    #[serde(default = "recover_within_minutes_by_default")]
+    recover_within_minutes: u64,
     #[serde(default)]
     wait_for_quota: bool,
     #[serde(default)]
@@ -25,6 +27,10 @@ pub(super) struct Autostart {
 
 fn recovery_enabled_by_default() -> bool {
     true
+}
+
+fn recover_within_minutes_by_default() -> u64 {
+    crate::domain::recovery::DEFAULT_RECOVER_WITHIN_MINUTES
 }
 
 #[derive(Deserialize)]
@@ -94,8 +100,15 @@ impl Autostart {
         (wait, fallback)
     }
 
-    pub(super) fn admits(&self, harness: &str, id: &str, boundary: &RecoveryBoundary) -> bool {
+    pub(super) fn admits(
+        &self,
+        harness: &str,
+        id: &str,
+        boundary: &RecoveryBoundary,
+        now_ms: Option<u64>,
+    ) -> bool {
         self.enabled(harness, id)
+            && now_ms.is_some_and(|now| boundary.worked_within(self.recover_within_minutes, now))
             && boundary
                 .ancestors
                 .iter()

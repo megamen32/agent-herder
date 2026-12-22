@@ -33,6 +33,8 @@ const ID_PREFIX: &str = "msg_herderauto";
 const CONTINUATION: &str = "synthetic-queue-v1";
 const DESCRIPTION: &str = "Agent Herder completion";
 const RECENT_LIMIT: usize = 12;
+/// Deep enough for about sixty failed attempts; the API serves at most 200 rows.
+const WORK_LIMIT: usize = 200;
 
 #[path = "recovery/types.rs"]
 mod types;

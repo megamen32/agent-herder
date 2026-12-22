@@ -10,6 +10,9 @@ pub fn set_global(mut file: File, options: &GlobalOptions) -> File {
     if let Some(value) = options.fallback_for_quota {
         file.fallback_for_quota = value;
     }
+    if let Some(value) = options.recover_within_minutes {
+        file.recover_within_minutes = value;
+    }
     file
 }
 pub fn set_runtime(mut file: File, runtime: &Runtime) -> File {
@@ -30,6 +33,9 @@ pub fn set_runtime(mut file: File, runtime: &Runtime) -> File {
     }
     if let Some(value) = runtime.recover_on_disconnect {
         file.recover_on_disconnect = value;
+    }
+    if let Some(value) = runtime.recover_within_minutes {
+        file.recover_within_minutes = value;
     }
     file.watchdog_enabled = runtime.watchdog_enabled;
     file.watchdog_interval_seconds = runtime.watchdog_interval_seconds;

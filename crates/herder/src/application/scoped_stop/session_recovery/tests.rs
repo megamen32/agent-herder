@@ -213,6 +213,7 @@ fn capacity_uses_first_authorized_fallback_unless_exhausted() {
         provider: "saved".into(),
         model: Some("saved-model".into()),
         started_at_ms: 1000,
+        last_work_at_ms: Some(1000),
         failure: RecoveryFailure::Throttled,
         ancestors: vec![],
     };
@@ -378,6 +379,7 @@ fn recovery_handoff_rereads_owner_disarm_in_native_permit() {
             provider: "test-provider".into(),
             model: None,
             started_at_ms: now_ms().unwrap(),
+            last_work_at_ms: now_ms(),
             failure: RecoveryFailure::Interrupted,
             ancestors: Vec::new(),
         },
