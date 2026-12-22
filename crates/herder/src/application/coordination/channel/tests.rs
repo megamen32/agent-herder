@@ -74,7 +74,7 @@ fn fold_numbers_posts_by_file_order_and_lists_bad_lines() {
     assert_eq!(seqs, [1, 2]);
     assert_eq!(channel.skipped, [2]);
     assert_eq!(channel.members.keys().collect::<Vec<_>>(), ["a", "b"]);
-    assert_eq!(channel.read.get("a"), Some(&1));
+    assert!(channel.read.is_empty(), "writing is not reading");
     assert_eq!(fold(content), channel, "fold is deterministic");
 }
 
@@ -352,18 +352,14 @@ fn share_key_rotation_and_revocation() {
 }
 
 #[test]
-fn workspace_address_is_kept_from_the_first_line() {
-    let first = render_entry(&Entry::Address(Address::Workspace {
-        host: "h".into(),
-        cwd: "/a".into(),
-    }));
-    let second = render_entry(&Entry::Address(Address::Topic { topic: "x".into() }));
-    let ch = fold(&format!("{first}\n{second}\n"));
-    assert_eq!(
-        ch.address,
-        Some(Address::Workspace {
-            host: "h".into(),
-            cwd: "/a".into()
-        })
-    );
+fn workspace_picks_its_default_topic() {
+    for (cwd, topic) in [
+        ("/home/u/agent-herder", Some("agent-herder")),
+        ("/srv/Agent Herder/", Some("agent-herder")),
+        ("C:\\work\\K3S__Migration", Some("k3s__migration")),
+        ("/", None),
+        ("/tmp/...", None),
+    ] {
+        assert_eq!(topic_for_workspace(cwd).as_deref(), topic, "{cwd}");
+    }
 }

@@ -18,21 +18,11 @@ pub enum Kind {
     Question,
 }
 
-/// Where a channel lives: a named topic or a working folder on a host.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "scope", rename_all = "snake_case")]
-pub enum Address {
-    Topic { topic: String },
-    Workspace { host: String, cwd: String },
-}
-
 /// One line of a channel file. `type` is optional on disk: a bare
 /// `{"from":…,"text":…}` written by hand is a post.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Entry {
-    /// First line of a workspace channel, which is stored under a hashed name.
-    Address(Address),
     Post(Post),
     Edit(Edit),
     Delete(Target),
@@ -149,6 +139,10 @@ pub struct Member {
     /// a session herder knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// How the member arrived; `link:new` marks the one who created the topic
+    /// through an invite link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
 }
@@ -167,7 +161,6 @@ pub struct Question {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Channel {
-    pub address: Option<Address>,
     /// Live posts in file order; deleted ones are gone, expired ones stay
     /// here and are hidden by the views that take `now`.
     pub posts: Vec<Post>,
@@ -177,6 +170,9 @@ pub struct Channel {
     pub questions: BTreeMap<String, Question>,
     #[serde(skip)]
     pub key_hash: Option<String>,
+    /// How many times the topic link was revoked; the next key differs.
+    #[serde(skip)]
+    pub key_generation: u64,
     /// 1-based line numbers that could not be used. They stay in the file.
     pub skipped: Vec<usize>,
     /// Number of posts ever written, deleted ones included; the next post

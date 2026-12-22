@@ -46,7 +46,7 @@ pub fn parse_line(line: &str) -> Parsed {
         Entry::Answer(answer) => {
             !answer.from.trim().is_empty() && answer.text.len() <= MAX_TEXT_BYTES
         }
-        Entry::Address(_) | Entry::Share { .. } => true,
+        Entry::Share { .. } => true,
     };
     if valid {
         Parsed::Entry(entry)
@@ -91,9 +91,6 @@ fn post_by<'a>(channel: &'a mut Channel, id: &str, author: Option<&str>) -> Opti
 
 fn apply(channel: &mut Channel, entry: Entry) -> bool {
     match entry {
-        Entry::Address(address) => {
-            channel.address.get_or_insert(address);
-        }
         Entry::Post(mut post) => {
             channel.last_seq += 1;
             post.seq = channel.last_seq;
@@ -105,9 +102,6 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
                     at: post.at.clone(),
                     ..Member::default()
                 });
-            // Writing a letter means the author has read everything before it.
-            let seen = channel.read.entry(post.from.clone()).or_default();
-            *seen = (*seen).max(post.seq);
             if post.kind == Kind::Question {
                 channel
                     .questions
@@ -184,6 +178,7 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
             slot.about = member.about.or(slot.about.take());
             slot.session = member.session.or(slot.session.take());
             slot.at = slot.at.take().or(member.at);
+            slot.via = slot.via.take().or(member.via);
         }
         Entry::Read { from, up_to, .. } => {
             let seen = channel.read.entry(from).or_default();
@@ -192,6 +187,7 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
         Entry::Share {
             key_hash, revoked, ..
         } => {
+            channel.key_generation += u64::from(revoked);
             channel.key_hash = if revoked { None } else { key_hash };
         }
     }

@@ -8,6 +8,13 @@ use sha2::{Digest, Sha256};
 
 pub type Code = &'static str;
 
+/// What one channel transaction wants written: at most one line, plus the
+/// caller's result.
+pub struct Outcome<R> {
+    pub line: Option<String>,
+    pub result: R,
+}
+
 /// Topic names map straight to file names, so they stay short and plain.
 pub fn validate_topic(name: &str) -> Result<&str, Code> {
     let ok = !name.is_empty()
@@ -17,6 +24,33 @@ pub fn validate_topic(name: &str) -> Result<&str, Code> {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
         });
     if ok { Ok(name) } else { Err("invalid_topic") }
+}
+
+/// The default topic of a working folder: its last path component, made a
+/// valid topic name. Agents that say they work in `/x/agent-herder` meet in
+/// `agent-herder` on any host.
+pub fn topic_for_workspace(cwd: &str) -> Option<String> {
+    let last = cwd
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()?;
+    let mut topic = String::new();
+    for c in last.chars().flat_map(char::to_lowercase) {
+        let c = if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+            c
+        } else {
+            '-'
+        };
+        if !(c == '-' && topic.ends_with('-')) {
+            topic.push(c);
+        }
+    }
+    let topic = topic
+        .trim_matches(['-', '.'])
+        .chars()
+        .take(64)
+        .collect::<String>();
+    validate_topic(&topic).ok().map(|_| topic.clone())
 }
 
 /// A self-chosen participant id: an address, not proof of identity.

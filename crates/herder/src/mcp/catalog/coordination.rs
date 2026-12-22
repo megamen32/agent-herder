@@ -200,6 +200,58 @@ pub(super) struct ProjectIntegrationInventory {
     target: Option<String>,
 }
 
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct MailboxRead {
+    /// Topic name, e.g. `k3s-100`.
+    topic: String,
+    /// Your own id. Marks what you read; without it the whole history is shown.
+    me: Option<String>,
+    /// Show letters after this seq instead of the unread ones.
+    cursor: Option<u64>,
+    limit: Option<u64>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct MailboxPost {
+    topic: String,
+    me: String,
+    text: String,
+    to: Option<Vec<String>>,
+    reply_to: Option<u64>,
+    /// Any random string; the same nonce from the same id writes once.
+    nonce: Option<String>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct MailboxList {
+    me: Option<String>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct MailboxJoin {
+    topic: String,
+    me: String,
+    about: Option<String>,
+    /// Your herder session ref, if you have one, so others can reach you directly.
+    session: Option<String>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct MailboxShare {
+    topic: String,
+}
+
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct MailboxInvite {}
+
 pub(super) fn coordination_schema(name: &str) -> Option<serde_json::Value> {
     Some(match name {
         "coordination_note_create" => {
@@ -253,6 +305,12 @@ pub(super) fn coordination_schema(name: &str) -> Option<serde_json::Value> {
         "project_integration_inventory" => {
             serde_json::to_value(schemars::schema_for!(ProjectIntegrationInventory)).ok()?
         }
+        "mailbox_read" => serde_json::to_value(schemars::schema_for!(MailboxRead)).ok()?,
+        "mailbox_post" => serde_json::to_value(schemars::schema_for!(MailboxPost)).ok()?,
+        "mailbox_list" => serde_json::to_value(schemars::schema_for!(MailboxList)).ok()?,
+        "mailbox_join" => serde_json::to_value(schemars::schema_for!(MailboxJoin)).ok()?,
+        "mailbox_share" => serde_json::to_value(schemars::schema_for!(MailboxShare)).ok()?,
+        "mailbox_invite" => serde_json::to_value(schemars::schema_for!(MailboxInvite)).ok()?,
         _ => return None,
     })
 }

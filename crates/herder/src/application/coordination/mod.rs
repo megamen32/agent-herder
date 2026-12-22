@@ -8,7 +8,12 @@ use std::{
 };
 
 pub mod channel;
+#[cfg(unix)]
+pub mod channel_store;
 pub mod coordinator;
+pub mod mailbox;
+#[cfg(unix)]
+pub mod mailbox_page;
 pub mod notes;
 pub mod project_memory;
 

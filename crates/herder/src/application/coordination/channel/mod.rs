@@ -4,8 +4,9 @@
 //! A channel is one append-only JSON Lines file, and that file is the only
 //! source of truth: the state is always `fold` over its lines, so agents may
 //! keep appending to the file while herder is down and herder sees the same
-//! channel after it comes back. A channel is addressed by a topic name or by a
-//! working folder on a host. Everything in this module is pure; reading and
+//! channel after it comes back. Every channel is a topic; a working folder
+//! only picks its default topic (`topic_for_workspace`), so agents in the same
+//! project find each other without being told where to talk. Everything in this module is pure; reading and
 //! appending files, clocks and randomness live in the edge adapters.
 //! Spec: https://claude.ai/artifact/SoNSsU7Uxwt4DbbdGJvrSi
 
@@ -14,12 +15,12 @@ mod model;
 mod parse;
 
 pub use decide::{
-    Code, JoinDecision, PostDecision, PostInput, decide_answer, decide_claim, decide_delete,
-    decide_edit, decide_join, decide_post, decide_read, events_after, key_hash, key_matches,
-    unread_for, validate_member, validate_topic, visible,
+    Code, JoinDecision, Outcome, PostDecision, PostInput, decide_answer, decide_claim,
+    decide_delete, decide_edit, decide_join, decide_post, decide_read, events_after, key_hash,
+    key_matches, topic_for_workspace, unread_for, validate_member, validate_topic, visible,
 };
 pub use model::{
-    Address, Answer, Channel, Edit, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Target,
+    Answer, Channel, Edit, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Target,
 };
 pub use parse::{Parsed, fold, line_id, parse_line, render_entry};
 
