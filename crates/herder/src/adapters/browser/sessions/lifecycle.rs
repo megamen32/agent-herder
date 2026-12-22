@@ -131,7 +131,10 @@ impl Sessions {
     pub(in crate::adapters::browser) fn local_row(config: &Config, id: &str) -> Result<Value, RpcError> {
         let SessionId::Draft(key) = config.provider.parse_id(id)? else { return Err(RpcError::Unavailable) };
         let draft = Self::store(config).get(&key).map_err(stored_error)?;
-        Ok(observed::session(config, id, &draft.title, local_activity(&draft), draft.remote_id.as_deref()))
+        let activity = local_activity(&draft);
+        let mut row = observed::session(config, id, &draft.title, activity, draft.remote_id.as_deref());
+        super::messages::mark_openable(config, &draft, activity, &mut row);
+        Ok(row)
     }
 
     pub(in crate::adapters::browser) fn listing(config: &Config, limit: usize, native: Vec<String>) -> Result<Value, RpcError> {
