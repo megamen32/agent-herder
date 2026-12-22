@@ -1,7 +1,9 @@
 //! Coordination actions for an already authenticated owner transport.
 
 use herder::{
-    application::coordination::{Error, Store, coordinator::Source, notes::Actor},
+    application::coordination::{
+        Error, Store, channel_store::ChannelStore, coordinator::Source, mailbox, notes::Actor,
+    },
     auth::identity::{Caller, ConnectionIdentity},
     mcp::{
         catalog::{
@@ -15,18 +17,29 @@ use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 
 pub struct OwnerCoordination {
-    store: Store,
+    store: Option<Store>,
+    channels: Option<ChannelStore>,
     local_host: String,
     project: Option<(PathBuf, Option<PathBuf>)>,
 }
 
 impl OwnerCoordination {
-    pub fn new(database: PathBuf, local_host: String) -> Self {
-        Self {
-            store: Store::new(database),
-            local_host,
-            project: None,
-        }
+    /// The channel store serves the mailbox even where the legacy SQLite
+    /// coordination database is not configured.
+    pub fn with_channels(mut self, channels: Option<ChannelStore>) -> Self {
+        self.channels = channels;
+        self
+    }
+
+    fn mailbox(&self, principal: &str, name: &str, args: Value) -> Option<CallToolResult> {
+        let channels = self.channels.as_ref()?;
+        let result = mailbox::Context::now(format!("mcp:{principal}"))
+            .map_err(|_| "coordination_unavailable")
+            .and_then(|context| mailbox::call(channels, name, args, &context));
+        Some(match result {
+            Ok(value) => CallToolResult::structured(value),
+            Err(code) => CallToolResult::structured_error(json!({"code":code,"effect":"none"})),
+        })
     }
 
     pub fn with_project(mut self, root: PathBuf, release_bridge: Option<PathBuf>) -> Self {
@@ -49,6 +62,13 @@ impl OwnerCoordination {
             return Some(CallToolResult::structured_error(
                 json!({"code":"unauthorized","effect":"none"}),
             ));
+        };
+        if mailbox::TOOLS.contains(&name) {
+            // Mailbox ids are self-chosen addresses, so no session binding.
+            return self.mailbox(&principal.id.0, name, args);
+        }
+        let Some(store) = self.store.as_ref() else {
+            return None;
         };
         let name = if name == "coordination_note" {
             let action = args.as_object_mut().and_then(|args| args.remove("action"));
@@ -82,13 +102,11 @@ impl OwnerCoordination {
         };
         let advisory_read = is_read(name, &args);
         let result = match name {
-            "project_memory" => self.store.memory(args),
-            "worker" => self.store.worker(args),
-            "message_reaction" => self
-                .store
-                .reaction(args, verified_session.unwrap_or(&principal.id.0)),
-            "human_messages" => self.store.human_messages(args, authorize_source),
-            "project_digest" => self.store.digest(args),
+            "project_memory" => store.memory(args),
+            "worker" => store.worker(args),
+            "message_reaction" => store.reaction(args, verified_session.unwrap_or(&principal.id.0)),
+            "human_messages" => store.human_messages(args, authorize_source),
+            "project_digest" => store.digest(args),
             "project_integration" => match self.project.as_ref() {
                 Some((root, bridge)) => {
                     herder::application::coordination::coordinator::project_integration(
@@ -100,7 +118,7 @@ impl OwnerCoordination {
                 }
                 None => Err(Error("workspace_grant_required")),
             },
-            _ => self.store.note_call(name, args, &actor),
+            _ => store.note_call(name, args, &actor),
         };
         Some(match result {
             Ok(value) => CallToolResult::structured(value),
@@ -128,13 +146,20 @@ pub(super) fn mount(
     host: &str,
     caller: Option<&DeliveryPeer>,
 ) -> Arc<dyn ApplicationPort> {
-    let Some(path) = std::env::var_os("AGENT_HERDER_COORDINATION_DB")
+    let database = std::env::var_os("AGENT_HERDER_COORDINATION_DB")
         .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-    else {
+        .filter(|path| path.is_absolute());
+    let channels = ChannelStore::from_env();
+    if database.is_none() && channels.is_none() {
         return inner;
-    };
-    let mut coordinator = OwnerCoordination::new(path, host.into());
+    }
+    let mut coordinator = OwnerCoordination {
+        store: database.map(Store::new),
+        channels: None,
+        local_host: host.into(),
+        project: None,
+    }
+    .with_channels(channels);
     if let Some(root) = std::env::var_os("AGENT_HERDER_COORDINATION_PROJECT_ROOT")
         .and_then(|root| PathBuf::from(root).canonicalize().ok())
     {

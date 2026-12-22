@@ -552,6 +552,13 @@ async fn serve_http<H: ServerHandler + 'static>(
     } else {
         protected
     };
+    // Mailbox links carry their own key, so they stay outside owner sign-in.
+    #[cfg(unix)]
+    let protected = match herder::application::coordination::channel_store::ChannelStore::from_env()
+    {
+        Some(store) => protected.merge(herder_http::mailbox::router(store)),
+        None => protected,
+    };
     let app = protected
         .merge(oauth.routes())
         .merge(hooks::router(hooks::HookState {

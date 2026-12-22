@@ -172,6 +172,12 @@ pub const TOOL_NAMES: &[&str] = &[
     "worker_reopen",
     "project_integration_status",
     "project_integration_inventory",
+    "mailbox_read",
+    "mailbox_post",
+    "mailbox_list",
+    "mailbox_join",
+    "mailbox_share",
+    "mailbox_invite",
 ];
 
 const EMPTY_FLAT: Flat = Flat { name: "", tool: "", action: None, description: "", read_only: false };
