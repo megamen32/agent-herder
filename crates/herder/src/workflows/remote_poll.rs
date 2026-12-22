@@ -253,6 +253,28 @@ mod chatgpt_turn_tests {
         }
     }
 
+    /// The real answers of the runner for a leader chat with no tab (recorded 22.12, see tests/fixtures/chatgpt-runner):
+    /// the ask is answered by the reply the owner's evidence names, and the leader's strict review reads its verdict
+    /// even though the conversation data wrapped the JSON in `<escape>`.
+    #[test]
+    fn the_recorded_leader_answers_reach_the_review_verdict() {
+        use crate::adapters::chatgpt::autopilot_review::{Verdict, parse_verdict};
+        let load = |text: &str| -> Value { serde_json::from_str::<Value>(text).unwrap()["result"].clone() };
+        let status = load(include_str!("../../tests/fixtures/chatgpt-runner/leader_escape.session_status.json"));
+        assert_eq!(status["cacheMiss"], "no_mounted_tab");
+        for (fixture, expected) in [
+            (include_str!("../../tests/fixtures/chatgpt-runner/leader_escape.session_messages.json"), Verdict::Continue("Выполни только шаг 2: назови три реки. Не переходи к шагу 3.".into())),
+            (include_str!("../../tests/fixtures/chatgpt-runner/leader_escape_special.session_messages.json"), Verdict::Blocked(r#"Нужно проверить a < b && c > d, строку "x" и путь C:\tmp"#.into())),
+        ] {
+            let mut messages = load(fixture);
+            // The owner names the replies its evidence proves final (what `ended_message_ids` carries).
+            let reply = messages["page"]["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "assistant").unwrap()["id"].clone();
+            messages["page"]["ended_message_ids"] = json!([reply]);
+            let answer = remote_answer(&status, &messages, None, None).unwrap().expect("the ask is answered");
+            assert_eq!(parse_verdict(&answer.text), Ok(expected), "{}", answer.text);
+        }
+    }
+
     #[test]
     fn table_a_chatgpt_status_without_an_event_completes_the_ask_when_its_turn_ended() {
         // A ChatGPT chat reports `turn` (its own stream's signal), never the codex `event`.

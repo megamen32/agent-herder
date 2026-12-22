@@ -20,6 +20,7 @@ fn accepts_three_verdicts() {
 fn rejects_invalid_json_and_shape() {
     for text in [
         "{} trailing",
+        "```json\n{}\n```",
         r#"{"verdict":"done","next_prompt":null}"#,
         r#"{"verdict":"done","next_prompt":null,"reason":null,"extra":1}"#,
         r#"{"verdict":"done","verdict":"done","next_prompt":null,"reason":null}"#,
@@ -33,7 +34,6 @@ fn rejects_invalid_json_and_shape() {
         );
     }
     for text in [
-        "```json\n{}\n```",
         r#"["done",null,null]"#,
         "42",
         r#""done""#,

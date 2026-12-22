@@ -37,6 +37,10 @@ struct RawVerdict {
 }
 
 pub fn parse_verdict(response: &str) -> Result<Verdict, VerdictError> {
+    // A verdict shown as a block of code is still the verdict: the fence around all of it is dropped (fail open).
+    // A runner that predates the unwrap still hands over `<escape>…</escape>`: take the inside (fail open).
+    let response = super::reply_text::strip_escape(response).unwrap_or(response);
+    let response = super::reply_text::strip_code_fence(response);
     if !response.trim_start().starts_with('{') {
         return Err(VerdictError::NotObject);
     }
