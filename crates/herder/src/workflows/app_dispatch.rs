@@ -77,9 +77,14 @@ impl WorkflowApplication {
             fail("mutating ask requires a local Codex worker without schema corrections");
             return;
         }
-        let Some((create_port, deliver_port)) = (match remote_instance {
-            None => Some((&host.create, &host.deliver)),
-            Some(_) => FLEET.get().map(|fleet| (fleet, fleet)),
+        let given = ask_target::target(args["session"].as_str());
+        let role_session = matches!(given, ask_target::Target::Existing(_));
+        let chosen = ask_target::port(remote_instance.is_some(), role_session, FLEET.get().is_some());
+        let via_fleet = chosen == Some(ask_target::Port::Fleet);
+        let Some((create_port, deliver_port)) = (match chosen {
+            Some(ask_target::Port::Local) => Some((&host.create, &host.deliver)),
+            Some(ask_target::Port::Fleet) => FLEET.get().map(|fleet| (fleet, fleet)),
+            None => None,
         }) else {
             fail("workflow child instance is unreachable");
             return;
@@ -176,8 +181,6 @@ impl WorkflowApplication {
         } else {
             inherited
         };
-        let given = ask_target::target(args["session"].as_str());
-        let role_session = matches!(given, ask_target::Target::Existing(_));
         let (session_ref, native_session_id) = if let Some(session_ref) =
             existing["session_ref"].as_str()
         {
@@ -217,7 +220,7 @@ impl WorkflowApplication {
                         };
                         result["dispatch"][&call.key]["create_request"] =
                             serde_json::to_value(request).unwrap_or(Value::Null);
-                        result["dispatch"][&call.key]["remote"] = json!(remote_instance.is_some());
+                        result["dispatch"][&call.key]["remote"] = json!(via_fleet);
                         admitted = true;
                     }
                 })
@@ -281,7 +284,7 @@ impl WorkflowApplication {
                     dispatch["native_session_id"] = json!(native_session_id);
                     dispatch["child_instance"] = json!(instance);
                     dispatch["instance"] = json!(remote_instance);
-                    dispatch["remote"] = json!(remote_instance.is_some());
+                    dispatch["remote"] = json!(via_fleet);
                     dispatch["harness"] = json!(harness);
                     dispatch["model"] = json!(model);
                     dispatch["cwd"] = json!(cwd);
