@@ -289,7 +289,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
   }
   if (request.op === 'open' || request.op === 'baseline') {
     const target = request.op === 'open' ? null : id;
-    for (let i = 0; i < 300 && exact(target) && waitForComposer(target === null, surface(), !!controls(target).editor); ++i) await pause(100);
+    for (let i = 0; i < 200 && exact(target) && waitForComposer(target === null, surface(), !!controls(target).editor); ++i) await pause(100);
     const {editor, form} = controls(target);
     if (request.op === 'open') {
       if (!editor || !clean(form) || unsettled(target, editor)) fail('preflight', !editor ? (exact(null) ? 'open_no_editor' : 'open_not_home') : !clean(form) ? 'open_unclean' : 'open_unsettled');
