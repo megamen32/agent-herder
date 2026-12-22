@@ -4,6 +4,7 @@ mod home; pub(super) mod foreign;
 mod approval;
 mod files;
 mod record;
+mod recover;
 mod store;
 mod types;
 #[cfg(test)]
