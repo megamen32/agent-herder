@@ -33,8 +33,7 @@ import "./interface-polish.css";
 // The stylesheet of the Projects screen goes last so that the mobile
 // navigation and the collapsed rows of the projects win the cascade.
 import "./projects-screen.css";
-import { CodexNavigation } from "./codex-navigation.js";
-import { standalonePage, LOGS_PAGE_HREF, LOGS_NEW_TAB_LABEL } from "./standalone-pages.js";
+import { CodexNavigation, standalonePage, LOGS_PAGE_HREF, LOGS_NEW_TAB_LABEL } from "./codex-navigation.js";
 import "./chat-empty.css";
 import {useFleetDirectory} from './fleet/use-directory.js';
 import {isFleetSessionLink,localSessionReadKey} from './session-list.js';

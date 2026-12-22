@@ -141,7 +141,7 @@ async fn the_page_shows_open_work_of_every_harness_when_one_store_is_broken() {
         .collect();
     assert_eq!(
         seen,
-        [("chatgpt", "chat-1", "stopped"), ("codex", "t1", "blocked"), ("opencode", "ses_1", "paused")]
+        [("chatgpt", "chatgpt::chat-1", "stopped"), ("codex", "t1", "blocked"), ("opencode", "ses_1", "paused")]
     );
     let site = &answer["items"][2];
     assert_eq!(site["goal"], "launch the site");

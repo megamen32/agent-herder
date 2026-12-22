@@ -1,7 +1,7 @@
 //! OpenCode sessions: OpenChamber writes the goal into the session metadata and may keep
 //! its text in `<objectives>/<session>.md`; older OpenCode versions kept a `todo` table.
 use super::{Read, sqlite};
-use crate::domain::unfinished::{Evidence, goal_state, join};
+use crate::domain::unfinished::{Evidence, State, goal_state, join};
 use rusqlite::Connection;
 use serde_json::Value;
 use std::path::Path;
@@ -60,18 +60,26 @@ fn goals(db: &Connection, objectives: &Path) -> Read {
     Ok(rows
         .into_iter()
         .filter_map(|(evidence, metadata)| {
-            let (status, text) = goal(&metadata)?;
-            let state = goal_state(&status)?;
-            let text = if text.trim().is_empty() {
-                file_name(&evidence.id)
-                    .and_then(|name| std::fs::read_to_string(objectives.join(name)).ok())
-                    .unwrap_or_default()
-            } else {
-                text
-            };
-            Some(Evidence { goal: Some((text, state)), ..evidence })
+            let goal = goal(&metadata)?;
+            // An unreadable file leaves the goal without a text; the title still names it.
+            let file = objective_file(&evidence.id, &goal)
+                .and_then(|name| std::fs::read_to_string(objectives.join(name)).ok());
+            Some(Evidence { goal: Some(open_goal(goal, file)?), ..evidence })
         })
         .collect())
+}
+
+/// The file that has to be read for an open goal without a text of its own.
+fn objective_file(id: &str, (status, text): &(String, String)) -> Option<String> {
+    goal_state(status)?;
+    if text.trim().is_empty() { file_name(id) } else { None }
+}
+
+/// The goal if it is still open. Its own text wins over the file.
+fn open_goal((status, text): (String, String), file: Option<String>) -> Option<(String, State)> {
+    let state = goal_state(&status)?;
+    let text = if text.trim().is_empty() { file.unwrap_or_default() } else { text };
+    Some((text, state))
 }
 
 #[cfg(test)]
@@ -92,6 +100,22 @@ mod tests {
             let goal = goal(metadata);
             assert_eq!(goal.as_ref().map(|(s, t)| (s.as_str(), t.as_str())), expected);
         }
+    }
+
+    #[test]
+    fn the_objective_file_is_only_a_fallback_of_an_open_goal() {
+        let goal = |status: &str, text: &str| (status.to_owned(), text.to_owned());
+        for (goal, file, wanted) in [
+            (goal("blocked", "ship"), None, Some("ship")),
+            (goal("blocked", " "), Some("ses_1.md"), Some("from file")),
+            (goal("complete", ""), None, None),
+        ] {
+            assert_eq!(objective_file("ses_1", &goal).as_deref(), file, "{goal:?}");
+            let open = open_goal(goal, Some("from file".into()));
+            assert_eq!(open.as_ref().map(|(text, _)| text.as_str()), wanted);
+        }
+        let unread = open_goal(goal("blocked", ""), None);
+        assert_eq!(unread, Some((String::new(), State::Blocked)));
     }
 
     #[test]

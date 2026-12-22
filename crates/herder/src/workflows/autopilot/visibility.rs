@@ -427,7 +427,7 @@ mod tests {
 
     #[test]
     fn autopilot_visibility_last_stop_warning_table() {
-        let stop = |at: u64| LastStop { reason: "progress timed out".into(), at };
+        let stop = |at: u64| LastStop { reason: "progress timed out".into(), at, task: None };
         let day = 24 * 3600;
         let cases: Vec<(Option<LastStop>, u64, Option<&str>)> = vec![
             (None, 100, None),

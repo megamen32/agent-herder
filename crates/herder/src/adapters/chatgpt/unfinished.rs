@@ -20,7 +20,7 @@ fn state(record: &Value) -> Option<State> {
     (!FINISHED.contains(&reason)).then_some(State::Stopped)
 }
 
-/// The last message of the user before the command is the task.
+/// The last message of the user before the command is the task. A stopped run left its own.
 fn task(record: &Value) -> Option<String> {
     [&record["active"]["start"], &record["queue"][0]]
         .into_iter()
@@ -30,6 +30,7 @@ fn task(record: &Value) -> Option<String> {
             let asked = asked.filter(|m| m["role"] == "user").find_map(|m| m["text"].as_str());
             hint.or(asked).map(str::to_owned)
         })
+        .or_else(|| record["last_stop"]["task"].as_str().map(str::to_owned))
 }
 
 /// When the chat itself last moved. The write time of the record is not it: the sweep
@@ -38,6 +39,11 @@ fn moved_at_ms(record: &Value) -> Option<i64> {
     let answered = record["last_answer"]["create_time"].as_f64();
     let stopped = record["last_stop"]["at"].as_f64();
     answered.or(stopped).map(|seconds| (seconds * 1000.0) as i64)
+}
+
+/// The session id the ChatGPT adapter publishes for this chat (`sessions.rs::public_route`).
+fn native_id(chat: &str) -> String {
+    format!("chatgpt::{chat}")
 }
 
 /// The chats of the state answer, `{"state":[{"key", "value"}]}`.
@@ -51,7 +57,7 @@ pub fn from_state(answer: &Value) -> Result<Vec<Evidence>, &'static str> {
             let answer = record["last_answer"]["text"].as_str().unwrap_or_default();
             let task = task(record);
             Some(Evidence {
-                id: record["chat"].as_str()?.to_owned(),
+                id: native_id(record["chat"].as_str()?),
                 title: clip(task.as_deref().unwrap_or(answer), TITLE_CHARS),
                 moved_at_ms: moved_at_ms(record).unwrap_or(0),
                 goal: Some((task.unwrap_or_default(), state(record)?)),
@@ -91,10 +97,14 @@ mod tests {
                 "queue": [{"hint": null, "preceding": [{"role": "user", "text": "three steps"}]}],
             }},
             {"key": "autopilot/chat/2", "value": {"chat": "c2", "queue": []}},
+            {"key": "autopilot/chat/3", "value": {"chat": "c3", "queue": [],
+                "last_answer": {"text": "a fragment"},
+                "last_stop": {"reason": "progress timed out", "at": 7, "task": "ship it"}}},
         ]});
         let found = from_state(&answer).unwrap();
-        assert_eq!(found.len(), 1);
-        assert_eq!((found[0].id.as_str(), found[0].moved_at_ms), ("c1", 12_500));
+        assert_eq!(found.len(), 2);
+        assert_eq!((found[1].title.as_str(), &found[1].goal), ("ship it", &Some(("ship it".into(), State::Stopped))));
+        assert_eq!((found[0].id.as_str(), found[0].moved_at_ms), ("chatgpt::c1", 12_500));
         assert_eq!(found[0].goal, Some(("three steps".into(), State::Active)));
         assert_eq!(from_state(&json!({})), Err("invalid_state"));
     }
