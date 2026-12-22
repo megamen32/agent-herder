@@ -6,7 +6,7 @@ use super::{
     ChatRecord,
     backoff::Backoff,
     cron_state::PaceStore,
-    discovery::{self, Discovery},
+    discovery::{self, Discovery, is_failed_read},
     failure_text,
     pace::{self, FailureNote, Pace, Reading},
     visibility,
@@ -140,13 +140,19 @@ fn next_pace(
 ) -> Pace {
     let backoff = pace::after_sweep(&pace, now_ms, readings);
     let stamped = pace::record_reads(pace, read_started_ms, read, keep);
-    Pace { backoff, last_read_ms: stamped.last_read_ms, last_failure: failure.or(stamped.last_failure) }
+    Pace { backoff, last_read_ms: stamped.last_read_ms, last_failed_ms: stamped.last_failed_ms, last_failure: failure.or(stamped.last_failure) }
 }
 
 /// Pure: the readings a sweep gives the account pace. An absent tab is not a read, so it neither
 /// counts as a success (which would reset the pause schedule) nor as pressure.
 pub fn sweep_readings(found: &[Found]) -> Vec<Reading> {
     found.iter().map(|item| reading(&item.result)).filter(|reading| *reading != Reading::Absent).collect()
+}
+
+/// Pure: the chats whose read failed on the bridge or the browser. Each takes a penalty stamp, and the
+/// account pause is still set by its reading; a listing failure names no chat.
+pub fn failed_chats(found: &[Found]) -> Vec<String> {
+    found.iter().filter(|item| is_failed_read(&item.result)).filter_map(|item| item.chat.clone()).collect()
 }
 
 /// Pure: the stored read times a sweep keeps. A successful listing keeps the chats it named; a failed
@@ -218,8 +224,9 @@ pub async fn tick<B: PaceStore, C: Fn() -> u64 + Sync>(
     let ended_ms = clock();
     let readings = sweep_readings(&found);
     let started_ms = read_started_ms.unwrap_or(ended_ms);
-    let keep = retained_read_keys(listing.as_deref(), &pace.last_read_ms);
+    let keep = retained_read_keys(listing.as_deref(), &pace::attempt_stamps(&pace));
     let next = next_pace(pace.clone(), ended_ms, &readings, &read, started_ms, &keep, failure_note(&found, ended_ms));
+    let next = pace::record_failed(next, ended_ms, &failed_chats(&found), &keep);
     if next != pace {
         store.save(profile, &next)?;
     }

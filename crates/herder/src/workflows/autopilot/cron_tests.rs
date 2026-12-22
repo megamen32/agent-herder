@@ -328,6 +328,23 @@ fn autopilot_cron_sweep_readings_table() {
 }
 
 #[test]
+fn autopilot_cron_failed_chats_table() {
+    let snapshot = || ConversationSnapshot { messages: Vec::new(), omitted: None, contiguous_tail_start: None };
+    let cases: Vec<(Vec<Found>, Vec<&str>)> = vec![
+        (vec![], vec![]),
+        (vec![found_item(Some("a"), Ok(Some(snapshot())), None)], vec![]),
+        (vec![found_item(Some("a"), Ok(None), None)], vec![]),
+        (vec![found_item(Some("a"), Err(PassiveError::Transport), Some("read timed out"))], vec!["a"]),
+        (vec![found_item(Some("a"), Err(PassiveError::AccountChanged), None), found_item(Some("b"), Err(PassiveError::Transport), None)], vec!["b"]),
+        (vec![found_item(None, Err(PassiveError::Transport), Some("browser_chat_unreachable"))], vec![]),
+        (vec![found_item(Some("a"), Err(PassiveError::RateLimited(Some(240_000))), None)], vec![]),
+    ];
+    for (found, expected) in cases {
+        assert_eq!(failed_chats(&found), expected.into_iter().map(str::to_owned).collect::<Vec<_>>(), "found={found:?}");
+    }
+}
+
+#[test]
 fn autopilot_cron_active_chats_table() {
     use crate::workflows::autopilot::{Active, Start};
     let start = Start { command_id: "cmd".into(), manual_key: "key".into(), hint: None, preceding: Vec::new(), previous_answer: None, blocked_reason: None };

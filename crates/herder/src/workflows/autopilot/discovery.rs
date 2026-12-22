@@ -138,8 +138,9 @@ pub async fn discover<C: Fn() -> u64 + Sync>(
     }
     // One read per sweep: the stalest allowed chat. An absent tab (no open tab holds the chat) reached
     // no page, so it is probed, not read: it is not stamped and the next allowed chat is tried in the
-    // same sweep. A rate-limited or failed read ends the sweep; every other chat waits for a later tick.
-    // Each decision uses the clock right before its read starts, so a read is stamped with its start.
+    // same sweep. A failed read (transport) of one chat is a penalty for that chat only: the next allowed
+    // chat is tried in the same sweep too. A rate-limited read ends the sweep; every other chat waits for
+    // a later tick. Each decision uses the clock right before its read starts, so a read is stamped with its start.
     let mut probed: Vec<String> = Vec::new();
     loop {
         let read_started_ms = clock();
@@ -152,9 +153,10 @@ pub async fn discover<C: Fn() -> u64 + Sync>(
             }
         };
         let absent = is_absent(&result);
+        let failed = is_failed_read(&result);
         probed.push(id.clone());
         discovery.chats.push((id.clone(), result));
-        if !absent {
+        if !absent && !failed {
             discovery.read.push(id);
             discovery.read_started_ms = Some(read_started_ms);
             break;
@@ -168,6 +170,12 @@ pub async fn discover<C: Fn() -> u64 + Sync>(
 /// not a read of the chat: it leaves the chat and the account read times as they were.
 pub fn is_absent(result: &Result<Option<ConversationSnapshot>, PassiveError>) -> bool {
     matches!(result, Ok(None))
+}
+
+/// Pure: whether a chat read failed on the bridge or the browser (transport). Such a chat is not read:
+/// it takes a penalty stamp, and the sweep goes on with the next allowed chat.
+pub fn is_failed_read(result: &Result<Option<ConversationSnapshot>, PassiveError>) -> bool {
+    matches!(result, Err(PassiveError::Transport))
 }
 
 #[cfg(test)]
@@ -225,6 +233,23 @@ mod tests {
         ];
         for (result, expected) in cases {
             assert_eq!(is_absent(&result), expected, "{result:?}");
+        }
+    }
+
+    #[test]
+    fn autopilot_discovery_failed_read_table() {
+        let snapshot = ConversationSnapshot { messages: Vec::new(), omitted: None, contiguous_tail_start: None };
+        let cases: Vec<(Result<Option<ConversationSnapshot>, PassiveError>, bool)> = vec![
+            (Err(PassiveError::Transport), true),
+            (Ok(None), false),
+            (Ok(Some(snapshot)), false),
+            (Err(PassiveError::RateLimited(None)), false),
+            (Err(PassiveError::RateLimited(Some(240_000))), false),
+            (Err(PassiveError::AccountChanged), false),
+            (Err(PassiveError::Duplicate), false),
+        ];
+        for (result, expected) in cases {
+            assert_eq!(is_failed_read(&result), expected, "{result:?}");
         }
     }
 

@@ -107,6 +107,7 @@ mod tests {
                 Ok(Pace {
                     backoff: Backoff { failures: 2, until_ms: 5000 },
                     last_read_ms: BTreeMap::from([("a".to_owned(), 4000)]),
+                    last_failed_ms: BTreeMap::new(),
                     last_failure: None,
                 }),
             ),
@@ -115,6 +116,7 @@ mod tests {
                 Ok(Pace {
                     backoff: Backoff { failures: 2, until_ms: 5000 },
                     last_read_ms: BTreeMap::from([("a".to_owned(), 4000)]),
+                    last_failed_ms: BTreeMap::new(),
                     last_failure: Some(FailureNote { reason: "Transport: read timed out after 60 s".into(), at_ms: 4500, chats: 2 }),
                 }),
             ),
@@ -141,6 +143,7 @@ mod tests {
         let escalated = Pace {
             backoff: Backoff { failures: 3, until_ms: 42_000 },
             last_read_ms: BTreeMap::from([("chat-1".to_owned(), 41_000)]),
+            last_failed_ms: BTreeMap::new(),
             last_failure: None,
         };
         store.save("maha", &escalated).unwrap();
