@@ -21,24 +21,10 @@
 Релиз до этой правки не читает `history.jsonl`: старые завершённые задания не видны, и защита от повтора для них не действует. При остановленном сервисе верните их в общий файл:
 
 ```sh
-python3 - state.workflow-jobs.json state.workflow-jobs.history.jsonl <<'PY'
-import json, os, sys
-store, history = sys.argv[1:]
-jobs = {}
-for line in open(history):
-    try: job = json.loads(line)
-    except ValueError: continue
-    jobs[job["id"]] = job
-for job in json.load(open(store))["jobs"]:
-    jobs.pop(job["id"], None); jobs[job["id"]] = job
-os.umask(0o077)
-with open(store + ".merged", "w") as out:
-    json.dump({"jobs": list(jobs.values())}, out, ensure_ascii=False, separators=(",", ":"))
-    out.flush(); os.fsync(out.fileno())
-os.replace(store + ".merged", store)
-os.rename(history, history + ".merged")
-PY
+python3 deploy/fleet/merge-job-history.py ~/herder-artifacts/installed-v1/herder-owner-home/authority/state.workflow-jobs.json
 ```
+
+Слияние можно выполнить и позже, когда старый релиз уже поработал: его новые и изменённые задания важнее архивных строк, дублей не будет (`tests/native/test_merge_job_history.py`). Возврат на новый релиз слияния не требует: он читает оба файла.
 
 ## Как повторить замер
 
