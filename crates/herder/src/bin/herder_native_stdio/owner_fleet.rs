@@ -29,8 +29,11 @@ fn partial_reads_keep_healthy_owners_but_never_mask_access_denial() {
         ("owner_read_cooling_down", true),
         ("source_unavailable", true),
         ("scope_unavailable", true),
+        ("invalid_source_response", true),
+        ("a_code_only_a_new_adapter_knows", true),
         ("unauthorized", false),
         ("invalid_cursor", false),
+        ("unsupported_scope", false),
     ] {
         assert_eq!(optional_read_error(Some(code)), partial, "{code}");
     }
@@ -106,27 +109,27 @@ fn owner_is_trusted_and_only_delay_is_excluded_from_cursor() {
 }
 
 /// A read that failed on one instance must not discard the other instances'
-/// data. Every one of these codes means "this source has no verified read
-/// result right now", never "the whole fleet is empty".
+/// data, whatever its code: a new adapter brings codes nobody listed here.
+/// Only an answer about the request itself holds for every instance.
 pub(super) fn optional_read_error(code: Option<&str>) -> bool {
-    matches!(
-        code,
-        Some(
-            "node_busy"
-                | "owner_queue_full"
-                | "owner_queue_timeout"
-                | "owner_worker_unavailable"
-                | "owner_busy"
-                | "owner_read_timeout"
-                | "owner_read_cooling_down"
-                | "source_unavailable"
-                | "session_list_transport"
-                | "owner_adapter_unavailable"
-                | "scope_busy"
-                | "scope_unavailable"
-                | "policy_unavailable"
-                | "session_unavailable"
-                | "session_binding_changed"
+    code.is_some_and(|code| {
+        !matches!(
+            code,
+            "unauthorized"
+                | "forbidden"
+                | "invalid_request"
+                | "invalid_arguments"
+                | "invalid_cursor"
+                | "invalid_scope"
+                | "invalid_instance"
+                | "invalid_query"
+                | "invalid_limit"
+                | "invalid_inventory_filter"
+                | "unsupported_cursor"
+                | "unsupported_scope"
+                | "unsupported_format"
+                | "unsupported_inventory_filter"
+                | "owner_profile_mismatch"
         )
-    )
+    })
 }

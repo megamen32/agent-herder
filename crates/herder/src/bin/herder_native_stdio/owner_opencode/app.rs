@@ -115,19 +115,6 @@ impl ApplicationPort for App {
                 ));
             }
             if profile(&self.harness).web_inventory
-                && matches!(
-                    &request,
-                    catalog::Request::Sessions(catalog::Sessions::List { .. })
-                )
-            {
-                return Some(match super::super::claude_web_sessions::list().await {
-                    Ok(value) => rmcp::model::CallToolResult::structured(value),
-                    Err(code) => rmcp::model::CallToolResult::structured_error(
-                        serde_json::json!({"code":code,"effect":"none"}),
-                    ),
-                });
-            }
-            if profile(&self.harness).web_inventory
                 && let Some(result) = super::super::owner_claude::inventory(
                     identity,
                     &self.policy,
