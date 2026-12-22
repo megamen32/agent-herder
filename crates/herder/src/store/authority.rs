@@ -1,6 +1,8 @@
 //! Connection ownership for registered owner databases. Provisioning and migration
 //! tools which have not started an owner continue to use independent connections.
 use super::Writer;
+#[path = "authority_usage.rs"]
+mod usage;
 use rusqlite::{Connection, Error, OpenFlags, Result};
 use std::{
     collections::{HashMap, VecDeque},
@@ -422,6 +424,9 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         if let Some(pool) = &self.pool {
             slow("checkout", self.role, self.start, Some(self.site));
+            if self.role == Role::Writer {
+                usage::note(self.site, self.start.elapsed());
+            }
             pool.state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
