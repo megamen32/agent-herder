@@ -561,6 +561,13 @@ mod tests {
     }
 
     #[test]
+    fn composer_waits_thirty_seconds_for_a_page_that_loads_slowly() {
+        // Live (22.12, disk under pressure): a chat page drew its editor after ~30 s; 12 s refused it as editor_unavailable.
+        assert!(COMPOSER.contains("for (let i = 0; i < 300 && exact(target)"));
+        assert!(!COMPOSER.contains("for (let i = 0; i < 120 && exact(target)"));
+    }
+
+    #[test]
     fn regular_chat_mode_accepts_root_and_chat_routes_only() {
         assert!(regular_chat_url("https://chatgpt.com/"));
         assert!(regular_chat_url(
