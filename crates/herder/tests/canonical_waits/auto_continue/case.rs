@@ -4,6 +4,10 @@ use super::*;
 pub(super) enum Case {
     Continue,
     Stalled,
+    /// OpenCode runs its own agent loop: a finished answer without a marker is the result.
+    LoopFinished,
+    /// The agent finished without a marker, and after «продолжай» only asks what to continue.
+    Unclear,
     RepeatedFailure,
     Limit,
     Question,

@@ -100,6 +100,8 @@ pub struct History {
     pub order: i64,
     /// When the current run of checks without a page snapshot began; 0 when there is none.
     pub blind_since: u64,
+    /// Text of the answer continued from, for the parent when the reply only asks what to continue.
+    pub finished: Option<String>,
 }
 
 static DONE: LazyLock<Regex> = LazyLock::new(|| {
@@ -119,6 +121,12 @@ static DONE: LazyLock<Regex> = LazyLock::new(|| {
 static FAILURE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?im)^[\W_]*(?:ошибка|сбой|не удалось|не получилось|не могу|блокер|error|failed|failure|blocked|unable to|cannot|http [45]\d\d)(?:\b|_)").unwrap()
 });
+static WHAT_TO_CONTINUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)что (?:именно |конкретно |же )?(?:мне |вы хотите,? чтобы я |нужно |надо |следует )?продолж|(?:продолжать|продолжить) (?:нечего|не(?:чего|т ничего))|не понимаю,? что продолж|what (?:exactly |specifically )?(?:should i|do you want me to|would you like me to|to) (?:continue|proceed)|continue (?:with )?what|nothing (?:to|left to) continue",
+    )
+    .unwrap()
+});
 static OFFER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)^(?:продолж|continue|go on|proceed|go ahead)|(?:хотите|можно|стоит|нужно|должен ли я|могу ли я|хочу|shall i|should i|do you want me to|may i|can i|would you like me to)\b[^.?!\n]{0,24}\b(?:продолж|continue|go on|proceed|go ahead)",
@@ -133,6 +141,20 @@ fn offers_to_continue(answer: &str) -> bool {
         .split(['.', '!', '?', '？', '…', '\n'])
         .rfind(|part| part.chars().any(char::is_alphanumeric))
         .is_some_and(|last| OFFER.is_match(last.trim_start_matches(|c: char| !c.is_alphanumeric())))
+}
+
+/// A short reply that only asks what to continue, or says there is nothing to: the agent had
+/// already finished the answer it was continued from.
+pub fn asks_what_to_continue(answer: &str) -> bool {
+    answer.trim().chars().count() <= 400 && WHAT_TO_CONTINUE.is_match(answer)
+}
+
+/// The text the parent reads: the finished answer when the reply only asks what to continue.
+pub fn callback_text<'a>(answer: &'a str, history: &'a History) -> &'a str {
+    match &history.finished {
+        Some(finished) if history.continued > 0 && asks_what_to_continue(answer) => finished,
+        _ => answer,
+    }
 }
 
 /// A final report marker, a pull request link or an explicit completion counts as done.
@@ -150,12 +172,16 @@ fn trailing_question(answer: &str) -> bool {
 }
 
 /// Decide the next step for the latest answer and return the history to persist.
-/// `digest` identifies the latest answer text.
+/// `digest` identifies the latest answer text. `continue_unmarked` is whether an answer
+/// without a completion report or an offer to go on is still continued: a single-turn
+/// harness stops after every reply, while a harness that runs its own agent loop
+/// finished the task when it ended the turn this way.
 pub fn plan(
     current: Observation<'_>,
     digest: &str,
     history: &History,
     max_continues: u32,
+    continue_unmarked: bool,
 ) -> (Plan, History) {
     if current.human_stop {
         return (Plan::Stop, History::default());
@@ -165,7 +191,9 @@ pub fn plan(
     }
     let repeated =
         history.fresh && history.continued > 0 && history.answer.as_deref() == Some(digest);
+    let unclear = history.fresh && history.continued > 0 && asks_what_to_continue(current.answer);
     if reports_done(current.answer)
+        || unclear
         || (repeated
             && !current.answer.trim().is_empty()
             && !trailing_question(current.answer)
@@ -208,7 +236,17 @@ pub fn plan(
         next.asked = true;
         return (Plan::Ask(reason), next);
     }
+    if !continue_unmarked && !offers_to_continue(current.answer) {
+        return (
+            Plan::Stop,
+            History {
+                order: history.order,
+                ..History::default()
+            },
+        );
+    }
     next.continued = history.continued + 1;
+    next.finished = Some(head(current.answer, 3000).to_owned());
     (Plan::Continue, next)
 }
 
@@ -331,7 +369,7 @@ pub fn after_delivery(history: &History, outcome: Pending) -> History {
         },
         attempts: 0,
         waits: 0,
-        ..*history
+        ..history.clone()
     }
 }
 
@@ -406,20 +444,25 @@ pub fn attempt_delay(attempts: u32, interval: u64) -> u64 {
     }
 }
 
+/// At most `max` bytes of `text`, cut on a character boundary.
+fn head(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// The store accepts 4096 bytes per question; keep whole characters.
 pub fn question(reason: Ask, answer: &str) -> String {
-    let head = match reason {
+    let lead = match reason {
         Ask::Question => "Агент ждёт ответа на вопрос.",
         Ask::Stalled => "Агент три хода подряд не продвигается после «продолжай».",
         Ask::Exhausted => "Агент не сообщил о готовности после предела автопродолжений.",
     };
-    let mut end = answer.len().min(3000);
-    while !answer.is_char_boundary(end) {
-        end -= 1;
-    }
     format!(
-        "{head} Автопродолжение остановлено. Последнее сообщение:\n{tail}",
-        tail = &answer[..end]
+        "{lead} Автопродолжение остановлено. Последнее сообщение:\n{tail}",
+        tail = head(answer, 3000)
     )
 }
 

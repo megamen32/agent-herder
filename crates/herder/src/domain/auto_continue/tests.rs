@@ -484,7 +484,14 @@ fn plan_covers_every_outcome() {
             ),
         ),
     ] {
-        let actual = plan(current, digest, history, max);
+        let mut actual = plan(current, digest, history, max, true);
+        // A continuation remembers the answer it continues; the table checks the rest.
+        let finished = actual.1.finished.take();
+        assert_eq!(
+            finished.is_some(),
+            actual.0 == Plan::Continue || history.finished.is_some() && actual.0 != Plan::Stop,
+            "{name}"
+        );
         assert_eq!(actual, expected, "{name}");
         if matches!(actual.0, Plan::Continue | Plan::Ask(_)) {
             assert_eq!(actual.1.answer.as_deref(), Some(digest), "{name}");
@@ -674,6 +681,7 @@ fn a_finished_input_is_not_fresh_again_after_its_report() {
             ..History::default()
         },
         20,
+        true,
     );
     for (current, initial, expected) in [(7, Some(3), false), (7, None, false), (8, Some(3), true)]
     {

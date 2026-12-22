@@ -445,13 +445,14 @@ pub(super) fn admit(
         &hex(&Sha256::digest(answer.as_bytes())),
         &s.auto,
         turn.max,
+        !idle_only,
     );
     record_readiness(
         writer,
         &turn.session,
         intent,
         turn.now,
-        finished_readiness(plan, answer, idle_only),
+        finished_readiness(plan, policy::callback_text(answer, &s.auto), idle_only),
     );
     let asked = std::mem::replace(&mut s.auto, history).asked;
     s.due = turn
