@@ -158,6 +158,11 @@ def delivery_steps(stack, bins, home, case, fixture, setup):
     mutate(rpc, "deliver_message", {"session_ref": session, "mode": "queue", "message": FOLLOWUP,
                                     "request_key": "second-input"})
     after_second = transcript(rpc, session)
+    # An ask on a chat with no tab of ours learns that the reply is final only from this field of the page (22.12: the
+    # field was missing on the runner's real route and the ask never completed).
+    page = tool(rpc, "session_messages", session_ref=session)["page"]
+    replies = [row["id"] for row in page["messages"] if row["role"] == "assistant"]
+    exact(page.get("ended_message_ids"), replies, "the page names every finished reply as final")
     snapshot = fixture.call("snapshot")
     sends = snapshot["sends"]
     exact(len(sends), 2, "fixture submits")
