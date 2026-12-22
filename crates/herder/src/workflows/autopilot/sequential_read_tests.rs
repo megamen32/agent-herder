@@ -27,8 +27,9 @@ const CHATS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
 /// How every read step of the fake answers.
 #[derive(Clone, Copy)]
 enum Reply {
-    /// The tab is open but no longer holds the chat: the read is `Absent`, with no failure.
-    Absent,
+    /// The tab holds the chat, but the account check refuses it: an attempted read (`AccountChanged`),
+    /// not pressure. An absent tab is not a read and would not stamp the chat, so the pacing needs this.
+    Refused,
     /// The provider refuses with a retry: the read is `RateLimited`.
     RateLimited { retry_after_ms: u64 },
 }
@@ -44,6 +45,7 @@ struct Hold {
 /// checked for overlap.
 struct Turns {
     reply: Reply,
+    claimed: Mutex<String>,
     clock: Arc<AtomicU64>,
     in_flight: AtomicU64,
     overlaps: AtomicU64,
@@ -56,6 +58,7 @@ impl Turns {
     fn new(reply: Reply) -> Arc<Self> {
         Arc::new(Self {
             reply,
+            claimed: Mutex::new(String::new()),
             clock: Arc::new(AtomicU64::new(0)),
             in_flight: AtomicU64::new(0),
             overlaps: AtomicU64::new(0),
@@ -112,6 +115,7 @@ impl BrowserMcp for Turns {
         if tool == "browser_tab_claim" {
             let tab = usize::try_from(args["tabId"].as_u64().unwrap_or(0)).unwrap();
             let chat = CHATS[tab - 1].to_owned();
+            *self.claimed.lock().unwrap() = chat.clone();
             self.reads.lock().unwrap().push((self.clock.load(Ordering::SeqCst), chat));
         }
         let held = self.hold.lock().unwrap().take();
@@ -126,9 +130,12 @@ impl BrowserMcp for Turns {
                 retry_after_ms: Some(retry_after_ms),
                 message: "owner_read_cooling_down".into(),
             }),
-            // The tab is claimed, and its page is on the root: the chat is no longer open there, so the read is Absent.
             (_, "browser_tab_claim") => Ok(json!({"tabId": args["tabId"], "leaseId": "lease", "sessionId": "session"})),
-            (_, "browser_cdp") => Ok(json!({"result": {"value": {"origin": "https://chatgpt.com", "path": "/", "href": "https://chatgpt.com/"}}})),
+            // The claimed page shows its own chat; the account check then refuses it.
+            (_, "browser_cdp") => {
+                let chat = self.claimed.lock().unwrap().clone();
+                Ok(json!({"result": {"value": {"origin": "https://chatgpt.com", "path": format!("/c/{chat}"), "href": format!("https://chatgpt.com/c/{chat}")}}}))
+            }
             _ => Ok(json!({})),
         };
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -199,7 +206,7 @@ fn chats(names: &[&str]) -> Vec<String> {
 #[test]
 fn autopilot_sequential_one_read_per_tick_visits_every_chat_stalest_first() {
     let store = Store::default();
-    let bridge = Turns::new(Reply::Absent);
+    let bridge = Turns::new(Reply::Refused);
     let mut per_tick = Vec::new();
     for tick in 0..7u64 {
         let before = bridge.reads().len();
@@ -214,7 +221,7 @@ fn autopilot_sequential_one_read_per_tick_visits_every_chat_stalest_first() {
 #[test]
 fn autopilot_sequential_reads_keep_the_account_gap_and_never_overlap() {
     let store = Store::default();
-    let bridge = Turns::new(Reply::Absent);
+    let bridge = Turns::new(Reply::Refused);
     for tick in 0..6u64 {
         tick_at(&store, &bridge, tick * READ_GAP_MS);
     }
@@ -230,7 +237,7 @@ fn autopilot_sequential_reads_keep_the_account_gap_and_never_overlap() {
 fn autopilot_sequential_two_overlapping_ticks_read_once_and_never_overlap() {
     let store = Arc::new(Store::default());
     let turn = Arc::new(tokio::sync::Mutex::new(()));
-    let bridge = Turns::new(Reply::Absent);
+    let bridge = Turns::new(Reply::Refused);
     let (first, release) = held_sweep(&store, &turn, &bridge);
     let steps_while_held = bridge.steps();
     let second = cron::tick(true, &*store, clock_of(&bridge), &*turn, bridge.clone(), identity(), "maha", "acct", &[]);
@@ -251,7 +258,7 @@ fn autopilot_sequential_two_overlapping_ticks_read_once_and_never_overlap() {
 fn autopilot_sequential_a_tick_that_waited_for_the_turn_stamps_its_read_at_the_clock_after_the_wait() {
     let store = Arc::new(Store::default());
     let turn = Arc::new(tokio::sync::Mutex::new(()));
-    let bridge = Turns::new(Reply::Absent);
+    let bridge = Turns::new(Reply::Refused);
     // The first sweep reads "a" at 0 s and holds the turn inside that read.
     bridge.set(0);
     let (first, release) = held_sweep(&store, &turn, &bridge);
@@ -281,7 +288,7 @@ fn autopilot_sequential_first_tick_after_a_pause_reads_exactly_one_chat() {
         "maha".into(),
         Pace { backoff: Backoff { failures: 3, until_ms: 300_000 }, ..Pace::default() },
     );
-    let bridge = Turns::new(Reply::Absent);
+    let bridge = Turns::new(Reply::Refused);
     tick_at(&store, &bridge, 300_000);
     assert_eq!(bridge.reads().len(), 1, "the pause has ended: one chat, not six");
     assert_eq!(bridge.reads()[0].1, "a", "the stalest chat (all never read: the first by id)");
