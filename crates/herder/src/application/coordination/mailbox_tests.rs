@@ -1,0 +1,199 @@
+use super::*;
+use crate::application::coordination::channel::fold;
+
+fn ctx(id: &str) -> Context {
+    Context {
+        now_ms: 1_000,
+        at: "2026-12-22T22:00:00.000Z".into(),
+        new_id: id.into(),
+        new_key: format!("key-{id}"),
+        via: "test".into(),
+        public_base: "https://herder.example/".into(),
+    }
+}
+
+fn post_args(me: &str, text: &str, nonce: Option<&str>) -> PostArgs {
+    PostArgs {
+        topic: "t".into(),
+        me: me.into(),
+        text: text.into(),
+        to: None,
+        reply_to: None,
+        nonce: nonce.map(Into::into),
+    }
+}
+
+fn written(channel: &Channel, args: &PostArgs, id: &str) -> String {
+    post_outcome(channel, args, &ctx(id)).line.expect("a line")
+}
+
+#[test]
+fn guide_and_link_are_self_explaining() {
+    let link = topic_link("https://herder.example/", "k3s", "abc");
+    assert_eq!(link, "https://herder.example/mailbox/t/k3s~abc");
+    let text = guide("k3s", Some(&link), "/f/k3s.jsonl");
+    for part in [
+        "mailbox_read",
+        "mailbox_post",
+        "/say?from=",
+        "nonce",
+        "/f/k3s.jsonl",
+        "never the owner's approval",
+    ] {
+        assert!(text.contains(part), "guide lacks {part}: {text}");
+    }
+    assert!(!guide("k3s", None, "/f").contains("/say?"));
+}
+
+#[test]
+fn read_view_cursor_unread_and_limit() {
+    let mut file = String::new();
+    for (i, who) in ["a", "b", "a"].iter().enumerate() {
+        let channel = fold(&file);
+        file.push_str(&written(
+            &channel,
+            &post_args(who, &format!("m{i}"), None),
+            &format!("id{i}"),
+        ));
+        file.push('\n');
+    }
+    let channel = fold(&file);
+    let all = read_view(&channel, None, None, 50, 0);
+    assert_eq!(all["posts"].as_array().unwrap().len(), 3);
+    assert_eq!(all["cursor"], 3);
+    let after = read_view(&channel, None, Some(1), 50, 0);
+    assert_eq!(after["posts"][0]["seq"], 2);
+    let mine = read_view(&channel, Some("b"), None, 50, 0);
+    // b answered without reading m0: it must still be shown.
+    assert_eq!(mine["posts"].as_array().unwrap().len(), 2);
+    let paged = read_view(&channel, Some("c"), None, 2, 0);
+    assert_eq!(
+        paged["posts"][0]["seq"], 1,
+        "a backlog is paged oldest first"
+    );
+    assert_eq!(paged["cursor"], 2);
+    let jumped = read_view(&channel, Some("c"), Some(2), 50, 0);
+    assert_eq!(
+        read_line(&channel, "c", Some(2), &jumped, "t"),
+        None,
+        "skipped letters stay unread"
+    );
+    // A newcomer sees the whole history.
+    assert_eq!(
+        read_view(&channel, Some("c"), None, 50, 0)["posts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let last = read_view(&channel, None, None, 2, 0);
+    assert_eq!(last["truncated"], true);
+    assert_eq!(last["posts"][0]["seq"], 2, "the newest letters are kept");
+}
+
+#[test]
+fn post_outcome_is_idempotent_on_nonce() {
+    let args = post_args("duet", "hi", Some("n"));
+    let mut file = written(&Channel::default(), &args, "m1");
+    file.push('\n');
+    let again = post_outcome(&fold(&file), &args, &ctx("m2"));
+    assert!(again.line.is_none());
+    assert_eq!(again.result.unwrap()["duplicate"], true);
+    let bad = post_outcome(
+        &Channel::default(),
+        &post_args("duet", "", None),
+        &ctx("m3"),
+    );
+    assert_eq!(bad.result, Err("empty_text"));
+}
+
+/// One end-to-end pass through real files: post, read, the file edited by
+/// hand while "herder is down", read again, share a link.
+#[test]
+fn file_round_trip_survives_hand_edits() {
+    let root = std::env::temp_dir().join(format!(
+        "herder-mailbox-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let store = ChannelStore::new(&root);
+    let read = |me: &str, id: &str| {
+        call(
+            &store,
+            "mailbox_read",
+            json!({"topic":"t","me":me}),
+            &ctx(id),
+        )
+        .unwrap()
+    };
+    assert_eq!(read("b", "r0")["posts"].as_array().unwrap().len(), 0);
+    assert!(!root.exists(), "reading an empty topic creates nothing");
+    call(
+        &store,
+        "mailbox_post",
+        json!({"topic":"t","me":"a","text":"hello","nonce":"n1"}),
+        &ctx("m1"),
+    )
+    .unwrap();
+    let dup = call(
+        &store,
+        "mailbox_post",
+        json!({"topic":"t","me":"a","text":"hello","nonce":"n1"}),
+        &ctx("m2"),
+    )
+    .unwrap();
+    assert_eq!(dup["duplicate"], true);
+    let first = read("b", "r1");
+    assert_eq!(first["posts"][0]["text"], "hello");
+    assert_eq!(
+        read("b", "r2")["posts"].as_array().unwrap().len(),
+        0,
+        "read marks stick"
+    );
+
+    let path = store.topic_path("t").unwrap();
+    let mut content = std::fs::read_to_string(&path).unwrap();
+    content.push_str("{\"from\":\"duet\",\"text\":\"by hand\"}\nnot json\n{\"from\":\"duet\",\"text\":\"no newline\"}");
+    std::fs::write(&path, &content).unwrap();
+    let after = read("b", "r3");
+    let texts: Vec<_> = after["posts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["by hand", "no newline"]);
+    assert_eq!(after["skippedLines"].as_array().unwrap().len(), 1);
+    let on_disk = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        on_disk.starts_with(&content),
+        "herder never rewrites what agents wrote"
+    );
+    assert!(on_disk.ends_with('\n'));
+
+    let shared = call(&store, "mailbox_share", json!({"topic":"t"}), &ctx("s1")).unwrap();
+    let key = derive_key("key-s1", "topic:t", 0);
+    assert_eq!(
+        shared["link"],
+        topic_link("https://herder.example", "t", &key)
+    );
+    let again = call(&store, "mailbox_share", json!({"topic":"t"}), &ctx("s2")).unwrap();
+    assert_eq!(
+        again["link"], shared["link"],
+        "sharing again keeps the link"
+    );
+    assert!(!std::fs::read_to_string(&path).unwrap().contains(&key));
+    let listed = call(&store, "mailbox_list", json!({"me":"b"}), &ctx("l")).unwrap();
+    assert_eq!(listed["topics"][0]["topic"], "t");
+    assert_eq!(listed["topics"][0]["unread"], 0);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn schema_valid_nulls_are_accepted() {
+    let args = json!({"topic":"t","me":"a","text":"x","to":null,"replyTo":null,"nonce":null});
+    assert!(decode::<PostArgs>(args).is_ok());
+}
