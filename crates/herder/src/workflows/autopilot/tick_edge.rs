@@ -217,45 +217,53 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
             cron::Outcome::Swept(sweep) => sweep,
         };
         swept = true;
-        // A paused account settles no chat: the failed reads of this sweep send nothing and write nothing.
-        // The sweep that starts the pause still warns about each chat, then names the pause and its reason.
-        if cron::paused_after_sweep(&sweep) {
-            warnings.extend(cron::paused_sweep_warnings(&account.profile, &sweep));
-            continue;
-        }
+        // A paused account keeps its pause, but the chats read successfully in this sweep are still settled
+        // (`cron::settles`); the failed reads send nothing and write nothing.
+        let paused = cron::paused_after_sweep(&sweep);
         // The first listed sweep of an account stores its chats as the baseline. Those chats keep the
         // first-observation exemption; a chat first seen later is new and its history is read.
         // The baseline holds every listed chat, the ones waiting for their turn included.
         let listed = baseline::listed_chats(&listed_chats(&sweep));
         let stored = baselines.load(&account.profile).map_err(|error| error.to_string())?;
         let fresh = baseline::first_sweep(stored.as_ref(), now_ms, listed.as_deref());
-        if let Some(created) = &fresh
-            && let Err(error) = baselines.save(&account.profile, created)
+        // A paused account saves no baseline; the unsaved one still judges the settles of this sweep.
+        if let Some(created) = cron::baseline_to_save(paused, fresh.clone())
+            && let Err(error) = baselines.save(&account.profile, &created)
         {
             warnings.push(format!("autopilot account {}: baseline not saved: {error}", account.profile));
         }
         let known = fresh.or(stored);
         let definition = selected(&app.workflows)?;
-        let runs = production_ask::run_views(app)?;
-        // The configured summarizer and leader are resolved through the owner's session registry on
-        // every sweep. The draft root comes from the instance profile, as its runner derives it, not
-        // from this process's HOME. An unresolved reference only warns, with the reason (fail open).
-        let resolver = role_chats::RegistryRoleChats {
-            db: app.session_db.clone(),
-            drafts: role_chats::draft_routes(&account.profile, &sources),
+        // The roles and the ask runs are read only when a chat is settled: a paused sweep settles its successful
+        // reads alone, and that settle needs them to skip role chats and to redrive asks. The configured summarizer
+        // and leader are resolved through the owner's session registry. The draft root comes from the instance
+        // profile, as its runner derives it, not from this process's HOME. An unresolved reference only warns,
+        // with the reason (fail open).
+        let (runs, role_ids) = if cron::needs_settle_context(paused, &sweep.found) {
+            let runs = production_ask::run_views(app)?;
+            let resolver = role_chats::RegistryRoleChats {
+                db: app.session_db.clone(),
+                drafts: role_chats::draft_routes(&account.profile, &sources),
+            };
+            let roles = role_chats::inspect_roles(&resolver, account);
+            warnings.extend(role_guard::unresolved_warning(&account.profile, &role_chats::unresolved_reasons(&roles)));
+            (runs, role_guard::role_chats(&role_chats::chats_of(&roles)))
+        } else {
+            (Vec::new(), Vec::new())
         };
-        let roles = role_chats::inspect_roles(&resolver, account);
-        warnings.extend(role_guard::unresolved_warning(&account.profile, &role_chats::unresolved_reasons(&roles)));
-        let role_ids = role_guard::role_chats(&role_chats::chats_of(&roles));
-        warnings.extend(visibility::sweep_warning(&account.profile, sweep.listed));
-        warnings.extend(visibility::waiting_warning(&account.profile, sweep.waiting.len()));
+        if paused {
+            warnings.extend(cron::paused_sweep_warnings(&account.profile, &sweep));
+        } else {
+            warnings.extend(visibility::sweep_warning(&account.profile, sweep.listed));
+            warnings.extend(visibility::waiting_warning(&account.profile, sweep.waiting.len()));
+            warnings.extend(cron::found_warnings(&account.profile, &sweep.found));
+        }
         let discovered = listed_chats(&sweep);
         let (to_settle, guard_warnings) = role_chats::settle_chats(&discovered, &role_ids);
         warnings.extend(guard_warnings);
         for found in &sweep.found {
-            warnings.extend(visibility::found_warning(&account.profile, found.chat.as_deref(), &found.result, found.detail.as_deref()));
             let Some(chat) = &found.chat else { continue };
-            if !to_settle.contains(chat) {
+            if !to_settle.contains(chat) || !cron::settles(paused, &found.result) {
                 continue;
             }
             let (_, chat_warnings) =
@@ -267,7 +275,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         // keeps the pending steps and the time limits it already has.
         let unobserved: Result<Option<ConversationSnapshot>, PassiveError> = Ok(None);
         for chat in &sweep.waiting {
-            if !to_settle.contains(chat) {
+            if paused || !to_settle.contains(chat) {
                 continue;
             }
             let (_, chat_warnings) =

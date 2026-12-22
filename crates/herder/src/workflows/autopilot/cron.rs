@@ -5,6 +5,7 @@
 use super::{
     ChatRecord,
     backoff::Backoff,
+    baseline::Baseline,
     cron_state::PaceStore,
     discovery::{self, Discovery, is_failed_read},
     failure_text,
@@ -89,7 +90,40 @@ pub struct Sweep {
 /// Pure: whether the account is still paused when the sweep ends. Judged at the sweep's own clock
 /// (`at_ms`, read under the turn), not at a clock read before the turn was waited for.
 pub fn paused_after_sweep(sweep: &Sweep) -> bool {
-    sweep.backoff.until_ms > sweep.at_ms
+    paused_at(&sweep.backoff, sweep.at_ms)
+}
+
+/// Pure: whether the pause `backoff` still holds the account at `at_ms`.
+pub fn paused_at(backoff: &Backoff, at_ms: u64) -> bool {
+    backoff.until_ms > at_ms
+}
+
+/// Pure: whether a chat's reading is settled by a sweep that leaves the account paused or not. The pause
+/// holds the account's next reads, not the reads this sweep already made: a paused account still settles
+/// the chats read successfully in it, and nothing else.
+pub fn settles(paused: bool, result: &Result<Option<ConversationSnapshot>, PassiveError>) -> bool {
+    !paused || matches!(result, Ok(Some(_)))
+}
+
+/// Pure: the baseline a sweep saves. A paused account saves none; its first listed sweep stays unsaved,
+/// so the next unpaused listed sweep creates the baseline. The unsaved baseline still judges the settles.
+pub fn baseline_to_save(paused: bool, fresh: Option<Baseline>) -> Option<Baseline> {
+    if paused { None } else { fresh }
+}
+
+/// Pure: whether the sweep needs the roles and the ask runs to settle a chat. An unpaused sweep always
+/// does. A paused one does only when it reads a chat successfully: only those chats are settled.
+pub fn needs_settle_context(paused: bool, found: &[Found]) -> bool {
+    !paused || found.iter().any(|item| item.chat.is_some() && settles(paused, &item.result))
+}
+
+/// Pure: the chats of a sweep whose read is processed, so only they take the read stamp. A read that
+/// is not settled (see `settles`) is not stamped as read, so the chat stays eligible for a later tick.
+pub fn processed_reads(paused: bool, found: &[Found], read: &[String]) -> Vec<String> {
+    read.iter()
+        .filter(|chat| found.iter().any(|item| item.chat.as_ref() == Some(*chat) && settles(paused, &item.result)))
+        .cloned()
+        .collect()
 }
 
 #[derive(Debug)]
@@ -132,14 +166,13 @@ pub fn active_chats(profile: &str, records: &[serde_json::Value]) -> Vec<String>
         .collect()
 }
 
-/// Pure: the pace to store after a sweep. The attempted reads are stamped so the same chat is not
-/// read again within its chat interval; the account pause follows the readings (see `pace::after_sweep`).
+/// Pure: the pace to store after a sweep. The processed reads are stamped so the same chat is not read
+/// again within its chat interval; the account pause is the one `pace::after_sweep` gives the readings.
 /// A sweep with pressure stores its failure; otherwise the last stored failure is kept.
 fn next_pace(
-    pace: Pace, now_ms: u64, readings: &[Reading], read: &[String], read_started_ms: u64, keep: &[String], failure: Option<FailureNote>,
+    pace: Pace, backoff: Backoff, read_started_ms: u64, processed: &[String], keep: &[String], failure: Option<FailureNote>,
 ) -> Pace {
-    let backoff = pace::after_sweep(&pace, now_ms, readings);
-    let stamped = pace::record_reads(pace, read_started_ms, read, keep);
+    let stamped = pace::record_reads(pace, read_started_ms, processed, keep);
     Pace { backoff, last_read_ms: stamped.last_read_ms, last_failed_ms: stamped.last_failed_ms, last_failure: failure.or(stamped.last_failure) }
 }
 
@@ -165,13 +198,19 @@ pub fn retained_read_keys(listed: Option<&[String]>, stored: &BTreeMap<String, u
     }
 }
 
+/// Pure: the warning of each read of a sweep, in sweep order.
+pub fn found_warnings(profile: &str, found: &[Found]) -> Vec<String> {
+    found
+        .iter()
+        .filter_map(|found| visibility::found_warning(profile, found.chat.as_deref(), &found.result, found.detail.as_deref()))
+        .collect()
+}
+
 /// Pure: the warnings of a sweep that leaves its account paused. Each chat keeps its own warning,
 /// then the pause line names the stored reason of the last failure.
 pub fn paused_sweep_warnings(profile: &str, sweep: &Sweep) -> Vec<String> {
-    sweep
-        .found
-        .iter()
-        .filter_map(|found| visibility::found_warning(profile, found.chat.as_deref(), &found.result, found.detail.as_deref()))
+    found_warnings(profile, &sweep.found)
+        .into_iter()
         .chain(std::iter::once(pace::paused_warning(profile, sweep.backoff.until_ms, sweep.last_failure.as_ref())))
         .collect()
 }
@@ -225,7 +264,10 @@ pub async fn tick<B: PaceStore, C: Fn() -> u64 + Sync>(
     let readings = sweep_readings(&found);
     let started_ms = read_started_ms.unwrap_or(ended_ms);
     let keep = retained_read_keys(listing.as_deref(), &pace::attempt_stamps(&pace));
-    let next = next_pace(pace.clone(), ended_ms, &readings, &read, started_ms, &keep, failure_note(&found, ended_ms));
+    // The pause and the stamps follow the same paused state: a read the paused account does not settle is not stamped.
+    let backoff = pace::after_sweep(&pace, ended_ms, &readings);
+    let processed = processed_reads(paused_at(&backoff, ended_ms), &found, &read);
+    let next = next_pace(pace.clone(), backoff, started_ms, &processed, &keep, failure_note(&found, ended_ms));
     let next = pace::record_failed(next, ended_ms, &failed_chats(&found), &keep);
     if next != pace {
         store.save(profile, &next)?;
@@ -235,3 +277,6 @@ pub async fn tick<B: PaceStore, C: Fn() -> u64 + Sync>(
 #[cfg(test)]
 #[path = "cron_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "mixed_sweep_tests.rs"]
+mod mixed_sweep_tests;
