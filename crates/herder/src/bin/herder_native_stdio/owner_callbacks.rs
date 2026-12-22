@@ -17,6 +17,8 @@ mod tree;
 mod select;
 #[path = "owner_callbacks/scan_pass.rs"]
 mod scan_pass;
+#[path = "owner_callbacks/read_backoff.rs"]
+mod read_backoff;
 #[path = "owner_callbacks/delivery.rs"]
 mod delivery;
 #[path = "owner_callbacks/spool.rs"]
