@@ -214,6 +214,21 @@ async fn read_in_opened_tab(config: &Config, remote: &str, session: &str, limit:
     .await
 }
 
+/// The newest tab of this profile that shows `remote`, attached when it is free and still on the chat. Tabs without
+/// our route label (read tabs, tabs opened by hand) are not what the conversation resolver chooses; opening another
+/// tab for each send left two tabs on one role chat.
+pub(super) async fn attach_showing(config: &Config, remote: &str) -> Option<Page> {
+    let tab = tab_showing(config, remote).await?;
+    let mut page = Page::attach(config, &format!("bezbrowser-tab-{tab}")).await.ok()?;
+    match page.on_route(config.provider, remote).await {
+        Ok(true) => Some(page),
+        _ => {
+            page.release().await;
+            None
+        }
+    }
+}
+
 /// A new tab of ours on `remote`, for a request that has to write to a chat nobody has open. Marked as a
 /// read-only tab so that eviction may close it once the chat is finished and untouched.
 pub(super) async fn open_chat_tab(config: &Config, remote: &str) -> Result<Page, RpcError> {

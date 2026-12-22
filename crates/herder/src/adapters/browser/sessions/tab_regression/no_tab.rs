@@ -133,6 +133,23 @@ async fn a_message_to_a_bound_chat_without_a_tab_opens_the_chat_in_a_new_tab_and
     sessions.close().await;
 }
 
+/// A tab that shows the chat but carries no route label of ours (a read tab, a tab opened by hand) is not what the
+/// conversation resolver picks, so every send used to open one more tab for the same chat (two tabs per role chat on
+/// maha, one of them on ChatGPT's "failed to open this chat" page, 22.12). The open tab is used.
+#[tokio::test]
+async fn a_send_to_a_chat_that_a_tab_already_shows_uses_that_tab_and_opens_none() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-dup");
+    *browser.chat_tab_says.lock().unwrap() = Some("hello".into());
+    let id = bound_draft(&config);
+    let mut sessions = Sessions::for_request(&config, &id, true).await.unwrap();
+    let receipt = sessions.send(&config, &id, "followup", "hello", &[], None, None).await;
+    assert_eq!(receipt.unwrap(), "receipt");
+    assert_eq!(browser.clicks.load(Ordering::SeqCst), 1);
+    assert_eq!(browser.created.load(Ordering::SeqCst), 0, "the chat has a tab: no second one");
+    sessions.close().await;
+}
+
 /// The runner keeps one `Sessions` for its whole life: a send to a chat nobody has open arrives at it
 /// after an earlier request has already set it up (the other tests build one for the request).
 #[tokio::test]
