@@ -13,6 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const GRACE_SECS: i64 = 30;
 /// Past this age an unknown send is left as it is.
 const WINDOW_SECS: i64 = 600;
+/// A writer that waited for the store inserts its row late, by minutes at worst.
+const SLACK_SECS: i64 = 3600;
 /// At most one background reconcile of a task per this period.
 const RETRY: Duration = Duration::from_secs(30);
 /// Bound on the tasks started from one tick.
@@ -21,11 +23,11 @@ const PER_TICK: usize = 4;
 /// The `created_at` bounds, in the store's second-precision UTC format, of the
 /// sends to reconcile now.
 fn window(now_secs: i64) -> Option<(String, String)> {
-    let at = |secs| {
-        chrono::DateTime::from_timestamp(secs, 0)
-            .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-    };
-    Some((at(now_secs - WINDOW_SECS)?, at(now_secs - GRACE_SECS)?))
+    Some((stamp(now_secs - WINDOW_SECS)?, stamp(now_secs - GRACE_SECS)?))
+}
+
+fn stamp(secs: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp(secs, 0).map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
 #[test]
@@ -36,11 +38,12 @@ fn only_sends_past_the_grace_and_inside_the_window_are_reconciled() {
     );
 }
 
-/// `created_at` has no index, but intents are inserted in its order: walk back
-/// from the newest row to the first one before the window and stop there.
+/// `created_at` has no index, but intents are inserted roughly in its order:
+/// walk back from the newest row and stop at the first one that is `SLACK_SECS`
+/// older than the window. Rows with another time format never end the walk.
 const RECENT_UNKNOWN: &str = "SELECT i.task_id, i.target FROM intents i
      JOIN session_bindings b ON b.session_ref=i.target
-     WHERE i.rowid > COALESCE((SELECT rowid FROM intents WHERE created_at<?4 ORDER BY rowid DESC LIMIT 1), 0)
+     WHERE i.rowid > COALESCE((SELECT rowid FROM intents WHERE created_at<?6 AND created_at GLOB '[0-9][0-9][0-9][0-9]-*' ORDER BY rowid DESC LIMIT 1), 0)
        AND i.principal=?1 AND b.node_ref=?2 AND b.instance_id=?3
        AND i.state IN ('admitted','unknown')
        AND i.created_at>=?4 AND i.created_at<=?5
@@ -52,10 +55,11 @@ fn recent_unknown(
     instance: &InstanceRef,
     oldest: &str,
     newest: &str,
+    stop: &str,
 ) -> rusqlite::Result<Vec<(String, String)>> {
     let mut stmt = connection.prepare(RECENT_UNKNOWN)?;
     stmt.query_map(
-        rusqlite::params![principal, instance.node.0, instance.instance_id, oldest, newest],
+        rusqlite::params![principal, instance.node.0, instance.instance_id, oldest, newest, stop],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
     .and_then(|rows| rows.collect())
@@ -78,7 +82,11 @@ fn the_search_for_unknown_sends_does_not_read_the_old_ones() {
            ('c','c','p','other','unknown','2026-12-16T10:22:00Z'),
            ('d','d','q','s','unknown','2026-12-16T10:23:00Z'),
            ('e','e','p','s','admitted','2026-12-16T10:24:00Z'),
-           ('f','f','p','s','unknown','2026-12-16T10:29:30Z');",
+           ('f','f','p','s','unknown','2026-12-16T10:29:30Z'),
+           -- An enrollment stamps milliseconds, and a slow writer lands late:
+           -- neither ends the search before the sends above.
+           ('g','g','p','s','confirmed','1797416400000'),
+           ('h','h','p','s','confirmed','2026-12-16T10:16:00Z');",
     )
     .unwrap();
     let instance = InstanceRef { node: crate::domain::address::NodeRef("n".into()), instance_id: "i".into() };
@@ -86,7 +94,7 @@ fn the_search_for_unknown_sends_does_not_read_the_old_ones() {
     let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = steps.clone();
     db.progress_handler(1, Some(move || { seen.fetch_add(1, Ordering::Relaxed); false }));
-    let rows = recent_unknown(&db, "p", &instance, &oldest, &newest).unwrap();
+    let rows = recent_unknown(&db, "p", &instance, &oldest, &newest, &stamp(1_797_416_980 - WINDOW_SECS - SLACK_SECS).unwrap()).unwrap();
     assert_eq!(rows, [("e".into(), "s".into()), ("a".into(), "s".into())]);
     let steps = steps.load(Ordering::Relaxed);
     assert!(steps < 1000, "the query took {steps} steps over the whole store");
@@ -140,7 +148,10 @@ impl WaitAutomationApplication {
             return;
         };
         let instance = &self.source.instance;
-        let Ok(rows) = self.unknown_sends(principal, instance, &oldest, &newest) else {
+        let Some(stop) = stamp(now - WINDOW_SECS - SLACK_SECS) else {
+            return;
+        };
+        let Ok(rows) = self.unknown_sends(principal, instance, &oldest, &newest, &stop) else {
             return;
         };
         let tasks = {
@@ -172,9 +183,10 @@ impl WaitAutomationApplication {
         instance: &InstanceRef,
         oldest: &str,
         newest: &str,
+        stop: &str,
     ) -> Result<Vec<(String, String)>> {
         let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
-        recent_unknown(writer.connection(), principal, instance, oldest, newest)
+        recent_unknown(writer.connection(), principal, instance, oldest, newest, stop)
             .map_err(|_| "store_unavailable")
     }
 }
