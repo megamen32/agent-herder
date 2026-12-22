@@ -196,4 +196,5 @@
 
 ### Tab capacity vs the autopilot (22.12)
 - ChatGPT profile tab limit is 12 (was 8): at eight, a chat created for the autopilot lost its tab to capacity eviction before the autopilot's one-chat-per-sweep read reached it (maha -8, `tab-capacity.log` 06:12:45Z `close … (Unread)`).
-- Proposed: the autopilot writes its active chats into the profile (a "protected chats" record) and capacity eviction never closes those; the autopilot reads a chat right after its create, while the tab still exists. Until then the limit is the only guard.
+- Done (22.12): the autopilot publishes the chats it still works through (open run, queued start or run state) as a pin set per browser in the shared runtime directory (`adapters/browser/tab_pins.rs`, ten-minute deadline, refreshed every tick); capacity eviction never closes a pinned tab and asks the owner when only pinned tabs remain.
+- Proposed (B): discovery reads a bound chat that has no tab through a short-lived read tab (as the ask does), not only the chats open in the profile; needed after a browser restart, which loses every tab. Watch the 429 budget (`read_gap`).

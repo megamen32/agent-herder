@@ -14,6 +14,7 @@ mod tab_choice;
 mod tab_memory;
 #[cfg(unix)]
 mod tab_open;
+pub mod tab_pins;
 #[cfg(unix)]
 mod tab_room;
 pub(crate) mod page;

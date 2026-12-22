@@ -41,6 +41,8 @@ pub(super) enum Use {
     Unread,
     /// Not provably herder's: the owner's own tab or one herder forgot.
     Foreign,
+    /// A conversation a caller of herder says it still needs open (see `tab_pins`): never closed to make room.
+    Pinned,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,14 +75,14 @@ fn rank(used: Use) -> u8 {
         Use::Read => 1,
         Use::Unread => 2,
         Use::Foreign => 3,
-        Use::Anchor | Use::Reserved => 4,
+        Use::Anchor | Use::Reserved | Use::Pinned => 4,
     }
 }
 
 /// Anchors and reserved drafts never go. A live lease blocks a tab unless it is
 /// herder's own on a finished conversation: that lease is released before the close.
 fn evictable(slot: &Slot) -> bool {
-    !matches!(slot.used, Use::Anchor | Use::Reserved)
+    !matches!(slot.used, Use::Anchor | Use::Reserved | Use::Pinned)
         && match slot.lease {
             Lease::Free | Lease::Expired => true,
             Lease::Herder => slot.used == Use::Read && slot.lease_id.is_some(),
@@ -247,6 +249,7 @@ fn state(slot: &Slot) -> &'static str {
     match (slot.used, slot.lease) {
         (Use::Anchor, _) => "anchor",
         (Use::Reserved, _) => "reserved",
+        (Use::Pinned, _) => "pinned",
         (Use::Read, Lease::Live | Lease::Herder) => "leased",
         (Use::Read, _) => "read",
         (Use::Unread, Lease::Live | Lease::Herder) => "answering_leased",
@@ -264,7 +267,7 @@ fn ask_rank(slot: &Slot) -> (u64, u8, u64) {
     let class = match slot.used {
         Use::Reserved => 0,
         Use::Read | Use::Home => 1,
-        Use::Unread | Use::Foreign | Use::Anchor => 2,
+        Use::Unread | Use::Foreign | Use::Anchor | Use::Pinned => 2,
     };
     (slot.read_at, class, slot.id)
 }

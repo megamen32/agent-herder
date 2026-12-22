@@ -70,7 +70,7 @@ fn now() -> u64 {
 }
 
 #[cfg(not(test))]
-fn shared_root() -> Option<std::path::PathBuf> {
+pub(crate) fn shared_root() -> Option<std::path::PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let uid = unsafe { libc::geteuid() };
     let runtime = std::path::PathBuf::from(format!("/run/user/{uid}"));
