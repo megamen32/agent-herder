@@ -32,7 +32,7 @@ fn status(store: &Store) -> Fallible<String> {
     });
     let me = records.iter().flat_map(|r| &r.rows).filter(|r| r.who == "сервис loadwatch" || r.what.starts_with("loadwatch"));
     let secs: f64 = records.iter().map(|r| r.secs).sum();
-    let own = me.map(|r| r.cpu_s).sum::<f64>() / secs.max(1.0) * 100.0;
+    let own = me.map(|r| r.cpu_s).fold(0.0, |a, b| a + b) / secs.max(1.0) * 100.0;
     let active = store.permits()?.iter().filter(|p| p.active(now)).count();
     Ok(format!("{}: {state}, {last}, сам ест {own:.1}% одного ядра, разрешений: {active}\n", hostname()))
 }

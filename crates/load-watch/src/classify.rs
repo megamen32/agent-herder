@@ -131,7 +131,14 @@ pub fn project(cwd: &str) -> Option<String> {
     if matches!(parts.first(), Some(&"home" | &"Users")) {
         parts.drain(..parts.len().min(2));
     }
-    parts.into_iter().find(|p| !HOLDERS.contains(p)).map(str::to_string)
+    if matches!(parts.first(), Some(&"proc" | &"sys" | &"dev" | &"run")) {
+        return None;
+    }
+    let name = parts.into_iter().find(|p| !HOLDERS.contains(p))?;
+    // Copies of a project, and temporary folders named with a random number.
+    let name = name.strip_suffix("-worktrees").or_else(|| name.strip_suffix("-wt")).unwrap_or(name);
+    let bare = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    Some(if name.len() - bare.len() >= 6 && !bare.is_empty() { bare } else { name }.to_string())
 }
 
 fn unescape_unit(name: &str) -> String {
@@ -175,6 +182,7 @@ fn owner(chain: &[Facts]) -> String {
             let bare = u.trim_end_matches(".scope").trim_start_matches("app-");
             format!("приложение {}", bare.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-'))
         }
+        None if me.cgroup.contains(":docker:") => "сборка образа docker".into(),
         None if !me.cgroup.is_empty() && me.cgroup != "/" => {
             format!("группа {}", unescape_unit(base(&me.cgroup)))
         }
@@ -250,6 +258,7 @@ mod tests {
             ("/user.slice/user-1000.slice/user@1000.service/init.scope", "systemd"),
             ("/system.slice/docker-6e0c2544349bc4ef35e970ac.scope", "контейнер 6e0c2544349b"),
             ("/k3scontrol.slice/k3scontrol-images.slice/runtime", "группа runtime"),
+            ("/system.slice/system.slice:docker:sgzrlgcb920lhiqd80vh33rq4", "сборка образа docker"),
         ];
         for (cgroup, who) in table {
             assert_eq!(label(&[f(cgroup, "/", &["/usr/bin/x"])]).who, who, "{cgroup}");
@@ -299,6 +308,9 @@ mod tests {
             ("/Users/user/Documents/site", Some("site")),
             ("/home/roomhacker", None),
             ("/", None),
+            ("/proc/4144/fdinfo", None),
+            ("/home/roomhacker/agents-projects/agent-herder-worktrees/load-watch", Some("agent-herder")),
+            ("/tmp/TestSameKeyBreak2052005258/001", Some("TestSameKeyBreak")),
         ];
         for (cwd, want) in table {
             assert_eq!(project(cwd).as_deref(), want, "{cwd}");
