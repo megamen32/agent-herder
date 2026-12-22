@@ -17,6 +17,7 @@ use super::{
     role_guard,
     roles::{self, Reservation},
     settings,
+    stale_active::{self, RunLookup},
     tick_loop::{self, Account},
     visibility,
 };
@@ -176,6 +177,16 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
     let (bound, skipped) = bezbrowser::plan(&accounts, &sources, crate::application::browser_mcp::load);
     let mut warnings = settings.warnings;
     warnings.extend(skipped);
+    // Stale starts are cleared before the sweep: a chat whose tab is closed is never settled, so this is
+    // the only place where its dead run releases its roles. A failed check only warns (fail open).
+    for account in &accounts {
+        match clear_stale_active(app, &account.profile, now_ms) {
+            Ok(chats) => warnings.extend(chats.iter().map(|chat| {
+                format!("autopilot account {}: chat {chat} had a stale run; its active start and roles were released", account.profile)
+            })),
+            Err(error) => warnings.push(format!("autopilot account {}: stale run check failed: {error}", account.profile)),
+        }
+    }
     let host = app.host.as_ref().ok_or("workflow host is unavailable")?;
     let store = WorkflowPace { repository: &app.workflows, workflow: WORKFLOW };
     let baselines = baseline::WorkflowBaseline { repository: &app.workflows, workflow: WORKFLOW };
@@ -286,6 +297,51 @@ fn active_chats(repository: &WorkflowRepository, profile: &str) -> io::Result<Ve
         .map(|state| state.value.clone())
         .collect();
     Ok(cron::active_chats(profile, &records))
+}
+
+/// Effect: the state of the job that runs the record's active start.
+fn run_lookup(app: &WorkflowApplication, record: &ChatRecord) -> RunLookup {
+    match record.active.as_ref().and_then(|active| active.run_id.as_deref()) {
+        None => RunLookup::NoRunId,
+        Some(id) => match app.jobs.get(id) {
+            Ok(Some(job)) => RunLookup::Job(job.state),
+            Ok(None) => RunLookup::NotFound,
+            Err(_) => RunLookup::Unread,
+        },
+    }
+}
+
+/// Effect: clears the stale active starts of one profile. Every record of the profile is checked, not
+/// only the chats with an open tab. Each clear is a CAS save of the record as it is loaded again, so a
+/// record that changed meanwhile is left to the next minute. Returns the chats that were cleared.
+pub(super) fn clear_stale_active(app: &WorkflowApplication, profile: &str, now_ms: u64) -> Result<Vec<String>, String> {
+    let file = app.workflows.read().map_err(|error| error.to_string())?;
+    let chats: Vec<String> = file
+        .state
+        .iter()
+        .filter(|state| state.workflow == WORKFLOW && state.key.starts_with("autopilot/chat/"))
+        .filter_map(|state| serde_json::from_value::<ChatRecord>(state.value.clone()).ok())
+        .filter(|record| record.profile == profile && record.active.is_some())
+        .map(|record| record.chat)
+        .collect();
+    if chats.is_empty() {
+        return Ok(Vec::new());
+    }
+    let definition = selected(&app.workflows)?;
+    let now_s = now_ms / 1000;
+    let mut cleared = Vec::new();
+    for chat in chats {
+        let edge = WorkflowEdge { application: app, selected: definition.clone(), profile, chat: &chat };
+        let (record, token) = edge.load(profile, &chat).map_err(|error| error.to_string())?;
+        let lookup = run_lookup(app, &record);
+        if !stale_active::is_stale(&lookup, stale_active::idle_seconds(&record, now_s)) {
+            continue;
+        }
+        if edge.compare_and_set(&stale_active::cleared(&record), token).map_err(|error| error.to_string())? {
+            cleared.push(chat);
+        }
+    }
+    Ok(cleared)
 }
 
 /// Effect: the reservations of every other chat record, as the CAS save sees them.
