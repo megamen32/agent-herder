@@ -540,8 +540,7 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
                 raise ValueError("rust_launch_snapshot_invalid")
             _, public_origin = launch_endpoint(old_dropin, Path(current["binary"]), old_runtime)
         port = args.port
-        # The public origin keeps the built-in OAuth door on; a loopback
-        # origin would leave the door unlocked.
+        # The public origin keeps the built-in OAuth door on (a loopback one unlocks it).
         public_origin = canonical_origin(public_origin or DEFAULT_PUBLIC_ORIGIN)
         auth_config = args.auth_config
         if auth_config is not None and not auth_config.is_absolute():
@@ -556,7 +555,7 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         if paired_transition:
             pair.require(bool(args.owner_profiles), "explicit_profiles_required")
             pair.preserve_launch_settings(pair.parse_launch(old_dropin, str(old_release / "herder-http")),
-                                          pair.parse_launch(command, str(binary)))
+                                          pair.parse_launch(command, str(binary)), pair.named_additions(args))
         config = (json.dumps({
             "sourceSha": args.sha, "runtime": "rust-http", "binary": str(binary),
             "binarySha256": manifest["binary_sha256"], "unit": args.unit, "port": port,
@@ -681,6 +680,7 @@ def main() -> int:
                         help="auth configuration file passed to herder-http; {\"mode\":\"none\"} keeps the built-in OAuth door off")
     parser.add_argument("--restart-cmd")
     parser.add_argument("--trusted-owner-profile", dest="owner_profiles", action="append")
+    parser.add_argument("--add-owner-profile", dest="add_owner_profiles", action="append", type=Path)
     parser.add_argument("--web-root", type=Path)
     parser.add_argument("--rollback", action="store_true")
     parser.add_argument("--same-revision-config", action="store_true")

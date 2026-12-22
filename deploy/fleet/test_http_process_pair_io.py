@@ -206,6 +206,56 @@ class Staging(unittest.TestCase):
                              (original_config, original_command, str(old_release)))
             self.assertIsNone(selections[live["generation"][0]])
 
+    def test_new_owner_profile_is_appended_only_when_named_and_rollback_drops_it(self):
+        extra = self.root / "claude.json"
+        extra.write_bytes(self.profile.read_bytes()); extra.chmod(0o500)
+        new = self.build(owner_profiles=[self.profile, extra]); old_sha = "b" * 40
+        old = builder.build_candidate(self.http, self.catalog, old_sha, 18787)
+        old_release = self.catalog / "releases" / old_sha
+        config, dropin, current = self.catalog / "node-config.json", self.root / "unit.conf", self.catalog / "current"
+        node = {"sourceSha": old_sha, "runtime": "rust-http", "binary": old["binary"],
+                "binarySha256": old["binary_sha256"], "unit": "test.service", "port": 18787}
+        original_config = (json.dumps(node, sort_keys=True) + "\n").encode()
+        original_command = rollout.render_service_command(Path(old["binary"]), 18787, [self.profile],
+                                                           Path("/web"), "https://example.test", Path("/auth"))
+        config.write_bytes(original_config); dropin.write_bytes(original_command); current.symlink_to(old_release)
+        live = {"binary": old["binary"], "generation": (1, "1" * 32)}
+        selections = {1: None}
+        def generation(unit, binary):
+            return live["generation"] if str(binary) == live["binary"] else None
+        def run(command, **kwargs):
+            if command == ["systemctl", "--user", "start", args.unit]:
+                selected_node = json.loads(config.read_bytes())
+                selected = rollout.pair.parse_launch(dropin.read_bytes(), selected_node["binary"])
+                pid = live["generation"][0] + 1
+                live.update(binary=selected_node["binary"], generation=(pid, str(pid) * 32))
+                selections[pid] = selected["process_config"]
+            return SimpleNamespace(returncode=0)
+        args = SimpleNamespace(fleet_dir=self.catalog, unit="test.service", sha=self.sha, previous_sha=old_sha,
+                               rollback=False, public_origin="https://example.test", port=18787,
+                               owner_profiles=[self.profile, extra], web_root=Path("/web"), auth_config=Path("/auth"),
+                               restart_cmd="restart-fixture", add_owner_profiles=[])
+        with mock.patch.object(rollout, "paths", return_value={"config": config, "dropin": dropin, "current": current}), \
+             mock.patch.object(rollout, "active_generation", side_effect=generation), \
+             mock.patch.object(rollout, "process_digest", return_value=new["binary_sha256"]), \
+             mock.patch.object(rollout, "process_config_selection", side_effect=lambda pid: selections[pid]), \
+             mock.patch.object(rollout, "quiesce_unit"), \
+             mock.patch.object(rollout, "mcp_ready", return_value=True), \
+             mock.patch.object(rollout.subprocess, "run", side_effect=run):
+            with self.assertRaisesRegex(ValueError, "public_configuration_changed"):
+                rollout.apply(args, mock.Mock())
+            self.assertEqual((config.read_bytes(), dropin.read_bytes()), (original_config, original_command))
+            args.add_owner_profiles = [extra]
+            rollout.apply(args, mock.Mock())
+            launch = rollout.pair.parse_launch(dropin.read_bytes(), json.loads(config.read_bytes())["binary"])
+            self.assertEqual(launch["profiles"], [str(self.profile), str(extra)])
+            args.sha, args.previous_sha, args.rollback = old_sha, self.sha, True
+            rollout.apply(args, mock.Mock())
+            # The old release does not know the new profile: rollback restores the previous drop-in without it.
+            self.assertEqual((config.read_bytes(), dropin.read_bytes(), os.readlink(current)),
+                             (original_config, original_command, str(old_release)))
+            self.assertNotIn(str(extra), dropin.read_text())
+
     def profile_alias(self):
         actual = self.root / "profile-target"; actual.mkdir(mode=0o700)
         target = actual / self.profile.name

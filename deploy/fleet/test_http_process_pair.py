@@ -137,6 +137,36 @@ class PairRules(unittest.TestCase):
         self.assertFalse(pair.only_runner_profile_swap([base + a + ".json"], ["/auth/profile-chatgpt-pro100-srv-" + b + ".json"]))
         self.assertFalse(pair.only_runner_profile_swap([other], [other, other]))
 
+    def test_explicitly_named_profiles_may_only_be_appended(self):
+        a, b = "a" * 64, "b" * 64
+        base = "/auth/profile-chatgpt-maha-srv-"
+        other, claude = "/auth/profile-opencode-production.json", "/auth/profile-claude-web.json"
+        prev = [other, base + a + ".json"]
+        launch = {"port": 18787, "profiles": prev, "auth_config": None, "web_root": "/web",
+                  "public_origin": "https://example.test", "process_config": None}
+        grown = dict(launch, profiles=[other, base + b + ".json", claude], process_config="/paired")
+        # Without the explicit flag the growth stays refused (the old guard is unchanged).
+        with self.assertRaises(ValueError): pair.preserve_launch_settings(launch, grown)
+        pair.preserve_launch_settings(launch, grown, added=[claude])
+        # Appending is also fine with no runner swap at all.
+        pair.preserve_launch_settings(launch, dict(launch, profiles=prev + [claude]), added=[claude])
+        refused = {
+            "not named": (dict(launch, profiles=prev + [claude]), ["/auth/other.json"]),
+            "inserted in front": (dict(launch, profiles=[claude] + prev), [claude]),
+            "inserted in the middle": (dict(launch, profiles=[other, claude, prev[1]]), [claude]),
+            "dropped existing": (dict(launch, profiles=[claude]), [claude]),
+            "replaced other profile": (dict(launch, profiles=["/auth/x.json", prev[1], claude]), [claude]),
+            "duplicate of existing": (dict(launch, profiles=prev + [other]), [other]),
+            "extra unnamed tail": (dict(launch, profiles=prev + [claude, "/auth/y.json"]), [claude]),
+            "relative path": (dict(launch, profiles=prev + ["rel.json"]), ["rel.json"]),
+        }
+        for name, (selected, added) in refused.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                pair.preserve_launch_settings(launch, selected, added=added)
+        # The other launch settings stay frozen even while a profile is added.
+        with self.assertRaises(ValueError):
+            pair.preserve_launch_settings(launch, dict(grown, port=1), added=[claude])
+
     def test_resource_authority_requires_its_preexisting_marker(self):
         m, c, p, o = fixture()
         o[c["resources"]["root"] + "/storage.json"] = {"kind": "missing"}
