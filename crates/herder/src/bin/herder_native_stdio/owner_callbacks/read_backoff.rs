@@ -1,8 +1,8 @@
-//! A ChatGPT child whose thread read keeps failing is read less and less often. The scan of a chat parent's children
+//! A polled child (ChatGPT) whose thread read keeps failing is read less and less often. The scan of a chat parent's children
 //! reads every bound chat on every tick, and each read of a chat that is not open is a tab opened by the browser
 //! runner (10-18 s when it fails). Dozens of stale children kept the serial runner busy all day and a `session_create`
 //! queued behind them timed out. A failure postpones the next read (30 s, doubling to 8 min); a good read clears it.
-use super::RegistrationKey;
+use super::{BoundOwner, RegistrationKey, profiles};
 use std::{collections::HashMap, sync::{Mutex, OnceLock}};
 
 const BASE_MS: u64 = 30_000;
@@ -21,6 +21,11 @@ pub(super) fn due(entry: Option<(u32, u64)>, now: u64) -> bool {
 /// Pure: the entry after one more read ended `ok` or not.
 pub(super) fn after(entry: Option<(u32, u64)>, ok: bool, now: u64) -> Option<(u32, u64)> {
     (!ok).then(|| (entry.map_or(0, |(failures, _)| failures).saturating_add(1), now))
+}
+
+/// An owner that has no event feed and no input polling is scanned by thread reads on every tick: those reads back off.
+pub(super) fn polled(owner: &BoundOwner) -> bool {
+    owner.callback_events.is_none() && !profiles::profile(&owner.harness).callback_inputs
 }
 
 fn book() -> &'static Mutex<HashMap<RegistrationKey, (u32, u64)>> {
