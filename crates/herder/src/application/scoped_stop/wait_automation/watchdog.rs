@@ -112,13 +112,13 @@ impl WaitAutomationApplication {
             && let Some(raw) = raw
         {
             if !control.watchdog_supported() {
-                eprintln!(
+                crate::application::log_queue::line(format!(
                     "stall watchdog disabled: transport lacks required observation or delivery support"
-                );
+                ));
                 return self;
             }
             let Some(targets) = parse_targets(raw) else {
-                eprintln!("Invalid AGENT_HERDER_STALL_WATCHDOG targets");
+                crate::application::log_queue::line(format!("Invalid AGENT_HERDER_STALL_WATCHDOG targets"));
                 return self;
             };
             // Fast turns can finish between ticks. Never wake old resting inputs on startup.
@@ -127,7 +127,7 @@ impl WaitAutomationApplication {
                     .query_row("SELECT coalesce(max(rowid),0) FROM intents", [], |r| r.get(0)).ok())
             } else { None };
             if crate::domain::auto_continue::tracks_boundary(caps.single_turn, caps.idle_continuation) && initial_order.is_none() {
-                eprintln!("stall watchdog: initial input order unavailable; watching observed turns only");
+                crate::application::log_queue::line(format!("stall watchdog: initial input order unavailable; watching observed turns only"));
             }
             self.watchdog = Some(Watchdog {
                 initial_order,
@@ -466,7 +466,7 @@ impl WaitAutomationApplication {
                 Selection::Skip => return Ok(()),
                 Selection::Defer(due) => {
                     if idle_only && observation.is_none() && !s.interrupted_sample {
-                        eprintln!("stall watchdog: no verified terminal answer; retrying observation");
+                        crate::application::log_queue::line(format!("stall watchdog: no verified terminal answer; retrying observation"));
                     }
                     s.interrupted_sample = true;
                     s.due = due;
@@ -479,7 +479,7 @@ impl WaitAutomationApplication {
             let reason = sample::classify(observation.as_ref(), expected.as_deref());
             if reason != sample::Reason::Bound && !idle_only {
                 let recorded = sample::unbound(&mut s, observation.as_ref(), now);
-                eprintln!("{}", sample::diagnostic(&session.0, reason, recorded));
+                crate::application::log_queue::line(format!("{}", sample::diagnostic(&session.0, reason, recorded)));
             }
             let observed = crate::domain::unobserved::observed(
                 observation.as_ref().and_then(|v| v["status"].as_str()),
@@ -487,7 +487,7 @@ impl WaitAutomationApplication {
             let mut need_history = None;
             let value = observation.clone().filter(|_| reason == sample::Reason::Bound).or_else(|| {
                 if idle_only && s.failures == 0 {
-                    eprintln!("stall watchdog: latest input receipt not confirmed; retrying observation");
+                    crate::application::log_queue::line(format!("stall watchdog: latest input receipt not confirmed; retrying observation"));
                 }
                 s.failures = (s.failures + 1).min(10);
                 if s.failures < 3 { return None; }

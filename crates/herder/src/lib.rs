@@ -100,6 +100,7 @@ pub mod application {
     pub mod browser_chat_parent;
     pub(crate) mod browser_mcp;
     pub mod cadence;
+    pub mod log_queue;
     pub mod claude_project_export;
     pub mod claude_web_parent;
     pub mod codex_cloud;

@@ -86,12 +86,12 @@ impl WaitAutomationApplication {
             Ok(targets) => {
                 for session in targets {
                     if let Err(code) = self.check_handoff(identity, &session).await {
-                        eprintln!("ChatGPT handoff watchdog: {code} owner={owner:?} stage=target");
+                        crate::application::log_queue::line(format!("ChatGPT handoff watchdog: {code} owner={owner:?} stage=target"));
                     }
                 }
             }
             Err(code) => {
-                eprintln!("ChatGPT handoff watchdog: {code} owner={owner:?} stage=discovery")
+                crate::application::log_queue::line(format!("ChatGPT handoff watchdog: {code} owner={owner:?} stage=discovery"))
             }
         }
     }

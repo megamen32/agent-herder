@@ -28,7 +28,7 @@ pub(super) fn skip_until(s: &State, session: &str, reason: Reason, observation: 
     let hint = retry_hint(observation);
     let due = retry(s, reason, hint, enabled, now, interval);
     if let Some(ms) = hint {
-        eprintln!("{}", rate_limit_note(session, ms, due.saturating_sub(now)));
+        crate::application::log_queue::line(format!("{}", rate_limit_note(session, ms, due.saturating_sub(now))));
     }
     due
 }
