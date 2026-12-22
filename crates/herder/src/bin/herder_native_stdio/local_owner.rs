@@ -56,6 +56,11 @@ mod outboxes;
 #[path = "owner_callbacks.rs"]
 mod owner_callbacks;
 
+/// The process was asked to stop: running parent-callback scans end after the child they are on.
+pub fn stop_callback_scans() {
+    owner_callbacks::stopping::request();
+}
+
 #[path = "transcript_archive.rs"]
 mod transcript_archive;
 

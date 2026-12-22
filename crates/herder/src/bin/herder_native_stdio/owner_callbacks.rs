@@ -19,6 +19,8 @@ mod select;
 mod scan_pass;
 #[path = "owner_callbacks/read_backoff.rs"]
 mod read_backoff;
+#[path = "owner_callbacks/stopping.rs"]
+pub(super) mod stopping;
 #[path = "owner_callbacks/delivery.rs"]
 mod delivery;
 #[path = "owner_callbacks/spool.rs"]
