@@ -142,18 +142,25 @@ pub fn stalest_first(listed: &[String], last_read_ms: &BTreeMap<String, u64>) ->
 /// listed chat is allowed by its own minimum interval. Otherwise the stalest allowed chat. `active`
 /// lists the chats with an open autopilot run, which have the shorter interval.
 pub fn pick_read(listed: &[String], state: &Pace, now_ms: u64, active: &[String]) -> Option<String> {
+    pick_read_skipping(listed, state, now_ms, active, &[])
+}
+
+/// Pure: `pick_read` without the `skipped` chats, which were already probed this tick without a read
+/// (an absent tab). They are not stamped, so they stay stalest; skipping them lets the next chat go.
+pub fn pick_read_skipping(listed: &[String], state: &Pace, now_ms: u64, active: &[String], skipped: &[String]) -> Option<String> {
     let last_any = state.last_read_ms.values().copied().max();
     if next_read_at(last_any, now_ms) > now_ms {
         return None;
     }
     stalest_first(listed, &state.last_read_ms)
         .into_iter()
+        .filter(|chat| !skipped.contains(chat))
         .find(|chat| may_read(state, chat, now_ms, active.contains(chat)))
 }
 
-/// Pure: the candidate chats that wait for a later tick: every candidate but the one picked.
-pub fn waiting_chats(candidates: &[String], picked: Option<&str>) -> Vec<String> {
-    candidates.iter().filter(|chat| Some(chat.as_str()) != picked).cloned().collect()
+/// Pure: the candidate chats that wait for a later tick: every candidate not touched this tick.
+pub fn waiting_chats(candidates: &[String], touched: &[String]) -> Vec<String> {
+    candidates.iter().filter(|chat| !touched.contains(chat)).cloned().collect()
 }
 
 /// Pure: the pace after a sweep that attempted `read` chats out of `listed` chats. Attempts are
@@ -402,6 +409,29 @@ mod tests {
     }
 
     #[test]
+    fn autopilot_pace_pick_read_skipping_table() {
+        let listed = ids(&["a", "b", "c"]);
+        let none: &[String] = &[];
+        let cases: Vec<(Pace, u64, Vec<&str>, Option<&str>)> = vec![
+            // Nothing skipped: the stalest chat, as pick_read.
+            (Pace::default(), 0, vec![], Some("a")),
+            // A probed absent chat is passed over; the next stalest chat is picked in the same tick.
+            (Pace::default(), 0, vec!["a"], Some("b")),
+            (Pace::default(), 0, vec!["a", "b"], Some("c")),
+            (Pace::default(), 0, vec!["a", "b", "c"], None),
+            // The account gap still holds, whatever is skipped.
+            (with_reads(&[("a", 0)]), 119_999, vec!["a"], None),
+            // A chat skipped at the gap's end is still stalest for the next tick: nothing was stamped.
+            (with_reads(&[("b", 0)]), 120_000, vec!["a"], Some("c")),
+            (with_reads(&[("b", 0), ("c", 0)]), 120_000, vec!["a"], None),
+        ];
+        for (state, now, skipped, expected) in cases {
+            let skipped = ids(&skipped);
+            assert_eq!(pick_read_skipping(&listed, &state, now, none, &skipped).as_deref(), expected, "state={state:?} now={now} skipped={skipped:?}");
+        }
+    }
+
+    #[test]
     fn autopilot_pace_pick_read_gives_an_open_run_its_shorter_interval() {
         let listed = ids(&["a", "b"]);
         let both_read_at_zero = with_reads(&[("a", 0), ("b", 0)]);
@@ -430,9 +460,10 @@ mod tests {
     #[test]
     fn autopilot_pace_waiting_chats_table() {
         let candidates = ids(&["a", "b", "c"]);
-        assert_eq!(waiting_chats(&candidates, Some("b")), ids(&["a", "c"]));
-        assert_eq!(waiting_chats(&candidates, None), ids(&["a", "b", "c"]));
-        assert_eq!(waiting_chats(&[], None), Vec::<String>::new());
+        assert_eq!(waiting_chats(&candidates, &ids(&["b"])), ids(&["a", "c"]));
+        assert_eq!(waiting_chats(&candidates, &ids(&["a", "b"])), ids(&["c"]));
+        assert_eq!(waiting_chats(&candidates, &[]), ids(&["a", "b", "c"]));
+        assert_eq!(waiting_chats(&[], &[]), Vec::<String>::new());
     }
 
     #[test]

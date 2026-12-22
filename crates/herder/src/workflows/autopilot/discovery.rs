@@ -64,7 +64,8 @@ impl ListingFailure {
 }
 
 /// What one account's listing settled: each read or duplicate chat with its result, the chats the
-/// listing named, and the chats a read was attempted on (throttled chats are neither).
+/// listing named, and the chats that were really read (an absent tab is probed, not read; throttled
+/// chats are neither).
 #[derive(Debug)]
 pub struct Discovery {
     pub chats: Vec<(String, Result<Option<ConversationSnapshot>, PassiveError>)>,
@@ -72,7 +73,8 @@ pub struct Discovery {
     pub read: Vec<String>,
     /// The detail of each chat read that ran out of its wait, by chat id.
     pub details: BTreeMap<String, String>,
-    /// Chats the listing named that wait for a later tick: a sweep reads one chat at a time.
+    /// Chats the listing named that wait for a later tick: a sweep reads one chat at a time, and an absent
+    /// tab probed in this sweep is not waiting (its result is in `chats`).
     pub waiting: Vec<String>,
     /// The clock when the one read of this sweep starts; None when no chat was read.
     pub read_started_ms: Option<u64>,
@@ -134,15 +136,14 @@ pub async fn discover<C: Fn() -> u64 + Sync>(
             }
         }
     }
-    // One chat per sweep: the stalest allowed chat. A rate-limited read therefore ends the sweep, and
-    // every other listed chat waits for a later tick. The decision uses the clock right before the
-    // read starts, so the read is stamped with the time it actually begins.
-    let read_started_ms = clock();
-    let picked = pace::pick_read(&reads, pace, read_started_ms, active);
-    discovery.waiting = pace::waiting_chats(&reads, picked.as_deref());
-    if let Some(id) = picked {
-        discovery.read.push(id.clone());
-        discovery.read_started_ms = Some(read_started_ms);
+    // One read per sweep: the stalest allowed chat. An absent tab (no open tab holds the chat) reached
+    // no page, so it is probed, not read: it is not stamped and the next allowed chat is tried in the
+    // same sweep. A rate-limited or failed read ends the sweep; every other chat waits for a later tick.
+    // Each decision uses the clock right before its read starts, so a read is stamped with its start.
+    let mut probed: Vec<String> = Vec::new();
+    loop {
+        let read_started_ms = clock();
+        let Some(id) = pace::pick_read_skipping(&reads, pace, read_started_ms, active, &probed) else { break };
         let result = match within("read", READ_DEADLINE, read_chat(mcp.clone(), identity.clone(), &browser, &id, account)).await {
             Ok(result) => result,
             Err(detail) => {
@@ -150,9 +151,23 @@ pub async fn discover<C: Fn() -> u64 + Sync>(
                 Err(PassiveError::Transport)
             }
         };
-        discovery.chats.push((id, result));
+        let absent = is_absent(&result);
+        probed.push(id.clone());
+        discovery.chats.push((id.clone(), result));
+        if !absent {
+            discovery.read.push(id);
+            discovery.read_started_ms = Some(read_started_ms);
+            break;
+        }
     }
+    discovery.waiting = pace::waiting_chats(&reads, &probed);
     Ok(discovery)
+}
+
+/// Pure: whether a chat read found no open tab holding the chat. Such a read reached no page and is
+/// not a read of the chat: it leaves the chat and the account read times as they were.
+pub fn is_absent(result: &Result<Option<ConversationSnapshot>, PassiveError>) -> bool {
+    matches!(result, Ok(None))
 }
 
 #[cfg(test)]
@@ -194,6 +209,22 @@ mod tests {
             let got = tab_urls(&listing);
             let want = expected.map(|urls| urls.into_iter().map(str::to_owned).collect::<Vec<_>>());
             assert_eq!(got, want, "listing={listing}");
+        }
+    }
+
+    #[test]
+    fn autopilot_discovery_absent_table() {
+        let snapshot = ConversationSnapshot { messages: Vec::new(), omitted: None, contiguous_tail_start: None };
+        let cases: Vec<(Result<Option<ConversationSnapshot>, PassiveError>, bool)> = vec![
+            (Ok(None), true),
+            (Ok(Some(snapshot)), false),
+            (Err(PassiveError::Transport), false),
+            (Err(PassiveError::RateLimited(None)), false),
+            (Err(PassiveError::AccountChanged), false),
+            (Err(PassiveError::Duplicate), false),
+        ];
+        for (result, expected) in cases {
+            assert_eq!(is_absent(&result), expected, "{result:?}");
         }
     }
 

@@ -313,6 +313,21 @@ fn autopilot_cron_reading_table() {
 }
 
 #[test]
+fn autopilot_cron_sweep_readings_table() {
+    let snapshot = || ConversationSnapshot { messages: Vec::new(), omitted: None, contiguous_tail_start: None };
+    let cases: Vec<(Vec<Found>, Vec<Reading>)> = vec![
+        (vec![], vec![]),
+        (vec![found_item(Some("a"), Ok(None), None)], vec![]),
+        (vec![found_item(Some("a"), Ok(None), None), found_item(Some("b"), Ok(Some(snapshot())), None)], vec![Reading::Read]),
+        (vec![found_item(Some("a"), Ok(None), None), found_item(Some("b"), Err(PassiveError::AccountChanged), None)], vec![Reading::Failed]),
+        (vec![found_item(Some("a"), Err(PassiveError::Transport), None), found_item(Some("b"), Ok(None), None)], vec![Reading::Pressure]),
+    ];
+    for (found, expected) in cases {
+        assert_eq!(sweep_readings(&found), expected, "found={found:?}");
+    }
+}
+
+#[test]
 fn autopilot_cron_active_chats_table() {
     use crate::workflows::autopilot::{Active, Start};
     let start = Start { command_id: "cmd".into(), manual_key: "key".into(), hint: None, preceding: Vec::new(), previous_answer: None, blocked_reason: None };
@@ -456,4 +471,87 @@ fn autopilot_cron_retained_read_keys_table() {
         assert_eq!(retained_read_keys(listing.as_deref(), &stored), expected, "{why}");
     }
     assert_eq!(retained_read_keys(None, &BTreeMap::new()), Vec::<String>::new(), "no stored times, nothing kept");
+}
+
+/// Fake bezbrowser with one open tab per chat. A chat in `mounted` holds its page: its read reaches
+/// the account check, which this fake refuses (`AccountChanged`: an attempted read, not pressure). Any
+/// other chat has an open tab that no longer holds it: its read is `Absent`. Claims are recorded in order.
+struct Mounting {
+    tabs: Vec<&'static str>,
+    mounted: Mutex<Vec<&'static str>>,
+    claimed: Mutex<String>,
+    claims: Mutex<Vec<String>>,
+}
+
+impl Mounting {
+    fn new(tabs: &[&'static str]) -> Arc<Self> {
+        Arc::new(Self { tabs: tabs.to_vec(), mounted: Mutex::new(Vec::new()), claimed: Mutex::new(String::new()), claims: Mutex::new(Vec::new()) })
+    }
+    fn mount(&self, chat: &'static str) {
+        self.mounted.lock().unwrap().push(chat);
+    }
+    fn claims(&self) -> Vec<String> {
+        self.claims.lock().unwrap().clone()
+    }
+}
+
+impl BrowserMcp for Mounting {
+    fn call(&self, tool: &str, args: Value) -> Result<Value, crate::application::completion::ParentSinkError> {
+        match tool {
+            "browser_tabs" => {
+                let tabs: Vec<Value> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, chat)| json!({"tabId": index + 1, "url": format!("https://chatgpt.com/c/{chat}")}))
+                    .collect();
+                Ok(json!({"tabs": tabs}))
+            }
+            "browser_tab_claim" => {
+                let tab = usize::try_from(args["tabId"].as_u64().unwrap_or(0)).unwrap_or(0);
+                let chat = self.tabs[tab - 1].to_owned();
+                self.claims.lock().unwrap().push(chat.clone());
+                *self.claimed.lock().unwrap() = chat;
+                Ok(json!({"tabId": args["tabId"], "leaseId": "lease", "sessionId": "session"}))
+            }
+            "browser_cdp" => {
+                let chat = self.claimed.lock().unwrap().clone();
+                let held = self.mounted.lock().unwrap().contains(&chat.as_str());
+                let page = if held {
+                    json!({"origin": "https://chatgpt.com", "path": format!("/c/{chat}"), "href": format!("https://chatgpt.com/c/{chat}")})
+                } else {
+                    json!({"origin": "https://chatgpt.com", "path": "/", "href": "https://chatgpt.com/"})
+                };
+                Ok(json!({"result": {"value": page}}))
+            }
+            _ => Ok(json!({})),
+        }
+    }
+}
+
+fn mounting_sweep_at(store: &Store, bridge: &Arc<Mounting>, now_ms: u64) -> Outcome {
+    block(tick(true, store, move || now_ms, &tokio::sync::Mutex::new(()), bridge.clone(), identity(), "maha", "acct", &[])).unwrap()
+}
+
+#[test]
+fn autopilot_cron_absent_tab_is_not_stamped_and_the_next_chat_is_read_in_the_same_tick() {
+    let store = Store::default();
+    // "a" has an open tab that no longer holds it; "b" is read.
+    let bridge = Mounting::new(&["a", "b"]);
+    bridge.mount("b");
+    let Outcome::Swept(sweep) = mounting_sweep_at(&store, &bridge, 0) else { panic!("the sweep runs") };
+    assert_eq!(bridge.claims(), vec!["a", "b"], "the absent tab is probed, then the next chat is read in the same tick");
+    assert_eq!(store.paces.borrow()["maha"].last_read_ms, BTreeMap::from([("b".to_owned(), 0)]), "only the read chat is stamped");
+    assert!(sweep.waiting.is_empty(), "nothing waits: {:?}", sweep.waiting);
+
+    // Two minutes later the account gap has passed; "b" is inside its own interval, "a" is probed again and not stamped.
+    let Outcome::Swept(_) = mounting_sweep_at(&store, &bridge, 120_000) else { panic!("the sweep runs") };
+    assert_eq!(bridge.claims(), vec!["a", "b", "a"], "the absent tab does not hold the account gap or its own slot");
+    assert_eq!(store.paces.borrow()["maha"].last_read_ms, BTreeMap::from([("b".to_owned(), 0)]));
+
+    // The tab of "a" holds its chat again: at five minutes "a" (never read) is the first chat read.
+    bridge.mount("a");
+    let Outcome::Swept(_) = mounting_sweep_at(&store, &bridge, 300_000) else { panic!("the sweep runs") };
+    assert_eq!(bridge.claims(), vec!["a", "b", "a", "a"], "the chat with its tab is read first");
+    assert_eq!(store.paces.borrow()["maha"].last_read_ms.get("a"), Some(&300_000));
 }

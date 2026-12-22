@@ -143,6 +143,12 @@ fn next_pace(
     Pace { backoff, last_read_ms: stamped.last_read_ms, last_failure: failure.or(stamped.last_failure) }
 }
 
+/// Pure: the readings a sweep gives the account pace. An absent tab is not a read, so it neither
+/// counts as a success (which would reset the pause schedule) nor as pressure.
+pub fn sweep_readings(found: &[Found]) -> Vec<Reading> {
+    found.iter().map(|item| reading(&item.result)).filter(|reading| *reading != Reading::Absent).collect()
+}
+
 /// Pure: the stored read times a sweep keeps. A successful listing keeps the chats it named; a failed
 /// listing (`None`) names none, so it keeps every stored read time: otherwise the read gap after the
 /// last read would be forgotten during the pause.
@@ -210,7 +216,7 @@ pub async fn tick<B: PaceStore, C: Fn() -> u64 + Sync>(
         }
     };
     let ended_ms = clock();
-    let readings: Vec<Reading> = found.iter().map(|item| reading(&item.result)).collect();
+    let readings = sweep_readings(&found);
     let started_ms = read_started_ms.unwrap_or(ended_ms);
     let keep = retained_read_keys(listing.as_deref(), &pace.last_read_ms);
     let next = next_pace(pace.clone(), ended_ms, &readings, &read, started_ms, &keep, failure_note(&found, ended_ms));
