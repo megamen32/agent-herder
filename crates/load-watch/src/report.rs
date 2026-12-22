@@ -64,12 +64,16 @@ pub fn bytes(x: f64) -> String {
     }
 }
 
+fn cores_text(x: f64) -> String {
+    format!("{} {}", num(x), if x >= 10.0 { "ядер" } else { "ядра" })
+}
+
 fn reasons(hour: &Sum, hour_secs: f64, day: &Sum, day_secs: f64) -> Vec<String> {
     let mut out = Vec::new();
     if hour_secs > 0.0 {
         let cores = hour.cpu_s / hour_secs;
         if cores >= HOUR_CORES {
-            out.push(format!("процессор {} ядра в среднем за час", num(cores)));
+            out.push(format!("процессор {} в среднем за {}", cores_text(cores), span(hour_secs)));
         }
         if hour.mem_secs / hour_secs >= HOUR_MEM {
             out.push(format!("память {}", bytes(hour.mem_secs / hour_secs)));
@@ -77,14 +81,15 @@ fn reasons(hour: &Sum, hour_secs: f64, day: &Sum, day_secs: f64) -> Vec<String> 
     }
     if day_secs >= MIN_DAY_SECS && day.cpu_s / day_secs >= DAY_CORES {
         let steady = if day.active_secs >= day_secs * 0.8 { ", без перерывов" } else { "" };
-        out.push(format!("процессор {} ядра в среднем за {}{steady}", num(day.cpu_s / day_secs), span(day_secs)));
+        out.push(format!("процессор {} в среднем за {}{steady}", cores_text(day.cpu_s / day_secs), span(day_secs)));
     }
     for (name, h, d, hour_limit, day_limit) in [
         ("записал на диск", hour.written, day.written, HOUR_WRITTEN, DAY_WRITTEN),
         ("прочитал с диска", hour.read, day.read, HOUR_READ, DAY_READ),
     ] {
         if h >= hour_limit || d >= day_limit {
-            out.push(format!("{name} {} за час, {} за {}", bytes(h), bytes(d), span(day_secs)));
+            let longer = if day_secs > hour_secs { format!(", {} за {}", bytes(d), span(day_secs)) } else { String::new() };
+            out.push(format!("{name} {} за {}{longer}", bytes(h), span(hour_secs)));
         }
     }
     out
@@ -93,6 +98,7 @@ fn reasons(hour: &Sum, hour_secs: f64, day: &Sum, day_secs: f64) -> Vec<String> 
 pub fn span(secs: f64) -> String {
     match secs / 3600.0 {
         h if h >= 23.5 => "сутки".into(),
+        h if (0.9..1.1).contains(&h) => "час".into(),
         h if h >= 1.0 => format!("{} ч", num(h)),
         _ => format!("{:.0} мин", secs / 60.0),
     }
@@ -213,8 +219,8 @@ pub fn until(p: &Permit, offset_s: i64) -> String {
 fn usage(e: &Entry, r: &Report) -> String {
     let h = r.hour_secs.max(1.0);
     format!(
-        "процессор {} ядра, запись {}, чтение {}, память {}",
-        num(e.hour.cpu_s / h),
+        "процессор {}, запись {}, чтение {}, память {}",
+        cores_text(e.hour.cpu_s / h),
         bytes(e.hour.written),
         bytes(e.hour.read),
         bytes(e.hour.mem_secs / h)
@@ -236,8 +242,8 @@ pub fn text(host: &str, r: &Report, offset_s: i64) -> String {
     }
     if let Some(busy) = r.hour_busy_s {
         let known = (r.hour_known_s / busy.max(0.01) * 100.0).min(100.0);
-        let cores = num(busy / r.hour_secs.max(1.0));
-        out += &format!("За последний час занято {cores} ядра из {}, опознано {known:.0}%.\n", r.cores);
+        let cores = cores_text(busy / r.hour_secs.max(1.0));
+        out += &format!("Занято {cores} из {} (в среднем за {}), опознано {known:.0}%.\n", r.cores, span(r.hour_secs));
     }
     let over: Vec<&Entry> = r.entries.iter().filter(|e| !e.reasons.is_empty() && e.permit.is_none()).collect();
     out += if over.is_empty() { "\nНикто не превышает пороги.\n" } else { "\nПревышают пороги:\n" };
@@ -252,7 +258,7 @@ pub fn text(host: &str, r: &Report, offset_s: i64) -> String {
             out += &format!("- {}: {}; {}{}\n", e.who, until(p, offset_s), usage(e, r), main_work(e));
         }
     }
-    out += "\nБлижайшие ниже порога, за час:\n";
+    out += &format!("\nБлижайшие ниже порога, за {}:\n", span(r.hour_secs));
     for e in r.entries.iter().filter(|e| e.reasons.is_empty() && e.permit.is_none()).take(5) {
         out += &format!("- {}: {}\n", e.who, usage(e, r));
     }

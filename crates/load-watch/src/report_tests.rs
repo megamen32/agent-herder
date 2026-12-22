@@ -34,7 +34,7 @@ fn a_small_load_that_never_stops_is_told_from_a_burst() {
     assert_eq!(find(&steady, "a").reasons, vec!["процессор 0,7 ядра в среднем за сутки, без перерывов"]);
     let burst = build(&history(24, |ago| vec![row("a", "x", if ago < 12 { 6000.0 } else { 0.0 }, 0)]), &[], NOW);
     let reasons = &find(&burst, "a").reasons;
-    assert_eq!(reasons[0], "процессор 20 ядра в среднем за час");
+    assert_eq!(reasons[0], "процессор 20 ядер в среднем за час");
     assert!(!reasons[1].contains("без перерывов"));
 }
 
@@ -87,4 +87,11 @@ fn local_clock() {
     assert_eq!(clock(0, -3600), "31.12 23:00");
     assert_eq!(civil(20_809), (2026, 12, 22));
     assert_eq!(civil(19_782), (2024, 2, 29));
+}
+
+#[test]
+fn five_minutes_of_history_are_not_called_an_hour() {
+    let records = &history(1, |_| vec![row("a", "x", 900.0, 0)])[11..];
+    let shown = text("h", &build(records, &[], NOW), 0);
+    assert!(shown.contains("a: процессор 3,0 ядра в среднем за 5 мин") && !shown.contains("час"), "{shown}");
 }
