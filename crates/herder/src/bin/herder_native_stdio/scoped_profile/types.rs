@@ -90,7 +90,7 @@ impl OwnerProfile {
 
     /// The protected profile has already selected and validated the child.
     pub fn has_ahap_runner(&self) -> bool {
-        self.ahap_script.is_some() || adapter(&self.kind).browser
+        self.ahap_script.is_some() || adapter(&self.kind).browser || adapter(&self.kind).native_runner
     }
 
     pub fn has_native_codex_binding(&self) -> bool {
