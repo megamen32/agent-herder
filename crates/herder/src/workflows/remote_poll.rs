@@ -49,8 +49,12 @@ pub(crate) fn remote_answer(
     }
     // A browser chat has no `event`: its own stream reports `turn` (ended, or ended by a guess) next to `idle`.
     let chat_turn_ended = matches!(status["turn"].as_str(), Some("ended" | "ended_guess"));
+    // A chat with no tab of ours has no stream and no status; its reply, read through a short-lived tab, must
+    // itself say that it ended (see the check on the reply below).
+    let unmounted = state == "unknown" && status["cacheMiss"] == "no_mounted_tab";
     if !(matches!(state, "completed" | "finished")
-        || state == "idle" && (status["event"] == "completed" || chat_turn_ended))
+        || state == "idle" && (status["event"] == "completed" || chat_turn_ended)
+        || unmounted)
     {
         return Ok(None);
     }
@@ -94,7 +98,9 @@ pub(crate) fn remote_answer(
     {
         return Ok(None);
     }
+    let reply_ended = message["endTurn"] == true && message["completionStatus"] == "finished_successfully";
     if text.is_empty()
+        || unmounted && !reply_ended
         || message["role"] != "assistant"
         || matches!(
             message["phase"].as_str(),
@@ -214,6 +220,32 @@ mod chatgpt_turn_tests {
             {"role": "assistant", "id": "other", "text": "принято"},
         ]}});
         assert_eq!(remote_answer(&idle, &waiting, None, Some(&receipt("ask"))), Ok(None));
+    }
+
+    #[test]
+    fn table_an_unmounted_chat_is_answered_by_its_finished_reply_not_by_a_status_it_cannot_have() {
+        // A role chat with no tab of ours has no stream to report `turn`: its status is `unknown` with
+        // `cacheMiss: no_mounted_tab`. The reply read through a short-lived tab says itself that it ended.
+        let reply = |extra: Value| {
+            let mut reply = json!({"role": "assistant", "id": "answer-1", "text": "Цель: X"});
+            reply.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            json!({"page": {"messages": [{"role": "user", "id": "prompt", "text": "prompt"}, reply]}})
+        };
+        let finished = json!({"completionStatus": "finished_successfully", "endTurn": true});
+        let done = || Ok(Some(WorkflowCompletion { message_id: "answer-1".into(), text: "Цель: X".into() }));
+        let unmounted = json!({"status": "unknown", "cacheMiss": "no_mounted_tab"});
+        for (status, messages, expected) in [
+            (unmounted.clone(), reply(finished.clone()), done()),
+            (unmounted.clone(), reply(json!({})), Ok(None)),
+            (unmounted.clone(), reply(json!({"endTurn": true})), Ok(None)),
+            (unmounted.clone(), reply(json!({"completionStatus": "in_progress", "endTurn": true})), Ok(None)),
+            (unmounted.clone(), reply(json!({"completionStatus": "finished_successfully", "endTurn": false})), Ok(None)),
+            // Not a missing tab: an unknown status stays unknown.
+            (json!({"status": "unknown"}), reply(finished.clone()), Ok(None)),
+            (json!({"status": "running", "cacheMiss": "no_mounted_tab"}), reply(finished), Ok(None)),
+        ] {
+            assert_eq!(remote_answer(&status, &messages, None, None), expected, "{status} {messages}");
+        }
     }
 
     #[test]

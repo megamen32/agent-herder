@@ -77,6 +77,16 @@ pub(crate) fn workflow_read_error_code(code: Option<&str>) -> Option<WorkflowRea
     }
 }
 
+/// Pure: why a read of a child on another owner failed. The owner answers `source_unavailable` for every refused
+/// read and names the real reason in `error`; a rate limit (its per-chat read gap or a 429 cooldown) is not a
+/// lost connection.
+pub(crate) fn remote_read_error(messages: &Value) -> Option<WorkflowReadError> {
+    match messages["error"].as_str() {
+        Some("rate_limited") => Some(WorkflowReadError::RateLimited),
+        _ => workflow_read_error_code(messages["code"].as_str()),
+    }
+}
+
 pub fn workflow_read_error(error: impl Into<WorkflowReadError>) -> WorkflowReadError {
     error.into()
 }
@@ -164,6 +174,25 @@ pub(crate) fn read_retry_window_ms(timeout_ms: Option<u64>, remote: bool) -> u64
     const OWNER_RUNNER_MS: u64 = 300_000;
     let own = timeout_ms.unwrap_or(30_000);
     if remote { own.max(OWNER_RUNNER_MS) } else { own }
+}
+
+#[cfg(test)]
+mod remote_read_error_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn table_a_refused_remote_read_is_named_by_its_reason() {
+        for (messages, expected) in [
+            (json!({"code": "source_unavailable", "error": "rate_limited"}), Some(WorkflowReadError::RateLimited)),
+            (json!({"code": "source_unavailable"}), Some(WorkflowReadError::ConnectionUnavailable)),
+            (json!({"code": "source_unavailable", "error": "other"}), Some(WorkflowReadError::ConnectionUnavailable)),
+            (json!({"code": "owner_read_timeout"}), Some(WorkflowReadError::Timeout)),
+            (json!({"page": {"messages": []}}), None),
+        ] {
+            assert_eq!(remote_read_error(&messages), expected, "{messages}");
+        }
+    }
 }
 
 #[cfg(test)]
