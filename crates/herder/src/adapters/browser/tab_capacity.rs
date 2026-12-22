@@ -9,7 +9,7 @@ use super::{
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
-pub(super) const LIMIT: usize = 8;
+pub(super) const LIMIT: usize = 12;
 /// How long a full profile is polled for a lease to clear before the owner is asked. With the page probes of
 /// `tab_room` on top it must stay far below the owner's 60 s create deadline, or the answer is lost.
 pub(super) const WAIT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -455,6 +455,35 @@ mod tests {
     }
 
     #[test]
+    fn the_profile_holds_twelve_tabs() {
+        // Live (22.12): at eight, a chat just created for the autopilot lost its tab before the autopilot's
+        // one-chat-per-sweep read reached it.
+        assert_eq!(LIMIT, 12);
+    }
+
+    #[test]
+    fn a_freshly_created_unread_chat_is_closed_after_everything_else() {
+        let anchor = slot(1, "/", Use::Anchor, Lease::Free, true, 0);
+        let home = slot(7, "/", Use::Home, Lease::Free, false, 0);
+        let read = slot(4, "/c/read", Use::Read, Lease::Free, true, 100);
+        let old_unread = slot(5, "/c/old-unread", Use::Unread, Lease::Free, true, 0);
+        let new_unread = slot(20, "/c/new-unread", Use::Unread, Lease::Free, true, 0);
+        let mut left = vec![anchor, home, read, old_unread, new_unread];
+        let mut order = Vec::new();
+        loop {
+            let tabs = full(&left.iter().collect::<Vec<_>>());
+            match eviction_plan(&tabs, 0, 0, &none()) {
+                Plan::Evict(id) => {
+                    order.push(id);
+                    left.retain(|slot| slot.id != id);
+                }
+                _ => break,
+            }
+        }
+        assert_eq!(order, [7, 4, 5, 20], "empty home, read chat, oldest unread, the newest chat last");
+    }
+
+    #[test]
     fn table_plan_waits_only_for_what_frees_itself() {
         let unread = slot(3, "/c/unread", Use::Unread, Lease::Free, true, 0);
         let home_leased = slot(4, "/", Use::Home, Lease::Live, true, 0);
@@ -536,7 +565,7 @@ mod tests {
         let tabs = vec![anchor, reserved, leased_new, leased_old, free, manual, manual_leased];
         let ask = ask_details(&tabs);
         assert_eq!(ask["oldest"], json!({"tab_id": 2, "title": "tab 2", "route": "/", "state": "reserved"}));
-        assert_eq!((ask["manual_tabs"].as_u64(), ask["open"].as_u64(), ask["limit"].as_u64(), ask["waited_seconds"].as_u64()), (Some(2), Some(7), Some(8), Some(WAIT.as_secs())));
+        assert_eq!((ask["manual_tabs"].as_u64(), ask["open"].as_u64(), ask["limit"].as_u64(), ask["waited_seconds"].as_u64()), (Some(2), Some(7), Some(LIMIT as u64), Some(WAIT.as_secs())));
         let blockers: Vec<_> = ask["blockers"]
             .as_array()
             .unwrap()
