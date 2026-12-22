@@ -166,6 +166,17 @@ pub fn active_chats(profile: &str, records: &[serde_json::Value]) -> Vec<String>
         .collect()
 }
 
+/// Pure: the chats of one profile the autopilot still needs: an open run, a queued start or a run
+/// state on the record. Their tabs are not closed to make room (see `adapters::browser::tab_pins`).
+pub fn protected_chats(profile: &str, records: &[serde_json::Value]) -> Vec<String> {
+    records
+        .iter()
+        .filter_map(|value| serde_json::from_value::<ChatRecord>(value.clone()).ok())
+        .filter(|record| record.profile == profile && (record.active.is_some() || !record.queue.is_empty() || record.runtime.run.is_some()))
+        .map(|record| record.chat)
+        .collect()
+}
+
 /// Pure: the pace to store after a sweep. The processed reads are stamped so the same chat is not read
 /// again within its chat interval; the account pause is the one `pace::after_sweep` gives the readings.
 /// A sweep with pressure stores its failure; otherwise the last stored failure is kept.
@@ -280,3 +291,7 @@ mod tests;
 #[cfg(test)]
 #[path = "mixed_sweep_tests.rs"]
 mod mixed_sweep_tests;
+
+#[cfg(test)]
+#[path = "cron_protected_tests.rs"]
+mod protected_tests;

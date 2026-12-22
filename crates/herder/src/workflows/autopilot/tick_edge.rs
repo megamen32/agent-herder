@@ -205,6 +205,8 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         // while this tick waits is seen by the next sweep. It only picks the per-chat interval of this sweep
         // (the shorter one for an open run), so a stale list delays or shortens one read at most.
         let active = active_chats(&app.workflows, &account.profile).map_err(|error| error.to_string())?;
+        // The tabs of the chats this account still works through are not closed to make room for another tab.
+        crate::adapters::browser::tab_pins::publish(&binding.browser_id, &protected_chats(&app.workflows, &account.profile).unwrap_or_default(), crate::workflows::util::unix_ms());
         let outcome = cron::tick(true, &store, crate::workflows::util::unix_ms, &cron::SWEEP_TURN, binding.mcp.clone(), identity.clone(), &account.profile, &account.account, &active)
             .await
             .map_err(|error| error.to_string())?;
@@ -305,6 +307,18 @@ fn active_chats(repository: &WorkflowRepository, profile: &str) -> io::Result<Ve
         .map(|state| state.value.clone())
         .collect();
     Ok(cron::active_chats(profile, &records))
+}
+
+/// Effect: the chats of one profile the autopilot still needs open, from the stored chat records.
+fn protected_chats(repository: &WorkflowRepository, profile: &str) -> io::Result<Vec<String>> {
+    let file = repository.read()?;
+    let records: Vec<serde_json::Value> = file
+        .state
+        .iter()
+        .filter(|state| state.workflow == WORKFLOW && state.key.starts_with("autopilot/chat/"))
+        .map(|state| state.value.clone())
+        .collect();
+    Ok(cron::protected_chats(profile, &records))
 }
 
 /// Effect: the state of the job that runs the record's active start.
