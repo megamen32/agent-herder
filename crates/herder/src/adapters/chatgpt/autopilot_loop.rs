@@ -129,9 +129,6 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
                 }
                 Verdict::Continue(text) => {
                     if state.correction_count >= 5 { return stop(state, "correction limit reached"); }
-                    if state.corrections.iter().any(|c| normalize(&c.text) == normalize(&text)) {
-                        return stop(state, "repeated correction");
-                    }
                     let key = delivery_key(&state.run_key, &result_id);
                     state.corrections.push(Correction { result_id, text: text.clone(), confirmed: false });
                     state.phase = Phase::Waiting;

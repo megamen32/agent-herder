@@ -36,18 +36,26 @@ pub fn owed_steps(pending: &[Intent]) -> Vec<Step> {
         .collect()
 }
 
-/// Pure: the record after the stops of `confirmed` run keys took effect. Their intents are removed
-/// and the roles are released once no run is active and no other stop is owed. `None` when none
-/// of the confirmed keys is owed, so a repeated confirmation writes nothing.
-pub fn record_stops(chat: &ChatRecord, confirmed: &[String]) -> Option<ChatRecord> {
+/// Pure: settles in `next` the stops of `confirmed` run keys. Their intents are removed and the roles
+/// are released once no run is active and no other stop is owed. False when none of them is owed.
+pub fn settle(next: &mut ChatRecord, confirmed: &[String]) -> bool {
     let settled = |intent: &Intent| owed_stop(intent).is_some_and(|key| confirmed.iter().any(|done| done == key));
-    if !chat.runtime.pending.iter().any(settled) {
-        return None;
+    if !next.runtime.pending.iter().any(settled) {
+        return false;
     }
-    let mut next = chat.clone();
     next.runtime.pending.retain(|intent| !settled(intent));
-    if next.active.is_none() && !stop_owed(&next) {
+    if next.active.is_none() && !stop_owed(next) {
         next.roles = None;
+    }
+    true
+}
+
+/// Pure: the record after the stops of `confirmed` run keys took effect, with one version step.
+/// `None` when none of the confirmed keys is owed, so a repeated confirmation writes nothing.
+pub fn record_stops(chat: &ChatRecord, confirmed: &[String]) -> Option<ChatRecord> {
+    let mut next = chat.clone();
+    if !settle(&mut next, confirmed) {
+        return None;
     }
     next.version += 1;
     Some(next)

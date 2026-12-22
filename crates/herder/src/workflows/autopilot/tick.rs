@@ -2,7 +2,7 @@
 //! Pending intents are for reconciliation by key, never a request to resend.
 use super::{
     Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, baseline::{self, with_entry},
-    detect_commands,
+    detect_commands, finish,
     roles::{self, Reservation},
 };
 use crate::adapters::chatgpt::{
@@ -24,6 +24,10 @@ pub struct Runtime {
     pub pending: Vec<Intent>,
     pub own_ids: HashSet<String>,
     pub backoff: backoff::Backoff,
+    /// Callbacks owed to the Claude thread. Kept apart from `pending`, so a run that ends with one
+    /// owed does not block the next run, and a human reply does not clear it.
+    #[serde(default)]
+    pub callbacks: Vec<Intent>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Run {
@@ -63,6 +67,12 @@ pub enum Effect {
     CallbackClaude {
         thread: String,
         reason: String,
+    },
+    /// The end of a run: its result and the chat id, sent once to the thread.
+    CallbackFinish {
+        run_key: String,
+        thread: String,
+        text: String,
     },
     StopRun {
         run_key: String,
@@ -120,16 +130,21 @@ pub fn tick(
             Effect::Backoff { .. } => continue,
             Effect::SendCorrection { delivery_key, .. } => delivery_key.clone(),
             Effect::StopRun { run_key, .. } => format!("{run_key}:stop"),
+            Effect::CallbackFinish { run_key, .. } => format!("{run_key}:finish"),
             _ => format!(
                 "{}:{version}:{index}",
                 chat.active.as_ref().unwrap().start.manual_key
             ),
         };
-        chat.runtime.pending.push(Intent {
+        let intent = Intent {
             key,
             effect: effect.clone(),
             receipt: None,
-        });
+        };
+        match effect {
+            Effect::CallbackClaude { .. } | Effect::CallbackFinish { .. } => chat.runtime.callbacks.push(intent),
+            _ => chat.runtime.pending.push(intent),
+        }
     }
     (chat, effects)
 }
@@ -525,10 +540,12 @@ fn fail(chat: &mut ChatRecord) -> Vec<Effect> {
 }
 /// Ends the run in this save. The roles stay reserved until the stop receipt (`stop_receipt`).
 fn stop(chat: &mut ChatRecord, reason: String) -> Vec<Effect> {
+    // The finish callback reads the run's thread, result and key, so it is taken before they are cleared.
+    let finish = finish::effect(chat, &reason);
     let run_key = chat.active.take().unwrap().start.manual_key;
     chat.runtime.run = None;
     chat.runtime.pending.clear();
-    vec![Effect::StopRun { run_key, reason }]
+    std::iter::once(Effect::StopRun { run_key, reason }).chain(finish).collect()
 }
 fn apply(chat: &mut ChatRecord, event: Event) -> Vec<Effect> {
     let run = chat.runtime.run.as_mut().unwrap();

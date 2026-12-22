@@ -2,7 +2,7 @@
 //! function below, and each effect calls an existing function (docs/design/autopilot-glue.md).
 //! Methods whose existing function cannot be reached from a chat step answer with an explicit
 //! error instead of a guess; the executor never resends on those errors.
-use super::{ask_queue::Ask, live::Edges, production_ask, production_callback};
+use super::{ask_queue::Ask, effect_receipt::receipt_id, live::Edges, production_ask, production_callback};
 use crate::adapters::browser::BrowserSubmitError;
 use crate::adapters::cdp::CdpTargetIdentity;
 use crate::adapters::chatgpt::passive;
@@ -30,9 +30,9 @@ pub struct Production<'a> {
 
 /// Pure: the outcome of one guarded send as the step reports it. Only `Unknown` asks for
 /// reconciliation by key; nothing here authorises a second send.
-pub fn send_outcome(result: Result<(), BrowserSubmitError>) -> Result<(), String> {
+pub fn send_outcome<T>(result: Result<T, BrowserSubmitError>) -> Result<T, String> {
     match result {
-        Ok(()) => Ok(()),
+        Ok(value) => Ok(value),
         Err(BrowserSubmitError::BeforeSend) => Err("not sent: refused before the send".into()),
         Err(BrowserSubmitError::Refused(_)) => Err("not sent: refused by the chat page".into()),
         Err(BrowserSubmitError::Unknown) => {
@@ -55,8 +55,9 @@ impl Chat {
     /// Effect: one guarded send into the already open tab. `observe` never creates a tab,
     /// so a missing tab is reported and nothing is opened. The send future of the chat adapter
     /// is not `Send`, so it runs on its own thread with its own runtime; this future only awaits
-    /// the outcome, which keeps the job that calls it spawnable.
-    pub async fn send(&self, key: &str, text: &str) -> Result<(), String> {
+    /// the outcome, which keeps the job that calls it spawnable. The answer is the id of the
+    /// user message the chat accepted (`send_guarded` returns the conversation id and that id).
+    pub async fn send(&self, key: &str, text: &str) -> Result<Option<String>, String> {
         let job = ChatSend {
             mcp: self.mcp.clone(),
             identity: self.identity.clone(),
@@ -89,7 +90,7 @@ struct ChatSend {
 }
 
 impl ChatSend {
-    fn run(self) -> Result<(), String> {
+    fn run(self) -> Result<Option<String>, String> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -109,7 +110,7 @@ impl ChatSend {
             };
             let result = reader.send_guarded(&self.text, &self.key).await;
             reader.close().await;
-            send_outcome(result.map(|_| ()))
+            send_outcome(result.map(|(_, message)| message)).map(|message| receipt_id(Some(message)))
         })
     }
 }
@@ -120,17 +121,17 @@ impl Edges for Production<'_> {
         production_ask::admit_ask(self.app, ask)
     }
 
-    async fn deliver(&self, key: &str, text: &str) -> Result<(), String> {
+    async fn deliver(&self, key: &str, text: &str) -> Result<Option<String>, String> {
         self.chat.send(key, text).await
     }
 
-    async fn notify(&self, key: &str, text: &str) -> Result<(), String> {
+    async fn notify(&self, key: &str, text: &str) -> Result<Option<String>, String> {
         self.chat.send(key, text).await
     }
 
     /// Effect: wake the Claude parent thread through the workflow host's deliver port.
-    async fn callback(&self, key: &str, thread: &str, reason: &str) -> Result<(), String> {
-        production_callback::deliver(self.app, key, thread, reason).await
+    async fn callback(&self, key: &str, thread: &str, text: &str) -> Result<(), String> {
+        production_callback::deliver(self.app, key, thread, text).await
     }
 
     /// Effect: the existing cancel path for the admitted run of `run_key`. A run that was never

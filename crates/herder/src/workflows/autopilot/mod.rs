@@ -1,6 +1,6 @@
 //! Pure discovery and admission state. No automation is registered here.
 #![allow(dead_code)]
-mod baseline; mod pace; mod bezbrowser; mod edge; mod off; mod roles; mod discovery; mod backoff; mod ask_queue; mod tick; mod executor; mod cron; mod live; mod live_run; mod live_admit; mod settings; mod cron_state; mod production_edges; pub(super) mod ask_run; mod ask_delivery; mod production_ask; mod production_callback; mod tick_loop; mod chat_run; mod stop_receipt; mod role_guard; mod read_deadline; mod failure_text; mod role_chats; mod visibility; mod stale_active; pub(super) mod tick_edge;
+mod baseline; mod finish; mod effect_receipt; mod pace; mod bezbrowser; mod edge; mod off; mod roles; mod discovery; mod backoff; mod ask_queue; mod tick; mod executor; mod cron; mod live; mod live_run; mod live_admit; mod settings; mod cron_state; mod production_edges; pub(super) mod ask_run; mod ask_delivery; mod production_ask; mod production_callback; mod tick_loop; mod chat_run; mod stop_receipt; mod role_guard; mod read_deadline; mod failure_text; mod role_chats; mod visibility; mod stale_active; pub(super) mod tick_edge;
 #[cfg(test)]
 mod ask_session_tests;
 
@@ -269,3 +269,5 @@ mod tests;
 mod sequential_read_tests;
 #[cfg(test)]
 mod last_stop_tests;
+#[cfg(test)]
+mod e2e_chain_tests;
