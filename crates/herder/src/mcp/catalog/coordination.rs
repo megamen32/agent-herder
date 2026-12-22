@@ -326,5 +326,17 @@ pub(super) fn flat_schema(row: &Flat) -> serde_json::Value {
             .action
             .map_or(schema.clone(), |action| variant_schema(schema, action));
     }
-    coordination_schema(row.name).expect("flat coordination schema exists")
+    let schema = coordination_schema(row.name).expect("flat coordination schema exists");
+    with_properties(schema)
+}
+
+/// A tool without arguments still advertises `properties`: strict clients
+/// treat an object schema without it as a stub.
+fn with_properties(mut schema: serde_json::Value) -> serde_json::Value {
+    if let Some(object) = schema.as_object_mut() {
+        object
+            .entry("properties")
+            .or_insert_with(|| serde_json::json!({}));
+    }
+    schema
 }
