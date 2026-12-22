@@ -94,6 +94,10 @@ fn settling(r: &Value, s: &Value, now: u64) -> bool {
 }
 
 fn turn(r: &Value, s: &Value) -> Option<Value> {
+    // A display-only read needs the page, not the witness of a send: see `display::from_dom`.
+    if r["op"] == "read" && r["displayOnly"] == true && r["gateDenied"] == true {
+        return display::from_dom(r, s);
+    }
     let route = s["route"].as_str()?;
     let user = s["user"].as_str()?;
     let answer = s["answer"].as_str()?;
@@ -115,19 +119,6 @@ fn turn(r: &Value, s: &Value) -> Option<Value> {
         || s["response"] != answer
     {
         return None;
-    }
-    // A reconciled send may have no prompt passage or synchronous renderedId.
-    // Display the visible answer only; never manufacture a receipt or a user row.
-    if r["op"] == "read"
-        && r["displayOnly"] == true
-        && r["gateDenied"] == true
-        && r["id"] == route
-        && s["busy"] == false
-        && body.len() <= 512 * 1024
-        && (s["renderedId"].is_null() || s["renderedId"] == user)
-        && (s["renderedId"].is_null() || s["text"].as_str().is_none_or(str::is_empty))
-    {
-        return Some(json!({"id":route,"omitted":true,"messages":display::rows(user, s["text"].as_str().filter(|_| s["renderedId"].is_null()), answer, body)}));
     }
     let text = s["text"].as_str().filter(|v| !v.is_empty())?;
     if first(r)
