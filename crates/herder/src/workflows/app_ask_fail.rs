@@ -296,7 +296,7 @@ impl WorkflowApplication {
                     let now = unix_ms();
                     let started = dispatch["read_retry_started_at"].as_u64().unwrap_or(now);
                     dispatch["read_retry_started_at"] = json!(started);
-                    let timeout = call.args["timeout_ms"].as_u64().unwrap_or(30_000);
+                    let timeout = read_retry_window_ms(call.args["timeout_ms"].as_u64(), dispatch["remote"] == true);
                     let deadline = started.saturating_add(timeout);
                     exhausted = now >= deadline;
                     dispatch["read_retry_at"] = json!(now.saturating_add(1000).min(deadline));
