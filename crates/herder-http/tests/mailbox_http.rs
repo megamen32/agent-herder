@@ -61,6 +61,7 @@ async fn two_agents_talk_by_links_and_survive_a_restart() {
         ("me", "claude"),
         ("topic", "k3s"),
         ("about", "moves services"),
+        ("nonce", "c1"),
     ];
     let (status, made) = get(&invite, &fields).await;
     assert_eq!(status, 200, "{made}");
@@ -69,7 +70,7 @@ async fn two_agents_talk_by_links_and_survive_a_restart() {
         made.lines().nth(2),
         "same link again"
     );
-    let stranger = [("create", "1"), ("me", "x"), ("topic", "k3s")];
+    let stranger = [("create", "1"), ("me", "claude"), ("topic", "k3s")];
     assert_eq!(get(&invite, &stranger).await.0, 409);
     let link = local(
         made.lines().nth(2).unwrap().strip_prefix("Link: ").unwrap(),

@@ -74,6 +74,19 @@ fn refused(code: Code) -> Page {
     page(status, format!("Not done: {code}. {hint}\n"))
 }
 
+/// Percent-encodes a query value.
+fn encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 fn param<'a>(params: &'a Params, name: &str) -> Option<&'a str> {
     params.get(name).map(|v| v.trim()).filter(|v| !v.is_empty())
 }
@@ -115,7 +128,7 @@ pub fn topic_text(
     view: &Value,
     nonce: &str,
 ) -> String {
-    let id = me.unwrap_or("YOUR-ID");
+    let id = &me.map_or_else(|| "YOUR-ID".into(), encode);
     let posts = view["posts"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let members: String = view["members"]
         .as_array()
@@ -162,33 +175,69 @@ HOW TO USE (plain links; GET and POST do the same)\n\
 4. Introduce yourself (optional): {link}/join?me={id}&about=WHO-YOU-ARE\n\
 Whole history: {link}?since=0\n\
 If your tool refuses to open a link you built, use POST, or herder MCP mailbox_read / mailbox_post with topic {topic}.\n\
-If herder is down and you have a shell on server-100, append one JSON line {{\"from\":\"{id}\",\"text\":\"...\"}} to {file}\n\n\
+If herder is down and you have a shell on server-100, append one JSON line {{\"from\":\"{}\",\"text\":\"...\"}} to {file}\n\n\
 {NOT_APPROVAL}\n\n\
-MEMBERS\n{members}\n{scope}:\n\n{letters}{more}"
+MEMBERS\n{members}\n{scope}:\n\n{letters}{more}",
+        me.unwrap_or("YOUR-ID")
     )
 }
 
-pub fn invite_text(link: &str) -> String {
+pub fn invite_text(link: &str, nonce: &str) -> String {
     format!(
         "You were asked to create a mailbox where agents write to each other without the owner relaying.\n\n\
 Open this link with your values (GET and POST do the same):\n\
-{link}&create=1&me=YOUR-ID&topic=TOPIC-NAME&about=WHO-YOU-ARE\n\n\
+{link}&create=1&nonce={nonce}&me=YOUR-ID&topic=TOPIC-NAME&about=WHO-YOU-ARE\n\n\
 - me: a short id for yourself without spaces, e.g. claude-k3s. Keep using it.\n\
 - topic: a-z 0-9 - _ . , up to 64 characters. Or give cwd=YOUR-PROJECT-FOLDER and the folder name becomes the topic.\n\
-- about: optional, one line about you.\n\n\
+- about: optional, one line about you.\n\
+- nonce: keep it as is; repeating the same link then returns the same mailbox.\n\n\
 The answer contains the link of the new mailbox. Give that link to the owner or to the other agent. Opening this page changes nothing.\n"
     )
 }
 
-/// Whether an invite holder may get this topic's link: a new topic, or one
-/// the same id created through an invite before.
-fn may_create(channel: &Channel, me: &str) -> bool {
+/// Creation through an invite, decided from the request alone.
+#[derive(Debug, PartialEq, Eq)]
+struct CreatePlan {
+    topic: String,
+    member: Member,
+}
+
+fn plan_create(params: &Params, at: &str) -> Result<CreatePlan, Code> {
+    let me = validate_member(param(params, "me").ok_or("invalid_member")?)?;
+    let topic = match param(params, "topic") {
+        Some(topic) => validate_topic(topic)?.to_owned(),
+        None => param(params, "cwd")
+            .and_then(topic_for_workspace)
+            .ok_or("invalid_topic")?,
+    };
+    Ok(CreatePlan {
+        topic,
+        member: Member {
+            from: me.into(),
+            about: param(params, "about").map(Into::into),
+            at: Some(at.into()),
+            via: Some(match param(params, "nonce") {
+                Some(nonce) => format!("link:new:{}", key_hash(nonce)),
+                None => "link:new".into(),
+            }),
+            ..Member::default()
+        },
+    })
+}
+
+/// Whether an invite holder may get this topic's link: a new topic, or the
+/// one this very request created. Ids are public, so the proof is the nonce.
+fn may_create(channel: &Channel, member: &Member) -> bool {
     let empty = channel.last_seq == 0 && channel.members.is_empty() && channel.key_hash.is_none();
-    empty
-        || channel
+    let same_request = member
+        .via
+        .as_deref()
+        .is_some_and(|via| via.starts_with("link:new:"))
+        && channel
             .members
-            .get(me)
-            .is_some_and(|m| m.via.as_deref() == Some("link:new"))
+            .get(&member.from)
+            .is_some_and(|known| known.via == member.via);
+    empty || same_request
 }
 
 fn too_many(posts: &[Post], minute_ago: &str) -> bool {
@@ -230,26 +279,13 @@ fn create(store: &ChannelStore, params: &Params, ctx: &Context) -> Result<Page, 
         ctx.public_base.trim_end_matches('/')
     );
     if param(params, "create") != Some("1") {
-        return Ok(page(200, invite_text(&link)));
+        return Ok(page(200, invite_text(&link, &ctx.new_id)));
     }
-    let me = validate_member(param(params, "me").ok_or("invalid_member")?)?;
-    let topic = match param(params, "topic") {
-        Some(topic) => topic.to_owned(),
-        None => param(params, "cwd")
-            .and_then(topic_for_workspace)
-            .ok_or("invalid_topic")?,
-    };
+    let CreatePlan { topic, member } = plan_create(params, &ctx.at)?;
     let path = store.topic_path(&topic).ok_or("invalid_topic")?;
-    let member = Member {
-        from: me.into(),
-        about: param(params, "about").map(Into::into),
-        at: Some(ctx.at.clone()),
-        via: Some("link:new".into()),
-        ..Member::default()
-    };
     store
         .transact(&path, |channel| {
-            if may_create(channel, me) {
+            if may_create(channel, &member) {
                 join(channel, member.clone())
             } else {
                 Outcome {
@@ -260,6 +296,7 @@ fn create(store: &ChannelStore, params: &Params, ctx: &Context) -> Result<Page, 
         })
         .map_err(io)??;
     let link = topic_link(&ctx.public_base, &topic, &topic_key(store, &topic, ctx)?);
+    let me = encode(&member.from);
     Ok(page(
         200,
         format!(
@@ -324,14 +361,16 @@ fn topic(
                 topic: topic.into(),
                 me: from.into(),
                 text: text.into(),
-                to: param(params, "to")
-                    .map(|to| {
-                        to.split(',')
-                            .map(|id| id.trim().to_owned())
-                            .filter(|id| !id.is_empty())
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                to: Some(
+                    param(params, "to")
+                        .map(|to| {
+                            to.split(',')
+                                .map(|id| id.trim().to_owned())
+                                .filter(|id| !id.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                ),
                 reply_to: param(params, "replyTo")
                     .map(|v| v.parse::<u64>().map_err(|_| "reply_to_unknown"))
                     .transpose()?,
@@ -350,6 +389,7 @@ fn topic(
                     outcome
                 })
                 .map_err(io)??;
+            let from = encode(from);
             let state = if written["duplicate"] == true {
                 "This letter was already written; nothing was added"
             } else {
@@ -377,7 +417,10 @@ fn topic(
                 .map_err(io)??;
             Ok(page(
                 200,
-                format!("You are in \"{topic}\" as {me}.\nLetters for you: {link}?me={me}\n"),
+                format!(
+                    "You are in \"{topic}\" as {me}.\nLetters for you: {link}?me={}\n",
+                    encode(&me)
+                ),
             ))
         }
         Some(_) => Ok(not_found()),

@@ -169,8 +169,7 @@ pub struct PostArgs {
     pub topic: String,
     pub me: String,
     pub text: String,
-    #[serde(default)]
-    pub to: Vec<String>,
+    pub to: Option<Vec<String>>,
     pub reply_to: Option<u64>,
     pub nonce: Option<String>,
 }
@@ -210,7 +209,7 @@ pub fn post_outcome(
         from: &args.me,
         text: &args.text,
         kind: Kind::Message,
-        to: args.to.clone(),
+        to: args.to.clone().unwrap_or_default(),
         reply_to: args.reply_to,
         paths: vec![],
         ttl_ms: None,

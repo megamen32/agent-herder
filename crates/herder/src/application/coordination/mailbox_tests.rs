@@ -17,7 +17,7 @@ fn post_args(me: &str, text: &str, nonce: Option<&str>) -> PostArgs {
         topic: "t".into(),
         me: me.into(),
         text: text.into(),
-        to: vec![],
+        to: None,
         reply_to: None,
         nonce: nonce.map(Into::into),
     }
@@ -190,4 +190,10 @@ fn file_round_trip_survives_hand_edits() {
     assert_eq!(listed["topics"][0]["topic"], "t");
     assert_eq!(listed["topics"][0]["unread"], 0);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn schema_valid_nulls_are_accepted() {
+    let args = json!({"topic":"t","me":"a","text":"x","to":null,"replyTo":null,"nonce":null});
+    assert!(decode::<PostArgs>(args).is_ok());
 }
