@@ -118,6 +118,10 @@ pub(super) fn scan(
         .collect();
     let mut selected = select_for_scan(&eligible, pending, kind);
     let mut full_reads = 0usize;
+    // Children that are scanned by thread reads take turns: a pass reads at most `PASS_BUDGET` of them.
+    let polled_total: usize = groups.iter().filter(|(owner, _, _)| read_backoff::polled(owner)).map(|(_, children, _)| children.len()).sum();
+    let window_start = read_backoff::begin_pass(polled_total);
+    let mut polled_index = 0usize;
     for (child_owner, children, stamps) in groups.into_iter().take_while(|_| !stopping::requested()) {
         let policy = &child_owner.policy;
         let Ok(authority) = ScopedAuthority::new(
@@ -141,7 +145,12 @@ pub(super) fn scan(
             let key = registration_key(&policy.db, &policy.generation, &policy.principal.0, &tracked_child);
             let included =
                 scan_includes(kind, child_owner, &tracked_child.target.native_session_id);
-            let backed_off = read_backoff::polled(child_owner) && !read_backoff::is_due(&key, now());
+            let in_turn = !read_backoff::polled(child_owner) || {
+                let index = polled_index;
+                polled_index += 1;
+                read_backoff::in_turn(index, polled_total, window_start, read_backoff::PASS_BUDGET)
+            };
+            let backed_off = read_backoff::polled(child_owner) && (!in_turn || !read_backoff::is_due(&key, now()));
             let selected_child = included && !backed_off && (!matches!(kind, ScanKind::InputPolling) || tracked_child.completion.is_some())
                 && (child_owner.callback_control.is_none() || selected.remove(&key));
             let TrackedChild { reference, parent, target, completion } = tracked_child;
