@@ -158,7 +158,7 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool, wait: 
 }
 
 pub(super) fn below_limit(tabs: &[Value]) -> bool {
-    tabs.iter().filter(|tab| tab["url"].as_str().and_then(|s| reqwest::Url::parse(s).ok()).is_none_or(|url| url.host_str() == Some("chatgpt.com"))).count() < 8
+    tabs.iter().filter(|tab| tab["url"].as_str().and_then(|s| reqwest::Url::parse(s).ok()).is_none_or(|url| url.host_str() == Some("chatgpt.com"))).count() < super::tab_capacity::LIMIT
 }
 
 async fn create_guard(config: &Config, browser: &str) -> Result<std::fs::File, RpcError> {
@@ -185,6 +185,19 @@ fn existing_home(tabs: &[TabFact<'_>], scope: &Scope<'_>, remembered: Option<u64
 #[cfg(test)]
 mod tests {
     #[test]
+    fn table_the_profile_has_room_below_the_tab_limit_not_below_a_stale_number() {
+        // Chat tabs count; a tab of another site or the new-tab page does not.
+        let chats = |n: usize| -> Vec<Value> {
+            let mut tabs: Vec<Value> = (0..n).map(|i| json!({"tabId": i, "url": format!("https://chatgpt.com/c/{i}")})).collect();
+            tabs.push(json!({"tabId": 999, "url": "chrome://newtab/"}));
+            tabs
+        };
+        for (open, room) in [(0, true), (7, true), (8, true), (11, true), (12, false), (13, false)] {
+            assert_eq!(below_limit(&chats(open)), room, "{open} chat tabs");
+        }
+    }
+
+    #[test]
     fn legacy_conversation_requires_exact_memory_and_cannot_create() {
         let scope = Scope { browser: "b", origin: "https://chatgpt.com", owner: "key" };
         for (remembered, leased, labels, expected) in [
@@ -198,7 +211,7 @@ mod tests {
     }
     #[test]
     fn cap_counts_all_chatgpt_tabs_even_with_queries() {
-        let mut tabs = vec![json!({"url":"https://chatgpt.com/?model=x"}); 7];
+        let mut tabs = vec![json!({"url":"https://chatgpt.com/?model=x"}); super::super::tab_capacity::LIMIT - 1];
         tabs.push(json!({"url":"https://example.org/"}));
         assert!(below_limit(&tabs));
         tabs.push(json!({"url":"https://chatgpt.com/c/abc"}));
@@ -230,7 +243,7 @@ mod tests {
             Ok(match tool {
                 "browser_tabs" if args["action"] == "list" => {
                     if self.fail_after_claim == Some("capacity") {
-                        let tabs: Vec<_> = (1..=8).map(|id| json!({"tabId":id,"windowId":7,"url":"https://chatgpt.com/c/other"})).collect();
+                        let tabs: Vec<_> = (1..=super::super::tab_capacity::LIMIT as u64).map(|id| json!({"tabId":id,"windowId":7,"url":"https://chatgpt.com/c/other"})).collect();
                         return Ok(json!({"browserId":"profile","tabs":tabs,"leases":[]}));
                     }
                     let created = calls.iter().any(|(t, a)| t == "browser_tabs" && a["action"] == "create");
@@ -274,8 +287,8 @@ mod tests {
         let err = open_now(&config, Intent::Fresh, &[]).await.err().unwrap();
         assert_eq!(err, RpcError::TabAsk);
         let calls = fake.calls.lock().unwrap();
-        assert_eq!(calls.iter().filter(|(tool, _)| *tool == "browser_tab_claim").count(), 8, "every tab was probed under a lease");
-        assert!(calls.iter().filter(|(tool, _)| *tool == "browser_tab_release").count() >= 8, "every probe released its lease");
+        assert_eq!(calls.iter().filter(|(tool, _)| *tool == "browser_tab_claim").count(), super::super::tab_capacity::LIMIT, "every tab was probed under a lease");
+        assert!(calls.iter().filter(|(tool, _)| *tool == "browser_tab_release").count() >= super::super::tab_capacity::LIMIT, "every probe released its lease");
         assert!(calls.iter().all(|(tool, args)| tool != "browser_tabs" || args["action"] == "list"), "nothing was created or closed");
     }
 

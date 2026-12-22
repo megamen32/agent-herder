@@ -115,8 +115,8 @@ async fn full_profile_fails_open_by_evicting_the_oldest_read_tab_or_asking() {
                 }
             }
             if tool == "browser_tabs" && args["action"] == "list" {
-                let tabs: Vec<_> = (1..=8).filter(|id| *id != 7 || self.0.3.load(Ordering::SeqCst)==0)
-                    .map(|id| json!({"tabId":id,"leased":id==7 && self.2.load(Ordering::SeqCst),"windowId":1,"url":format!("https://chatgpt.com/c/c0010000-0000-4000-8000-00000000000{id}")})).collect();
+                let tabs: Vec<_> = (1..=super::super::tab_capacity::LIMIT as u64).filter(|id| *id != 7 || self.0.3.load(Ordering::SeqCst)==0)
+                    .map(|id| json!({"tabId":id,"leased":id==7 && self.2.load(Ordering::SeqCst),"windowId":1,"url":format!("https://chatgpt.com/c/c0010000-0000-4000-8000-{id:012}")})).collect();
                 return Ok(json!({"tabs":tabs,"leases":[]}));
             }
             if tool == "browser_tabs" && args["action"] == "close" {assert_eq!(args["tabId"],7);}
@@ -133,7 +133,7 @@ async fn full_profile_fails_open_by_evicting_the_oldest_read_tab_or_asking() {
     for (id,read_at) in [(6,30),(7,10)] {
         let draft=store.create("fixture").unwrap();
         store.begin(&draft.id).unwrap();
-        let remote=format!("c0010000-0000-4000-8000-00000000000{id}");
+        let remote=format!("c0010000-0000-4000-8000-{id:012}");
         store.bind(&draft.id,&remote,"input",&format!("bezbrowser-tab-{id}")).unwrap();
         memory.remember_tab(&draft.id,id).unwrap();
         memory.remember_tab(&format!("idle:{remote}:answer"),read_at).unwrap();
