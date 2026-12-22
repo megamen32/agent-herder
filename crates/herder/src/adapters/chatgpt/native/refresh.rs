@@ -14,6 +14,10 @@ pub(super) fn should_reload(conversation_id: Option<&str>, error: &ChatGptReadEr
     conversation_id.is_some() && matches!(error, ChatGptReadError::InvalidResponse)
 }
 
+fn first_again() -> ChatGptReadError {
+    ChatGptReadError::ComposerPreflight(Refusal::Editor)
+}
+
 /// What a refused baseline of an existing chat is worth.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Retry {
@@ -33,8 +37,16 @@ pub(super) fn retry_kind(conversation_id: Option<&str>, error: &ChatGptReadError
     }
 }
 
-/// Looks at the baseline again after a slow page: each look waits up to the page script's own 20 s for the editor.
-const EDITOR_LOOKS: usize = 2;
+/// What a baseline refused for a missing editor does next, in order: look again (a slow page keeps loading in
+/// the same tab; each look waits up to the page script's 20 s), then reload once (a page that failed to open its
+/// chat, "Не удалось открыть этот чат", never draws an editor by itself).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Step {
+    Look,
+    Reload,
+}
+
+pub(super) const EDITOR_PLAN: [Step; 2] = [Step::Look, Step::Reload];
 
 impl ChatGptReader {
     /// A refused baseline, retried as `retry_kind` says; the first error stands when nothing helps.
@@ -42,8 +54,12 @@ impl ChatGptReader {
         match retry_kind(conversation_id, &first) {
             Retry::Reload => self.baseline_after_reload(args, first).await,
             Retry::Wait => {
-                for _ in 0..EDITOR_LOOKS {
-                    match self.native("baseline", args.clone()).await {
+                for step in EDITOR_PLAN {
+                    let result = match step {
+                        Step::Look => self.native("baseline", args.clone()).await,
+                        Step::Reload => self.baseline_after_reload(args.clone(), first_again()).await,
+                    };
+                    match result {
                         Ok(value) => return Ok(value),
                         Err(error) if retry_kind(conversation_id, &error) == Retry::Wait => continue,
                         Err(error) => return Err(error),
@@ -77,6 +93,11 @@ impl ChatGptReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_editor_is_looked_for_again_and_then_the_page_is_reloaded() {
+        assert_eq!(EDITOR_PLAN, [Step::Look, Step::Reload]);
+    }
 
     #[test]
     fn table_a_refused_baseline_is_reloaded_waited_for_or_left_alone() {
