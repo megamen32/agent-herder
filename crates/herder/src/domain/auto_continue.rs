@@ -466,6 +466,27 @@ pub fn question(reason: Ask, answer: &str) -> String {
     )
 }
 
+/// `plan` for a single-turn harness, which continues an unmarked answer.
+#[cfg(test)]
+fn continued_plan(
+    current: Observation<'_>,
+    digest: &str,
+    history: &History,
+    max: u32,
+) -> (Plan, History) {
+    plan(current, digest, history, max, true)
+}
+
+/// The table in `tests` checks everything but the remembered answer, which is checked here.
+#[cfg(test)]
+fn forget((plan, history): (Plan, History)) -> (Plan, History) {
+    let history = History {
+        finished: None,
+        ..history
+    };
+    (plan, history)
+}
+
 #[cfg(test)]
 mod tests;
 

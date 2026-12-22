@@ -5,7 +5,12 @@ pub(super) async fn run(case: Case) {
     o.source = Arc::new(DependencySource::new(
         o.store.authority(),
         o.instance.clone(),
-        if case == Case::LoopFinished { "opencode" } else { "chatgpt" }.into(),
+        if case == Case::LoopFinished {
+            "opencode"
+        } else {
+            "chatgpt"
+        }
+        .into(),
         PrincipalId("alice".into()),
         Owner::grants_for(&o.instance),
         o.policy.clone(),

@@ -56,7 +56,10 @@ fn a_reply_that_asks_what_to_continue_is_recognised() {
     ] {
         assert_eq!(asks_what_to_continue(answer), expected, "{answer}");
     }
-    assert!(!asks_what_to_continue(&format!("{} Что именно продолжить?", "слово ".repeat(100))));
+    assert!(!asks_what_to_continue(&format!(
+        "{} Что именно продолжить?",
+        "слово ".repeat(100)
+    )));
 }
 
 #[test]
@@ -66,7 +69,10 @@ fn the_parent_reads_the_finished_answer_after_a_reply_about_continuing() {
         finished: Some("E2E-OK 42".into()),
         ..History::default()
     };
-    assert_eq!(callback_text("Что именно продолжить?", &continued), "E2E-OK 42");
+    assert_eq!(
+        callback_text("Что именно продолжить?", &continued),
+        "E2E-OK 42"
+    );
     assert_eq!(callback_text("Шаг два готов", &continued), "Шаг два готов");
     assert_eq!(
         callback_text("Что именно продолжить?", &History::default()),
@@ -123,5 +129,8 @@ fn a_harness_with_its_own_agent_loop_is_not_continued_after_a_finished_answer() 
         }
     }
     // A single-turn harness still continues the same answer.
-    assert_eq!(plan(idle("CB-OK-2212 42"), "d", &fresh, 20, true).0, Plan::Continue);
+    assert_eq!(
+        plan(idle("CB-OK-2212 42"), "d", &fresh, 20, true).0,
+        Plan::Continue
+    );
 }
