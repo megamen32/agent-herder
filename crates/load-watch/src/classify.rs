@@ -66,7 +66,9 @@ fn is_interpreter(name: &str) -> bool {
 pub fn program(f: &Facts) -> (String, Option<String>) {
     let first = f.args.first().map_or("", String::as_str);
     // A process may overwrite its command line with a title such as "postgres: writer".
-    let head = first.split_whitespace().next().unwrap_or("").trim_end_matches(':');
+    // Names of macOS apps have spaces in them.
+    let words_end = if first.contains(".app/") { first.len() } else { first.find(char::is_whitespace).unwrap_or(first.len()) };
+    let head = first[..words_end].trim_end_matches(':');
     let mut name = base(head).trim_start_matches('-').to_string();
     if name.is_empty() {
         name = f.comm.clone();
@@ -131,7 +133,7 @@ pub fn project(cwd: &str) -> Option<String> {
     if matches!(parts.first(), Some(&"home" | &"Users")) {
         parts.drain(..parts.len().min(2));
     }
-    if matches!(parts.first(), Some(&"proc" | &"sys" | &"dev" | &"run")) {
+    if matches!(parts.first(), Some(&"proc" | &"sys" | &"dev" | &"run" | &"Library")) {
         return None;
     }
     let name = parts.into_iter().find(|p| !HOLDERS.contains(p))?;
@@ -309,6 +311,7 @@ mod tests {
             ("/home/roomhacker", None),
             ("/", None),
             ("/proc/4144/fdinfo", None),
+            ("/Users/user/Library/Containers/x", None),
             ("/home/roomhacker/agents-projects/agent-herder-worktrees/load-watch", Some("agent-herder")),
             ("/tmp/TestSameKeyBreak2052005258/001", Some("TestSameKeyBreak")),
         ];
@@ -338,7 +341,7 @@ mod tests {
         k.kernel = true;
         assert_eq!(both(&[k]), pair("ядро Linux", "kworker"));
         let helper = f("", "/", &["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]);
-        assert_eq!(label(&[helper]).who, "приложение Google Chrome");
+        assert_eq!(both(&[helper]), pair("приложение Google Chrome", "Google Chrome"));
         let chain = [f("", "/", &["rg"]), f("", "/", &["/opt/bin/worker"]), f("", "/", &["launchd"])];
         assert_eq!(label(&chain).who, "программа worker");
     }
