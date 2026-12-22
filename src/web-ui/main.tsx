@@ -34,7 +34,7 @@ import "./interface-polish.css";
 // navigation and the collapsed rows of the projects win the cascade.
 import "./projects-screen.css";
 import { CodexNavigation } from "./codex-navigation.js";
-import { LogsPage, LOGS_PAGE_HREF, LOGS_NEW_TAB_LABEL } from "./logs-console.js";
+import { standalonePage, LOGS_PAGE_HREF, LOGS_NEW_TAB_LABEL } from "./standalone-pages.js";
 import "./chat-empty.css";
 import {useFleetDirectory} from './fleet/use-directory.js';
 import {isFleetSessionLink,localSessionReadKey} from './session-list.js';
@@ -2602,5 +2602,5 @@ function App() {
 }
 
 createRoot(document.getElementById("root")!).render(
-  <AppErrorBoundary>{readPage() === "logs" ? <LogsPage /> : <App />}</AppErrorBoundary>,
+  <AppErrorBoundary>{standalonePage(window.location.search) ?? <App />}</AppErrorBoundary>,
 );

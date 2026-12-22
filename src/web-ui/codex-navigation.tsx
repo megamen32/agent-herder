@@ -1,5 +1,6 @@
 import * as React from "react";
 import { LOGS_PAGE_HREF, LOGS_NEW_TAB_LABEL } from "./logs-console.js";
+import { UNFINISHED_PAGE_HREF } from "./unfinished-work.js";
 
 type NavigationProps = {
   active: "chat" | "jobs" | "workflows" | "statistics" | "machines" | "search" | "projects" | "settings" | "logs";
@@ -22,6 +23,7 @@ const paths = {
   new: "M12 5v14M5 12h14",
   jobs: "M8 4H5v17h14V4h-3M8 3h8v4H8ZM8 12h8M8 16h5",
   workflows: "M5 5h5v5H5ZM14 5h5v5h-5ZM9 15h6v5H9ZM10 7.5h4M16.5 10v3.5H12M7.5 10v3.5H12",
+  unfinished: "M12 3a9 9 0 1 0 9 9M12 7v5l3 2M16 4h5v5",
   statistics: "M4 20V12M10 20V4M16 20V9M22 20H2",
   machines: "M3 4h18v12H3ZM8 21h8M12 16v5",
   search: "M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15ZM16 16l5 5",
@@ -49,6 +51,7 @@ export function CodexNavigation(props: NavigationProps) {
     { id: "search", label: "Поиск", action: props.onSearch, href: pageHref("search") },
     { id: "jobs", label: "Запланированные задачи", shortLabel: "Задачи", action: props.onJobs, href: pageHref("jobs") },
     { id: "workflows", label: "Рабочие процессы", shortLabel: "Процессы", action: props.onWorkflows, href: pageHref("workflows") },
+    { id: "unfinished", label: "Начато, но не закончено", shortLabel: "Не закончено", action: () => window.location.assign(UNFINISHED_PAGE_HREF), href: UNFINISHED_PAGE_HREF },
     { id: "statistics", label: "Статистика", action: props.onStatistics, href: pageHref("statistics") },
     { id: "logs", label: LOGS_NEW_TAB_LABEL, shortLabel: "Логи", action: () => window.open(LOGS_PAGE_HREF, "_blank", "noopener"), href: LOGS_PAGE_HREF },
     { id: "settings", label: "Настройки", action: props.onSettings, href: pageHref("settings") },
