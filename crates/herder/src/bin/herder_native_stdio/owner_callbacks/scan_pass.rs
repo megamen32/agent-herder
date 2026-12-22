@@ -141,7 +141,8 @@ pub(super) fn scan(
             let key = registration_key(&policy.db, &policy.generation, &policy.principal.0, &tracked_child);
             let included =
                 scan_includes(kind, child_owner, &tracked_child.target.native_session_id);
-            let selected_child = included && (!matches!(kind, ScanKind::InputPolling) || tracked_child.completion.is_some())
+            let backed_off = child_owner.harness == "chatgpt" && !read_backoff::is_due(&key, now());
+            let selected_child = included && !backed_off && (!matches!(kind, ScanKind::InputPolling) || tracked_child.completion.is_some())
                 && (child_owner.callback_control.is_none() || selected.remove(&key));
             let TrackedChild { reference, parent, target, completion } = tracked_child;
             if cyclic(&target, &edges[&policy.principal.0]) {
@@ -192,6 +193,7 @@ pub(super) fn scan(
                             .as_ref()
                             .map(|callback| callback.turn_id.as_str()),
                     );
+                    if child_owner.harness == "chatgpt" { read_backoff::settle(&key, observation.is_ok(), now()); }
                     if let (Some(stamp), Ok(observed)) = (stamp, &observation) {
                         seen.insert(key.clone(), callback_stamp(previous, stamp, observed.index_enrichment));
                     } else if let (Some(stamp), Err("observation_busy")) = (stamp, &observation) {
