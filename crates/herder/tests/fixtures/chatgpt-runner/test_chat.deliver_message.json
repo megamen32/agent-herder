@@ -1,0 +1,28 @@
+{
+ "args": {
+  "message": "Ответь одним словом: ок",
+  "mode": "queue",
+  "request_key": "rc2-fx-deliver-1797979858",
+  "sender": {
+   "harness": "claude",
+   "hostId": "claude-web",
+   "nativeSessionId": "session_01MkzU3uBt59PFXKmHdwARoX"
+  },
+  "session_ref": "session:13db606f76b09e06285bc7fa3df38067"
+ },
+ "result": {
+  "code": "adapter_refused",
+  "diagnostic_ref": null,
+  "effect": "none",
+  "expected": [
+   "check the configured adapter and request before using a new request key"
+  ],
+  "field": null,
+  "fix": null,
+  "reason": "chatgpt_draft_present",
+  "receipt_ref": null,
+  "received": null,
+  "retry": "forbidden"
+ },
+ "tool": "deliver_message"
+}

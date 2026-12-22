@@ -45,7 +45,7 @@ pub enum NormalizeError {
     ContextTooLarge,
 }
 
-mod read_error; mod throttle; pub(crate) use throttle::cooldown_remaining; #[cfg(not(test))] pub(crate) use throttle::shared_root as shared_runtime_dir;
+mod read_error; mod reply_text; mod throttle; pub(crate) use throttle::cooldown_remaining; #[cfg(not(test))] pub(crate) use throttle::shared_root as shared_runtime_dir;
 pub use read_error::ChatGptReadError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -604,7 +604,7 @@ fn project_message(message: &Message) -> Option<NormalizedMessage> {
         .unwrap_or_default()
         .trim()
         .to_owned();
-    let attachments = project_files(message);
+    let (text, attachments) = (reply_text::unwrap_escape(&role, text), project_files(message));
     if text.is_empty() && attachments.is_empty() {
         return None;
     }

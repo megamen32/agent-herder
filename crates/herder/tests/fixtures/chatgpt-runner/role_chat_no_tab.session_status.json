@@ -1,0 +1,17 @@
+{
+ "args": {
+  "session_ref": "session:658205bab6d4f8df9448eb1a0a302521"
+ },
+ "result": {
+  "assistant": null,
+  "cacheMiss": "write_in_flight",
+  "complete": false,
+  "limitations": [
+   "В этот профиль сейчас идёт отправка сообщения: статус временно недоступен, повторите чтение."
+  ],
+  "provider": "chatgpt",
+  "runtimeStatus": "unknown",
+  "status": "unknown"
+ },
+ "tool": "session_status"
+}

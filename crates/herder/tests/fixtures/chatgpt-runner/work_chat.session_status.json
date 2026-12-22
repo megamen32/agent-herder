@@ -1,0 +1,17 @@
+{
+ "args": {
+  "session_ref": "session:4e477d8b46fef7f1b497d057fd8a1930"
+ },
+ "result": {
+  "assistant": "Красный, синий, зелёный.\n\nШАГ 1 ГОТОВ",
+  "complete": false,
+  "limitations": [
+   "Page cache only; provider failure history is unavailable."
+  ],
+  "provider": "chatgpt",
+  "runtimeStatus": "idle",
+  "source": "page_cache",
+  "status": "idle"
+ },
+ "tool": "session_status"
+}
