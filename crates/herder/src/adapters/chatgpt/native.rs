@@ -400,8 +400,8 @@ impl ChatGptReader {
             baseline["priorHomes"] = json!(priors); baseline["clearBefore"] = until.into();
         }
         let value = match self.native("baseline", baseline.clone()).await {
-            Err(error) if refresh::should_reload(conversation_id, &error) => self.baseline_after_reload(baseline, error).await,
-            other => other,
+            Err(error) => self.baseline_retried(conversation_id, baseline, error).await,
+            Ok(value) => Ok(value),
         }.map_err(baseline_error)?;
         let before: Vec<String> = serde_json::from_value(value).map_err(|_| Refused(Refusal::Baseline))?;
         if before.len() > 180
