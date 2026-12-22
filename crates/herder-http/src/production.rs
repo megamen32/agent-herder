@@ -304,6 +304,8 @@ pub fn shutdown(enabled: bool) -> io::Result<impl Future<Output = ()>> {
         } else {
             let _ = tokio::signal::ctrl_c().await;
         }
+        // A running callback scan must not hold the stop for its whole pass.
+        herder::local_owner::stop_callback_scans();
     })
 }
 

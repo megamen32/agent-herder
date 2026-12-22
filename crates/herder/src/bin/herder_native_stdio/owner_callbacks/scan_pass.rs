@@ -118,7 +118,7 @@ pub(super) fn scan(
         .collect();
     let mut selected = select_for_scan(&eligible, pending, kind);
     let mut full_reads = 0usize;
-    for (child_owner, children, stamps) in groups {
+    for (child_owner, children, stamps) in groups.into_iter().take_while(|_| !stopping::requested()) {
         let policy = &child_owner.policy;
         let Ok(authority) = ScopedAuthority::new(
             policy.db.clone(),
@@ -137,7 +137,7 @@ pub(super) fn scan(
                     .map(|callback| (child.reference.clone(), callback.turn_id.clone()))
             })
             .collect();
-        for tracked_child in children {
+        for tracked_child in stopping::until_stopped(children, stopping::requested) {
             let key = registration_key(&policy.db, &policy.generation, &policy.principal.0, &tracked_child);
             let included =
                 scan_includes(kind, child_owner, &tracked_child.target.native_session_id);
