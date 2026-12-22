@@ -236,6 +236,19 @@ async fn the_activity_of_a_chat_is_read_from_an_open_tab_that_shows_it() {
     sessions.close().await;
 }
 
+/// A status read while a write holds the runner is answered from the store: a bound chat must say it is openable there
+/// too, or the delivery side refuses it for an unknown activity for as long as the runner is busy (an autopilot ask
+/// to a role chat during another chat's send: `delivery_refused / activity_unknown`).
+#[tokio::test]
+async fn the_busy_runner_answer_for_a_bound_chat_says_it_is_openable() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, _browser) = no_tab_config(home.path(), "no-tab-busy-row");
+    let id = bound_draft(&config);
+    let row = Sessions::local_row(&config, &id).unwrap();
+    assert_eq!(row["status"], "unknown", "{row}");
+    assert_eq!(row["meta"]["noOpenTab"], true, "{row}");
+}
+
 /// A tab shows the chat but its page cannot tell the activity: the delivery side must not refuse the chat for an
 /// unknown activity (the send's own preflight still refuses a busy chat), so it is reported as openable.
 #[tokio::test]

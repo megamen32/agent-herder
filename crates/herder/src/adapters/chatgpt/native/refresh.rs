@@ -2,6 +2,7 @@
 //! page failed to load its data (its query is in error) our own request is not an option, but the page
 //! loads the chat itself again when it is reloaded: reload once and ask again, a little later each time.
 use super::super::{ChatGptReadError, ChatGptReader};
+use crate::adapters::browser::Refusal;
 use serde_json::Value;
 use std::time::Duration;
 
@@ -13,7 +14,47 @@ pub(super) fn should_reload(conversation_id: Option<&str>, error: &ChatGptReadEr
     conversation_id.is_some() && matches!(error, ChatGptReadError::InvalidResponse)
 }
 
+/// What a refused baseline of an existing chat is worth.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Retry {
+    /// The page has no data: reload it and ask again.
+    Reload,
+    /// The page has not drawn its editor yet (a slow page): look again, the page keeps loading.
+    Wait,
+    No,
+}
+
+/// Pure: the retry of a refused baseline.
+pub(super) fn retry_kind(conversation_id: Option<&str>, error: &ChatGptReadError) -> Retry {
+    match error {
+        _ if should_reload(conversation_id, error) => Retry::Reload,
+        ChatGptReadError::ComposerPreflight(Refusal::Editor) if conversation_id.is_some() => Retry::Wait,
+        _ => Retry::No,
+    }
+}
+
+/// Looks at the baseline again after a slow page: each look waits up to the page script's own 20 s for the editor.
+const EDITOR_LOOKS: usize = 2;
+
 impl ChatGptReader {
+    /// A refused baseline, retried as `retry_kind` says; the first error stands when nothing helps.
+    pub(super) async fn baseline_retried(&mut self, conversation_id: Option<&str>, args: Value, first: ChatGptReadError) -> Result<Value, ChatGptReadError> {
+        match retry_kind(conversation_id, &first) {
+            Retry::Reload => self.baseline_after_reload(args, first).await,
+            Retry::Wait => {
+                for _ in 0..EDITOR_LOOKS {
+                    match self.native("baseline", args.clone()).await {
+                        Ok(value) => return Ok(value),
+                        Err(error) if retry_kind(conversation_id, &error) == Retry::Wait => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(first)
+            }
+            Retry::No => Err(first),
+        }
+    }
+
     /// The baseline again after one reload of the page; the first error stands when it does not help.
     pub(super) async fn baseline_after_reload(&mut self, args: Value, first: ChatGptReadError) -> Result<Value, ChatGptReadError> {
         if !self.cdp.is_bezbrowser() {
@@ -36,6 +77,19 @@ impl ChatGptReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_a_refused_baseline_is_reloaded_waited_for_or_left_alone() {
+        for (id, error, expected) in [
+            (Some("c"), ChatGptReadError::InvalidResponse, Retry::Reload),
+            (Some("c"), ChatGptReadError::ComposerPreflight(Refusal::Editor), Retry::Wait),
+            (None, ChatGptReadError::ComposerPreflight(Refusal::Editor), Retry::No),
+            (Some("c"), ChatGptReadError::ComposerPreflight(Refusal::Draft), Retry::No),
+            (Some("c"), ChatGptReadError::WrongOrigin, Retry::No),
+        ] {
+            assert_eq!(retry_kind(id, &error), expected, "{id:?} {error:?}");
+        }
+    }
 
     #[test]
     fn table_only_an_empty_page_of_an_existing_chat_is_reloaded() {

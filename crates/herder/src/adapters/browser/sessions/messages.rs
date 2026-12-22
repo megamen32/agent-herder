@@ -22,13 +22,7 @@ impl Sessions {
                 // Unknown because no tab shows the chat, or the tab that does cannot tell: a send can still open
                 // or use the chat, so say so (the delivery side then treats the chat as cold instead of refusing
                 // it for an unknown activity; the send's own preflight still refuses a busy chat).
-                if draft.remote_id.is_some()
-                    && activity == BrowserActivity::Unknown
-                    && config.provider == Provider::ChatGpt
-                    && config.bezbrowser.is_some()
-                {
-                    row["meta"]["noOpenTab"] = json!(true);
-                }
+                mark_openable(config, &draft, activity, &mut row);
                 Ok(row)
             }
         }
@@ -360,4 +354,15 @@ impl Sessions {
         }
     }
 
+}
+
+/// An unknown activity of a ChatGPT chat is "openable", not "refuse it": see the comment where `get` calls this.
+pub(super) fn mark_openable(config: &Config, draft: &Draft, activity: BrowserActivity, row: &mut Value) {
+    if draft.remote_id.is_some()
+        && activity == BrowserActivity::Unknown
+        && config.provider == Provider::ChatGpt
+        && config.bezbrowser.is_some()
+    {
+        row["meta"]["noOpenTab"] = json!(true);
+    }
 }
