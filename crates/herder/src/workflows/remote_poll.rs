@@ -73,7 +73,11 @@ pub(crate) fn remote_answer(
         }
         return Ok(None);
     };
-    let Some(message) = list.iter().skip(last_user_index + 1).rev().find(|message| {
+    // The answer is the reply to the prompt this ask sent (its receipt names the prompt message), not the reply to
+    // whatever user message the chat has last: a test delivery or a second ask into the same role chat must not
+    // be taken for the answer.
+    let (last_user_index, end) = prompt_window(list, turn_id).unwrap_or((last_user_index, list.len()));
+    let Some(message) = list.iter().take(end).skip(last_user_index + 1).rev().find(|message| {
         normalized || message["role"] != "assistant"
             || message["text"]
                 .as_str()
@@ -110,6 +114,22 @@ pub(crate) fn remote_answer(
         .iter()
         .find_map(|key| message[*key].as_str());
     Ok(id.and_then(|id| take_unseen_completion(last_message_id, id, Some(text.to_owned()))))
+}
+
+/// Pure: the message id the receipt (`ahap-receipt:v1:{"kind":"message","native_id":…}`) names.
+pub(crate) fn receipt_message_id(turn_id: &str) -> Option<String> {
+    let body: Value = serde_json::from_str(turn_id.strip_prefix("ahap-receipt:v1:")?).ok()?;
+    (body["kind"] == "message").then(|| body["native_id"].as_str().map(str::to_owned)).flatten()
+}
+
+/// Pure: `(index of the prompt, end of its turn)` in the page when the receipt names a user message that is in it;
+/// the turn ends where the next user message starts.
+pub(crate) fn prompt_window(list: &[Value], turn_id: Option<&str>) -> Option<(usize, usize)> {
+    let wanted = receipt_message_id(turn_id?)?;
+    let id_of = |message: &Value| ["id", "nativeMessageId", "messageId", "message_id"].iter().find_map(|key| message[*key].as_str().map(str::to_owned));
+    let prompt = list.iter().position(|message| message["role"] == "user" && id_of(message).as_deref() == Some(wanted.as_str()))?;
+    let end = list.iter().skip(prompt + 1).position(|message| message["role"] == "user").map_or(list.len(), |next| prompt + 1 + next);
+    Some((prompt, end))
 }
 
 pub(crate) fn remote_last_assistant(messages: &Value) -> Option<&str> {
@@ -162,6 +182,38 @@ mod chatgpt_turn_tests {
             {"role": "user", "id": "prompt", "text": "prompt"},
             {"role": "assistant", "id": "answer-1", "text": "Москва, Париж, Токио.\n\nШАГ 1 ГОТОВ"},
         ]}})
+    }
+
+    fn receipt(id: &str) -> String {
+        format!("ahap-receipt:v1:{}", json!({"kind": "message", "native_id": id}))
+    }
+
+    #[test]
+    fn table_the_answer_is_the_reply_to_the_prompt_the_ask_sent_not_to_the_last_user_message() {
+        let chat = json!({"page": {"messages": [
+            {"role": "user", "id": "ask", "text": "extract the goal"},
+            {"role": "assistant", "id": "answer", "text": "the goal is X"},
+            {"role": "user", "id": "test", "text": "a delivery test"},
+            {"role": "assistant", "id": "other", "text": "принято"},
+        ]}});
+        let idle = json!({"status": "idle", "turn": "ended"});
+        let completion = |id: &str, text: &str| Ok(Some(WorkflowCompletion { message_id: id.into(), text: text.into() }));
+        for (turn, expected) in [
+            (Some(receipt("ask")), completion("answer", "the goal is X")),
+            (Some(receipt("test")), completion("other", "принято")),
+            // A receipt of a message the page does not show (older than the page): the last turn, as before.
+            (Some(receipt("missing")), completion("other", "принято")),
+            (None, completion("other", "принято")),
+        ] {
+            assert_eq!(remote_answer(&idle, &chat, None, turn.as_deref()), expected, "{turn:?}");
+        }
+        // The prompt without a reply yet: nothing, even though a later turn has one.
+        let waiting = json!({"page": {"messages": [
+            {"role": "user", "id": "ask", "text": "extract the goal"},
+            {"role": "user", "id": "test", "text": "a delivery test"},
+            {"role": "assistant", "id": "other", "text": "принято"},
+        ]}});
+        assert_eq!(remote_answer(&idle, &waiting, None, Some(&receipt("ask"))), Ok(None));
     }
 
     #[test]
