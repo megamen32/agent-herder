@@ -128,10 +128,14 @@ pub(super) fn deliver_pending(bindings: &[BoundOwner], runtime: &tokio::runtime:
 
 // A grant is recorded before delivery. An unknown ACK leaves it eligible
 // for a bounded retry, including when the owner process restarts.
-pub(super) fn scan_leases(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
+pub(super) fn scan_leases(
+    bindings: &[BoundOwner],
+    runtime: &tokio::runtime::Handle,
+    live: &std::sync::Mutex<herder::application::lease_queue::LiveScan>,
+) {
     use herder::application::lease_queue::{self, Operation};
     let dir = lease_queue::directory();
-    let Ok(resources) = lease_queue::resources(&dir) else {
+    let Ok(resources) = live.lock().unwrap_or_else(|e| e.into_inner()).resources(&dir) else {
         return;
     };
     for resource in resources {

@@ -1,0 +1,193 @@
+//! Finished jobs beside the live store.
+//!
+//! The live store is one JSON file, read and replaced as a whole by every
+//! change. Finished jobs move out of it into an append-only file with one
+//! record per line, so a change costs what the live jobs weigh. Nothing is
+//! deleted: a job found in both files is the one in the live store, and the
+//! last line of a job wins among its lines.
+use super::types::{JobRecord, JobState};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{File, OpenOptions},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+
+/// A finished job stays in the live store this long.
+const KEEP_MS: u64 = 60 * 60 * 1000;
+/// Jobs move in batches, so most writes touch the live store only.
+const BATCH: usize = 32;
+
+/// Which finished jobs the owner never consults again to admit or stop another.
+pub(crate) type Archivable = fn(&JobRecord) -> bool;
+
+pub(super) fn path(store: &Path) -> PathBuf {
+    store.with_extension("history.jsonl")
+}
+
+fn cold(job: &JobRecord, now: u64, archivable: Archivable) -> bool {
+    matches!(job.state, JobState::Completed | JobState::Failed | JobState::Cancelled)
+        && now.saturating_sub(job.updated_at_ms) > KEEP_MS
+        && archivable(job)
+}
+
+/// `(live, finished)` when enough jobs are finished to move them.
+pub(super) fn split(jobs: &[JobRecord], now: u64, archivable: Archivable) -> Option<(Vec<JobRecord>, Vec<JobRecord>)> {
+    if jobs.iter().filter(|job| cold(job, now, archivable)).count() < BATCH {
+        return None;
+    }
+    let (finished, live) = jobs.iter().cloned().partition(|job| cold(job, now, archivable));
+    Some((live, finished))
+}
+
+/// The whole history in the order of the files: archived jobs, then live ones.
+pub(super) fn merge(archived: Vec<JobRecord>, live: Vec<JobRecord>) -> Vec<JobRecord> {
+    let mut seen: HashSet<String> = live.iter().map(|job| job.id.clone()).collect();
+    let mut all: Vec<_> = archived.into_iter().rev().filter(|job| seen.insert(job.id.clone())).collect();
+    all.reverse();
+    all.extend(live);
+    all
+}
+
+/// Append and sync. The caller holds the store lock and drops the jobs from
+/// the live store only after this returned.
+pub(super) fn append(store: &Path, jobs: &[JobRecord]) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.read(true).append(true).create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path(store))?;
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::End(0))? > 0 {
+        let mut last = [0];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        if last != *b"\n" {
+            // The previous owner died inside a line; end it so it spoils nothing else.
+            bytes.push(b'\n');
+        }
+    }
+    for job in jobs {
+        serde_json::to_writer(&mut bytes, job)?;
+        bytes.push(b'\n');
+    }
+    file.write_all(&bytes)?;
+    file.sync_all()
+}
+
+/// Complete lines from `from` on, as `(offset, line)`. A line without its end
+/// is still being written, or never will be: it is not read.
+fn lines(file: File, from: u64, mut each: impl FnMut(u64, &[u8])) -> io::Result<u64> {
+    let mut reader = BufReader::with_capacity(1 << 16, file);
+    reader.seek(SeekFrom::Start(from))?;
+    let (mut offset, mut line) = (from, Vec::new());
+    loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line)?;
+        if line.last() != Some(&b'\n') {
+            return Ok(offset);
+        }
+        each(offset, &line);
+        offset += read as u64;
+    }
+}
+
+fn open(store: &Path) -> io::Result<Option<File>> {
+    match File::open(path(store)) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn read_all(store: &Path) -> io::Result<Vec<JobRecord>> {
+    let mut jobs = Vec::new();
+    if let Some(file) = open(store)? {
+        lines(file, 0, |_, line| jobs.extend(serde_json::from_slice::<JobRecord>(line)))?;
+    }
+    Ok(jobs)
+}
+
+/// Where each archived job is. The file only grows, so a refresh reads the new
+/// lines, and a lookup reads one.
+#[derive(Default)]
+pub(super) struct Index {
+    end: u64,
+    at: HashMap<String, (u64, usize)>,
+}
+
+#[derive(serde::Deserialize)]
+struct Identity {
+    id: String,
+}
+
+impl Index {
+    pub(super) fn find(&mut self, store: &Path, id: &str) -> io::Result<Option<JobRecord>> {
+        let Some(mut file) = open(store)? else { return Ok(None) };
+        let length = file.metadata()?.len();
+        if length < self.end {
+            *self = Self::default();
+        }
+        if length > self.end {
+            let at = &mut self.at;
+            self.end = lines(file.try_clone()?, self.end, |offset, line| {
+                if let Ok(job) = serde_json::from_slice::<Identity>(line) {
+                    at.insert(job.id, (offset, line.len()));
+                }
+            })?;
+        }
+        let Some(&(offset, length)) = self.at.get(id) else { return Ok(None) };
+        let mut line = vec![0; length];
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut line)?;
+        serde_json::from_slice(&line).map(Some).map_err(super::helpers::invalid_store)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(id: &str, state: JobState, updated_at_ms: u64) -> JobRecord {
+        JobRecord {
+            id: id.into(), kind: "workflow".into(), request_key: id.into(), state,
+            created_at_ms: 0, updated_at_ms, owner_session_id: None, progress: 0,
+            status_message: None, result: None, metadata: None, error: None,
+        }
+    }
+
+    #[test]
+    fn only_old_finished_archivable_jobs_are_cold() {
+        let now = 2 * KEEP_MS;
+        for (state, updated, archivable, expected) in [
+            (JobState::Completed, 0, (|_| true) as Archivable, true),
+            (JobState::Failed, 0, |_| true, true),
+            (JobState::Cancelled, 0, |_| true, true),
+            (JobState::Interrupted, 0, |_| true, false),
+            (JobState::Waiting, 0, |_| true, false),
+            (JobState::Running, 0, |_| true, false),
+            (JobState::Completed, KEEP_MS, |_| true, false),
+            (JobState::Completed, 0, |_| false, false),
+        ] {
+            assert_eq!(cold(&job("a", state.clone(), updated), now, archivable), expected, "{state:?} {updated}");
+        }
+    }
+
+    #[test]
+    fn jobs_move_in_batches() {
+        let mut jobs: Vec<_> = (1..BATCH).map(|n| job(&n.to_string(), JobState::Completed, 0)).collect();
+        jobs.push(job("live", JobState::Waiting, 0));
+        assert!(split(&jobs, 2 * KEEP_MS, |_| true).is_none());
+        jobs.push(job("last", JobState::Completed, 0));
+        let (live, finished) = split(&jobs, 2 * KEEP_MS, |_| true).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(finished.len(), BATCH);
+    }
+
+    #[test]
+    fn the_live_record_wins_then_the_last_archived_line() {
+        let archived = vec![job("a", JobState::Completed, 1), job("b", JobState::Completed, 1), job("a", JobState::Failed, 2)];
+        let all = merge(archived, vec![job("b", JobState::Waiting, 3)]);
+        assert_eq!(all, [job("a", JobState::Failed, 2), job("b", JobState::Waiting, 3)]);
+    }
+}

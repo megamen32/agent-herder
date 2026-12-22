@@ -4,6 +4,7 @@
 mod apply;
 mod liveness;
 mod queue;
+mod scan;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -12,5 +13,6 @@ mod types;
 pub use crate::domain::lease_holder::{HolderInfo, is_orphan};
 pub use apply::*;
 pub use queue::*;
+pub use scan::LiveScan;
 pub use storage::*;
 pub use types::*;

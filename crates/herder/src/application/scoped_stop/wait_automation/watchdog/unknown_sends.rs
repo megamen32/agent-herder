@@ -36,6 +36,62 @@ fn only_sends_past_the_grace_and_inside_the_window_are_reconciled() {
     );
 }
 
+/// `created_at` has no index, but intents are inserted in its order: walk back
+/// from the newest row to the first one before the window and stop there.
+const RECENT_UNKNOWN: &str = "SELECT i.task_id, i.target FROM intents i
+     JOIN session_bindings b ON b.session_ref=i.target
+     WHERE i.rowid > COALESCE((SELECT rowid FROM intents WHERE created_at<?4 ORDER BY rowid DESC LIMIT 1), 0)
+       AND i.principal=?1 AND b.node_ref=?2 AND b.instance_id=?3
+       AND i.state IN ('admitted','unknown')
+       AND i.created_at>=?4 AND i.created_at<=?5
+     ORDER BY i.created_at DESC LIMIT 256";
+
+fn recent_unknown(
+    connection: &rusqlite::Connection,
+    principal: &str,
+    instance: &InstanceRef,
+    oldest: &str,
+    newest: &str,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut stmt = connection.prepare(RECENT_UNKNOWN)?;
+    stmt.query_map(
+        rusqlite::params![principal, instance.node.0, instance.instance_id, oldest, newest],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .and_then(|rows| rows.collect())
+}
+
+/// Every owner asks this every two seconds: the answer must cost what the last
+/// ten minutes hold, not what the store has kept since it was created.
+#[test]
+fn the_search_for_unknown_sends_does_not_read_the_old_ones() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE intents (intent_id TEXT PRIMARY KEY, task_id TEXT, principal TEXT, target TEXT, state TEXT, created_at TEXT) STRICT;
+         CREATE TABLE session_bindings (session_ref TEXT PRIMARY KEY, node_ref TEXT, instance_id TEXT) STRICT;
+         INSERT INTO session_bindings VALUES('s','n','i'),('other','n','j');
+         WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<20000)
+         INSERT INTO intents SELECT 'old'||x,'old'||x,'p','s','unknown','2026-12-01T00:00:00Z' FROM n;
+         INSERT INTO intents VALUES
+           ('a','a','p','s','unknown','2026-12-16T10:20:00Z'),
+           ('b','b','p','s','confirmed','2026-12-16T10:21:00Z'),
+           ('c','c','p','other','unknown','2026-12-16T10:22:00Z'),
+           ('d','d','q','s','unknown','2026-12-16T10:23:00Z'),
+           ('e','e','p','s','admitted','2026-12-16T10:24:00Z'),
+           ('f','f','p','s','unknown','2026-12-16T10:29:30Z');",
+    )
+    .unwrap();
+    let instance = InstanceRef { node: crate::domain::address::NodeRef("n".into()), instance_id: "i".into() };
+    let (oldest, newest) = window(1_797_416_980).unwrap();
+    let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = steps.clone();
+    db.progress_handler(1, Some(move || { seen.fetch_add(1, Ordering::Relaxed); false }));
+    let rows = recent_unknown(&db, "p", &instance, &oldest, &newest).unwrap();
+    assert_eq!(rows, [("e".into(), "s".into()), ("a".into(), "s".into())]);
+    let steps = steps.load(Ordering::Relaxed);
+    assert!(steps < 1000, "the query took {steps} steps over the whole store");
+}
+
 /// Which tasks to start now: not reconciled in the last `RETRY`, at most
 /// `PER_TICK` of them. Skipping the ones just tried rotates through the whole
 /// window over successive ticks. Records the start time of each one chosen.
@@ -118,22 +174,7 @@ impl WaitAutomationApplication {
         newest: &str,
     ) -> Result<Vec<(String, String)>> {
         let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
-        let mut stmt = writer
-            .connection()
-            .prepare(
-                "SELECT i.task_id, i.target FROM intents i
-                 JOIN session_bindings b ON b.session_ref=i.target
-                 WHERE i.principal=?1 AND b.node_ref=?2 AND b.instance_id=?3
-                   AND i.state IN ('admitted','unknown')
-                   AND i.created_at>=?4 AND i.created_at<=?5
-                 ORDER BY i.created_at DESC LIMIT 256",
-            )
-            .map_err(|_| "store_unavailable")?;
-        stmt.query_map(
-            rusqlite::params![principal, instance.node.0, instance.instance_id, oldest, newest],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .and_then(|rows| rows.collect())
-        .map_err(|_| "store_unavailable")
+        recent_unknown(writer.connection(), principal, instance, oldest, newest)
+            .map_err(|_| "store_unavailable")
     }
 }

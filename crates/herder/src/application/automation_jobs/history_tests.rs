@@ -1,0 +1,120 @@
+//! The job store on disk while nobody uses the owner: finished runs pile up
+//! (a cron workflow adds one a minute) and must not be rewritten with every
+//! change of a live job.
+use super::*;
+use std::{fs, path::Path};
+
+const FINISHED: usize = 300;
+const DAY_MS: u64 = 86_400_000;
+
+fn finished(at: u64, key: &str) -> serde_json::Value {
+    let id = helpers::hex_digest(&serde_json::to_vec(&("workflow", key)).unwrap());
+    serde_json::json!({
+        "id": format!("job-{id}"), "kind": "workflow", "request_key": key,
+        "state": "completed", "created_at_ms": at, "updated_at_ms": at,
+        "owner_session_id": null, "progress": 100, "status_message": null,
+        "result": {"payload": "x".repeat(4000)}, "metadata": {"workflow": "discovery"}, "error": null,
+    })
+}
+
+/// A store as production has it: yesterday's finished runs in the one file.
+fn yesterday(path: &Path, count: usize) {
+    let at = helpers::now_ms() - DAY_MS;
+    let jobs: Vec<_> = (0..count).map(|n| finished(at + n as u64, &format!("cron:{n}"))).collect();
+    fs::write(path, serde_json::to_vec(&serde_json::json!({"jobs": jobs})).unwrap()).unwrap();
+}
+
+fn open(path: &Path) -> JobRegistry {
+    JobRegistry::open_with_history(path, |_| false, |job| !job.request_key.starts_with("keep:")).unwrap()
+}
+
+#[test]
+fn a_live_job_update_does_not_rewrite_finished_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.json");
+    yesterday(&path, FINISHED);
+    let registry = open(&path);
+    let live = registry.start("workflow", "live", None).unwrap();
+    registry.update(&live.id, |job| job.progress = 1).unwrap();
+    let rewritten = fs::metadata(&path).unwrap().len();
+    assert!(rewritten < 10_000, "one update rewrites {rewritten} bytes");
+    assert_eq!(registry.live().unwrap().len(), 1);
+}
+
+#[test]
+fn finished_history_stays_readable_and_keeps_its_request_keys() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.json");
+    yesterday(&path, FINISHED);
+    let registry = open(&path);
+    let live = registry.start("workflow", "live", None).unwrap();
+    // This registry and one opened later read the same history.
+    for registry in [&registry, &open(&path)] {
+        let all = registry.list().unwrap();
+        assert_eq!(all.len(), FINISHED + 1);
+        assert_eq!(all[0].request_key, "cron:0");
+        assert_eq!(all[FINISHED].id, live.id);
+        let old = registry.get(&all[7].id).unwrap().unwrap();
+        assert_eq!(old, all[7]);
+        let (again, created) = registry.start_new("workflow", "cron:7", None).unwrap();
+        assert!(!created, "a finished request key must not run twice");
+        assert_eq!(again, old);
+        assert_eq!(registry.find("workflow", "cron:7").unwrap(), Some(old.clone()));
+        assert_eq!(JobRegistry::read_job(&path, &old.id).unwrap(), Some(old.clone()));
+        // A finished job is not changed by a late update.
+        assert_eq!(registry.update(&old.id, |job| job.progress = 3).unwrap(), Some(old));
+    }
+}
+
+#[test]
+fn an_archived_job_can_be_reopened_and_its_new_state_wins() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.json");
+    yesterday(&path, FINISHED);
+    let registry = open(&path);
+    registry.start("workflow", "live", None).unwrap();
+    let id = registry.list().unwrap()[3].id.clone();
+    registry.reopen(&id, |job| job.state = JobState::Waiting).unwrap();
+    assert_eq!(registry.get(&id).unwrap().unwrap().state, JobState::Waiting);
+    let all = registry.list().unwrap();
+    assert_eq!(all.len(), FINISHED + 1);
+    assert_eq!(all.iter().filter(|job| job.id == id).count(), 1);
+    assert_eq!(all.iter().find(|job| job.id == id).unwrap().state, JobState::Waiting);
+}
+
+#[test]
+fn jobs_the_owner_still_consults_and_small_histories_stay_in_the_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.json");
+    let at = helpers::now_ms() - DAY_MS;
+    let jobs: Vec<_> = (0..FINISHED).map(|n| finished(at, &format!("keep:{n}"))).collect();
+    fs::write(&path, serde_json::to_vec(&serde_json::json!({"jobs": jobs})).unwrap()).unwrap();
+    let registry = open(&path);
+    registry.start("workflow", "live", None).unwrap();
+    assert_eq!(registry.live().unwrap().len(), FINISHED + 1);
+    assert_eq!(fs::read_dir(directory.path()).unwrap().filter(|entry| {
+        entry.as_ref().unwrap().file_name().to_string_lossy().ends_with("history.jsonl")
+    }).count(), 0);
+}
+
+#[test]
+fn a_torn_history_line_loses_nothing_else() {
+    use std::io::Write;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.json");
+    yesterday(&path, FINISHED);
+    let registry = open(&path);
+    registry.start("workflow", "live", None).unwrap();
+    let history = path.with_extension("history.jsonl");
+    // The owner died in the middle of an append.
+    fs::OpenOptions::new().append(true).open(&history).unwrap().write_all(b"{\"id\":\"job-to").unwrap();
+    assert_eq!(open(&path).list().unwrap().len(), FINISHED + 1);
+    let mut store: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let at = helpers::now_ms() - DAY_MS;
+    store["jobs"].as_array_mut().unwrap().extend((0..FINISHED).map(|n| finished(at, &format!("late:{n}"))));
+    fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
+    let registry = open(&path);
+    registry.start("workflow", "live-2", None).unwrap();
+    assert_eq!(registry.live().unwrap().len(), 2);
+    assert_eq!(registry.list().unwrap().len(), 2 * FINISHED + 2);
+}
