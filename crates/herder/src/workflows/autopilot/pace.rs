@@ -42,14 +42,17 @@ pub struct FailureNote {
     pub chats: usize,
 }
 
-/// The stored pace of one account: its pause, the last read time of each chat it saw, and the last
-/// read failure. Records written before `last_failure` existed decode with none.
+/// The stored pace of one account: its pause, the last read time of each chat it saw, the last failed
+/// read of each chat (a penalty, not a read of the account), and the last read failure. Records
+/// written before `last_failure` or `last_failed_ms` existed decode with none.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pace {
     #[serde(default)]
     pub backoff: Backoff,
     #[serde(default)]
     pub last_read_ms: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_failed_ms: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<FailureNote>,
 }
@@ -112,9 +115,20 @@ pub fn chat_interval_ms(active: bool) -> u64 {
     if active { ACTIVE_CHAT_INTERVAL_MS } else { CHAT_INTERVAL_MS }
 }
 
-/// Pure: whether a chat may be read now: at least its interval after its last read.
+/// Pure: the latest attempt of each chat, a read or a failed read, by chat id.
+pub fn attempt_stamps(state: &Pace) -> BTreeMap<String, u64> {
+    let mut stamps: BTreeMap<String, u64> = BTreeMap::new();
+    for (chat, at) in state.last_read_ms.iter().chain(&state.last_failed_ms) {
+        let latest = stamps.entry(chat.clone()).or_insert(*at);
+        *latest = (*latest).max(*at);
+    }
+    stamps
+}
+
+/// Pure: whether a chat may be read now: at least its interval after its last attempt, a failed one
+/// included, so a dead chat waits its interval too.
 pub fn may_read(state: &Pace, chat: &str, now_ms: u64, active: bool) -> bool {
-    state.last_read_ms.get(chat).is_none_or(|last| now_ms >= last.saturating_add(chat_interval_ms(active)))
+    attempt_stamps(state).get(chat).is_none_or(|last| now_ms >= last.saturating_add(chat_interval_ms(active)))
 }
 
 /// Fewest milliseconds between two chat reads of one account, whichever chat is read. A chat with an
@@ -127,8 +141,8 @@ pub fn next_read_at(last_read_ms: Option<u64>, now_ms: u64) -> u64 {
     last_read_ms.map_or(now_ms, |last| now_ms.max(last.saturating_add(READ_GAP_MS)))
 }
 
-/// Pure: the listed chats in read order: never read first, then the least recently read; ties keep
-/// the chat id order. A chat listed twice is ordered once.
+/// Pure: the listed chats in read order: never attempted first, then the least recently attempted;
+/// ties keep the chat id order. A chat listed twice is ordered once.
 pub fn stalest_first(listed: &[String], last_read_ms: &BTreeMap<String, u64>) -> Vec<String> {
     let mut chats: Vec<String> = listed.to_vec();
     chats.sort();
@@ -148,11 +162,12 @@ pub fn pick_read(listed: &[String], state: &Pace, now_ms: u64, active: &[String]
 /// Pure: `pick_read` without the `skipped` chats, which were already probed this tick without a read
 /// (an absent tab). They are not stamped, so they stay stalest; skipping them lets the next chat go.
 pub fn pick_read_skipping(listed: &[String], state: &Pace, now_ms: u64, active: &[String], skipped: &[String]) -> Option<String> {
+    // Only successful reads hold the account gap: a failed chat read does not.
     let last_any = state.last_read_ms.values().copied().max();
     if next_read_at(last_any, now_ms) > now_ms {
         return None;
     }
-    stalest_first(listed, &state.last_read_ms)
+    stalest_first(listed, &attempt_stamps(state))
         .into_iter()
         .filter(|chat| !skipped.contains(chat))
         .find(|chat| may_read(state, chat, now_ms, active.contains(chat)))
@@ -166,15 +181,26 @@ pub fn waiting_chats(candidates: &[String], touched: &[String]) -> Vec<String> {
 /// Pure: the pace after a sweep that attempted `read` chats out of `listed` chats. Attempts are
 /// stamped with `now_ms`; entries of chats no longer listed are dropped.
 pub fn record_reads(state: Pace, now_ms: u64, read: &[String], listed: &[String]) -> Pace {
-    let mut last_read_ms: BTreeMap<String, u64> = state
-        .last_read_ms
-        .into_iter()
-        .filter(|(chat, _)| listed.contains(chat))
-        .collect();
+    let mut last_read_ms = keep_listed(state.last_read_ms, listed);
     for chat in read.iter().filter(|chat| listed.contains(chat)) {
         last_read_ms.insert(chat.clone(), now_ms);
     }
-    Pace { backoff: state.backoff, last_read_ms, last_failure: state.last_failure }
+    Pace { backoff: state.backoff, last_read_ms, last_failed_ms: keep_listed(state.last_failed_ms, listed), last_failure: state.last_failure }
+}
+
+/// Pure: the pace after a sweep whose reads of `failed` chats failed, stamped with `now_ms` as a
+/// penalty. The account read gap (`last_read_ms`) is not moved. Entries of unlisted chats are dropped.
+pub fn record_failed(state: Pace, now_ms: u64, failed: &[String], listed: &[String]) -> Pace {
+    let mut last_failed_ms = keep_listed(state.last_failed_ms, listed);
+    for chat in failed.iter().filter(|chat| listed.contains(chat)) {
+        last_failed_ms.insert(chat.clone(), now_ms);
+    }
+    Pace { last_failed_ms, ..state }
+}
+
+/// Pure: the stamps of the listed chats only.
+fn keep_listed(stamps: BTreeMap<String, u64>, listed: &[String]) -> BTreeMap<String, u64> {
+    stamps.into_iter().filter(|(chat, _)| listed.contains(chat)).collect()
 }
 
 /// Pure: the one warning line of an account that is paused. The last read failure, when stored,
@@ -471,5 +497,75 @@ mod tests {
         let note = FailureNote { reason: "Transport".into(), at_ms: 5, chats: 1 };
         let state = Pace { last_failure: Some(note.clone()), ..Pace::default() };
         assert_eq!(record_reads(state, 90, &[], &[]).last_failure, Some(note));
+    }
+
+    fn failed_at(reads: &[(&str, u64)]) -> Pace {
+        Pace { last_failed_ms: reads.iter().map(|(c, t)| ((*c).to_owned(), *t)).collect(), ..Pace::default() }
+    }
+
+    #[test]
+    fn autopilot_pace_attempt_stamps_take_the_latest_of_read_and_failed() {
+        let cases: Vec<(Pace, Vec<(&str, u64)>)> = vec![
+            (Pace::default(), vec![]),
+            (with_reads(&[("a", 5)]), vec![("a", 5)]),
+            (failed_at(&[("a", 7)]), vec![("a", 7)]),
+            (Pace { last_read_ms: with_reads(&[("a", 9)]).last_read_ms, ..failed_at(&[("a", 7), ("b", 3)]) }, vec![("a", 9), ("b", 3)]),
+            (Pace { last_read_ms: with_reads(&[("a", 2)]).last_read_ms, ..failed_at(&[("a", 7)]) }, vec![("a", 7)]),
+        ];
+        for (state, expected) in cases {
+            let want: BTreeMap<String, u64> = expected.iter().map(|(c, t)| ((*c).to_owned(), *t)).collect();
+            assert_eq!(attempt_stamps(&state), want, "state={state:?}");
+        }
+    }
+
+    #[test]
+    fn autopilot_pace_failed_chat_waits_its_interval_and_is_not_the_account_gap() {
+        let listed = ids(&["a", "b", "c"]);
+        let none: &[String] = &[];
+        let cases: Vec<(Pace, u64, Option<&str>)> = vec![
+            // A failed chat is attempted last: the never-read chats go first.
+            (failed_at(&[("a", 0)]), 0, Some("b")),
+            // Only a successful read holds the account gap: a failed read alone does not.
+            (failed_at(&[("a", 0)]), 1, Some("b")),
+            // A successful read of b holds the gap, whatever the failed read of a.
+            (Pace { last_read_ms: with_reads(&[("b", 0)]).last_read_ms, ..failed_at(&[("a", 0)]) }, 119_999, None),
+            (Pace { last_read_ms: with_reads(&[("b", 0)]).last_read_ms, ..failed_at(&[("a", 0)]) }, 120_000, Some("c")),
+            // c is read too: a waits its own interval (five minutes after its failed read), then goes.
+            (Pace { last_read_ms: with_reads(&[("b", 0), ("c", 0)]).last_read_ms, ..failed_at(&[("a", 0)]) }, 120_000, None),
+            (Pace { last_read_ms: with_reads(&[("b", 0), ("c", 0)]).last_read_ms, ..failed_at(&[("a", 0)]) }, 300_000, Some("a")),
+        ];
+        for (state, now, expected) in cases {
+            assert_eq!(pick_read(&listed, &state, now, none).as_deref(), expected, "state={state:?} now={now}");
+        }
+    }
+
+    #[test]
+    fn autopilot_pace_record_failed_stamps_penalties_and_keeps_the_read_gap() {
+        let listed = ids(&["a", "b", "c"]);
+        // (state, failed chats, expected failed stamps, expected read stamps)
+        let cases: Vec<(Pace, Vec<&str>, Vec<(&str, u64)>, Vec<(&str, u64)>)> = vec![
+            // A failed chat is stamped as a penalty; no read time moves.
+            (with_reads(&[("b", 10)]), vec!["a"], vec![("a", 50)], vec![("b", 10)]),
+            // A later failure overwrites the penalty of the same chat.
+            (failed_at(&[("a", 1)]), vec!["a"], vec![("a", 50)], vec![]),
+            // Nothing failed: the stored penalties are kept.
+            (failed_at(&[("a", 1)]), vec![], vec![("a", 1)], vec![]),
+            // A chat no longer listed drops out of the penalties; its read stamp is not touched here.
+            (failed_at(&[("z", 4)]), vec!["a"], vec![("a", 50)], vec![]),
+        ];
+        for (state, failed, want_failed, want_read) in cases {
+            let next = record_failed(state.clone(), 50, &ids(&failed), &listed);
+            let want_failed: BTreeMap<String, u64> = want_failed.iter().map(|(c, t)| ((*c).to_owned(), *t)).collect();
+            let want_read: BTreeMap<String, u64> = want_read.iter().map(|(c, t)| ((*c).to_owned(), *t)).collect();
+            assert_eq!(next.last_failed_ms, want_failed, "state={state:?} failed={failed:?}");
+            assert_eq!(next.last_read_ms, want_read, "state={state:?} failed={failed:?}");
+        }
+    }
+
+    #[test]
+    fn autopilot_pace_record_reads_drops_failed_penalties_of_unlisted_chats() {
+        let listed = ids(&["a"]);
+        let next = record_reads(failed_at(&[("a", 1), ("gone", 2)]), 90, &[], &listed);
+        assert_eq!(next.last_failed_ms, BTreeMap::from([("a".to_owned(), 1)]));
     }
 }

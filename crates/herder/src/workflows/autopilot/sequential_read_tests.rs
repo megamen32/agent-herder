@@ -32,6 +32,9 @@ enum Reply {
     Refused,
     /// The provider refuses with a retry: the read is `RateLimited`.
     RateLimited { retry_after_ms: u64 },
+    /// The tab of `chat` is dead: its claim fails with a bridge error, which is `Transport`. Every
+    /// other chat is refused as in `Refused`.
+    Dead { chat: &'static str },
 }
 
 /// The fake's next chat step: it reports that it entered, then waits until the test releases it.
@@ -130,6 +133,9 @@ impl BrowserMcp for Turns {
                 retry_after_ms: Some(retry_after_ms),
                 message: "owner_read_cooling_down".into(),
             }),
+            (Reply::Dead { chat }, "browser_tab_claim") if self.claimed.lock().unwrap().as_str() == chat => {
+                Err(ParentSinkError::unknown("browser_chat_unreachable"))
+            }
             (_, "browser_tab_claim") => Ok(json!({"tabId": args["tabId"], "leaseId": "lease", "sessionId": "session"})),
             // The claimed page shows its own chat; the account check then refuses it.
             (_, "browser_cdp") => {
@@ -292,6 +298,19 @@ fn autopilot_sequential_first_tick_after_a_pause_reads_exactly_one_chat() {
     tick_at(&store, &bridge, 300_000);
     assert_eq!(bridge.reads().len(), 1, "the pause has ended: one chat, not six");
     assert_eq!(bridge.reads()[0].1, "a", "the stalest chat (all never read: the first by id)");
+}
+
+#[test]
+fn autopilot_sequential_a_dead_tab_is_penalised_and_the_next_chat_is_read_in_the_same_tick() {
+    let store = Store::default();
+    let bridge = Turns::new(Reply::Dead { chat: "a" });
+    let Outcome::Swept(_) = tick_at(&store, &bridge, 0) else { panic!("the sweep runs") };
+    let claimed: Vec<String> = bridge.reads().into_iter().map(|(_, chat)| chat).collect();
+    assert_eq!(claimed, chats(&["a", "b"]), "the dead chat is tried, then the next chat is read in the same tick");
+    // The successful read of "b" is the account's last read; the failed "a" does not hold the gap.
+    let Outcome::Swept(_) = tick_at(&store, &bridge, READ_GAP_MS) else { panic!("the sweep runs") };
+    assert_eq!(bridge.reads()[2].1, "c", "the never-read chat goes before the dead chat, which waits at the end");
+    assert_eq!(bridge.overlaps(), 0);
 }
 
 #[test]
