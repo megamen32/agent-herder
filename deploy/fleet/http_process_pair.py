@@ -339,7 +339,18 @@ def only_runner_profile_swap(previous: list[str], selected: list[str]) -> bool:
     return True
 
 
-def preserve_launch_settings(previous: dict, selected: dict) -> None:
+def appended_profiles_only(previous: list[str], selected: list[str], added: list[str]) -> bool:
+    """Pure: selected is previous (runner swaps allowed) followed by exactly the explicitly named new profiles."""
+    if not added or len(set(added)) != len(added) or not all(p.startswith("/") for p in added):
+        return False
+    if set(added) & set(previous) or len(selected) != len(previous) + len(added):
+        return False
+    return selected[len(previous):] == list(added) and only_runner_profile_swap(previous, selected[:len(previous)])
+
+
+def preserve_launch_settings(previous: dict, selected: dict, added: list[str] | tuple = ()) -> None:
     for key in ("port", "auth_config", "web_root", "public_origin"):
         require(previous[key] == selected[key], "public_configuration_changed")
-    require(only_runner_profile_swap(previous["profiles"], selected["profiles"]), "public_configuration_changed")
+    allowed = (appended_profiles_only(previous["profiles"], selected["profiles"], list(added))
+               if added else only_runner_profile_swap(previous["profiles"], selected["profiles"]))
+    require(allowed, "public_configuration_changed")

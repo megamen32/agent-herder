@@ -556,7 +556,8 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         if paired_transition:
             pair.require(bool(args.owner_profiles), "explicit_profiles_required")
             pair.preserve_launch_settings(pair.parse_launch(old_dropin, str(old_release / "herder-http")),
-                                          pair.parse_launch(command, str(binary)))
+                                          pair.parse_launch(command, str(binary)),
+                                          [str(p) for p in getattr(args, "add_owner_profiles", None) or []])
         config = (json.dumps({
             "sourceSha": args.sha, "runtime": "rust-http", "binary": str(binary),
             "binarySha256": manifest["binary_sha256"], "unit": args.unit, "port": port,
@@ -681,6 +682,8 @@ def main() -> int:
                         help="auth configuration file passed to herder-http; {\"mode\":\"none\"} keeps the built-in OAuth door off")
     parser.add_argument("--restart-cmd")
     parser.add_argument("--trusted-owner-profile", dest="owner_profiles", action="append")
+    parser.add_argument("--add-owner-profile", dest="add_owner_profiles", action="append", type=Path,
+                        help="owner profile to APPEND to the live list (also pass it via --trusted-owner-profile, last)")
     parser.add_argument("--web-root", type=Path)
     parser.add_argument("--rollback", action="store_true")
     parser.add_argument("--same-revision-config", action="store_true")
