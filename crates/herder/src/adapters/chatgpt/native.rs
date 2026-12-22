@@ -562,8 +562,7 @@ mod tests {
 
     #[test]
     fn composer_waits_twenty_seconds_for_a_page_that_loads_slowly_and_less_than_the_cdp_deadline() {
-        // Live (22.12, disk under pressure): a chat page drew its editor after ~20-30 s; 12 s refused it as
-        // editor_unavailable. 30 s (#896) ran into the 30 s CDP evaluate deadline: baseline OutcomeUnknown.
+        // Live (22.12): slow pages draw the editor after 20+ s (12 s refused them); 30 s (#896) hit the 30 s CDP deadline.
         assert!(COMPOSER.contains("for (let i = 0; i < 200 && exact(target)"));
         assert!(!COMPOSER.contains("for (let i = 0; i < 300 && exact(target)"));
     }
