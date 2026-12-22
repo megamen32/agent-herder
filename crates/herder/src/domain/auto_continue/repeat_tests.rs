@@ -53,6 +53,11 @@ fn a_reply_that_asks_what_to_continue_is_recognised() {
         ("E2E-OK 42", false),
         ("Какой вариант: A или B?", false),
         ("Хотите, чтобы я продолжил с тестами?", false),
+        (
+            "Теперь понятно, что продолжить. Нужен доступ к staging; выдадите его?",
+            false,
+        ),
+        ("Не понимаю, что продолжать.", true),
     ] {
         assert_eq!(asks_what_to_continue(answer), expected, "{answer}");
     }
@@ -133,4 +138,31 @@ fn a_harness_with_its_own_agent_loop_is_not_continued_after_a_finished_answer() 
         plan(idle("CB-OK-2212 42"), "d", &fresh, 20, true).0,
         Plan::Continue
     );
+}
+
+#[test]
+fn the_continuation_limit_does_not_reject_a_finished_loop_answer() {
+    let spent = History {
+        fresh: true,
+        continued: 1,
+        answer: Some("first".into()),
+        ..History::default()
+    };
+    let idle = |answer| Observation {
+        status: Status::Idle,
+        answer,
+        human_stop: false,
+        human_question: false,
+    };
+    let (plan_, _) = plan(
+        idle("Второй шаг выполнен, тесты зелёные."),
+        "second",
+        &spent,
+        1,
+        false,
+    );
+    assert_eq!(plan_, Plan::Stop);
+    // An offer to go on past the limit still goes to a person.
+    let (offer, _) = plan(idle("Шаг готов. Продолжить?"), "second", &spent, 1, false);
+    assert_eq!(offer, Plan::Ask(Ask::Exhausted));
 }

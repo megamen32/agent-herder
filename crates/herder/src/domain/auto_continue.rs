@@ -123,7 +123,7 @@ static FAILURE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static WHAT_TO_CONTINUE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)что (?:именно |конкретно |же )?(?:мне |вы хотите,? чтобы я |нужно |надо |следует )?продолж|(?:продолжать|продолжить) (?:нечего|не(?:чего|т ничего))|не понимаю,? что продолж|what (?:exactly |specifically )?(?:should i|do you want me to|would you like me to|to) (?:continue|proceed)|continue (?:with )?what|nothing (?:to|left to) continue",
+        r"(?i)^[\W_]*(?:что (?:именно |конкретно |же )?(?:мне |вы хотите,? чтобы я |нужно |надо |следует )?продолж|(?:продолжать|продолжить) (?:нечего|не(?:чего|т ничего))|не понимаю,? что продолж|what (?:exactly |specifically )?(?:should i|do you want me to|would you like me to|to) (?:continue|proceed)|continue (?:with )?what|nothing (?:to|left to) continue)",
     )
     .unwrap()
 });
@@ -146,7 +146,8 @@ fn offers_to_continue(answer: &str) -> bool {
 /// A short reply that only asks what to continue, or says there is nothing to: the agent had
 /// already finished the answer it was continued from.
 pub fn asks_what_to_continue(answer: &str) -> bool {
-    answer.trim().chars().count() <= 400 && WHAT_TO_CONTINUE.is_match(answer)
+    let answer = answer.trim();
+    answer.chars().count() <= 200 && WHAT_TO_CONTINUE.is_match(answer)
 }
 
 /// The text the parent reads: the finished answer when the reply only asks what to continue.
@@ -223,7 +224,19 @@ pub fn plan(
         0
     };
     next.answer = Some(digest.to_owned());
-    let ask = if trailing_question(current.answer) && !offers_to_continue(current.answer) {
+    let question = trailing_question(current.answer) && !offers_to_continue(current.answer);
+    // A loop harness that ended its turn without a question or an offer has finished; the
+    // continuation limit only bounds further continuations, it never rejects a final answer.
+    if !continue_unmarked && !question && !offers_to_continue(current.answer) {
+        return (
+            Plan::Stop,
+            History {
+                order: history.order,
+                ..History::default()
+            },
+        );
+    }
+    let ask = if question {
         Some(Ask::Question)
     } else if next.stalled >= MAX_STALLED {
         Some(Ask::Stalled)
@@ -235,15 +248,6 @@ pub fn plan(
     if let Some(reason) = ask {
         next.asked = true;
         return (Plan::Ask(reason), next);
-    }
-    if !continue_unmarked && !offers_to_continue(current.answer) {
-        return (
-            Plan::Stop,
-            History {
-                order: history.order,
-                ..History::default()
-            },
-        );
     }
     next.continued = history.continued + 1;
     next.finished = Some(head(current.answer, 3000).to_owned());
