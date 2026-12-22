@@ -14,12 +14,16 @@ impl WorkflowApplication {
 
     /// Both the workflow engine and the owner's wait tools open this store.
     pub fn open_jobs(database: &Path) -> io::Result<JobRegistry> {
-        JobRegistry::open_with_queued(Self::workflow_jobs_path(database), |job| {
+        let queued = |job: &JobRecord| {
             signed_finding(job)
                 || job
                     .metadata
                     .as_ref()
                     .is_some_and(|metadata| metadata["native_exec_protocol"] == 1 || metadata["source"].is_string())
+        };
+        // A finished repair still guards its pull request and worktree against the next one.
+        JobRegistry::open_with_history(Self::workflow_jobs_path(database), queued, |job| {
+            !job.request_key.starts_with("coderabbit-fix") && !publication_pending(job) && repair_worker(job).is_none()
         })
     }
 

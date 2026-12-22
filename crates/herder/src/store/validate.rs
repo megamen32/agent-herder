@@ -1,5 +1,14 @@
 use super::*;
 
+/// Indexes a store may have without another version: they change no meaning,
+/// only the cost of a read. This release accepts them and does not create them,
+/// so the release that does can be rolled back to this one.
+pub(super) const OPTIONAL_INDEXES: &[(&str, &str)] =
+    &[("intents_target", "CREATE INDEX intents_target ON intents(target)")];
+
+/// Device, inode, birth, schema cookie, store version.
+type SchemaStamp = (u64, u64, std::time::SystemTime, i64, i32);
+
 impl Writer {
     /// Verify required definitions, including the old fences and the v2
     /// immutability triggers. An integer version alone is not a schema identity.
@@ -71,7 +80,12 @@ impl Writer {
         }
         let count_sql = "SELECT count(*) FROM sqlite_schema WHERE type IN ('table','index','trigger','view') AND name NOT LIKE 'sqlite_%'";
         let actual: i64 = connection.query_row(count_sql, [], |r| r.get(0))?;
-        if reference.expected != actual {
+        let known = "SELECT count(*) FROM sqlite_schema WHERE type='index' AND name=?1 AND sql=?2";
+        let mut allowed = reference.expected;
+        for (name, sql) in OPTIONAL_INDEXES {
+            allowed += connection.query_row(known, params![name, sql], |r| r.get::<_, i64>(0))?;
+        }
+        if allowed != actual {
             return Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA),
                 Some("unexpected v2 schema objects".into()),
@@ -91,6 +105,33 @@ impl Writer {
         }
         Self::validate_schema(connection, 3)
     }
+    /// SQLite counts every schema change of a file in `schema_version`. The
+    /// file is known by inode and birth, so neither a replaced nor a changed
+    /// store is taken for the one that was compared.
+    fn schema_stamp(connection: &Connection, version: i32) -> Option<SchemaStamp> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let file = std::fs::metadata(connection.path().filter(|path| !path.is_empty())?).ok()?;
+            let cookie = connection.pragma_query_value(None, "schema_version", |row| row.get(0)).ok()?;
+            Some((file.dev(), file.ino(), file.created().ok()?, cookie, version))
+        }
+        #[cfg(not(unix))]
+        None
+    }
+    /// `validate_schema`, skipped for a file whose schema already passed it.
+    pub(super) fn validate_schema_once(connection: &Connection, version: i32) -> Result<()> {
+        static VALID: std::sync::Mutex<std::collections::BTreeSet<SchemaStamp>> =
+            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let valid = || VALID.lock().unwrap_or_else(|error| error.into_inner());
+        let stamp = Self::schema_stamp(connection, version);
+        if stamp.as_ref().is_some_and(|stamp| valid().contains(stamp)) {
+            return Ok(());
+        }
+        Self::validate_schema(connection, version)?;
+        valid().extend(stamp);
+        Ok(())
+    }
     /// Scoped authority accepts only a complete, validated v3, v4 or v5 store.
     pub fn validate_scoped_schema(connection: &Connection) -> Result<()> {
         let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -100,6 +141,6 @@ impl Writer {
                 Some("scoped authority requires schema version 3, 4 or 5".into()),
             ));
         }
-        Self::validate_schema(connection, version)
+        Self::validate_schema_once(connection, version)
     }
 }

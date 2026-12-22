@@ -3,7 +3,7 @@ use super::*;
 impl WorkflowApplication {
     pub(super) fn tick(&self) {
         self.tick_cron_automations();
-        let jobs = match self.jobs.list() {
+        let jobs = match self.jobs.live() {
             Ok(jobs) => jobs,
             Err(_) => return,
         };

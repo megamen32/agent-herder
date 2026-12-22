@@ -14,11 +14,18 @@ pub fn directory() -> PathBuf {
     std::env::var_os("HERDER_LEASE_DIR")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| {
-            std::env::home_dir()
-                .unwrap_or_else(|| PathBuf::from("/nonexistent"))
-                .join(".herder/leases")
-        })
+        .unwrap_or_else(default_directory)
+}
+#[cfg(not(test))]
+fn default_directory() -> PathBuf {
+    std::env::home_dir()
+        .unwrap_or_else(|| PathBuf::from("/nonexistent"))
+        .join(".herder/leases")
+}
+/// Unit tests once left thousands of resources in the owner's own directory.
+#[cfg(test)]
+fn default_directory() -> PathBuf {
+    std::env::temp_dir().join(format!("herder-test-leases-{}", std::process::id()))
 }
 // Percent-encode bytes other than portable filename characters, including '%'.
 
@@ -68,6 +75,17 @@ pub(super) fn replace<'a>(path: &Path, entries: impl Iterator<Item = &'a Entry>)
     }
     output.sync_all()?;
     fs::rename(tmp, path)
+}
+
+/// Neither a holder nor a queue: a status of this resource has nothing to say.
+pub(super) fn unused(dir: &Path, resource: &str) -> bool {
+    let name = basename(resource);
+    ["lease", "queue"].iter().all(|kind| {
+        match fs::metadata(dir.join(format!("{name}.{kind}"))) {
+            Ok(file) => file.len() == 0,
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
+    })
 }
 
 pub fn resources(dir: &Path) -> io::Result<Vec<String>> {

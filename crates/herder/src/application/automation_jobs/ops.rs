@@ -1,4 +1,4 @@
-use super::{registry::JobRegistry, types::{JobRecord, JobState}, helpers::{lock_error, now_ms}};
+use super::{archive, registry::{JobRegistry, job_id}, types::{JobRecord, JobState}, helpers::{lock_error, now_ms}};
 use std::{fs::TryLockError, io};
 
 impl JobRegistry {
@@ -12,7 +12,7 @@ impl JobRegistry {
     }
 
     pub fn get(&self, id: &str) -> io::Result<Option<JobRecord>> {
-        let (_guard, store) = self.load()?;
+        let (_guard, store) = self.load_job(id)?;
         Ok(store.jobs.iter().find(|job| job.id == id).cloned())
     }
 
@@ -51,9 +51,20 @@ impl JobRegistry {
         Ok(true)
     }
 
-    pub fn list(&self) -> io::Result<Vec<JobRecord>> {
+    /// Every job that can still change, and the recently finished ones.
+    pub(crate) fn live(&self) -> io::Result<Vec<JobRecord>> {
         let (_guard, store) = self.load()?;
-        Ok(store.jobs.clone())
+        Ok(store.jobs)
+    }
+
+    pub(crate) fn find(&self, kind: &str, request_key: &str) -> io::Result<Option<JobRecord>> {
+        self.get(&job_id(kind, request_key)?)
+    }
+
+    /// All jobs ever admitted. This reads the whole history: periodic work uses `live`.
+    pub fn list(&self) -> io::Result<Vec<JobRecord>> {
+        let live = self.live()?;
+        Ok(archive::merge(archive::read_all(&self.path)?, live))
     }
 
     /// Claim a journaled workflow continuation before starting any guest code.
@@ -133,7 +144,7 @@ impl JobRegistry {
         id: &str,
         reconcile: impl FnOnce(&mut serde_json::Value) -> bool,
     ) -> io::Result<()> {
-        let (_guard, mut store) = self.load()?;
+        let (_guard, mut store) = self.load_job(id)?;
         if let Some(metadata) = store
             .jobs
             .iter_mut()
@@ -172,7 +183,7 @@ impl JobRegistry {
         if self.fail_next_update_load.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return Err(io::Error::other("injected registry load failure"));
         }
-        let (_guard, mut store) = self.load()?;
+        let (_guard, mut store) = self.load_job(id)?;
         let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
             return Ok(None);
         };
@@ -221,7 +232,7 @@ impl JobRegistry {
     where
         F: FnOnce(&mut JobRecord),
     {
-        let (_guard, mut store) = self.load()?;
+        let (_guard, mut store) = self.load_job(id)?;
         let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
             return Ok(None);
         };
@@ -258,7 +269,7 @@ impl JobRegistry {
     where
         F: FnOnce(&mut JobRecord),
     {
-        let (_guard, mut store) = self.load()?;
+        let (_guard, mut store) = self.load_job(id)?;
         let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
             return Ok(None);
         };

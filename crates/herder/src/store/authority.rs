@@ -375,7 +375,7 @@ impl Reservation {
         }
         if !read && version >= 2 {
             db.busy_timeout(remaining()?)?;
-            Writer::validate_schema(&db, version)?;
+            Writer::validate_schema_once(&db, version)?;
         }
         remaining()?;
         let db = Writer::configure(db, version)?;

@@ -4,12 +4,15 @@
 //! evidence, turns an interrupted non-terminal job into `interrupted` on the
 //! next open, and never replays work whose admission is ambiguous.
 
+mod archive;
 mod helpers;
 mod mcp;
 mod ops;
 mod registry;
 mod types;
 
+#[cfg(test)]
+mod history_tests;
 #[cfg(test)]
 mod tests;
 

@@ -138,7 +138,7 @@ impl Edges for Production<'_> {
     async fn stop(&self, run_key: &str, reason: &str) -> Result<(), String> {
         // The cancel below does not carry the reason; the log keeps it for the job that ends as cancelled.
         eprintln!("[autopilot {run_key}] run stopped: {reason}");
-        let jobs = self.app.jobs.list().map_err(|error| error.to_string())?;
+        let jobs = self.app.jobs.live().map_err(|error| error.to_string())?;
         let Some(job) = jobs
             .iter()
             .find(|job| is_run_job(&job.kind, &job.request_key, self.workflow, run_key))

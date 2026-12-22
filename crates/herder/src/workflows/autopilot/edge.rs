@@ -37,7 +37,7 @@ impl DiscoveryEdge for WorkflowEdge<'_> {
         let _file_guard = self.application.workflows.lock_file()?;
         let file = self.application.workflows.read()?;
         crate::workflows::check_state_lifetime(&file, &self.selected.name, Some(self.selected.revision))?;
-        let existing = self.application.jobs.list()?.into_iter().find(|job| job.kind == "workflow" && job.request_key == request_key);
+        let existing = self.application.jobs.find("workflow", &request_key)?;
         if let Some(job) = existing {
             let metadata = job.metadata.as_ref().ok_or_else(|| io::Error::other("workflow_request_key_conflict"))?;
             let lifetime = file.deleted_workflow_revisions.get(chat_run::CHAT_RUN).copied();

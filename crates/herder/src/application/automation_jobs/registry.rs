@@ -1,15 +1,23 @@
-use super::{helpers::{hex_digest, invalid_store, lock_error, now_ms}, types::{JobRecord, JobState, Store, UnconfirmedPublication}};
+use super::{archive::{self, Archivable}, helpers::{hex_digest, invalid_store, lock_error, now_ms}, types::{JobRecord, JobState, Store, UnconfirmedPublication}};
 use std::{collections::HashMap, fs::{self, File, OpenOptions, TryLockError}, io, path::{Path, PathBuf}, sync::Mutex};
 
 pub struct JobRegistry {
     pub(super) path: PathBuf,
     pub(super) owned: Mutex<HashMap<String, File>>,
+    archivable: Archivable,
+    archived: Mutex<archive::Index>,
     #[cfg(test)]
     pub(super) fail_next_directory_sync: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(super) fail_next_update_load: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(super) last_failed_publication: Mutex<Option<Store>>,
+}
+
+/// The same work has the same job, wherever its record is kept.
+pub(super) fn job_id(kind: &str, request_key: &str) -> io::Result<String> {
+    let identity = serde_json::to_vec(&(kind, request_key)).map_err(invalid_store)?;
+    Ok(format!("job-{}", hex_digest(&identity)))
 }
 
 impl JobRegistry {
@@ -26,9 +34,20 @@ impl JobRegistry {
         path: impl Into<PathBuf>,
         durable_queue: impl Fn(&JobRecord) -> bool,
     ) -> io::Result<Self> {
+        Self::open_with_history(path, durable_queue, |_| false)
+    }
+
+    /// Finished jobs that `archivable` accepts move out of the live store.
+    pub(crate) fn open_with_history(
+        path: impl Into<PathBuf>,
+        durable_queue: impl Fn(&JobRecord) -> bool,
+        archivable: Archivable,
+    ) -> io::Result<Self> {
         let registry = Self {
             path: path.into(),
             owned: Mutex::default(),
+            archivable,
+            archived: Mutex::default(),
             #[cfg(test)]
             fail_next_directory_sync: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -101,10 +120,25 @@ impl JobRegistry {
 
     pub(crate) fn read_job(path: &Path, id: &str) -> io::Result<Option<JobRecord>> {
         // Writers replace the whole file atomically, so routing needs no write lock.
-        Ok(Self::read_store(path)?
-            .jobs
-            .into_iter()
-            .find(|job| job.id == id))
+        // A job leaves this file only after its archived line is complete.
+        match Self::read_store(path)?.jobs.into_iter().find(|job| job.id == id) {
+            Some(job) => Ok(Some(job)),
+            None => archive::Index::default().find(path, id),
+        }
+    }
+
+    pub(super) fn archived(&self, id: &str) -> io::Result<Option<JobRecord>> {
+        self.archived.lock().map_err(lock_error)?.find(&self.path, id)
+    }
+
+    /// The live store, with job `id` back in it when it was archived. The job
+    /// really returns only if the caller persists the store.
+    pub(super) fn load_job(&self, id: &str) -> io::Result<(File, Store)> {
+        let (guard, mut store) = self.load()?;
+        if !store.jobs.iter().any(|job| job.id == id) {
+            store.jobs.extend(self.archived(id)?);
+        }
+        Ok((guard, store))
     }
 
     pub fn start(
@@ -152,15 +186,16 @@ impl JobRegistry {
         {
             return Ok((existing.clone(), false));
         }
+        let id = job_id(&kind, &request_key)?;
+        if let Some(existing) = self.archived(&id)? {
+            return Ok((existing, false));
+        }
         if store.jobs.iter().any(conflicts) {
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
         let now = now_ms();
         let job = JobRecord {
-            id: format!(
-                "job-{}",
-                hex_digest(&serde_json::to_vec(&(&kind, &request_key)).map_err(invalid_store)?)
-            ),
+            id,
             kind,
             request_key,
             state: JobState::Queued,
@@ -186,6 +221,14 @@ impl JobRegistry {
 
 
     pub(super) fn persist(&self, store: &Store) -> io::Result<()> {
+        // A history that cannot be written must not stop live jobs: they stay together.
+        let live = archive::split(&store.jobs, now_ms(), self.archivable).and_then(|(live, finished)| {
+            archive::append(&self.path, &finished)
+                .inspect_err(|error| eprintln!("job history not archived, kept in the live store: {error}"))
+                .ok()
+                .map(|()| Store { jobs: live })
+        });
+        let store = live.as_ref().unwrap_or(store);
         let bytes = serde_json::to_vec(store).map_err(invalid_store)?;
         // Opening can fail even when rename is permitted (e.g. mode 0300).
         // Establish that capability before publishing a different visible job.

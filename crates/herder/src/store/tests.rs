@@ -503,3 +503,46 @@ fn unregistered_connection_cannot_write() -> Result<()> {
     assert_eq!(count, 0);
     Ok(())
 }
+
+/// Every tick of the owner opens this store several times: a file whose schema
+/// did not change since it was checked must not be compared object by object.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn an_unchanged_schema_is_compared_once_and_a_changed_one_again() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (_root, path, _gate) = test_support::v4_fixture();
+    let steps = std::sync::Arc::new(AtomicUsize::new(0));
+    let check = || {
+        let db = Connection::open(&path).unwrap();
+        let seen = steps.clone();
+        db.progress_handler(1, Some(move || { seen.fetch_add(1, Ordering::Relaxed); false }));
+        steps.store(0, Ordering::Relaxed);
+        let result = Writer::validate_scoped_schema(&db);
+        (result.is_ok(), steps.load(Ordering::Relaxed))
+    };
+    assert!(check().0);
+    let (valid, again) = check();
+    assert!(valid);
+    assert!(again < 50, "checking an unchanged schema took {again} steps");
+    Connection::open(&path).unwrap().execute_batch("CREATE TABLE foreign_object(x)").unwrap();
+    assert!(!check().0);
+    assert!(!check().0, "a refusal is never remembered as valid");
+    Connection::open(&path).unwrap().execute_batch("DROP TABLE foreign_object").unwrap();
+    assert!(check().0);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_store_may_have_the_known_optional_index_and_no_other_under_its_name() {
+    let (_root, path, _gate) = test_support::v4_fixture();
+    let db = Connection::open(&path).unwrap();
+    for (script, valid) in [
+        ("CREATE INDEX intents_target ON intents(target)", true),
+        ("DROP INDEX intents_target; CREATE INDEX intents_target ON intents(state)", false),
+        ("DROP INDEX intents_target; CREATE INDEX another ON intents(target)", false),
+        ("DROP INDEX another", true),
+    ] {
+        db.execute_batch(script).unwrap();
+        assert_eq!(Writer::validate_scoped_schema(&db).is_ok(), valid, "{script}");
+    }
+}
