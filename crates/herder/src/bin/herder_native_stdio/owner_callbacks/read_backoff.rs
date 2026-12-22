@@ -33,6 +33,13 @@ pub(super) fn polled(owner: &BoundOwner) -> bool {
 /// while the process is not even ready. Children take turns instead: the window moves on by the budget each pass.
 pub(super) const PASS_BUDGET: usize = 25;
 
+/// Pure: whether a pass that has read `reads_done` threads may read one more, whatever the owner (a Full pass used to
+/// read every changed child of the controlled owners besides its window of polled ones: 94 reads, 22 s, live 22.12).
+/// Children left out stay changed and are taken by the next passes.
+pub(super) fn pass_has_room(reads_done: usize) -> bool {
+    reads_done < PASS_BUDGET
+}
+
 /// Pure: whether child number `index` of `total` is in the window of `budget` children that starts at `start`.
 pub(super) fn in_turn(index: usize, total: usize, start: usize, budget: usize) -> bool {
     total == 0 || (index + total - start % total) % total < budget
@@ -121,6 +128,13 @@ mod tests {
         assert!(in_turn(1, 10, 8, 4) && in_turn(9, 10, 8, 4) && !in_turn(2, 10, 8, 4));
         assert!((0..10).all(|i| in_turn(i, 10, 3, 25)));
         assert!(in_turn(0, 0, 0, 25) && next_start(7, 0, 25) == 0);
+    }
+
+    #[test]
+    fn table_one_pass_reads_at_most_the_budget_of_threads_in_all() {
+        for (done, expected) in [(0, true), (24, true), (25, false), (94, false)] {
+            assert_eq!(pass_has_room(done), expected, "{done}");
+        }
     }
 
     #[test]
