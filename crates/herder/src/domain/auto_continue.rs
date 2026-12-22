@@ -147,7 +147,10 @@ fn offers_to_continue(answer: &str) -> bool {
 /// already finished the answer it was continued from.
 pub fn asks_what_to_continue(answer: &str) -> bool {
     let answer = answer.trim();
-    answer.chars().count() <= 200 && WHAT_TO_CONTINUE.is_match(answer)
+    // One question at most: a further question of its own still goes to the parent.
+    answer.chars().count() <= 200
+        && answer.matches(['?', '？']).count() <= 1
+        && WHAT_TO_CONTINUE.is_match(answer)
 }
 
 /// The text the parent reads: the finished answer when the reply only asks what to continue.
@@ -156,6 +159,14 @@ pub fn callback_text<'a>(answer: &'a str, history: &'a History) -> &'a str {
         Some(finished) if history.continued > 0 && asks_what_to_continue(answer) => finished,
         _ => answer,
     }
+}
+
+/// The answer starts with a failure: a report that only mentions one later is still a result.
+fn opens_with_failure(answer: &str) -> bool {
+    answer
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| FAILURE.is_match(line))
 }
 
 /// A final report marker, a pull request link or an explicit completion counts as done.
@@ -227,7 +238,11 @@ pub fn plan(
     let question = trailing_question(current.answer) && !offers_to_continue(current.answer);
     // A loop harness that ended its turn without a question or an offer has finished; the
     // continuation limit only bounds further continuations, it never rejects a final answer.
-    if !continue_unmarked && !question && !offers_to_continue(current.answer) {
+    if !continue_unmarked
+        && !question
+        && !offers_to_continue(current.answer)
+        && !opens_with_failure(current.answer)
+    {
         return (
             Plan::Stop,
             History {

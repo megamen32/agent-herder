@@ -296,9 +296,16 @@ pub(super) async fn run(case: Case) {
                 .collect::<Result<_, _>>()
                 .unwrap();
             assert_eq!(rows, vec![("stop".to_owned(), "E2E-OK 42".to_owned())]);
+            // A later look at the same input never replaces the settled result.
+            answer("Что именно продолжить?");
             due();
             tick().tick(&identity()).await;
             assert!(sent().is_empty(), "nothing follows a finished answer");
+            let detail: String = Connection::open(&o.store.db)
+                .unwrap()
+                .query_row("SELECT json_extract(value_json,'$.detail') FROM settings WHERE scope LIKE '%stall-readiness%'", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(detail, "E2E-OK 42");
         }
         // «Что именно продолжить?» after a finished answer: the run is complete, and the parent
         // reads the answer that finished it, not a question about the continuation.

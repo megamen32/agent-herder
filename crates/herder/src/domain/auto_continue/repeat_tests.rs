@@ -58,6 +58,7 @@ fn a_reply_that_asks_what_to_continue_is_recognised() {
             false,
         ),
         ("Не понимаю, что продолжать.", true),
+        ("Что именно продолжить? Какую ветку использовать?", false),
     ] {
         assert_eq!(asks_what_to_continue(answer), expected, "{answer}");
     }
@@ -165,4 +166,29 @@ fn the_continuation_limit_does_not_reject_a_finished_loop_answer() {
     // An offer to go on past the limit still goes to a person.
     let (offer, _) = plan(idle("Шаг готов. Продолжить?"), "second", &spent, 1, false);
     assert_eq!(offer, Plan::Ask(Ask::Exhausted));
+}
+
+#[test]
+fn a_loop_answer_that_opens_with_a_failure_is_continued_not_completed() {
+    let fresh = History {
+        fresh: true,
+        ..History::default()
+    };
+    let idle = |answer| Observation {
+        status: Status::Idle,
+        answer,
+        human_stop: false,
+        human_question: false,
+    };
+    for (answer, expected) in [
+        ("_Ошибка_: HTTP 503", Plan::Continue),
+        ("Не удалось собрать проект", Plan::Continue),
+        ("Отчёт готов.\nError budget: 3 из 10 — в норме.", Plan::Stop),
+    ] {
+        assert_eq!(
+            plan(idle(answer), "f", &fresh, 20, false).0,
+            expected,
+            "{answer}"
+        );
+    }
 }
