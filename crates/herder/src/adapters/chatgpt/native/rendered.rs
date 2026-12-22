@@ -538,7 +538,7 @@ mod tests {
         let partial = turn(&r, &s).unwrap();
         assert_eq!(
             partial["messages"],
-            json!([{"id":"reply","role":"assistant","text":"world"}])
+            json!([{"id":"reply","role":"assistant","text":"world","completionStatus":"finished_successfully","endTurn":true}])
         );
         assert_eq!(partial["omitted"], true);
         for delta in [
