@@ -28,6 +28,30 @@ pub(super) fn polled(owner: &BoundOwner) -> bool {
     owner.callback_events.is_none() && !profiles::profile(&owner.harness).callback_inputs
 }
 
+/// How many polled children one scan pass may read. A restart forgets the back-offs, and the first passes then read
+/// every child at once (378 thread reads, 17–39 s in one pass at the rollout of 22.12), holding the authority writer
+/// while the process is not even ready. Children take turns instead: the window moves on by the budget each pass.
+pub(super) const PASS_BUDGET: usize = 25;
+
+/// Pure: whether child number `index` of `total` is in the window of `budget` children that starts at `start`.
+pub(super) fn in_turn(index: usize, total: usize, start: usize, budget: usize) -> bool {
+    total == 0 || (index + total - start % total) % total < budget
+}
+
+/// Pure: where the window of the next pass starts.
+pub(super) fn next_start(start: usize, total: usize, budget: usize) -> usize {
+    if total == 0 { 0 } else { (start % total + budget) % total }
+}
+
+/// The start of this pass's window; the window of the next pass is moved on.
+pub(super) fn begin_pass(total: usize) -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static START: AtomicUsize = AtomicUsize::new(0);
+    let start = START.load(Ordering::Relaxed);
+    START.store(next_start(start, total, PASS_BUDGET), Ordering::Relaxed);
+    if total == 0 { 0 } else { start % total }
+}
+
 fn book() -> &'static Mutex<HashMap<RegistrationKey, (u32, u64)>> {
     static BOOK: OnceLock<Mutex<HashMap<RegistrationKey, (u32, u64)>>> = OnceLock::new();
     BOOK.get_or_init(Default::default)
@@ -69,6 +93,34 @@ mod tests {
         ] {
             assert_eq!(due(entry, now), expected, "{entry:?} {now}");
         }
+    }
+
+    #[test]
+    fn table_a_pass_reads_a_window_of_children_and_every_child_gets_its_turn() {
+        // 594 children, 25 per pass: 24 passes cover all of them, each exactly once.
+        let (total, budget) = (594, 25);
+        let mut start = 0;
+        let mut turns = vec![0u32; total];
+        let mut passes = 0;
+        loop {
+            let mut taken = 0;
+            for index in 0..total {
+                if in_turn(index, total, start, budget) {
+                    turns[index] += 1;
+                    taken += 1;
+                }
+            }
+            assert!(taken <= budget, "{taken}");
+            passes += 1;
+            start = next_start(start, total, budget);
+            if start < budget { break; }
+        }
+        assert!((23..=25).contains(&passes), "{passes}");
+        assert!(turns.iter().all(|t| (1..=2).contains(t)), "{turns:?}");
+        // The window wraps around the end, and a small store is read whole.
+        assert!(in_turn(1, 10, 8, 4) && in_turn(9, 10, 8, 4) && !in_turn(2, 10, 8, 4));
+        assert!((0..10).all(|i| in_turn(i, 10, 3, 25)));
+        assert!(in_turn(0, 0, 0, 25) && next_start(7, 0, 25) == 0);
     }
 
     #[test]
