@@ -348,6 +348,11 @@ def appended_profiles_only(previous: list[str], selected: list[str], added: list
     return selected[len(previous):] == list(added) and only_runner_profile_swap(previous, selected[:len(previous)])
 
 
+def named_additions(args) -> list[str]:
+    """Pure: owner profiles the operator explicitly allowed to be appended (--add-owner-profile)."""
+    return [str(p) for p in getattr(args, "add_owner_profiles", None) or []]
+
+
 def preserve_launch_settings(previous: dict, selected: dict, added: list[str] | tuple = ()) -> None:
     for key in ("port", "auth_config", "web_root", "public_origin"):
         require(previous[key] == selected[key], "public_configuration_changed")
