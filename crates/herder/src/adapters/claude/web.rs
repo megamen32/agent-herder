@@ -206,13 +206,44 @@ pub(super) fn combine(results: Vec<Result<Value, Fault>>) -> Result<Value, Fault
     if answered { Ok(Value::Array(rows)) } else { Err(ERROR) }
 }
 
-async fn one(api: &str, dir: &Path, call: &Call) -> Result<Value, Fault> {
+/// How a call is spread over the configured accounts.
+#[derive(Debug, PartialEq)]
+pub(super) enum Plan {
+    /// Ask every account at once; keep the ones that answered in time.
+    EveryAccount,
+    /// Reads: the first account that answers owns the session.
+    FirstThatAnswers,
+    /// Mutations: find the owner with a read, then send exactly once and
+    /// report that one outcome, never retrying on another account.
+    OwnerThenOnce,
+}
+
+pub(super) fn plan(method: &str) -> Plan {
+    match method {
+        "listSessions" => Plan::EveryAccount,
+        "cancelTurn" => Plan::OwnerThenOnce,
+        _ => Plan::FirstThatAnswers,
+    }
+}
+
+/// Each account gets its own deadline, so a stalled one cannot hide the rest.
+const ACCOUNT: Duration = Duration::from_secs(15);
+
+async fn web(api: &str, dir: &Path) -> Result<Web, Fault> {
     let bytes = tokio::fs::read(dir.join(".credentials.json")).await.map_err(|_| ERROR)?;
     let auth: Value = serde_json::from_slice(&bytes).map_err(|_| ERROR)?;
     let token = auth["claudeAiOauth"]["accessToken"].as_str().filter(|s| !s.is_empty()).ok_or(ERROR)?.to_owned();
     let client =
         Client::builder().redirect(Policy::none()).retry(reqwest::retry::never()).build().map_err(|_| ERROR)?;
-    Web { client, token, api: api.into() }.execute(call, &chrono::Utc::now().to_rfc3339()).await
+    Ok(Web { client, token, api: api.into() })
+}
+
+async fn bounded<T>(task: impl std::future::Future<Output = Result<T, Fault>>) -> Result<T, Fault> {
+    tokio::time::timeout(ACCOUNT, task).await.unwrap_or(Err(ERROR))
+}
+
+async fn one(api: &str, dir: &Path, call: &Call) -> Result<Value, Fault> {
+    bounded(async { web(api, dir).await?.execute(call, &chrono::Utc::now().to_rfc3339()).await }).await
 }
 
 pub(in crate::adapters) async fn request(
@@ -231,23 +262,28 @@ pub(in crate::adapters) async fn request(
 }
 
 async fn across(api: &str, dirs: &[PathBuf], call: &Call) -> Result<Value, Fault> {
-    let task = async {
-        if call.method() == "listSessions" {
-            let mut results = Vec::new();
+    match plan(call.method()) {
+        Plan::EveryAccount => {
+            combine(futures_util::future::join_all(dirs.iter().map(|dir| one(api, dir, call))).await)
+        }
+        Plan::FirstThatAnswers => {
             for dir in dirs {
-                results.push(one(api, dir, call).await);
+                if let Ok(value) = one(api, dir, call).await {
+                    return Ok(value);
+                }
             }
-            return combine(results);
+            Err(ERROR)
         }
-        // A session belongs to exactly one account: the first that knows it answers.
-        for dir in dirs {
-            if let Ok(value) = one(api, dir, call).await {
-                return Ok(value);
+        Plan::OwnerThenOnce => {
+            let id = call.params.id.as_deref().unwrap_or_default();
+            for dir in dirs {
+                if bounded(async { web(api, dir).await?.get(id).await }).await.is_ok() {
+                    return one(api, dir, call).await;
+                }
             }
+            Err(ERROR)
         }
-        Err(ERROR)
-    };
-    tokio::time::timeout(Duration::from_secs(30), task).await.unwrap_or(Err(ERROR))
+    }
 }
 
 #[cfg(test)]
@@ -265,11 +301,76 @@ mod account_tests {
     }
 
     #[test]
+    fn only_listings_fan_out_and_only_reads_fall_through() {
+        assert_eq!(plan("listSessions"), Plan::EveryAccount);
+        assert_eq!(plan("getSession"), Plan::FirstThatAnswers);
+        assert_eq!(plan("getSessionMessages"), Plan::FirstThatAnswers);
+        assert_eq!(plan("listChildren"), Plan::FirstThatAnswers);
+        assert_eq!(plan("cancelTurn"), Plan::OwnerThenOnce);
+    }
+
+    #[test]
     fn listing_keeps_the_accounts_that_answered() {
         let rows = combine(vec![Err(ERROR), Ok(json!([{"id":"session_A"}])), Ok(json!([{"id":"session_B"}]))]);
         assert_eq!(rows.unwrap(), json!([{"id":"session_A"},{"id":"session_B"}]));
         assert!(combine(vec![Err(ERROR), Err(ERROR)]).is_err());
         assert!(combine(vec![]).is_err());
+    }
+
+    fn accounts(root: &Path) -> Vec<PathBuf> {
+        ["first", "second"]
+            .into_iter()
+            .map(|token| {
+                let dir = root.join(token);
+                std::fs::create_dir(&dir).unwrap();
+                let creds = json!({"claudeAiOauth":{"accessToken":token}}).to_string();
+                std::fs::write(dir.join(".credentials.json"), creds).unwrap();
+                dir
+            })
+            .collect()
+    }
+
+    /// An interrupt goes once, to the account that owns the session; the
+    /// other account is only read, never asked to interrupt.
+    #[tokio::test]
+    async fn an_interrupt_is_sent_once_to_the_owning_account() {
+        use crate::adapters::ahap_dispatch::{Action, Phase, Profile};
+        use std::io::{BufRead, BufReader, Read, Write};
+        let root = tempfile::tempdir().unwrap();
+        let dirs = accounts(root.path());
+        let socket = crate::test_ports::loopback_listener();
+        let api = format!("http://{}/v1/sessions/", socket.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut seen = vec![];
+            for _ in 0..3 {
+                let (mut stream, _) = socket.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let lines: Vec<_> =
+                    reader.by_ref().lines().map(Result::unwrap).take_while(|s| !s.is_empty()).collect();
+                let second = lines.iter().any(|h| h.eq_ignore_ascii_case("authorization: Bearer second"));
+                if lines[0].starts_with("POST") {
+                    let mut body = [0; 2];
+                    reader.read_exact(&mut body).unwrap();
+                }
+                seen.push((lines[0].clone(), second));
+                let (status, body) = match (lines[0].starts_with("POST"), second) {
+                    (true, _) => ("204 No Content", String::new()),
+                    (false, true) => ("200 OK", json!({"id":"session_ABC"}).to_string()),
+                    (false, false) => ("404 Not Found", String::new()),
+                };
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    .unwrap();
+            }
+            seen
+        });
+        let profile = Profile::new("claude", &["init", "cancelTurn"]).unwrap().with_local_manifest().with_launcher_caps(&["quotaFallback"]);
+        let input = br#"{"jsonrpc":"2.0","id":1,"method":"cancelTurn","params":{"id":"session_ABC"}}"#;
+        let (_, Ok(Action::Invoke(call))) = profile.dispatch(Phase::Ready, input) else { panic!() };
+        assert_eq!(across(&api, &dirs, &call).await.unwrap(), json!({"ok":true}));
+        let seen = server.join().unwrap();
+        let get = "GET /v1/sessions/session_ABC HTTP/1.1".to_owned();
+        let post = "POST /v1/sessions/session_ABC/interrupt HTTP/1.1".to_owned();
+        assert_eq!(seen, vec![(get.clone(), false), (get, true), (post, true)]);
     }
 
     /// The session lives in the second account: the first answers 404.
