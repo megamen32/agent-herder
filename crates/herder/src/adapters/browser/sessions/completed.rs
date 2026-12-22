@@ -319,6 +319,7 @@ async fn with_opened_tab<T: Send + 'static>(
         return Err(RpcError::RateLimited(Some(wait)));
     }
     let remote = remote.to_owned();
+    let chat = remote.clone();
     let started = std::time::Instant::now();
     let owner = config.browser_id.clone();
     let read_fine = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -376,6 +377,8 @@ async fn with_opened_tab<T: Send + 'static>(
     )
     .await;
     diag_emit(&stage_line("done", started, result.as_ref().map(|_| ())));
+    // A chat that keeps failing is asked less and less often (a rate limit says nothing about the chat).
+    super::read_gap::settle(config.browser_id.as_deref().unwrap_or_default(), &chat, result.is_ok() || matches!(result, Err(RpcError::RateLimited(_))));
     result
 }
 
