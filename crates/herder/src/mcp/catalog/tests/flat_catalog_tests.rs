@@ -253,3 +253,18 @@ use super::*;
             }
         }
     }
+
+    #[test]
+    fn every_tool_advertises_a_non_stub_object_schema() {
+        for tool in discovery() {
+            let schema = &tool.input_schema;
+            assert_eq!(schema["type"], "object", "{}", tool.name);
+            assert!(
+                ["properties", "$ref", "$defs", "oneOf", "anyOf"]
+                    .iter()
+                    .any(|key| schema.get(key).is_some()),
+                "{} advertises a stub input schema",
+                tool.name
+            );
+        }
+    }

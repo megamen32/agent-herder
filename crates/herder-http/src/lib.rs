@@ -3,6 +3,8 @@
 #[cfg(unix)]
 pub mod authority_channel;
 pub mod fleet_api;
+#[cfg(unix)]
+pub mod mailbox;
 
 /// Collect the trusted owner profiles passed to the HTTP runtime.
 pub fn profile_paths(args: &[&str]) -> Result<Vec<std::path::PathBuf>, &'static str> {

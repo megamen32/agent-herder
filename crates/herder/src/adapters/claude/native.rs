@@ -45,9 +45,39 @@ pub(in crate::adapters) fn transcript(messages: &[Value]) -> Value {
     )
 }
 
+/// In a claude.ai project the agent speaks to people through these tool calls;
+/// its plain text there is a private note.
+fn spoken(name: &str, input: &Value) -> Option<String> {
+    let field = |key: &str| input[key].as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned);
+    match name {
+        "mcp__hearthbot__post_message" => field("text"),
+        "mcp__hearthbot__request_decision" => {
+            let labels = input["options"].as_array().into_iter().flatten();
+            let options = labels.filter_map(|o| Some(format!("- {}", o["label"].as_str()?)));
+            let question = field("question")?;
+            Some(std::iter::once(question).chain(field("context")).chain(options).collect::<Vec<_>>().join("\n"))
+        }
+        _ => None,
+    }
+}
+
+/// Turns the calls an agent speaks through into text parts, in their order.
+fn speak(row: &mut Value) {
+    for part in row["message"]["content"].as_array_mut().into_iter().flatten() {
+        if part["type"] == "tool_use"
+            && let Some(text) = spoken(part["name"].as_str().unwrap_or_default(), &part["input"])
+        {
+            *part = json!({"type":"text","text":text});
+        }
+    }
+}
+
 pub(super) fn message(mut row: Value, id: &str, index: usize) -> Option<Value> {
     if row["type"] == "human" {
         row["type"] = json!("user");
+    }
+    if row["type"] == "assistant" {
+        speak(&mut row);
     }
     QoderReader::message(&row, id, index)
 }
