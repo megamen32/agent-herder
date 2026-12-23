@@ -187,6 +187,14 @@ fn single_owner_or_accounts_or_cloud_create_always_use_primary() {
 }
 
 #[test]
+fn a_claude_web_address_is_delivered_by_the_primary_owner() {
+    let two = two_owners();
+    let to = |session: &str| branch("deliver", &args(json!({"session_ref":session})), &two);
+    assert_eq!(to("claude-web:session_01A"), Branch::Call(0));
+    assert_eq!(to("session:a"), Branch::SessionRef("session:a".into()));
+}
+
+#[test]
 fn listing_shortcut_needs_exactly_one_owner_on_the_node() {
     let views = two_owners();
     assert_eq!(
