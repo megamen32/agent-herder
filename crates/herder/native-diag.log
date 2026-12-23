@@ -25,3 +25,14 @@
 1797648059 chatgpt model not selected outcome=NoPicker; sending with the current model
 1797648059 chatgpt native op=receipt attempt=0 id=id messageId=id
 1797648059 chatgpt native op=receipt attempt=0 id=id messageId=id
+1798010325 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798010325 chatgpt network script armed=false (the tab is entered without it)
+1798010325 chatgpt network script ready=false
+1798010325 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798010325 chatgpt network script ready=false (not reloaded: calm=false reloaded_ms_ago=None)
+1798010325 chatgpt rpc method=sendMessage error=Protocol
+1798010325 chatgpt rpc method=getSession error=Protocol
+1798010325 chatgpt rpc method=interrupt error=Unsupported
+1798010325 chatgpt rpc method=sendMessage error=Protocol
+1798010325 chatgpt rpc method=getSession error=Protocol
+1798010325 chatgpt rpc method=interrupt error=Unsupported
