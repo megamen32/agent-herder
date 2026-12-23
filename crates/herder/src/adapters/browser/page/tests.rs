@@ -23,6 +23,7 @@ struct FakeMcp {
 
 impl BrowserMcp for FakeMcp {
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+        crate::adapters::browser::schema_check::assert_valid(tool, &args);
         self.calls.lock().unwrap().push((tool.into(), args.clone()));
         if tool == "browser_tab_claim" && self.fail_claim {
             return Err(ParentSinkError::unknown("browser_chat_tool_error"));

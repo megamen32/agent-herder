@@ -37,6 +37,7 @@ impl BrowserMcp for ActivityBrowser {
     }
 
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+        crate::adapters::browser::schema_check::assert_valid(tool, &args);
         self.calls.lock().unwrap().push((tool.into(), args.clone()));
         match tool { "browser_tabs" if args["action"] == "list" => Ok(json!({"tabs":[],"leases":[]})),
             "browser_tabs" if args["action"] == "create" => {

@@ -26,6 +26,8 @@ mod protocol;
 mod ring_turn;
 #[cfg(unix)]
 mod sessions;
+#[cfg(test)]
+pub(crate) mod schema_check;
 #[cfg(unix)]
 mod stream_rows;
 
