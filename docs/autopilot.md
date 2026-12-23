@@ -172,7 +172,8 @@ At most three attempts follow one piece of work: at once, then after 2 and 10
 minutes. A human message or agent output starts a new count. A refused account
 or model (HTTP 401, 403 or 404, `provider.auth`, Codex `unauthorized`) is not
 retried at all, because only a person can repair it. An overloaded Codex service
-keeps its own growing pause instead of this limit.
+keeps its own growing pause instead of this limit. ChatGPT gets neither rule yet:
+its adapter reports no HTTP status and dates the last work by the failed turn.
 
 Recovery requires observed native turn identity and durable failure evidence.
 Normal completion supersedes that evidence. Running sessions, pending human

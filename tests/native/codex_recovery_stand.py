@@ -586,7 +586,8 @@ experimental_bearer_token = "{fallback_token}"
             try:
                 # The owner scans every 30s. Release of its native subscription
                 # can span two scans, followed by a scan to confirm the receipt.
-                rows = wait_for("staged primary and cold fallback did not complete", completed, seconds=165)
+                # The fallback follows two minutes after the primary attempt.
+                rows = wait_for("staged primary and cold fallback did not complete", completed, seconds=285)
             except TimeoutError as error:
                 states = [(key, state) for key, state, _ in staged_rows(database, thread)]
                 outcomes = [turn["status"] for turn in turns(read, thread)]
@@ -925,9 +926,9 @@ def exercise_same_route_429(root, codex, owner, module, token, quota_profile):
                 require(warm_may_fail.wait(15), "fixture goal was not set before the fake 429")
             if (model == persistent
                     and "This is a new request." in json.dumps(request)
-                    and len(requests[model]) == 5):
+                    and len(requests[model]) == 4):
                 return self.reply(429, "application/json", b'{"error":{"message":"Too many requests"}}')
-            failures = 3 if model == persistent else 1
+            failures = 2 if model == persistent else 1
             if len(requests[model]) > failures:
                 return super().send_responses(request, sequence)
             return self.reply(429, "application/json", b'{"error":{"message":"Too many requests"}}')
@@ -1096,11 +1097,12 @@ experimental_bearer_token = "{cold_token}"
             early = {model: len(seen) for model, seen in requests.items()}
             require(all(n == 1 for n in early.values()) and not receipt_rows(database),
                     f"recovery admitted before cooldown; HTTP requests={early}, receipts={len(receipt_rows(database))}")
-            expected_requests = {model: (4 if model == persistent else 2)
+            expected_requests = {model: (3 if model == persistent else 2)
                                  for model in recoverable_models}
             try:
+                # A second attempt follows two minutes after the first one.
                 wait_for("missing same-route recovery", lambda: all(
-                    len(requests[m]) >= expected_requests[m] for m in recoverable_models), seconds=180)
+                    len(requests[m]) >= expected_requests[m] for m in recoverable_models), seconds=240)
             except TimeoutError as error:
                 counts = {model: len(seen) for model, seen in requests.items()}
                 raise RuntimeError(f"{error}; HTTP requests={counts}, receipts={len(receipt_rows(database))}") from error
