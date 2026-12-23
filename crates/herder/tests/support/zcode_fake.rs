@@ -29,7 +29,7 @@ use frame::{decode, frame};
 #[path = "zcode_store.rs"]
 mod store;
 use store::{native_store, rust_owned_lease, store_input, store_refused_input, store_with_held_session};
-pub use store::index_task;
+pub use store::{index_task, store_history};
 
 pub const HELD: &str = "held-session";
 pub const FREE: &str = "free-session";
@@ -418,6 +418,8 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             payload["session"]["traceId"] = args["sessionTraceId"].clone();
             ok(payload)
         }
+        // Observed on 4.1.2: a session that is not loaded has no message read.
+        "readSessionMessages" if !state.0 => fail("Session is not active: fixture"),
         _ => ok(json!({})),
     }
 }

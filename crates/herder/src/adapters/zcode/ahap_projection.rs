@@ -462,7 +462,7 @@ impl Observer {
         let reader = ZcodeSessionReader::new(self.instance.clone(), PathBuf::from(&row.cwd))
             .map_err(|_| BAD)?;
         let entry = session_entry(self.instance.reference.clone(), &row.id, &row.cwd);
-        let messages = native_api::session_messages(&reader, &entry, limit)
+        let messages = native_api::session_messages(&reader, &entry, &self.native, limit)
             .await
             .map_err(|_| BAD)?;
         Ok(message_views(&messages, &row.id))

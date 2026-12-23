@@ -234,3 +234,26 @@ fn a_cold_send_with_an_attachment_without_a_path_is_refused_before_the_journal_a
     assert!(journal.pending.is_none(), "{journal:?}");
     assert_eq!(journal.sessions.values().filter(|s| s.as_str() == FREE).count(), 1, "{journal:?}");
 }
+
+/// ZCode answers `Session is not active` to both message reads of a session that is not loaded.
+/// Its history is still in the native store, and that is what the caller gets.
+#[test]
+fn the_messages_of_an_unloaded_session_are_read_from_the_native_store() {
+    let fixture = Fixture::new();
+    index_task(&fixture.home, FREE, &fixture.cwd);
+    store_history(&fixture.native_db(), FREE, &["first", "second", "third"]);
+    let fake = Fake::spawn(&fixture.server_root(), Scenario { cold: true, ..Scenario::default() });
+    let read = |id: u64, limit: u64| {
+        json!({"jsonrpc":"2.0","id":id,"method":"getSessionMessages","params":{"id":FREE,"limit":limit}})
+    };
+    let (_, replies) = run_writer(&fixture, &[read(3, 50), read(4, 2)]);
+    let texts = |reply: &Value| -> Vec<String> {
+        let rows = reply["result"].as_array().unwrap_or_else(|| panic!("{reply}"));
+        rows.iter().map(|row| row["text"].as_str().unwrap().to_owned()).collect()
+    };
+    assert_eq!(texts(&replies[0]), ["first", "second", "third"]);
+    assert_eq!(texts(&replies[1]), ["second", "third"], "the newest page, oldest first");
+    assert_eq!(replies[0]["result"][0]["role"], "user");
+    assert_eq!(replies[0]["result"][1]["role"], "assistant");
+    assert_eq!(fake.subscribes(), 0, "a read never loads the session");
+}

@@ -128,3 +128,23 @@ fn store(native: &Path, session: &str, cwd: &str, envelope: &serde_json::Value, 
     )
     .unwrap();
 }
+
+/// A finished conversation as the native store keeps it, user and assistant in turn.
+pub fn store_history(native: &Path, session: &str, texts: &[&str]) {
+    let db = rusqlite::Connection::open(native).unwrap();
+    for (at, text) in texts.iter().enumerate() {
+        let role = if at % 2 == 0 { "user" } else { "assistant" };
+        let message = format!("m{at}");
+        let data = json!({"role": role, "time": {"created": 1730000000000_i64 + at as i64}});
+        db.execute(
+            "insert into message(session_id,id,sequence,time_created,time_updated,data) values(?1,?2,?3,0,0,?4)",
+            rusqlite::params![session, message, at as i64, data.to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "insert into part(session_id,id,message_id,sequence,time_created,time_updated,data) values(?1,?2,?3,0,0,0,?4)",
+            rusqlite::params![session, format!("p{at}"), message, json!({"type": "text", "text": text}).to_string()],
+        )
+        .unwrap();
+    }
+}

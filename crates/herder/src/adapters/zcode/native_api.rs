@@ -4,10 +4,11 @@
 //! The choice rules are pure; the edges only send the reads.
 use super::connection::ZcodeInstance;
 use super::message_view::session_entry;
+use super::stored_messages;
 use super::read::{ZcodeReadError, ZcodeSessionEntry, ZcodeSessionMessage, ZcodeSessionReader};
 use crate::adapters::ahap_contract::AgentSession;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 mod tests;
@@ -41,14 +42,30 @@ pub async fn raw_snapshot(instance: ZcodeInstance, row: &AgentSession) -> Option
     snapshot_bytes(&payload, &row.id)
 }
 
-/// Edge: `readSessionMessages` first, existing-only `readSession` when it yields nothing.
+/// The TS order: native rows, then stored rows, then whatever the native read answered.
+pub fn or_stored<T, E>(native: Result<Vec<T>, E>, stored: Option<Vec<T>>) -> Result<Vec<T>, E> {
+    match (native, stored) {
+        (Err(_), Some(rows)) => Ok(rows),
+        (Ok(rows), Some(stored)) if rows.is_empty() => Ok(stored),
+        (native, _) => native,
+    }
+}
+
+/// Edge: `readSessionMessages`, then existing-only `readSession`, then the native store at
+/// `store`: a session that is not loaded has no native message read.
 pub async fn session_messages(
     reader: &ZcodeSessionReader,
     entry: &ZcodeSessionEntry,
+    store: &Path,
     limit: u32,
 ) -> Result<Vec<ZcodeSessionMessage>, ZcodeReadError> {
-    match primary_rows(reader.read_session_messages(entry, limit).await) {
-        Some(rows) => Ok(rows),
-        None => reader.read_messages(entry, limit).await,
+    if let Some(rows) = primary_rows(reader.read_session_messages(entry, limit).await) {
+        return Ok(rows);
     }
+    let native = reader.read_messages(entry, limit).await;
+    if matches!(&native, Ok(rows) if !rows.is_empty()) {
+        return native;
+    }
+    let stored = stored_messages::read(store, &entry.address.native_session_id, limit);
+    or_stored(native, stored)
 }
