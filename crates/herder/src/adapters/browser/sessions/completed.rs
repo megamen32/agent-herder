@@ -110,7 +110,23 @@ impl Sessions {
         Self::with_anchor(config, page).map(Some)
     }
 
+    /// The rows of the chat; when the read is refused by our own pause or fails, the whole answer the page's stream
+    /// already carried (no page read, no pause), if there is one.
     pub(super) async fn messages_for_remote(
+        &mut self,
+        config: &Config,
+        remote: &str,
+        session: &str,
+        limit: usize,
+    ) -> Result<Value, RpcError> {
+        let read = self.read_messages_for_remote(config, remote, session, limit).await;
+        if !matches!(read, Err(RpcError::RateLimited(_) | RpcError::Unavailable)) || config.provider != Provider::ChatGpt {
+            return read;
+        }
+        super::super::stream_rows::or_stream(read, super::super::stream_rows::of(config, remote, session, limit).await)
+    }
+
+    async fn read_messages_for_remote(
         &mut self,
         config: &Config,
         remote: &str,
