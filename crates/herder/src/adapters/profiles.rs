@@ -27,6 +27,8 @@ pub struct LeaseWriter {
     pub host_env: &'static str,
     pub state_dir_env: &'static str,
     pub generation_env: &'static str,
+    /// Writer methods the runner must advertise before its journal opens for sends.
+    pub methods: &'static [&'static str],
 }
 
 #[derive(Default)]
@@ -94,6 +96,7 @@ pub fn profile(name: &str) -> AdapterProfile {
                 host_env: "AHAP_HOST_ID",
                 state_dir_env: "AHAP_ZCODE_STATE_DIR",
                 generation_env: "AHAP_ZCODE_LEASE_GENERATION",
+                methods: crate::adapters::zcode::write_serve::METHODS,
             }),
             task_index: true,
             indexed_search: true,

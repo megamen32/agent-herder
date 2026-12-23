@@ -59,6 +59,9 @@ pub enum Step {
     /// The Rust writer that held the exclusive writer lock is gone. Only the owner
     /// that just acquired that lock may report it, so it is proof of exit, not a guess.
     WriterExited,
+    /// The Rust runner answered its startup handshake and advertises the writer contract.
+    /// Opens the journal for sends; only the Starting Rust writer may report it.
+    WriterReady,
     Delivered {
         native: String,
         message: String,
@@ -159,6 +162,9 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
         }
         (Phase::Starting | Phase::Active | Phase::Failed, Observe(WriterExited)) if current.owner == Backend::Rust => {
             next.phase = Phase::Stopped;
+        }
+        (Phase::Starting, Observe(WriterReady)) if current.owner == Backend::Rust => {
+            next.phase = Phase::Active;
         }
         (Phase::Draining, Observe(FreshReader)) if current.generation == 0 && current.revision == 0 => {
             next.phase = Phase::Stopped;

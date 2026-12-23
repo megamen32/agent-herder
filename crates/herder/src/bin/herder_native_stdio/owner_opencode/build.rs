@@ -35,7 +35,7 @@ use herder::{
     },
     workflows::WorkflowApplication,
 };
-use herder::application::adapter_lease::claim::claim_writer;
+use herder::application::adapter_lease::claim::{Claim, advertises, claim_writer};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -91,8 +91,12 @@ pub(crate) fn open_adapter(
         env.push(("AHAP_OPENCODE_BASE_URL".into(), endpoint));
     }
     env.extend(owner.ahap_env.clone());
-    let (lease_env, writer_lock) = writer_lease(owner, instance, lease_dir);
+    let (lease_env, claim) = writer_lease(owner, instance, lease_dir);
     env.extend(lease_env);
+    let writer_lock = match &claim {
+        Some(claim) => Some(claim.lock.try_clone()?),
+        None => None,
+    };
     let local = profile(&harness);
     if local.http_binding
         && !env.iter().any(|(name, _)| name == "AHAP_OPENCODE_PASSWORD")
@@ -139,6 +143,9 @@ pub(crate) fn open_adapter(
                 format!("AHAP {harness} startup failed: {error:?}"),
             ))
         })?;
+    if let Some(claim) = &claim {
+        open_writes(claim, owner, &client);
+    }
     let (delivery_mode, initial_delivery_mode) =
         delivery_modes(local.http_binding, client.capabilities());
     let adapter = Arc::new(
@@ -163,7 +170,7 @@ fn writer_lease(
     owner: &OwnerProfile,
     instance: &InstanceRef,
     dir: Option<&Path>,
-) -> (Vec<(String, String)>, Option<std::fs::File>) {
+) -> (Vec<(String, String)>, Option<Claim>) {
     let (Some(writer), Some(dir)) = (owner.lease_writer(), dir) else {
         return (Vec::new(), None);
     };
@@ -175,7 +182,7 @@ fn writer_lease(
                 (writer.state_dir_env.to_owned(), dir.to_string_lossy().into_owned()),
                 (writer.generation_env.to_owned(), claim.generation.to_string()),
             ];
-            (env, Some(claim.lock))
+            (env, Some(claim))
         }
         Err(reason) => {
             eprintln!(
@@ -184,6 +191,20 @@ fn writer_lease(
             );
             (Vec::new(), None)
         }
+    }
+}
+
+/// The runner has answered its handshake. The journal opens for sends only when the runner
+/// advertises every writer method; otherwise it stays Starting and sends stay closed.
+fn open_writes(claim: &Claim, owner: &OwnerProfile, client: &AhapClient) {
+    let methods = owner.lease_writer().map_or(&[][..], |writer| writer.methods);
+    let advertised = advertises(methods, |method| client.supports(method));
+    match claim.ready(advertised) {
+        Ok(()) => eprintln!("owner writer lease ready generation={}", claim.generation),
+        Err(reason) => eprintln!(
+            "owner writer lease not ready, sends stay closed generation={} cause={reason}",
+            claim.generation
+        ),
     }
 }
 

@@ -82,6 +82,21 @@ fn wait_writer_released(dir: &Path) {
     panic!("the writer lock is still held after the owner ended");
 }
 
+/// The journal opens the claimed generation for sends, and the same gate that a runner's send
+/// passes through accepts a write under it.
+fn assert_sends_open(dir: &Path, generation: u64) {
+    let store = Store::new(dir, NODE, INSTANCE).unwrap();
+    let journal = store.load().unwrap();
+    assert_eq!(
+        (journal.generation, journal.owner, journal.phase),
+        (generation, Backend::Rust, Phase::Active)
+    );
+    let input = format!("probe-{generation}");
+    store
+        .send(&journal, "s1", &input, || Ok("receipt".into()))
+        .expect("sends open for the claimed generation");
+}
+
 #[test]
 fn owner_claims_the_writer_generation_and_a_restart_opens_the_next() {
     let f = Fixture::new();
@@ -94,20 +109,19 @@ fn owner_claims_the_writer_generation_and_a_restart_opens_the_next() {
         first.contains("owner writer lease claimed generation=1"),
         "{first}"
     );
-    let journal = Store::new(&dir, NODE, INSTANCE).unwrap().load().unwrap();
-    assert_eq!(
-        (journal.generation, journal.owner, journal.phase),
-        (1, Backend::Rust, Phase::Starting)
+    assert!(
+        first.contains("owner writer lease ready generation=1"),
+        "{first}"
     );
+    assert_sends_open(&dir, 1);
     wait_writer_released(&dir);
 
     let second = finish(owner(&f));
     assert!(
-        second.contains("owner writer lease claimed generation=2"),
+        second.contains("owner writer lease ready generation=2"),
         "{second}"
     );
-    let journal = Store::new(&dir, NODE, INSTANCE).unwrap().load().unwrap();
-    assert_eq!((journal.generation, journal.owner), (2, Backend::Rust));
+    assert_sends_open(&dir, 2);
 }
 
 #[test]
