@@ -14,6 +14,23 @@ pub const DEFAULT_MAX_CONTINUES: u32 = 20;
 pub const MAX_STALLED: u32 = 3;
 /// Seconds between checks of a turn that may still finish, and of a settled one.
 pub const POLL: u64 = 10;
+/// The least time between two continuations decided for a session whose page cannot be read (the blind path has no answer
+/// to tell one turn from the next): a send waits for this deadline (live 23.12: four continuations ten seconds apart into one
+/// chat after a restart).
+pub const MIN_BETWEEN: u64 = 180;
+
+/// Pure: a continuation may be decided for the answer with this digest: not when one was already sent after exactly this
+/// answer (kept across a restart, which forgets everything else; a rejected send does not count). A new answer is a new turn.
+pub fn may_continue_on(sent_for: Option<&str>, digest: &str, continued: u32) -> bool {
+    // `continued > 0`: this run of the state has continued before, so the ordinary rules (a repeated answer, a failure
+    // marker, the limit) decide; the memory forbids only what a restart made look like a first continuation.
+    sent_for != Some(digest) || continued > 0
+}
+
+/// Pure: a continuation may be decided now, given when the last one was (0: never).
+pub fn spaced(now: u64, sent_at: u64) -> bool {
+    sent_at == 0 || now.saturating_sub(sent_at) >= MIN_BETWEEN
+}
 pub const SETTLED: u64 = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +117,8 @@ pub struct History {
     pub order: i64,
     /// When the current run of checks without a page snapshot began; 0 when there is none.
     pub blind_since: u64,
+    /// When the watchdog last decided a continuation (0: none). Saved with the state, so it holds across a restart.
+    pub sent_at: u64,
     /// Text of the answer continued from, for the parent when the reply only asks what to continue.
     pub finished: Option<String>,
 }
@@ -511,3 +530,57 @@ mod tests;
 
 #[cfg(test)]
 mod repeat_tests;
+
+#[cfg(test)]
+mod spacing_tests {
+    use super::*;
+
+    #[test]
+    fn table_a_continuation_waits_for_the_deadline_after_the_last_one() {
+        for (now, sent, expected) in [(1_000, 0, true), (1_000, 1_000, false), (1_000 + MIN_BETWEEN - 1, 1_000, false), (1_000 + MIN_BETWEEN, 1_000, true), (500, 1_000, false)] {
+            assert_eq!(spaced(now, sent), expected, "{now} {sent}");
+        }
+    }
+
+    /// A restart in the middle of the wait: the state is saved and read back between the passes, four passes ten seconds apart
+    /// make one send.
+    #[test]
+    fn four_passes_ten_seconds_apart_with_a_restart_between_them_send_once() {
+        let mut history = History::default();
+        let mut sends = 0;
+        for pass in 0..4u64 {
+            let now = 1_000 + pass * POLL;
+            if spaced(now, history.sent_at) {
+                sends += 1;
+                history.sent_at = now;
+            }
+            // Saved with the state and read back by the next process.
+            history = serde_json::from_str(&serde_json::to_string(&history).unwrap()).unwrap();
+        }
+        assert_eq!(sends, 1);
+        // A new turn later still continues.
+        assert!(spaced(1_000 + MIN_BETWEEN + POLL, history.sent_at));
+    }
+
+    /// A restart in the middle: the state is saved and read back, the generation changes (all else is forgotten, the answer
+    /// a continuation was sent after is kept): four passes with one answer send nothing when a continuation was sent before
+    /// the restart, and once when none was; a new answer continues at once.
+    #[test]
+    fn after_a_restart_four_passes_with_one_answer_send_once_or_never_and_a_new_answer_at_once() {
+        for (before, expected) in [(true, 0), (false, 1)] {
+            let mut sent_for: Option<String> = before.then(|| "answer-1".to_owned());
+            let mut sends = 0;
+            for _ in 0..4 {
+                if may_continue_on(sent_for.as_deref(), "answer-1", 0) {
+                    sends += 1;
+                    sent_for = Some("answer-1".to_owned());
+                }
+                sent_for = serde_json::from_str(&serde_json::to_string(&sent_for).unwrap()).unwrap();
+            }
+            assert_eq!(sends, expected, "continued before the restart: {before}");
+            assert!(may_continue_on(sent_for.as_deref(), "answer-2", 0), "a new answer is a new turn");
+        }
+        assert!(may_continue_on(None, "answer-1", 0), "an old state without the field reads as empty");
+        assert!(may_continue_on(Some("answer-1"), "answer-1", 1), "the same run's own rules decide a repeated answer");
+    }
+}

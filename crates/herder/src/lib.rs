@@ -78,11 +78,13 @@ pub mod adapters {
         pub mod create_model;
         pub mod create_pin;
         pub mod create_project;
+        pub mod directory;
         pub mod human_stop;
         pub mod message_view;
         pub mod native_api;
         pub mod native_transcript;
         pub mod native_transcript_db;
+        pub mod stored_messages;
         pub mod official_overlay;
         pub mod events;
         pub mod events_edge;
@@ -104,6 +106,7 @@ pub mod application {
     pub(crate) mod browser_mcp;
     pub mod cadence;
     pub mod log_queue;
+    pub mod read_census;
     pub mod claude_project_export;
     pub mod claude_web_parent;
     pub mod codex_cloud;

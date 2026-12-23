@@ -28,7 +28,8 @@ mod frame;
 use frame::{decode, frame};
 #[path = "zcode_store.rs"]
 mod store;
-use store::{native_store, rust_owned_lease, store_with_held_session};
+use store::{native_store, rust_owned_lease, store_input, store_refused_input, store_with_held_session};
+pub use store::{index_task, store_history};
 
 pub const HELD: &str = "held-session";
 pub const FREE: &str = "free-session";
@@ -60,6 +61,14 @@ pub struct Scenario {
     pub refuse_first_create: bool,
     /// The first `createSession` closes the socket without an answer.
     pub drop_first_create: bool,
+    /// The real server stores an accepted input a moment after its answer. The fake writes the
+    /// session, input and message rows into the native store this long after the answer is sent.
+    pub store_inputs_after: Option<Duration>,
+    /// Every turn fails at once (a provider refusal): the live session reads as `error`.
+    pub failed_turns: bool,
+    /// The first `sendConversationCommandV4` is answered `failed` (the model is unavailable):
+    /// the real server keeps the input as cancelled and starts nothing.
+    pub refuse_first_send: bool,
 }
 
 #[derive(Default)]
@@ -145,15 +154,11 @@ impl Fake {
     pub fn connections(&self) -> usize {
         self.counters.connections.load(Ordering::SeqCst)
     }
-    pub fn reads(&self) -> usize {
-        self.counters.reads.load(Ordering::SeqCst)
-    }
+    pub fn reads(&self) -> usize { self.counters.reads.load(Ordering::SeqCst) }
     pub fn subscribes(&self) -> usize {
         self.counters.subscribes.load(Ordering::SeqCst)
     }
-    pub fn sends(&self) -> usize {
-        self.counters.sends.load(Ordering::SeqCst)
-    }
+    pub fn sends(&self) -> usize { self.counters.sends.load(Ordering::SeqCst) }
     pub fn prompts(&self) -> usize { self.counters.prompts.load(Ordering::SeqCst) }
     pub fn creates(&self) -> usize {
         self.counters.creates.load(Ordering::SeqCst)
@@ -195,12 +200,23 @@ fn project_tree(root: &Path) -> Value {
     json!({"projects": list})
 }
 
+/// The registered root of a directory as its project spells it: the native tree keeps a trailing
+/// slash, and the native snapshot of a session repeats that spelling.
+pub fn registered_root(tree: &Value, cwd: &str) -> Option<String> {
+    let bare = |path: &str| path.trim_end_matches('/').to_owned();
+    tree["projects"].as_array()?.iter().find_map(|project| {
+        project["roots"][0]["rootPath"].as_str().filter(|path| bare(path) == bare(cwd)).map(str::to_owned)
+    })
+}
+
 // ---- the fake native server ----
 
 struct Answer {
     reply: Result<Value, Value>,
     fires: Vec<Value>,
     drop: bool,
+    /// Work that starts only once the answer is on the wire.
+    after: Option<Box<dyn FnOnce() + Send>>,
 }
 
 fn ok(payload: Value) -> Answer {
@@ -208,22 +224,19 @@ fn ok(payload: Value) -> Answer {
         reply: Ok(payload),
         fires: Vec::new(),
         drop: false,
+        after: None,
     }
 }
 
 fn fail(message: &str) -> Answer {
-    Answer {
-        reply: Err(json!({"message": message})),
-        fires: Vec::new(),
-        drop: false,
-    }
+    Answer { reply: Err(json!({"message": message})), ..ok(Value::Null) }
 }
 
 /// The loaded session document, or the draft one (no messages, a deferred draft).
 fn session_payload(session: &str, cwd: &str, draft: bool) -> Value {
     json!({
         "session": {"sessionId": session, "status": "idle", "traceId": "trace-1",
-            "workspace": {"workspacePath": cwd, "workspaceIdentity": cwd}},
+            "workspace": {"workspacePath": cwd, "workspaceIdentity": match cwd.trim_end_matches('/') { "" => "/", bare => bare }}},
         "messages": if draft { json!([]) } else { json!([{"id": "m1"}]) },
         "runtime": {"eventSeq": 0, "stateRevision": 1, "pendingRequestIds": [],
             "activeTurnId": null, "activeTurnKind": null},
@@ -251,21 +264,24 @@ fn snapshot(session: &str, draft: bool, queued: bool) -> Value {
                 "queue": {"autoDrain": false, "items": items}}}}})
 }
 
+fn accepted_input(envelope: &Value, delivery: &Value) -> Answer {
+    ok(json!({"commandId": envelope["commandId"], "status": "accepted",
+        "result": {"type": "inputAccepted", "inputId": envelope["commandId"],
+            "delivery": delivery}}))
+}
+
 fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
     let session = args["sessionId"].as_str().unwrap_or_default().to_owned();
-    let cwd = args["workspacePath"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
+    let cwd = args["workspacePath"].as_str().unwrap_or_default().to_owned();
+    let root = registered_root(&project_tree(&shared.root), &cwd).unwrap_or_else(|| cwd.clone());
     let counters = &shared.counters;
     let mut state = shared.state.lock().unwrap();
     let created = counters
-        .drafts
-        .lock()
-        .unwrap()
-        .iter()
+        .drafts.lock().unwrap().iter()
         .find(|(s, _)| s == &session)
         .map(|(_, a)| a.clone());
+    // The native session keeps the directory it was created in, whatever the request names.
+    let home = created.as_ref().map_or(&cwd, |_| &root).to_owned();
     let draft = state.1 || (created.is_some() && !counters.accepted.lock().unwrap().contains(&session));
     match method {
         "readTree" => ok(project_tree(&shared.root)),
@@ -276,8 +292,6 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
         }
         "readSession" => {
             let trace = created.as_ref().map(|a| a["sessionTraceId"].clone());
-            // The native session knows its own directory, whatever the request names.
-            let cwd = created.as_ref().map_or(cwd.clone(), |a| a["workspacePath"].as_str().unwrap_or_default().to_owned());
             let nth = counters.reads.fetch_add(1, Ordering::SeqCst) + 1;
             if shared.scenario.refuse_read_any_at == Some(nth) {
                 return fail("fixture read refused");
@@ -289,12 +303,16 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
                     return fail("fixture read refused");
                 }
             }
-            if !state.0 {
+            // Observed on 4.1.2: a live session is found by the workspace key it was created with.
+            if !state.0 || created.as_ref().is_some_and(|a| a["workspaceKey"] != args["workspaceKey"]) {
                 return fail(RUNTIME_NOT_READY);
             }
-            let mut payload = session_payload(&session, &cwd, draft);
+            let mut payload = session_payload(&session, &root, draft);
             if let Some(trace) = trace {
                 payload["session"]["traceId"] = trace;
+            }
+            if shared.scenario.failed_turns && !draft {
+                payload["session"]["status"] = json!("error");
             }
             ok(payload)
         }
@@ -306,33 +324,48 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
                 reply: Ok(json!({"ack": {"subscriptionId": SUB}})),
                 fires: vec![snapshot(&session, draft, shared.scenario.queue_not_empty)],
                 drop: false,
+                after: None,
             }
         }
         "resyncConversationV4" => Answer {
             reply: Ok(json!({})),
             fires: vec![snapshot(&session, draft, shared.scenario.queue_not_empty)],
             drop: false,
+            after: None,
         },
         "queryConversationCommandsV4" => {
             ok(json!({"results": [{"key": args["commands"][0], "result": "unknown"}]}))
         }
         "sendConversationCommandV4" => {
             let envelope = args["envelope"].clone();
-            counters.sends.fetch_add(1, Ordering::SeqCst);
+            let nth = counters.sends.fetch_add(1, Ordering::SeqCst) + 1;
             counters.sent.lock().unwrap().push(envelope.clone());
+            if shared.scenario.refuse_first_send && nth == 1 {
+                let native = shared.root.parent().unwrap().join("cli/db/db.sqlite");
+                store_refused_input(&native, &session, &home, &envelope);
+                return ok(json!({"commandId": envelope["commandId"], "status": "failed",
+                    "reasonCode": "modelUnavailable", "message": "no such model", "revisionAtDecision": 21}));
+            }
             counters.accepted.lock().unwrap().push(session.clone());
+            if let Some(delay) = shared.scenario.store_inputs_after {
+                let native = shared.root.parent().unwrap().join("cli/db/db.sqlite");
+                return Answer {
+                    after: Some(Box::new(move || {
+                        std::thread::sleep(delay);
+                        store_input(&native, &session, &home, &envelope);
+                    })),
+                    ..accepted_input(&args["envelope"], &json!("startNow"))
+                };
+            }
             if shared.scenario.drop_on_send {
                 return Answer {
                     reply: Ok(Value::Null),
                     fires: Vec::new(),
                     drop: true,
+                    after: None,
                 };
             }
-            ok(
-                json!({"commandId": envelope["commandId"], "status": "accepted",
-                "result": {"type": "inputAccepted", "inputId": envelope["commandId"],
-                    "delivery": envelope["payload"]["requestedDelivery"]}}),
-            )
+            accepted_input(&envelope, &envelope["payload"]["requestedDelivery"])
         }
         "sendPrompt" => {
             counters.prompts.fetch_add(1, Ordering::SeqCst);
@@ -354,6 +387,7 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
                     reply: Ok(Value::Null),
                     fires: Vec::new(),
                     drop: true,
+                    after: None,
                 };
             }
             if shared.scenario.refuse_first_create && nth == 1 {
@@ -363,6 +397,10 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             if args.get("projectId").is_none() {
                 return fail("project.remote-project-required");
             }
+            // It also compares the path with the registered root literally, slash included.
+            if registered_root(&project_tree(&shared.root), &cwd).as_ref() != Some(&cwd) {
+                return fail("project.cwd-not-in-roots");
+            }
             let mut accepted = counters.created.lock().unwrap();
             let sid = match accepted.len() {
                 0 => NEW_SESSION.to_owned(),
@@ -370,16 +408,14 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             };
             accepted.push(args.clone());
             drop(accepted);
-            counters
-                .drafts
-                .lock()
-                .unwrap()
-                .push((sid.clone(), args.clone()));
+            counters.drafts.lock().unwrap().push((sid.clone(), args.clone()));
             state.0 = true;
             let mut payload = session_payload(&sid, &cwd, true);
             payload["session"]["traceId"] = args["sessionTraceId"].clone();
             ok(payload)
         }
+        // Observed on 4.1.2: a session that is not loaded has no message read.
+        "readSessionMessages" if !state.0 => fail("Session is not active: fixture"),
         _ => ok(json!({})),
     }
 }
@@ -436,6 +472,9 @@ async fn serve_one(stream: tokio::net::TcpStream, shared: Arc<Shared>) {
                 if sent.is_err() {
                     return;
                 }
+                if let Some(work) = reply.after {
+                    std::thread::spawn(work);
+                }
                 for fire in reply.fires {
                     if socket.send(frame(204, listener, &fire)).await.is_err() {
                         return;
@@ -461,7 +500,11 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new() -> Fixture {
-        let dir = tempfile::tempdir().unwrap();
+        Fixture::in_dir(tempfile::tempdir().unwrap())
+    }
+
+    /// The owner accepts only a profile whose whole path is private, so its test picks the root.
+    pub fn in_dir(dir: tempfile::TempDir) -> Fixture {
         let root = dir.path().to_path_buf();
         let fixture = Fixture {
             home: root.join("home"),

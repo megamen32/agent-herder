@@ -55,3 +55,28 @@ fn primary_rows_win_only_when_non_empty_and_successful() {
         assert_eq!(primary_rows(primary), want);
     }
 }
+
+#[test]
+fn stored_rows_answer_only_when_the_native_read_has_none() {
+    type Case = (Result<Vec<u8>, &'static str>, Option<Vec<u8>>, Result<Vec<u8>, &'static str>);
+    let cases: [Case; 6] = [
+        (Ok(vec![1]), Some(vec![2]), Ok(vec![1])),
+        (Err("not active"), Some(vec![2]), Ok(vec![2])),
+        (Err("not active"), Some(vec![]), Ok(vec![])),
+        (Err("not active"), None, Err("not active")),
+        (Ok(vec![]), Some(vec![2]), Ok(vec![2])),
+        (Ok(vec![]), None, Ok(vec![])),
+    ];
+    for (native, stored, want) in cases {
+        assert_eq!(or_stored(native, stored), want);
+    }
+}
+
+#[test]
+fn the_store_is_read_only_without_native_rows() {
+    let cases: [(Result<Vec<u8>, &str>, bool); 3] =
+        [(Ok(vec![1]), false), (Ok(vec![]), true), (Err("not active"), true)];
+    for (native, want) in cases {
+        assert_eq!(needs_stored(&native), want, "{native:?}");
+    }
+}

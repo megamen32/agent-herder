@@ -3,6 +3,7 @@ use super::archive;
 use super::cold_continuation::{self, Continuation, Probe, Step};
 use super::cold_read::{self, ColdQueue};
 use super::connection::{ZcodeConnection, ZcodeInstance, workspace::observe_instance};
+use super::directory::bare;
 use super::message_view::{message_views, resolve_message_limit, session_entry};
 use super::native_api;
 use super::native_transcript::{self, Failure};
@@ -407,8 +408,8 @@ impl Observer {
         raw_transcript::export(&bytes, "native-file", &self.native.to_string_lossy())
     }
 
-    /// Cold Queue read. One persisted proof, one existing-only probe, and a fresh
-    /// proof that must match before the cold state is reported. Never activates.
+    /// Queue admission read. The live runtime answers first; an unloaded session is reported
+    /// cold only when the persisted proof matches before and after it. Never activates.
     async fn cold_state(
         &self,
         call: &Call,
@@ -420,29 +421,27 @@ impl Observer {
         if session.is_null() || cold_continuation::already_loaded(&session) {
             return Ok(session);
         }
-        let Ok(before) = cold_read::preflight(&self.native, &id) else {
-            // Unavailable emits no observedAtMs, so no clock is read here.
-            return Ok(cold_continuation::annotate(
-                session,
-                &Continuation::Unavailable,
-                &id,
-                0,
-            ));
+        let before = cold_read::preflight(&self.native, &id);
+        let workspace = cold_continuation::probe_workspace(&before, &session).ok_or(BAD)?;
+        let live = cold_read::read_live(self.instance.clone(), workspace, &id).await;
+        let probe = match &live {
+            Ok(payload) => cold_continuation::probe_from_payload(&id, payload),
+            Err(message) => cold_continuation::probe_from_remote_error(message),
         };
-        let probe = cold_read::probe_live(self.instance.clone(), &before.workspace_path, &id).await;
         let held = match probe {
             Probe::RuntimeNotReady => (cold.held)(&id),
             Probe::Loaded | Probe::Unavailable => None,
         };
-        let outcome = match cold_continuation::probe_step(probe, held) {
-            Step::Loaded => {
+        let outcome = match (cold_continuation::probe_step(probe, held), &before) {
+            (Step::Loaded, _) => {
                 let fresh = json!(self.session_rows(call, lifecycle)?.into_iter().next());
-                return Ok(cold_continuation::mark_loaded(fresh));
+                let status = live.as_ref().ok().and_then(cold_continuation::live_status);
+                return Ok(cold_continuation::mark_loaded(fresh, status));
             }
-            Step::Unavailable => Continuation::Unavailable,
-            Step::HumanStop => Continuation::HumanStop,
-            Step::CompareFresh => {
-                cold_continuation::verdict(&before, &cold_read::preflight(&self.native, &id))
+            (Step::Unavailable, _) | (Step::CompareFresh, Err(_)) => Continuation::Unavailable,
+            (Step::HumanStop, _) => Continuation::HumanStop,
+            (Step::CompareFresh, Ok(before)) => {
+                cold_continuation::verdict(before, &cold_read::preflight(&self.native, &id))
             }
         };
         // Stamped after the fresh proof, right before annotate: the consumer trusts this time.
@@ -464,7 +463,7 @@ impl Observer {
         let reader = ZcodeSessionReader::new(self.instance.clone(), PathBuf::from(&row.cwd))
             .map_err(|_| BAD)?;
         let entry = session_entry(self.instance.reference.clone(), &row.id, &row.cwd);
-        let messages = native_api::session_messages(&reader, &entry, limit)
+        let messages = native_api::session_messages(&reader, &entry, &self.native, limit)
             .await
             .map_err(|_| BAD)?;
         Ok(message_views(&messages, &row.id))
@@ -492,7 +491,8 @@ impl Observer {
             if !seen.insert(id.clone()) {
                 continue;
             }
-            let mut cwd: String = row.get(1).map_err(|_| BAD)?;
+            // The index repeats the registered root; a live session is found by the bare directory.
+            let mut cwd = bare(&row.get::<_, String>(1).map_err(|_| BAD)?).to_owned();
             let title: String = row.get(2).map_err(|_| BAD)?;
             let raw: String = row.get(3).map_err(|_| BAD)?;
             let task: i64 = row.get(4).map_err(|_| BAD)?;
@@ -511,7 +511,7 @@ impl Observer {
                     .map_err(|_| BAD)?
                 {
                     if let Some(path) = path.filter(|s| !s.is_empty()) {
-                        cwd = path;
+                        cwd = bare(&path).to_owned();
                     }
                     updated = time.unwrap_or_default();
                 }

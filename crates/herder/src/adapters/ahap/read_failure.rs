@@ -15,6 +15,8 @@ pub enum ReadFailure {
     Identity,
     Missing,
     RateLimited(Option<u64>),
+    /// A pause of the owner's own, not a provider's 429: the code it names and the wait in ms.
+    Paused(&'static str, Option<u64>),
 }
 
 pub(super) fn safe_read(method: &str) -> bool {
@@ -82,6 +84,10 @@ impl ReadFailure {
         crate::application::log_queue::line(format!("ahap: remote read error {}", remote_line(error)));
         match error["data"]["error"].as_str() {
             Some("rate_limited") => Self::RateLimited(error["data"]["retry_after_ms"].as_u64()),
+            Some(code @ ("draft_stale" | "no_mounted_tab" | "local_read_pause")) => Self::Paused(
+                match code { "draft_stale" => "draft_stale", "no_mounted_tab" => "no_mounted_tab", _ => "local_read_pause" },
+                error["data"]["retry_after_ms"].as_u64(),
+            ),
             Some("identity_mismatch") => Self::Identity,
             Some("not_found") => Self::Missing,
             _ => Self::Remote,
@@ -101,6 +107,7 @@ impl ReadFailure {
             Self::Identity => ("provider", "identity_mismatch", None),
             Self::Missing => ("provider", "not_found", None),
             Self::RateLimited(ms) => ("provider", "rate_limited", ms),
+            Self::Paused(code, ms) => ("owner", code, ms),
         };
         json!({"code":"source_unavailable","effect":"none","owner":owner,"stage":stage,
             "error":error,"retry_after_ms":delay,"complete":false,
@@ -136,4 +143,15 @@ fn read_error_table_does_not_echo_remote_text() {
         assert_eq!(d["retry_after_ms"], json!(retry));
         assert!(!d.to_string().contains("private"));
     }
+}
+
+#[test]
+fn an_own_pause_keeps_its_code_and_its_wait_and_is_not_a_rate_limit() {
+    for (code, ms) in [("draft_stale", 300_000u64), ("no_mounted_tab", 60_000), ("local_read_pause", 4_000)] {
+        let failure = ReadFailure::remote(&json!({"data": {"error": code, "retry_after_ms": ms}}));
+        assert!(matches!(failure, ReadFailure::Paused(known, Some(wait)) if known == code && wait == ms), "{failure:?}");
+        let d = failure.diagnostic("owner");
+        assert_eq!((d["error"].as_str(), d["retry_after_ms"].as_u64(), d["code"].as_str()), (Some(code), Some(ms), Some("source_unavailable")));
+    }
+    assert!(matches!(ReadFailure::remote(&json!({"data": {"error": "rate_limited", "retry_after_ms": 850}})), ReadFailure::RateLimited(Some(850))));
 }

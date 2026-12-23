@@ -19,6 +19,7 @@ struct FakeMcp {
     false_click: bool,
     drop_upload: bool,
     guard_unknown: bool,
+    lease_lost_once: AtomicBool,
 }
 
 impl BrowserMcp for FakeMcp {
@@ -27,6 +28,9 @@ impl BrowserMcp for FakeMcp {
         self.calls.lock().unwrap().push((tool.into(), args.clone()));
         if tool == "browser_tab_claim" && self.fail_claim {
             return Err(ParentSinkError::unknown("browser_chat_tool_error"));
+        }
+        if tool == "browser_cdp" && self.lease_lost_once.swap(false, Ordering::Relaxed) {
+            return Err(ParentSinkError { code: "browser_chat_tool_error", retry_at: None, retry_after_ms: None, message: "LEASE_REQUIRED".into() });
         }
         if tool == "browser_cdp" && self.drop_cdp.load(Ordering::Relaxed) {
             return Err(ParentSinkError::unknown("browser_chat_transport_unknown"));

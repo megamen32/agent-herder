@@ -334,7 +334,7 @@ pub(super) async fn run(case: Case) {
             assert!(requests().is_empty(), "no question to a person");
         }
         // The autopilot holds the session: nothing is sent, and no question reaches a person.
-        Case::AutopilotHeld => {
+        Case::AutopilotHeld | Case::AutopilotRestarted => {
             assert!(sent().is_empty(), "held session was continued");
             assert!(requests().is_empty());
         }
@@ -381,7 +381,14 @@ pub(super) async fn run(case: Case) {
             assert_eq!(sent().len(), 2);
             assert_ne!(sent()[1].0, refused[0]);
             assert!(requests().is_empty());
-            let auto = &auto_state();
+            // `sent_at` (the time of the last continuation, for the spacing of blind ones) varies with the clock.
+            let auto = &{
+                let mut state = auto_state();
+                if let Some(fields) = state.as_object_mut() {
+                    fields.remove("sent_at");
+                }
+                state
+            };
             // The retry must not consume a continuation or count as a repeated answer.
             assert_eq!(
                 auto,

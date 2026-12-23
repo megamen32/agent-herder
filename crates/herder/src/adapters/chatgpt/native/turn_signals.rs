@@ -29,6 +29,7 @@ impl ChatGptReader {
     /// `None` when the tab has no script or the read failed (the caller then relies on the page itself).
     pub(crate) async fn page_signals(&mut self, chat: &str) -> Option<Signals> {
         let (items, _) = self.cdp.network_events(0).await?;
+        let items = crate::adapters::browser::page::settled::complete(items, chat);
         let (turn, limits) = read(&items, chat);
         let target = self.identity().target_id.clone();
         let new = {

@@ -226,7 +226,8 @@ impl Writer<'_> {
             workspace: &opts.cwd,
             request_key: &trace,
             title: &opts.name,
-            project_id: &prepared.project_id,
+            project_root: &prepared.project.root,
+            project_id: &prepared.project.id,
             mcp_servers: &prepared.mcp_servers,
             model: prepared.model.as_ref(),
         });

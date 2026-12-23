@@ -62,25 +62,60 @@ fn assembled(events: &[&Value], name: &str, need_complete: bool) -> Vec<(String,
 pub struct Confirmed {
     pub prompt: Option<Answer>,
     pub answer: Answer,
+    /// When the turn ended, by the browser's clock.
+    pub at_ms: Option<u64>,
 }
 
 /// Pure: the answer that ended the latest turn of `chat`, from the events of the browser's ring.
 /// - The turn is the one after the chat's latest `conversation` event.
-/// - It must have ended: a `done` after it, not uncertain.
+/// - It must have ended: a `done` after it. An uncertain one (the site cut the stream, and its socket named no end) counts
+///   too when the turn's last message is whole: a final message with `end_turn` is itself the end of the turn.
 /// - A `done` that names the message (`currentMessageId`, the page's `conversation-turn-complete`) must name the answer
 ///   that was assembled; a `done` without a name (the stream's own end) takes the last whole answer.
 pub fn confirmed(items: &[Value], chat: &str) -> Option<Confirmed> {
-    let mine: Vec<&Value> = items.iter().filter(|event| chat_of(event) == Some(chat)).collect();
-    let start = mine.iter().rposition(|event| event["name"] == "conversation")?;
-    let turn = &mine[start + 1..];
-    let done = turn.iter().rev().find(|event| event["name"] == "done" && event["data"]["uncertain"] != true)?;
-    let answers = assembled(turn, "answer", true);
+    turns(items, chat).last().and_then(|turn| ended(turn))
+}
+
+/// Pure: every turn of `chat` in the events that `confirmed` would take, oldest first. A page that keeps its old copy of the
+/// chat misses all of them, not only the latest (live 24.12: the autopilot lost the turn it had stopped at).
+pub fn confirmed_turns(items: &[Value], chat: &str) -> Vec<Confirmed> {
+    turns(items, chat).iter().filter_map(|turn| ended(turn)).collect()
+}
+
+/// Pure: the events of each turn of `chat`: what follows one `conversation` event up to the next.
+fn turns<'a>(items: &'a [Value], chat: &str) -> Vec<Vec<&'a Value>> {
+    let mut turns: Vec<Vec<&Value>> = Vec::new();
+    for event in items.iter().filter(|event| chat_of(event) == Some(chat)) {
+        match (event["name"] == "conversation", turns.last_mut()) {
+            (true, _) => turns.push(Vec::new()),
+            (false, Some(turn)) => turn.push(event),
+            (false, None) => (),
+        }
+    }
+    turns
+}
+
+/// Pure: the prompt and the answer of one turn that ended (see `confirmed`).
+fn ended(turn: &[&Value]) -> Option<Confirmed> {
+    let sure = |event: &&&Value| event["data"]["uncertain"] != true;
+    let ends = || turn.iter().rev().filter(|event| event["name"] == "done");
+    let done = ends().find(sure).or_else(|| ends().next())?;
+    let mut answers = assembled(turn, "answer", true);
+    if !sure(&done) {
+        let last = assembled(turn, "answer", false).pop()?;
+        answers.retain(|(id, _)| *id == last.0);
+    }
+    let silent = |id: &str| {
+        turn.iter().any(|event| event["name"] == "silent" && event["data"]["ids"].as_array().is_some_and(|ids| ids.iter().any(|known| known == id)))
+    };
     let answer = match done["data"]["currentMessageId"].as_str() {
+        // The page names a message without text (thoughts) as the end of the turn: the answer is the last whole one before it.
+        Some(id) if silent(id) => answers.into_iter().last().map(|(_, answer)| answer),
         Some(id) => answers.into_iter().find(|(known, _)| known == id).map(|(_, answer)| answer),
         None => answers.into_iter().last().map(|(_, answer)| answer),
     }?;
     let prompt = assembled(turn, "prompt", false).into_iter().last().map(|(_, prompt)| prompt);
-    Some(Confirmed { prompt, answer })
+    Some(Confirmed { prompt, answer, at_ms: done["ts"].as_u64() })
 }
 
 /// Pure: the id the page gave the prompt this tab just sent, when the stream names it: a `prompt` event of the chat, not
@@ -124,7 +159,7 @@ pub fn accepted_prompt(items: &[Value], chat: &str, text: &str, clicked_ms: u64)
 /// Pure: lay the turn over the rows: the row of the answer gets the whole text and the end of the turn; a cache that does
 /// not know the answer (or the prompt) yet gets rows for them, the prompt before the answer, never twice by id.
 pub fn overlay(rows: &mut Vec<NormalizedMessage>, confirmed: &Confirmed) {
-    let Confirmed { prompt, answer } = confirmed;
+    let Confirmed { prompt, answer, .. } = confirmed;
     match rows.iter_mut().find(|row| row.id == answer.message_id && row.role == Role::Assistant) {
         Some(row) => {
             row.text = answer.text.clone();
@@ -160,6 +195,19 @@ pub fn overlay(rows: &mut Vec<NormalizedMessage>, confirmed: &Confirmed) {
     }
 }
 
+/// Pure: lay `turns` (oldest first) over the rows. A turn the rows do not show is added only when it is newer than
+/// everything they show: a window of the latest messages also misses older turns, and those belong before it.
+pub fn overlay_turns(rows: &mut Vec<NormalizedMessage>, turns: &[Confirmed]) {
+    let shown = |turn: &Confirmed| rows.iter().any(|row| row.id == turn.answer.message_id || turn.prompt.as_ref().is_some_and(|prompt| row.id == prompt.message_id));
+    let newest_ms = rows.iter().filter_map(|row| row.create_time).fold(0.0, f64::max) * 1000.0;
+    let from = turns.iter().rposition(shown).unwrap_or_else(|| {
+        turns.iter().position(|turn| turn.at_ms.is_none_or(|at| at as f64 >= newest_ms)).unwrap_or(turns.len())
+    });
+    for turn in &turns[from..] {
+        overlay(rows, turn);
+    }
+}
+
 impl super::ChatGptReader {
     /// The id the page gave the prompt just sent into `chat`, from the stream of its own script; `None` while the stream
     /// has not named it. A background tab whose DOM lags can prove delivery by this.
@@ -168,11 +216,10 @@ impl super::ChatGptReader {
         accepted_prompt(&items, chat, text, clicked_ms)
     }
 
-    /// The answer that ended the latest turn of the chat, from the stream of the page's own script; `None` when the
-    /// stream said nothing whole about it (no script, an aborted stream, a turn with no named end).
-    pub(crate) async fn confirmed_answer(&mut self, chat: &str) -> Option<Confirmed> {
-        let items = self.cdp.ring_events(chat).await?;
-        confirmed(&items, chat)
+    /// The turns of the chat that ended, from the stream of the page's own script; empty when the stream said nothing whole
+    /// (no script, a stream cut before the end of the answer, a turn with no end).
+    pub(crate) async fn confirmed_turns(&mut self, chat: &str) -> Vec<Confirmed> {
+        self.cdp.ring_events(chat).await.map(|items| confirmed_turns(&items, chat)).unwrap_or_default()
     }
 }
 
@@ -205,6 +252,14 @@ mod tests {
     }
 
     #[test]
+    fn a_done_that_names_a_message_without_text_takes_the_last_whole_answer_but_an_unknown_name_still_refuses() {
+        let silent = json!({"name": "silent", "data": {"conversationId": CHAT, "ids": ["t1"]}});
+        let base = |named: &str| [conversation(CHAT), answer(CHAT, "a1", 1, 1, "whole answer", true), silent.clone(), done(CHAT, "turn_complete", Some(named), false)];
+        assert_eq!(text_of(confirmed(&base("t1"), CHAT)), Some(("a1".into(), "whole answer".into())));
+        assert_eq!(confirmed(&base("other"), CHAT), None);
+    }
+
+    #[test]
     fn the_whole_answer_of_a_turn_is_confirmed_by_the_message_the_page_names() {
         let items = [conversation(CHAT), answer(CHAT, "a1", 1, 2, "whole ", true), answer(CHAT, "a1", 2, 2, "answer", true), done(CHAT, "turn_complete", Some("a1"), false)];
         assert_eq!(text_of(confirmed(&items, CHAT)), Some(("a1".into(), "whole answer".into())));
@@ -213,12 +268,20 @@ mod tests {
         assert_eq!(text_of(confirmed(&items, CHAT)), Some(("a1".into(), "text".into())));
     }
 
+    /// Live 24.12, the summarizer of the autopilot: the whole answer, `stream_end {aborted}`, and no end from the socket.
+    #[test]
+    fn a_whole_answer_of_a_cut_stream_is_the_answer() {
+        let items = [conversation(CHAT), answer(CHAT, "a1", 1, 1, "whole", true), done(CHAT, "aborted", None, true)];
+        assert_eq!(text_of(confirmed(&items, CHAT)), Some(("a1".into(), "whole".into())));
+    }
+
     #[test]
     fn nothing_is_confirmed_unless_the_turn_ended_the_answer_is_whole_and_it_is_the_one_named() {
         let named = |id: &str| done(CHAT, "turn_complete", Some(id), false);
         for (name, items) in [
             ("no done yet", vec![conversation(CHAT), answer(CHAT, "a1", 1, 1, "t", true)]),
-            ("an uncertain done", vec![conversation(CHAT), answer(CHAT, "a1", 1, 1, "t", true), done(CHAT, "aborted", None, true)]),
+            ("a cut stream without the end of the answer", vec![conversation(CHAT), answer(CHAT, "a1", 1, 1, "t", false), done(CHAT, "aborted", None, true)]),
+            ("a cut stream whose last message is not whole", vec![conversation(CHAT), answer(CHAT, "a1", 1, 1, "t", true), answer(CHAT, "a2", 1, 1, "u", false), done(CHAT, "aborted", None, true)]),
             ("the message is not complete", vec![conversation(CHAT), answer(CHAT, "a1", 1, 1, "t", false), named("a1")]),
             ("a chunk is missing", vec![conversation(CHAT), answer(CHAT, "a1", 1, 3, "a", true), answer(CHAT, "a1", 3, 3, "c", true), named("a1")]),
             ("the page names another message", vec![conversation(CHAT), answer(CHAT, "a1", 1, 1, "t", true), named("a2")]),
@@ -265,12 +328,12 @@ mod tests {
     fn the_stream_text_replaces_the_part_a_lagging_cache_shows_and_adds_the_end() {
         let (partial, whole) = ("a".repeat(84), "b".repeat(2573));
         let mut rows = vec![row("u1", "prompt"), row("a1", &partial)];
-        overlay(&mut rows, &Confirmed { prompt: None, answer: Answer { message_id: "a1".into(), text: whole.clone() } });
+        overlay(&mut rows, &Confirmed { prompt: None, answer: Answer { message_id: "a1".into(), text: whole.clone() }, at_ms: None });
         assert_eq!((rows[1].text.len(), rows[1].end_turn, rows[1].completion_status.as_deref(), rows[1].phase.as_deref()), (2573, Some(true), Some("finished_successfully"), Some("final")));
         assert_eq!(rows[0].text, "prompt");
         // A cache that does not have the message at all gets a row for it.
         let mut rows = vec![row("u1", "prompt")];
-        overlay(&mut rows, &Confirmed { prompt: None, answer: Answer { message_id: "a1".into(), text: whole } });
+        overlay(&mut rows, &Confirmed { prompt: None, answer: Answer { message_id: "a1".into(), text: whole }, at_ms: None });
         assert_eq!((rows.len(), rows[1].id.as_str(), rows[1].end_turn), (2, "a1", Some(true)));
     }
 
@@ -304,6 +367,31 @@ mod tests {
         // What the ask side reads: the rows say that the answer ended, in the words `remote_answer` takes.
         let last = serde_json::to_value(&rows[3]).unwrap();
         assert_eq!((last["endTurn"].as_bool(), last["completionStatus"].as_str(), last["role"].as_str()), (Some(true), Some("finished_successfully"), Some("assistant")));
+    }
+
+    /// Live 24.12: the page kept `u1, a1`; the stream had two more turns, and only the latest was laid over.
+    #[test]
+    fn table_every_turn_newer_than_the_page_is_added_in_order_and_no_older_one() {
+        let turn = |n: u64| {
+            let (id, answer_id) = (format!("u{n}"), format!("a{n}"));
+            let mut end = done(CHAT, "aborted", None, true);
+            end["ts"] = json!(n * 10_000);
+            [conversation(CHAT), prompt_event(CHAT, &id, "p"), answer(CHAT, &answer_id, 1, 1, "t", true), end]
+        };
+        let items: Vec<Value> = (1..=3).flat_map(turn).collect();
+        let at = |row: NormalizedMessage, seconds: f64| NormalizedMessage { create_time: Some(seconds), ..row };
+        let page = |n: u64| vec![at(user_row(&format!("u{n}"), "p"), n as f64 * 10.0 - 2.0), at(row(&format!("a{n}"), "t"), n as f64 * 10.0 - 1.0)];
+        for (name, mut rows, expected) in [
+            ("the page stops at the first turn", page(1), "u1 a1 u2 a2 u3 a3"),
+            ("the page stops before all of them", page(0).into_iter().map(|row| at(row, 1.0)).collect(), "u0 a0 u1 a1 u2 a2 u3 a3"),
+            ("a window of the latest messages", page(3), "u3 a3"),
+            ("the window ends before the last", page(2), "u2 a2 u3 a3"),
+            ("newer turns that this browser did not make", page(9), "u9 a9"),
+            ("nothing read", vec![], "u1 a1 u2 a2 u3 a3"),
+        ] {
+            overlay_turns(&mut rows, &confirmed_turns(&items, CHAT));
+            assert_eq!(rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>().join(" "), expected, "{name}");
+        }
     }
 
     #[test]

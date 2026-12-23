@@ -15,6 +15,8 @@ mod request;
 mod retry;
 mod runner;
 mod serve;
+pub(in crate::adapters::browser) mod quiet_poll;
+mod stuck_turn;
 mod watchdog;
 #[cfg(test)]
 mod tests;

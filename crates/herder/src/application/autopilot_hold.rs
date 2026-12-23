@@ -2,13 +2,19 @@
 //! the same process, and the autopilot writes its own continuations into the sessions it holds: the
 //! watchdog must not send «продолжи» there too. Each autopilot tick replaces the whole set before it
 //! reads anything; with autopilot off the set is empty, and an unreadable set holds nothing (fail open).
-use crate::workflows::autopilot::role_chats::{DraftRoutes, chat_of_native, draft_key_of_native};
+//! After a restart the watchdog may come before the first tick: until a tick publishes, the roles of the
+//! saved autopilot settings are held.
+use crate::workflows::autopilot::{
+    role_chats::{DraftRoutes, chat_of_native, draft_key_of_native},
+    settings::{self, Settings},
+};
 use std::sync::Mutex;
 
 /// The chats held for each autopilot profile.
 pub type Holds = Vec<(String, Vec<String>)>;
 
-static HOLDS: Mutex<Holds> = Mutex::new(Vec::new());
+/// `None` until the holds are first known in this process.
+static HOLDS: Mutex<Option<Holds>> = Mutex::new(None);
 static ROUTES: Mutex<Vec<DraftRoutes>> = Mutex::new(Vec::new());
 
 /// Pure: the ids a session is held under. The session ref is the chat of a session account and the id of an
@@ -32,6 +38,17 @@ pub fn profile_holds(roles: &[String], runs: &[String]) -> Vec<String> {
     chats
 }
 
+/// Pure: what the saved settings alone hold: the role sessions of each account while autopilot is on.
+pub fn settings_holds(settings: &Settings) -> Holds {
+    let accounts = settings.accounts.iter().filter(|_| settings.enabled);
+    accounts
+        .map(|account| {
+            let roles = [account.summarizer.clone(), account.leader.clone()];
+            (account.profile.clone(), profile_holds(&roles, &[]))
+        })
+        .collect()
+}
+
 /// Pure: whether a session's draft route must be read: only while something is held and the native id is a draft.
 pub fn needs_route(holds: &Holds, native: &str) -> bool {
     holds.iter().any(|(_, chats)| !chats.is_empty()) && draft_key_of_native(native).is_some()
@@ -45,7 +62,7 @@ pub fn continues(enabled: bool, held: bool) -> bool {
 /// Effect: replaces the held chats of this process.
 pub fn publish(holds: Holds) {
     let mut guard = HOLDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    *guard = holds;
+    *guard = Some(holds);
 }
 
 /// Effect: publishes the draft roots of this tick's browser accounts, read by the watchdog for held drafts.
@@ -59,9 +76,11 @@ pub fn current_routes() -> Vec<DraftRoutes> {
     ROUTES.lock().map(|guard| guard.clone()).unwrap_or_default()
 }
 
-/// Effect: the held chats as last published. A set that cannot be read holds nothing.
+/// Effect: the held chats as last published; before the first tick of the process, the roles of the saved
+/// settings, read once. A set or a settings file that cannot be read holds nothing.
 pub fn current() -> Holds {
-    HOLDS.lock().map(|guard| guard.clone()).unwrap_or_default()
+    let Ok(mut guard) = HOLDS.lock() else { return Holds::default() };
+    guard.get_or_insert_with(|| settings::load().map(|saved| settings_holds(&saved)).unwrap_or_default()).clone()
 }
 
 #[cfg(test)]
@@ -131,6 +150,20 @@ mod tests {
         let runs = vec!["session:sum".to_owned(), "chat-b".to_owned()];
         assert_eq!(profile_holds(&roles, &runs), vec!["chat-b", "session:lead", "session:sum"]);
         assert!(profile_holds(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn autopilot_hold_saved_settings_hold_the_roles_only_while_enabled() {
+        let section = |enabled: bool| {
+            serde_json::json!({"enabled": enabled, "accounts": [
+                {"profile": "p", "account": "a", "worker": "w", "summarizer": "session:sum", "leader": "session:lead"},
+                {"profile": "o", "instance": "i", "summarizer": "session:s2", "leader": "session:l2"},
+            ]})
+        };
+        let on = settings_holds(&settings::parse(&section(true)));
+        assert_eq!(on, [held("p", &["session:lead", "session:sum"]), held("o", &["session:l2", "session:s2"])].concat());
+        assert!(settings_holds(&settings::parse(&section(false))).is_empty());
+        assert!(settings_holds(&Settings::default()).is_empty());
     }
 
     #[test]

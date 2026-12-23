@@ -31,6 +31,15 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
     if principal.id != policy.principal || instance != &policy.instance {
         return Some(error("unauthorized"));
     }
+    // Who asks for chat messages, once a minute in the log: a pass over many chats has no other name.
+    if let Request::Session(Session::Messages { .. } | Session::Recent { .. }) = request {
+        let kind = if matches!(request, Request::Session(Session::Messages { .. })) { "messages" } else { "recent" };
+        let (harness, session) = caller_session.map_or(("-", "-"), |peer| (peer.harness.as_str(), peer.native_session_id.as_str()));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        if let Some(line) = herder::application::read_census::record(&herder::application::read_census::key(harness, session, kind), now) {
+            herder::application::log_queue::line(line);
+        }
+    }
     let result: ReadResult<Value> = (|| match request {
         Request::Export(Export::Export {
             session_ref,

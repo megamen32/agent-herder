@@ -1,0 +1,224 @@
+//! A turn the page's script reported as started and never as ended (a lost `done`: live 23.12, leader chat of the
+//! autopilot, the answer was on the page two seconds after the prompt). After a minute without an end, ONE page read of
+//! the chat settles it: the page's own data names the prompt and a finished final answer after it.
+use super::{Config, RpcError, Value, json};
+use std::{collections::HashMap, sync::Mutex};
+
+/// A running turn with no event for this long is looked at (a page load, once per turn).
+pub(super) const STUCK_MS: u64 = 60_000;
+/// A running turn younger than this is not asked about at all (no ring read).
+const LOOK_AFTER_MS: u64 = 10_000;
+
+/// Pure: the status says `running` since a time that is at least [`STUCK_MS`] old and no cooldown asks for quiet.
+pub(super) fn is_stuck(status: &Value, now_ms: u64, cooling: Option<u64>) -> bool {
+    cooling.is_none() && status["turn"] == "running" && status["turn_at_ms"].as_u64().is_some_and(|at| now_ms.saturating_sub(at) >= STUCK_MS)
+}
+
+/// Pure: the bridge dropped events of the page script (`bezbrowser.dropped {count}`, bezbrowser 0.8.4) after `at`: the
+/// `done` of the turn may be among them, so the turn is looked at without waiting for the minute.
+pub(super) fn dropped_since(items: &[Value], at: u64) -> bool {
+    items.iter().any(|event| event["name"].as_str().is_some_and(|name| name == "dropped" || name.ends_with(".dropped")) && event["ts"].as_u64().is_some_and(|ts| ts >= at))
+}
+
+/// Pure: the id of the prompt of the chat's latest turn, as the page's script named it.
+pub(super) fn prompt_id(items: &[Value], chat: &str) -> Option<String> {
+    let of_chat = |event: &&Value| event["data"]["conversationId"] == chat;
+    let mine: Vec<&Value> = items.iter().filter(of_chat).collect();
+    let start = mine.iter().rposition(|event| event["name"] == "conversation")?;
+    mine[start..].iter().rev().find(|event| event["name"] == "prompt").and_then(|event| event["data"]["messageId"].as_str()).map(str::to_owned)
+}
+
+/// Pure: the page shows the prompt of the turn.
+fn has_prompt(rows: &Value, prompt: &str) -> bool {
+    rows.as_array().is_some_and(|rows| rows.iter().any(|row| row["id"] == prompt && row["role"] == "user"))
+}
+
+/// What the first read of the chat leads to.
+#[derive(Debug, PartialEq)]
+enum AfterRead { Judge(Value), Reload }
+
+/// Pure: rows that show the prompt are judged. A failed read, or a page without the prompt that was sent from it (its
+/// copy of the chat is old), leads to one reload. After a cut stream (`cut`) rows without the end of the answer do too:
+/// the page got no more of it than the stream did.
+fn after_read(read: Option<Value>, prompt: &str, cut: bool) -> AfterRead {
+    read.filter(|rows| if cut { ended_by_rows(rows, prompt) } else { has_prompt(rows, prompt) }).map_or(AfterRead::Reload, AfterRead::Judge)
+}
+
+/// The word of a turn whose stream the site cut and whose end nothing named.
+const CUT: &str = "ended_guess";
+
+/// Pure: the page's rows hold the prompt, and after it the last row is a finished final answer.
+pub(super) fn ended_by_rows(rows: &Value, prompt: &str) -> bool {
+    let Some(rows) = rows.as_array() else { return false };
+    let Some(at) = rows.iter().position(|row| row["id"] == prompt && row["role"] == "user") else { return false };
+    let Some(last) = rows.last().filter(|_| at + 1 < rows.len()) else { return false };
+    let meta = &last["_herder_index"];
+    last["role"] == "assistant" && meta["completionStatus"] == "finished_successfully" && meta["endTurn"] == true && (meta["phase"].is_null() || meta["phase"] == "final")
+}
+
+/// Looks per turn: the first at once when the turn is stuck, then one every [`LOOK_EVERY_MS`], at most [`LOOKS`].
+const LOOK_EVERY_MS: u64 = 120_000;
+const LOOKS: u8 = 5;
+
+/// Pure: whether a look is due, given the looks made so far for this turn (`count`, time of the last).
+pub(super) fn look_due(count: u8, last_ms: u64, now_ms: u64) -> bool {
+    count == 0 || (count < LOOKS && now_ms.saturating_sub(last_ms) >= LOOK_EVERY_MS)
+}
+
+static TRIED: Mutex<Option<HashMap<String, (u64, u8, u64)>>> = Mutex::new(None);
+
+/// Books a look of the turn of `chat` (named by the time of its start) when one is due.
+pub(super) fn first_look(chat: &str, turn_at: u64, now_ms: u64) -> bool {
+    let mut tried = TRIED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let map = tried.get_or_insert_with(HashMap::new);
+    let (count, last) = match map.get(chat) { Some((at, count, last)) if *at == turn_at => (*count, *last), _ => (0, 0) };
+    if !look_due(count, last, now_ms) { return false; }
+    map.insert(chat.to_owned(), (turn_at, count + 1, now_ms));
+    true
+}
+
+/// A read of the messages was refused, perhaps because the turn is thought to run: whether that turn is over after all.
+pub(super) async fn over_after_look(config: &Config, params: &Value, sessions: &mut super::Sessions) -> bool {
+    if config.provider != super::Provider::ChatGpt { return false; }
+    let route = super::session_id(params).and_then(|session| super::Sessions::cached_route(config, session));
+    let Ok(route) = route else { return false };
+    let cooling = config.browser_id.as_deref().and_then(crate::adapters::chatgpt::cooldown_remaining);
+    settle(config, params, Some(&route), Some(sessions), Ok(json!({"turn": "running"})), cooling).await.is_ok_and(|status| status["turn"] == "ended")
+}
+
+/// A stuck `running` read once through the page: the turn ends when the page's data say so. Any failure keeps `running`.
+/// A turn with a cut stream (`ended_guess`) and no whole answer in the events is looked at the same way.
+/// `chat` is the id in the chat's address (the script's events carry it); a session herder created has an id of its own.
+pub(super) async fn settle(config: &Config, params: &Value, chat: Option<&str>, sessions: Option<&mut super::Sessions>, result: Result<Value, RpcError>, cooling: Option<u64>) -> Result<Value, RpcError> {
+    let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let (Ok(mut value), Some(sessions), Some(chat)) = (result.clone(), sessions, chat) else { return result };
+    let (Some(browser), Some(mcp), Ok(session)) = (config.browser_id.as_deref(), config.bezbrowser.clone(), super::session_id(params)) else { return result };
+    if (value["turn"] != "running" && value["turn"] != CUT) || cooling.is_some() { return result; }
+    if value["turn_at_ms"].as_u64().is_some_and(|at| now.saturating_sub(at) < LOOK_AFTER_MS) { return result; }
+    let Some(items) = super::super::page::ring_events(mcp, browser, chat).await else { return result };
+    // A status read from the tab itself says `running` without a time: the events know when the turn started.
+    let Some((word @ ("running" | CUT), at)) = super::super::ring_turn::turn_at(&items, chat) else { return result };
+    let cut = word == CUT;
+    if cut && crate::adapters::chatgpt::answer_events::confirmed(&items, chat).is_some() { return result; }
+    value["turn_at_ms"] = json!(at);
+    let lost = now.saturating_sub(at) >= LOOK_AFTER_MS && (cut || dropped_since(&items, at));
+    if !lost && !is_stuck(&value, now, cooling) { return result; }
+    if !first_look(chat, at, now) { return result; }
+    if lost { crate::adapters::chatgpt::diag_emit(if cut { "chatgpt answer stream was cut before its end; the page is asked" } else { "chatgpt bridge dropped events of the page script during a running turn" }); }
+    let Some(prompt) = prompt_id(&items, chat) else { return result };
+    let read = super::super::page::settling(sessions.messages(config, session, 6)).await;
+    let rows = match after_read(read.ok(), &prompt, cut) {
+        AfterRead::Judge(rows) => rows,
+        AfterRead::Reload => match super::super::page::settling(super::super::sessions::reread::reread(config, chat, session, 6, |rows| has_prompt(rows, &prompt))).await {
+            Some(rows) => rows,
+            None => return result,
+        },
+    };
+    if ended_by_rows(&rows, &prompt) {
+        crate::adapters::chatgpt::diag_emit("chatgpt stuck turn settled by one page read: the answer was there, the end was lost");
+        let answer = rows.as_array().and_then(|rows| rows.last()).and_then(|row| row["id"].as_str()).unwrap_or_default();
+        super::super::page::settled::record(chat, at, now, answer);
+        value["turn"] = json!("ended");
+        value["turn_at_ms"] = json!(now);
+        value["turn_settled"] = json!("page_read");
+        return Ok(value);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHAT: &str = "6b26ccc5-cc68-83ed-8328-7ccfd1d063c0";
+
+    #[test]
+    fn table_a_running_turn_is_stuck_after_a_minute_without_cooldown() {
+        let status = |turn: &str, at: Option<u64>| match at { Some(at) => json!({"turn": turn, "turn_at_ms": at}), None => json!({"turn": turn}) };
+        for (value, now, cooling, expected) in [
+            (status("running", Some(1_000)), 61_000, None, true),
+            (status("running", Some(1_000)), 60_999, None, false),
+            (status("running", Some(1_000)), 200_000, Some(30_000), false),
+            (status("ended", Some(1_000)), 200_000, None, false),
+            (status("running", None), 200_000, None, false),
+        ] {
+            assert_eq!(is_stuck(&value, now, cooling), expected, "{value} {now} {cooling:?}");
+        }
+    }
+
+    #[test]
+    fn table_dropped_events_after_the_turn_started_are_a_reason_to_look() {
+        let dropped = |name: &str, ts: u64| json!({"name": name, "ts": ts, "data": {"count": 3}});
+        for (items, expected) in [
+            (vec![dropped("dropped", 20)], true),
+            (vec![dropped("bezbrowser.dropped", 20)], true),
+            (vec![dropped("dropped", 5)], false),
+            (vec![dropped("ready", 20)], false),
+            (vec![], false),
+        ] {
+            assert_eq!(dropped_since(&items, 10), expected, "{items:?}");
+        }
+    }
+
+    #[test]
+    fn the_prompt_of_the_latest_turn_is_the_one_after_the_last_conversation_event() {
+        let ev = |name: &str, extra: Value| { let mut data = json!({"conversationId": CHAT}); data.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone()); json!({"name": name, "data": data}) };
+        let items = [ev("conversation", json!({})), ev("prompt", json!({"messageId": "old"})), ev("done", json!({})), ev("conversation", json!({})), ev("prompt", json!({"messageId": "new"}))];
+        assert_eq!(prompt_id(&items, CHAT).as_deref(), Some("new"));
+        assert_eq!(prompt_id(&items[..3], CHAT).as_deref(), Some("old"));
+        assert_eq!(prompt_id(&items, "other"), None);
+        assert_eq!(prompt_id(&[ev("conversation", json!({}))], CHAT), None);
+    }
+
+    #[test]
+    fn table_the_page_ends_the_turn_only_when_its_data_hold_the_prompt_and_a_finished_final_answer_after_it() {
+        let user = |id: &str| json!({"id": id, "role": "user"});
+        let assistant = |id: &str, status: &str, end: bool, phase: Value| json!({"id": id, "role": "assistant", "_herder_index": {"completionStatus": status, "endTurn": end, "phase": phase}});
+        for (name, rows, expected) in [
+            ("answer after the prompt", json!([user("p0"), assistant("a0", "finished_successfully", true, json!("final")), user("p1"), assistant("a1", "finished_successfully", true, json!("final"))]), true),
+            ("no phase counts as final", json!([user("p1"), assistant("a1", "finished_successfully", true, Value::Null)]), true),
+            ("the prompt is not on the page yet: the older answer is not ours", json!([user("p0"), assistant("a0", "finished_successfully", true, json!("final"))]), false),
+            ("the prompt is the last row", json!([user("p1")]), false),
+            ("answer still writing", json!([user("p1"), assistant("a1", "in_progress", false, json!("final"))]), false),
+            ("the last row is a commentary", json!([user("p1"), assistant("a1", "finished_successfully", true, json!("commentary"))]), false),
+            ("not rows", json!({"x": 1}), false),
+        ] {
+            assert_eq!(ended_by_rows(&rows, "p1"), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn table_a_page_that_does_not_show_the_prompt_has_an_old_copy() {
+        for (rows, expected) in [
+            (json!([{"id": "p1", "role": "user"}]), true),
+            (json!([{"id": "p0", "role": "user"}, {"id": "a0", "role": "assistant"}]), false),
+            (json!([{"id": "p1", "role": "assistant"}]), false),
+            (json!([]), false),
+            (Value::Null, false),
+        ] {
+            assert_eq!(has_prompt(&rows, "p1"), expected, "{rows}");
+            let next = if expected { AfterRead::Judge(rows.clone()) } else { AfterRead::Reload };
+            assert_eq!(after_read(Some(rows), "p1", false), next);
+        }
+        assert_eq!(after_read(None, "p1", false), AfterRead::Reload, "a failed read");
+    }
+
+    #[test]
+    fn after_a_cut_stream_only_a_page_with_the_end_of_the_answer_is_not_loaded_again() {
+        let rows = |end: bool| json!([{"id": "p1", "role": "user"}, {"id": "a1", "role": "assistant", "_herder_index": {"completionStatus": "finished_successfully", "endTurn": end, "phase": "final"}}]);
+        assert_eq!(after_read(Some(rows(true)), "p1", true), AfterRead::Judge(rows(true)));
+        assert_eq!(after_read(Some(rows(false)), "p1", true), AfterRead::Reload);
+        assert_eq!(after_read(Some(rows(false)), "p1", false), AfterRead::Judge(rows(false)), "a running turn is left to write");
+    }
+
+    #[test]
+    fn a_stuck_turn_is_looked_at_with_a_backoff_and_a_cap() {
+        assert!(first_look("chat-back", 10, 1_000));
+        assert!(!first_look("chat-back", 10, 60_000), "too soon");
+        assert!(first_look("chat-back", 10, 121_000));
+        assert!(first_look("chat-back", 20, 122_000), "the next turn starts anew");
+        for (count, last, now, due) in [(0, 0, 0, true), (1, 0, 119_999, false), (1, 0, 120_000, true), (5, 0, 10_000_000, false)] {
+            assert_eq!(look_due(count, last, now), due, "{count} {last} {now}");
+        }
+    }
+}

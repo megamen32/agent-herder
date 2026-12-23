@@ -21,7 +21,17 @@ impl PageConnection {
             "method": method,
             "params": params,
         });
-        let result = call_mcp(mcp.clone(), "browser_cdp", args).await?;
+        let result = match call_mcp_raw(mcp.clone(), "browser_cdp", args.clone()).await {
+            Err(error) if super::super::refusal::is_lease_lost(&error) => {
+                // The command was rejected before it ran: take the tab again (a new lease) and repeat it once.
+                crate::adapters::chatgpt::diag_emit("chatgpt command rejected for a lost lease: claimed again, repeated once");
+                reclaim_lease(mcp, browser_id, *tab, lease).await?;
+                let mut again = args;
+                again["leaseId"] = json!(lease.id);
+                call_mcp(mcp.clone(), "browser_cdp", again).await?
+            }
+            other => other.map_err(super::super::refusal::map_mcp_error)?,
+        };
         cdp_value(result)
     }
 }

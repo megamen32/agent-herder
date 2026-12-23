@@ -2,6 +2,7 @@
 //! Reads the options as TS `SendMessageOptions` does and decides the route; the
 //! Writer and the sync edge only sequence the native calls.
 use super::cold_send;
+use super::connection::queue::delivery::WRITER_OPTIONS;
 use super::send_plan::{self, Admitted, Refusal, Request, Route};
 use super::send_sync::{OTHER_SESSION, OUTCOME_UNKNOWN, Outcome};
 use crate::adapters::external_registry::Backend;
@@ -38,14 +39,21 @@ pub enum Settle {
     Pending,
 }
 
-/// An empty `images` list is the same request as no `images`; the strict Writer
-/// rejects the key, so it is removed here. Non-empty lists are left for `plan`.
+/// Removes the keys that say nothing the route does not already say; the strict Writer rejects
+/// them. An empty `images` list is no `images`; a non-empty one is left for `plan`. The owner
+/// always sends `activeTurnOnly`: `false` asks for nothing, and `true` is what a steer already is.
 pub fn normalize_options(options: &Value) -> Value {
     let mut normalized = options.clone();
     if let Some(map) = normalized.as_object_mut()
         && map.get("images").is_some_and(|v| v.as_array().is_some_and(Vec::is_empty))
     {
         map.remove("images");
+    }
+    let steer = options["steer"] == true;
+    if let Some(map) = normalized.as_object_mut()
+        && map.get("activeTurnOnly").is_some_and(|v| v == false || (v == true && steer))
+    {
+        map.remove("activeTurnOnly");
     }
     normalized
 }
@@ -59,7 +67,12 @@ fn present(value: &Value) -> Option<&str> {
 pub fn plan(options: &Value, held: bool, permission: Option<&str>) -> Result<Plan, Reject> {
     let route = route(options, held, permission).map_err(|r| Reject::Route(r.reason().to_owned()))?;
     match route {
-        Route::Queue | Route::Steer => Ok(Plan::Writer),
+        Route::Queue | Route::Steer => match unsupported_option(options) {
+            Some(key) => Err(Reject::Route(format!(
+                "ZCode не поддерживает параметр отправки {key}: команда не отправлена."
+            ))),
+            None => Ok(Plan::Writer),
+        },
         Route::Sync => {
             let input = present(&options["inputId"]).ok_or(Reject::Invalid)?;
             let content = present(&options["message"]).ok_or(Reject::Invalid)?;
@@ -70,6 +83,15 @@ pub fn plan(options: &Value, held: bool, permission: Option<&str>) -> Result<Pla
             })
         }
     }
+}
+
+/// The first option the queued write does not understand, so the refusal can name it.
+fn unsupported_option(options: &Value) -> Option<&str> {
+    options
+        .as_object()?
+        .keys()
+        .map(String::as_str)
+        .find(|key| !WRITER_OPTIONS.contains(key))
 }
 
 /// Journal decision for one sync outcome. Definitive answers (admitted, refused,

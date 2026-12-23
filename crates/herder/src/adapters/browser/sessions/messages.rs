@@ -52,6 +52,11 @@ impl Sessions {
                         return self.messages_for_remote(config, remote, id, limit).await;
                     }
                 }
+                if stale_draft(draft.state, draft.remote_id.as_deref(), self.drafts.idle_for(&key)) {
+                    // An uncertain send that never got a chat and has not changed for a day will not get one: the caller
+                    // is told to ask again much later instead of every two seconds.
+                    return Err(RpcError::Paused("draft_stale", STALE_DRAFT_RETRY_MS));
+                }
                 Err(RpcError::Unavailable)
             }
         }
@@ -364,5 +369,29 @@ pub(super) fn mark_openable(config: &Config, draft: &Draft, activity: BrowserAct
         && config.bezbrowser.is_some()
     {
         row["meta"]["noOpenTab"] = json!(true);
+    }
+}
+
+/// How long a caller is told to wait before asking again about a stale draft.
+pub(super) const STALE_DRAFT_RETRY_MS: u64 = 300_000;
+const STALE_DRAFT_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Pure: a draft whose send was never confirmed, that has no chat, and whose record has not changed for a day.
+pub(super) fn stale_draft(state: DraftState, remote: Option<&str>, idle: Option<std::time::Duration>) -> bool {
+    state == DraftState::Uncertain && remote.is_none() && idle.is_some_and(|idle| idle >= STALE_DRAFT_AFTER)
+}
+
+#[test]
+fn table_only_an_old_unconfirmed_draft_without_a_chat_is_stale() {
+    let day = std::time::Duration::from_secs(24 * 3600);
+    for (state, remote, idle, expected) in [
+        (DraftState::Uncertain, None, Some(day), true),
+        (DraftState::Uncertain, None, Some(day - std::time::Duration::from_secs(1)), false),
+        (DraftState::Uncertain, None, None, false),
+        (DraftState::Uncertain, Some("chat"), Some(day), false),
+        (DraftState::Pending, None, Some(day), false),
+        (DraftState::Admitted, None, Some(day), false),
+    ] {
+        assert_eq!(stale_draft(state, remote, idle), expected, "{state:?} {remote:?} {idle:?}");
     }
 }

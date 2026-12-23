@@ -199,19 +199,19 @@ fn autopilot_cron_the_pause_ends_and_the_account_reads_again() {
 }
 
 #[test]
-fn autopilot_cron_repeated_transport_failures_double_the_pause_up_to_the_cap() {
+fn autopilot_cron_a_long_bridge_outage_leaves_the_account_paused_for_minutes_not_half_an_hour() {
     let store = Store::default();
     let bridge = Bridge::with_chats(&["a"]);
     let mut until = Vec::new();
     // Each sweep runs when the previous pause ends, or when the chat may be read again (five minutes
-    // after its last read): the pauses are 1, 2, 4, 8, 16, then the 30-minute cap.
-    for now in [0, 300_000, 600_000, 900_000, 1_380_000, 2_340_000, 4_140_000] {
+    // after its last read): the first pause is 1 minute, then 2 however long the bridge is out.
+    for now in [0, 300_000, 600_000, 900_000, 1_200_000, 1_500_000, 1_800_000] {
         match sweep_at(&store, &bridge, now, "maha") {
             Outcome::Swept(sweep) => until.push(sweep.backoff.until_ms),
             other => panic!("sweep at {now} must run: {other:?}"),
         }
     }
-    assert_eq!(until, vec![60_000, 420_000, 840_000, 1_380_000, 2_340_000, 4_140_000, 5_940_000]);
+    assert_eq!(until, vec![60_000, 420_000, 720_000, 1_020_000, 1_320_000, 1_620_000, 1_920_000]);
 }
 
 #[test]
@@ -302,7 +302,7 @@ fn autopilot_cron_reading_table() {
         (Ok(None), Reading::Absent),
         (Err(PassiveError::RateLimited(None)), Reading::Pressure),
         (Err(PassiveError::RateLimited(Some(240_000))), Reading::Cooldown { retry_after_ms: 240_000 }),
-        (Err(PassiveError::Transport), Reading::Pressure),
+        (Err(PassiveError::Transport), Reading::Unread),
         (Err(PassiveError::Duplicate), Reading::Neutral),
         (Err(PassiveError::AccountChanged), Reading::Failed),
         (Err(PassiveError::Duplicate), Reading::Neutral),
@@ -320,7 +320,7 @@ fn autopilot_cron_sweep_readings_table() {
         (vec![found_item(Some("a"), Ok(None), None)], vec![]),
         (vec![found_item(Some("a"), Ok(None), None), found_item(Some("b"), Ok(Some(snapshot())), None)], vec![Reading::Read]),
         (vec![found_item(Some("a"), Ok(None), None), found_item(Some("b"), Err(PassiveError::AccountChanged), None)], vec![Reading::Failed]),
-        (vec![found_item(Some("a"), Err(PassiveError::Transport), None), found_item(Some("b"), Ok(None), None)], vec![Reading::Pressure]),
+        (vec![found_item(Some("a"), Err(PassiveError::Transport), None), found_item(Some("b"), Ok(None), None)], vec![Reading::Unread]),
     ];
     for (found, expected) in cases {
         assert_eq!(sweep_readings(&found), expected, "found={found:?}");

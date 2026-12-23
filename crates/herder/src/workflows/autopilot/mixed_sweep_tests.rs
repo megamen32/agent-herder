@@ -124,18 +124,19 @@ fn autopilot_mixed_sweep_unprocessed_second_read_is_not_stamped_as_read() {
 }
 
 #[test]
-fn autopilot_mixed_sweep_successful_second_read_is_found_stamped_and_the_account_stays_paused() {
+fn autopilot_mixed_sweep_successful_second_read_is_stamped_and_keeps_the_account_reading() {
     let store = Store::default();
     let bridge = Mixed::new(true);
     let Outcome::Swept(sweep) = sweep_at(&store, &bridge, 0) else { panic!("the sweep runs") };
     assert_eq!(bridge.claims(), vec!["a", "b"]);
-    assert!(cron::paused_after_sweep(&sweep), "the account pause of the failed chat holds");
+    assert!(!cron::paused_after_sweep(&sweep), "one unreadable chat must not stop the reads of the others");
     let read_b = sweep.found.iter().find(|found| found.chat.as_deref() == Some("b")).expect("b is in the sweep");
     assert!(matches!(read_b.result, Ok(Some(_))), "b is read successfully: {:?}", read_b.result);
     assert!(cron::settles(true, &read_b.result), "the paused account still settles the successful read of b");
     let pace = store.pace();
     assert_eq!(pace.last_read_ms, BTreeMap::from([("b".to_owned(), 0)]), "the processed read is stamped");
-    assert!(pace.backoff.until_ms > 0, "the pause is stored: {:?}", pace.backoff);
+    assert!(pace.last_failed_ms.contains_key("a"), "the failed chat alone waits for its interval");
+    assert_eq!(pace.backoff.until_ms, 0, "no pause is stored: {:?}", pace.backoff);
 }
 
 #[test]

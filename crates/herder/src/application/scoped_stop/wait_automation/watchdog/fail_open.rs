@@ -36,13 +36,17 @@ pub(super) fn step(
     let blind = unobserved::blind_secs(s.auto.blind_since, turn.now);
     match unobserved::decide(unobserved::skips(s.failures, busy), observed, actionable, blind, s.auto.continued, unobserved::blind_budget(turn.max)) {
         Decision::Wait => Ok(Step::Retry),
+        // One continuation per turn: after one, the next waits for the deadline (saved with the state).
+        Decision::Continue if !policy::spaced(turn.now, s.auto.sent_at) => Ok(Step::Retry),
         Decision::Continue => {
             warn("snapshot_unobserved_continue");
+            crate::application::log_queue::line(format!("INFO stall watchdog: continuation path=blind session=…{} answer=-", super::auto_continue::session_tail(&turn.session)));
             let key = continuation_key(turn, intent);
             // Debounce: the next blind continuation needs the full run of skips again.
             s.failures = 0;
             s.auto.blind_since = 0;
             s.auto.continued = s.auto.continued.saturating_add(1);
+            s.auto.sent_at = turn.now;
             s.auto.attempts = 1;
             s.auto.waits = 0;
             s.pending = Some(key.clone());

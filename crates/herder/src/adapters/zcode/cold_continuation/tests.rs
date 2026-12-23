@@ -62,6 +62,17 @@ fn eligible_state_yields_exact_preflight() {
     );
 }
 
+/// Observed on ZCode 4.1.2: a session created with the registered root keeps its trailing slash.
+#[test]
+fn a_trailing_slash_of_the_native_directory_is_the_same_workspace() {
+    for workspace in [json!(null), json!("/repo")] {
+        let mut state = base();
+        session_mut(&mut state).insert("directory".into(), json!("/repo/"));
+        session_mut(&mut state).insert("workspace_id".into(), workspace);
+        assert_eq!(preflight("s1", &state).unwrap().workspace_path, "/repo");
+    }
+}
+
 #[test]
 fn preflight_rejects_each_unverifiable_condition_with_its_code() {
     type Case = (&'static str, fn(&mut Persisted), Failure);
@@ -112,13 +123,6 @@ fn preflight_rejects_each_unverifiable_condition_with_its_code() {
             "double slash directory",
             |p| {
                 session_mut(p).insert("directory".into(), json!("/a//b"));
-            },
-            Failure::WorkspaceUnverified,
-        ),
-        (
-            "trailing slash directory",
-            |p| {
-                session_mut(p).insert("directory".into(), json!("/a/"));
             },
             Failure::WorkspaceUnverified,
         ),
@@ -466,13 +470,59 @@ fn size_gate_limits_match_the_ts_proof_and_the_first_failure_wins() {
 
 #[test]
 fn mark_loaded_sets_native_loaded_and_keeps_the_rest_of_the_session() {
-    assert_eq!(mark_loaded(Value::Null), Value::Null);
-    let loaded = mark_loaded(json!({"id":"s1","meta":{"humanStop":false}}));
+    assert_eq!(mark_loaded(Value::Null, Some("idle")), Value::Null);
+    let loaded = mark_loaded(json!({"id":"s1","meta":{"humanStop":false}}), None);
     assert_eq!(loaded["meta"]["nativeLoaded"], json!(true));
     assert_eq!(loaded["meta"]["humanStop"], json!(false));
     assert_eq!(loaded["id"], json!("s1"));
     assert_eq!(
-        mark_loaded(json!({"id":"s2"}))["meta"],
+        mark_loaded(json!({"id":"s2"}), None)["meta"],
         json!({"nativeLoaded":true})
     );
+}
+
+#[test]
+fn live_activity_replaces_the_catalog_guess() {
+    let row = json!({"id":"s1","status":"stopped","needsPermission":true});
+    let idle = mark_loaded(row.clone(), Some("idle"));
+    assert_eq!(idle["status"], "idle");
+    assert_eq!(idle["needsPermission"], false);
+    let waiting = mark_loaded(row.clone(), Some("needs_input"));
+    assert_eq!(waiting["needsPermission"], true);
+    assert_eq!(mark_loaded(row, None)["status"], "stopped");
+}
+
+#[test]
+fn live_status_table() {
+    let quiet = json!({"pendingRequestIds":[],"activeTurnId":null});
+    let turn = json!({"pendingRequestIds":[],"activeTurnId":"t1"});
+    let asks = json!({"pendingRequestIds":["p1"],"activeTurnId":"t1"});
+    let cases = [
+        ("idle", &quiet, Some("idle")),
+        ("completed", &quiet, Some("idle")),
+        ("paused", &quiet, Some("idle")),
+        ("error", &quiet, Some("idle")),
+        ("error", &turn, Some("running")),
+        ("running", &quiet, Some("running")),
+        ("waiting", &quiet, Some("needs_input")),
+        ("idle", &turn, Some("running")),
+        ("running", &asks, Some("needs_input")),
+        ("new-word", &quiet, None),
+    ];
+    for (status, runtime, want) in cases {
+        let nested = json!({"session":{"sessionId":"s1","status":status},"runtime":runtime});
+        assert_eq!(live_status(&nested), want, "{status} {runtime}");
+    }
+    assert_eq!(live_status(&json!({"status":"idle"})), Some("idle"));
+    assert_eq!(live_status(&Value::Null), None);
+}
+
+#[test]
+fn probe_workspace_prefers_the_proof_and_falls_back_to_the_catalog() {
+    let proven = preflight("s1", &base());
+    let absent = Err(Failure::SessionUnverified);
+    let row = json!({"id":"s1","cwd":"/catalog"});
+    assert_eq!(probe_workspace(&proven, &row), Some("/repo"));
+    assert_eq!(probe_workspace(&absent, &row), Some("/catalog"));
+    assert_eq!(probe_workspace(&absent, &json!({"id":"s1"})), None);
 }

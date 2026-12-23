@@ -54,6 +54,8 @@ completion hook for that exact session.
 finished answer and either accepts the result, sends the executor what is missing, or pauses the run. `/goal off`
 stops it, and another `/goal <text>` replaces it. A session a human stopped ends its run within a minute, without a callback. `/autopilot` still works: there the goal is derived from the chat.
 Sessions that existed before are never picked up, only a command sent after the feature was switched on starts a run.
+If the provider refuses the first turn (no login, quota, an outage), the callback thread hears it once, within a minute, with the reason.
+The goal is kept: its run begins with the first answer in that session. A turn a human broke off is not reported. Only OpenCode names such a failure so far.
 
 - If the agent declared its goal with `goal_set` and its `session`, the leader sees the declared state, note and to-do
   list as the model's own claim. When the leader returns the work, the goal becomes `active` again; when it accepts the

@@ -152,7 +152,9 @@ fn tracks(memory: &BTreeMap<String, u64>, drafts: &[Draft], tab: u64) -> bool {
         *id == tab
             && match key.strip_prefix("draft:") {
                 Some(_) => live_draft(drafts, key),
-                None => key.starts_with("conversation/"),
+                // A tab herder opened only to read a chat is recorded as `readtab:<id>`; it carries no label when the
+                // runner restarted, and must still count as herder's own so that it can be closed to make room.
+                None => key.starts_with("conversation/") || key.starts_with("readtab:"),
             }
     })
 }
@@ -382,6 +384,16 @@ mod tests {
                 (9, Use::Home, Lease::Free, false, 0, "/", ""),
             ]
         );
+    }
+
+    #[test]
+    fn a_read_tab_without_a_label_is_herders_own_and_closable() {
+        let memory = BTreeMap::from([("readtab:7".to_owned(), 7u64)]);
+        let listing = listing(vec![json!({"tabId": 7, "url": "https://chatgpt.com/c/forgotten"}), json!({"tabId": 8, "url": "https://chatgpt.com/c/mine"})], vec![]);
+        let got = slots(&listing, &memory, &[], B, NOW);
+        assert_eq!((got[0].used, got[0].herder), (Use::Unread, true), "recorded read tab");
+        assert_eq!((got[1].used, got[1].herder), (Use::Foreign, false), "unrecorded tab stays the owner's");
+        assert_eq!(eviction_plan(&got, 0, 1000, &HashSet::new()), Plan::Evict(7));
     }
 
     #[test]

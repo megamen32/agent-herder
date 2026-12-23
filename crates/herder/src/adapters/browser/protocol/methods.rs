@@ -149,8 +149,19 @@ pub(super) fn read_error(reason: super::RpcError, id: &serde_json::Value) -> ser
         RpcError::Identity => ("provider, account or target identity mismatch", "identity_mismatch", None),
         RpcError::Missing => ("browser session not found", "not_found", None),
         RpcError::RateLimited(ms) => ("provider rate limit", "rate_limited", ms),
+        // Our own pause names itself: it is not a provider's 429.
+        RpcError::Paused(code, ms) => ("herder read pause", code, Some(ms)),
         _ => unreachable!(),
     };
     serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":message,
         "data":{"error":error,"retry_after_ms":retry}}})
+}
+
+#[test]
+fn a_pause_of_ours_names_its_own_code_and_a_rate_limit_stays_a_rate_limit() {
+    use super::RpcError;
+    let frame = |error| read_error(error, &serde_json::json!(1));
+    let paused = frame(RpcError::Paused("draft_stale", 300_000));
+    assert_eq!((paused["error"]["data"]["error"].as_str(), paused["error"]["data"]["retry_after_ms"].as_u64()), (Some("draft_stale"), Some(300_000)));
+    assert_eq!(frame(RpcError::RateLimited(Some(5_000)))["error"]["data"]["error"], "rate_limited");
 }

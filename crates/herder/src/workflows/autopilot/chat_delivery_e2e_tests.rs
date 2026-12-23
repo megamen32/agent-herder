@@ -2,11 +2,11 @@
 //! workflow store and a fake owner port. The chat record is the one production held on 23.12.2026, when the
 //! leader's «continue» was handed out once, was not sent, and nobody repeated or named it. The list row has the shape
 //! of the live `session_list`, the refusal is the recorded one.
-use super::{ChatRecord, DiscoveryEdge, edge, settings, tick::Effect, tick_edge, tick_loop::Account};
+use super::{ChatRecord, DiscoveryEdge, edge, settings, tick::{Effect, Intent}, tick_edge, tick_loop::Account};
 use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
 use crate::auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal};
 use crate::mcp::{catalog, transport::{ApplicationFuture, ApplicationPort}};
-use crate::workflows::{WorkflowApplication, WorkflowHost, callbacks::WorkflowCompletionReader};
+use crate::workflows::{WorkflowApplication, WorkflowHost, callbacks::{WorkflowCallback, WorkflowCompletionReader}};
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -85,15 +85,31 @@ impl WorkflowCompletionReader for NoCompletion {
     }
 }
 
+/// The sender that wakes a Claude session: (session, text, input id) of every attempt.
+#[derive(Default)]
+struct Claude(Mutex<Vec<(String, String, String)>>);
+
+impl WorkflowCallback for Claude {
+    fn send(&self, session_id: &str, text: &str, input_id: &str) -> Result<Value, String> {
+        self.0.lock().unwrap().push((session_id.to_owned(), text.to_owned(), input_id.to_owned()));
+        Ok(json!({"ok": true}))
+    }
+}
+
 /// The application with the recorded chat record stored, its version counted from an empty store.
 fn application(directory: &std::path::Path, owner: &Arc<Owner>) -> WorkflowApplication {
+    application_owing(directory, owner, None, &Arc::default())
+}
+
+/// The same application; `owed` replaces what the recorded chat still has to send.
+fn application_owing(directory: &std::path::Path, owner: &Arc<Owner>, owed: Option<Intent>, claude: &Arc<Claude>) -> WorkflowApplication {
     let host = WorkflowHost {
         identity: ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: PrincipalId("owner".into()) }), None),
         create: owner.clone(),
         create_resolver: None,
         deliver: owner.clone(),
         mcp: None,
-        callback: None,
+        callback: Some(claude.clone()),
         reader: Arc::new(NoCompletion),
         instance_ref: "codex-local".into(),
         cwd: directory.to_string_lossy().into_owned(),
@@ -104,6 +120,10 @@ fn application(directory: &std::path::Path, owner: &Arc<Owner>) -> WorkflowAppli
     let mut record: ChatRecord =
         serde_json::from_str(include_str!("../../../tests/fixtures/chatgpt-runner/pending_correction.chat_record.json")).unwrap();
     record.version = 1;
+    if let Some(owed) = owed {
+        record.runtime.pending.clear();
+        record.runtime.callbacks = vec![owed];
+    }
     let store = edge::WorkflowEdge { application: &app, selected: tick_edge::selected(&app.workflows).unwrap(), profile: "maha", chat: CHAT };
     let (_, token) = store.load("maha", CHAT).unwrap();
     assert!(store.compare_and_set(&record, token).unwrap());
@@ -171,4 +191,29 @@ fn a_correction_with_an_unknown_outcome_is_only_asked_about_under_its_own_key() 
     let calls = owner.calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 3);
     assert!(calls.iter().all(|(_, key, _)| *key == calls[0].1), "{calls:?}");
+}
+
+/// The report of a finished run is the last step of the chain: a Claude session takes it through the callback
+/// sender, any other thread through its owner, once either way.
+#[test]
+fn the_report_of_a_finished_chat_reaches_its_thread_once() {
+    for (thread, by_claude) in [("session_01MkzU3rVb6Z9ptfERyuLxyH", true), ("session:22f30b4f6afe721dcfee8a3103981ea5", false)] {
+        let directory = tempfile::tempdir().unwrap();
+        let owner = Arc::new(Owner { answers: Mutex::new([Answer::Sent].into()), ..Owner::default() });
+        let claude = Arc::new(Claude::default());
+        let owed = Intent {
+            key: "finish:run-1".into(),
+            effect: Effect::CallbackFinish { run_key: "run-1".into(), thread: thread.into(), text: "ГОТОВО".into() },
+            receipt: None,
+            attempts: 0,
+        };
+        let app = application_owing(directory.path(), &owner, Some(owed), &claude);
+        let warnings: Vec<String> = (1..=3).flat_map(|step| minute(&app, step)).collect();
+        let sent = claude.0.lock().unwrap().clone();
+        let delivered = owner.calls.lock().unwrap().clone();
+        let expected = if by_claude { (1, 0) } else { (0, 1) };
+        assert_eq!((sent.len(), delivered.len()), expected, "{thread}: {warnings:?}");
+        assert!(sent.iter().map(|(to, text, _)| (to, text)).chain(delivered.iter().map(|(to, _, text)| (to, text)))
+            .all(|(to, text)| to == thread && text == "ГОТОВО"));
+    }
 }

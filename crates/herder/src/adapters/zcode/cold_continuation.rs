@@ -1,6 +1,7 @@
 //! Pure decisions for the ZCode cold Queue continuation. Port of the eligibility,
 //! fingerprint, probe and annotation logic in `src/adapters/zcode-cold-continuation.ts`.
 //! No I/O and no clock: the edge reads rows, probes the runtime, and passes results in.
+use super::directory::bare;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -263,6 +264,7 @@ pub fn preflight(session_id: &str, p: &Persisted) -> Result<Preflight, Failure> 
     let directory = session
         .get("directory")
         .and_then(text_id)
+        .map(bare)
         .filter(|d| normalized_absolute(d));
     let directory = directory.ok_or(WorkspaceUnverified)?;
     let workspace = session
@@ -467,12 +469,56 @@ pub fn annotate(session: Value, outcome: &Continuation, session_id: &str, now_ms
     })
 }
 
-/// Live-loaded session from a fresh read. The TS `getSession` sets `nativeLoaded:true`
-/// after a successful `readSession`, so the Rust Loaded branch must say the same.
-pub fn mark_loaded(session: Value) -> Value {
-    with_meta(session, |meta| {
+/// Directory to ask the live runtime in. A draft has no stored row until its first input, so a
+/// failed proof falls back to the directory the task index names.
+pub fn probe_workspace<'a>(
+    proof: &'a Result<Preflight, Failure>,
+    session: &'a Value,
+) -> Option<&'a str> {
+    match proof {
+        Ok(proof) => Some(proof.workspace_path.as_str()),
+        Err(_) => session["cwd"].as_str(),
+    }
+}
+
+/// Live activity of a loaded session. `None` when the payload does not name one, so the
+/// catalog status stands. A finished turn is idle here: the runtime is loaded and takes input,
+/// while the catalog word for it (`stopped`) reads as a human stop at the owner.
+pub fn live_status(payload: &Value) -> Option<&'static str> {
+    let source = payload
+        .get("session")
+        .filter(|s| s.as_object().is_some_and(|m| !m.is_empty()))
+        .unwrap_or(payload);
+    let runtime = &payload["runtime"];
+    let pending = runtime["pendingRequestIds"]
+        .as_array()
+        .is_some_and(|ids| !ids.is_empty());
+    let turn = ["activeTurnId", "activeTurnKind"]
+        .iter()
+        .any(|key| runtime[key].as_str().is_some_and(|v| !v.is_empty()));
+    match source["status"].as_str() {
+        _ if pending => Some("needs_input"),
+        Some("waiting") => Some("needs_input"),
+        _ if turn => Some("running"),
+        Some("running") => Some("running"),
+        // A failed turn is over, and the session takes the next message. The failure itself stays
+        // readable in `meta.nativeLastTurn`.
+        Some("idle" | "completed" | "paused" | "error") => Some("idle"),
+        _ => None,
+    }
+}
+
+/// Live-loaded session from a fresh read: `nativeLoaded:true` as in the TS `getSession`, and
+/// the activity the runtime itself reports instead of the one guessed from stored rows.
+pub fn mark_loaded(session: Value, live: Option<&str>) -> Value {
+    let mut out = with_meta(session, |meta| {
         meta.insert("nativeLoaded".into(), json!(true));
-    })
+    });
+    if let (Some(status), Some(row)) = (live, out.as_object_mut()) {
+        row.insert("status".into(), json!(status));
+        row.insert("needsPermission".into(), json!(status == "needs_input"));
+    }
+    out
 }
 
 /// The capability value advertised by a process; the cold contract only when wired.

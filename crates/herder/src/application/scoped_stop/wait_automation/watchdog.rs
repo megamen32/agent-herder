@@ -5,6 +5,7 @@ mod settle;
 mod sample;
 mod refusal;
 mod parent;
+mod park;
 mod auto_continue;
 mod continues;
 mod fail_open;
@@ -69,6 +70,9 @@ struct State {
     unbound: Option<(u64, String)>,
     #[serde(default)]
     auto: crate::domain::auto_continue::History,
+    /// Digest of the answer a continuation was last sent after. Kept across a restart; it only forbids (see `may_continue_on`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent_for: Option<String>,
 }
 
 impl AutomationTick for WaitAutomationApplication {
@@ -363,7 +367,12 @@ impl WaitAutomationApplication {
         if s.generation != generation
             || (s.input != input.0 && s.pending.as_ref() != Some(&input.1))
         {
+            // A restart (a new generation) must not let go of the time of the last continuation: the spacing of blind
+            // continuations holds across it (four ten seconds apart after a restart, live 23.12). A new input starts afresh.
+            let (kept, kept_for) = if s.generation != generation { (s.auto.sent_at, s.sent_for.clone()) } else { (0, None) };
             s = State::default();
+            s.auto.sent_at = kept;
+            s.sent_for = kept_for;
         }
         s.auto = auto_continue::observe_order(s.auto, order, input_order, w.initial_order);
         s.generation = generation;
@@ -422,7 +431,10 @@ impl WaitAutomationApplication {
             }
             let selection = select(matches!(w.targets, Targets::Auto), sample, now, interval);
             match selection {
-                Selection::Skip => return Ok(()),
+                Selection::Skip => {
+                    s.due = park::park_until(now, park::last_sent_age(writer.connection(), &session.0, now));
+                    return save(&writer, &s);
+                }
                 Selection::Defer(due) => {
                     if idle_only && observation.is_none() && !s.interrupted_sample {
                         crate::application::log_queue::line(format!("stall watchdog: no verified terminal answer; retrying observation"));

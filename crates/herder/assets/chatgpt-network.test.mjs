@@ -7,6 +7,7 @@ import { readFile } from 'node:fs/promises';
 const SCRIPT = await readFile(new URL('./chatgpt-network.js', import.meta.url), 'utf8');
 const SSE = await readFile(new URL('../tests/fixtures/chatgpt-stream/answer_turn.sse', import.meta.url), 'utf8');
 const TOOL_SSE = await readFile(new URL('../tests/fixtures/chatgpt-stream/tool_turn.sse', import.meta.url), 'utf8');
+const PRO_SSE = await readFile(new URL('../tests/fixtures/chatgpt-stream/pro_turn.sse', import.meta.url), 'utf8');
 const CHAT = '6b2b8c27-fab0-83e8-84e9-782dd4d8bd0c';
 
 // The script in a fake page: the events it emits, and the pure functions it exposes.
@@ -17,7 +18,7 @@ function load(fetchImpl = async () => new Response('')) {
   const context = vm.createContext({
     bezbrowser: { emit: (name, data) => events.push([name, data]) },
     location: { href: 'https://chatgpt.com/', origin: 'https://chatgpt.com' },
-    fetch: fetchImpl, WebSocket: FakeSocket, Response, TextDecoder, URL, setTimeout, clearTimeout, Reflect, Object, Date, JSON,
+    fetch: fetchImpl, WebSocket: FakeSocket, __bezbrowserChatgptNetworkStallMs: 30, Response, TextDecoder, URL, setTimeout, clearTimeout, Reflect, Object, Date, JSON,
   });
   vm.runInContext(SCRIPT, context);
   return { events, sockets, context, api: context.__bezbrowserChatgptNetworkAnswers };
@@ -223,3 +224,46 @@ test('the prompt of a request body: the user message, its text parts joined; not
   same([prompt('{}'), prompt('nope'), prompt(undefined), prompt(JSON.stringify({ messages: [{ id: 'x', author: { role: 'assistant' }, content: { parts: ['t'] } }] }))], [null, null, null, null]);
 });
 
+
+// Live 23.12 on pro100: the page's own data holds the whole answer in the FIRST (final) message, a3272d06 (918 characters, ends in
+// ГОТОВО, finished, end_turn true), and the thoughts message 2e544037 that the stream opens in between is empty: a message without
+// `parts` takes none of the patches that follow.
+test('a thoughts message opened in the middle of an answer takes none of its patches: the answer stays whole in the final message', () => {
+  const { api } = load();
+  const events = api.answerEvents(CHAT, reduce(api, PRO_SSE));
+  same(events.map(([, data]) => [data.messageId.slice(0, 8), data.channel, data.complete]), [['a3272d06', 'final', true]]);
+  const text = events.map(([, data]) => data.text).join('');
+  assert.ok(text.startsWith('1. строка 1 — солнце'), text.slice(0, 30));
+  assert.ok(text.endsWith('40. строка 40 — рассвет\n\nГОТОВО'));
+  assert.ok(text.includes('11. строка 11 — звезда'), 'the line that the stream cut in two is whole');
+});
+
+test('the messages of a stream that carry no text are listed, so that a done naming one of them can be told from a cut answer', () => {
+  const { api } = load();
+  same(api.silentMessages(reduce(api, PRO_SSE)).map(id => id.slice(0, 8)), ['04bb8908', 'f080a68d', '74f69d68', '2e544037']);
+});
+
+test('a stream that errors says why, and a stream that does not end says so with the state of the page', async () => {
+  const failing = new ReadableStream({ pull(controller) { controller.error(new TypeError('network error')); } });
+  const first = load(async () => ({ ok: true, status: 200, clone() { return this; }, body: failing }));
+  vm.runInContext("fetch('/backend-api/f/conversation', {method: 'POST'})", first.context);
+  await settle(first.events, 'stream_end');
+  const failure = first.events.find(([name]) => name === 'stream_error')[1];
+  same([failure.name, failure.message], ['TypeError', 'network error']);
+  const hanging = new ReadableStream({ pull() { return new Promise(() => {}); } });
+  const second = load(async () => ({ ok: true, status: 200, clone() { return this; }, body: hanging }));
+  vm.runInContext("fetch('/backend-api/f/conversation', {method: 'POST'})", second.context);
+  await settle(second.events, 'stream_stalled');
+  assert.equal(second.events.find(([name]) => name === 'stream_stalled')[1].after_ms, 30);
+});
+
+test('an abort after a whole answer is the normal end of a turn and says nothing; an abort without one says why', async () => {
+  const cut = lines(SSE).filter(line => !line.includes('[DONE]') && !line.includes('message_stream_complete')).join('\n');
+  let pulls = 0;
+  const body = new ReadableStream({ pull(controller) { if (pulls++ === 0) controller.enqueue(new TextEncoder().encode(cut + '\n')); else controller.error(new DOMException('BodyStreamBuffer was aborted', 'AbortError')); } });
+  const { events, context } = load(async () => ({ ok: true, status: 200, clone() { return this; }, body }));
+  vm.runInContext("fetch('/backend-api/f/conversation', {method: 'POST'})", context);
+  await settle(events, 'stream_end');
+  assert.ok(events.some(([name, data]) => name === 'answer' && data.complete), 'the answer is whole');
+  assert.ok(!events.some(([name]) => name === 'stream_error'), 'no error for the normal end');
+});

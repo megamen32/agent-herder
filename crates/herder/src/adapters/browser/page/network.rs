@@ -67,6 +67,26 @@ fn a_tab_without_its_script_is_reloaded_only_when_calm_and_not_again_for_a_while
     }
 }
 
+/// Pure: the events of the script saved under `scope` reach us while `lease` holds the tab: it is saved for this lease or
+/// for the tab itself. A scope that cannot be read does not count (the script is then saved again, which costs nothing).
+/// Always asked of the bridge: several processes of ours save the script of a tab, each for its own lease.
+fn heard(scope: &Value, lease: &str) -> bool {
+    scope["tabId"].is_u64() && scope["leaseId"].as_str().is_none_or(|saved| saved == lease)
+}
+
+#[test]
+fn table_a_script_is_heard_under_its_own_lease_or_when_saved_for_the_tab() {
+    use serde_json::json;
+    for (scope, expected) in [
+        (json!({"tabId": 41, "leaseId": "l1"}), true),
+        (json!({"tabId": 41}), true),
+        (json!({"tabId": 41, "leaseId": "l0"}), false),
+        (Value::Null, false),
+    ] {
+        assert_eq!(heard(&scope, "l1"), expected, "{scope}");
+    }
+}
+
 /// Pure: a `ready` event at or after `since_ms` is in the list.
 fn ready_since(events: &[Value], since_ms: u64) -> bool {
     events.iter().any(|event| event["name"] == "ready" && event["ts"].as_u64().is_some_and(|ts| ts >= since_ms))
@@ -150,13 +170,31 @@ pub(in crate::adapters::browser) async fn ring_events(mcp: Arc<dyn BrowserMcp + 
         let reply = call_mcp(mcp.clone(), "browser_script_events", json!({"browserId": browser, "since": since, "waitMs": 0, "limit": RING_PAGE})).await.ok()?;
         let page = reply["events"].as_array()?;
         let next = reply["next"].as_u64().unwrap_or(since);
-        items.extend(page.iter().filter(|event| event["data"]["conversationId"] == chat).cloned());
+        items.extend(page.iter().filter(|event| about(event, chat)).cloned());
         if page.len() < RING_PAGE as usize || next <= since {
             break;
         }
         since = next;
     }
-    Some(items)
+    Some(super::settled::complete(items, chat))
+}
+
+/// Pure: the event is of `chat`, or says that the bridge dropped events (it names no chat: any of them may miss one).
+fn about(event: &Value, chat: &str) -> bool {
+    event["data"]["conversationId"] == chat || event["name"].as_str().is_some_and(|name| name == "dropped" || name.ends_with(".dropped"))
+}
+
+#[test]
+fn the_events_of_a_chat_include_the_notice_of_dropped_ones() {
+    let event = |name: &str, data: Value| json!({"name": name, "data": data});
+    for (event, expected) in [
+        (event("done", json!({"conversationId": "c"})), true),
+        (event("done", json!({"conversationId": "d"})), false),
+        (event("bezbrowser.dropped", json!({"count": 2})), true),
+        (event("ready", json!({})), false),
+    ] {
+        assert_eq!(about(&event, "c"), expected, "{event}");
+    }
 }
 
 impl PageConnection {
@@ -181,6 +219,16 @@ impl PageConnection {
         let args = json!({"name": script_name(*tab), "code": SCRIPT, "matches": ["https://chatgpt.com/*"],
             "runAt": "document_start", "world": "MAIN", "scope": scope, "browserId": browser_id});
         call_mcp(mcp.clone(), "browser_script_save", args).await.is_ok_and(|reply| accepted(&reply, ours))
+    }
+
+    /// The script runs in the loaded document, but the bridge hears it only while the lease it was saved for holds the
+    /// tab. Saved again for this lease (or for the tab) it is heard again, without a page load (checked live, 0.8.4).
+    async fn keep_network_script_heard(&mut self, ours: bool) {
+        let Self::Bezbrowser { mcp, tab, lease, .. } = &*self else { return };
+        let saved = call_mcp(mcp.clone(), "browser_script_get", json!({"name": script_name(*tab)})).await.unwrap_or_default();
+        if !heard(&saved["scope"], &lease.id) && !self.install_network_script(ours).await {
+            crate::adapters::chatgpt::diag_emit("chatgpt network script armed=false (its events may be lost)");
+        }
     }
 
     /// Events after `since` and the next cursor. `None` when the read failed.
@@ -226,6 +274,7 @@ impl PageConnection {
         let key = (browser_id.clone(), *tab);
         let started = self.document_start_ms().await;
         if self.network_script_ready(started).await {
+            self.keep_network_script_heard(ours).await;
             return;
         }
         let calm = self.evaluate(CALM_JS).await.ok().and_then(|value| value.as_bool()).unwrap_or(false);

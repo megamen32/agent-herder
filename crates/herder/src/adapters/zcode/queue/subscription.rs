@@ -1,4 +1,5 @@
 use super::*;
+use crate::adapters::zcode::directory::names;
 pub(super) struct Subscription {
     pub(super) conn: ZcodeConnection,
     pub(super) workspace: Value,
@@ -88,7 +89,7 @@ impl Subscription {
         if loaded["session"]["sessionId"] != self.session
             || loaded
                 .pointer("/session/workspace/workspacePath")
-                .is_some_and(|p| p != &self.workspace["workspacePath"])
+                .is_some_and(|p| !names(p, self.workspace["workspacePath"].as_str().unwrap_or_default()))
         {
             return Err(Error::ProtocolError);
         }

@@ -37,6 +37,13 @@ const readableForeignDraft = editor => {
   return validText(text) && text === useChatGptComposer.draft(editor) ? text : null;
 };
 
+// Text herder itself left in the box: the prompt it is about to send, or the text its last attempt typed.
+// Editors reshape whitespace, so only the words are compared.
+const ownLeftover = (raw, known) => {
+  const words = value => typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+  return words(raw) !== '' && known.some(text => words(text) === words(raw));
+};
+
 async function useForeignDraft(request, {exact, surface, sameAccount}) {
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   // A newer native operation, particularly restore, invalidates a delayed
@@ -53,18 +60,24 @@ async function useForeignDraft(request, {exact, surface, sameAccount}) {
     '.group\\/composer-attachment,[data-testid*="remove-file"],[aria-label^="Remove file" i],' +
     '[aria-label^="Remove attachment" i],[aria-label^="Remove image" i],[aria-label^="Удалить файл" i],' +
     '[aria-label^="Удалить вложение" i],[aria-label^="Удалить изображение" i]';
+  // Null is the home composer; otherwise the open conversation whose box holds the draft.
+  const target = request.id ?? null;
+  // The text goes back into a conversation while its answer is still being written.
+  const returning = target !== null && request.action === 'restore';
   const snapshot = () => {
     const {editor, busy} = surface();
     const form = editor?.closest('form');
     const w = globalThis[Symbol.for('agent-herder.chatgpt.submission')];
-    const available = exact(null) && !busy && !!form && !editor.disabled && !editor.readOnly &&
+    const available = exact(target) && (!busy || returning) && !!form && !editor.disabled && !editor.readOnly &&
       editor.getAttribute('aria-disabled') !== 'true' &&
-      !document.querySelector('[data-message-author-role],[data-user-message-bubble]');
+      (target !== null || !document.querySelector('[data-message-author-role],[data-user-message-bubble]'));
     const clean = !!editor && !!form && !form.querySelector(preview) &&
       ![...document.querySelectorAll('input[type="file"]')].some(input => input.files?.length) &&
       !editor.querySelector('img,video,audio,canvas,svg,[contenteditable="false"]');
-    const settled = w?.scope !== request.scope || w.target !== null || !useChatGptComposer.submissionUnsettled({
+    const settled = returning || w?.scope !== request.scope || w.target !== target || !useChatGptComposer.submissionUnsettled({
       outsideSend: w.outsideSend, clicked: w.clicked, confirmed: w.confirmed, nowMs: Date.now(),
+      landed: useChatGptComposer.landedSince(w.accepted, [...document.querySelectorAll('main [data-accepted-prompt-id]')]
+        .map(node => node.getAttribute('data-accepted-prompt-id'))),
       batchPending: w.editor === editor && w.batch && !w.batch.changed});
     const text = available ? readableForeignDraft(editor) : null;
     const decision = foreignDraftPlan({available, clean, settled, readable: text !== null,
@@ -75,13 +88,15 @@ async function useForeignDraft(request, {exact, surface, sameAccount}) {
       previewHtml: form ? [...form.querySelectorAll(preview)].map(node=>node.outerHTML) : [],
       files: [...document.querySelectorAll('input[type="file"]')].flatMap(input => [...(input.files || [])])};
   };
-  for (let i = 0; i < 60 && exact(null) && !surface().editor; ++i) await pause(100);
+  for (let i = 0; i < 60 && exact(target) && !surface().editor; ++i) await pause(100);
   if (!await sameAccount()) return {status:'refuse'};
   if (!currentOperation()) return {status:'proceed_with_warning'};
   let current = snapshot();
   if (request.action === 'capture') {
     globalThis[captureKey] = {scope:request.scope, nonce:request.prior, current};
-    return {status:current.decision, text:current.text ?? (current.available && typeof current.raw === "string" ? new TextDecoder().decode(new TextEncoder().encode(current.raw)) : null),
+    const last = globalThis[Symbol.for('agent-herder.chatgpt.submission')];
+    const typed = last?.scope === request.scope && last.target === target ? last.typed : undefined;
+    return {status:current.decision, own:ownLeftover(current.raw, [request.text, typed]), text:current.text ?? (current.available && typeof current.raw === "string" ? new TextDecoder().decode(new TextEncoder().encode(current.raw)) : null),
       reason:!current.clean && current.editor && current.form ? 'attachments' : 'unreadable'};
   }
   if (request.action === 'discard') {

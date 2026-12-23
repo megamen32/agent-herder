@@ -27,6 +27,7 @@
   const ID = /"conversation_id"\s*:\s*"([^"\\]+)"/;
   const RANK = { stream_end: 0, message_stream_complete: 1, done: 2 };
   const ABORT_GRACE_MS = 15000;
+  const STALL_MS = Number(root.__bezbrowserChatgptNetworkStallMs) || 30000;
   // One state object per watched request (an answer); `open` maps a chat to its latest open
   // answer, so a follow-up message in the same chat gets its own done.
   const open = new Map();
@@ -74,7 +75,10 @@
       const entry = { id: message.id, role: message.author?.role ?? null, channel: typeof message.channel === 'string' ? message.channel : null,
         text: Array.isArray(parts) && typeof parts[0] === 'string' ? parts[0] : '', status: typeof message.status === 'string' ? message.status : null,
         endTurn: typeof message.end_turn === 'boolean' ? message.end_turn : null };
-      return { ...state, byId: { ...state.byId, [entry.id]: entry }, order: state.order.includes(entry.id) ? state.order : [...state.order, entry.id], current: entry.id };
+      return { ...state, byId: { ...state.byId, [entry.id]: entry }, order: state.order.includes(entry.id) ? state.order : [...state.order, entry.id],
+        // A message without `parts` (thoughts, editable context) takes none of the patches that follow: the page's own data holds
+        // them in the text message opened before (live 23.12, pro100).
+        current: Array.isArray(parts) ? entry.id : state.current };
     }
     let ops;
     if (Array.isArray(v)) ops = v.filter(op => op && typeof op === 'object');
@@ -116,6 +120,9 @@
       return texts.map((text, index) => ['answer', { conversationId, messageId: m.id, channel: m.channel, status: m.status, endTurn: m.endTurn, complete,
         part: index + 1, parts: texts.length, text }]);
     });
+  // Pure: the assistant messages of the stream that carry no text (thoughts, editable context). The page may name one of them
+  // as the end of the turn (`current_message_id`) while the answer sits in the text message before it (live 23.12, pro100).
+  const silentMessages = state => state.order.map(id => state.byId[id]).filter(m => m.role === 'assistant' && !m.text).map(m => m.id);
   // Pure: the prompt of the turn as the stream names it: the newest user message with text (the id the page gave it).
   const promptEvents = (conversationId, state) => {
     const prompt = state.order.map(id => state.byId[id]).filter(m => m.role === 'user' && m.text).pop();
@@ -123,7 +130,7 @@
     const texts = pieces(prompt.text);
     return texts.map((text, index) => ['prompt', { conversationId, messageId: prompt.id, part: index + 1, parts: texts.length, text }]);
   };
-  Object.defineProperty(root, '__bezbrowserChatgptNetworkAnswers', { value: { emptyAnswers, reduceAnswers, answerEvents, promptEvents, wsTurnMessages } });
+  Object.defineProperty(root, '__bezbrowserChatgptNetworkAnswers', { value: { emptyAnswers, reduceAnswers, answerEvents, promptEvents, wsTurnMessages, silentMessages } });
 
   // Pure: the chat a request body names (`conversation_id` of a follow-up turn); null for a new chat or anything else.
   const bodyChatId = body => {
@@ -188,6 +195,9 @@
       for (const [name, data] of next.emits) bezbrowser.emit(name, data);
       if (line.includes('"input_message"')) sendPrompt();
     };
+    // A stream that does not end is said so, with the state of the page, instead of silence.
+    const stalled = setTimeout(() => { if (!answer.finished) bezbrowser.emit('stream_stalled', { conversationId: state.conversationId, after_ms: STALL_MS, visibility: root.document?.visibilityState ?? null }); }, STALL_MS);
+    let failure = null;
     try {
       for (;;) {
         const { value, done } = await reader.read();
@@ -197,11 +207,22 @@
         while ((cut = buffer.indexOf('\n')) >= 0) { feed(buffer.slice(0, cut)); buffer = buffer.slice(cut + 1); }
       }
       if (buffer) feed(buffer);
-    } catch { state = { ...state, reason: 'aborted' }; }
+    } catch (error) {
+      state = { ...state, reason: 'aborted' };
+      failure = error;
+    }
+    clearTimeout(stalled);
     const { conversationId, reason } = state;
     // The text of the answer, before `done` can announce its end: whatever the stream carried, complete or not.
     sendPrompt();
-    if (conversationId) for (const [name, data] of answerEvents(conversationId, answers)) bezbrowser.emit(name, data);
+    const events = conversationId ? answerEvents(conversationId, answers) : [];
+    for (const [name, data] of events) bezbrowser.emit(name, data);
+    // Why the stream ended, when it ended badly. The page cancels its clone of the stream after `[DONE]` in every turn (an
+    // AbortError, live 23.12): with a whole answer in hand that is the normal end, not a failure.
+    if (failure && !events.some(([, data]) => data.complete)) {
+      bezbrowser.emit('stream_error', { conversationId, name: String(failure?.name ?? 'Error').slice(0, 40), message: String(failure?.message ?? failure).slice(0, 120), visibility: root.document?.visibilityState ?? null });
+    }
+    if (conversationId) { const quiet = silentMessages(answers); if (quiet.length) bezbrowser.emit('silent', { conversationId, ids: quiet }); }
     if (reason !== 'aborted') { finish(answer, { reason, status: response.status }); return; }
     bezbrowser.emit('stream_end', { conversationId, reason });
     if (!answer.finished) setTimeout(() => finish(answer, { reason, status: response.status, uncertain: true }), ABORT_GRACE_MS);

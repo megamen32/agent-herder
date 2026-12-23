@@ -29,6 +29,21 @@ fn a_cold_queue_send_is_accepted_and_journaled_once() {
     assert_eq!(journal.sessions.values().filter(|s| s.as_str() == FREE).count(), 1);
 }
 
+/// The native store keeps the registered root, with its trailing slash, as the directory.
+#[test]
+fn a_cold_queue_send_reaches_a_session_stored_with_a_trailing_slash() {
+    let fixture = Fixture::new();
+    let root = format!("{}/", fixture.cwd.display());
+    register_projects(&fixture.server_root(), &[("proj-work", &root)]);
+    let db = rusqlite::Connection::open(fixture.native_db()).unwrap();
+    db.execute("update session set directory=?1 where id=?2", [root.as_str(), FREE]).unwrap();
+    drop(db);
+    let fake = Fake::spawn(&fixture.server_root(), Scenario { cold: true, ..Scenario::default() });
+    let (_, replies) = run_writer(&fixture, &[queue_send(FREE, "i1")]);
+    assert_eq!(replies[0]["result"]["ok"], true, "{}", replies[0]);
+    assert_eq!(fake.sends(), 1);
+}
+
 #[test]
 fn a_connection_lost_after_the_send_stays_pending_and_is_not_repeated() {
     let fixture = Fixture::new();
@@ -49,6 +64,43 @@ fn a_connection_lost_after_the_send_stays_pending_and_is_not_repeated() {
     assert_eq!(replies[0]["error"]["code"], -32000, "{}", replies[0]);
     assert_eq!(second.subscribes(), 0, "no boundary crossing for a repeated input");
     assert_eq!(second.sends(), 0);
+}
+
+/// ZCode 4.1.2 answers `failed` when the session's model is gone. Nothing ran, so the caller
+/// gets the reason, and the journal does not stay closed for the next message.
+#[test]
+fn a_send_the_native_server_refuses_names_its_reason_and_does_not_block_the_next_one() {
+    for cold in [false, true] {
+        let fixture = Fixture::new();
+        let fake = Fake::spawn(&fixture.server_root(), Scenario { cold, refuse_first_send: true, ..Scenario::default() });
+        let (_, replies) = run_writer(&fixture, &[queue_send(FREE, "i1"), queue_send(FREE, "i2")]);
+        let refused = &replies[0]["error"];
+        assert_eq!(refused["code"], -32000, "cold {cold}: {refused}");
+        assert!(refused["data"]["reason"].as_str().unwrap().contains("modelUnavailable"), "cold {cold}: {refused}");
+        assert_eq!(replies[1]["result"]["ok"], true, "cold {cold}: {}", replies[1]);
+        assert_eq!(fake.sends(), 2, "cold {cold}");
+        assert!(fixture.journal().pending.is_none(), "cold {cold}");
+    }
+}
+
+/// The message appears in the native store seconds after the answer. The wait for its id must not
+/// hold the journal lock, or every other process is refused meanwhile.
+#[test]
+fn the_journal_stays_readable_while_a_send_waits_for_its_message() {
+    for cold in [false, true] {
+        let fixture = Fixture::new();
+        let stored_after = Some(std::time::Duration::from_secs(3));
+        let fake = Fake::spawn(&fixture.server_root(), Scenario { cold, store_inputs_after: stored_after, ..Scenario::default() });
+        std::thread::scope(|scope| {
+            let send = scope.spawn(|| run_writer(&fixture, &[queue_send(FREE, "i1")]).1);
+            while fake.sends() == 0 && !send.is_finished() {
+                std::thread::yield_now();
+            }
+            fixture.journal();
+            let reply = &send.join().unwrap()[0];
+            assert!(reply["result"]["nativeInputMessageId"].is_string(), "cold {cold}: {reply}");
+        });
+    }
 }
 
 #[test]
@@ -196,4 +248,27 @@ fn a_cold_send_with_an_attachment_without_a_path_is_refused_before_the_journal_a
     let journal = fixture.journal();
     assert!(journal.pending.is_none(), "{journal:?}");
     assert_eq!(journal.sessions.values().filter(|s| s.as_str() == FREE).count(), 1, "{journal:?}");
+}
+
+/// ZCode answers `Session is not active` to both message reads of a session that is not loaded.
+/// Its history is still in the native store, and that is what the caller gets.
+#[test]
+fn the_messages_of_an_unloaded_session_are_read_from_the_native_store() {
+    let fixture = Fixture::new();
+    index_task(&fixture.home, FREE, &fixture.cwd);
+    store_history(&fixture.native_db(), FREE, &["first", "second", "third"]);
+    let fake = Fake::spawn(&fixture.server_root(), Scenario { cold: true, ..Scenario::default() });
+    let read = |id: u64, limit: u64| {
+        json!({"jsonrpc":"2.0","id":id,"method":"getSessionMessages","params":{"id":FREE,"limit":limit}})
+    };
+    let (_, replies) = run_writer(&fixture, &[read(3, 50), read(4, 2)]);
+    let texts = |reply: &Value| -> Vec<String> {
+        let rows = reply["result"].as_array().unwrap_or_else(|| panic!("{reply}"));
+        rows.iter().map(|row| row["text"].as_str().unwrap().to_owned()).collect()
+    };
+    assert_eq!(texts(&replies[0]), ["first", "second", "third"]);
+    assert_eq!(texts(&replies[1]), ["second", "third"], "the newest page, oldest first");
+    assert_eq!(replies[0]["result"][0]["role"], "user");
+    assert_eq!(replies[0]["result"][1]["role"], "assistant");
+    assert_eq!(fake.subscribes(), 0, "a read never loads the session");
 }

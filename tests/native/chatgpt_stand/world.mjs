@@ -1,0 +1,262 @@
+// One process: a fake chatgpt.com whose page sends like the real one (POST /backend-api/f/conversation, SSE
+// delta), the Chrome that shows it, and a bezbrowser bridge with leases and page-script events. Every herder
+// process reaches the same bridge through proxy.mjs, so they share tabs, leases and events as in production.
+// Usage: node world.mjs <state dir>. Flag files in the state dir: drop-events (the end of a turn is lost),
+// drop-notice (and the bridge says that it dropped events),
+// stale (the page's query cache no longer gets new turns), cut / cut-half (the site cuts the stream of an answer after
+// its last line or in the middle, and nothing names the end of the turn), busy (tab ids another program holds). stdin: {"tab":103,"js":"..."} evaluates in a tab,
+// {"open":url} opens a tab nobody leases, {"close":103} closes one,
+// {"lease_over":103} the script of the tab belongs to a lease that is over (another process read the chat).
+// README.md describes the chain run.
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID, X509Certificate } from "node:crypto";
+import { mkdtempSync, readFileSync, appendFileSync, existsSync, rmSync } from "node:fs";
+import { createServer as https } from "node:https";
+import { createServer as net } from "node:net";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright-core");
+const dir = process.argv[2];            // state directory
+const MODE = process.env.BRIDGE ?? "0.8.4"; // or 0.8.3: a claim always makes a new lease; no lease = events lost
+const flag = name => existsSync(join(dir, name));
+const log = (kind, data) => appendFileSync(join(dir, "world.jsonl"), JSON.stringify({ t: Date.now(), kind, ...data }) + "\n");
+const account = "acct-fixture", user = "user-fixture";
+const scope = createHash("sha256").update(account).digest("hex");
+const chats = new Map(); // id -> rows
+let sends = 0;
+
+// ---- the model
+function reply(text) {
+  if (text.includes("Извлеки из данных цель")) return "Выполнить три шага, по одному за ответ: река, дерево, планета. После третьего шага написать «ГОТОВО».";
+  if (text.includes("Проверь последний результат")) {
+    const result = /"executor_model_result":"((?:[^"\\]|\\.)*)"/.exec(text)?.[1] ?? "";
+    if (result.includes("ГОТОВО")) return '<escape>{"verdict":"done","next_prompt":null,"reason":null}</escape>';
+    const next = result.includes("ШАГ 2") ? 3 : 2;
+    return `<escape>{"verdict":"continue","next_prompt":"Выполни только шаг ${next}.","reason":null}</escape>`;
+  }
+  if (/шаг 3/.test(text) && !text.includes("/autopilot")) return "Марс.\n\nШАГ 3 ГОТОВ\n\nГОТОВО";
+  if (/шаг 2/.test(text) && !text.includes("/autopilot")) return "Дуб.\n\nШАГ 2 ГОТОВ";
+  if (text.includes("/autopilot")) return "Волга.\n\nШАГ 1 ГОТОВ";
+  return "ГОТОВ";
+}
+function conversation(id) {
+  const mapping = {}; let parent = null;
+  for (const r of chats.get(id)) {
+    if (parent) mapping[parent].children.push(r.id);
+    mapping[r.id] = { id: r.id, parent, children: [], message: { id: r.id, author: { role: r.role }, create_time: r.time, channel: r.role === "assistant" ? "final" : null,
+      content: { content_type: "text", parts: [r.text] }, metadata: { model_slug: "gpt-6-2" }, status: "finished_successfully", end_turn: r.role === "assistant" ? true : null, recipient: "all" } };
+    parent = r.id;
+  }
+  return { conversation_id: id, id, title: "Fixture " + id.slice(0, 4), current_node: parent, mapping, is_generating: false };
+}
+const inventory = () => ({ offset: 0, total: chats.size, items: [...chats].map(([id, rows]) => ({ id, title: "Fixture " + id.slice(0, 4), create_time: rows[0].time, update_time: rows.at(-1).time, async_status: 0 })).reverse() });
+
+// ---- the page (runs in Chrome)
+function pageMain(initial, sidebar, account) {
+  const form = document.querySelector("form"), box = document.querySelector("#prompt-textarea"), main = document.querySelector("main");
+  const send = form.querySelector("[data-testid=send-button]"), stop = form.querySelector("[data-stop]");
+  // Like the site: the button is in the page only while an answer runs.
+  const running = on => { stop.hidden = !on; if (on) form.append(stop); else stop.remove(); }; running(false);
+  const chatId = () => location.pathname.split("/")[2] || null;
+  // The page's query cache: filled when the chat loads, NOT when a turn arrives (as the live held tab did).
+  let cached = initial ? { data: initial, at: Date.now() } : null;
+  const client = { getQueryCache: () => ({ getAll: () => cached ? [{ queryKey: ["chatgpt-conversation", cached.data.conversation_id], isActive: () => true, state: { status: "success", fetchStatus: "idle", isInvalidated: false, dataUpdatedAt: cached.at, data: cached.data } }] : [] }) };
+  main["__reactFiber$fixture"] = { memoizedProps: { client }, return: null };
+  window.__reactRouterDataRouter = { state: { loaderData: { root: { sidebarHistory: { accountId: account, chats: Promise.resolve(sidebar) } } } } };
+  const append = (role, id, text) => {
+    const el = document.createElement("article"); el.dataset.messageAuthorRole = role; el.dataset.messageId = id;
+    if (role === "user") {
+      // Like the site: a long prompt is folded under a button, whose label is part of the bubble's text.
+      const bubble = document.createElement("div"); bubble.dataset.userMessageBubble = ""; bubble.style.whiteSpace = "pre-wrap"; bubble.append(text);
+      if (text.length > 300) { const more = document.createElement("button"); more.type = "button"; more.style.display = "block"; more.textContent = "Показать ещё"; bubble.append(more); }
+      el.append(bubble);
+    } else el.textContent = text;
+    if (role === "user") el.dataset.acceptedPromptId = id; else el.dataset.finalResponse = "";
+    main.append(el); return el;
+  };
+  if (initial) { const path = []; for (let c = initial.current_node; c; c = initial.mapping[c].parent) path.unshift(initial.mapping[c].message); for (const m of path) append(m.author.role, m.id, m.content.parts[0]); }
+  // Like the site's editor: one paragraph per line.
+  document.execCommand("defaultParagraphSeparator", false, "p");
+  const blank = () => { box.innerHTML = "<p><br></p>"; }; blank();
+  const typed = () => [...box.childNodes].map(n => n.textContent).join("\n").trim();
+  const controls = () => { send.disabled = !box.innerText.trim(); };
+  // The site's editor redraws whatever the browser inserted as its own paragraphs.
+  const normalize = () => {
+    const nodes = [...box.childNodes]; const plain = n => n.tagName === "P" && [...n.childNodes].every(c => c.nodeType === 3 || c.tagName === "BR" && n.childNodes.length === 1);
+    if (nodes.length && nodes.every(plain)) return;
+    const lines = [[]]; const walk = n => { if (n.nodeType === 3) lines.at(-1).push(n.data); else if (n.tagName === "BR") lines.push([]); else { const block = n.tagName !== "SPAN"; if (block && lines.at(-1).length) lines.push([]); [...n.childNodes].forEach(walk); } };
+    for (const n of nodes) { const only = n.childNodes?.length === 1 && n.firstChild.tagName === "BR"; if (n.nodeType === 1 && n.tagName !== "BR" && lines.at(-1).started) lines.push([]); if (!only) walk(n); lines.at(-1).started = true; }
+    box.replaceChildren(...lines.map(l => { const p = document.createElement("p"); const t = l.join(""); t ? p.append(t) : p.append(document.createElement("br")); return p; }));
+    const sel = getSelection(); sel.selectAllChildren(box.lastChild); sel.collapseToEnd();
+  };
+  box.addEventListener("input", normalize, { capture: true });
+  box.oninput = controls; controls();
+  form.onsubmit = async event => {
+    event.preventDefault(); if (send.disabled) return;
+    const text = typed(), id = crypto.randomUUID();
+    blank(); controls(); append("user", id, text); running(true);
+    const response = await window.fetch("/backend-api/f/conversation", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "next", ...(chatId() ? { conversation_id: chatId() } : {}), messages: [{ id, author: { role: "user" }, content: { content_type: "text", parts: [text] } }] }) });
+    // A stream the site cut is read as far as it came.
+    let body = ""; try { for await (const part of response.body.pipeThrough(new TextDecoderStream())) body += part; } catch {}
+    const chat = /"conversation_id":"([^"]+)"/.exec(body)[1];
+    const fixture = body.split("\n").filter(l => l.includes('"type":"fixture"')).map(l => JSON.parse(l.slice(6)))[0];
+    const answer = fixture.fixture_answer; if (fixture.fresh) cached = { data: fixture.fresh, at: Date.now() };
+    if (!chatId()) history.replaceState({}, "", "/c/" + chat);
+    append("assistant", answer.id, answer.text); running(false);
+  };
+}
+function render(id) {
+  const args = JSON.stringify([id && chats.has(id) ? conversation(id) : null, inventory(), account]).replaceAll("<", "\\u003c");
+  return `<!doctype html><html data-theme-account-id="${account}" data-theme-user-id="${user}"><meta charset="utf-8"><title>Fixture</title><main></main>
+  <form><div id="prompt-textarea" contenteditable="true" role="textbox" data-composer-markdown style="min-height:20px;white-space:pre-wrap"></div>
+  <input id="upload-files" type="file" multiple hidden><button id="composer-submit-button" data-testid="send-button" aria-label="Send message" type="submit">Send</button>
+  <button type="button" data-stop data-testid="stop-button" aria-label="Stop generating" hidden>Stop</button></form><script>(${pageMain})(...${args})</script></html>`;
+}
+const requests = {};
+async function serve(q, s) {
+  const { pathname: p } = new URL(q.url, "https://chatgpt.com"); requests[p.replace(/[0-9a-f-]{36}/, ":id")] = (requests[p.replace(/[0-9a-f-]{36}/, ":id")] ?? 0) + 1;
+  const json = (b, c = 200) => s.writeHead(c, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(b));
+  if (q.method === "GET" && (p === "/" || p.startsWith("/c/"))) { log("document", { p }); return s.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(render(p === "/" ? null : p.slice(3))); }
+  if (p === "/chat") return s.writeHead(302, { location: "/" }).end();
+  if (p === "/favicon.ico") return s.writeHead(204).end();
+  if (p === "/api/auth/session") { log("own-request", { p }); return json({ account: { id: account }, user: { id: user }, accessToken: "local" }); }
+  if (p === "/backend-api/conversations") { log("own-request", { p }); return json(inventory()); }
+  const read = p.match(/^\/backend-api\/conversations?\/([^/]+)$/);
+  if (read) { log("own-request", { p }); return chats.has(read[1]) ? json(conversation(read[1])) : json({}, 404); }
+  if (q.method === "POST" && p === "/backend-api/f/conversation") {
+    const chunks = []; for await (const c of q) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks)); const m = body.messages[0]; const text = m.content.parts[0];
+    const id = body.conversation_id ?? randomUUID(); sends++;
+    if (!chats.has(id)) chats.set(id, []);
+    const answer = { id: randomUUID(), text: reply(text) };
+    log("send", { chat: id, message: m.id, answer: answer.id, text: text.slice(0, 90), reply: answer.text.slice(0, 90) });
+    chats.get(id).push({ id: m.id, role: "user", text, time: Date.now() / 1000 });
+    s.writeHead(200, { "content-type": "text/event-stream" });
+    const line = d => s.write("data: " + (typeof d === "string" ? d : JSON.stringify(d)) + "\n\n");
+    line({ type: "resume_conversation_token", conversation_id: id });
+    line({ type: "input_message", input_message: { id: m.id }, conversation_id: id });
+    const message = { id: answer.id, author: { role: "assistant" }, channel: "final", status: "in_progress", end_turn: null, content: { content_type: "text", parts: [""] } };
+    line({ p: "", o: "add", v: { message, conversation_id: id } });
+    await new Promise(r => setTimeout(r, 1500));
+    const half = Math.ceil(answer.text.length / 2);
+    const cut = flag("cut-half"), fixture = () => line({ type: "fixture", fixture_answer: answer, fresh: flag("stale") ? null : conversation(id) });
+    line({ p: "/message/content/parts/0", o: "append", v: answer.text.slice(0, half) }); if (!cut) line({ v: answer.text.slice(half) });
+    if (!cut) line({ p: "", o: "patch", v: [{ p: "/message/status", o: "replace", v: "finished_successfully" }, { p: "/message/end_turn", o: "replace", v: true }] });
+    chats.get(id).push({ id: answer.id, role: "assistant", text: answer.text, time: Date.now() / 1000 });
+    if (cut || flag("cut")) { fixture(); return setTimeout(() => s.destroy(), 200); }
+    line({ type: "message_stream_complete", conversation_id: id }); fixture(); line("[DONE]"); return s.end();
+  }
+  log("unexpected", { m: q.method, p }); json({}, 404);
+}
+
+// ---- https + Chrome
+const tlsDir = mkdtempSync(join(dir, "tls-")); const key = join(tlsDir, "key.pem");
+const cert = execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", key, "-days", "1", "-subj", "/CN=chatgpt.com", "-addext", "subjectAltName=DNS:chatgpt.com"], { stdio: ["ignore", "pipe", "ignore"] });
+const web = https({ cert, key: readFileSync(key) }, (q, s) => serve(q, s).catch(e => { log("serve-error", { e: String(e.stack) }); try { s.writeHead(500).end(); } catch {} }));
+await new Promise(r => web.listen(0, "127.0.0.1", r));
+const spki = createHash("sha256").update(new X509Certificate(cert).publicKey.export({ type: "spki", format: "der" })).digest("base64");
+const browser = await chromium.launch({ executablePath: process.env.HERDER_FIXTURE_CHROMIUM || undefined, channel: process.env.HERDER_FIXTURE_CHROMIUM ? undefined : "chromium", headless: true, args: ["--no-sandbox", "--no-proxy-server", "--host-resolver-rules=MAP chatgpt.com:443 127.0.0.1:" + web.address().port + ", MAP * ~NOTFOUND", "--ignore-certificate-errors-spki-list=" + spki] });
+const context = await browser.newContext();
+// ---- the bridge
+const tabs = new Map(); // tabId -> {page, cdp, lease, fence}
+let nextTab = 100, seq = 0; const events = [], scripts = new Map(); let revision = 1;
+// The busy flag file lists tab ids that another program holds: its lease wins until the file is gone.
+const busy = id => flag("busy") && readFileSync(join(dir, "busy"), "utf8").split(/\s+/).includes(String(id));
+const live = t => busy(t.id) ? { leaseId: "someone", owner: "someone", client: "someone", until: Infinity } : t.lease && t.lease.until > Date.now() ? t.lease : null;
+async function addTab(page) {
+  const id = nextTab++; const cdp = await context.newCDPSession(page); const t = { id, page, cdp, lease: null, fence: 0, inject: new Map() }; tabs.set(id, t);
+  await cdp.send("Runtime.enable"); await cdp.send("Page.enable"); await cdp.send("Runtime.addBinding", { name: "__bzEmit" });
+  cdp.on("Runtime.bindingCalled", ({ name, payload }) => {
+    if (name !== "__bzEmit") return; const e = JSON.parse(payload);
+    // A script saved for a lease is heard only while that lease holds the tab (checked live on 0.8.4).
+    const bound = scripts.get(e.script)?.scope.leaseId;
+    const lost = (MODE === "0.8.3" && !live(t)) || (bound && live(t)?.leaseId !== bound) || (flag("drop-events") && ["answer", "done"].includes(e.name));
+    log("event", { tab: id, name: e.name, chat: e.data?.conversationId, lost });
+    if (lost && flag("drop-notice") && e.name === "done") events.push({ seq: ++seq, name: "bezbrowser.dropped", data: { count: 2 }, tabId: id, browserId: "fixture-browser", ts: Date.now() });
+    if (!lost) events.push({ seq: ++seq, script: e.script, name: e.name, data: e.data, tabId: id, browserId: "fixture-browser", ts: Date.now() });
+  });
+  page.on("close", () => tabs.delete(id)); page.on("dialog", d => d.dismiss().catch(() => {}));
+  return t;
+}
+const ok = p => ({ content: [{ type: "text", text: JSON.stringify(p) }], structuredContent: p, isError: false });
+const bad = (code, message = code, details) => { const p = { error: { code, message, ...(details ? { details } : {}) } }; return { content: [{ type: "text", text: JSON.stringify(p) }], structuredContent: p, isError: true }; };
+const row = t => { const l = live(t); return { id: t.id, tabId: t.id, windowId: 1, browserId: "fixture-browser", url: t.page.url(), title: "", active: false, leased: !!l, ...(l ? { owner: l.owner, leaseId: l.leaseId, lease: { leaseId: l.leaseId, owner: l.owner, tabId: t.id, fence: t.fence } } : {}) }; };
+function claim(t, a, client) {
+  const cur = live(t); const same = cur && (a.leaseId === cur.leaseId || cur.client === client && cur.owner === (a.owner ?? "agent"));
+  if (cur && !same && !a.force) { if (MODE !== "0.8.3") return bad("TAB_LEASED", "tab is leased", { owner: cur.owner, holder: cur.client }); }
+  t.lease = same && MODE !== "0.8.3" ? { ...cur, until: Date.now() + (a.ttlMs ?? 300000) } : { leaseId: randomUUID(), owner: a.owner ?? "agent", client, until: Date.now() + (a.ttlMs ?? 300000) };
+  if (!same || MODE === "0.8.3") t.fence++;
+  return ok({ lease: { leaseId: t.lease.leaseId, owner: t.lease.owner, tabId: t.id, fence: t.fence }, sessionId: "s-" + client, tab: row(t) });
+}
+async function call(name, a, client) {
+  if (a.browserId !== undefined && a.browserId !== "fixture-browser") return bad("ROUTE_MISMATCH");
+  if (name === "browser_status") return ok({ browsers: [{ browserId: "fixture-browser", connected: true, userScripts: "available" }] });
+  if (name === "browser_profiles") return ok({ profiles: [{ browserId: "fixture-browser" }] });
+  if (name === "browser_script_list") return ok([...scripts.values()].map(({ code, ...s }) => s));
+  if (name === "browser_script_get") return scripts.has(a.name) ? ok(scripts.get(a.name)) : bad("SCRIPT_NOT_FOUND");
+  if (name === "browser_script_delete") { scripts.delete(a.name); for (const t of tabs.values()) { const i = t.inject.get(a.name); if (i) { t.inject.delete(a.name); await t.cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: i }).catch(() => {}); } } return ok({ deleted: true }); }
+  if (name === "browser_script_events") {
+    const limit = a.limit ?? 100; const hit = events.filter(e => e.seq > (a.since ?? 0) && (!a.script || e.script === a.script) && (a.tabId === undefined || e.tabId === a.tabId)).slice(0, limit);
+    return ok({ events: hit, next: hit.length ? hit.at(-1).seq : Math.max(a.since ?? 0, 0) });
+  }
+  if (name === "browser_script_save") {
+    const t = a.scope?.tabId !== undefined ? tabs.get(a.scope.tabId) : [...tabs.values()].find(t => live(t)?.leaseId === a.scope?.leaseId);
+    if (!t || Object.keys(a.scope ?? {}).length !== 1) return bad("INVALID_SCOPE");
+    const src = `(()=>{const bezbrowser={emit:(name,data)=>globalThis.__bzEmit?.(JSON.stringify({script:${JSON.stringify(a.name)},name,data}))};if(location.origin!=="https://chatgpt.com")return;${a.code}\n})()`;
+    const old = t.inject.get(a.name); if (old) await t.cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: old });
+    t.inject.set(a.name, (await t.cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: src })).identifier);
+    scripts.set(a.name, { name: a.name, code: a.code, scope: { browserId: "fixture-browser", tabId: t.id, ...(a.scope.leaseId ? { leaseId: a.scope.leaseId } : {}) }, updatedAt: Date.now() });
+    return ok({ revision: ++revision, armed: a.scope.leaseId !== undefined });
+  }
+  if (name === "browser_tabs") {
+    if (a.action === "list" || !a.action) return ok({ browserId: "fixture-browser", tabs: [...tabs.values()].map(row), leases: [...tabs.values()].filter(live).map(t => ({ tabId: t.id, owner: t.lease.owner, leaseId: t.lease.leaseId })) });
+    if (a.action === "create") { const page = await context.newPage(); const t = await addTab(page); if (a.url && a.url !== "about:blank") page.goto(a.url).catch(() => {}); const c = claim(t, a, client).structuredContent; return ok({ tab: { ...row(t), url: a.url ?? "about:blank" }, lease: c.lease, sessionId: c.sessionId }); }
+    if (a.action === "close") { const t = tabs.get(a.tabId); if (!t) return bad("TAB_NOT_FOUND"); await t.page.close(); return ok({ closed: true }); }
+    return bad("UNSUPPORTED_ACTION");
+  }
+  const t = tabs.get(a.tabId); if (!t) return bad("TAB_NOT_FOUND");
+  if (name === "browser_tab_claim") return claim(t, a, client);
+  if (name === "browser_tab_release") { const l = live(t); if (l && a.leaseId && l.leaseId !== a.leaseId) return bad("LEASE_INVALID"); t.lease = null; return ok({ released: !!l }); }
+  const l = live(t); if (a.leaseId && l?.leaseId !== a.leaseId) return bad("LEASE_INVALID", "stale lease");
+  if (name === "browser_tab_label_set") return ok({ bound: true });
+  try {
+    if (name === "browser_cdp") { const r = await t.cdp.send(a.method, a.params ?? {}); if (process.env.TRACE) { const x = String(a.params?.expression ?? JSON.stringify(a.params ?? {})), k = a.method + x.slice(0, 60) + "…" + x.slice(-260) + " => " + JSON.stringify(r).slice(0, 500); if (k !== t.last) { t.last = k; log("cdp", { tab: t.id, k }); }
+      if (x.includes('"op":"fill"') && r.result?.value?.value === false || x.includes('"op":"fill"') && JSON.stringify(r).includes("false")) log("fill-refused", { tab: t.id, html: await t.page.evaluate(() => document.querySelector("#prompt-textarea").innerHTML), inner: await t.page.evaluate(() => document.querySelector("#prompt-textarea").innerText), req: x.slice(-1500) }); } return ok(r); }
+    if (name === "browser_evaluate") return ok(await t.cdp.send("Runtime.evaluate", { expression: a.expression, returnByValue: true, awaitPromise: a.awaitPromise ?? true }));
+    if (name === "browser_type") {
+      if (a.selector) { const f = await t.page.evaluate(([s, c]) => { const e = document.querySelector(s); if (!e) return false; e.focus(); if (c) { document.execCommand("selectAll"); document.execCommand("delete"); } return true; }, [a.selector, !!a.clear]); if (!f) return bad("SELECTOR_NOT_FOUND"); }
+      if (a.text) await t.cdp.send("Input.insertText", { text: a.text }); return ok({ typed: true });
+    }
+    if (name === "browser_key") { const k = { key: a.key, code: a.code ?? a.key, modifiers: a.modifiers ?? 0, windowsVirtualKeyCode: a.key === "Enter" ? 13 : 0 }; await t.cdp.send("Input.dispatchKeyEvent", { type: "keyDown", ...k, ...(a.key === "Enter" ? { text: "\r" } : {}) }); await t.cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...k }); return ok({ sent: true }); }
+  } catch (e) { return bad("CDP_ERROR", String(e.message)); }
+  log("unknown-tool", { name }); return bad("UNKNOWN_TOOL", name);
+}
+let clients = 0;
+const bridge = net(socket => {
+  const conn = ++clients; let client = "c" + conn;
+  const out = m => socket.write(JSON.stringify(m) + "\n");
+  let queue = Promise.resolve();
+  socket.on("error", () => {});
+  createInterface({ input: socket }).on("line", line => { queue = queue.then(async () => {
+    const m = JSON.parse(line); if (m.hello) { client = m.hello + "#" + conn; return; }
+    if (m.id === undefined) return;
+    if (m.method === "initialize") return out({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: m.params?.protocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "bezbrowser", version: MODE } } });
+    if (m.method === "tools/list") return out({ jsonrpc: "2.0", id: m.id, result: { tools: [] } });
+    if (m.method !== "tools/call") return out({ jsonrpc: "2.0", id: m.id, result: {} });
+    const { name, arguments: a = {} } = m.params; const at = Date.now();
+    const result = await call(name, a, client).catch(e => bad("FAKE_INTERNAL", String(e.stack)));
+    if (!["browser_script_events", "browser_tabs"].includes(name) || result.isError || a.action === "create" || a.action === "close") log("tool", { client, name, action: a.action, tab: a.tabId ?? result.structuredContent?.tab?.tabId, owner: a.owner, ms: Date.now() - at, ok: !result.isError, code: result.structuredContent?.error?.code, msg: result.isError ? result.structuredContent.error.message.slice(0, 200) : undefined });
+    out({ jsonrpc: "2.0", id: m.id, result });
+  }); });
+});
+createInterface({ input: process.stdin }).on("line", async l => { const m = JSON.parse(l);
+  if (m.open) { const t = await addTab(await context.newPage()); await t.page.goto(m.open); return console.log(JSON.stringify(t.id)); } // a tab somebody else opened
+  if (m.lease_over) { const own = scripts.get(`herder-chatgpt-network-${m.lease_over}`); own.scope.leaseId = "over"; tabs.get(m.lease_over).lease = null; return console.log("true"); }
+  if (m.close) { await tabs.get(m.close).page.close(); return console.log("true"); }
+  const t = tabs.get(m.tab); console.log(JSON.stringify((await t.page.evaluate(m.js).catch(e => String(e))) ?? null)); });
+const sock = join(dir, "bridge.sock"); rmSync(sock, { force: true });
+await new Promise(r => bridge.listen(sock, r));
+const home = await addTab(await context.newPage()); await home.page.goto("https://chatgpt.com/");
+console.log(JSON.stringify({ ready: true, scope, sock }));
+const stop = async () => { await browser.close().catch(() => {}); process.exit(0); };
+process.on("SIGTERM", stop); process.on("SIGINT", stop);

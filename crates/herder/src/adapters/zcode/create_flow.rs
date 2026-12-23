@@ -18,7 +18,7 @@ use crate::{
         create_args::{SessionRequest, rename_args, session_args, session_id, validate_request},
         create_mcp::gptadmin_mcp_servers,
         create_model::verify_pin,
-        create_project::{not_open_as_project, resolve_project_id},
+        create_project::{NativeProject, not_open_as_project, resolve_project},
     },
     application::target::NativeCreateOutcome,
 };
@@ -40,7 +40,7 @@ fn refused(reason: impl Into<String>) -> NativeCreateOutcome {
 
 /// Everything a create request needs from the native side before the single write.
 pub(crate) struct Prepared {
-    pub(crate) project_id: String,
+    pub(crate) project: NativeProject,
     pub(crate) mcp_servers: Vec<Value>,
     pub(crate) model: Option<Value>,
 }
@@ -54,7 +54,7 @@ pub(crate) async fn prepare<T: ZcodeCreateTransport>(
         .call("project", "readTree", json!([]))
         .await
         .map_err(|_| "ZCode native project mapping is unavailable".to_owned())?;
-    let project_id = resolve_project_id(&tree, request.workspace_path)
+    let project = resolve_project(&tree, request.workspace_path)
         .map_err(|reason| not_open_as_project(request.workspace_path, reason))?;
     let directory = transport
         .call(
@@ -77,7 +77,7 @@ pub(crate) async fn prepare<T: ZcodeCreateTransport>(
         }
     };
     Ok(Prepared {
-        project_id,
+        project,
         mcp_servers,
         model,
     })
@@ -113,7 +113,8 @@ pub async fn create_once<T: ZcodeCreateTransport>(
         workspace: request.workspace_path,
         request_key: request.request_key,
         title: request.title,
-        project_id: &prepared.project_id,
+        project_root: &prepared.project.root,
+        project_id: &prepared.project.id,
         mcp_servers: &prepared.mcp_servers,
         model: prepared.model.as_ref(),
     });

@@ -48,6 +48,41 @@ pub(super) fn is_held(browser: &str, tab: u64) -> bool {
     held().lock().is_ok_and(|map| map.contains_key(&(browser.to_owned(), tab)))
 }
 
+/// Whether a turn of `chat` keeps a tab of this browser. A poll of the runner (a status, a read) must not claim that tab:
+/// every claim is a new lease (fence + 1), and the page script's events emitted while the lease changes are lost
+/// (live 23.12: the `done` of the leader chat fell into a churn of reads every 0.2–6 s).
+pub(in crate::adapters::browser) fn chat_held(browser: &str, chat: &str) -> bool {
+    // The one page read that settles a stuck turn is allowed to claim the tab.
+    if SETTLING.try_with(|_| ()).is_ok() {
+        return false;
+    }
+    held().lock().is_ok_and(|map| map.iter().any(|((held_browser, _), hold)| held_browser == browser && hold.chat == chat && hold.deadline > Instant::now()))
+}
+
+tokio::task_local! {
+    static SETTLING: ();
+}
+
+/// Runs `work` as the settling read of a stuck turn: `chat_held` says no inside it.
+pub(in crate::adapters::browser) async fn settling<F: std::future::Future>(work: F) -> F::Output {
+    SETTLING.scope((), work).await
+}
+
+/// `chat_held`, and the page's script says the turn runs (its `conversation` event is the last of the chat): only then are
+/// polls kept off the tab. A hold whose script is silent (not armed, a fixture) protects nothing: polls go on as before.
+pub(in crate::adapters::browser) async fn turn_protected(mcp: Arc<dyn crate::application::browser_chat_parent::BrowserMcp + Send + Sync>, browser: &str, chat: &str) -> bool {
+    chat_held(browser, chat) && super::super::ring_turn::of(mcp, browser, chat).await.is_some_and(|(label, at)| protects(label, at, chrono::Utc::now().timestamp_millis().max(0) as u64))
+}
+
+/// How long a running turn keeps reads off its tab. A turn whose end was lost and could not be proved must not hide the
+/// chat until the hold ends: after this the page is read again, running or not.
+const PROTECT_MS: u64 = 5 * 60_000;
+
+/// Pure: a turn with this word, started at `at`, still keeps reads off its tab.
+fn protects(label: &str, at: u64, now_ms: u64) -> bool {
+    label == "running" && now_ms.saturating_sub(at) < PROTECT_MS
+}
+
 fn register(browser: &str, tab: u64, chat: &str, since_ms: u64, now: Instant) -> bool {
     let Ok(mut map) = held().lock() else { return false };
     map.retain(|_, hold| hold.deadline > now);
@@ -57,6 +92,16 @@ fn register(browser: &str, tab: u64, chat: &str, since_ms: u64, now: Instant) ->
     }
     map.insert(key, Held { chat: chat.to_owned(), since_ms, deadline: now + LIMIT });
     true
+}
+
+/// Test doors: another module's test marks a turn as held without a live connection.
+#[cfg(test)]
+pub(in crate::adapters::browser) fn hold_for_test(browser: &str, tab: u64, chat: &str) {
+    register(browser, tab, chat, 1, Instant::now());
+}
+#[cfg(test)]
+pub(in crate::adapters::browser) fn release_for_test(browser: &str, tab: u64) {
+    forget(browser, tab);
 }
 
 fn forget(browser: &str, tab: u64) {
@@ -79,7 +124,7 @@ impl PageConnection {
         }
         let (mcp, browser, tab, chat, session, owner, lease_id) = (mcp.clone(), browser_id.clone(), *tab, chat.to_owned(), session_id.clone(), lease.owner.clone(), lease.id.clone());
         tokio::spawn(async move {
-            let mut lease = BezbrowserLease { id: lease_id, owner, expires_at: Instant::now() + LEASE_TTL };
+            let mut lease = BezbrowserLease { id: lease_id, owner, expires_at: Instant::now() + LEASE_TTL, user: super::lease_users::LeaseUser::none() };
             loop {
                 tokio::time::sleep(POLL).await;
                 let (deadline, since) = match held().lock().ok().and_then(|map| map.get(&(browser.clone(), tab)).map(|hold| (hold.deadline, hold.since_ms))) {
@@ -89,6 +134,10 @@ impl PageConnection {
                 let items = ring_events(mcp.clone(), &browser, &chat).await.unwrap_or_default();
                 if next(done_since(&items, &chat, since), Instant::now(), deadline) == Next::Release {
                     forget(&browser, tab);
+                    // An operation of the runner still uses the lease: its own close releases it.
+                    if super::lease_users::active(&browser, tab) {
+                        return;
+                    }
                     if renew_lease(&mcp, &browser, &session, tab, &mut lease).await.is_ok() {
                         let _ = call_mcp_blocking(mcp.clone(), "browser_tab_release", json!({"browserId": browser, "tabId": tab, "leaseId": lease.id})).await;
                     }
@@ -116,6 +165,13 @@ mod tests {
     }
 
     #[test]
+    fn table_only_a_running_turn_of_the_last_minutes_keeps_reads_away() {
+        for (label, now, expected) in [("running", 10, true), ("running", 10 + PROTECT_MS - 1, true), ("running", 10 + PROTECT_MS, false), ("ended", 10, false)] {
+            assert_eq!(protects(label, 10, now), expected, "{label} {now}");
+        }
+    }
+
+    #[test]
     fn only_a_done_of_this_chat_after_the_send_ends_the_hold() {
         let done = |chat: &str, ts: u64| serde_json::json!({"name": "done", "ts": ts, "data": {"conversationId": chat}});
         let other = "6b2b8c27-fab0-83e8-84e9-782dd4d8bd0d";
@@ -124,6 +180,27 @@ mod tests {
         assert!(!done_since(&[done(CHAT, 1_000)], CHAT, 9_000), "a done of an older turn");
         assert!(!done_since(&[done(other, 10_000)], CHAT, 9_000));
         assert!(!done_since(&[], CHAT, 9_000));
+    }
+
+    #[test]
+    fn a_chat_is_held_only_in_the_browser_and_for_the_chat_whose_turn_keeps_the_tab() {
+        let now = Instant::now();
+        assert!(register("browser-hold-chat", 5, CHAT, 5, now));
+        assert!(chat_held("browser-hold-chat", CHAT));
+        assert!(!chat_held("browser-hold-chat", "6b2b8c27-fab0-83e8-84e9-782dd4d8bd0d"), "another chat");
+        assert!(!chat_held("browser-hold-other", CHAT), "another browser");
+        forget("browser-hold-chat", 5);
+        assert!(!chat_held("browser-hold-chat", CHAT), "released");
+    }
+
+    #[tokio::test]
+    async fn the_settling_read_of_a_stuck_turn_may_claim_a_held_tab() {
+        let now = Instant::now();
+        assert!(register("browser-hold-settle", 6, CHAT, 5, now));
+        assert!(chat_held("browser-hold-settle", CHAT));
+        assert!(!settling(async { chat_held("browser-hold-settle", CHAT) }).await);
+        assert!(chat_held("browser-hold-settle", CHAT), "only inside the scope");
+        forget("browser-hold-settle", 6);
     }
 
     #[test]
@@ -169,7 +246,7 @@ mod tests {
             browser_id: browser.into(),
             session_id: "session".into(),
             tab,
-            lease: BezbrowserLease { id: "lease-1".into(), owner: "herder-chatgpt".into(), expires_at: Instant::now() + LEASE_TTL },
+            lease: BezbrowserLease { id: "lease-1".into(), owner: "herder-chatgpt".into(), expires_at: Instant::now() + LEASE_TTL, user: super::lease_users::LeaseUser::none() },
             created: false,
             reusable: false,
             identity: crate::adapters::cdp::CdpTargetIdentity { node_id: "n".into(), instance_id: "i".into(), browser_context_id: browser.into(), target_id: format!("bezbrowser-tab-{tab}") },

@@ -4,7 +4,7 @@ use crate::adapters::{
     zcode::cold_continuation::Preflight,
     zcode::cold_send,
     external_registry::Backend,
-    zcode::{admission, admission_read, send_attachments},
+    zcode::{admission, admission_read, directory::names, send_attachments},
 };
 use crate::application::adapter_lease::{Journal, Step, Store};
 use rusqlite::{Connection, OpenFlags};
@@ -36,7 +36,7 @@ pub(crate) fn draft(v: &Value, sid: &str, cwd: &str) -> Option<Value> {
     id(&model["providerId"])?;
     id(&model["modelId"])?;
     (s["sessionId"] == sid
-        && w["workspacePath"] == cwd
+        && names(&w["workspacePath"], cwd)
         && w.get("workspaceIdentity").is_none_or(|x| x == cwd)
         && s["status"] == "idle"
         && can_send(v)
@@ -85,6 +85,10 @@ fn qualifies(c: &Crash, b: &Value, now: u64) -> bool {
         && id(&b["userMessageId"]).is_some()
 }
 
+/// The send options the queued write understands. Any other key is refused before the send.
+pub(crate) const WRITER_OPTIONS: [&str; 7] =
+    ["message", "inputId", "origin", "queue", "steer", "recoveryBoundary", "images"];
+
 fn envelope(o: &Value, sid: &str, initial: bool, now: u64) -> Option<Value> {
     let input = id(&o["inputId"])?;
     let text = o["message"].as_str()?;
@@ -92,7 +96,7 @@ fn envelope(o: &Value, sid: &str, initial: bool, now: u64) -> Option<Value> {
     if text.trim().is_empty()
         || o.as_object()?
             .keys()
-            .any(|k| !matches!(k.as_str(), "message" | "inputId" | "origin" | "queue" | "steer" | "recoveryBoundary" | "images"))
+            .any(|k| !WRITER_OPTIONS.contains(&k.as_str()))
         || (o.get("recoveryBoundary").is_some() && (initial || guide || o["queue"] != true || o["origin"] != "automation"))
         || ["queue", "steer"].iter().any(|k| o.get(k).is_some_and(|x| !x.is_boolean()))
         || (guide && o["queue"] == true)
@@ -125,6 +129,26 @@ fn receipt(a: &Value, command: &str, sid: &str, input: &str) -> Option<Value> {
     .then(|| json!({"ok":true,"admitted":true,"inputId":input,"pending":r["delivery"]=="queue","nonRetryable":true}))
 }
 
+/// The native reason when the answer proves that the command did not run: `rejected`, or `failed`
+/// for an input the native store shows as dropped without a message. Anything else, such as an
+/// answer that also names an accepted input, stays unknown.
+fn rejection(ack: &Value, command: &str, dropped: impl FnOnce() -> bool) -> Option<String> {
+    let clean = ack["commandId"] == command
+        && ack["admissionUnknown"] != true
+        && ack.get("result").is_none_or(|r| r.is_null() || r == &json!({}));
+    let proven = clean
+        && match ack["status"].as_str() {
+            Some("rejected") => true,
+            Some("failed") => dropped(),
+            _ => false,
+        };
+    proven.then(|| {
+        let code = ack["reasonCode"].as_str().unwrap_or("без кода");
+        let detail = ack["message"].as_str().map(|m| format!(" ({m})")).unwrap_or_default();
+        format!("ZCode не принял сообщение: {code}{detail}. Ход не запущен.")
+    })
+}
+
 pub(crate) fn hash(v: Value) -> String {
     Sha256::digest(v.to_string()).iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -134,6 +158,14 @@ pub(crate) fn key(input: &str, cwd: &str, command: &Value, text: &Value, mode: &
     format!("send:{}:{}", hash(json!(input)), hash(json!([cwd, command, text, mode])))
 }
 
+/// Whether the journal key is the one of this stored input. The native server records a queued
+/// send that starts at once as requested with `startNow`, so that word also stands for `queue`.
+fn keyed(pending: &str, input: &str, cwd: &str, command: &Value, text: &Value, stored: &Value) -> bool {
+    let with = |mode: &Value| pending.starts_with(&key(input, cwd, command, text, mode));
+    with(stored) || (stored == "startNow" && with(&json!("queue")))
+}
+
+/// The key pins the text, so a row with another text does not match.
 fn history(row: &Value, input: &str, cwd: &str, pending: &str) -> Option<Value> {
     let p = &row["payload"];
     let i = &p["intent"];
@@ -143,9 +175,8 @@ fn history(row: &Value, input: &str, cwd: &str, pending: &str) -> Option<Value> 
         || i["kind"] != "sendText"
         || i["queueItemId"] != format!("queue_{}", c.as_str()?)
         || p["conversationInputIntent"]["sourceCommandId"] != *c
-        || p["text"] != i["text"]
         || i.get("attachmentRefs").is_some_and(|v| v != &json!([]))
-        || !pending.starts_with(&key(input, cwd, c, &p["text"], &i["requestedDelivery"]))
+        || !keyed(pending, input, cwd, c, &p["text"], &i["requestedDelivery"])
     {
         return None;
     }
@@ -165,7 +196,7 @@ fn lookup(db: &Path, sid: &str, cwd: &str, input: &str, k: &str) -> Option<Value
         .prepare(
             "select q.status,q.payload,q.promoted_message_id,m.data,q.id from session_input q
         join session s on s.id=q.session_id left join message m on m.session_id=s.id and m.id=q.promoted_message_id
-        where s.id=? and s.directory=? and s.parent_id is null and q.kind='sendText' and q.id in (?,?)",
+        where s.id=? and rtrim(s.directory,'/')=rtrim(?,'/') and s.parent_id is null and q.kind='sendText' and q.id in (?,?)",
         )
         .ok()?;
     let mut rows = stmt.query([sid, cwd, &format!("queue_{input}"), &format!("queue_{AUTO}{input}")]).ok()?;
@@ -181,6 +212,32 @@ fn lookup(db: &Path, sid: &str, cwd: &str, input: &str, k: &str) -> Option<Value
         return None;
     }
     history(&row, input, cwd, k)
+}
+
+/// Whether a read of the native store ends the wait for the message id: the id is there, or the
+/// native side dropped the input. A missing row or an unpromoted input may still settle.
+fn settled(admission: Option<&Value>) -> bool {
+    admission.is_some_and(|a| a.pointer("/receipt/nativeInputMessageId").is_some() || a["state"] == "failed")
+}
+
+/// How many pauses of 100 ms to wait for the message. A started input became a message within 1.5
+/// to 4.4 seconds on ZCode 4.1.2; one that waits behind a running turn may take minutes.
+fn pauses(receipt: &Value) -> u32 {
+    if receipt["pending"] == true { 5 } else { 80 }
+}
+
+/// The native server answers before it stores the message, and the caller needs the message id
+/// as its receipt. Reads again after each of at most `pauses`, then returns the last read.
+fn stored_admission(mut read: impl FnMut() -> Option<Value>, pause: impl Fn(), pauses: u32) -> Option<Value> {
+    let mut last = read();
+    for _ in 0..pauses {
+        if settled(last.as_ref()) {
+            break;
+        }
+        pause();
+        last = read();
+    }
+    last
 }
 
 /// Who proves that a queued write may run on the subscription. Each authority has its own
@@ -379,7 +436,32 @@ impl Writer<'_> {
                 Ok(receipt)
             })
             .map_err(|_| UNKNOWN)?;
-        result.ok_or(UNKNOWN)
+        let reply = result.ok_or(UNKNOWN)?;
+        match reply["rejected"].as_str() {
+            Some(reason) => Err(refusal(reason)),
+            None => Ok(match &staged {
+                Staged::Send { key, sid, input, .. } => self.confirmed(sid, input, key, reply),
+                Staged::Cancel { .. } => reply,
+            }),
+        }
+    }
+
+    /// What the native store holds for an input this process sent, read again up to `pauses` times.
+    fn stored(&self, sid: &str, input: &str, key: &str, pauses: u32) -> Option<Value> {
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(100));
+        stored_admission(|| lookup(self.native, sid, self.cwd, input, key), pause, pauses)
+    }
+
+    /// The accepted reply with the id of the message ZCode stored. It waits for that message, so
+    /// it runs after the fence: other processes need the journal lock meanwhile.
+    pub(crate) fn confirmed(&self, sid: &str, input: &str, key: &str, mut reply: Value) -> Value {
+        if let Some(admission) = self.stored(sid, input, key, pauses(&reply))
+            && let Some(anchor) = admission.pointer("/receipt/nativeInputMessageId")
+        {
+            reply["nativeInputMessageId"] = anchor.clone();
+            reply["pending"] = json!(false);
+        }
+        reply
     }
 
     /// Reads and decides the queued write, with no native write and no journal write. A refusal
@@ -397,7 +479,7 @@ impl Writer<'_> {
         let t = &mut sub.transport;
         let sid = t.session.clone();
         let read = |v: &Value, q: &Snapshot| {
-            v["session"]["workspace"]["workspacePath"] == self.cwd
+            names(&v["session"]["workspace"]["workspacePath"], self.cwd)
                 && match authority {
                     Authority::Loaded => {
                         q.control.phase != "draft" && v["messages"].as_array().is_some_and(|m| !m.is_empty())
@@ -466,7 +548,8 @@ impl Writer<'_> {
     }
 
     /// The native command of a staged write, on the proven subscription. Returns the journal
-    /// receipt and the Writer's reply; the reply's reads (admission, stop) follow the send.
+    /// receipt and the Writer's reply; the stop is read after the send. A
+    /// proven native refusal is a settled command too: its reply holds the reason in `rejected`.
     pub(crate) fn native(&self, rt: &Runtime, sub: &mut QueueSubscription, staged: &Staged) -> io::Result<(String, Value)> {
         let t = &mut sub.transport;
         match staged {
@@ -485,14 +568,12 @@ impl Writer<'_> {
                 let ack = rt
                     .block_on(t.rpc("sendConversationCommandV4", json!({"envelope": envelope})))
                     .map_err(|_| io::Error::other("send"))?;
+                let dropped = || self.stored(sid, input, k, 5).is_some_and(|a| a["state"] == "failed");
+                if let Some(reason) = rejection(&ack, command, dropped) {
+                    return Ok(("rejected".into(), json!({"ok": false, "rejected": reason})));
+                }
                 let r = receipt(&ack, command, sid, input).ok_or(io::Error::other("ack"))?;
                 let mut reply = r.clone();
-                if let Some(admission) = lookup(self.native, sid, self.cwd, input, k)
-                    && let Some(anchor) = admission.pointer("/receipt/nativeInputMessageId")
-                {
-                    reply["nativeInputMessageId"] = anchor.clone();
-                    reply["pending"] = json!(false);
-                }
                 if (self.stopped)(sid) {
                     reply["ok"] = json!(false);
                     reply["held"] = json!(true);
