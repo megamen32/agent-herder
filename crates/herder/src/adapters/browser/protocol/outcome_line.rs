@@ -38,9 +38,6 @@ mod tests {
         assert_eq!(tagged(line(), &json!({"sessionId": ""})), line());
     }
 
-    use super::*;
-    use serde_json::json;
-
     #[test]
     fn a_failed_call_leaves_its_method_and_cause_and_a_success_leaves_nothing() {
         for (result, expected) in [
