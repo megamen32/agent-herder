@@ -29,9 +29,14 @@ pub(super) fn snapshot(
         return ReadFailure::Protocol.diagnostic(owner);
     };
     if status == "unknown" && value["cacheMiss"] == "no_mounted_tab" {
-        return json!({"status":"unknown","runtimeStatus":"unknown","provider":provider,
+        let mut miss = json!({"status":"unknown","runtimeStatus":"unknown","provider":provider,
             "complete":false,"cacheMiss":"no_mounted_tab","assistant":null,
             "limitations":["Нет открытой вкладки этого чата. Текущий статус и ответ недоступны."]});
+        // The stream of the chat is known from the browser's own ring of script events even without a tab.
+        if herder::adapters::chatgpt::network_events::carry_turn(&mut miss, &value) {
+            miss["status_authoritative"] = json!(true);
+        }
+        return miss;
     }
     if status == "unknown" && value["cacheMiss"] == "write_in_flight" {
         return json!({"status":"unknown","runtimeStatus":"unknown","provider":provider,
@@ -46,9 +51,7 @@ pub(super) fn snapshot(
         "provider":provider, "source":"page_cache", "complete":false,
         "limitations":["Page cache only; provider failure history is unavailable."]});
     // The turn as the page's own stream reports it, when the runner holds that tab.
-    if let Some(turn) = value["turn"].as_str().and_then(herder::adapters::chatgpt::network_events::known_label) {
-        out["turn"] = json!(turn);
-    }
+    herder::adapters::chatgpt::network_events::carry_turn(&mut out, &value);
     // The page cache of a tab can lag behind the page (a turn streamed into it never reaches the cache): its `idle` is
     // authoritative only when the page's own stream says so (`turn`). Readers that act on the status look at this flag.
     out["status_authoritative"] = json!(out["turn"].is_string());
@@ -103,3 +106,4 @@ fn only_matching_cached_activity_is_a_status() {
         assert!(!r.to_string().contains("private"));
     }
 }
+

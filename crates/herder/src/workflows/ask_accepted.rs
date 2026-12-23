@@ -26,17 +26,32 @@ pub(super) enum AtTimeout {
 pub(super) enum ChildTurn {
     Running,
     Idle,
+    /// The page's own stream ended the turn of THIS prompt (its `done` is later than the prompt was sent). The text read
+    /// from a page that may still lag is not the answer yet: only data that says the answer ended is.
+    Ended,
     /// A chat with no tab of ours: its status is `unknown` / `no_mounted_tab` and only its messages can be read.
     NoTab,
     Unknown,
 }
 
-/// Pure: the turn of a child from the result of its `session status`.
-pub(super) fn child_turn(status: &Value) -> ChildTurn {
+/// How far a `done` may precede the moment the prompt was sent and still count for it (clocks of two processes).
+const CLOCK_SLACK_MS: u64 = 2_000;
+
+/// Pure: the turn of a child from the result of its `session status`. `sent_at_ms` is when the prompt was sent: a
+/// `done` from before it ends an older turn.
+pub(super) fn child_turn(status: &Value, sent_at_ms: u64) -> ChildTurn {
     // A status that its adapter says may lag behind the child (a cached page) says nothing about the turn. No flag: the
     // status is taken as it is (OpenCode and the others).
     if status["status_authoritative"] == false {
         return ChildTurn::Unknown;
+    }
+    // The page's own stream (also for a chat with no tab, from the browser's ring of script events). `ended_guess` is
+    // only a guess and says nothing. An end without a time is the old per-tab word: it falls through to the status.
+    match (status["turn"].as_str(), status["turn_at_ms"].as_u64()) {
+        (Some("running"), _) => return ChildTurn::Running,
+        (Some("ended"), Some(at)) if at.saturating_add(CLOCK_SLACK_MS) > sent_at_ms => return ChildTurn::Ended,
+        (Some("ended"), Some(_)) => return ChildTurn::Unknown,
+        _ => {}
     }
     match status["status"].as_str() {
         Some("running" | "active") => ChildTurn::Running,
@@ -108,6 +123,10 @@ pub(super) fn at_timeout(dispatch: &Value, error: Option<&str>, turn: ChildTurn)
     if !prompt_accepted(dispatch) {
         return AtTimeout::Continue;
     }
+    // The turn of this prompt ended, but nothing says the text read so far is the whole answer: no partial answer.
+    if turn == ChildTurn::Ended {
+        return AtTimeout::NoAnswer(format!("the turn ended but the answer text is not confirmed complete: {error}"));
+    }
     // A child on another owner that already answered is not nudged: a running turn is waited for, any other state
     // ends the ask by that answer.
     if dispatch["remote"] == true && let Some(text) = answer_of(dispatch) {
@@ -165,22 +184,47 @@ mod tests {
     #[test]
     fn table_only_an_authoritative_idle_status_ends_the_wait_early() {
         let status: Value = serde_json::from_str::<Value>(include_str!("../../tests/fixtures/chatgpt-runner/leader_escape.session_status.json")).unwrap()["result"].clone();
-        assert_eq!(child_turn(&status), ChildTurn::NoTab);
+        assert_eq!(child_turn(&status, 0), ChildTurn::NoTab);
         for (status, turn) in [
             (json!({"status": "running"}), ChildTurn::Running),
             (json!({"status": "idle", "turn": "ended"}), ChildTurn::Idle),
             // The cached page of a runner tab says idle while a new turn streams (live 23.12): not a status.
             (json!({"status": "idle", "source": "page_cache", "status_authoritative": false}), ChildTurn::Unknown),
             (json!({"status": "idle", "status_authoritative": true}), ChildTurn::Idle),
+            // The prompt was sent at 5_000: a `done` at 9_000 is its end, one at 1_000 ended an older turn.
+            (json!({"status": "unknown", "cacheMiss": "no_mounted_tab", "turn": "ended", "turn_at_ms": 9_000, "status_authoritative": true}), ChildTurn::Ended),
+            (json!({"status": "unknown", "cacheMiss": "no_mounted_tab", "turn": "ended", "turn_at_ms": 1_000, "status_authoritative": true}), ChildTurn::Unknown),
+            (json!({"status": "idle", "turn": "ended", "turn_at_ms": 1_000, "status_authoritative": true}), ChildTurn::Unknown),
+            (json!({"status": "unknown", "cacheMiss": "no_mounted_tab", "turn": "running", "turn_at_ms": 9_000, "status_authoritative": true}), ChildTurn::Running),
+            (json!({"status": "unknown", "cacheMiss": "no_mounted_tab", "turn": "ended_guess", "status_authoritative": true}), ChildTurn::NoTab),
             (json!({"status": "unknown"}), ChildTurn::Unknown),
             (json!({"status": "unknown", "cacheMiss": "write_in_flight"}), ChildTurn::Unknown),
             (Value::Null, ChildTurn::Unknown),
         ] {
-            assert_eq!(child_turn(&status), turn, "{status}");
+            assert_eq!(child_turn(&status, 5_000), turn, "{status}");
         }
         let now = 1_000_000 + QUIET_MS;
         assert!(when_quiet(&accepted(), ChildTurn::NoTab, now + 10 * QUIET_MS).is_none(), "a chat with no tab waits for the idle timeout");
         assert!(when_quiet(&accepted(), ChildTurn::Unknown, now + 10 * QUIET_MS).is_none());
+        assert!(when_quiet(&accepted(), ChildTurn::Ended, now + 10 * QUIET_MS).is_none(), "the end of the turn is not the end of the text");
+    }
+
+    /// The runner saw `done` but its page still shows a part of the answer (84 of 2573 characters, live 23.12): that
+    /// part is never the answer, however long it stays unchanged; at the timeout the error says so.
+    #[test]
+    fn a_partial_text_after_the_end_of_the_turn_is_never_returned() {
+        let mut partial = accepted();
+        partial["last_assistant"] = json!("x".repeat(84));
+        assert!(when_quiet(&partial, ChildTurn::Ended, 1_000_000 + 10 * QUIET_MS).is_none());
+        match at_timeout(&partial, Some(IDLE), ChildTurn::Ended) {
+            AtTimeout::NoAnswer(error) => assert!(error.contains("not confirmed complete"), "{error}"),
+            _ => panic!("a partial text must not complete the ask"),
+        }
+        // The same ask after the done of an OLDER turn (the new prompt has not been answered): the turn is not known to
+        // have ended, so the wait goes on as for any unknown turn.
+        let older = child_turn(&json!({"status": "unknown", "cacheMiss": "no_mounted_tab", "turn": "ended", "turn_at_ms": 1_000, "status_authoritative": true}), 5_000);
+        assert_eq!(older, ChildTurn::Unknown);
+        assert!(!matches!(at_timeout(&partial, Some(IDLE), older), AtTimeout::NoAnswer(error) if error.contains("not confirmed complete")));
     }
 
     #[test]

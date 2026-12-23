@@ -100,6 +100,9 @@ pub(crate) fn remote_answer(
     }) else {
         return Ok(None);
     };
+    // The end of the stream says the turn ended, not that the text read from a page that may lag is the whole answer: a
+    // reply of a chat with no tab, or of a status that carries the time of its stream's end, must say itself that it ended.
+    let needs_evidence = unmounted || status["turn_at_ms"].is_u64();
     let text = message["text"].as_str().unwrap_or_default().trim();
     if let Some(turn_id) = turn_id
         && let Some(message_turn) = message["turn_id"]
@@ -114,7 +117,7 @@ pub(crate) fn remote_answer(
             messages["page"]["ended_message_ids"].as_array().is_some_and(|ids| ids.iter().any(|ended| ended == id))
         });
     if text.is_empty()
-        || unmounted && !reply_ended
+        || needs_evidence && !reply_ended
         || message["role"] != "assistant"
         || matches!(
             message["phase"].as_str(),
@@ -399,5 +402,19 @@ mod chatgpt_turn_tests {
         ] {
             assert_eq!(remote_answer(&status, &page(), None, None), expected, "{status}");
         }
+    }
+
+    /// Live 23.12: `done` was in, the hidden tab still showed 84 characters of an answer of 2573. The 84 are never the answer.
+    #[test]
+    fn a_stream_that_ended_does_not_make_a_partial_text_the_answer() {
+        let (short, full) = ("a".repeat(84), "b".repeat(2573));
+        let rows = |text: &str, ended: &[&str]| json!({"page": {"messages": [
+            {"role": "user", "id": "prompt", "text": "prompt"}, {"role": "assistant", "id": "answer-1", "text": text}], "ended_message_ids": ended}});
+        let status = json!({"status": "idle", "turn": "ended", "turn_at_ms": 9_000, "status_authoritative": true});
+        assert_eq!(remote_answer(&status, &rows(&short, &[]), None, None), Ok(None), "a part of the text, no evidence");
+        assert_eq!(remote_answer(&status, &rows(&full, &["answer-1"]), None, None).unwrap().unwrap().text.len(), 2573, "the whole text, with evidence");
+        // The older per-tab word (no time) keeps its behaviour.
+        let old = json!({"status": "idle", "turn": "ended"});
+        assert_eq!(remote_answer(&old, &rows(&short, &[]), None, None).unwrap().unwrap().text.len(), 84);
     }
 }

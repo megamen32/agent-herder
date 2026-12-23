@@ -111,14 +111,18 @@ async fn observe_inner(
         if !display && let Some(reader) = sessions.watchdog_reader(config, id)? {
             let mut value = sample(reader, id, session).await;
             // The page's own stream, when our lease has its script: the turn's end without a guess from the DOM.
-            if let Some(label) = reader.page_signals(id).await.and_then(|s| s.turn.label()) {
-                value["turn"] = json!(label);
+            match reader.page_signals(id).await.and_then(|s| s.turn.label()) {
+                Some(label) => value["turn"] = json!(label),
+                None => if let Some((label, at)) = super::super::ring_turn::of(mcp.clone(), browser, id).await {
+                    value["turn"] = json!(label);
+                    value["turn_at_ms"] = json!(at);
+                },
             }
             return Ok(value);
         }
     }
     let reader = crate::adapters::chatgpt::passive::observe_cached(
-        mcp,
+        mcp.clone(),
         config.identity.clone(),
         browser,
         id,
@@ -133,7 +137,15 @@ async fn observe_inner(
         Err(error) => return Err(why("observe_cached")(error)),
     };
     let Some(mut reader) = reader else {
-        return Ok(json!({"id":session,"status":"unknown","cacheMiss":"no_mounted_tab"}));
+        let mut miss = json!({"id":session,"status":"unknown","cacheMiss":"no_mounted_tab"});
+        // No tab shows the chat, but the script of whichever tab streamed it left its events in the browser's ring.
+        if let Some(label) = turn {
+            miss["turn"] = json!(label);
+        } else if let Some((label, at)) = super::super::ring_turn::of(mcp.clone(), browser, id).await {
+            miss["turn"] = json!(label);
+            miss["turn_at_ms"] = json!(at);
+        }
+        return Ok(miss);
     };
     if !display {
         let result = sample(reader.reader_mut(), id, session).await;
@@ -142,6 +154,11 @@ async fn observe_inner(
     }
     // Text and activity are separate page reads: a settled status is trusted
     // only when it held on both sides of the text read.
+    let mut turn_at = None;
+    if turn.is_none() && let Some((label, at)) = super::super::ring_turn::of(mcp.clone(), browser, id).await {
+        turn = Some(label);
+        turn_at = Some(at);
+    }
     let before = reader.read_cached_activity().await;
     let snapshot = reader.cached_preview().await;
     let after = reader.read_cached_activity().await;
@@ -160,6 +177,9 @@ async fn observe_inner(
     let mut value = json!({"id":session,"status":status,"input":null,"assistant":assistant});
     if let Some(label) = turn {
         value["turn"] = json!(label);
+    }
+    if let Some(at) = turn_at {
+        value["turn_at_ms"] = json!(at);
     }
     Ok(value)
 }
