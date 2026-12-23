@@ -70,7 +70,7 @@ fn autopilot_role_chats_registry_without_a_database_resolves_nothing() {
 #[test]
 fn autopilot_role_chats_registry_resolves_a_bound_chatgpt_route_from_the_state_db() {
     use rusqlite::{Connection, functions::FunctionFlags};
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let db = root.path().join("state.db");
     drop(Writer::create_file(&db).unwrap());
     let connection = Connection::open(&db).unwrap();
@@ -116,6 +116,15 @@ fn autopilot_role_chats_settle_split_skips_role_chats_with_a_reason() {
         assert_eq!(got_settle, settle, "{chats:?}");
         assert_eq!(got_warnings, warnings, "{chats:?}");
     }
+}
+
+/// A temp directory the draft store accepts as its root: it refuses a root that is group- or world-writable,
+/// and a host with umask 002 hands out 0775 directories.
+fn private_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    directory
 }
 
 const SCOPE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -297,7 +306,7 @@ fn autopilot_role_chats_draft_routes_need_the_profile_scope_and_a_home() {
 #[test]
 fn autopilot_role_chats_draft_session_resolves_to_the_route_of_its_draft_record() {
     use rusqlite::{Connection, functions::FunctionFlags};
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let db = root.path().join("state.db");
     drop(Writer::create_file(&db).unwrap());
     let connection = Connection::open(&db).unwrap();
@@ -329,7 +338,7 @@ fn autopilot_role_chats_draft_session_resolves_to_the_route_of_its_draft_record(
 #[test]
 fn autopilot_role_chats_draft_root_is_the_instance_home_not_the_process_home() {
     use rusqlite::{Connection, functions::FunctionFlags};
-    let instance_home = tempfile::tempdir().unwrap();
+    let instance_home = private_tempdir();
     let db = instance_home.path().join("state.db");
     drop(Writer::create_file(&db).unwrap());
     let connection = Connection::open(&db).unwrap();
@@ -358,7 +367,7 @@ fn autopilot_role_chats_draft_root_is_the_instance_home_not_the_process_home() {
 #[test]
 fn autopilot_role_chats_sent_draft_route_is_the_chat_the_autopilot_holds() {
     use crate::application::autopilot_hold::{Holds, candidates, holds};
-    let drafts = tempfile::tempdir().unwrap();
+    let drafts = private_tempdir();
     write_draft(drafts.path(), DRAFT, "admitted", Some(ROUTE));
     write_draft(drafts.path(), PENDING_DRAFT, "pending", None);
     let routes = [DraftRoutes { root: drafts.path().to_path_buf(), scope: SCOPE.into() }];
