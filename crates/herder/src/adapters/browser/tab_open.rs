@@ -265,6 +265,7 @@ mod tests {
     struct Fake { calls: Mutex<Vec<(String, Value)>>, legacy: bool, invalidated: bool, fail_after_claim: Option<&'static str>, fail_label: bool, busy: bool, lost: std::sync::atomic::AtomicBool }
     impl BrowserMcp for Fake {
         fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            crate::adapters::browser::schema_check::assert_valid(tool, &args);
             let mut calls = self.calls.lock().unwrap();
             calls.push((tool.into(), args.clone()));
             if tool == "browser_cdp" && self.lost.swap(false, std::sync::atomic::Ordering::Relaxed) {
