@@ -7,6 +7,13 @@ function contiguousTailStart(messages) {
   }
   return contiguous ? messages[messages.length - contiguous].message.id : null;
 }
+// Whether the newest assistant message of the data says that its answer ended.
+function answerEnded(data) {
+  const nodes = Object.values(data?.mapping ?? {}).map(node => node?.message).filter(m => m?.author?.role === 'assistant' && m?.content);
+  if (!nodes.length) return false;
+  const newest = nodes.reduce((a, b) => ((b.create_time ?? 0) >= (a.create_time ?? 0) ? b : a));
+  return newest.end_turn === true || newest.status === 'finished_successfully';
+}
 async function readChatGpt(request, {list, activity, conversation, newestFirst, messageText, validId, publicMessage, readFailedBoundary, filesOf, sameAccount, fail, exact}) {
   if (request.op === 'list') {
     const ids = new Set();
@@ -45,6 +52,11 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
     const ahead = Array.from(document.querySelectorAll('main [data-accepted-prompt-id]'))
       .some(node => !known.has(node.getAttribute('data-accepted-prompt-id')));
     if (ahead) data = await conversation(id, 60, true, true).catch(() => data);
+  }
+  // The page's own stream said `done`, but a tab that streamed the turn keeps a cache without its end: one live read
+  // of the conversation (the runner asks once per `done`) carries `end_turn`. Fail open: the cache stays on failure.
+  if (data && Number.isFinite(request.refreshAfter) && !answerEnded(data)) {
+    data = await conversation(id, 60, true, true).catch(() => data);
   }
   const messages = [];
   const bytes = new TextEncoder();

@@ -376,10 +376,12 @@ impl ChatGptReader {
         if super::dots::is_session(id) {
             return if cache_only { Err(ChatGptReadError::InvalidResponse) } else { Ok((self.dot_snapshot(id).await?, None)) };
         }
+        // After the page's `done` the cache of a held tab may still lack the end of the answer: ask for one refetch.
+        let refresh = if cache_only || display_only { None } else { self.refresh_after(id).await };
         let mut value = self
             .native(
                 "read",
-                json!({"id": id, "displayOnly":display_only,"watchdogCacheOnly":cache_only}),
+                json!({"id": id, "displayOnly":display_only,"watchdogCacheOnly":cache_only,"refreshAfter":super::refresh_after::param(refresh)}),
             )
             .await?;
         if value["id"].as_str() != Some(id) {

@@ -15,12 +15,9 @@ pub(super) fn turn_label(items: &[Value], chat: &str) -> Option<&'static str> {
     network_events::turn_of(&network_events::parse_all(items), chat).label()
 }
 
-/// Pure: the word and the time (milliseconds) of the last `conversation`/`done` event of the chat. A reader compares
-/// the time with the moment its prompt was accepted: a `done` from before it belongs to an older turn.
+/// Pure: see `network_events::turn_at`.
 pub(super) fn turn_at(items: &[Value], chat: &str) -> Option<(&'static str, u64)> {
-    let label = turn_label(items, chat)?;
-    let at = items.iter().rev().find(|event| matches!(event["name"].as_str(), Some("conversation" | "done")) && event["data"]["conversationId"] == chat)?["ts"].as_u64()?;
-    Some((label, at))
+    network_events::turn_at(items, chat)
 }
 
 /// `None` when the ring cannot be read or has nothing about the chat.

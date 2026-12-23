@@ -304,7 +304,10 @@ pub(super) async fn admit(
     if reader.cdp.is_bezbrowser() && request::mounted_followup(r) {
         return Ok(Admission::Native(None));
     }
-    let cache_only = throttle::read_cache_only(op, r["watchdogCacheOnly"] == true, reader.cdp.is_bezbrowser());
+    // The one refetch after the page's `done` (`refresh_after`) is the read that asks for the network; the profile's gap
+    // and cooldown still decide whether it gets it (`gateDenied` otherwise: the cache is read as it is).
+    let refreshing = op == "read" && r["refreshAfter"].is_u64();
+    let cache_only = !refreshing && throttle::read_cache_only(op, r["watchdogCacheOnly"] == true, reader.cdp.is_bezbrowser());
     let gated = !cache_only
         && reader.cdp.is_bezbrowser()
         && throttle::needs_gate(op, !r["recovery"].is_null());
