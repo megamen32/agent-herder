@@ -178,20 +178,17 @@ class SuccessReceipt(unittest.TestCase):
 
 
 class PublicRuntimeRegression(unittest.TestCase):
-    @unittest.skipUnless(os.environ.get('ZCODE_V1_RUNTIME') and os.environ.get('ZCODE_V1_MANIFEST') and os.environ.get('ZCODE_V1_CLIENT_DIST'),
+    @unittest.skipUnless(os.environ.get('ZCODE_V1_RUNTIME') and os.environ.get('ZCODE_V1_MANIFEST'),
                          'set ZCODE_V1_RUNTIME and ZCODE_V1_MANIFEST for isolated public integration')
     def test_official_runtime_initializes_public_core(self):
         manifest = Path(os.environ['ZCODE_V1_MANIFEST']).resolve(strict=True)
         runtime = Path(os.environ['ZCODE_V1_RUNTIME']).resolve(strict=True)
-        client_dist = Path(os.environ['ZCODE_V1_CLIENT_DIST']).resolve(strict=True)
         native = Path(__file__).resolve().parent
         command = [sys.executable, str(native / 'launch.py'),
                    '--ro-bind', str(manifest.parent), '--ro-bind', str(runtime.parent),
-                   '--ro-bind', str(client_dist),
-                   '--ro-bind', str(client_dist.parent / 'node_modules/ws'),
-                   '--ro-bind', str(client_dist.parent / 'package.json'), '--',
+                   '--',
                    sys.executable, str(native / 'v1_zcode_stand.py'),
-                   '--manifest', str(manifest), '--manifest-sha256',stand.digest(manifest), '--client-dist',str(client_dist), '--runtime', str(runtime)]
+                   '--manifest', str(manifest), '--manifest-sha256',stand.digest(manifest), '--runtime', str(runtime)]
         result = subprocess.run(command, text=True, capture_output=True, timeout=45)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         report = json.loads(result.stdout.strip().splitlines()[-1])
