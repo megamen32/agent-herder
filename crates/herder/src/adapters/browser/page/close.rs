@@ -16,6 +16,11 @@ impl PageConnection {
                 if hold::is_held(&browser_id, tab) {
                     return;
                 }
+                // Another operation of the runner uses the same lease (a claim by the same holder extends it): the last
+                // user releases it.
+                if lease.user.shared() {
+                    return;
+                }
                 if renew_lease(&mcp, &browser_id, &session_id, tab, &mut lease)
                     .await
                     .is_ok()

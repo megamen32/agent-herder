@@ -1,5 +1,5 @@
 {
- "bezbrowser_version": "0.8.3",
+ "bezbrowser_version": "0.8.4",
  "source": "tools/list inputSchema of the installed bezbrowser (/var/lib/bezbrowser/roomhacker/current)",
  "tools": {
   "browser_cdp": {

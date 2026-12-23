@@ -137,6 +137,7 @@ impl PageConnection {
         let lease_id = lease_id(&lease_value).ok_or(CdpError::Protocol)?;
         identity.browser_context_id = browser_id.clone();
         identity.target_id = format!("{BEZBROWSER_TAB_PREFIX}{tab}");
+        let user = lease_users::LeaseUser::join(&browser_id, tab);
         let mut connection = Self::Bezbrowser {
             mcp,
             browser_id,
@@ -146,6 +147,7 @@ impl PageConnection {
                 id: lease_id,
                 owner,
                 expires_at: Instant::now() + LEASE_TTL,
+                user,
             },
             created,
             reusable: false,

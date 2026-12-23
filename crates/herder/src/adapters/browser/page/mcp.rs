@@ -8,7 +8,12 @@ pub(in crate::adapters::browser) async fn call_mcp(
     tokio::task::spawn_blocking(move || mcp.call(tool, args))
         .await
         .map_err(|_| CdpError::Closed)?
-        .map_err(map_mcp_error)
+        .map_err(|error| {
+            if super::super::refusal::is_leased(&error) {
+                crate::adapters::chatgpt::diag_emit(&format!("chatgpt bridge refused: tab leased by another holder (no force) tool={tool}"));
+            }
+            map_mcp_error(error)
+        })
 }
 
 pub(in crate::adapters::browser) async fn call_mcp_blocking(

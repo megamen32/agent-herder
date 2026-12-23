@@ -43,7 +43,7 @@ impl Dispatcher for Runner {
     async fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
         let result = Runner::dispatch(self, method, params).await;
         if let Some(line) = super::outcome_line::of(method, &result) {
-            crate::adapters::chatgpt::diag_emit(&line);
+            crate::adapters::chatgpt::diag_emit(&super::outcome_line::tagged(line, params));
         }
         result
     }
