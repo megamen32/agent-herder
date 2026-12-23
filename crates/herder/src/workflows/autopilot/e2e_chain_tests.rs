@@ -217,7 +217,9 @@ fn autopilot_chain_from_leader_answer_to_done_is_reported_once() {
     let log = world.log.borrow().clone();
     let deliveries: Vec<&String> = log.iter().filter(|line| line.starts_with("deliver:")).collect();
     assert_eq!(deliveries.len(), 2, "log: {log:?}");
-    assert_eq!(deliveries[0], &format!("deliver:{}:продолжай", delivery_key(&key, "r1")));
+    // The first correction of the run carries the owner preamble; the second is the plain text.
+    let preamble = super::prompts::correction_text(true, "продолжай");
+    assert_eq!(deliveries[0], &format!("deliver:{}:{preamble}", delivery_key(&key, "r1")));
     assert_eq!(deliveries[1], &format!("deliver:{}:продолжай", delivery_key(&key, "m2")));
     assert_eq!(
         log.iter().filter(|line| line.starts_with("stop:")).collect::<Vec<_>>(),

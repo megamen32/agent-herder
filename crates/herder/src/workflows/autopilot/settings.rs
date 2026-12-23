@@ -12,7 +12,7 @@ pub const SECTION: &str = "autopilot";
 pub const FILE_NAME: &str = "harness-runtime-settings.json";
 
 const FIELDS: [&str; 2] = ["enabled", "accounts"];
-const ACCOUNT_FIELDS: [&str; 6] = ["profile", "account", "worker", "summarizer", "leader", "callback"];
+const ACCOUNT_FIELDS: [&str; 7] = ["profile", "account", "worker", "summarizer", "leader", "callback", "instance"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
@@ -83,15 +83,30 @@ fn account(entry: &Value, label: &str) -> Result<(Account, Vec<String>), String>
         None | Some(Value::Null) => None,
         Some(_) => Some(text("callback")?),
     };
+    let instance = match object.get("instance") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(text("instance")?),
+    };
+    // A session-transport account (`instance`) reads herder sessions: its chats are the session refs and
+    // its worker is the chat itself, so `account` and `worker` are not needed there.
+    let (account_name, worker) = match instance {
+        Some(_) => (object.get("account").and_then(Value::as_str).unwrap_or_default().trim().to_owned(), String::new()),
+        None => (text("account")?, text("worker")?),
+    };
     let account = Account {
         profile: text("profile")?,
-        account: text("account")?,
-        worker: text("worker")?,
+        account: account_name,
+        worker,
         summarizer: text("summarizer")?,
         leader: text("leader")?,
         callback,
+        instance,
     };
-    if !roles::roles_available(&account.reservation().roles(), &[]) {
+    let roles_ok = match account.instance {
+        Some(_) => account.summarizer != account.leader,
+        None => roles::roles_available(&account.reservation().roles(), &[]),
+    };
+    if !roles_ok {
         return Err("worker, summarizer and leader must be three distinct roles".into());
     }
     Ok((account, unknown_fields(object, &ACCOUNT_FIELDS, label)))
@@ -177,6 +192,29 @@ mod tests {
         assert_eq!(parse(&with).accounts[0].callback.as_deref(), Some("thread-1"));
         let blank = json!({"enabled": true, "accounts": [{"profile": "p", "account": "a", "worker": "w", "summarizer": "s", "leader": "l", "callback": "  "}]});
         let parsed = parse(&blank);
+        assert!(parsed.accounts.is_empty());
+        assert_eq!(parsed.warnings.len(), 1);
+    }
+
+    #[test]
+    fn autopilot_settings_instance_account_needs_no_account_or_worker() {
+        let session = json!({"profile": "oc", "instance": "opencode-noticeplace-local", "summarizer": "session:sum", "leader": "session:lead"});
+        let parsed = parse(&json!({"enabled": true, "accounts": [session]}));
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(parsed.accounts.len(), 1);
+        assert_eq!(parsed.accounts[0].instance.as_deref(), Some("opencode-noticeplace-local"));
+        assert_eq!(parsed.accounts[0].worker, "");
+        // A browser account keeps its required account and worker.
+        let browser = json!({"profile": "p", "summarizer": "s", "leader": "l"});
+        assert_eq!(parse(&json!({"enabled": true, "accounts": [browser]})).accounts.len(), 0);
+        // The three roles of a session account must still differ between summarizer and leader.
+        let same = json!({"profile": "oc", "instance": "i", "summarizer": "session:x", "leader": "session:x"});
+        let parsed = parse(&json!({"enabled": true, "accounts": [same]}));
+        assert!(parsed.accounts.is_empty());
+        assert_eq!(parsed.warnings.len(), 1);
+        // A blank instance is an error, not a browser account.
+        let blank = json!({"profile": "oc", "instance": " ", "summarizer": "a", "leader": "b", "account": "x", "worker": "w"});
+        let parsed = parse(&json!({"enabled": true, "accounts": [blank]}));
         assert!(parsed.accounts.is_empty());
         assert_eq!(parsed.warnings.len(), 1);
     }

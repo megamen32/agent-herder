@@ -51,6 +51,7 @@ fn autopilot_role_chats_unknown_reference_resolves_to_none_and_warns() {
         summarizer: "session:sum".into(),
         leader: "session:unknown".into(),
         callback: None,
+        instance: None,
     };
     let roles = inspect_roles(&resolver, &account);
     assert_eq!(chats_of(&roles), vec![Some("summarizer-chat".to_owned()), None]);

@@ -365,7 +365,7 @@ mod tests {
     }
 
     fn intent(effect: Effect, receipt: Option<&str>) -> Intent {
-        Intent { key: "key".into(), effect, receipt: receipt.map(str::to_owned) }
+        Intent { key: "key".into(), effect, receipt: receipt.map(str::to_owned), attempts: 0 }
     }
 
     #[test]
