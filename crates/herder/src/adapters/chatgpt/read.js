@@ -7,7 +7,7 @@ function contiguousTailStart(messages) {
   }
   return contiguous ? messages[messages.length - contiguous].message.id : null;
 }
-async function readChatGpt(request, {list, activity, conversation, newestFirst, messageText, validId, publicMessage, readFailedBoundary, filesOf, sameAccount, fail, exact}) {
+async function readChatGpt(request, {list, activity, conversation, newestFirst, messageText, validId, publicMessage, readFailedBoundary, filesOf, sameAccount, fail, exact, surface}) {
   if (request.op === 'list') {
     const ids = new Set();
     const size = Math.min(100, request.limit);
@@ -93,6 +93,7 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
     const last = messages.findLast(item => item.message.role === 'user')?.message.id;
     const anchor = last && nodes.findLastIndex(n => n.getAttribute('data-accepted-prompt-id') === last);
     const known = new Set(messages.map(item => item.message.id));
+    const idle = () => { try { return typeof surface === 'function' && !surface().busy; } catch { return false; } };
     let prompt;
     const extra = [];
     for (const n of anchor >= 0 ? nodes.slice(anchor + 1) : []) {
@@ -105,7 +106,8 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
       } else if (prompt && n.matches('[data-response-body]') && n.closest('[data-final-response]')) {
         const answer = n.querySelector('[data-dil-message-id]')?.getAttribute('data-dil-message-id');
         if (!text || !validId(answer) || known.has(answer)) break;
-        const pair = [prompt, {id:answer, role:'assistant', text, attachments:[]}];
+        // The page marks this response final (`data-final-response`, required above) and no stop button shows: the same proof as `status`/`end_turn` of the data. A turn that still runs, or a page that cannot say, proves nothing.
+        const pair = [prompt, {id:answer, role:'assistant', text, attachments:[], ...(idle() && {completionStatus:'finished_successfully', endTurn:true})}];
         used += bytes.encode(JSON.stringify(pair)).length + 1;
         if (used > budget) break;
         extra.push(...pair);
