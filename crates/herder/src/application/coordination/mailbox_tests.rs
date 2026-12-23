@@ -197,3 +197,16 @@ fn schema_valid_nulls_are_accepted() {
     let args = json!({"topic":"t","me":"a","text":"x","to":null,"replyTo":null,"nonce":null});
     assert!(decode::<PostArgs>(args).is_ok());
 }
+
+#[test]
+fn the_sender_learns_who_will_be_woken() {
+    let channel = super::super::channel::fold(
+        "{\"type\":\"join\",\"from\":\"b\",\"session\":\"s\"}\n{\"type\":\"join\",\"from\":\"c\"}",
+    );
+    let post = Post {
+        from: "a".into(),
+        to: vec!["b".into(), "c".into()],
+        ..Post::default()
+    };
+    assert_eq!(woken_by(&channel, &post), ["b"]);
+}

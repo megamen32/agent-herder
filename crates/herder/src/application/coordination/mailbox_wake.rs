@@ -1,0 +1,140 @@
+//! The file edge of waking: finds due wakes over all topics and records the
+//! delivered ones as lines in the topic, so a restart never wakes twice.
+//! Letters written by hand into the file wake their addressee as well.
+
+use super::{
+    channel::{Entry, Outcome, Wake, due_wakes, key_hash, render_entry},
+    channel_store::ChannelStore,
+    mailbox::{Context, NOT_APPROVAL, topic_key, topic_link},
+};
+use serde_json::{Value, json};
+use std::{collections::HashMap, io, time::SystemTime};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopicWake {
+    pub topic: String,
+    pub wake: Wake,
+}
+
+/// Remembers which files changed, so an idle mailbox costs one `stat` per topic.
+#[derive(Default)]
+pub struct Scan {
+    seen: HashMap<String, (u64, Option<SystemTime>)>,
+}
+
+impl Scan {
+    /// `full` reads every topic again (retries and hourly re-wakes need it).
+    pub fn due(
+        &mut self,
+        store: &ChannelStore,
+        now_ms: i64,
+        full: bool,
+    ) -> io::Result<Vec<TopicWake>> {
+        let mut due = Vec::new();
+        for topic in store.topics()? {
+            let Some(path) = store.topic_path(&topic) else {
+                continue;
+            };
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let stamp = (meta.len(), meta.modified().ok());
+            if !full && self.seen.get(&topic) == Some(&stamp) {
+                continue;
+            }
+            let channel = store.read(&path)?;
+            due.extend(
+                due_wakes(&channel, now_ms)
+                    .into_iter()
+                    .map(|wake| TopicWake {
+                        topic: topic.clone(),
+                        wake,
+                    }),
+            );
+            self.seen.insert(topic, stamp);
+        }
+        Ok(due)
+    }
+}
+
+/// The notice names the topic and senders only; the letter itself stays data
+/// that the session reads from the mailbox.
+pub fn notice(due: &TopicWake, link: &str) -> String {
+    let TopicWake { topic, wake } = due;
+    let me = &wake.member;
+    format!(
+        "New letters for you in the shared herder mailbox (пастух): topic {topic}, from {}.\n\
+Read and answer: MCP mailbox_read {{\"topic\":\"{topic}\",\"me\":\"{me}\"}} and mailbox_post, or open {link}?me={}&t={}\n\
+{NOT_APPROVAL}",
+        wake.senders.join(", "),
+        super::mailbox::encode(me),
+        wake.up_to
+    )
+}
+
+/// The same letters give the same key, so a repeated delivery is one delivery.
+pub fn request_key(due: &TopicWake) -> String {
+    let hash = key_hash(&format!(
+        "{}|{}|{}",
+        due.topic, due.wake.member, due.wake.up_to
+    ));
+    format!("mailbox-{}", &hash[..32])
+}
+
+pub fn delivery(store: &ChannelStore, due: &TopicWake, ctx: &Context) -> Option<Value> {
+    let key = topic_key(store, &due.topic, ctx).ok()?;
+    let link = topic_link(&ctx.public_base, &due.topic, &key);
+    Some(json!({
+        "session_ref": due.wake.session,
+        "message": notice(due, &link),
+        "mode": "queue",
+        "request_key": request_key(due),
+    }))
+}
+
+/// Records the outcome: delivered, or given up with the reason.
+pub fn record(
+    store: &ChannelStore,
+    due: &TopicWake,
+    failed: Option<&str>,
+    now_ms: i64,
+) -> io::Result<()> {
+    let path = store
+        .topic_path(&due.topic)
+        .ok_or_else(|| io::Error::other("invalid topic"))?;
+    store.transact(&path, |_| Outcome {
+        line: Some(render_entry(&Entry::Wake {
+            from: due.wake.member.clone(),
+            up_to: due.wake.up_to,
+            at_ms: now_ms,
+            failed: failed.map(Into::into),
+        })),
+        result: (),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notice_and_key_depend_only_on_the_letters() {
+        let due = TopicWake {
+            topic: "k3s".into(),
+            wake: Wake {
+                member: "b+1".into(),
+                session: "s".into(),
+                up_to: 4,
+                senders: vec!["a".into(), "c".into()],
+            },
+        };
+        let text = notice(&due, "https://h/t");
+        assert!(text.contains("topic k3s, from a, c."), "{text}");
+        assert!(text.contains("https://h/t?me=b%2B1&t=4"));
+        assert!(text.contains("never the owner's approval"));
+        let mut other = due.clone();
+        assert_eq!(request_key(&due), request_key(&other));
+        other.wake.up_to = 5;
+        assert_ne!(request_key(&due), request_key(&other));
+    }
+}

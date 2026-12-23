@@ -197,6 +197,13 @@ pub fn decide_join(channel: &Channel, member: Member) -> Result<JoinDecision, Co
     {
         return Err("about_too_long");
     }
+    if member
+        .session
+        .as_ref()
+        .is_some_and(|session| session.len() > 256 || session.chars().any(char::is_control))
+    {
+        return Err("invalid_session");
+    }
     let current = channel.members.get(&member.from);
     let changes = current.is_none_or(|known| {
         (member.about.is_some() && member.about != known.about)
