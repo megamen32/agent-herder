@@ -33,18 +33,22 @@ impl Shelf {
         // Callers that arrive during a read wait for it instead of starting their own.
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
         let (good, last) = &mut *seen;
-        if let Some((at, listing)) = last
-            && at.elapsed() < fresh
-        {
+        let asked = Instant::now();
+        if let Some(listing) = still_fresh(last.as_ref(), asked, fresh) {
             return listing.clone();
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
         let failed = settle(good, read_all(&self.sources, limit), now_ms);
         let rows = good.values().flat_map(|(_, rows)| rows.iter().cloned()).collect();
         let listing = Listing { rows: newest_first(rows), failed };
-        *last = Some((Instant::now(), listing.clone()));
+        *last = Some((asked, listing.clone()));
         listing
     }
+}
+
+/// The last answer while it is younger than `fresh`.
+fn still_fresh(last: Option<&(Instant, Listing)>, now: Instant, fresh: Duration) -> Option<&Listing> {
+    last.filter(|(at, _)| now.saturating_duration_since(*at) < fresh).map(|(_, listing)| listing)
 }
 
 /// Reads all harnesses at once; a slow one is given up at the limit and hides no other.
@@ -78,6 +82,15 @@ mod tests {
     use super::*;
     use crate::domain::unfinished::{Evidence, State};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn an_answer_is_reused_until_it_is_old() {
+        let at = Instant::now();
+        let last = (at, Listing::default());
+        let reused = |age| still_fresh(Some(&last), at + Duration::from_secs(age), FRESH).is_some();
+        assert_eq!([reused(0), reused(59), reused(60)], [true, true, false]);
+        assert!(still_fresh(None, at, FRESH).is_none());
+    }
 
     #[test]
     fn a_harness_that_fails_or_hangs_keeps_its_last_rows() {

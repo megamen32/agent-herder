@@ -4,6 +4,7 @@ use super::{Read, sqlite};
 use crate::domain::unfinished::{Evidence, Todo};
 use serde_json::Value;
 use std::{
+    collections::HashSet,
     io::ErrorKind,
     path::{Path, PathBuf},
     time::SystemTime,
@@ -79,7 +80,6 @@ fn apply(items: &mut Vec<Item>, block: &Value) {
     let input = &block["input"];
     match block["name"].as_str() {
         Some("TodoWrite") => {
-            // A call with broken arguments was refused and changed nothing.
             let Some(todos) = input["todos"].as_array() else { return };
             *items = todos
                 .iter()
@@ -117,6 +117,19 @@ fn apply(items: &mut Vec<Item>, block: &Value) {
     }
 }
 
+/// The calls the harness refused: they changed nothing.
+fn refused(rows: &[Value]) -> HashSet<&str> {
+    rows.iter()
+        .flat_map(blocks)
+        .filter(|block| block["is_error"] == true)
+        .filter_map(|block| block["tool_use_id"].as_str())
+        .collect()
+}
+
+fn blocks(row: &Value) -> impl Iterator<Item = &Value> {
+    row["message"]["content"].as_array().into_iter().flatten()
+}
+
 /// The list of one session, or nothing when its transcript has none. A damaged line is
 /// skipped. Lines are parsed only when they can matter: most of a transcript is other text.
 fn session(transcript: &str) -> Option<Evidence> {
@@ -124,12 +137,14 @@ fn session(transcript: &str) -> Option<Evidence> {
     let mut titles = [None, None];
     let mut found = Evidence::default();
     let matters = |line: &str| {
-        ["\"TodoWrite\"", "\"TaskCreate\"", "\"TaskUpdate\"", "Task #", "\"aiTitle\"", "\"customTitle\""]
+        ["\"TodoWrite\"", "\"TaskCreate\"", "\"TaskUpdate\"", "Task #", "\"aiTitle\"", "\"customTitle\"", "\"is_error\":true"]
             .iter()
             .any(|mark| line.contains(mark))
     };
     let parse = |line: &str| serde_json::from_str::<Value>(line).ok();
-    for row in transcript.lines().filter(|line| matters(line)).filter_map(parse) {
+    let rows: Vec<Value> = transcript.lines().filter(|line| matters(line)).filter_map(parse).collect();
+    let refused = refused(&rows);
+    for row in &rows {
         for (title, key) in titles.iter_mut().zip(TITLES) {
             *title = row[key].as_str().map(str::to_owned).or(title.take());
         }
@@ -137,7 +152,7 @@ fn session(transcript: &str) -> Option<Evidence> {
             found.id = id.into();
         }
         found.cwd = row["cwd"].as_str().map(str::to_owned).or(found.cwd);
-        for block in row["message"]["content"].as_array().into_iter().flatten() {
+        for block in blocks(row).filter(|block| !block["id"].as_str().is_some_and(|id| refused.contains(id))) {
             apply(&mut items, block);
         }
     }
@@ -212,6 +227,26 @@ mod tests {
         assert_eq!(todos(&lines), pairs(&[("A", "pending"), ("b", "completed"), ("c", "pending")]));
         let deleted = [&lines[..], &[update(json!({"taskId": "1", "status": "deleted"}))]].concat();
         assert_eq!(todos(&deleted), pairs(&[("b", "completed"), ("c", "pending")]));
+    }
+
+    #[test]
+    fn a_refused_call_changes_nothing() {
+        let refusal = |id: &str| {
+            json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": id, "is_error": true, "content": "Interrupted"}]}})
+            .to_string()
+        };
+        let lines = [
+            call("t1", "TaskCreate", json!({"subject": "a"})),
+            result("t1", json!("Task #1 created successfully: a")),
+            call("t2", "TaskCreate", json!({"subject": "never made"})),
+            refusal("t2"),
+            call("t3", "TaskUpdate", json!({"taskId": "1", "status": "completed"})),
+            refusal("t3"),
+            call("t4", "TodoWrite", json!({"todos": [{"content": "b", "status": "pending"}]})),
+            refusal("t4"),
+        ];
+        assert_eq!(todos(&lines), pairs(&[("a", "pending")]));
     }
 
     #[test]
