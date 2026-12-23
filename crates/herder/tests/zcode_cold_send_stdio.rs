@@ -68,6 +68,26 @@ fn a_send_the_native_server_refuses_names_its_reason_and_does_not_block_the_next
     }
 }
 
+/// The message appears in the native store seconds after the answer. The wait for its id must not
+/// hold the journal lock, or every other process is refused meanwhile.
+#[test]
+fn the_journal_stays_readable_while_a_send_waits_for_its_message() {
+    for cold in [false, true] {
+        let fixture = Fixture::new();
+        let stored_after = Some(std::time::Duration::from_secs(3));
+        let fake = Fake::spawn(&fixture.server_root(), Scenario { cold, store_inputs_after: stored_after, ..Scenario::default() });
+        std::thread::scope(|scope| {
+            let send = scope.spawn(|| run_writer(&fixture, &[queue_send(FREE, "i1")]).1);
+            while fake.sends() == 0 && !send.is_finished() {
+                std::thread::yield_now();
+            }
+            fixture.journal();
+            let reply = &send.join().unwrap()[0];
+            assert!(reply["result"]["nativeInputMessageId"].is_string(), "cold {cold}: {reply}");
+        });
+    }
+}
+
 #[test]
 fn a_held_cold_session_is_refused_before_any_native_call() {
     let fixture = Fixture::new();

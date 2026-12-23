@@ -439,8 +439,29 @@ impl Writer<'_> {
         let reply = result.ok_or(UNKNOWN)?;
         match reply["rejected"].as_str() {
             Some(reason) => Err(refusal(reason)),
-            None => Ok(reply),
+            None => Ok(match &staged {
+                Staged::Send { key, sid, input, .. } => self.confirmed(sid, input, key, reply),
+                Staged::Cancel { .. } => reply,
+            }),
         }
+    }
+
+    /// What the native store holds for an input this process sent, read again up to `pauses` times.
+    fn stored(&self, sid: &str, input: &str, key: &str, pauses: u32) -> Option<Value> {
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(100));
+        stored_admission(|| lookup(self.native, sid, self.cwd, input, key), pause, pauses)
+    }
+
+    /// The accepted reply with the id of the message ZCode stored. It waits for that message, so
+    /// it runs after the fence: other processes need the journal lock meanwhile.
+    pub(crate) fn confirmed(&self, sid: &str, input: &str, key: &str, mut reply: Value) -> Value {
+        if let Some(admission) = self.stored(sid, input, key, pauses(&reply))
+            && let Some(anchor) = admission.pointer("/receipt/nativeInputMessageId")
+        {
+            reply["nativeInputMessageId"] = anchor.clone();
+            reply["pending"] = json!(false);
+        }
+        reply
     }
 
     /// Reads and decides the queued write, with no native write and no journal write. A refusal
@@ -527,7 +548,7 @@ impl Writer<'_> {
     }
 
     /// The native command of a staged write, on the proven subscription. Returns the journal
-    /// receipt and the Writer's reply; the reply's reads (admission, stop) follow the send. A
+    /// receipt and the Writer's reply; the stop is read after the send. A
     /// proven native refusal is a settled command too: its reply holds the reason in `rejected`.
     pub(crate) fn native(&self, rt: &Runtime, sub: &mut QueueSubscription, staged: &Staged) -> io::Result<(String, Value)> {
         let t = &mut sub.transport;
@@ -547,20 +568,12 @@ impl Writer<'_> {
                 let ack = rt
                     .block_on(t.rpc("sendConversationCommandV4", json!({"envelope": envelope})))
                     .map_err(|_| io::Error::other("send"))?;
-                let pause = || std::thread::sleep(std::time::Duration::from_millis(100));
-                let stored = |pauses| stored_admission(|| lookup(self.native, sid, self.cwd, input, k), pause, pauses);
-                let dropped = || stored(5).is_some_and(|a| a["state"] == "failed");
+                let dropped = || self.stored(sid, input, k, 5).is_some_and(|a| a["state"] == "failed");
                 if let Some(reason) = rejection(&ack, command, dropped) {
                     return Ok(("rejected".into(), json!({"ok": false, "rejected": reason})));
                 }
                 let r = receipt(&ack, command, sid, input).ok_or(io::Error::other("ack"))?;
                 let mut reply = r.clone();
-                if let Some(admission) = stored(pauses(&r))
-                    && let Some(anchor) = admission.pointer("/receipt/nativeInputMessageId")
-                {
-                    reply["nativeInputMessageId"] = anchor.clone();
-                    reply["pending"] = json!(false);
-                }
                 if (self.stopped)(sid) {
                     reply["ok"] = json!(false);
                     reply["held"] = json!(true);
