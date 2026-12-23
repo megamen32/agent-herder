@@ -21,7 +21,16 @@ def promotion_args(root, old, new, *, rollback=False, profile=None):
     return Namespace(fleet_dir=root, unit="herder.service", previous_sha=old, sha=new,
                      rollback=rollback, public_origin=None, port=18787, auth_config=None,
                      owner_profiles=[profile] if profile else None, web_root=root)
-class ApplyPromotion(unittest.TestCase):
+class SettleClock:
+    """A stop that never settles must end in a refusal at once, not after four real minutes."""
+    def setUp(self):
+        now = [0.0]
+        patcher = patch.dict(rollout.CHECK["SETTLE_CLOCK"], {"sleep": lambda seconds: now.__setitem__(0, now[0] + seconds),
+                                                            "now": lambda: now[0]})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        super().setUp()
+class ApplyPromotion(SettleClock, unittest.TestCase):
     def test_wrapper_forwards_prompt_before_reading_answer(self):
         dev = load("dev_release", "deploy/fleet/dev-release.py")
         with tempfile.TemporaryDirectory() as directory, patch.object(dev.sys, "stdout", io.StringIO()) as output:
@@ -75,14 +84,15 @@ class ApplyPromotion(unittest.TestCase):
             (root / "cgroup.controllers").touch()
             (root / "herder.service").mkdir()
             (root / "herder.service/cgroup.events").write_text("populated 0\n")
-            statuses = iter(["ActiveState=active\nMainPID=42", "ActiveState=failed\nMainPID=0\nResult=timeout"])
+            statuses = iter(["ActiveState=active\nMainPID=42", "ActiveState=failed\nMainPID=0\nResult=timeout",
+                             "ActiveState=inactive\nMainPID=0"])
             real_quiesce = rollout.quiesce_unit
             clock = iter([1.0, 1.1, 1.2, 1.3])
             def command(argv, **kwargs):
                 if argv[2] == "show":
                     self.assertIn("Result", argv)
                     return Mock(stdout=f"LoadState=loaded\nControlGroup=/herder.service\nTriggeredBy=\n{next(statuses)}\n")
-                if argv[2] == "stop":
+                if argv[2] in ("stop", "reset-failed"):
                     return Mock(returncode=0)
                 if argv[-1] == "daemon-reload":
                     return Mock(returncode=0)
@@ -326,7 +336,7 @@ class ApplyPromotion(unittest.TestCase):
             (cgroup / "herder.service" / "cgroup.events").write_text(f"populated {int(outcome == 'populated')}\n")
             active = "LoadState=loaded\nActiveState=active\nMainPID=42\nControlGroup=/herder.service\nTriggeredBy=\nInvocationID=fixture\n"
             inactive = "LoadState=loaded\nActiveState=inactive\nMainPID=0\nControlGroup=\nTriggeredBy=\n"
-            shows, stops, starts = [], [], []
+            shows, stops, starts, cleared = [], [], [], []
             def command(argv, **kwargs):
                 if argv[:3] == ["systemctl", "--user", "show"]:
                     shows.append(argv)
@@ -336,9 +346,11 @@ class ApplyPromotion(unittest.TestCase):
                         return Mock(stdout=inactive)
                     if (not stop_error and len(shows) == 2) or outcome == "readback_error":
                         raise rollout.subprocess.CalledProcessError(1, argv)
-                    self.assertEqual(len(shows), 2 if stop_error else 3, "read-only recovery is bounded")
+                    self.assertLess(len(shows), 400, "read-only recovery is bounded")
                     if outcome == "changed":
                         state["dropin"].write_bytes(b"concurrent change")
+                    if cleared and outcome in ("timeout", "failed", "legacy_busy_candidate"):
+                        return Mock(stdout=inactive)  # reset-failed cleared the unit; no process was left
                     if outcome not in ("inactive", "active"):
                         result = "exit-code" if outcome == "failed" else "timeout"
                         pid = 42 if outcome == "live_pid" else 0
@@ -350,6 +362,9 @@ class ApplyPromotion(unittest.TestCase):
                         raise rollout.subprocess.CalledProcessError(1, argv)
                     return Mock(returncode=0)
                 if argv == ["systemctl", "--user", "daemon-reload"]:
+                    return Mock(returncode=0)
+                if argv == ["systemctl", "--user", "reset-failed", args.unit]:
+                    cleared.append(argv)
                     return Mock(returncode=0)
                 self.assertEqual(argv, ["systemctl", "--user", "start", args.unit])
                 self.assertEqual(state["config"].read_bytes(), original)
@@ -374,12 +389,13 @@ class ApplyPromotion(unittest.TestCase):
                     rollout.apply(args, Mock())
             self.assertEqual(len(stops), 1, "an ambiguous stop must never be repeated")
             self.assertIn("human_request", diagnostic.getvalue())
-            self.assertEqual(len(shows), 2 if stop_error else 3, "recovery must obtain fresh process evidence")
-            self.assertEqual(starts, [old] if outcome in ("inactive", "timeout", "legacy_busy_candidate") else [])
+            self.assertGreaterEqual(len(shows), 2 if stop_error else 3, "recovery must obtain fresh process evidence")
+            restored = ("inactive", "timeout", "failed", "legacy_busy_candidate")  # a failed unit without a process is reset
+            self.assertEqual(starts, [old] if outcome in restored else [])
             if outcome == "changed":
                 self.assertEqual(state["dropin"].read_bytes(), b"concurrent change")
             self.assertEqual(state["config"].read_bytes(), original)
-class QuiesceAndLock(unittest.TestCase):
+class QuiesceAndLock(SettleClock, unittest.TestCase):
     def test_timeout_requires_positive_proof(self):
         for result, pid, proof, expected in [
             ("timeout", "0", False, False), ("timeout", "0", True, True),
@@ -433,22 +449,28 @@ class QuiesceAndLock(unittest.TestCase):
             root = Path(directory)
             (root / "cgroup.controllers").touch()
             failed = "LoadState=loaded\nActiveState=failed\nMainPID=0\nControlGroup=\nTriggeredBy=\n"
-            for state, pid, allowed in [("inactive", "0", True),
-                                        ("failed", "0", False),
-                                        ("inactive", "42", False)]:
-                with self.subTest(state=state, pid=pid):
-                    after = f"LoadState=loaded\nActiveState={state}\nMainPID={pid}\nControlGroup=\nTriggeredBy=\n"
+            def after(state, pid):
+                return f"LoadState=loaded\nActiveState={state}\nMainPID={pid}\nControlGroup=\nTriggeredBy=\n"
+            stop = ["systemctl", "--user", "stop", "herder.service"]
+            reset = ["systemctl", "--user", "reset-failed", "herder.service"]
+            # (readback after the stop, further systemctl answers, expected commands, allowed)
+            for name, readback, more, commands, allowed in [
+                ("inactive", after("inactive", "0"), [], [stop], True),
+                ("failed without a process is reset", after("failed", "0"), [Mock(), Mock(stdout=after("inactive", "0"))],
+                 [stop, reset], True),
+                ("a process that never leaves", after("inactive", "42"), [], [stop], False),
+            ]:
+                with self.subTest(name):
                     with patch.object(rollout.subprocess, "run", side_effect=[
-                        Mock(stdout=failed), Mock(), Mock(stdout=after),
-                    ]) as systemctl:
+                        Mock(stdout=failed), Mock(), Mock(stdout=readback), *more,
+                    ] + ([Mock(stdout=readback)] * 200 if not allowed else [])) as systemctl:
                         if allowed:
                             rollout.quiesce_unit("herder.service", root)
                         else:
                             with self.assertRaisesRegex(ValueError, "unit_not_stoppable"):
                                 rollout.quiesce_unit("herder.service", root)
-                        self.assertEqual(systemctl.call_count, 3)
-                        self.assertEqual(systemctl.call_args_list[1].args[0],
-                                         ["systemctl", "--user", "stop", "herder.service"])
+                        seen = [call.args[0] for call in systemctl.call_args_list if call.args[0][2] != "show"]
+                        self.assertEqual(seen, commands)
     def test_stop_is_followed_by_positive_cgroup_readback(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
