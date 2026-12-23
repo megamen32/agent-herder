@@ -69,7 +69,7 @@ impl<'a, P: Into<SendPayload<'a>>> CreateRequest<'a, P> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum CreateResult {
     Created(SessionRef),
-    DefinitelyNotSent,
+    DefinitelyNotSent { reason: String },
     Unknown,
     Existing,
 }
@@ -151,7 +151,9 @@ pub async fn create_once<C: NativeCreateControl, I: SessionRefIssuer>(
         writer
             .mark_create_rejected(&intent, reason)
             .map_err(|_| TargetError::Store)?;
-        return Ok(CreateResult::DefinitelyNotSent);
+        return Ok(CreateResult::DefinitelyNotSent {
+            reason: reason.clone(),
+        });
     }
     let NativeCreateOutcome::Confirmed {
         request_key,

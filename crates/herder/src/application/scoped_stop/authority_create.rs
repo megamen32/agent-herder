@@ -226,7 +226,7 @@ impl ScopedAuthority {
                 writer
                     .mark_create_rejected(&intent, &reason)
                     .map_err(|_| GateError::Store)?;
-                return Ok(CreateResult::DefinitelyNotSent);
+                return Ok(CreateResult::DefinitelyNotSent { reason });
             }
             Ok(a)
                 if a.instance == *instance
