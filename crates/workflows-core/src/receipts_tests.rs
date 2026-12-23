@@ -1,14 +1,15 @@
 use super::*;
+use crate::journal::{JournalSettlement, UNCONFIRMED_EXTERNAL_EFFECT};
 
 #[test]
 fn admission_preserves_stop_busy_and_unconfirmed_barriers() {
-    for (state, busy, prior, expected) in [
-        (JobState::Cancelling, false, false, ImmediateAdmissionDecision::Stopped),
-        (JobState::Running, true, true, ImmediateAdmissionDecision::Busy),
-        (JobState::Running, false, true, ImmediateAdmissionDecision::Unconfirmed),
-        (JobState::Running, false, false, ImmediateAdmissionDecision::Dispatch),
+    for (running, busy, prior, expected) in [
+        (false, false, false, ImmediateAdmissionDecision::Stopped),
+        (true, true, true, ImmediateAdmissionDecision::Busy),
+        (true, false, true, ImmediateAdmissionDecision::Unconfirmed),
+        (true, false, false, ImmediateAdmissionDecision::Dispatch),
     ] {
-        assert_eq!(immediate_admission_decision(&state, busy, prior), expected);
+        assert_eq!(immediate_admission_decision(running, busy, prior), expected);
     }
 }
 

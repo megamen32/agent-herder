@@ -1,4 +1,5 @@
-pub(in crate::workflows) const PRELUDE: &str = r#"
+/// Guest-side facade. `__TOOL_OWNERS__` is replaced with the host list from [`super::ReplayInput`].
+pub const PRELUDE: &str = r#"
 const __sequence = { value: 0 };
 const __orderedResolutions = [];
 globalThis.__resolveNextSettlement = () => {

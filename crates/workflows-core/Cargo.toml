@@ -8,10 +8,19 @@ description = "Reusable workflows engine: deterministic journal replay, effect m
 
 [workspace]
 
+[features]
+# Runs workflow programs in an embedded QuickJS VM. Off by default: a host may bring its own guest.
+quickjs = ["dep:rquickjs"]
+
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+rquickjs = { version = "0.15", default-features = true, optional = true }
 schemars = "1.2.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
 sha2 = "0.11"
+
+# Own tests always cover the optional guest; consumers still opt in.
+[dev-dependencies]
+workflows-core = { path = ".", features = ["quickjs"] }
