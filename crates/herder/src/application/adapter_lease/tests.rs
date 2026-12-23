@@ -360,3 +360,45 @@ fn writer_exit_is_proven_only_for_a_rust_writer_that_is_not_pending() {
     let ts_starting = ts.start(&fresh, Ts, |_| Ok(())).unwrap();
     assert!(ts.lifecycle(&ts_starting, || Ok(WriterExited)).is_err());
 }
+
+#[test]
+fn an_unknown_create_closes_its_own_key_and_never_a_send() {
+    use Action::*;
+    let mut j = Journal {
+        resource: "p".into(),
+        generation: 7,
+        revision: 0,
+        owner: Rust,
+        phase: Phase::Active,
+        cursor: 0,
+        delivered: BTreeMap::new(),
+        pending: None,
+        sessions: BTreeMap::new(),
+        receipts: BTreeMap::new(),
+        aliases: BTreeMap::new(),
+    };
+    let idle = j.clone();
+    j = decide(&j, &j, Send("draft".into(), "create:t1".into())).unwrap();
+    let closed = decide(
+        &j,
+        &j,
+        Observe(Closed { input: "create:t1".into(), receipt: "create-unknown".into() }),
+    )
+    .unwrap();
+    assert!(closed.pending.is_none());
+    assert_eq!(closed.sessions["create:t1"], "draft");
+    assert_eq!(closed.receipts["create:t1"], "create-unknown");
+    let send = decide(&idle, &idle, Send("native".into(), "send-1".into())).unwrap();
+    assert!(
+        decide(
+            &send,
+            &send,
+            Observe(Closed { input: "send-1".into(), receipt: "x".into() })
+        )
+        .is_err(),
+        "a pending send is never closed as unknown"
+    );
+    assert!(
+        decide(&j, &j, Observe(Closed { input: "create:t1".into(), receipt: " ".into() })).is_err()
+    );
+}

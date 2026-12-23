@@ -36,9 +36,16 @@ pub(super) fn profile(cold: bool, writes: &[&'static str]) -> Profile<'static> {
         methods.push("getQueuedContinuationState");
     }
     methods.extend_from_slice(writes);
-    Profile::new("zcode", &methods)
+    let profile = Profile::new("zcode", &methods)
         .expect("known AHAP methods")
-        .with_synthetic_queue(!writes.is_empty())
+        .with_synthetic_queue(!writes.is_empty());
+    // A writer serves `queue: false` through the sync edge and waits on quota, as the TS runner did.
+    let profile = if writes.is_empty() {
+        profile
+    } else {
+        profile.with_delivery_modes(&["queue", "sync", "steer"]).with_quota_wait()
+    };
+    profile
         .with_launcher_caps(&[
             "quickSnapshot",
             "quickDirectFirst",

@@ -84,6 +84,42 @@ pub fn settle(outcome: &Outcome) -> Settle {
     }
 }
 
+/// The `sendMessage` shape the TS runner accepted (`isDeliveryInput`): a boolean `queue`, an
+/// optional boolean `steer` never combined with `queue`, no `start`, a message and an input id.
+/// A shape that fails here is invalid params, before any native call.
+pub fn delivery_shape(options: &Value) -> bool {
+    let input = options["inputId"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty() && s.encode_utf16().count() <= 4096);
+    options["queue"].is_boolean()
+        && options.get("steer").is_none_or(Value::is_boolean)
+        && !(options["queue"] == true && options["steer"] == true)
+        && options.get("start").is_none_or(|v| v != true)
+        && options["message"].as_str().is_some_and(|m| !m.is_empty())
+        && input
+}
+
+/// The cwd a session's write runs in: the directory of its draft, else its native directory,
+/// else the process default. A requested cwd must name that same directory.
+pub fn session_cwd(
+    draft: Option<&str>,
+    native: Option<&str>,
+    default: &str,
+    requested: Option<&str>,
+) -> Result<String, String> {
+    let base = [draft, native]
+        .into_iter()
+        .flatten()
+        .find(|dir| !dir.is_empty())
+        .unwrap_or(default);
+    match requested {
+        Some(asked) if asked != base => Err(format!(
+            "cwd {asked} не совпадает с каталогом сессии {base}: команда не отправлена."
+        )),
+        _ => Ok(base.to_owned()),
+    }
+}
+
 /// Automation command prefix, as TS `AGENT_HERDER_AUTOMATION_INPUT_PREFIX`.
 pub const AUTOMATION_PREFIX: &str = "agent-herder:auto:";
 

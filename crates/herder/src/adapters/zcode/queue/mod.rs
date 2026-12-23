@@ -18,6 +18,8 @@ const MAX_BYTES: usize = 16 << 20;
 const AGENT: &str = "zcode-agent";
 mod decision;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod create;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod delivery;
 mod frames;
 mod session;

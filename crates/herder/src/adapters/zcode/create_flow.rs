@@ -18,7 +18,7 @@ use crate::{
         create_args::{SessionRequest, rename_args, session_args, session_id, validate_request},
         create_mcp::gptadmin_mcp_servers,
         create_model::verify_pin,
-        create_project::resolve_project_id,
+        create_project::{not_open_as_project, resolve_project_id},
     },
     application::target::NativeCreateOutcome,
 };
@@ -39,14 +39,14 @@ fn refused(reason: impl Into<String>) -> NativeCreateOutcome {
 }
 
 /// Everything a create request needs from the native side before the single write.
-struct Prepared {
-    project_id: String,
-    mcp_servers: Vec<Value>,
-    model: Option<Value>,
+pub(crate) struct Prepared {
+    pub(crate) project_id: String,
+    pub(crate) mcp_servers: Vec<Value>,
+    pub(crate) model: Option<Value>,
 }
 
 /// Reads native state and applies the pure decisions. Any error here precedes the write.
-async fn prepare<T: ZcodeCreateTransport>(
+pub(crate) async fn prepare<T: ZcodeCreateTransport>(
     request: &CreateRequest<'_>,
     transport: &mut T,
 ) -> Result<Prepared, String> {
@@ -54,7 +54,8 @@ async fn prepare<T: ZcodeCreateTransport>(
         .call("project", "readTree", json!([]))
         .await
         .map_err(|_| "ZCode native project mapping is unavailable".to_owned())?;
-    let project_id = resolve_project_id(&tree, request.workspace_path).map_err(str::to_owned)?;
+    let project_id = resolve_project_id(&tree, request.workspace_path)
+        .map_err(|reason| not_open_as_project(request.workspace_path, reason))?;
     let directory = transport
         .call(
             "mcp-sync",
