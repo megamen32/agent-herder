@@ -129,6 +129,12 @@ impl DraftStore {
         ))
     }
 
+    /// How long the record of a draft has not changed (its file's age); `None` when it cannot be told.
+    pub(in super::super) fn idle_for(&self, id: &str) -> Option<std::time::Duration> {
+        let (_, dir, _guard) = self.directory(false).ok()?;
+        fs::metadata(dir.join(format!("{id}.json"))).ok()?.modified().ok()?.elapsed().ok()
+    }
+
     pub(in super::super) fn list(&self) -> io::Result<Vec<Draft>> {
         let (provider, dir, guard) = match self.directory(false) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
