@@ -313,3 +313,26 @@ fn autopilot_chain_owed_callback_does_not_block_the_next_run() {
     drop(stored);
     assert_eq!(world.log.borrow().last().map(String::as_str), Some("enqueue:Summarizer"));
 }
+
+#[test]
+fn autopilot_chain_carries_a_task_of_many_steps_to_done() {
+    let (store, world) = started_chat();
+    let steps = 20;
+    let mut script = vec![GOAL];
+    script.extend(vec![CONTINUE; steps - 1]);
+    script.push(DONE);
+    world.script(&script);
+    for minute in 1..=(4 * steps as u64) {
+        tick(&store, &world, minute * 60_000);
+        // The executor answers each correction before the next minute.
+        let delivered = world.log.borrow().iter().filter(|line| line.starts_with("deliver:")).count();
+        let answered = world.messages.borrow().iter().filter(|message| message.role == Role::Assistant).count();
+        if delivered == answered {
+            world.say(false, &format!("ШАГ {} ГОТОВ", answered + 1));
+        }
+    }
+    let log = world.log.borrow();
+    assert_eq!(log.iter().filter(|line| line.starts_with("deliver:")).count(), steps - 1, "log: {log:?}");
+    assert_eq!(log.iter().filter(|line| line.starts_with("stop:")).collect::<Vec<_>>(), [&format!("stop:{}:done", run_key())]);
+    assert_eq!(log.iter().filter(|line| line.starts_with("callback:")).count(), 1);
+}
