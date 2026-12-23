@@ -27,7 +27,6 @@ pub enum Plan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reject {
     Route(String),
-    Attachments,
     Invalid,
 }
 
@@ -51,10 +50,6 @@ pub fn normalize_options(options: &Value) -> Value {
     normalized
 }
 
-fn has_images(options: &Value) -> bool {
-    options["images"].as_array().is_some_and(|items| !items.is_empty())
-}
-
 fn present(value: &Value) -> Option<&str> {
     value.as_str().filter(|s| !s.trim().is_empty())
 }
@@ -63,9 +58,6 @@ fn present(value: &Value) -> Option<&str> {
 /// `options` must already be normalized.
 pub fn plan(options: &Value, held: bool, permission: Option<&str>) -> Result<Plan, Reject> {
     let route = route(options, held, permission).map_err(|r| Reject::Route(r.reason().to_owned()))?;
-    if has_images(options) {
-        return Err(Reject::Attachments);
-    }
     match route {
         Route::Queue | Route::Steer => Ok(Plan::Writer),
         Route::Sync => {
@@ -85,7 +77,7 @@ pub fn plan(options: &Value, held: bool, permission: Option<&str>) -> Result<Pla
 /// A timeout, a lost socket or an acknowledgement for another session is pending.
 pub fn settle(outcome: &Outcome) -> Settle {
     match outcome {
-        Outcome::Admitted(_) => Settle::Record("sync-admitted".into()),
+        Outcome::Admitted(_) | Outcome::Pending(_) | Outcome::TurnFailed(_) => Settle::Record("sync-admitted".into()),
         Outcome::Refused(_) => Settle::Record("sync-refused".into()),
         Outcome::Failed(message) if message == OUTCOME_UNKNOWN || message == OTHER_SESSION => Settle::Pending,
         Outcome::Failed(_) => Settle::Record("sync-rejected".into()),

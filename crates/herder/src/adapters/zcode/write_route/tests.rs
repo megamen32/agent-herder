@@ -154,12 +154,7 @@ fn plan_table_covers_routes_attachments_and_sync_arguments() {
         (json!({"inputId": "i1", "message": "hi", "queue": true}), false, None, Ok(Plan::Writer)),
         (json!({"inputId": "i1", "message": "hi", "steer": true}), false, None, Ok(Plan::Writer)),
         (json!({"inputId": "i1", "message": "hi", "images": []}), false, None, Ok(sync("agent-herder:auto:i1"))),
-        (
-            json!({"inputId": "i1", "message": "hi", "images": [{"path": "/a.png"}]}),
-            false,
-            None,
-            Err(Reject::Attachments),
-        ),
+        (json!({"inputId": "i1", "message": "hi", "images": [{"path": "/a.png"}]}), false, None, Ok(Plan::Writer)),
         (json!({"message": "hi"}), false, None, Err(Reject::Invalid)),
         (json!({"inputId": "  ", "message": "hi"}), false, None, Err(Reject::Invalid)),
         (json!({"inputId": "i1"}), false, None, Err(Reject::Invalid)),

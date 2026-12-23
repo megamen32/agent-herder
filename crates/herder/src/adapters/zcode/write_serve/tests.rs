@@ -23,20 +23,30 @@ fn sync_outcomes_map_to_the_exact_reply_or_fault() {
             state_revision: Some(2),
         }),
         "i",
+        Some("msg-1".into()),
     )
     .unwrap();
     assert_eq!(admitted["acceptedStateRevision"], 2);
     assert_eq!(admitted["admitted"], true);
-    let unknown = sync_reply(Outcome::Failed(send_sync::OUTCOME_UNKNOWN.into()), "i").unwrap_err();
+    assert_eq!(admitted["nativeInputMessageId"], "msg-1");
+    let unknown = sync_reply(Outcome::Failed(send_sync::OUTCOME_UNKNOWN.into()), "i", None).unwrap_err();
     assert_eq!(unknown.code, UNKNOWN.code);
-    let refusal = sync_reply(Outcome::Refused(send_sync::HELD_REFUSAL.into()), "i").unwrap_err();
+    let refusal = sync_reply(Outcome::Refused(send_sync::HELD_REFUSAL.into()), "i", None).unwrap_err();
     assert_eq!(refusal.code, DENIED.code);
-    assert_eq!(
-        refusal.data,
-        Some(json!({"reason": send_sync::HELD_REFUSAL}))
-    );
-    let failed = sync_reply(Outcome::Failed("boom".into()), "i").unwrap_err();
+    assert_eq!(refusal.data, Some(json!({"reason": send_sync::HELD_REFUSAL})));
+    let failed = sync_reply(Outcome::Failed("boom".into()), "i", None).unwrap_err();
     assert_eq!(failed.code, DENIED.code);
+}
+
+#[test]
+fn a_pending_turn_is_admitted_and_a_failed_turn_says_it_was_admitted() {
+    let admitted = Admitted { turn_id: None, state_revision: None };
+    let pending = sync_reply(Outcome::Pending(admitted.clone()), "i", Some("msg".into())).unwrap();
+    assert_eq!(pending["pending"], true);
+    assert!(pending.get("nativeInputMessageId").is_none(), "{pending}");
+    let failed = sync_reply(Outcome::TurnFailed("turn".into()), "i", None).unwrap_err();
+    assert_eq!(failed.code, DENIED.code);
+    assert_eq!(failed.data, Some(json!({"reason": "turn", "admitted": true, "nonRetryable": true})));
 }
 
 fn config() -> Config {
@@ -79,7 +89,6 @@ fn sync_refusals_map_to_the_reason_and_invalid_input_to_a_plain_denial() {
     use crate::adapters::zcode::write_route::Reject;
     let route = reject(Reject::Route("wait".into()));
     assert_eq!(route.data, Some(json!({"reason": "wait"})));
-    assert_eq!(reject(Reject::Attachments).data, Some(json!({"reason": ATTACHMENTS_PENDING})));
     let invalid = reject(Reject::Invalid);
     assert_eq!(invalid.code, DENIED.code);
     assert_eq!(invalid.data, None);

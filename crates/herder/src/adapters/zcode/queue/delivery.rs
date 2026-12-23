@@ -4,7 +4,7 @@ use crate::adapters::{
     zcode::cold_continuation::Preflight,
     zcode::cold_send,
     external_registry::Backend,
-    zcode::{admission, admission_read, create::ZcodeCreateTransport, create_model::with_pin},
+    zcode::{admission, admission_read, create::ZcodeCreateTransport, create_model::with_pin, send_attachments},
 };
 use crate::application::adapter_lease::{Journal, Step, Store};
 use rusqlite::{Connection, OpenFlags};
@@ -16,6 +16,11 @@ pub(crate) const AUTO: &str = "agent-herder:auto:";
 const DENIED: Fault = Fault { code: -32000, message: "ZCode precondition failed", data: None };
 const UNKNOWN: Fault = Fault { code: -32001, message: "UNKNOWN: do not retry ZCode mutation", data: None };
 type Reply = Result<Value, Fault>;
+
+/// A proven refusal with its reason: the command was not sent.
+fn refusal(reason: &str) -> Fault {
+    Fault { data: Some(json!({"reason": reason})), ..DENIED }
+}
 
 fn id(v: &Value) -> Option<&str> {
     v.as_str().filter(|s| !s.trim().is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control))
@@ -87,7 +92,7 @@ fn envelope(o: &Value, sid: &str, initial: bool, now: u64) -> Option<Value> {
     if text.trim().is_empty()
         || o.as_object()?
             .keys()
-            .any(|k| !matches!(k.as_str(), "message" | "inputId" | "origin" | "queue" | "steer" | "recoveryBoundary"))
+            .any(|k| !matches!(k.as_str(), "message" | "inputId" | "origin" | "queue" | "steer" | "recoveryBoundary" | "images"))
         || (o.get("recoveryBoundary").is_some() && (initial || guide || o["queue"] != true || o["origin"] != "automation"))
         || ["queue", "steer"].iter().any(|k| o.get(k).is_some_and(|x| !x.is_boolean()))
         || (guide && o["queue"] == true)
@@ -448,6 +453,8 @@ impl Writer<'_> {
         } else {
             let initial = matches!(authority, Authority::Draft(_));
             let e = envelope(o, &sid, initial, chrono::Utc::now().timestamp_millis() as u64).ok_or(DENIED)?;
+            let e = send_attachments::with_attachments(e, &o["images"])
+                .map_err(|error| refusal(&send_attachments::refusal_reason(&error)))?;
             if rt.block_on(t.query(id(&e["commandId"]).ok_or(DENIED)?)).map_err(|_| DENIED)?.is_some() {
                 return Err(DENIED);
             }
