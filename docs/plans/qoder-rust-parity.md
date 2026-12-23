@@ -1,6 +1,6 @@
 # Паритет Qoder: TypeScript → Rust
 
-Сверка `src/adapters/qoder.ts` (TS, не удалён) с портом `crates/herder/src/adapters/qoder_port/`
+Сверка удалённого `src/adapters/qoder.ts` (TS, удалён в ветке `claude/remove-ts-hermes-qoder`) с портом `crates/herder/src/adapters/qoder_port/`
 (`mod.rs`, `runtime.rs`, `rows.rs`, `process.rs`, `tests.rs`), `qoder/mod.rs` (`QoderReader`) и
 бинарём `crates/herder/src/bin/herder_qoder_ahap.rs`.
 
@@ -49,5 +49,6 @@
 
 - `qoderArgs`, `cwd` и `env` из конструктора TS не переносятся: Rust читает только `QODER_BIN`, `QODER_DIR`, `QODER_CWD`, `QODER_MODEL`, `HOME`.
 - Таймаут `listModels` (2400 мс в TS, 3 с в Rust) и слотовый лимит у `init` оставлены как есть.
-- Удаление `src/adapters/qoder.ts` не делается: по решению владельца TS не удаляется в этом PR. Правило «PR переноса удаляет свой TS» (`ts-removal-with-port`) при этом не выполнено, это нужно решить отдельно.
+- Удаление `src/adapters/qoder.ts` выполнено вместе с `src/model-catalog/qoder.ts` (единственный импортёр), парсером `parseQoderListModels` и его тестами. Живых вызовов TS-класса не было. Правило `ts-removal-with-port` выполнено.
+- Непокрытое Rust-тестами правило фильтра `--list-models` (строки `Model`, `----`, `error reading model list`) было проверено только TS-тестом, который удалён. Нужен Rust-тест на `qoder_port::models`, см. `ROADMAP.md`.
 - Общий runner `runtime::run` (Codex и Claude-маршрут) по-прежнему режет stdout на 64 КБ. Для Claude это тот же риск длинного ответа; здесь не меняется, чтобы не трогать чужой маршрут.

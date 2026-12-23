@@ -188,9 +188,9 @@ DONE below denotes the specific bounded capability in that row. Full harness par
 |Claude SDK owned turns|PARTIAL / L|Rust receipt/readback specialization at `adapters/ahap_opencode.rs:1025`; the SDK query, input stream and model switch belong to `src/adapters/claude-sdk.ts:58,328`. See plan below.|
 |OpenCode|PARTIAL / M|Native owner selected by `owner_launch.rs:651`; direct CRUD/read and recovery in `owner_native_opencode.rs:223,288`. Reader parses remote previous cursor but does not take it on the next call (`adapters/opencode/read.rs:337–374`).|
 |ZCode|PARTIAL / L|Native create and message read in `adapters/zcode/create.rs:51`, `read.rs:161`; AHAP queue regression in `ahap_opencode.rs:1560`. Full workspace lifecycle, config models, history and cold continuation require parity checks against `src/adapters/zcode-*.ts`.|
-|Qoder|MISSING / L|TS `src/adapters/qoder.ts`; no owner kind in `scoped_profile.rs:449` or Rust adapter.|
+|Qoder|PORTED (AHAP) / L|TS `src/adapters/qoder.ts` удалён; Rust `adapters/qoder_port` и бинарь `herder_qoder_ahap`. Owner kind в `scoped_profile.rs:449` по-прежнему отсутствует.|
 |Fast Agent|MISSING / L|TS `src/adapters/fast-agent.ts`; same owner registry. Include explicit model configuration.|
-|Hermes|MISSING / L|TS `src/adapters/hermes/adapter.ts`; same owner registry.|
+|Hermes|PORTED (AHAP) / L|TS `src/adapters/hermes/adapter.ts` удалён; Rust `adapters/hermes_port` и бинарь `herder_hermes_ahap`. Owner registry по-прежнему отсутствует.|
 |ACP|MISSING / L|TS `src/adapters/acp.ts`; no generic ACP owner in Rust. AHAP and ACP have different contracts.|
 |ChatGPT / CDP / UserIO|PARTIAL / L|Rust `adapters/chatgpt/{mod,native}.rs`, shared `adapters/browser`, owner validation `scoped_profile.rs:450`. Full TS account archive, wake and history surfaces are distinct registry rows.|
 |Z.ai / CDP / UserIO|PARTIAL / M|Rust `adapters/zai/{native,chrome_tests}.rs`, browser profile binding at the same owner boundary. Fleet and browser acceptance for installed artifacts remains open.|
