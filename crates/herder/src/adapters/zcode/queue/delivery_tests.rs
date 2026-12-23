@@ -165,3 +165,17 @@ fn only_a_message_id_or_a_dropped_input_ends_the_wait() {
         assert_eq!(settled(read.as_ref()), want, "{read:?}");
     }
 }
+
+#[test]
+fn the_message_id_is_read_again_until_it_is_stored_or_the_pauses_run_out() {
+    let stored = json!({"state":"admitted","pending":false,"receipt":{"nativeInputMessageId":"m"}});
+    for (stored_on_read, reads, found) in [(1, 1, true), (3, 3, true), (99, 21, false)] {
+        let count = std::cell::Cell::new(0);
+        let read = || {
+            count.set(count.get() + 1);
+            (count.get() >= stored_on_read).then(|| stored.clone())
+        };
+        assert_eq!(stored_admission(read, || ()).is_some(), found, "{stored_on_read}");
+        assert_eq!(count.get(), reads, "{stored_on_read}");
+    }
+}

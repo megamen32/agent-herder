@@ -194,14 +194,14 @@ fn settled(admission: Option<&Value>) -> bool {
 }
 
 /// The native server answers before it stores the message, and the caller needs the message id
-/// as its receipt. Reads for up to two seconds, as the TS adapter did, then returns the last read.
-fn stored_admission(mut read: impl FnMut() -> Option<Value>) -> Option<Value> {
+/// as its receipt. Reads again after each of at most 20 pauses, then returns the last read.
+fn stored_admission(mut read: impl FnMut() -> Option<Value>, pause: impl Fn()) -> Option<Value> {
     let mut last = read();
     for _ in 0..20 {
         if settled(last.as_ref()) {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        pause();
         last = read();
     }
     last
@@ -511,7 +511,8 @@ impl Writer<'_> {
                     .map_err(|_| io::Error::other("send"))?;
                 let r = receipt(&ack, command, sid, input).ok_or(io::Error::other("ack"))?;
                 let mut reply = r.clone();
-                if let Some(admission) = stored_admission(|| lookup(self.native, sid, self.cwd, input, k))
+                let pause = || std::thread::sleep(std::time::Duration::from_millis(100));
+                if let Some(admission) = stored_admission(|| lookup(self.native, sid, self.cwd, input, k), pause)
                     && let Some(anchor) = admission.pointer("/receipt/nativeInputMessageId")
                 {
                     reply["nativeInputMessageId"] = anchor.clone();

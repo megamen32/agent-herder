@@ -62,7 +62,7 @@ pub struct Scenario {
     /// The first `createSession` closes the socket without an answer.
     pub drop_first_create: bool,
     /// The real server stores an accepted input a moment after its answer. The fake writes the
-    /// session, input and message rows into the native store after this delay.
+    /// session, input and message rows into the native store this long after the answer is sent.
     pub store_inputs_after: Option<Duration>,
 }
 
@@ -205,6 +205,8 @@ struct Answer {
     reply: Result<Value, Value>,
     fires: Vec<Value>,
     drop: bool,
+    /// Work that starts only once the answer is on the wire.
+    after: Option<Box<dyn FnOnce() + Send>>,
 }
 
 fn ok(payload: Value) -> Answer {
@@ -212,6 +214,7 @@ fn ok(payload: Value) -> Answer {
         reply: Ok(payload),
         fires: Vec::new(),
         drop: false,
+        after: None,
     }
 }
 
@@ -220,6 +223,7 @@ fn fail(message: &str) -> Answer {
         reply: Err(json!({"message": message})),
         fires: Vec::new(),
         drop: false,
+        after: None,
     }
 }
 
@@ -316,12 +320,14 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
                 reply: Ok(json!({"ack": {"subscriptionId": SUB}})),
                 fires: vec![snapshot(&session, draft, shared.scenario.queue_not_empty)],
                 drop: false,
+                after: None,
             }
         }
         "resyncConversationV4" => Answer {
             reply: Ok(json!({})),
             fires: vec![snapshot(&session, draft, shared.scenario.queue_not_empty)],
             drop: false,
+            after: None,
         },
         "queryConversationCommandsV4" => {
             ok(json!({"results": [{"key": args["commands"][0], "result": "unknown"}]}))
@@ -333,18 +339,20 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             counters.accepted.lock().unwrap().push(session.clone());
             if let Some(delay) = shared.scenario.store_inputs_after {
                 let native = shared.root.parent().unwrap().join("cli/db/db.sqlite");
-                let (session, cwd) = (session.clone(), cwd.clone());
-                std::thread::spawn(move || {
-                    std::thread::sleep(delay);
-                    store_input(&native, &session, &cwd, &envelope);
-                });
-                return accepted_input(&args["envelope"]);
+                return Answer {
+                    after: Some(Box::new(move || {
+                        std::thread::sleep(delay);
+                        store_input(&native, &session, &cwd, &envelope);
+                    })),
+                    ..accepted_input(&args["envelope"])
+                };
             }
             if shared.scenario.drop_on_send {
                 return Answer {
                     reply: Ok(Value::Null),
                     fires: Vec::new(),
                     drop: true,
+                    after: None,
                 };
             }
             accepted_input(&envelope)
@@ -369,6 +377,7 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
                     reply: Ok(Value::Null),
                     fires: Vec::new(),
                     drop: true,
+                    after: None,
                 };
             }
             if shared.scenario.refuse_first_create && nth == 1 {
@@ -450,6 +459,9 @@ async fn serve_one(stream: tokio::net::TcpStream, shared: Arc<Shared>) {
                 };
                 if sent.is_err() {
                     return;
+                }
+                if let Some(work) = reply.after {
+                    std::thread::spawn(work);
                 }
                 for fire in reply.fires {
                     if socket.send(frame(204, listener, &fire)).await.is_err() {
