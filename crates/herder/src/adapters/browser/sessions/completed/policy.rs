@@ -60,6 +60,26 @@ pub(super) fn binding<'a>(
     .then_some(draft)
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) enum Reopen {
+    /// Neither the evicted tab nor any tab of the chat is open: open the chat in a new tab.
+    Open,
+    /// Some tab is open that can be the writer: one that shows the chat (taken), or the evicted id on another page (a
+    /// stale record). The record is dropped, the chat is opened by the ordinary resolver (it takes the open tab).
+    TakeOpen,
+    /// The listing says nothing we can judge (another browser, no listing): no new writer.
+    Unknown,
+}
+
+/// Pure: what a send into a chat that herder once evicted does. A refusal is justified only by the lease of another
+/// holder with a running turn, and that is the resolver's to say with its own reason, not this record's.
+pub(super) fn reopen_verdict(listing: &Value, browser: Option<&str>, tab: u64, remote: &str) -> Reopen {
+    let url = format!("https://chatgpt.com{}", crate::adapters::chatgpt::dots::path(remote));
+    let comparable = browser.is_some() && listing["browserId"].as_str().is_none_or(|b| Some(b) == browser);
+    let Some(tabs) = listing["tabs"].as_array().filter(|_| comparable) else { return Reopen::Unknown };
+    if tabs.iter().any(|t| t["tabId"] == tab || t["id"] == tab || t["url"] == url) { Reopen::TakeOpen } else { Reopen::Open }
+}
+
 pub(super) fn absent(listing: &Value, browser: Option<&str>, tab: u64, remote: &str) -> bool {
     let url = format!("https://chatgpt.com{}", crate::adapters::chatgpt::dots::path(remote));
     browser.is_some()
@@ -90,6 +110,25 @@ pub(super) fn release(writing: bool, same: bool, reader: bool, home: bool) -> Re
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn table_an_evicted_chat_is_reopened_only_when_nothing_of_it_is_open() {
+        use super::{reopen_verdict, Reopen};
+        use serde_json::json;
+        let url = "https://chatgpt.com/c/chat-a";
+        for (name, tabs, expected) in [
+            ("nothing of the chat is open", json!([{"tabId": 1, "url": "https://chatgpt.com/c/other"}]), Reopen::Open),
+            ("the evicted tab is alive and shows the chat: it is the writer", json!([{"tabId": 7, "url": url}]), Reopen::TakeOpen),
+            ("the evicted id is alive on another page: the record is stale", json!([{"tabId": 7, "url": "https://chatgpt.com/c/other"}]), Reopen::TakeOpen),
+            ("the chat is shown by another tab: that tab is the writer", json!([{"tabId": 9, "url": url}]), Reopen::TakeOpen),
+            ("both", json!([{"tabId": 7, "url": url}, {"tabId": 9, "url": url}]), Reopen::TakeOpen),
+        ] {
+            assert_eq!(reopen_verdict(&json!({"browserId": "b", "tabs": tabs}), Some("b"), 7, "chat-a"), expected, "{name}");
+        }
+        for (name, listing, browser) in [("another browser", json!({"browserId": "other", "tabs": []}), Some("b")), ("no browser id", json!({"tabs": []}), None), ("no listing", json!({"browserId": "b"}), Some("b"))] {
+            assert_eq!(reopen_verdict(&listing, browser, 7, "chat-a"), Reopen::Unknown, "{name}: not ours to judge");
+        }
+    }
+
     use super::*;
     #[test]
     fn cleanup_is_safe_only_after_a_proven_different_target() {

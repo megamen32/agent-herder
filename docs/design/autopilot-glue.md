@@ -153,11 +153,11 @@ off при позднем вердикте и отсутствие активн�
 
 ## Статус монтажа (production)
 
-Реализовано в `workflows/autopilot/production_edges.rs` (`Production`, `Chat::send`):
-- `deliver` (SendCorrection) и `notify` (NotifyPaused): `passive::observe` (без создания вкладки)
-  -> `PassiveReader::send_guarded` (`passive/send.rs`, существующий `submit_guarded` с ключом доставки
-  и `confirm_submission`). Нет открытой вкладки -> ошибка без отправки. Неоднозначный исход -> ошибка
-  «reconcile by delivery key», без повтора.
+Реализовано в `workflows/autopilot/production_edges.rs` (`Production`):
+- `deliver` (SendCorrection) и `notify` (NotifyPaused): `session_edge::session_of_chat` находит сессию herder
+  по адресу страницы `/c/<чат>`, затем обычная доставка herder (`Deliver::Session`), как у вопросов ролям.
+  Отказ с `effect: none` повторяется на следующей минуте под новым ключом, неизвестный исход только
+  уточняется под тем же ключом. Причина отказа видна в предупреждениях обхода.
 - `stop` (StopRun): job по `request_key` `name:manual:digest(run_key)` -> `jobs.cancel` -> `app.cancel`.
 
 - `enqueue` (AskSummarizer/AskLeader): `production_ask.rs` -> `ask_run.rs`. Открытые `autopilot-ask`

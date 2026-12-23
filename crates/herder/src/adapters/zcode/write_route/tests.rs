@@ -251,3 +251,52 @@ fn a_live_read_splits_into_residency_and_the_pending_permission() {
         assert_eq!(live.clone().split(), expected, "{live:?}");
     }
 }
+
+#[test]
+fn delivery_shape_accepts_only_the_ts_delivery_input() {
+    let ok = json!({"inputId": "p1", "message": "hi", "queue": true});
+    let cases = [
+        (ok.clone(), true),
+        (json!({"inputId": "p1", "message": "hi", "queue": false}), true),
+        (json!({"inputId": "p1", "message": "hi", "queue": true, "steer": false}), true),
+        (json!({"inputId": "p1", "message": "hi", "queue": false, "steer": true}), true),
+        (json!({"inputId": "p1", "message": "hi", "queue": true, "steer": true}), false),
+        (json!({"inputId": "p1", "message": "hi", "queue": false, "start": true}), false),
+        (json!({"inputId": "p1", "message": "hi", "queue": true, "start": false}), true),
+        (json!({"inputId": "p1", "message": "hi"}), false),
+        (json!({"inputId": "p1", "message": "hi", "queue": "yes"}), false),
+        (json!({"inputId": "p1", "message": "hi", "queue": true, "steer": null}), false),
+        (json!({"message": "hi", "queue": false}), false),
+        (json!({"inputId": " ", "message": "hi", "queue": true}), false),
+        (json!({"inputId": "p1", "message": "", "queue": true}), false),
+        (json!({"inputId": "p1", "queue": true}), false),
+        (Value::Null, false),
+    ];
+    for (options, expected) in cases {
+        assert_eq!(delivery_shape(&options), expected, "{options}");
+    }
+}
+
+#[test]
+fn session_cwd_prefers_the_draft_then_the_native_directory_then_the_default() {
+    let cases: Vec<(Option<&str>, Option<&str>, Option<&str>, Result<&str, bool>)> = vec![
+        (Some("/a"), Some("/b"), None, Ok("/a")),
+        (None, Some("/b"), None, Ok("/b")),
+        (None, Some(""), None, Ok("/default")),
+        (None, None, None, Ok("/default")),
+        (Some("/a"), None, Some("/a"), Ok("/a")),
+        (None, Some("/b"), Some("/b"), Ok("/b")),
+        (None, Some("/b"), Some("/c"), Err(true)),
+        (Some("/a"), None, Some("/default"), Err(true)),
+    ];
+    for (draft, native, requested, expected) in cases {
+        let got = session_cwd(draft, native, "/default", requested);
+        match expected {
+            Ok(dir) => assert_eq!(got.as_deref(), Ok(dir), "{draft:?} {native:?} {requested:?}"),
+            Err(_) => {
+                let reason = got.expect_err("a mismatched cwd is refused");
+                assert!(reason.contains("не совпадает"), "{reason}");
+            }
+        }
+    }
+}

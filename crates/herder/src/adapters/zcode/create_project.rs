@@ -29,6 +29,13 @@ fn comparable_root(root: Option<&str>) -> Option<&str> {
     }
 }
 
+/// The reason a directory cannot be created in: it must be opened as a project in ZCode first.
+pub fn not_open_as_project(cwd: &str, detail: &str) -> String {
+    format!(
+        "каталог {cwd} не открыт как проект ZCode ({detail}): откройте его как проект в ZCode и повторите."
+    )
+}
+
 /// Returns the native project ID that owns exactly `workspace` as its single root.
 pub fn resolve_project_id(tree: &Value, workspace: &str) -> Result<String, &'static str> {
     let projects = tree

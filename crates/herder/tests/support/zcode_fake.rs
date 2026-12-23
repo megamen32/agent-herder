@@ -7,8 +7,7 @@
 #![allow(dead_code)]
 
 use futures_util::{SinkExt, StreamExt};
-use herder::application::adapter_lease::{Store, Step};
-use herder::adapters::external_registry::Backend;
+use herder::application::adapter_lease::Store;
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -23,6 +22,13 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::Message;
+
+#[path = "zcode_frame.rs"]
+mod frame;
+use frame::{decode, frame};
+#[path = "zcode_store.rs"]
+mod store;
+use store::{native_store, rust_owned_lease, store_with_held_session};
 
 pub const HELD: &str = "held-session";
 pub const FREE: &str = "free-session";
@@ -50,6 +56,10 @@ pub struct Scenario {
     pub refuse_read_any_at: Option<usize>,
     /// The turn event `readSessionEvents` reports for the last sync prompt.
     pub turn_event: Option<&'static str>,
+    /// The first `createSession` is refused by the server (202): nothing is created.
+    pub refuse_first_create: bool,
+    /// The first `createSession` closes the socket without an answer.
+    pub drop_first_create: bool,
 }
 
 #[derive(Default)]
@@ -62,11 +72,22 @@ struct Counters {
     creates: AtomicUsize,
     prompts: AtomicUsize,
     sent: Mutex<Vec<Value>>,
+    /// Arguments of every `createSession` the server accepted.
+    created: Mutex<Vec<Value>>,
+    /// Arguments of every `renameTask`.
+    renames: Mutex<Vec<Value>>,
+    /// Sessions this fake created, with their create arguments. The trace and the directory of
+    /// a created session are the ones its create carried.
+    drafts: Mutex<Vec<(String, Value)>>,
+    /// Created sessions that accepted a command: they are loaded, no longer drafts.
+    accepted: Mutex<Vec<String>>,
 }
 
 struct Shared {
     scenario: Scenario,
     counters: Arc<Counters>,
+    /// The server state directory: `projects.json` lists the registered native projects.
+    root: PathBuf,
     /// `(loaded, draft)` of the one session the fake knows about.
     state: Mutex<(bool, bool)>,
     /// The `inputId` of the last sync prompt.
@@ -97,6 +118,7 @@ impl Fake {
         let counters = Arc::new(Counters::default());
         let shared = Arc::new(Shared {
             scenario,
+            root: server_root.to_path_buf(),
             counters: counters.clone(),
             state: Mutex::new((!scenario.cold, scenario.cold_draft)),
             last_input: Mutex::new(String::new()),
@@ -140,113 +162,37 @@ impl Fake {
     pub fn sent(&self) -> Vec<Value> {
         self.counters.sent.lock().unwrap().clone()
     }
-}
-
-// ---- native frame codec (the same wire format as `connection.rs`) ----
-
-fn varint(mut value: u64, out: &mut Vec<u8>) {
-    while value >= 0x80 {
-        out.push((value as u8 & 0x7f) | 0x80);
-        value >>= 7;
+    /// Arguments of the `createSession` calls the server accepted, in order.
+    pub fn created(&self) -> Vec<Value> {
+        self.counters.created.lock().unwrap().clone()
     }
-    out.push(value as u8);
-}
-
-fn encode(value: &Value, out: &mut Vec<u8>) {
-    match value {
-        Value::Array(items) => {
-            out.push(4);
-            varint(items.len() as u64, out);
-            for item in items {
-                encode(item, out);
-            }
-        }
-        Value::String(text) => {
-            out.push(1);
-            varint(text.len() as u64, out);
-            out.extend(text.as_bytes());
-        }
-        Value::Number(n) if n.as_u64().is_some() => {
-            out.push(6);
-            varint(n.as_u64().unwrap_or_default(), out);
-        }
-        other => {
-            let bytes = serde_json::to_vec(other).unwrap();
-            out.push(5);
-            varint(bytes.len() as u64, out);
-            out.extend(bytes);
-        }
+    /// Arguments of the `renameTask` calls, in order.
+    pub fn renames(&self) -> Vec<Value> {
+        self.counters.renames.lock().unwrap().clone()
     }
 }
 
-/// One framed message: `[kind, id]` header, then the payload.
-fn frame(kind: u64, id: u64, payload: &Value) -> Message {
-    let mut body = Vec::new();
-    encode(&json!([kind, id]), &mut body);
-    encode(payload, &mut body);
-    let mut bytes = vec![0; 13];
-    bytes[0] = 1;
-    bytes[9..13].copy_from_slice(&(body.len() as u32).to_be_bytes());
-    bytes.extend(body);
-    Message::Binary(bytes.into())
+/// Registers the native projects `readTree` returns: `(id, rootPath)` pairs in one host namespace.
+pub fn register_projects(server_root: &Path, projects: &[(&str, &str)]) {
+    std::fs::create_dir_all(server_root).unwrap();
+    let list: Vec<Value> = projects
+        .iter()
+        .map(|(id, root)| json!({"id": id, "hostId": "host-1", "roots": [{"rootPath": root}]}))
+        .collect();
+    std::fs::write(
+        server_root.join("projects.json"),
+        Value::Array(list).to_string(),
+    )
+    .unwrap();
 }
 
-fn take_varint(bytes: &[u8], cursor: &mut usize) -> Option<u64> {
-    let mut value = 0u64;
-    let mut shift = 0;
-    loop {
-        let byte = *bytes.get(*cursor)?;
-        *cursor += 1;
-        value |= u64::from(byte & 0x7f).checked_shl(shift)?;
-        if byte & 0x80 == 0 {
-            return Some(value);
-        }
-        shift += 7;
-    }
-}
-
-fn read_value(bytes: &[u8], cursor: &mut usize) -> Option<Value> {
-    let kind = *bytes.get(*cursor)?;
-    *cursor += 1;
-    match kind {
-        0 => Some(Value::Null),
-        4 => {
-            let count = take_varint(bytes, cursor)?;
-            (0..count)
-                .map(|_| read_value(bytes, cursor))
-                .collect::<Option<Vec<_>>>()
-                .map(Value::Array)
-        }
-        1 | 5 => {
-            let length = take_varint(bytes, cursor)? as usize;
-            let slice = bytes.get(*cursor..cursor.checked_add(length)?)?;
-            *cursor += length;
-            if kind == 1 {
-                String::from_utf8(slice.to_vec()).ok().map(Value::String)
-            } else {
-                serde_json::from_slice(slice).ok()
-            }
-        }
-        6 => take_varint(bytes, cursor).map(Value::from),
-        _ => None,
-    }
-}
-
-/// Header and payload of one client frame.
-fn decode(bytes: &[u8]) -> Option<(Vec<Value>, Value)> {
-    if bytes.len() < 13 || bytes[0] != 1 {
-        return None;
-    }
-    let length = u32::from_be_bytes(bytes[9..13].try_into().ok()?) as usize;
-    if bytes.len() != 13 + length {
-        return None;
-    }
-    let mut cursor = 13;
-    let Value::Array(header) = read_value(bytes, &mut cursor)? else {
-        return None;
-    };
-    let payload = read_value(bytes, &mut cursor)?;
-    (cursor == bytes.len()).then_some((header, payload))
+/// `project.readTree`: the registered projects, or none when nothing was registered.
+fn project_tree(root: &Path) -> Value {
+    let list = std::fs::read_to_string(root.join("projects.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or_else(|| json!([]));
+    json!({"projects": list})
 }
 
 // ---- the fake native server ----
@@ -289,7 +235,11 @@ fn session_payload(session: &str, cwd: &str, draft: bool) -> Value {
 /// One conversation snapshot frame, the wire shape `queue/frames.rs` accepts.
 fn snapshot(session: &str, draft: bool, queued: bool) -> Value {
     let phase = if draft { "draft" } else { "error" };
-    let items = if queued { json!([{"queueItemId": "queued-1"}]) } else { json!([]) };
+    let items = if queued {
+        json!([{"queueItemId": "queued-1"}])
+    } else {
+        json!([])
+    };
     let topic = format!("conversation/{session}");
     json!({"topic": topic, "subscriptionId": SUB, "kind": "complete", "wireVersion": 3,
         "logicalFrameId": "frame-1", "logicalFrameOrdinal": 1,
@@ -303,15 +253,37 @@ fn snapshot(session: &str, draft: bool, queued: bool) -> Value {
 
 fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
     let session = args["sessionId"].as_str().unwrap_or_default().to_owned();
-    let cwd = args["workspacePath"].as_str().unwrap_or_default().to_owned();
+    let cwd = args["workspacePath"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
     let counters = &shared.counters;
     let mut state = shared.state.lock().unwrap();
+    let created = counters
+        .drafts
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(s, _)| s == &session)
+        .map(|(_, a)| a.clone());
+    let draft = state.1 || (created.is_some() && !counters.accepted.lock().unwrap().contains(&session));
     match method {
+        "readTree" => ok(project_tree(&shared.root)),
+        "loadMcpFromUserDirectory" => ok(json!({"servers": []})),
+        "renameTask" => {
+            counters.renames.lock().unwrap().push(args.clone());
+            ok(json!({}))
+        }
         "readSession" => {
+            let trace = created.as_ref().map(|a| a["sessionTraceId"].clone());
+            // The native session knows its own directory, whatever the request names.
+            let cwd = created.as_ref().map_or(cwd.clone(), |a| a["workspacePath"].as_str().unwrap_or_default().to_owned());
             let nth = counters.reads.fetch_add(1, Ordering::SeqCst) + 1;
-            if shared.scenario.refuse_read_any_at == Some(nth) { return fail("fixture read refused"); }
+            if shared.scenario.refuse_read_any_at == Some(nth) {
+                return fail("fixture read refused");
+            }
             // Counted from the draft's creation, so the handshake reads do not shift it.
-            if state.1 {
+            if draft {
                 let nth = counters.draft_reads.fetch_add(1, Ordering::SeqCst) + 1;
                 if shared.scenario.fail_read_at == Some(nth) {
                     return fail("fixture read refused");
@@ -320,7 +292,11 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             if !state.0 {
                 return fail(RUNTIME_NOT_READY);
             }
-            ok(session_payload(&session, &cwd, state.1))
+            let mut payload = session_payload(&session, &cwd, draft);
+            if let Some(trace) = trace {
+                payload["session"]["traceId"] = trace;
+            }
+            ok(payload)
         }
         "subscribeConversationV4" => {
             counters.subscribes.fetch_add(1, Ordering::SeqCst);
@@ -328,13 +304,13 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             state.0 = true;
             Answer {
                 reply: Ok(json!({"ack": {"subscriptionId": SUB}})),
-                fires: vec![snapshot(&session, state.1, shared.scenario.queue_not_empty)],
+                fires: vec![snapshot(&session, draft, shared.scenario.queue_not_empty)],
                 drop: false,
             }
         }
         "resyncConversationV4" => Answer {
             reply: Ok(json!({})),
-            fires: vec![snapshot(&session, state.1, shared.scenario.queue_not_empty)],
+            fires: vec![snapshot(&session, draft, shared.scenario.queue_not_empty)],
             drop: false,
         },
         "queryConversationCommandsV4" => {
@@ -344,6 +320,7 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             let envelope = args["envelope"].clone();
             counters.sends.fetch_add(1, Ordering::SeqCst);
             counters.sent.lock().unwrap().push(envelope.clone());
+            counters.accepted.lock().unwrap().push(session.clone());
             if shared.scenario.drop_on_send {
                 return Answer {
                     reply: Ok(Value::Null),
@@ -351,23 +328,57 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
                     drop: true,
                 };
             }
-            ok(json!({"commandId": envelope["commandId"], "status": "accepted",
+            ok(
+                json!({"commandId": envelope["commandId"], "status": "accepted",
                 "result": {"type": "inputAccepted", "inputId": envelope["commandId"],
-                    "delivery": envelope["payload"]["requestedDelivery"]}}))
+                    "delivery": envelope["payload"]["requestedDelivery"]}}),
+            )
         }
         "sendPrompt" => {
-            counters.prompts.fetch_add(1, Ordering::SeqCst); *shared.last_input.lock().unwrap() = args["inputId"].as_str().unwrap_or_default().to_owned();
+            counters.prompts.fetch_add(1, Ordering::SeqCst);
+            *shared.last_input.lock().unwrap() =
+                args["inputId"].as_str().unwrap_or_default().to_owned();
             ok(json!({"accepted": true, "sessionId": session, "turnId": "turn-1"}))
         }
         "readSessionEvents" => {
             let input = shared.last_input.lock().unwrap().clone();
-            let turn = shared.scenario.turn_event.map(|kind| json!({"type": kind, "turnId": "turn-1", "payload": {"inputId": input}}));
+            let turn = shared.scenario.turn_event.map(
+                |kind| json!({"type": kind, "turnId": "turn-1", "payload": {"inputId": input}}),
+            );
             ok(json!({"events": turn.into_iter().collect::<Vec<_>>()}))
         }
         "createSession" => {
-            counters.creates.fetch_add(1, Ordering::SeqCst);
-            *state = (true, true);
-            ok(session_payload(NEW_SESSION, &cwd, true))
+            let nth = counters.creates.fetch_add(1, Ordering::SeqCst) + 1;
+            if shared.scenario.drop_first_create && nth == 1 {
+                return Answer {
+                    reply: Ok(Value::Null),
+                    fires: Vec::new(),
+                    drop: true,
+                };
+            }
+            if shared.scenario.refuse_first_create && nth == 1 {
+                return fail("fixture create refused");
+            }
+            // The real server refuses a create without its native project (202, nothing created).
+            if args.get("projectId").is_none() {
+                return fail("project.remote-project-required");
+            }
+            let mut accepted = counters.created.lock().unwrap();
+            let sid = match accepted.len() {
+                0 => NEW_SESSION.to_owned(),
+                n => format!("{NEW_SESSION}-{}", n + 1),
+            };
+            accepted.push(args.clone());
+            drop(accepted);
+            counters
+                .drafts
+                .lock()
+                .unwrap()
+                .push((sid.clone(), args.clone()));
+            state.0 = true;
+            let mut payload = session_payload(&sid, &cwd, true);
+            payload["session"]["traceId"] = args["sessionTraceId"].clone();
+            ok(payload)
         }
         _ => ok(json!({})),
     }
@@ -484,71 +495,16 @@ impl Fixture {
     }
 }
 
-fn store_with_held_session(path: &Path) {
-    let record = |id: &str, active: bool| {
-        json!({"harness":"zcode","id":id,"active":active,
-            "stop":{"id":"explicit-stop:1","at":"2026-12-22T10:00:00Z","reason":"explicit-stop"},
-            "ignoredStopIds":[]})
-    };
-    let file = json!({"version":1,"sessions":[record(HELD, true), record(FREE, false)]});
-    std::fs::write(path, file.to_string()).unwrap();
-}
-
-/// A Rust-owned journal at generation 1 in the Active phase, so the Writer reaches its
-/// checks and the sends are admitted. The supervisor's capability check marks Active.
-fn rust_owned_lease(state: &Path) {
-    let store = Store::new(state, "local", "zcode-official").unwrap();
-    let journal = store.load().unwrap();
-    let stopped = store
-        .lifecycle(&journal, || Ok(Step::FreshReader))
-        .unwrap();
-    let started = store.start(&stopped, Backend::Rust, |_| Ok(())).unwrap();
-    store
-        .lifecycle(&started, || {
-            Ok(Step::Checked {
-                capabilities: true,
-                exact_read: true,
-                subscriptions: 1,
-            })
-        })
-        .unwrap();
-}
-
-/// The native store schema of `cold_read`, with FREE as an eligible unloaded session.
-fn native_store(path: &Path, cwd: &Path) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let db = rusqlite::Connection::open(path).unwrap();
-    db.execute_batch(
-        "create table session(id,directory,workspace_id,revert,time_deleted,permission,last_outcome,time_updated);
-         create table session_input(id,session_id,kind,status,status_reason,promoted_message_id,admitted_sequence,promoted_sequence,time_updated);
-         create table turn_usage(session_id,turn_id,user_message_id,status,started_at,completed_at,cancelled_by_user,model_request_count,model_retry_count,tool_call_count);
-         create table session_runtime_presence(session_id,owner_id,process_id);
-         create table session_target(session_id,target_id,status,active_input_id,active_run_started_at,active_run_last_seen_at);
-         create table model_usage(session_id,id,turn_id,status,started_at,completed_at);
-         create table tool_usage(session_id,id,turn_id,status,started_at,completed_at);
-         create table session_entry(session_id,type,data);
-         create table message(session_id,id,sequence,time_created,time_updated,data);
-         create table part(session_id,id,message_id,sequence,time_created,time_updated,data);",
-    )
-    .unwrap();
-    db.execute(
-        "insert into session values(?1,?2,null,null,null,'{\"mode\":\"build\"}',null,5)",
-        [FREE, cwd.to_str().unwrap()],
-    )
-    .unwrap();
-    db.execute(
-        "insert into session_entry values(?1,'runtime/model_selection','{\"modelSelection\":{\"providerId\":\"p\",\"modelId\":\"m\"}}')",
-        [FREE],
-    )
-    .unwrap();
-}
-
 /// One `sendMessage` request for `session`.
 pub fn send_request(session: &str, options: Value) -> Value {
     json!({"jsonrpc":"2.0","id":3,"method":"sendMessage","params":{"id":session,"options":options}})
 }
 
-fn call(stdin: &mut ChildStdin, lines: &mut impl Iterator<Item = std::io::Result<String>>, request: Value) -> Value {
+fn call(
+    stdin: &mut ChildStdin,
+    lines: &mut impl Iterator<Item = std::io::Result<String>>,
+    request: Value,
+) -> Value {
     writeln!(stdin, "{request}").unwrap();
     stdin.flush().unwrap();
     let line = lines.next().expect("reply line").expect("utf-8 reply");

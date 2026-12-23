@@ -141,21 +141,3 @@ pub async fn read_live(
 }
 
 const UNAVAILABLE: &str = "native_unavailable";
-
-/// Existing-only probe of the live runtime. Opens no workspace and loads nothing.
-pub async fn probe_live(instance: ZcodeInstance, workspace: &str, session: &str) -> Probe {
-    let Ok(mut conn) = ZcodeConnection::open(instance).await else {
-        return Probe::Unavailable;
-    };
-    let args = json!([{"workspacePath":workspace,"workspaceKey":workspace,"workspaceIdentity":workspace,
-        "sessionId":session,"runtimePolicy":"existing-only","messageLimit":1}]);
-    let result = conn.request(AGENT, "readSession", args, PROBE_LIMIT).await;
-    let _ = conn.close().await;
-    match result {
-        Ok(response) => cold_continuation::probe_from_payload(session, &response.payload),
-        Err(ZcodeConnectionError::RemoteRpcError(message)) => {
-            cold_continuation::probe_from_remote_error(&message)
-        }
-        Err(_) => Probe::Unavailable,
-    }
-}

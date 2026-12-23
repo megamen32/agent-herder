@@ -4,7 +4,7 @@ use crate::adapters::{
     zcode::cold_continuation::Preflight,
     zcode::cold_send,
     external_registry::Backend,
-    zcode::{admission, admission_read, create::ZcodeCreateTransport, create_model::with_pin, send_attachments},
+    zcode::{admission, admission_read, send_attachments},
 };
 use crate::application::adapter_lease::{Journal, Step, Store};
 use rusqlite::{Connection, OpenFlags};
@@ -13,9 +13,9 @@ use std::io;
 use tokio::runtime::Runtime;
 
 pub(crate) const AUTO: &str = "agent-herder:auto:";
-const DENIED: Fault = Fault { code: -32000, message: "ZCode precondition failed", data: None };
-const UNKNOWN: Fault = Fault { code: -32001, message: "UNKNOWN: do not retry ZCode mutation", data: None };
-type Reply = Result<Value, Fault>;
+pub(crate) const DENIED: Fault = Fault { code: -32000, message: "ZCode precondition failed", data: None };
+pub(crate) const UNKNOWN: Fault = Fault { code: -32001, message: "UNKNOWN: do not retry ZCode mutation", data: None };
+pub(crate) type Reply = Result<Value, Fault>;
 
 /// A proven refusal with its reason: the command was not sent.
 fn refusal(reason: &str) -> Fault {
@@ -26,7 +26,7 @@ fn id(v: &Value) -> Option<&str> {
     v.as_str().filter(|s| !s.trim().is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control))
 }
 
-fn draft(v: &Value, sid: &str, cwd: &str) -> Option<Value> {
+pub(crate) fn draft(v: &Value, sid: &str, cwd: &str) -> Option<Value> {
     let s = &v["session"];
     let w = &s["workspace"];
     let r = &v["runtime"];
@@ -245,7 +245,8 @@ pub struct Writer<'a> {
     pub stopped: &'a dyn Fn(&str) -> bool,
     pub crash: &'a dyn Fn(&str, &str) -> Option<Crash>,
 }
-pub(crate) type Drafts = HashMap<String, (ZcodeConnection, Value)>;
+/// Owned drafts by session: the create connection, its draft proof and the draft's cwd.
+pub(crate) type Drafts = HashMap<String, (ZcodeConnection, Value, String)>;
 
 impl Writer<'_> {
     fn interrupted(&self, rt: &Runtime, j: &Journal, sid: &str, b: &Value, now: u64) -> Option<()> {
@@ -307,16 +308,16 @@ impl Writer<'_> {
             return Err(DENIED);
         }
         let owned = drafts.remove(sid);
-        let proof = owned.as_ref().map(|(_, v)| v.clone());
+        let proof = owned.as_ref().map(|(_, v, _)| v.clone());
         let attached = match owned {
-            Some((conn, authority)) => {
+            Some((conn, authority, _)) => {
                 let workspace = json!({"workspacePath":self.cwd,"workspaceIdentity":self.cwd,"workspaceKey":self.cwd});
                 match rt.block_on(Subscription::attach(conn, workspace, sid)) {
                     Ok(transport) => rt.block_on(QueueSubscription::subscribe(transport)),
                     Err((conn, error)) => {
                         // The attach only reads and registers a listener: nothing was sent, so
                         // the refusal is proven and the draft authority comes back.
-                        drafts.insert(sid.to_owned(), (conn, authority));
+                        drafts.insert(sid.to_owned(), (conn, authority, self.cwd.to_owned()));
                         Err(error)
                     }
                 }
@@ -331,45 +332,6 @@ impl Writer<'_> {
         let result = self.mutate(rt, &j, &mut sub, authority, cancel, p.input_id.as_deref(), o);
         rt.block_on(sub.close());
         result
-    }
-
-    fn create(&self, rt: &Runtime, drafts: &mut Drafts, j: &Journal, o: &Value) -> Reply {
-        if o["cwd"] != self.cwd
-            || o.as_object().is_none_or(|m| m.keys().any(|k| !matches!(k.as_str(), "cwd" | "name" | "fullAccess")))
-            || o.get("fullAccess").is_some_and(|v| v != false)
-        {
-            return Err(DENIED);
-        }
-        let trace = hash(json!([self.cwd, o["name"], self.generation]));
-        if drafts.len() >= 32 || j.pending.is_some() || j.sessions.contains_key(&format!("create:{trace}")) {
-            return Err(DENIED);
-        }
-        let mut conn = rt.block_on(ZcodeConnection::open(self.instance.clone())).map_err(|_| DENIED)?;
-        rt.block_on(conn.initialize(self.cwd)).map_err(|_| DENIED)?;
-        let args = rt
-            .block_on(with_pin(&mut conn, self.pin, json!({"workspacePath":self.cwd,"workspaceIdentity":self.cwd,"workspaceKey":self.cwd,
-                "mode":"build","persistence":"deferred","sessionTraceId":trace})))
-            .map_err(|_| DENIED)?;
-        let mut result = None;
-        let created = self
-            .lease
-            .send(j, &trace, &format!("create:{trace}"), || {
-                let v = rt
-                    .block_on(conn.create_session(args))
-                    .map_err(|_| io::Error::other("create"))?;
-                let sid = id(&v["session"]["sessionId"]).ok_or(io::Error::other("id"))?;
-                let proof = draft(&v, sid, self.cwd).ok_or(io::Error::other("draft"))?;
-                result = Some((sid.to_owned(), proof));
-                Ok(sid.into())
-            })
-            .map_err(|_| UNKNOWN)?;
-        let (sid, proof) = result.ok_or(UNKNOWN)?;
-        self.lease
-            .lifecycle(&created, || Ok(Step::Bind { native: sid.clone(), aliases: vec![trace] }))
-            .map_err(|_| UNKNOWN)?;
-        drafts.insert(sid.clone(), (conn, proof));
-        Ok(json!({"id":sid,"harness":"zcode","hostId":self.instance.reference.node.0,"cwd":self.cwd,
-            "status":"idle","needsPermission":false,"title":o["name"],"lastActivity":chrono::Utc::now().to_rfc3339()}))
     }
 
     fn recover(&self, rt: &Runtime, j: &Journal, sid: &str, input: &str) -> Reply {

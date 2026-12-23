@@ -216,3 +216,80 @@ fn a_human_stop_ends_the_run_at_once() {
     assert!(herder.deliver_calls.lock().unwrap().is_empty(), "nothing is sent to a stopped session");
     assert!(callbacks.attempts.lock().unwrap().is_empty());
 }
+
+/// Every open ask ends as the chat refused it before the send (a full browser profile, 23.12): nothing was sent.
+fn refuse_asks(application: &WorkflowApplication) -> usize {
+    let open: Vec<_> = application.jobs.list().unwrap().into_iter()
+        .filter(|job| job.request_key.starts_with("autopilot-ask") && !job.state.terminal()).collect();
+    for job in &open {
+        application.jobs.update(&job.id, |record| {
+            record.state = JobState::Failed;
+            record.result = Some(json!({"dispatch": {"0:agent.ask": {"dispatched": false,
+                "refusal": {"code": "adapter_refused", "effect": "none", "reason": "browser_before_send"}}}}));
+        }).unwrap();
+    }
+    open.len()
+}
+
+/// The refusal lasts longer than three minutes: the question is asked again with growing pauses while the
+/// run lives, and the run goes on once the chat accepts it.
+#[test]
+fn a_question_refused_before_the_send_is_asked_again_until_the_chat_accepts_it() {
+    const MINUTE: u64 = 60_000;
+    let directory = tempfile::tempdir().unwrap();
+    let herder = Arc::new(Herder::default());
+    let callbacks = Arc::new(Callbacks::default());
+    let application = application(directory.path(), &herder, &callbacks);
+    // The jobs store stamps the real time, so the ticks run on it too.
+    let start = chrono::Utc::now().timestamp_millis() as u64;
+    tick(&application, &herder, start);
+    herder.put(WORK, "user", GOAL_COMMAND, start + 100, false, "running");
+    herder.put(WORK, "assistant", "Сделано.", start + 200, true, "idle");
+    let mut now = start + 1_000;
+    while ask_count(&application) == 0 {
+        assert!(now < start + 20_000, "the leader is asked");
+        tick(&application, &herder, now);
+        now += 1_000;
+    }
+    refuse_asks(&application);
+    // The minutes count from the stored end of the first attempt, however slowly the test runs.
+    let now = application.jobs.list().unwrap().iter().filter(|job| job.request_key.starts_with("autopilot-ask")).map(|job| job.updated_at_ms).min().unwrap();
+    let refused_minutes: Vec<u64> = (1..=16).filter(|minute| {
+        tick(&application, &herder, now + minute * MINUTE);
+        refuse_asks(&application) > 0
+    }).collect();
+    assert_eq!(refused_minutes, vec![1, 2, 3, 7, 12], "the pauses grow");
+
+    let mut leader = VecDeque::from([DONE.to_owned()]);
+    for minute in 17..=25 {
+        tick(&application, &herder, now + minute * MINUTE);
+        answer_asks(&application, &mut VecDeque::new(), &mut leader, &mut Vec::new());
+    }
+    assert!(leader.is_empty(), "the accepted question was answered");
+    assert_eq!(callbacks.attempts.lock().unwrap().len(), 1, "the run ends with one callback");
+}
+
+/// A human stop ends the repeats too.
+#[test]
+fn a_refused_question_is_not_asked_again_after_a_human_stop() {
+    let directory = tempfile::tempdir().unwrap();
+    let herder = Arc::new(Herder::default());
+    let callbacks = Arc::new(Callbacks::default());
+    let application = application(directory.path(), &herder, &callbacks);
+    let start = chrono::Utc::now().timestamp_millis() as u64;
+    tick(&application, &herder, start);
+    herder.put(WORK, "user", GOAL_COMMAND, start + 100, false, "running");
+    herder.put(WORK, "assistant", "Сделано.", start + 200, true, "idle");
+    let mut now = start + 1_000;
+    while ask_count(&application) == 0 {
+        assert!(now < start + 20_000, "the leader is asked");
+        tick(&application, &herder, now);
+        now += 1_000;
+    }
+    refuse_asks(&application);
+    *herder.stopped.lock().unwrap() = Some(WORK.to_owned());
+    for minute in 1..=4 {
+        tick(&application, &herder, now + minute * 60_000);
+    }
+    assert_eq!(ask_count(&application), 1, "nothing is asked for a stopped session");
+}
