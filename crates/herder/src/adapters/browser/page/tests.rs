@@ -505,6 +505,27 @@ async fn direct_and_extension_sites_never_issue_bezbrowser_cdp_commands() {
 }
 
 
+/// A tab that is created for a chat enters the chat itself: one load of the site, not the entry route and then the chat.
+#[tokio::test]
+async fn a_tab_created_for_a_chat_lands_on_the_chat_in_one_load() {
+    let fake = Arc::new(FakeMcp::default());
+    let landing = "https://chatgpt.com/c/6b2afb70-b850-83e8-b66f-5bb23c7e83fa".to_owned();
+    let page = LANDING
+        .scope(landing.clone(), PageConnection::claim_bezbrowser(fake.clone(), "browser".into(), identity(), None, "https://chatgpt.com", None, None))
+        .await;
+    assert!(page.is_ok());
+    let calls = fake.calls.lock().unwrap();
+    assert_eq!(calls[0].1["url"], "about:blank");
+    let enters: Vec<String> = calls
+        .iter()
+        .filter_map(|(tool, args)| (tool == "browser_cdp").then(|| args["params"]["expression"].as_str()).flatten())
+        .filter(|expression| expression.contains("location.assign"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(enters.len(), 1, "one navigation: {enters:?}");
+    assert!(enters[0].contains(&landing) && !enters[0].contains("/chat\""), "{enters:?}");
+}
+
 /// A tab that was opened blank for the script and cannot enter the chat is closed, never left on `about:blank` to fill
 /// the profile (the limit of tabs counts it).
 #[tokio::test]

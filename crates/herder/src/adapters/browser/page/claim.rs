@@ -1,5 +1,11 @@
 use super::*;
 
+tokio::task_local! {
+    /// Where a tab that is created inside this scope enters: the chat itself instead of the entry route, so that opening a
+    /// chat is one load of the site, not two (the entry route, then the chat).
+    pub(in crate::adapters::browser) static LANDING: String;
+}
+
 /// A plain `/` is sent by ChatGPT to the account's remembered home, which is `/dots/home` on some
 /// accounts and has no classic composer. `/chat` opens the classic home and settles at `/`.
 pub(in crate::adapters::browser) fn entry_url(origin: &str) -> String {
@@ -143,7 +149,8 @@ impl PageConnection {
         };
         let ready = if created {
             if origin == "https://chatgpt.com" {
-                connection.enter_with_script(origin).await;
+                let landing = LANDING.try_with(|url| url.clone()).ok().filter(|url| url.starts_with(origin));
+                connection.enter_with_script(&landing.unwrap_or_else(|| entry_url(origin))).await;
             }
             let ready = connection.wait_for_origin(origin).await;
             if matches!(ready, Ok(true)) && entry_url(origin) != format!("{origin}/") {

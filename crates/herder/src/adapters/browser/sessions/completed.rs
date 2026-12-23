@@ -232,10 +232,14 @@ pub(super) async fn attach_showing(config: &Config, remote: &str) -> Option<Page
 /// A new tab of ours on `remote`, for a request that has to write to a chat nobody has open. Marked as a
 /// read-only tab so that eviction may close it once the chat is finished and untouched.
 pub(super) async fn open_chat_tab(config: &Config, remote: &str) -> Result<Page, RpcError> {
-    let mut page = tab_open::open(config, super::super::tab_choice::Intent::Fresh).await?;
+    // The tab is created on the chat itself (one load of the site, the network script in front of it).
+    let landing = format!("{}{}", config.provider.origin(), crate::adapters::chatgpt::dots::path(remote));
+    let mut page = super::super::page::LANDING.scope(landing, tab_open::open(config, super::super::tab_choice::Intent::Fresh)).await?;
     // The page script refuses to leave a home page that has no composer yet: wait for it, and once more after a refusal.
     let opened = async {
-        open_waiting(&mut page, remote).await?;
+        if !page.on_route(config.provider, remote).await.unwrap_or(false) {
+            open_waiting(&mut page, remote).await?;
+        }
         if page.on_route(config.provider, remote).await? { Ok(()) } else { Err(RpcError::Identity) }
     }
     .await;
@@ -335,6 +339,9 @@ async fn with_opened_tab<T: Send + 'static>(
     }
     let remote = remote.to_owned();
     let chat = remote.clone();
+    // Where a tab created for this read enters (the chat itself), and the provider, for the closure that outlives `config`.
+    let landing = format!("{}{}", config.provider.origin(), crate::adapters::chatgpt::dots::path(&remote));
+    let provider = config.provider;
     let started = std::time::Instant::now();
     let owner = config.browser_id.clone();
     let read_fine = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -349,7 +356,8 @@ async fn with_opened_tab<T: Send + 'static>(
             reused_flag.store(kept.is_some(), Ordering::SeqCst);
             let page = match kept {
                 Some(page) => Ok(page),
-                None => tab_open::open(config, super::super::tab_choice::Intent::Fresh).await,
+                // Created on the chat itself: one load of the site, the network script in front of it.
+                None => super::super::page::LANDING.scope(landing.clone(), tab_open::open(config, super::super::tab_choice::Intent::Fresh)).await,
             };
             // Remember the tab as one opened only to read: after a restart it is an orphan eviction may close.
             if let Ok(page) = &page && let Some(id) = page.target().strip_prefix("bezbrowser-tab-").and_then(|n| n.parse::<u64>().ok())
@@ -361,9 +369,15 @@ async fn with_opened_tab<T: Send + 'static>(
         },
         move |page: &mut Page| {
             Box::pin(async move {
-                let opened = match &mut *page {
-                    Page::ChatGpt(reader) if reused.load(Ordering::SeqCst) => reader.reopen_conversation(&remote).await.map_err(Into::into),
-                    _ => open_waiting(page, &remote).await,
+                // A tab created on the chat needs no second navigation.
+                let landed = !reused.load(Ordering::SeqCst) && page.on_route(provider, &remote).await.unwrap_or(false);
+                let opened = if landed {
+                    Ok(())
+                } else {
+                    match &mut *page {
+                        Page::ChatGpt(reader) if reused.load(Ordering::SeqCst) => reader.reopen_conversation(&remote).await.map_err(Into::into),
+                        _ => open_waiting(page, &remote).await,
+                    }
                 };
                 diag_emit(&stage_line("navigate", started, opened.as_ref().map(|_| ())));
                 opened?;
