@@ -53,12 +53,12 @@ impl ScopedAuthority {
                     true,
                 )?),
             ),
-            CreatePromptOutcome::CreateDefinitelyNotSent => (
+            CreatePromptOutcome::CreateDefinitelyNotSent { reason } => (
                 "completed",
                 None,
                 None,
                 Some(result(
-                    json!({"create":{"effect":"none"},"prompt":{"effect":"none"},"code":"create_not_sent"}),
+                    json!({"create":{"effect":"none"},"prompt":{"effect":"none"},"code":"create_not_sent","reason":reason}),
                     true,
                 )?),
             ),

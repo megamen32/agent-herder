@@ -70,7 +70,11 @@ fn grant_diagnostic(code: &'static str) -> Diagnostic {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CreatePromptOutcome {
     CreateUnknown,
-    CreateDefinitelyNotSent,
+    /// `reason` is the adapter's caller-facing reason when the create was refused live;
+    /// a recovered refusal has only the durable rejection, so it carries none.
+    CreateDefinitelyNotSent {
+        reason: Option<String>,
+    },
     CreatePending,
     CreateQueued,
     CreateQueueFailed {
@@ -260,7 +264,7 @@ where
     let session = match recovered {
         RecoveredCreate::Created { session, .. } => session,
         RecoveredCreate::DefinitelyNotSent { .. } => {
-            return Ok(CreatePromptOutcome::CreateDefinitelyNotSent);
+            return Ok(CreatePromptOutcome::CreateDefinitelyNotSent { reason: None });
         }
         RecoveredCreate::Pending => return Ok(CreatePromptOutcome::CreatePending),
         RecoveredCreate::Unknown => return Ok(CreatePromptOutcome::CreateUnknown),
@@ -293,8 +297,10 @@ where
                     );
                     session
                 }
-                CreateResult::DefinitelyNotSent => {
-                    return Ok(CreatePromptOutcome::CreateDefinitelyNotSent);
+                CreateResult::DefinitelyNotSent { reason } => {
+                    return Ok(CreatePromptOutcome::CreateDefinitelyNotSent {
+                        reason: Some(reason),
+                    });
                 }
                 CreateResult::Unknown => return Ok(CreatePromptOutcome::CreateUnknown),
                 CreateResult::Existing => match authority.recover_create_with_options(
@@ -307,7 +313,7 @@ where
                 )? {
                     RecoveredCreate::Created { session, .. } => session,
                     RecoveredCreate::DefinitelyNotSent { .. } => {
-                        return Ok(CreatePromptOutcome::CreateDefinitelyNotSent);
+                        return Ok(CreatePromptOutcome::CreateDefinitelyNotSent { reason: None });
                     }
                     RecoveredCreate::Pending => return Ok(CreatePromptOutcome::CreatePending),
                     RecoveredCreate::Conflict => return Ok(CreatePromptOutcome::Conflict),

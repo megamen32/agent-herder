@@ -12,7 +12,10 @@ use side::Side;
 mod decide;
 pub(crate) mod tab_limit;
 use crate::domain::adapter::BrowserSendDiagnostic;
-use decide::{browser_send_unconfirmed, codex_create_quota_not_submitted, should_restart};
+use decide::{
+    browser_send_unconfirmed, codex_create_quota_not_submitted, not_submitted_reason,
+    should_restart,
+};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -36,6 +39,8 @@ pub enum AhapError {
     BeforeSend,
     OutcomeUnknown,
     Remote,
+    /// The runner proved in error.data that nothing was admitted; the reason is bounded text.
+    NotSubmitted(String),
     BrowserSendUnconfirmed(BrowserSendDiagnostic),
     ChatGptTabLimit(String),
     CodexCreateQuotaNotSubmitted,
@@ -296,6 +301,8 @@ fn rpc(
                 browser_send_unconfirmed(harness, method, &object["error"])
             {
                 AhapError::BrowserSendUnconfirmed(diagnostic)
+            } else if let Some(reason) = not_submitted_reason(&object["error"]) {
+                AhapError::NotSubmitted(reason)
             } else {
                 AhapError::Remote
             });
