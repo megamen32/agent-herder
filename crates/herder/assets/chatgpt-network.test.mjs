@@ -154,3 +154,42 @@ test('after an aborted stream the turn-complete frame ends the turn and names th
   const done = events.find(([name]) => name === 'done')[1];
   same([done.reason, done.currentMessageId], ['turn_complete', answer.messageId]);
 });
+
+// A follow-up turn names its chat in the request body; its stream carries no line with the chat id before it is cut
+// (live 23.12: every turn after the first went unseen).
+const withoutChatId = SSE.split('\n').filter(line => !line.includes(CHAT)).join('\n');
+
+test('a follow-up turn takes its chat from the request body when the stream never names it', async () => {
+  assert.ok(!withoutChatId.includes(CHAT));
+  const { events, context } = load(async () => new Response(withoutChatId, { status: 200 }));
+  vm.runInContext(`fetch('/backend-api/f/conversation', {method: 'POST', body: JSON.stringify({conversation_id: '${CHAT}', messages: []})})`, context);
+  await settle(events, 'answer');
+  const names = events.map(([name]) => name);
+  assert.deepEqual(names.slice(0, 2), ['ready', 'conversation'], names.join());
+  same([events[1][1].conversationId], [CHAT]);
+  const answer = events.find(([name]) => name === 'answer')[1];
+  assert.equal(answer.conversationId, CHAT);
+  assert.equal(answer.complete, true);
+});
+
+test('a follow-up turn whose stream was cut still ends by the turn-complete frame, naming the message', async () => {
+  let pulls = 0;
+  const cut = withoutChatId.split('\n').filter(line => !line.includes('[DONE]') && !line.includes('message_stream_complete')).join('\n');
+  const body = new ReadableStream({ pull(controller) { if (pulls++ === 0) controller.enqueue(new TextEncoder().encode(cut + '\n')); else controller.error(new Error('aborted')); } });
+  const { events, context, sockets } = load(async () => ({ ok: true, status: 200, clone() { return this; }, body }));
+  vm.runInContext("new WebSocket('wss://ws.chatgpt.com/x')", context);
+  vm.runInContext(`fetch('/backend-api/f/conversation', {method: 'POST', body: JSON.stringify({conversation_id: '${CHAT}'})})`, context);
+  await settle(events, 'stream_end');
+  const answer = events.find(([name]) => name === 'answer')[1];
+  const frame = JSON.stringify([{ topic_id: 'conversations', payload: { type: 'conversation-turn-complete', payload: { conversation_id: CHAT, current_message_id: answer.messageId } } }]);
+  for (const listener of sockets[0].listeners) listener({ data: frame });
+  const done = events.find(([name]) => name === 'done')[1];
+  same([done.reason, done.currentMessageId], ['turn_complete', answer.messageId]);
+});
+
+test('the chat of a request body: a follow-up names it, a new chat, a bad body or a foreign id does not', () => {
+  const { context } = load();
+  const chat = context.__bezbrowserChatgptNetworkBodyChat;
+  same([chat(JSON.stringify({ conversation_id: CHAT })), chat(JSON.stringify({ conversation_id: null })), chat('not json'), chat(undefined), chat(JSON.stringify({ conversation_id: 'x' })), chat(new Uint8Array(3))], [CHAT, null, null, null, null, null]);
+});
+
