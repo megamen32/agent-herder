@@ -7,13 +7,15 @@
 //! The hold is read from the human-stop store on every check; a store that cannot be
 //! read refuses the send with its reason.
 use super::ahap_config::Config;
+use super::cold_continuation::{self, Probe};
+use super::cold_handoff::{self, Handoff, plan::Verdict};
 use super::human_stop::{self, Hold};
 use super::connection::queue::QueueSubscription;
 use super::connection::queue::delivery::{Crash, Drafts, Writer, hash, key};
-use super::connection::{ZcodeConnection, ZcodeInstance};
+use super::connection::{ZcodeConnection, ZcodeConnectionError, ZcodeInstance};
 use super::create::ZcodeCreateTransport;
 use super::send_sync::{self, Gate, Outcome};
-use super::write_route::{self, Plan, Reject, Settle};
+use super::write_route::{self, Live, Plan, Reject, Residency, Settle};
 use crate::adapters::ahap_dispatch::{Call, Fault};
 use crate::application::adapter_lease::{Journal, Store};
 use serde_json::{Value, json};
@@ -47,6 +49,11 @@ const NO_WRITER_CONTRACT: &str =
 const STORE_UNREADABLE: &str = "AHAP_ZCODE_STATE_DIR is not an existing directory";
 const HOLD_UNWIRED: &str =
     "human-stop hold source is not wired to this process: writes disabled";
+
+/// The cold Queue handoff is wired in this process (`cold_handoff::send`). The observer
+/// advertises the cold read, and `nativeAutomaticContinuation`, only together with it.
+pub const COLD_WIRED: bool = true;
+
 
 type Reply = Result<Value, Fault>;
 
@@ -83,6 +90,18 @@ fn refused(reason: &str) -> Fault {
     Fault {
         data: Some(json!({"reason": reason})),
         ..DENIED
+    }
+}
+
+/// A cold handoff verdict as the AHAP fault: a refusal is not submitted, an unknown outcome
+/// is UNKNOWN and must not be retried.
+fn verdict_fault(verdict: Verdict) -> Fault {
+    match verdict {
+        Verdict::Refused(reason) => refused(&reason),
+        Verdict::Unknown(reason) => Fault {
+            data: Some(json!({"reason": reason})),
+            ..UNKNOWN
+        },
     }
 }
 
@@ -174,28 +193,77 @@ impl Writes {
         let session = call.params.id.clone().unwrap_or_default();
         // A stopped chat costs no native read: the route refuses it on `held` alone.
         let held = self.held(&session)?;
-        let permission = if held {
-            None
+        let live = if held {
+            Live::Ready(None)
         } else {
-            rt.block_on(self.permission(&session))?
+            rt.block_on(self.live(&session))
         };
-        match write_route::plan(&options, held, permission.as_deref()).map_err(reject)? {
-            Plan::Writer => {
-                call.params.options = Some(options);
-                self.with_writer(|writer| writer.invoke(rt, drafts, &call))
-            }
-            Plan::Sync {
-                input,
-                content,
-                command,
-            } => {
-                let gate = Gate {
-                    held,
-                    permission: permission.as_deref(),
-                };
-                self.sync(rt, &journal, &session, &gate, &input, &command, &content)
-            }
+        let (load, permission) = live.split();
+        let plan = write_route::plan(&options, held, permission.as_deref()).map_err(reject)?;
+        match write_route::residency(load, COLD_WIRED, &plan) {
+            Residency::Refused(reason) => Err(refused(reason)),
+            Residency::ColdHandoff => self.cold(rt, &journal, &session, &options),
+            Residency::Live => match plan {
+                Plan::Writer => {
+                    call.params.options = Some(options);
+                    self.with_writer(|writer| writer.invoke(rt, drafts, &call))
+                }
+                Plan::Sync {
+                    input,
+                    content,
+                    command,
+                } => {
+                    let gate = Gate {
+                        held,
+                        permission: permission.as_deref(),
+                    };
+                    self.sync(rt, &journal, &session, &gate, &input, &command, &content)
+                }
+            },
         }
+    }
+
+    /// Cold Queue handoff: the lease is proven by `prepare`, then the queued write runs on it.
+    /// A refusal before the lifecycle boundary is refused; a failure after it is unknown.
+    fn cold(&self, rt: &Runtime, journal: &Journal, session: &str, options: &Value) -> Reply {
+        let input = options["inputId"].as_str().unwrap_or_default();
+        if cold_handoff::send::repeats(&journal.sessions, input) {
+            return Err(refused(write_route::REPEATED_INPUT));
+        }
+        let handoff = Handoff {
+            native: &self.native,
+            instance: self.instance.clone(),
+            held: &|id: &str| self.stopped(id),
+        };
+        let verdict = match rt.block_on(cold_handoff::prepare(
+            &handoff,
+            session,
+            COLD_WIRED,
+            write_route::cold_request(options),
+        )) {
+            Ok(prepared) => {
+                self.with_writer(|writer| cold_handoff::send::run(writer, rt, journal, prepared, options))
+            }
+            Err(verdict) => Err(verdict),
+        };
+        verdict.map_err(|verdict| self.unknown_stays_pending(journal, session, options, verdict))
+    }
+
+    /// An admission-unknown cold verdict leaves the input pending in the journal, as an unknown
+    /// native send does, so a repeat is refused before the lifecycle boundary. The entry is
+    /// written with an effect that fails on purpose: `Store::send` keeps the pending mark.
+    /// A refusal before the boundary leaves no entry.
+    fn unknown_stays_pending(&self, journal: &Journal, session: &str, options: &Value, verdict: Verdict) -> Fault {
+        if let Verdict::Unknown(_) = verdict {
+            let input = options["inputId"].as_str().unwrap_or_default();
+            let marker = key(input, &self.cwd, &json!(input), &options["message"], &json!("cold"));
+            // A stale journal (an entry written by the native send) refuses this write; that
+            // entry is already the pending mark.
+            let _ = self.store.send(journal, session, &marker, || {
+                Err(io::Error::other("cold handoff outcome unknown"))
+            });
+        }
+        verdict_fault(verdict)
     }
 
     /// Synchronous send inside the journal fence. A definitive outcome is recorded;
@@ -244,15 +312,29 @@ impl Writes {
         }
     }
 
-    /// Loaded session runtime, read fresh; the pending-permission gate is decided from it.
-    async fn permission(&self, session: &str) -> Result<Option<String>, Fault> {
-        let mut sub = QueueSubscription::open(self.instance.clone(), Path::new(&self.cwd), session)
-            .await
-            .map_err(|_| DENIED)?;
-        let loaded = sub.loaded().await;
-        sub.close().await;
-        let loaded = loaded.map_err(|_| DENIED)?;
-        Ok(send_sync::pending_permission(&loaded).map(str::to_owned))
+    /// Residency of the session, read fresh. A runtime that is not ready marks a cold session;
+    /// the pending-permission text comes from a loaded runtime. Opening the subscription on a
+    /// loaded or a not-ready session crosses no lifecycle boundary (it only reads).
+    async fn live(&self, session: &str) -> Live {
+        match QueueSubscription::open(self.instance.clone(), Path::new(&self.cwd), session).await {
+            Err(ZcodeConnectionError::RemoteRpcError(message))
+                if matches!(
+                    cold_continuation::probe_from_remote_error(&message),
+                    Probe::RuntimeNotReady
+                ) =>
+            {
+                Live::NotReady
+            }
+            Err(_) => Live::Unreadable,
+            Ok(mut sub) => {
+                let loaded = sub.loaded().await;
+                sub.close().await;
+                match loaded {
+                    Ok(loaded) => Live::Ready(send_sync::pending_permission(&loaded).map(str::to_owned)),
+                    Err(_) => Live::Unreadable,
+                }
+            }
+        }
     }
 
     async fn connect(&self) -> Result<ZcodeConnection, Fault> {

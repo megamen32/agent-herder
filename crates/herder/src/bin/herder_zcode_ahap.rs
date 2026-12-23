@@ -2,7 +2,7 @@
 //! observer reads and, when the lease contract is present, the Writer methods on
 //! the same loop. Without the contract the process serves reads only (fail open).
 use herder::adapters::ahap_contract::AgentStatus;
-use herder::adapters::zcode::{ahap_config, human_stop, write_serve};
+use herder::adapters::zcode::{ahap_config, cold_read::ColdQueue, human_stop, write_serve};
 use std::{env, process::ExitCode};
 
 /// No supervisor lifecycle marks are fed to this process yet; status then
@@ -20,7 +20,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let observer = match ahap_config::observer(&config) {
+    let mut observer = match ahap_config::observer(&config) {
         Ok(observer) => observer,
         Err(error) => {
             eprintln!("herder_zcode_ahap: {error}");
@@ -37,6 +37,14 @@ fn main() -> ExitCode {
             None
         }
     };
+    // The cold read and its continuation capability are declared only by the process that
+    // also serves the cold Queue handoff, i.e. one with writes. The hold is read per check.
+    if writes.is_some() {
+        let path = config.human_stop_store.clone();
+        observer.cold_queue = Some(ColdQueue {
+            held: Box::new(move |id: &str| human_stop::source(path.clone())(id).ok()),
+        });
+    }
     match observer.serve_with(writes.as_ref(), no_lifecycle_mark) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

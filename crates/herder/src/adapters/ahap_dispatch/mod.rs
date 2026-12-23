@@ -113,8 +113,12 @@ impl<'a> Profile<'a> {
         }
         if self.synthetic_queue {
             caps["nativeProtocol"] = json!("v2");
-            caps["nativeAutomaticContinuation"] = json!("synthetic-queue-v1");
             caps["deliveryModes"] = json!(["queue", "steer"]);
+            // An explicitly declared continuation (the ZCode cold handoff) is the truth about
+            // the native admission; the synthetic label is only the default for queue delivery.
+            if self.native_continuation.is_none() {
+                caps["nativeAutomaticContinuation"] = json!("synthetic-queue-v1");
+            }
         }
         for name in self.launcher_caps {
             caps[*name] = json!(true);

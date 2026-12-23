@@ -1,0 +1,121 @@
+//! Cold Queue handoff on the built binary. A queued send to a session that is not loaded in
+//! the native runtime is restored under the lease and sent once; an unknown outcome stays
+//! pending and is never repeated; a stopped session never reaches the native server; a
+//! refused attach keeps the owned draft. The fake native server is `support/zcode_fake.rs`.
+#[path = "support/zcode_fake.rs"]
+mod zcode_fake;
+
+use serde_json::{Value, json};
+use zcode_fake::*;
+
+fn queue_send(session: &str, input: &str) -> Value {
+    send_request(session, json!({"inputId": input, "message": "hi", "queue": true}))
+}
+
+#[test]
+fn a_cold_queue_send_is_accepted_and_journaled_once() {
+    let fixture = Fixture::new();
+    let fake = Fake::spawn(&fixture.server_root(), Scenario { cold: true, ..Scenario::default() });
+    let (_, replies) = run_writer(&fixture, &[queue_send(FREE, "i1")]);
+    let reply = &replies[0];
+    assert_eq!(reply["result"]["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["admitted"], true, "{reply}");
+    assert_eq!(reply["result"]["inputId"], "i1", "{reply}");
+    assert_eq!(fake.subscribes(), 1, "the lifecycle boundary is crossed once");
+    assert_eq!(fake.sends(), 1);
+    assert_eq!(fake.sent()[0]["commandId"], "agent-herder:auto:i1");
+    let journal = fixture.journal();
+    assert!(journal.pending.is_none(), "{journal:?}");
+    assert_eq!(journal.sessions.values().filter(|s| s.as_str() == FREE).count(), 1);
+}
+
+#[test]
+fn a_connection_lost_after_the_send_stays_pending_and_is_not_repeated() {
+    let fixture = Fixture::new();
+    let first = Fake::spawn(
+        &fixture.server_root(),
+        Scenario { cold: true, drop_on_send: true, ..Scenario::default() },
+    );
+    let (_, replies) = run_writer(&fixture, &[queue_send(FREE, "i1")]);
+    let reply = &replies[0];
+    assert_eq!(reply["error"]["code"], -32001, "unknown outcome: {reply}");
+    assert_eq!(first.sends(), 1);
+    assert!(fixture.journal().pending.is_some(), "the unknown send is pending");
+
+    // A second process with the same input id, against a cold session again: it is refused
+    // before the lifecycle boundary, and the native server gets no second command.
+    let second = Fake::spawn(&fixture.server_root(), Scenario { cold: true, ..Scenario::default() });
+    let (_, replies) = run_writer(&fixture, &[queue_send(FREE, "i1")]);
+    assert_eq!(replies[0]["error"]["code"], -32000, "{}", replies[0]);
+    assert_eq!(second.subscribes(), 0, "no boundary crossing for a repeated input");
+    assert_eq!(second.sends(), 0);
+}
+
+#[test]
+fn a_held_cold_session_is_refused_before_any_native_call() {
+    let fixture = Fixture::new();
+    let fake = Fake::spawn(&fixture.server_root(), Scenario { cold: true, ..Scenario::default() });
+    let (_, replies) = run_writer(&fixture, &[queue_send(HELD, "i1")]);
+    let reply = &replies[0];
+    assert_eq!(reply["error"]["code"], -32000, "{reply}");
+    assert!(reply["error"]["data"]["reason"].is_string(), "{reply}");
+    assert_eq!(fake.connections(), 0);
+    assert_eq!(fake.sends(), 0);
+}
+
+#[test]
+fn a_refused_attach_keeps_the_owned_draft_for_the_next_send() {
+    let fixture = Fixture::new();
+    // Counted from the draft's creation. The first send reads three times: the permission
+    // check attaches (1) and reads the loaded session (2), then the owned draft's attach (3).
+    // The third read is refused before any native send.
+    let fake = Fake::spawn(
+        &fixture.server_root(),
+        Scenario { fail_read_at: Some(3), ..Scenario::default() },
+    );
+    let cwd = fixture.cwd.to_str().unwrap();
+    let create = json!({"jsonrpc":"2.0","id":5,"method":"createSession","params":{"options":{"cwd":cwd,"name":"draft"}}});
+    let automated = json!({"inputId":"d1","message":"hi","queue":true,"origin":"automation"});
+    let (_, replies) = run_writer(
+        &fixture,
+        &[create, send_request(NEW_SESSION, automated.clone()), send_request(NEW_SESSION, automated)],
+    );
+    assert_eq!(fake.creates(), 1, "create reply: {}", replies[0]);
+    assert_eq!(replies[1]["error"]["code"], -32000, "refused attach: {}", replies[1]);
+    assert_eq!(replies[2]["result"]["ok"], true, "draft authority kept: {}", replies[2]);
+    assert_eq!(fake.sends(), 1);
+}
+
+#[test]
+fn the_cold_handoff_is_advertised_only_together_with_the_writer() {
+    let fixture = Fixture::new();
+    let (init, _) = run_writer(&fixture, &[]);
+    let caps = &init["result"]["capabilities"];
+    assert_eq!(caps["nativeAutomaticContinuation"], COLD_CONTINUATION, "{init}");
+    assert!(
+        caps["methods"].as_array().unwrap().contains(&json!("getQueuedContinuationState")),
+        "{init}"
+    );
+}
+
+#[test]
+fn a_failure_after_the_boundary_stays_pending_and_is_not_repeated() {
+    let fixture = Fixture::new();
+    // The restored session still holds a queued item: the cold proof fails after the boundary,
+    // before any native send. The outcome is unknown, so the input stays pending.
+    let first = Fake::spawn(
+        &fixture.server_root(),
+        Scenario { cold: true, queue_not_empty: true, ..Scenario::default() },
+    );
+    let (_, replies) = run_writer(&fixture, &[queue_send(FREE, "i1")]);
+    assert_eq!(replies[0]["error"]["code"], -32001, "{}", replies[0]);
+    assert_eq!(first.subscribes(), 1);
+    assert_eq!(first.sends(), 0, "nothing was sent after the boundary");
+    assert!(fixture.journal().pending.is_some(), "the unknown input is pending");
+
+    let second = Fake::spawn(&fixture.server_root(), Scenario { cold: true, ..Scenario::default() });
+    let (_, replies) = run_writer(&fixture, &[queue_send(FREE, "i1")]);
+    assert_eq!(replies[0]["error"]["code"], -32000, "{}", replies[0]);
+    assert_eq!(second.subscribes(), 0, "a repeat does not cross the boundary again");
+    assert_eq!(second.sends(), 0);
+}

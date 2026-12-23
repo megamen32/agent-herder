@@ -1,10 +1,11 @@
 //! Effect edge of the ZCode cold Queue handoff: the Rust twin of `sendHerderQueuedMessage`
 //! in `src/adapters/zcode.ts` up to the native send. It reads the persisted and live
 //! state, crosses the lifecycle boundary with a V4 subscription (the residency lease),
-//! proves the state again and returns the lease. Every decision is in `cold_send` or
-//! `plan`; this file only sequences reads and the subscription. The send itself is not
-//! wired here: the Writer path and the human-stop source are still missing (ROADMAP).
+//! proves the state again. Every decision is in `cold_send`, `plan` or `send`; this file
+//! only sequences reads and the subscription. The queued send on the proven lease is in
+//! `send`, reached from `write_serve`, which also closes the lease on every path.
 pub mod plan;
+pub mod send;
 
 use super::cold_continuation::{Failure, Preflight};
 use super::cold_read;
