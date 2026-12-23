@@ -295,7 +295,7 @@ impl WorkflowApplication {
                         .as_bytes(),
                     )
                 }),
-                last_assistant: remote_last_assistant(&messages).map(str::to_owned),
+                last_assistant: reply_for_ask(&messages, dispatch["turn_id"].as_str()),
                 terminal_turn: matches!(
                     status["event"].as_str(),
                     Some("completed" | "failed" | "stopped")

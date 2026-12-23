@@ -152,6 +152,25 @@ pub(crate) fn prompt_window(list: &[Value], turn_id: Option<&str>) -> Option<(us
     Some((prompt, end))
 }
 
+/// Pure: the reply to the prompt this ask sent, as far as the page shows it. With a receipt that names a message, only
+/// the assistant messages of THAT prompt's turn count: a page that does not show the prompt yet (a stale cache) shows
+/// only older turns, and the last assistant message of the chat is then somebody else's answer. Without such a receipt
+/// the last assistant message of the chat, as before.
+pub(crate) fn reply_for_ask(messages: &Value, turn_id: Option<&str>) -> Option<String> {
+    if turn_id.and_then(receipt_message_id).is_none() {
+        return remote_last_assistant(messages).map(str::to_owned);
+    }
+    let mut messages = messages.clone();
+    remote_opencode::normalize(&mut Value::Null, &mut messages, turn_id);
+    let list = messages["page"]["messages"].as_array().or_else(|| messages["messages"].as_array())?;
+    let (prompt, end) = prompt_window(list, turn_id)?;
+    list[prompt + 1..end]
+        .iter()
+        .rev()
+        .filter(|message| message["role"] == "assistant" && message["phase"] != "commentary")
+        .find_map(|message| message["text"].as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned))
+}
+
 pub(crate) fn remote_last_assistant(messages: &Value) -> Option<&str> {
     messages["page"]["messages"]
         .as_array()
@@ -329,6 +348,39 @@ mod chatgpt_turn_tests {
             (done.clone(), json!({"role": "assistant", "id": "answer-1", "text": "ok", "phase": "stop"}), Ok(Some(WorkflowCompletion { message_id: "answer-1".into(), text: "ok".into() }))),
         ] {
             assert_eq!(remote_answer(&status, &chat(reply.clone()), None, None), expected, "{status} {reply}");
+        }
+    }
+
+    /// The runner's cache of a chat that streamed a new turn shows only the older turns (live 23.12): the last assistant
+    /// message of the page is then an OLD answer, and an ask must not take it for the answer to its own prompt.
+    #[test]
+    fn table_the_reply_of_an_ask_is_the_one_after_its_own_prompt() {
+        let stale = json!({"page": {"messages": [
+            {"role": "user", "id": "old-prompt", "text": "Ответь одним словом: ГРУША"},
+            {"role": "assistant", "id": "old-answer", "text": "ГРУША-9199"},
+        ]}});
+        let current = json!({"page": {"messages": [
+            {"role": "user", "id": "old-prompt", "text": "продолжай"},
+            {"role": "assistant", "id": "old-answer", "text": "ГРУША-9199"},
+            {"role": "user", "id": "own", "text": "продолжай"},
+            {"role": "assistant", "id": "thinking", "text": ""},
+            {"role": "assistant", "id": "own-answer", "text": " ЯБЛОКО-341 "},
+        ]}});
+        let waiting = json!({"page": {"messages": [
+            {"role": "user", "id": "own", "text": "продолжай"},
+        ]}});
+        let own = receipt("own");
+        for (messages, turn, expected) in [
+            // The prompt is not on the page: nothing is the answer yet, and the old one is never taken.
+            (&stale, Some(own.as_str()), None),
+            // The reply after the same words of an OLDER prompt is not ours either: the receipt decides.
+            (&current, Some(own.as_str()), Some("ЯБЛОКО-341")),
+            (&waiting, Some(own.as_str()), None),
+            // No receipt that names a message: the last assistant message of the chat, as before.
+            (&stale, None, Some("ГРУША-9199")),
+            (&stale, Some("ahap-receipt:v1:{\"kind\":\"turn\",\"native_id\":\"t\"}"), Some("ГРУША-9199")),
+        ] {
+            assert_eq!(reply_for_ask(messages, turn).as_deref(), expected, "{turn:?}");
         }
     }
 
