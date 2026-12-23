@@ -447,8 +447,15 @@ pub(super) async fn reopen(
     )
     .await
     .map_err(|_| RpcError::Unavailable)?;
-    if !policy::absent(&listing, config.browser_id.as_deref(), tab, remote) {
-        return Err(RpcError::Unavailable);
+    match policy::reopen_verdict(&listing, config.browser_id.as_deref(), tab, remote) {
+        policy::Reopen::Open => (),
+        policy::Reopen::Unknown => return Err(RpcError::Unavailable),
+        // A tab that can write is open (the chat shown by one, or the evicted id on another page): the old record only
+        // said that a tab of this chat was closed once, and kept every later send out of the open tab.
+        policy::Reopen::TakeOpen => {
+            let _ = memory.forget_tab(&eviction);
+            return Ok(None);
+        }
     }
     let drafts = store.list().map_err(stored_error)?;
     let Some(draft) = policy::binding(&drafts, remote, tab, None) else {
