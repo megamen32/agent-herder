@@ -52,7 +52,7 @@ completion hook for that exact session.
 
 `/goal <text>` starts a supervised run toward that text; the text may take several lines. The leader reviews every
 finished answer and either accepts the result, sends the executor what is missing, or pauses the run. `/goal off`
-stops it, and another `/goal <text>` replaces it. `/autopilot` still works: there the goal is derived from the chat.
+stops it, and another `/goal <text>` replaces it. A session a human stopped ends its run within a minute, without a callback. `/autopilot` still works: there the goal is derived from the chat.
 Sessions that existed before are never picked up, only a command sent after the feature was switched on starts a run.
 
 - If the agent declared its goal with `goal_set` and its `session`, the leader sees the declared state, note and to-do

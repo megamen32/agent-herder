@@ -183,3 +183,36 @@ fn only_the_owners_message_stops_the_work() {
     assert_eq!(sent.len(), 1);
     assert!(sent[0].1.contains("остановлено владельцем"), "{}", sent[0].1);
 }
+
+/// A human stops the session while the leader reviews its answer: the run ends on the next minute, not after
+/// the progress timeout. Nothing is sent to the chat, and there is no callback: the human knows.
+#[test]
+fn a_human_stop_ends_the_run_at_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let herder = Arc::new(Herder::default());
+    let callbacks = Arc::new(Callbacks::default());
+    let application = application(directory.path(), &herder, &callbacks);
+    let chat = || edge::load_chat(&application.workflows, tick_edge::WORKFLOW, "oc", WORK, None).unwrap().0;
+    tick(&application, &herder, T0);
+    herder.put(WORK, "user", GOAL_COMMAND, T0 + 10_000, false, "running");
+    herder.put(WORK, "assistant", "Сделал половину.", T0 + 10_100, true, "idle");
+    let mut now = T0 + 10_200;
+    while ask_count(&application) == 0 {
+        assert!(now < T0 + 30_000, "the leader is asked");
+        tick(&application, &herder, now);
+        now += 1_000;
+    }
+    assert!(chat().active.is_some());
+
+    *herder.stopped.lock().unwrap() = Some(WORK.to_owned());
+    let mut leader = VecDeque::from([CONTINUE.to_owned()]);
+    answer_asks(&application, &mut VecDeque::new(), &mut leader, &mut Vec::new());
+    let (_, warnings) = tick(&application, &herder, now);
+
+    assert!(warnings.iter().any(|line| line.contains("disabled by human")), "{warnings:?}");
+    let ended = chat();
+    assert!(ended.active.is_none() && ended.runtime.run.is_none() && ended.runtime.pending.is_empty(), "{ended:?}");
+    tick(&application, &herder, now + 1_000);
+    assert!(herder.deliver_calls.lock().unwrap().is_empty(), "nothing is sent to a stopped session");
+    assert!(callbacks.attempts.lock().unwrap().is_empty());
+}
