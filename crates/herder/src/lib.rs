@@ -104,6 +104,7 @@ pub mod application {
     pub(crate) mod browser_mcp;
     pub mod cadence;
     pub mod log_queue;
+    pub mod read_census;
     pub mod claude_project_export;
     pub mod claude_web_parent;
     pub mod codex_cloud;
