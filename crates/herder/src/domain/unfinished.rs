@@ -36,7 +36,7 @@ pub fn goal_state(status: &str) -> Option<State> {
 }
 
 /// One to-do item as a store keeps it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Todo {
     pub text: String,
     pub status: String,
@@ -65,6 +65,8 @@ pub struct Unfinished {
     pub state: State,
     pub cwd: Option<String>,
     pub project: Option<String>,
+    /// The checkout around `cwd`, when the reader found one.
+    pub root: Option<String>,
     pub moved_at_ms: i64,
     /// The first open items; `open_count` counts all of them.
     pub remaining: Vec<String>,
@@ -118,10 +120,11 @@ pub fn row(harness: &str, evidence: Evidence) -> Option<Unfinished> {
     let title = clip(&evidence.title, ITEM_CHARS);
     Some(Unfinished {
         harness: harness.to_owned(),
-        title: if title.is_empty() { evidence.id.clone() } else { title },
+        title: if title.is_empty() { clip(&evidence.id, ITEM_CHARS) } else { title },
         goal,
         state,
         project: evidence.cwd.as_deref().and_then(project),
+        root: None,
         moved_at_ms: evidence.moved_at_ms,
         remaining: open
             .iter()
@@ -165,6 +168,48 @@ pub fn newest_first(mut rows: Vec<Unfinished>) -> Vec<Unfinished> {
             .then_with(|| (&a.harness, &a.id).cmp(&(&b.harness, &b.id)))
     });
     rows
+}
+
+/// The last good rows of each harness and when they were read.
+pub type Good = std::collections::HashMap<&'static str, (i64, Vec<Unfinished>)>;
+
+/// A harness that could not be read; its last good rows stay in the list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Failed {
+    pub harness: &'static str,
+    pub error: &'static str,
+    /// When the rows that are still shown were read; none were seen without it.
+    pub last_read_at_ms: Option<i64>,
+}
+
+/// The work every harness holds, the latest movement first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listing {
+    pub rows: Vec<Unfinished>,
+    pub failed: Vec<Failed>,
+}
+
+/// Takes the good reads and names the failed ones; a failed harness shows its last good rows.
+pub fn settle(
+    good: &mut Good,
+    reads: Vec<(&'static str, Result<Vec<Unfinished>, &'static str>)>,
+    now_ms: i64,
+) -> Vec<Failed> {
+    let mut failed = Vec::new();
+    for (harness, read) in reads {
+        match read {
+            Ok(rows) => {
+                good.insert(harness, (now_ms, rows));
+            }
+            Err(error) => failed.push(Failed {
+                harness,
+                error,
+                last_read_at_ms: good.get(harness).map(|(at, _)| *at),
+            }),
+        }
+    }
+    failed
 }
 
 #[cfg(test)]

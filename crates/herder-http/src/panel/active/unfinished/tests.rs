@@ -26,11 +26,11 @@ fn a_failed_harness_keeps_its_last_rows_and_is_named() {
     assert!(settle(&mut good, vec![("a", Ok(vec![item("a", "1", 1)]))], 10).is_empty());
     let degraded = settle(&mut good, vec![("a", Err("timeout")), ("b", Err("store_unreadable"))], 20);
     assert_eq!(
-        degraded,
-        [
+        json!(degraded),
+        json!([
             json!({"harness": "a", "error": "timeout", "lastReadAtMs": 10}),
             json!({"harness": "b", "error": "store_unreadable", "lastReadAtMs": null}),
-        ]
+        ])
     );
     assert_eq!(good["a"].1.len(), 1);
 }
@@ -107,6 +107,39 @@ async fn the_page_shows_open_work_of_every_harness_when_one_store_is_broken() {
     std::fs::create_dir_all(at(".zcode/cli/db")).unwrap();
     std::fs::write(at(".zcode/cli/db/db.sqlite"), "this is not a database, only a broken file").unwrap();
 
+    let transcript = at(".claude-work/projects/-work-blog/s-1.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(
+        &transcript,
+        [
+            json!({"type": "ai-title", "aiTitle": "Blog", "sessionId": "s-1"}),
+            json!({"type": "assistant", "sessionId": "s-1", "cwd": "/work/blog", "timestamp": "1970-01-01T00:00:01.500Z",
+                "message": {"content": [{"type": "tool_use", "id": "t1", "name": "TaskCreate",
+                    "input": {"subject": "write", "description": "d"}}]}}),
+        ]
+        .map(|line| format!("{line}\n"))
+        .concat(),
+    )
+    .unwrap();
+    let project = at(".config/openchamber/projects/git_1/context.json");
+    std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+    std::fs::write(
+        &project,
+        r#"{"version":2,"todos":[{"id":"a","text":"plan","completed":false,"createdAt":1000},
+            {"id":"b","text":"rent","completed":true,"createdAt":900}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        at(".config/openchamber/settings.json"),
+        r#"{"projects":[{"id":"path_x","path":"/work/shop"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        at(".config/openchamber/project-identities.json"),
+        r#"{"version":1,"projects":{"path_x":{"identity":{"kind":"git","id":"git_1","subpath":""}}}}"#,
+    )
+    .unwrap();
+
     let others = Arc::new(AtomicUsize::new(0));
     let state = tempfile::tempdir().unwrap();
     let authority =
@@ -141,13 +174,16 @@ async fn the_page_shows_open_work_of_every_harness_when_one_store_is_broken() {
         .collect();
     assert_eq!(
         seen,
-        [("chatgpt", "chatgpt::chat-1", "stopped"), ("codex", "t1", "blocked"), ("opencode", "ses_1", "paused")]
+        [("chatgpt", "chatgpt::chat-1", "stopped"), ("codex", "t1", "blocked"), ("opencode", "ses_1", "paused"),
+            ("claude", "s-1", "open_items"), ("openchamber", "git_1", "open_items")]
     );
     let site = &answer["items"][2];
     assert_eq!(site["goal"], "launch the site");
     assert_eq!(site["project"], "site");
     assert_eq!(site["remaining"], json!(["build"]));
     assert_eq!((&site["openCount"], &site["doneCount"]), (&json!(1), &json!(1)));
+    assert_eq!((&answer["items"][3]["title"], &answer["items"][3]["remaining"]), (&json!("Blog"), &json!(["write"])));
+    assert_eq!((&answer["items"][4]["project"], &answer["items"][4]["doneCount"]), (&json!("shop"), &json!(1)));
     assert_eq!(answer["degraded"][0]["harness"], "zcode");
     assert_eq!(answer["degraded"].as_array().unwrap().len(), 1);
     // The second page load is served from the cache.

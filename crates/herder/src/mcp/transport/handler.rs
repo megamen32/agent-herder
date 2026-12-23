@@ -96,9 +96,15 @@ mod tests {
 
 impl ServerHandler for NativeServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
-            Implementation::new("agent-herder", env!("CARGO_PKG_VERSION")),
-        )
+        let capabilities = catalog_watch::announce(ServerCapabilities::builder().enable_tools().build());
+        ServerConfig::new(capabilities)
+            .with_server_info(Implementation::new("agent-herder", env!("CARGO_PKG_VERSION")))
+    }
+    fn accepted_subscription_filter(&self, _: &SubscriptionFilter) -> Option<SubscriptionFilter> {
+        catalog_watch::accepted()
+    }
+    async fn listen(&self, subscription: SubscriptionContext) -> Result<(), ErrorData> {
+        catalog_watch::listen(subscription).await
     }
     fn get_tool(&self, name: &str) -> Option<Tool> {
         tools().into_iter().find(|tool| tool.name == name)

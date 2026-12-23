@@ -23,6 +23,10 @@ pub struct OwnerCoordination {
     project: Option<(PathBuf, Option<PathBuf>)>,
 }
 
+fn refused(code: &str) -> CallToolResult {
+    CallToolResult::structured_error(json!({"code":code,"effect":"none"}))
+}
+
 impl OwnerCoordination {
     /// The channel store serves the mailbox even where the legacy SQLite
     /// coordination database is not configured.
@@ -31,14 +35,26 @@ impl OwnerCoordination {
         self
     }
 
-    fn mailbox(&self, principal: &str, name: &str, args: Value) -> Option<CallToolResult> {
-        let channels = self.channels.as_ref()?;
-        let result = mailbox::Context::now(format!("mcp:{principal}"))
-            .map_err(|_| "coordination_unavailable")
-            .and_then(|context| mailbox::call(channels, name, args, &context));
-        Some(match result {
-            Ok(value) => CallToolResult::structured(value),
-            Err(code) => CallToolResult::structured_error(json!({"code":code,"effect":"none"})),
+    /// Reads files, also those of other harnesses, so it runs off the server's own thread.
+    async fn mailbox(&self, identity: &ConnectionIdentity, name: &str, args: Value) -> Option<CallToolResult> {
+        let channels = self.channels.clone()?;
+        let Caller::Principal(principal) = identity.caller() else {
+            return Some(refused("unauthorized"));
+        };
+        // Mailbox ids are self-chosen addresses, so no session binding.
+        let via = format!("mcp:{}", principal.id.0);
+        let name = name.to_owned();
+        let answer = tokio::task::spawn_blocking(move || {
+            let context = mailbox::Context::now(via).map_err(|_| "coordination_unavailable")?;
+            mailbox::call(&channels, &name, args, &context)
+        });
+        Some(match answer.await {
+            Ok(Ok(value)) => CallToolResult::structured(value),
+            Ok(Err(code)) => refused(code),
+            // The call broke midway: its line may already be in the file.
+            Err(_) => CallToolResult::structured_error(
+                json!({"code":"coordination_unavailable","effect":"unknown"}),
+            ),
         })
     }
 
@@ -63,10 +79,6 @@ impl OwnerCoordination {
                 json!({"code":"unauthorized","effect":"none"}),
             ));
         };
-        if mailbox::TOOLS.contains(&name) {
-            // Mailbox ids are self-chosen addresses, so no session binding.
-            return self.mailbox(&principal.id.0, name, args);
-        }
         let Some(store) = self.store.as_ref() else {
             return None;
         };
@@ -188,6 +200,9 @@ impl ApplicationPort for Mounted {
     ) -> ApplicationFuture<'a> {
         if let Request::Coordination { name, arguments } = request {
             Box::pin(async move {
+                if mailbox::TOOLS.contains(&name) {
+                    return self.coordinator.mailbox(identity, name, arguments).await;
+                }
                 self.coordinator.call(
                     identity,
                     self.caller

@@ -2,6 +2,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 use herder::{application::target_gate::acquire_pinned, store::Writer};
 use rusqlite::{Connection, functions::FunctionFlags};
+use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
     io::{BufRead, BufReader},
@@ -16,6 +17,36 @@ impl Drop for Server {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// A client that keeps its own copy of the tool list, as OpenCode does, watches for changes
+/// and must read the list again from every new herder process.
+async fn watch_tools(addr: &str) -> reqwest::Response {
+    let meta = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}});
+    let ask = |method: &str, params: Value| {
+        reqwest::Client::new()
+            .post(format!("http://{addr}/mcp"))
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", method)
+            .json(&json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}))
+            .send()
+    };
+    let discovered = ask("server/discover", json!({"_meta": meta})).await.unwrap();
+    let discovered: Value = discovered.json().await.unwrap();
+    assert_eq!(discovered["result"]["capabilities"]["tools"]["listChanged"], true, "{discovered}");
+    let wanted = json!({"_meta": meta, "notifications": {"toolsListChanged": true}});
+    let mut stream = ask("subscriptions/listen", wanted).await.unwrap();
+    assert_eq!(stream.status(), 200);
+    let mut seen = String::new();
+    while !seen.contains("notifications/tools/list_changed") {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(10), stream.chunk());
+        let bytes = next.await.expect("news about tools").unwrap().expect("an open stream");
+        seen.push_str(&String::from_utf8_lossy(&bytes));
+    }
+    assert!(seen.contains("notifications/subscriptions/acknowledged"), "{seen}");
+    stream
 }
 
 #[tokio::test]
@@ -74,7 +105,6 @@ async fn panel(production: bool) {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     fs::copy(fixtures.join("adapter.py"), root.path().join("adapter.py")).unwrap();
     let profile = root.path().join("owner.json");
-    use serde_json::{Value, json};
     use std::os::unix::fs::PermissionsExt;
     let cfg = json!({"database": db,"gate": gate,"generation":"generation","owner":{"kind":"chatgpt","principal":"test-owner","node":"http-node","instance":"fixture","code_home":root.path(),"cwd":root.path(),"executable":fs::canonicalize("/usr/bin/python3").unwrap(),"ahap_script":root.path().join("adapter.py"),"ahap_env":{"AHAP_BROWSER_PAGE_ID":"fixture"}}});
     fs::write(&profile, cfg.to_string()).unwrap();
@@ -193,12 +223,12 @@ async fn panel(production: bool) {
         assert_eq!(store.load().unwrap(), j);
         server = Server(cmd.spawn().unwrap());
         let mut restarted = BufReader::new(server.0.stderr.take().unwrap()).lines();
-        assert!(
-            restarted
-                .by_ref()
-                .map(Result::unwrap)
-                .any(|s| s.starts_with("herder-http: listening on "))
-        );
+        let addr = restarted
+            .by_ref()
+            .map(Result::unwrap)
+            .find_map(|s| Some(s.strip_prefix("herder-http: listening on ")?.trim().to_owned()))
+            .unwrap();
+        let mut watched = watch_tools(&addr).await;
         let next = store.load().unwrap();
         assert_eq!(next.generation, j.generation + 1);
         assert_eq!(
@@ -212,7 +242,10 @@ async fn panel(production: bool) {
                 .unwrap()
                 .success()
         );
+        let stopping = std::time::Instant::now();
         assert!(server.0.wait().unwrap().success());
+        assert!(stopping.elapsed().as_secs() < 10, "an open stream must not hold the restart");
+        while let Ok(Some(_)) = watched.chunk().await {}
         assert_eq!(
             store.load().unwrap().phase,
             herder::application::adapter_lease::Phase::Stopped

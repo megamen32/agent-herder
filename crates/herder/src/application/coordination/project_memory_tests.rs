@@ -27,6 +27,7 @@ fn a_changed_fragment_asks_once_and_a_moved_one_does_not() {
         new_key: "k".into(),
         via: "test".into(),
         public_base: String::new(),
+        harnesses: Default::default,
     };
     let cwd = root.to_str().unwrap();
     let read = || call(&store, "project_memory_read", json!({"cwd": cwd, "path": "a.rs"}), &context).unwrap()["records"][0].clone();

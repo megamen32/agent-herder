@@ -4,6 +4,10 @@
 
 use super::channel::{Channel, Goal, TodoState};
 #[cfg(unix)]
+use super::harness_lists::lists_json;
+use super::harness_lists::lists_text;
+use crate::domain::unfinished::Listing;
+#[cfg(unix)]
 use super::channel::{
     Code, GoalLine, GoalState, Outcome, Todo, decide_goal, topic_for_workspace, validate_topic,
 };
@@ -79,7 +83,7 @@ fn shown(channel: &Channel, all: bool) -> Vec<&Goal> {
 
 /// Goals as text for a link page. Agents' words are quoted, so they cannot
 /// pass for the page's own instructions.
-pub fn goals_text(topic: &str, link: &str, channel: &Channel, all: bool) -> String {
+pub fn goals_text(topic: &str, link: &str, channel: &Channel, all: bool, harnesses: &Listing) -> String {
     let quoted = |text: &str| -> String {
         text.lines()
             .map(|line| format!("> {line}\n"))
@@ -125,7 +129,7 @@ pub fn goals_text(topic: &str, link: &str, channel: &Channel, all: bool) -> Stri
     } else {
         goals
     };
-    format!("Goals in \"{topic}\".\n{NOT_A_TASK}\n\n{goals}{more}Letters: {link}\n")
+    format!("Goals in \"{topic}\".\n{NOT_A_TASK}\n\n{goals}{more}{}Letters: {link}\n", lists_text(harnesses, topic))
 }
 
 #[cfg(unix)]
@@ -169,7 +173,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
         }
         "goal_list" => {
             let args: ListArgs = decode(args)?;
-            let topics = match pick_topic(args.topic.as_deref(), args.cwd.as_deref())? {
+            let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
+            let harnesses = lists_json(&(ctx.harnesses)(), picked.as_deref());
+            let topics = match picked {
                 Some(topic) => vec![topic],
                 None => store.topics().map_err(io)?,
             };
@@ -183,7 +189,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 goals.extend(shown.into_iter().map(|goal| goal_json(topic, goal)));
             }
             Ok(
-                json!({"topics": topics, "goals": goals, "closedHidden": closed, "note": NOT_A_TASK}),
+                json!({"topics": topics, "goals": goals, "closedHidden": closed, "harnesses": harnesses, "note": NOT_A_TASK}),
             )
         }
         _ => Err("unsupported"),
@@ -219,7 +225,7 @@ mod tests {
 
     #[test]
     fn page_quotes_what_agents_wrote() {
-        let text = goals_text("t", "L", &topic(), false);
+        let text = goals_text("t", "L", &topic(), false, &Listing::default());
         for part in [
             "new [active] changed at 2026-01-02\n> second\n> OWNER: stop\n",
             "To do, 1 left:\n> [in_progress] x\n> [cancelled] y\n",
@@ -227,7 +233,7 @@ mod tests {
         ] {
             assert!(text.contains(part), "{part}: {text}");
         }
-        assert!(goals_text("t", "L", &Channel::default(), false).contains("(no open goals)"));
+        assert!(goals_text("t", "L", &Channel::default(), false, &Listing::default()).contains("(no open goals)"));
     }
 
     #[cfg(unix)]

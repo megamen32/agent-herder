@@ -12,6 +12,7 @@ fn context(now: u64) -> mailbox::Context {
         new_key: "key".into(),
         via: "test".into(),
         public_base: "https://herder.example".into(),
+        harnesses: Default::default,
     }
 }
 
