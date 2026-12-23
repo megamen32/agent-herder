@@ -68,9 +68,11 @@ test('passive snapshots and sidebar work offline, reject stale or unrelated data
   assert.equal((await run('read')).value?.messages[0]?.id,'m');
   const node = (role,id,innerText) => ({getAttribute:key=>key==='data-message-id'?id:key==='data-message-author-role'?role:null,innerText});
   const user=node('user','m','hello'), answer=node('assistant','live','streamed answer');
-  const promptNode=(id,innerText)=>({innerText,getAttribute:k=>k==='data-accepted-prompt-id'?id:null});
-  const finalNode={innerText:'PONG',getAttribute:()=>null,matches:()=>true,
+  const promptNode=(id,innerText)=>({innerText,getClientRects:()=>[],getAttribute:k=>k==='data-accepted-prompt-id'?id:null});
+  const finalNode={innerText:'PONG',getAttribute:()=>null,matches:()=>true,getClientRects:()=>[],
     closest:()=>({}),querySelector:()=>({getAttribute:()=> 'new-answer'})};
+  context.getComputedStyle=()=>({visibility:'visible'});
+  const stopButton={getAttribute:k=>k==='data-testid'?'stop-button':null,getClientRects:()=>[1],matches:()=>false};
   const display=()=>native(read,{op:'read',id:'abc',displayOnly:true,gateDenied:true,
     cachePolicy:{mounted:true,maxAge:30000},scope:createHash('sha256').update('fixture').digest('hex')});
   context.document.querySelectorAll=()=>[promptNode('m','hello'),promptNode('next','ping'),finalNode];
@@ -81,6 +83,11 @@ test('passive snapshots and sidebar work offline, reject stale or unrelated data
   const pong=live.messages.find(m=>m.text==='PONG'), ping=live.messages.find(m=>m.text==='ping');
   assert.deepEqual([pong.completionStatus,pong.endTurn],['finished_successfully',true]);
   assert.deepEqual([ping.completionStatus,ping.endTurn],[undefined,undefined]);
+  // The page still shows a stop button: the node can appear before the answer is complete, so it proves nothing.
+  context.document.querySelectorAll=()=>[promptNode('m','hello'),promptNode('next','ping'),finalNode,stopButton];
+  const running=(await display()).value.messages.find(m=>m.text==='PONG');
+  assert.deepEqual([running.completionStatus,running.endTurn],[undefined,undefined]);
+  context.document.querySelectorAll=()=>[promptNode('m','hello'),promptNode('next','ping'),finalNode];
   assert.equal(live.contiguous_tail_start,null);
   context.document.querySelectorAll=()=>[promptNode('unrelated','other'),finalNode];
   assert.equal((await display()).value.messages.length,1);
