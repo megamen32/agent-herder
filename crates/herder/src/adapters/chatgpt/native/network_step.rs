@@ -40,6 +40,21 @@ impl Source for ChatGptReader {
     }
 }
 
+impl Feed {
+    pub(super) fn clicked_ms(&self) -> u64 {
+        self.clicked_ms
+    }
+}
+
+/// What the stream says of a send, one look: for a known chat the id the page gave the prompt (a tab whose page lags,
+/// hidden or frozen, still has it); for a new chat (`nothing_observed`) the chat itself, proved by its first message.
+pub(super) async fn acknowledged(reader: &mut ChatGptReader, chat: Option<&str>, feed: &mut Feed, nothing_observed: bool, text: &str, before: &[String]) -> Option<(String, String)> {
+    if let Some(chat) = chat {
+        return reader.accepted_prompt_id(chat, text, feed.clicked_ms()).await.map(|message| (chat.to_owned(), message));
+    }
+    if nothing_observed { bound(reader, feed, text, before, std::time::Instant::now()).await } else { None }
+}
+
 /// One look: read the new events and, when exactly one new chat started at our click, prove it by
 /// its first message. `None` means "not yet" (no event, ambiguous, proof unreadable or different).
 pub(super) async fn bound<S: Source>(

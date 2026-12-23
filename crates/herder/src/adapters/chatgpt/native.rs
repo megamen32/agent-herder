@@ -489,8 +489,7 @@ impl ChatGptReader {
         use BrowserSubmitError::Unknown;
         timeout(Duration::from_secs(receipt_step::WAIT_SECS), async {
             let mut observed = candidate.map(str::to_owned);
-            let clicked_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-            let mut feed = network_step::Feed::new(clicked_ms);
+            let mut feed = network_step::Feed::new(chrono::Utc::now().timestamp_millis().max(0) as u64);
             for attempt in 0..receipt_step::ATTEMPTS {
                 sleep(Duration::from_millis(receipt_step::pause_ms(attempt))).await;
                 let read = self.native("receipt", json!({
@@ -500,9 +499,7 @@ impl ChatGptReader {
                 if attempt % 5 == 0 { diag::emit(&diag::receipt(attempt, read.as_ref())); }
                 match receipt_step::step(read.as_ref(), &mut observed, before) {
                     receipt_step::Step::Retry => {
-                        // A tab whose page lags (hidden, frozen) still has the stream: it names the prompt the page took.
-                        if let Some(chat) = conversation_id && let Some(message) = self.accepted_prompt_id(chat, text, clicked_ms).await { return Ok((chat.to_owned(), message)); }
-                        if observed.is_none() && let Some(bound) = network_step::bound(self, &mut feed, text, before, std::time::Instant::now()).await { return Ok(bound); }
+                        if let Some(done) = network_step::acknowledged(self, conversation_id, &mut feed, observed.is_none(), text, before).await { return Ok(done); }
                     }
                     receipt_step::Step::Done(route, message) => return Ok((route, message)),
                     receipt_step::Step::Unknown => return Err(Unknown),
