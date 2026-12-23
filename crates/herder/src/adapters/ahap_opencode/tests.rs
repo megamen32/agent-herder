@@ -143,13 +143,16 @@ pub(super) fn setup_with_policy(
     initial_delivery_mode: SendMode,
     session_id: &str,
 ) -> Result<(Temp, AhapOpenCode), RegistryUnavailable> {
+    // Tests run in parallel: two of them can read the same clock value.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "herder-ahap-map-{}-{}",
+        "herder-ahap-map-{}-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     fs::create_dir(&dir).unwrap();
     let script = dir.join("adapter");
