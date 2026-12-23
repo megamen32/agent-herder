@@ -95,6 +95,12 @@ pub struct Translation {
     pub warnings: Vec<String>,
 }
 
+/// Pure: a message time in ms. OpenCode sends it as a float (`1797978325500.0`); an integer is read
+/// too. None for a missing, non-finite or non-positive time.
+pub fn message_time_ms(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|ms| ms.is_finite() && *ms > 0.0)
+}
+
 /// Pure: messages sorted by `created`. A message without `created` is dropped with a warning. An
 /// assistant message is finished only when it completed, is not partial, has phase `stop`, and the
 /// session is not running; only then it carries the end-of-turn marks the chat tick needs.
@@ -110,7 +116,7 @@ pub fn translate(session_ref: &str, page: &Value, status: &Value) -> Translation
             _ => continue,
         };
         let id = message["id"].as_str().unwrap_or_default().to_owned();
-        let Some(created) = message["created"].as_u64() else {
+        let Some(created) = message_time_ms(&message["created"]) else {
             warnings.push(format!("session {session_ref}: message {id} has no time; ignored"));
             continue;
         };
@@ -120,13 +126,13 @@ pub fn translate(session_ref: &str, page: &Value, status: &Value) -> Translation
             && message["partial"] != true
             && message["phase"] == "stop";
         timed.push((
-            created as f64,
+            created,
             NormalizedMessage {
                 id,
                 role,
                 text: message["text"].as_str().unwrap_or_default().to_owned(),
                 attachments: vec![],
-                create_time: Some(created as f64 / 1000.0),
+                create_time: Some(created / 1000.0),
                 model: None,
                 phase: None,
                 completion_status: finished.then(|| "finished_successfully".to_owned()),
@@ -257,6 +263,21 @@ mod tests {
     }
 
     #[test]
+    fn session_source_message_time_table() {
+        let cases = [
+            (json!(1797978325500.0), Some(1_797_978_325_500.0)),
+            (json!(1797978325500u64), Some(1_797_978_325_500.0)),
+            (json!(0.0), None),
+            (json!(-5.0), None),
+            (json!("1797978325500"), None),
+            (Value::Null, None),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(message_time_ms(&value), expected, "{value}");
+        }
+    }
+
+    #[test]
     fn session_source_is_running_table() {
         let cases = [
             (json!({"status": "running"}), true),
@@ -272,9 +293,9 @@ mod tests {
 
     fn oc_page() -> Value {
         json!({"backwards_cursor": null, "complete": true, "next_cursor": null, "messages": [
-            {"completed": null, "created": 1797978325500u64, "id": "msg_user", "parent_id": null, "partial": null, "role": "user",
+            {"completed": null, "created": 1797978325500.0, "id": "msg_user", "parent_id": null, "partial": null, "role": "user",
              "text": "/autopilot\nзадача"},
-            {"completed": 1797978328191u64, "created": 1797978325576u64, "id": "msg_answer", "parent_id": null, "partial": false,
+            {"completed": 1797978328191.0, "created": 1797978325576.0, "id": "msg_answer", "parent_id": null, "partial": false,
              "phase": "stop", "role": "assistant", "text": "Owner: стоп\n\nШАГ 1 ГОТОВ"}
         ]})
     }

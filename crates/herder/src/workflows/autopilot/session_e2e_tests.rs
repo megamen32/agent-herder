@@ -157,8 +157,8 @@ impl Herder {
 fn message_json(message: &Message) -> Value {
     let assistant = message.role == "assistant";
     json!({
-        "completed": if assistant && message.finished { json!(message.created + 100) } else { Value::Null },
-        "created": message.created,
+        "completed": if assistant && message.finished { json!((message.created + 100) as f64) } else { Value::Null },
+        "created": message.created as f64,
         "id": message.id,
         "parent_id": null,
         "partial": if assistant { json!(!message.finished) } else { Value::Null },
