@@ -83,12 +83,17 @@ impl PageConnection {
         if *tab != expected {
             return Err(CdpError::Protocol);
         }
-        call_mcp_blocking(
+        let closed = call_mcp_blocking(
             mcp.clone(),
             "browser_tabs",
             json!({"action":"close", "browserId":browser_id,"tabId":tab,"leaseId":lease.id}),
         )
         .await
-        .map(|_| ())
+        .map(|_| ());
+        // The tab is gone: so is its network script (it would outlive the tab otherwise).
+        if closed.is_ok() {
+            let _ = call_mcp_blocking(mcp.clone(), "browser_script_delete", json!({"name": super::network::script_name(*tab)})).await;
+        }
+        closed
     }
 }

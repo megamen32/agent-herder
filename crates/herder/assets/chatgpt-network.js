@@ -16,6 +16,8 @@
   const root = globalThis;
   if (root.__bezbrowserChatgptNetwork) return;
   Object.defineProperty(root, '__bezbrowserChatgptNetwork', { value: true });
+  // The proof that the script runs in THIS document: a tab without it is a tab without interception.
+  bezbrowser.emit('ready', { href: location.href, at: Date.now() });
 
   const PATH = /^\/backend-api\/(?:f\/)?conversation\/?$/;
   const ID = /"conversation_id"\s*:\s*"([^"\\]+)"/;
