@@ -8,7 +8,7 @@
 | --- | --- |
 | Codex | Чтение и управление app-server из Rust, отдельные порты recovery и goal autopilot. [Код](../../crates/herder/src/adapters/codex) |
 | OpenCode | Нативное чтение и управление из Rust плюс существующий AHAP-мост. [Нативный owner](../../crates/herder/src/bin/herder_native_stdio/owner_native_opencode.rs) · [AHAP](../../crates/herder/src/adapters/ahap.rs) |
-| ZCode | Нативные Rust-модули подключения, чтения и создания. Совместимый runtime содержит ZCode-очередь, недоставленные вводы и lifecycle. У desktop есть отдельная интеграция общего списка. [Rust](../../crates/herder/src/adapters/zcode) · [Недоставленные вводы](../zcode-undelivered-inputs.md) · [Desktop](../../integrations/zcode-desktop/README.md) |
+| ZCode | Нативные Rust-модули подключения, чтения и создания. ZCode-очередь, недоставленные вводы и lifecycle живут в Rust (`herder_zcode_ahap`); TS-адаптер удалён. У desktop есть отдельная интеграция общего списка. [Rust](../../crates/herder/src/adapters/zcode) · [Desktop](../../integrations/zcode-desktop/README.md) |
 | ChatGPT и Z.ai | Rust-привязка к браузерному экземпляру и операции страниц, детально в [адаптерах веб-чатов](browser-chat-adapters.md). |
 | Claude Code, Hermes, Qoder, Fast Agent, MiniMax Code | Фабрики TypeScript: SDK/CLI, gateway, ACP или локальное наблюдение по конкретному харнессу. Включение фабрики и подтверждённые capabilities проверяются отдельно. [Реестр](../../src/index.ts) · [Протокол внешнего процесса](../external-adapter-protocol.md) |
 

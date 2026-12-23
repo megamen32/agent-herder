@@ -75,18 +75,23 @@ def main():
             for harness in ["opencode", "zcode", "codex", "chatgpt", "zai"]:
                 home = root / harness
                 home.mkdir(mode=0o700)
+                zcode_state = home / "zcode-leases"
+                zcode_state.mkdir(mode=0o700)
                 env = {"PATH": os.defpath, "HOME": str(home), "AHAP_VERSION": "0.1", "AHAP_HARNESS": harness,
                        "AHAP_OPENCODE_BASE_URL": f"http://127.0.0.1:{server.server_port}",
                        "AHAP_CODEX_BIN": str(tripwire), "AHAP_CODEX_CWD": str(home),
-                       "AHAP_ZCODE_SERVER_NODE": str(tripwire), "AHAP_ZCODE_SERVER_ENTRY": str(tripwire),
-                       "AHAP_ZCODE_CWD": str(home),
+                       "AHAP_ZCODE_TRANSPORT": "official-server", "AHAP_ZCODE_CWD": str(home),
+                       "AHAP_ZCODE_STATE_DIR": str(zcode_state), "AHAP_ZCODE_LEASE_GENERATION": "1",
                        "AHAP_BROWSER_TRANSPORT": "direct-cdp", "AHAP_BROWSER_PAGE_ID": "1",
                        "AHAP_BROWSER_ACCOUNT_SCOPE": "a" * 64,
                        "AHAP_BROWSER_CDP_WS_URL": f"ws://127.0.0.1:{server.server_port}/forbidden-browser",
                        "AHAP_BROWSER_CDP_CONTEXT_ID": "fixture-context", "AHAP_BROWSER_CDP_TARGET_ID": "fixture-target"}
                 request = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
                            "params": {"harness": harness, "ahapVersion": "0.1"}}
-                result = subprocess.run([manifest["node"], manifest["adapters"][harness]],
+                # The ZCode adapter is the Rust binary itself; every other one is a bundled JS file under node.
+                command = ([manifest["adapters"][harness]] if harness == "zcode"
+                           else [manifest["node"], manifest["adapters"][harness]])
+                result = subprocess.run(command,
                                         input=json.dumps(request) + "\n", text=True,
                                         capture_output=True, cwd=home, env=env, timeout=20)
                 assert result.returncode == 0, (harness, result.stderr)
