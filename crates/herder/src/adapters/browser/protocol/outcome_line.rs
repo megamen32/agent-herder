@@ -14,10 +14,29 @@ pub(super) fn of(method: &str, result: &Result<Value, RpcError>) -> Option<Strin
     }
 }
 
+/// Pure: the line with the first eight characters of the chat it concerns (the caller's `sessionId`/`id`), when it names one;
+/// enough to tell which chat a flood of refusals is about, never the chat itself.
+pub(super) fn tagged(line: String, params: &Value) -> String {
+    let id = ["sessionId", "id", "session"].iter().find_map(|key| params[*key].as_str());
+    match id.map(|id| id.strip_prefix("chatgpt::").unwrap_or(id)).filter(|id| !id.is_empty()) {
+        Some(id) => format!("{line} chat={}", id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(8).collect::<String>()),
+        None => line,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_line_names_the_chat_by_its_first_eight_characters_only() {
+        let line = || "chatgpt rpc method=getSessionMessages error=Unavailable".to_owned();
+        assert_eq!(tagged(line(), &json!({"sessionId": "chatgpt::6b26ccc5-cc68-83ed"})), format!("{} chat=6b26ccc5", line()));
+        assert_eq!(tagged(line(), &json!({"id": "6b26ccc5-cc68"})), format!("{} chat=6b26ccc5", line()));
+        assert_eq!(tagged(line(), &json!({})), line());
+        assert_eq!(tagged(line(), &json!({"sessionId": ""})), line());
+    }
 
     #[test]
     fn a_failed_call_leaves_its_method_and_cause_and_a_success_leaves_nothing() {

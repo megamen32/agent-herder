@@ -75,7 +75,12 @@ pub fn confirmed(items: &[Value], chat: &str) -> Option<Confirmed> {
     let turn = &mine[start + 1..];
     let done = turn.iter().rev().find(|event| event["name"] == "done" && event["data"]["uncertain"] != true)?;
     let answers = assembled(turn, "answer", true);
+    let silent = |id: &str| {
+        turn.iter().any(|event| event["name"] == "silent" && event["data"]["ids"].as_array().is_some_and(|ids| ids.iter().any(|known| known == id)))
+    };
     let answer = match done["data"]["currentMessageId"].as_str() {
+        // The page names a message without text (thoughts) as the end of the turn: the answer is the last whole one before it.
+        Some(id) if silent(id) => answers.into_iter().last().map(|(_, answer)| answer),
         Some(id) => answers.into_iter().find(|(known, _)| known == id).map(|(_, answer)| answer),
         None => answers.into_iter().last().map(|(_, answer)| answer),
     }?;
@@ -202,6 +207,14 @@ mod tests {
     }
     fn text_of(found: Option<Confirmed>) -> Option<(String, String)> {
         found.map(|found| (found.answer.message_id, found.answer.text))
+    }
+
+    #[test]
+    fn a_done_that_names_a_message_without_text_takes_the_last_whole_answer_but_an_unknown_name_still_refuses() {
+        let silent = json!({"name": "silent", "data": {"conversationId": CHAT, "ids": ["t1"]}});
+        let base = |named: &str| [conversation(CHAT), answer(CHAT, "a1", 1, 1, "whole answer", true), silent.clone(), done(CHAT, "turn_complete", Some(named), false)];
+        assert_eq!(text_of(confirmed(&base("t1"), CHAT)), Some(("a1".into(), "whole answer".into())));
+        assert_eq!(confirmed(&base("other"), CHAT), None);
     }
 
     #[test]

@@ -59,7 +59,9 @@ async fn observe_with(
     sessions: Option<&mut super::Sessions>,
     cooling: Option<u64>,
 ) -> Result<Value, RpcError> {
-    shape(observe_inner(config, params, sessions).await, cooling)
+    let mut sessions = sessions;
+    let result = observe_inner(config, params, sessions.as_deref_mut()).await;
+    shape(super::stuck_turn::settle(config, params, sessions, result, cooling).await, cooling)
 }
 
 /// Pure: add the back-off the cooldown asks for to a miss or a refusal.
@@ -100,6 +102,16 @@ async fn observe_inner(
     let browser = config.browser_id.as_deref().ok_or(RpcError::Unavailable)?;
     let display = params["statusOnly"] == true;
     let session = session_id(params)?;
+    // A turn keeps this tab: a status read does not claim it (every claim is a new lease; the page script's events of the
+    // running turn fall into the change). The turn comes from the ring; the cache is not read now.
+    if super::super::page::turn_protected(mcp.clone(), browser, id).await {
+        let mut miss = json!({"id": session, "status": "unknown", "cacheMiss": "turn_held"});
+        if let Some((label, at)) = super::super::ring_turn::of(mcp.clone(), browser, id).await {
+            miss["turn"] = json!(label);
+            miss["turn_at_ms"] = json!(at);
+        }
+        return Ok(miss);
+    }
     let mut turn = None;
     // A finished conversation is sampled through a short lease, never through the cached writer.
     if let Some(sessions) = sessions {

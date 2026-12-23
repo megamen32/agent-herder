@@ -107,3 +107,17 @@ async fn lost_renewal_never_releases_or_closes_without_current_ownership() {
             .any(|(tool, args)| { tool == "browser_tabs" && args["action"] == "close" })
     );
 }
+
+/// Since bezbrowser 0.8.4 a second claim by the same holder extends the same lease: parallel operations of the runner share
+/// it, and the one that finishes first must not release what the other still uses.
+#[tokio::test]
+async fn a_shared_lease_is_released_only_by_the_last_operation_that_uses_it() {
+    let fake = Arc::new(FakeMcp::default());
+    let claim = || PageConnection::claim_bezbrowser(fake.clone(), "browser-shared".into(), identity(), Some("bezbrowser-tab-41"), "https://chatgpt.com", None, None);
+    let (send, read) = (claim().await.unwrap(), claim().await.unwrap());
+    let releases = || fake.calls.lock().unwrap().iter().filter(|(tool, _)| tool == "browser_tab_release").count();
+    read.close().await;
+    assert_eq!(releases(), 0, "the read finished first and released the lease the send still uses");
+    send.close().await;
+    assert_eq!(releases(), 1, "the last one releases");
+}

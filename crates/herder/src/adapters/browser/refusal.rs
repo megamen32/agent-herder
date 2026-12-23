@@ -3,6 +3,12 @@ use crate::{adapters::cdp::CdpError, application::completion::ParentSinkError};
 
 /// Pure: the bridge refusal as a CDP error. A refusal that names its retry is a profile cooldown
 /// (the bridge keeps `retry_after_ms` only for cooldown codes); every other refusal keeps its kind.
+/// Pure: the bridge refused because another holder has a live lease of the tab (no `force`). That is a busy tab, not a
+/// failure of the chat: the caller answers from events or says "busy".
+pub(super) fn is_leased(error: &ParentSinkError) -> bool {
+    error.code == "browser_chat_tool_error" && error.message == "TAB_LEASED"
+}
+
 pub(super) fn map_mcp_error(error: ParentSinkError) -> CdpError {
     if let Some(retry_after_ms) = error.retry_after_ms {
         return CdpError::RateLimited { retry_after_ms };
@@ -93,6 +99,14 @@ impl BrowserSubmitError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_refusal_for_another_holders_live_lease_is_a_busy_tab() {
+        let refusal = |code: &'static str, message: &str| super::ParentSinkError { code, retry_at: None, retry_after_ms: None, message: message.into() };
+        assert!(super::is_leased(&refusal("browser_chat_tool_error", "TAB_LEASED")));
+        assert!(!super::is_leased(&refusal("browser_chat_tool_error", "TAB_NOT_FOUND")));
+        assert!(!super::is_leased(&refusal("browser_chat_timeout", "TAB_LEASED")));
+    }
+
     #[test]
     fn owner_cooldown_keeps_its_named_retry_and_no_other_refusal_does() {
         use super::{CdpError, ParentSinkError, map_mcp_error};
