@@ -67,6 +67,26 @@ fn a_tab_without_its_script_is_reloaded_only_when_calm_and_not_again_for_a_while
     }
 }
 
+/// Pure: the events of the script saved under `scope` reach us while `lease` holds the tab: it is saved for this lease or
+/// for the tab itself. A scope that cannot be read does not count (the script is then saved again, which costs nothing).
+/// Always asked of the bridge: several processes of ours save the script of a tab, each for its own lease.
+fn heard(scope: &Value, lease: &str) -> bool {
+    scope["tabId"].is_u64() && scope["leaseId"].as_str().is_none_or(|saved| saved == lease)
+}
+
+#[test]
+fn table_a_script_is_heard_under_its_own_lease_or_when_saved_for_the_tab() {
+    use serde_json::json;
+    for (scope, expected) in [
+        (json!({"tabId": 41, "leaseId": "l1"}), true),
+        (json!({"tabId": 41}), true),
+        (json!({"tabId": 41, "leaseId": "l0"}), false),
+        (Value::Null, false),
+    ] {
+        assert_eq!(heard(&scope, "l1"), expected, "{scope}");
+    }
+}
+
 /// Pure: a `ready` event at or after `since_ms` is in the list.
 fn ready_since(events: &[Value], since_ms: u64) -> bool {
     events.iter().any(|event| event["name"] == "ready" && event["ts"].as_u64().is_some_and(|ts| ts >= since_ms))
@@ -201,6 +221,16 @@ impl PageConnection {
         call_mcp(mcp.clone(), "browser_script_save", args).await.is_ok_and(|reply| accepted(&reply, ours))
     }
 
+    /// The script runs in the loaded document, but the bridge hears it only while the lease it was saved for holds the
+    /// tab. Saved again for this lease (or for the tab) it is heard again, without a page load (checked live, 0.8.4).
+    async fn keep_network_script_heard(&mut self, ours: bool) {
+        let Self::Bezbrowser { mcp, tab, lease, .. } = &*self else { return };
+        let saved = call_mcp(mcp.clone(), "browser_script_get", json!({"name": script_name(*tab)})).await.unwrap_or_default();
+        if !heard(&saved["scope"], &lease.id) && !self.install_network_script(ours).await {
+            crate::adapters::chatgpt::diag_emit("chatgpt network script armed=false (its events may be lost)");
+        }
+    }
+
     /// Events after `since` and the next cursor. `None` when the read failed.
     pub(crate) async fn network_events(&mut self, since: u64) -> Option<(Vec<Value>, u64)> {
         let Self::Bezbrowser { mcp, browser_id, tab, .. } = self else { return None };
@@ -244,6 +274,7 @@ impl PageConnection {
         let key = (browser_id.clone(), *tab);
         let started = self.document_start_ms().await;
         if self.network_script_ready(started).await {
+            self.keep_network_script_heard(ours).await;
             return;
         }
         let calm = self.evaluate(CALM_JS).await.ok().and_then(|value| value.as_bool()).unwrap_or(false);

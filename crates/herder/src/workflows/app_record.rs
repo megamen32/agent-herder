@@ -170,6 +170,7 @@ impl WorkflowApplication {
         let advancing = state == JobState::Running;
         let mut recorded = false;
         let mut finalizing = false;
+        let mut chat_goes_on = false;
         let persisted = self.jobs.update(id, |job| {
             if matches!(job.state, JobState::Cancelling | JobState::Cancelled) {
                 return;
@@ -248,6 +249,7 @@ impl WorkflowApplication {
             }
             let failed = state == JobState::Failed;
             let terminal = state.terminal();
+            chat_goes_on = !job.state.terminal() && autopilot::followup::lets_a_chat_go_on(&job.request_key, &state);
             job.state = state;
             if let Some(error) = error {
                 job.error = Some(error);
@@ -289,6 +291,9 @@ impl WorkflowApplication {
         }
         if persisted.is_ok() && finalizing {
             self.cancel(id);
+        }
+        if persisted.is_ok() && chat_goes_on {
+            self.sweep_after_ask(id);
         }
         persisted.is_ok() && recorded
     }

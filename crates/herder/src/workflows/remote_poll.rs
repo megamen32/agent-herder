@@ -82,7 +82,13 @@ pub(crate) fn remote_answer(
     // The answer is the reply to the prompt this ask sent (its receipt names the prompt message), not the reply to
     // whatever user message the chat has last: a test delivery or a second ask into the same role chat must not
     // be taken for the answer.
-    let (last_user_index, end) = prompt_window(list, turn_id).unwrap_or((last_user_index, list.len()));
+    let window = prompt_window(list, turn_id);
+    // A chat page may show an old copy of the chat: without the prompt on it, the last answer is to an older prompt.
+    let needs_evidence = unmounted || status["turn_at_ms"].is_u64();
+    if needs_evidence && window.is_none() && turn_id.and_then(receipt_message_id).is_some() {
+        return Ok(None);
+    }
+    let (last_user_index, end) = window.unwrap_or((last_user_index, list.len()));
     // The turn ends with a message that is proven final (`phase: stop`, the status gate above) and says nothing: the model
     // answered with an empty text, which is not "no answer yet". An intermediate empty message (a tool call, a running
     // turn) has no `stop`, and the DOM of a background chat tab (no phase) is no proof either.
@@ -102,7 +108,6 @@ pub(crate) fn remote_answer(
     };
     // The end of the stream says the turn ended, not that the text read from a page that may lag is the whole answer: a
     // reply of a chat with no tab, or of a status that carries the time of its stream's end, must say itself that it ended.
-    let needs_evidence = unmounted || status["turn_at_ms"].is_u64();
     let text = message["text"].as_str().unwrap_or_default().trim();
     if let Some(turn_id) = turn_id
         && let Some(message_turn) = message["turn_id"]
@@ -256,6 +261,23 @@ mod chatgpt_turn_tests {
             {"role": "assistant", "id": "other", "text": "принято"},
         ]}});
         assert_eq!(remote_answer(&idle, &waiting, None, Some(&receipt("ask"))), Ok(None));
+    }
+
+    /// Stand run 23.12: the leader's page still showed its old copy, so its answer to an older prompt was taken for the
+    /// verdict and the run stopped.
+    #[test]
+    fn a_chat_that_does_not_show_the_prompt_of_the_ask_yet_has_no_answer_to_it() {
+        let old = json!({"page": {"messages": [
+            {"role": "user", "id": "role", "text": "Роль leader. Ответь: ГОТОВ"},
+            {"role": "assistant", "id": "old", "text": "ГОТОВ", "endTurn": true, "completionStatus": "finished_successfully"},
+        ]}});
+        for status in [
+            json!({"status": "idle", "turn": "ended", "turn_at_ms": 9_000}),
+            json!({"status": "unknown", "cacheMiss": "no_mounted_tab"}),
+        ] {
+            assert_eq!(remote_answer(&status, &old, None, Some(&receipt("ask"))), Ok(None), "{status}");
+            assert!(remote_answer(&status, &old, None, Some(&receipt("role"))).unwrap().is_some(), "{status}: its own prompt");
+        }
     }
 
     #[test]

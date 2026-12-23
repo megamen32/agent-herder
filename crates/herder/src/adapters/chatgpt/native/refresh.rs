@@ -71,13 +71,17 @@ impl ChatGptReader {
         }
     }
 
+    /// The page loads its chat again. The reload destroys the evaluation context; an error here is expected and says nothing.
+    pub(crate) async fn reload_page(&mut self) {
+        let _ = self.cdp.evaluate("(()=>{setTimeout(()=>location.reload(),0);return true})()").await;
+    }
+
     /// The baseline again after one reload of the page; the first error stands when it does not help.
     pub(super) async fn baseline_after_reload(&mut self, args: Value, first: ChatGptReadError) -> Result<Value, ChatGptReadError> {
         if !self.cdp.is_bezbrowser() {
             return Err(first);
         }
-        // The reload destroys the evaluation context; an error here is expected and says nothing.
-        let _ = self.cdp.evaluate("(()=>{setTimeout(()=>location.reload(),0);return true})()").await;
+        self.reload_page().await;
         for pause in AFTER_RELOAD_MS {
             tokio::time::sleep(Duration::from_millis(pause)).await;
             match self.native("baseline", args.clone()).await {

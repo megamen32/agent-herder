@@ -164,7 +164,14 @@ impl Runner {
                     }?;
                     return message_response(messages, include_observation);
                 }
-                let messages = sessions.messages(config, session_id(params)?, size).await?;
+                let id = session_id(params)?;
+                let messages = match sessions.messages(config, id, size).await {
+                    // The reads of a running turn are kept off its tab: a turn whose end was lost must not hide the chat.
+                    Err(RpcError::Unavailable) if super::stuck_turn::over_after_look(config, params, sessions).await => {
+                        sessions.messages(config, id, size).await?
+                    }
+                    read => read?,
+                };
                 message_response(messages, include_observation)
             }
             "getRecoveryBoundary" => {

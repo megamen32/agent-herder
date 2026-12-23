@@ -32,10 +32,13 @@ class World:
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True)
         self.ready = json.loads(self.process.stdout.readline())
 
-    def page(self, tab, js):
-        self.process.stdin.write(json.dumps({"tab": tab, "js": js}) + "\n")
+    def ask(self, command):
+        self.process.stdin.write(json.dumps(command) + "\n")
         self.process.stdin.flush()
         return json.loads(self.process.stdout.readline())
+
+    def page(self, tab, js):
+        return self.ask({"tab": tab, "js": js})
 
     def rows(self, kind):
         lines = (self.dir / "world.jsonl").read_text().splitlines()

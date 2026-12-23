@@ -108,6 +108,34 @@ async fn workflow_scope_busy_retries_original_delivery_and_key() {
     assert_eq!(events[1], events[2]);
 }
 
+/// Stand run 23.12: the fifth attempt was sending the question to ChatGPT when the next tick called the limit reached.
+/// The ask failed as not sent, and the question that did arrive was asked again.
+#[tokio::test]
+async fn the_last_allowed_attempt_is_not_failed_while_it_is_still_sending() {
+    let directory = tempfile::tempdir().unwrap();
+    let child = Arc::new(RetryingChild::default());
+    let application = retry_host(directory.path(), &child, Arc::new(RetryObservation { events: child.clone(), error: "", terminal: false }));
+    let run = application.jobs.start("workflow", "last-attempt", None).unwrap();
+    application
+        .advance(run.id.clone(), "async function main() { return await ask('work', { retries: 0 }); }".into(), Journal::new())
+        .await;
+    application
+        .jobs
+        .update(&run.id, |job| job.result.as_mut().unwrap()["dispatch"]["0:agent.ask"]["attempts"] = json!(5))
+        .unwrap();
+    let sending = format!("{}:0:agent.ask", run.id);
+    application.inflight.lock().unwrap().insert(sending.clone(), run.id.clone());
+    application.tick();
+    assert!(first_dispatch(&application, &run.id)["error"].is_null(), "{:?}", first_dispatch(&application, &run.id));
+    assert_eq!(application.jobs.get(&run.id).unwrap().unwrap().state, JobState::Waiting);
+
+    application.inflight.lock().unwrap().remove(&sending);
+    let done = terminal_with_ticks(&application, &run.id).await;
+    assert_eq!(done.state, JobState::Failed);
+    assert!(format!("{done:?}").contains("attempt limit reached"), "{done:?}");
+    assert!(child.0.lock().unwrap().is_empty(), "no sixth attempt");
+}
+
 #[tokio::test]
 async fn workflow_wall_timeout_waits_for_correction_before_stopping() {
     #[derive(Default)]

@@ -303,6 +303,11 @@ impl WorkflowApplication {
                     };
                     self.poll_local(&job.id, source, &journal, call, dispatch, native_session_id);
                 } else if let Some(host) = &self.host {
+                    let inflight_key = format!("{}:{}", job.id, call.key);
+                    // The attempt being sent right now decides itself; the limit only stops the next one.
+                    if self.inflight.lock().expect("workflow dispatch state is not poisoned").contains_key(&inflight_key) {
+                        continue;
+                    }
                     if dispatch["attempts"].as_u64().unwrap_or(0) >= 5 {
                         self.fail_ask_with_retry(
                             &job.id,
@@ -343,7 +348,6 @@ impl WorkflowApplication {
                     {
                         continue;
                     }
-                    let inflight_key = format!("{}:{}", job.id, call.key);
                     let mut inflight = self
                         .inflight
                         .lock()
