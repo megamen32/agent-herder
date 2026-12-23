@@ -365,6 +365,14 @@ fn write_token_file(path: &Path, token: &str) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+#[cfg(unix)]
+fn instance_ref(node: &str, id: &str) -> herder::domain::address::InstanceRef {
+    herder::domain::address::InstanceRef {
+        node: herder::domain::address::NodeRef(node.to_owned()),
+        instance_id: id.to_owned(),
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[expect(
     clippy::too_many_arguments,
@@ -443,6 +451,14 @@ async fn serve_http<H: ServerHandler + 'static>(
         sender,
         peers,
     });
+    #[cfg(unix)]
+    let wake_owners = herder_http::mailbox::Owners {
+        primary: server.clone(),
+        all: readers
+            .iter()
+            .map(|(node, id, _, reader)| (instance_ref(node, id), Arc::new(reader.clone())))
+            .collect(),
+    };
     let sources = if readers.is_empty() {
         vec![panel::Source::new(&fleet.profile, &node, &harness, server.clone())]
     } else {
@@ -560,8 +576,6 @@ async fn serve_http<H: ServerHandler + 'static>(
         Some(store) => protected.merge(herder_http::mailbox::router(store)),
         None => protected,
     };
-    #[cfg(unix)]
-    let waker_server = server.clone();
     let app = protected
         .merge(oauth.routes())
         .merge(hooks::router(hooks::HookState {
@@ -578,7 +592,7 @@ async fn serve_http<H: ServerHandler + 'static>(
     ownership.activate()?;
     #[cfg(unix)]
     if let Some(store) = mailbox {
-        herder_http::mailbox::spawn_waker(store, waker_server);
+        herder_http::mailbox::spawn_waker(store, wake_owners);
     }
     eprintln!("herder-http: listening on {address}");
     ownership.drain.serve(listener, app, shutdown).await?;
