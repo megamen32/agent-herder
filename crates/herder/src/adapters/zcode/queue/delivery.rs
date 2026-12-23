@@ -85,6 +85,10 @@ fn qualifies(c: &Crash, b: &Value, now: u64) -> bool {
         && id(&b["userMessageId"]).is_some()
 }
 
+/// The send options the queued write understands. Any other key is refused before the send.
+pub(crate) const WRITER_OPTIONS: [&str; 7] =
+    ["message", "inputId", "origin", "queue", "steer", "recoveryBoundary", "images"];
+
 fn envelope(o: &Value, sid: &str, initial: bool, now: u64) -> Option<Value> {
     let input = id(&o["inputId"])?;
     let text = o["message"].as_str()?;
@@ -92,7 +96,7 @@ fn envelope(o: &Value, sid: &str, initial: bool, now: u64) -> Option<Value> {
     if text.trim().is_empty()
         || o.as_object()?
             .keys()
-            .any(|k| !matches!(k.as_str(), "message" | "inputId" | "origin" | "queue" | "steer" | "recoveryBoundary" | "images"))
+            .any(|k| !WRITER_OPTIONS.contains(&k.as_str()))
         || (o.get("recoveryBoundary").is_some() && (initial || guide || o["queue"] != true || o["origin"] != "automation"))
         || ["queue", "steer"].iter().any(|k| o.get(k).is_some_and(|x| !x.is_boolean()))
         || (guide && o["queue"] == true)
@@ -181,6 +185,26 @@ fn lookup(db: &Path, sid: &str, cwd: &str, input: &str, k: &str) -> Option<Value
         return None;
     }
     history(&row, input, cwd, k)
+}
+
+/// Whether a read of the native store ends the wait for the message id: the id is there, or the
+/// native side dropped the input. A missing row or an unpromoted input may still settle.
+fn settled(admission: Option<&Value>) -> bool {
+    admission.is_some_and(|a| a.pointer("/receipt/nativeInputMessageId").is_some() || a["state"] == "failed")
+}
+
+/// The native server answers before it stores the message, and the caller needs the message id
+/// as its receipt. Reads for up to two seconds, as the TS adapter did, then returns the last read.
+fn stored_admission(mut read: impl FnMut() -> Option<Value>) -> Option<Value> {
+    let mut last = read();
+    for _ in 0..20 {
+        if settled(last.as_ref()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        last = read();
+    }
+    last
 }
 
 /// Who proves that a queued write may run on the subscription. Each authority has its own
@@ -487,7 +511,7 @@ impl Writer<'_> {
                     .map_err(|_| io::Error::other("send"))?;
                 let r = receipt(&ack, command, sid, input).ok_or(io::Error::other("ack"))?;
                 let mut reply = r.clone();
-                if let Some(admission) = lookup(self.native, sid, self.cwd, input, k)
+                if let Some(admission) = stored_admission(|| lookup(self.native, sid, self.cwd, input, k))
                     && let Some(anchor) = admission.pointer("/receipt/nativeInputMessageId")
                 {
                     reply["nativeInputMessageId"] = anchor.clone();

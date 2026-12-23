@@ -152,3 +152,16 @@ fn only_exact_positive_receipts_settle() {
         assert!(receipt(&bad, "c", "s", "i").is_none());
     }
 }
+
+#[test]
+fn only_a_message_id_or_a_dropped_input_ends_the_wait() {
+    let cases = [
+        (None, false),
+        (Some(json!({"state":"admitted","pending":true})), false),
+        (Some(json!({"state":"failed"})), true),
+        (Some(json!({"state":"admitted","pending":false,"receipt":{"nativeInputMessageId":"m"}})), true),
+    ];
+    for (read, want) in cases {
+        assert_eq!(settled(read.as_ref()), want, "{read:?}");
+    }
+}

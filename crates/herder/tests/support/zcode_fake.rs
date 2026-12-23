@@ -28,7 +28,8 @@ mod frame;
 use frame::{decode, frame};
 #[path = "zcode_store.rs"]
 mod store;
-use store::{native_store, rust_owned_lease, store_with_held_session};
+use store::{native_store, rust_owned_lease, store_input, store_with_held_session};
+pub use store::index_task;
 
 pub const HELD: &str = "held-session";
 pub const FREE: &str = "free-session";
@@ -60,6 +61,9 @@ pub struct Scenario {
     pub refuse_first_create: bool,
     /// The first `createSession` closes the socket without an answer.
     pub drop_first_create: bool,
+    /// The real server stores an accepted input a moment after its answer. The fake writes the
+    /// session, input and message rows into the native store after this delay.
+    pub store_inputs_after: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -251,6 +255,12 @@ fn snapshot(session: &str, draft: bool, queued: bool) -> Value {
                 "queue": {"autoDrain": false, "items": items}}}}})
 }
 
+fn accepted_input(envelope: &Value) -> Answer {
+    ok(json!({"commandId": envelope["commandId"], "status": "accepted",
+        "result": {"type": "inputAccepted", "inputId": envelope["commandId"],
+            "delivery": envelope["payload"]["requestedDelivery"]}}))
+}
+
 fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
     let session = args["sessionId"].as_str().unwrap_or_default().to_owned();
     let cwd = args["workspacePath"]
@@ -321,6 +331,15 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
             counters.sends.fetch_add(1, Ordering::SeqCst);
             counters.sent.lock().unwrap().push(envelope.clone());
             counters.accepted.lock().unwrap().push(session.clone());
+            if let Some(delay) = shared.scenario.store_inputs_after {
+                let native = shared.root.parent().unwrap().join("cli/db/db.sqlite");
+                let (session, cwd) = (session.clone(), cwd.clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(delay);
+                    store_input(&native, &session, &cwd, &envelope);
+                });
+                return accepted_input(&args["envelope"]);
+            }
             if shared.scenario.drop_on_send {
                 return Answer {
                     reply: Ok(Value::Null),
@@ -328,11 +347,7 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
                     drop: true,
                 };
             }
-            ok(
-                json!({"commandId": envelope["commandId"], "status": "accepted",
-                "result": {"type": "inputAccepted", "inputId": envelope["commandId"],
-                    "delivery": envelope["payload"]["requestedDelivery"]}}),
-            )
+            accepted_input(&envelope)
         }
         "sendPrompt" => {
             counters.prompts.fetch_add(1, Ordering::SeqCst);
@@ -461,7 +476,11 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new() -> Fixture {
-        let dir = tempfile::tempdir().unwrap();
+        Fixture::in_dir(tempfile::tempdir().unwrap())
+    }
+
+    /// The owner accepts only a profile whose whole path is private, so its test picks the root.
+    pub fn in_dir(dir: tempfile::TempDir) -> Fixture {
         let root = dir.path().to_path_buf();
         let fixture = Fixture {
             home: root.join("home"),
