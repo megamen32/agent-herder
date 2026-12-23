@@ -4,6 +4,10 @@
 //   conversation {conversationId, startedAt}        as soon as the stream names the chat
 //   done         {conversationId, reason, ...}      once per answer, when it has ended
 //   stream_end   {conversationId, reason:"aborted"} the page cut its own stream; done follows
+//   prompt       {conversationId, messageId, part, parts, text}   the prompt of the turn with the id the page gave it
+//   answer       {conversationId, messageId, channel, status, endTurn, complete, part, parts, text}
+//                                                    the assistant's final-channel text built from the stream's delta
+//                                                    patches, in chunks of at most CHUNK characters, once per stream end
 //   error        {status} | {message}               when the request fails
 // Live ChatGPT (checked 19.12.2026) aborts its own SSE body before the answer is over and
 // announces the end of the turn as "conversation-turn-complete" on the user WebSocket it opened
@@ -42,6 +46,85 @@
   };
   Object.defineProperty(root, '__bezbrowserChatgptNetworkWsTurns', { value: wsTurns });
 
+  // Pure: the chat and the answer message a `conversation-turn-complete` frame names (`current_message_id`).
+  const wsTurnMessages = text => {
+    let frames; try { frames = JSON.parse(text); } catch { return []; }
+    return (Array.isArray(frames) ? frames : [frames])
+      .filter(frame => frame?.topic_id === 'conversations' && frame?.payload?.type === 'conversation-turn-complete')
+      .map(frame => ({ id: frame.payload.payload?.conversation_id, messageId: frame.payload.payload?.current_message_id }))
+      .filter(turn => typeof turn.id === 'string' && turn.id);
+  };
+
+  // The stream is delta-encoded ("v1"): whole messages as {v:{message}}, then patches against the latest one:
+  // {o:"patch", v:[{p, o, v}...]}, {v:[...]} (a list continues), {p, o, v} (one), or {v:"text"} (appends to the last path).
+  // Only the text, status and end_turn of each message are kept; every other path (metadata and so on) is ignored.
+  const TEXT = '/message/content/parts/0';
+  const emptyAnswers = () => ({ byId: {}, order: [], current: null, path: null });
+  // Pure: one SSE line -> the next state.
+  const reduceAnswers = (state, line) => {
+    if (typeof line !== 'string' || !line.startsWith('data:')) return state;
+    const body = line.slice(5).trim();
+    if (body[0] !== '{') return state;
+    let data; try { data = JSON.parse(body); } catch { return state; }
+    if (!data || typeof data !== 'object' || data.type) return state;
+    const v = data.v;
+    const message = v && typeof v === 'object' && !Array.isArray(v) ? v.message : null;
+    if (message && typeof message === 'object' && typeof message.id === 'string') {
+      const parts = message.content?.parts;
+      const entry = { id: message.id, role: message.author?.role ?? null, channel: typeof message.channel === 'string' ? message.channel : null,
+        text: Array.isArray(parts) && typeof parts[0] === 'string' ? parts[0] : '', status: typeof message.status === 'string' ? message.status : null,
+        endTurn: typeof message.end_turn === 'boolean' ? message.end_turn : null };
+      return { ...state, byId: { ...state.byId, [entry.id]: entry }, order: state.order.includes(entry.id) ? state.order : [...state.order, entry.id], current: entry.id };
+    }
+    let ops;
+    if (Array.isArray(v)) ops = v.filter(op => op && typeof op === 'object');
+    else if (typeof data.p === 'string') ops = [{ p: data.p, o: data.o, v }];
+    else if (typeof v === 'string') ops = [{ p: state.path, o: 'append', v }];
+    else ops = [];
+    let next = state;
+    for (const op of ops) {
+      const path = typeof op.p === 'string' && op.p ? op.p : next.path;
+      const entry = next.current ? next.byId[next.current] : null;
+      let changed = entry;
+      if (entry && path === TEXT && typeof op.v === 'string') changed = { ...entry, text: (op.o ?? 'append') === 'append' ? entry.text + op.v : op.v };
+      else if (entry && path === '/message/status' && typeof op.v === 'string') changed = { ...entry, status: op.v };
+      else if (entry && path === '/message/end_turn' && typeof op.v === 'boolean') changed = { ...entry, endTurn: op.v };
+      next = { ...next, path, byId: changed === entry ? next.byId : { ...next.byId, [entry.id]: changed } };
+    }
+    return next;
+  };
+  // An answer is complete only when the message itself says so: end_turn true and finished_successfully
+  // (an empty "thinking" message is finished_successfully too, with end_turn false).
+  const CHUNK = 12000;
+  // Pure: a text in numbered pieces of at most CHUNK characters, never splitting a surrogate pair.
+  const pieces = text => {
+    const out = [];
+    for (let at = 0; at < text.length;) {
+      let cut = Math.min(at + CHUNK, text.length);
+      const last = text.charCodeAt(cut - 1);
+      if (cut < text.length && last >= 0xd800 && last <= 0xdbff) cut -= 1;
+      out.push(text.slice(at, cut)); at = cut;
+    }
+    return out;
+  };
+  // Pure: the assistant messages of the final channel with text, as the events to emit (chunks of at most CHUNK).
+  const answerEvents = (conversationId, state) => state.order.map(id => state.byId[id])
+    .filter(m => m.role === 'assistant' && m.channel === 'final' && m.text)
+    .flatMap(m => {
+      const complete = m.endTurn === true && m.status === 'finished_successfully';
+      const texts = pieces(m.text);
+      return texts.map((text, index) => ['answer', { conversationId, messageId: m.id, channel: m.channel, status: m.status, endTurn: m.endTurn, complete,
+        part: index + 1, parts: texts.length, text }]);
+    });
+  // Pure: the prompt of the turn as the stream names it: the newest user message with text (the id the page gave it).
+  const promptEvents = (conversationId, state) => {
+    const prompt = state.order.map(id => state.byId[id]).filter(m => m.role === 'user' && m.text).pop();
+    if (!prompt) return [];
+    const texts = pieces(prompt.text);
+    return texts.map((text, index) => ['prompt', { conversationId, messageId: prompt.id, part: index + 1, parts: texts.length, text }]);
+  };
+  Object.defineProperty(root, '__bezbrowserChatgptNetworkAnswers', { value: { emptyAnswers, reduceAnswers, answerEvents, promptEvents, wsTurnMessages } });
+
   // Pure: is this fetch call a new ChatGPT answer request?
   const watched = (href, method, base) => {
     let url; try { url = new URL(href, base); } catch { return false; }
@@ -65,7 +148,9 @@
     const decoder = new TextDecoder();
     let state = { conversationId: null, reason: 'stream_end', startedAt }; let buffer = '';
     const answer = { conversationId: null, finished: false };
+    let answers = emptyAnswers();
     const feed = line => {
+      answers = reduceAnswers(answers, line);
       const next = scan(state, line); state = next.state;
       if (state.conversationId && !answer.conversationId) { answer.conversationId = state.conversationId; open.set(answer.conversationId, answer); }
       for (const [name, data] of next.emits) bezbrowser.emit(name, data);
@@ -81,6 +166,8 @@
       if (buffer) feed(buffer);
     } catch { state = { ...state, reason: 'aborted' }; }
     const { conversationId, reason } = state;
+    // The text of the answer, before `done` can announce its end: whatever the stream carried, complete or not.
+    if (conversationId) for (const [name, data] of [...promptEvents(conversationId, answers), ...answerEvents(conversationId, answers)]) bezbrowser.emit(name, data);
     if (reason !== 'aborted') { finish(answer, { reason, status: response.status }); return; }
     bezbrowser.emit('stream_end', { conversationId, reason });
     if (!answer.finished) setTimeout(() => finish(answer, { reason, status: response.status, uncertain: true }), ABORT_GRACE_MS);
@@ -93,7 +180,7 @@
       try {
         socket.addEventListener('message', event => {
           if (typeof event.data !== 'string' || !event.data.includes('conversation-turn-complete')) return;
-          for (const id of wsTurns(event.data)) { const answer = open.get(id); if (answer) finish(answer, { reason: 'turn_complete' }); }
+          for (const turn of wsTurnMessages(event.data)) { const answer = open.get(turn.id); if (answer) finish(answer, { reason: 'turn_complete', ...(typeof turn.messageId === 'string' && turn.messageId ? { currentMessageId: turn.messageId } : {}) }); }
         });
       } catch {}
       return socket;

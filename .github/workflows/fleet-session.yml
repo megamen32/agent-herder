@@ -103,7 +103,7 @@ jobs:
         if: steps.ts.outputs.run == 'true'
         run: |
           npx vitest run --root . --config vitest.config.ts tests/installed-browser-smoke.test.ts tests/installed-codex-proof.test.ts tests/installed-zcode-proof.test.ts tests/installed-owned-cleanup.test.ts tests/ahap-zcode-model-pin.test.ts tests/session-sidebar.test.tsx tests/session-detail-identity.test.ts
-          node --test tests/native/ci-browser-fixture.test.mjs crates/herder/src/adapters/chatgpt/foreign-draft-policy.test.mjs crates/herder/src/adapters/chatgpt/handoff.test.mjs
+          node --test tests/native/ci-browser-fixture.test.mjs crates/herder/assets/chatgpt-network.test.mjs crates/herder/src/adapters/chatgpt/foreign-draft-policy.test.mjs crates/herder/src/adapters/chatgpt/handoff.test.mjs
       - name: Verify installed browser helper (Python)
         run: |
           python3 -m unittest discover -s tests/native -p test_installed_smoke_helper.py

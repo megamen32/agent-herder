@@ -121,7 +121,35 @@ fn only_an_armed_reply_counts() {
     assert_eq!(script_name(41), "herder-chatgpt-network-41");
 }
 
+const RING_PAGE: u64 = 500;
+/// How many pages of the ring one read walks (the ring is read from its start; the newest event comes last).
+const RING_PAGES: usize = 12;
+
+/// The events of the browser's ring that name `chat`, whichever tab emitted them: the script of every ChatGPT tab of the
+/// profile reports there. `None` when the ring cannot be read. No request to the site.
+pub(in crate::adapters::browser) async fn ring_events(mcp: Arc<dyn BrowserMcp + Send + Sync>, browser: &str, chat: &str) -> Option<Vec<Value>> {
+    let mut items: Vec<Value> = Vec::new();
+    let mut since = 0u64;
+    for _ in 0..RING_PAGES {
+        let reply = call_mcp(mcp.clone(), "browser_script_events", json!({"browserId": browser, "since": since, "waitMs": 0, "limit": RING_PAGE})).await.ok()?;
+        let page = reply["events"].as_array()?;
+        let next = reply["next"].as_u64().unwrap_or(since);
+        items.extend(page.iter().filter(|event| event["data"]["conversationId"] == chat).cloned());
+        if page.len() < RING_PAGE as usize || next <= since {
+            break;
+        }
+        since = next;
+    }
+    Some(items)
+}
+
 impl PageConnection {
+    /// The events of the browser's ring about `chat` (see `ring_events`); `None` for a connection without bezbrowser.
+    pub(crate) async fn ring_events(&mut self, chat: &str) -> Option<Vec<Value>> {
+        let Self::Bezbrowser { mcp, browser_id, .. } = self else { return None };
+        ring_events(mcp.clone(), browser_id, chat).await
+    }
+
     /// Save the script into this tab. A page that is already loaded keeps its own reference to
     /// `fetch`, so the caller reloads once when this is not done before the first navigation.
     pub(in crate::adapters::browser) async fn install_network_script(&mut self) -> bool {

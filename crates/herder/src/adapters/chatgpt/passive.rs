@@ -389,8 +389,12 @@ impl ChatGptReader {
         }
         let omitted = value["omitted"].as_bool();
         let contiguous_tail_start = value["contiguous_tail_start"].as_str().map(str::to_owned);
-        let messages = serde_json::from_value(value["messages"].take())
+        let mut messages: Vec<super::NormalizedMessage> = serde_json::from_value(value["messages"].take())
             .map_err(|_| ChatGptReadError::InvalidResponse)?;
+        // The cache of a tab that streamed the turn lacks the end of its answer; the stream the page's script copied has it.
+        if !cache_only && !display_only && let Some(answer) = self.confirmed_answer(id).await {
+            super::answer_events::overlay(&mut messages, &answer);
+        }
         let live = mounted::turn(&value["watchdog_nodes"]);
         if cache_only && live.is_none() {
             return Err(ChatGptReadError::InvalidResponse);

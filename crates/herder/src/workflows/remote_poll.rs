@@ -417,4 +417,24 @@ mod chatgpt_turn_tests {
         let old = json!({"status": "idle", "turn": "ended"});
         assert_eq!(remote_answer(&old, &rows(&short, &[]), None, None).unwrap().unwrap().text.len(), 84);
     }
+
+    /// The held tab's data stopped at the previous answer (`ГРУША`); the stream added the new prompt and its answer
+    /// (rows as `answer_events::overlay` builds them). The ask finishes at once with the new answer, not the old one.
+    #[test]
+    fn rows_laid_over_by_the_stream_finish_the_ask_with_the_new_answer() {
+        let rows = json!({"page": {"messages": [
+            {"role": "user", "id": "u1", "text": "first prompt"},
+            {"role": "assistant", "id": "a1", "text": "ГРУША", "endTurn": true, "completionStatus": "finished_successfully", "phase": "final"},
+            {"role": "user", "id": "u2", "text": "second prompt"},
+            {"role": "assistant", "id": "a2", "text": "second answer", "endTurn": true, "completionStatus": "finished_successfully", "phase": "final"},
+        ]}});
+        let status = json!({"status": "idle", "turn": "ended", "turn_at_ms": 9_000, "status_authoritative": true});
+        let reply = remote_answer(&status, &rows, None, None).unwrap().unwrap();
+        assert_eq!((reply.message_id.as_str(), reply.text.as_str()), ("a2", "second answer"));
+        // Without the new rows the old answer would be taken for it: only the new prompt's window may answer.
+        let stale = json!({"page": {"messages": rows["page"]["messages"].as_array().unwrap()[..2].to_vec()}});
+        let receipt = r#"ahap-receipt:v1:{"kind":"message","native_id":"u2"}"#;
+        assert_eq!(reply_for_ask(&stale, Some(receipt)), None);
+        assert_eq!(reply_for_ask(&rows, Some(receipt)).as_deref(), Some("second answer"));
+    }
 }

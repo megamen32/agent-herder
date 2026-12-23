@@ -1,43 +1,23 @@
 //! The turn of a chat from the browser's own ring of script events, whichever tab (or none) the runner holds.
 //! The MAIN-world script of every ChatGPT tab of the profile reports `conversation` and `done` there, so a status
 //! read of a chat the runner holds no tab for still knows whether its turn ended, without any request to the site.
-use super::page::call_mcp;
 use crate::{adapters::chatgpt::network_events, application::browser_chat_parent::BrowserMcp};
 use serde_json::{Value, json};
 use std::sync::Arc;
-
-const PAGE: u64 = 500;
-/// How many pages of the ring one read walks (the ring is read from its start; the newest event comes last).
-const PAGES: usize = 12;
 
 /// Pure: the turn word the events say about `chat` (the last event of the chat wins), `None` when they say nothing.
 pub(super) fn turn_label(items: &[Value], chat: &str) -> Option<&'static str> {
     network_events::turn_of(&network_events::parse_all(items), chat).label()
 }
 
-/// Pure: the word and the time (milliseconds) of the last `conversation`/`done` event of the chat. A reader compares
-/// the time with the moment its prompt was accepted: a `done` from before it belongs to an older turn.
+/// Pure: see `network_events::turn_at`.
 pub(super) fn turn_at(items: &[Value], chat: &str) -> Option<(&'static str, u64)> {
-    let label = turn_label(items, chat)?;
-    let at = items.iter().rev().find(|event| matches!(event["name"].as_str(), Some("conversation" | "done")) && event["data"]["conversationId"] == chat)?["ts"].as_u64()?;
-    Some((label, at))
+    network_events::turn_at(items, chat)
 }
 
 /// `None` when the ring cannot be read or has nothing about the chat.
 pub(super) async fn of(mcp: Arc<dyn BrowserMcp + Send + Sync>, browser: &str, chat: &str) -> Option<(&'static str, u64)> {
-    let mut items: Vec<Value> = Vec::new();
-    let mut since = 0u64;
-    for _ in 0..PAGES {
-        let reply = call_mcp(mcp.clone(), "browser_script_events", json!({"browserId": browser, "since": since, "waitMs": 0, "limit": PAGE})).await.ok()?;
-        let page = reply["events"].as_array()?;
-        let next = reply["next"].as_u64().unwrap_or(since);
-        items.extend(page.iter().filter(|event| event["data"]["conversationId"] == chat || event["name"] == "done").cloned());
-        if page.len() < PAGE as usize || next <= since {
-            break;
-        }
-        since = next;
-    }
-    turn_at(&items, chat)
+    turn_at(&super::page::ring_events(mcp, browser, chat).await?, chat)
 }
 
 #[cfg(test)]
