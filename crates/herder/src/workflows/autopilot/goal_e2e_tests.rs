@@ -116,3 +116,27 @@ fn a_verdict_does_not_close_a_goal_named_during_the_review() {
     let list = mailbox::call(&channels, "goal_list", json!({"topic": "agent-herder", "all": true}), &context(now)).unwrap();
     assert_eq!((&list["goals"][0]["text"], &list["goals"][0]["state"]), (&json!("следующая цель"), &json!("active")), "{list}");
 }
+
+/// The owner pages newest first and the goal's answer comes after enough messages to push the command off
+/// the first page: the read goes back to the command, so the answer is found.
+#[test]
+fn a_goal_finds_its_answer_when_the_command_left_the_first_page() {
+    let directory = tempfile::tempdir().unwrap();
+    let herder = Arc::new(Herder { page_size: AtomicUsize::new(3), newest_first: AtomicBool::new(true), ..Herder::default() });
+    let callbacks = Arc::new(Callbacks::default());
+    let application = application(directory.path(), &herder, &callbacks);
+    tick(&application, &herder, T0);
+    herder.put(WORK, "user", GOAL_COMMAND, T0 + 10_000, false, "running");
+    herder.put(WORK, "assistant", "Смотрю код.", T0 + 10_010, false, "running");
+    tick(&application, &herder, T0 + 10_050);
+    herder.put(WORK, "assistant", "Пишу тесты.", T0 + 10_060, false, "running");
+    herder.put(WORK, "assistant", "Всё готово: 200.", T0 + 10_100, true, "idle");
+    let mut leader = VecDeque::from([DONE.to_owned()]);
+    let mut asked = Vec::new();
+    for step in 0..20 {
+        tick(&application, &herder, T0 + 10_200 + step * 1_000);
+        answer_asks(&application, &mut VecDeque::new(), &mut leader, &mut asked);
+    }
+    assert_eq!(asked.len(), 1, "the leader reviews the answer");
+    assert!(asked[0].1.contains("Всё готово: 200."), "{}", asked[0].1);
+}

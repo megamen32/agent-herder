@@ -78,7 +78,16 @@ fn results_that_change_nothing_pause_on_the_third() {
     let (s, a) = result(confirm(s, "3", 9), "4", "b", 10);
     assert!(matches!(a, Action::NotifyPaused { .. }), "{a:?}");
     let (s, _) = advance(s, Event::HumanInput { at: 11 });
-    assert!(matches!(result(s, "5", "b", 12).1, Action::RequestReview { .. }), "an answer starts the count again");
+    // An answer starts the count again: what was said before it does not count.
+    let (s, a) = result(s, "5", "b", 12);
+    assert!(matches!(a, Action::RequestReview { .. }), "{a:?}");
+    let (s, _) = verdict(s, "5", Verdict::Continue("fix5".into()), 13);
+    let (s, a) = result(confirm(s, "5", 14), "6", "b", 15);
+    assert!(matches!(a, Action::RequestReview { .. }), "{a:?}");
+    let (s, _) = verdict(s, "6", Verdict::Continue("fix6".into()), 16);
+    let (s, a) = result(confirm(s, "6", 17), "7", "b", 18);
+    assert!(matches!(a, Action::NotifyPaused { .. }), "{a:?}");
+    assert_eq!(result(s, "5", "b", 19).1, Action::Noop, "an old id is still known");
 }
 #[test]
 fn scenario_two_corrections_then_done() {

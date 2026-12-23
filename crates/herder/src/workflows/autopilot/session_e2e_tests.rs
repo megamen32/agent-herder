@@ -63,6 +63,8 @@ struct Herder {
     deliver_calls: Mutex<Vec<String>>,
     /// Messages per page of a session (0: the whole history in one page).
     page_size: AtomicUsize,
+    /// The owner answers its pages newest first.
+    newest_first: AtomicBool,
 }
 
 fn iso(ms: u64) -> String {
@@ -97,14 +99,17 @@ impl Herder {
         id
     }
 
-    /// One page of a session, oldest first, as the live OpenCode owner answers (checked 23.12.2026): `page_size` messages per page, the
+    /// One page of a session, oldest first unless `newest_first`, as the live OpenCode owner answers (checked 23.12.2026): `page_size` messages per page, the
     /// cursor of the next page is `page:<offset>` (the whole history when `page_size` is 0).
     fn page(&self, session: &str, cursor: Option<&str>) -> Value {
         let sessions = self.sessions.lock().unwrap();
-        let all: Vec<Value> = sessions
+        let mut all: Vec<Value> = sessions
             .get(session)
             .map(|entry| entry.messages.iter().map(message_json).collect())
             .unwrap_or_default();
+        if self.newest_first.load(Ordering::SeqCst) {
+            all.reverse();
+        }
         let size = match self.page_size.load(Ordering::SeqCst) {
             0 => all.len().max(1),
             size => size,

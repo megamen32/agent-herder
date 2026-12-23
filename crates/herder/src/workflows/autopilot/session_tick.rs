@@ -107,10 +107,11 @@ pub async fn run_account(
     }
     for chat in &plan {
         let activity = listed.iter().find(|row| &row.session_ref == chat).map(|row| row.last_activity_ms);
-        let needed = records.iter().find(|record| &record.chat == chat).map_or_else(Vec::new, |record| {
+        let known = records.iter().find(|record| &record.chat == chat);
+        let needed = known.map_or_else(Vec::new, |record| {
             session_pages::needed_cursors(record.cursor.as_deref(), record.runtime.run.as_ref().map(|run| run.cursor.as_str()))
         });
-        let (status, messages) = session_edge::read_session(port.as_ref(), identity, chat, &needed, at_ms).await;
+        let (status, messages) = session_edge::read_session(port.as_ref(), identity, chat, &session_pages::wanted_ids(&needed, known.map_or(&[], |record| &record.queue)), at_ms).await;
         let reading: Result<Option<crate::adapters::chatgpt::passive::ConversationSnapshot>, crate::adapters::chatgpt::passive::PassiveError> = match session_source::read_error(&status).or_else(|| session_source::read_error(&messages)) {
             Some(reason) => {
                 warnings.push(format!("autopilot account {}: chat {chat}: {reason}", account.profile));

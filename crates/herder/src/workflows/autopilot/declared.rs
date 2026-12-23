@@ -58,15 +58,21 @@ fn changed_ms(goal: &Goal) -> Option<i64> {
 
 /// Pure: the claim the leader sees, or None for a goal last changed before the run's command: that one
 /// is about an earlier task. A goal or a command without a time is shown.
-pub fn claim(goal: Option<&Goal>, messages: &[NormalizedMessage], command_id: &str) -> Option<Value> {
+fn claim(goal: Option<&Goal>, command_ms: Option<i64>) -> Option<Value> {
     let goal = goal?;
-    let command = messages.iter().find(|m| m.id == command_id).and_then(|m| m.create_time);
-    if let (Some(changed), Some(seconds)) = (changed_ms(goal), command)
-        && changed < (seconds * 1000.0) as i64
+    if let (Some(changed), Some(command)) = (changed_ms(goal), command_ms)
+        && changed < command
     {
         return None;
     }
-    Some(json!({"goal": goal.text, "check": goal.check, "state": goal.state, "note": goal.note, "todos": goal.todos}))
+    Some(json!({"goal": goal.text, "check": goal.check, "since": goal.since, "state": goal.state, "note": goal.note, "todos": goal.todos}))
+}
+
+/// The run's claim from the last read. The time of the command is kept: a later window may start after it.
+pub fn refresh(run: &mut Run, goal: Option<&Goal>, messages: &[NormalizedMessage], command_id: &str) {
+    let seconds = messages.iter().find(|m| m.id == command_id).and_then(|m| m.create_time);
+    run.command_ms = run.command_ms.or(seconds.map(|seconds| (seconds * 1000.0) as i64));
+    run.declared = claim(goal, run.command_ms);
 }
 
 /// Pure: what the tick decided about the executor's goal. A correction returns a closed or blocked goal
@@ -74,7 +80,8 @@ pub fn claim(goal: Option<&Goal>, messages: &[NormalizedMessage], command_id: &s
 /// leader was shown (`Run::declared` before the tick), not one the agent named during the review.
 pub fn verdict_line(before: &ChatRecord, after: &ChatRecord, goal: &Goal) -> Option<GoalLine> {
     let shown = before.runtime.run.as_ref()?.declared.as_ref()?;
-    let reviewed = shown["goal"] == json!(goal.text) && shown["check"] == json!(goal.check);
+    // The same text set again after a close is another goal: `since` tells them apart.
+    let reviewed = shown["goal"] == json!(goal.text) && shown["check"] == json!(goal.check) && shown["since"] == json!(goal.since);
     let count = |record: &ChatRecord| record.runtime.run.as_ref().map_or(0, |run: &Run| run.state.corrections.len());
     let (state, note) = if after.runtime.run.is_none() {
         let stop = after.last_stop.as_ref().filter(|stop| Some(*stop) != before.last_stop.as_ref())?;

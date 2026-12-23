@@ -1,7 +1,7 @@
 //! Commit the returned record via chat CAS before consuming the new intents.
 //! Pending intents are for reconciliation by key, never a request to resend.
 use super::{
-    Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, baseline::{self, with_entry}, declared::claim,
+    Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, baseline::{self, with_entry}, declared::refresh,
     detect_commands, finish, prompts,
     roles::{self, Reservation},
 };
@@ -40,9 +40,12 @@ pub struct Run {
     pub callback: Option<String>,
     pub reservation: Reservation,
     pub progress: Option<(String, String)>,
-    /// The executor's claim about its goal (`declared::claim`): the one the leader reviews, else of the last read.
+    /// The executor's claim about its goal (`declared::refresh`): the one the leader reviews, else of the last read.
     #[serde(default)]
     pub declared: Option<serde_json::Value>,
+    /// When the run's command was written, once a read has shown it.
+    #[serde(default)]
+    pub command_ms: Option<i64>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Intent {
@@ -229,7 +232,7 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         let messages = &snapshot.messages;
         let run = chat.runtime.run.as_mut().unwrap();
         if !chat.runtime.pending.iter().any(|p| matches!(p.effect, Effect::AskLeader { .. })) {
-            run.declared = claim(declared, messages, &chat.active.as_ref().unwrap().start.command_id);
+            refresh(run, declared, messages, &chat.active.as_ref().unwrap().start.command_id);
         }
         let run = chat.runtime.run.as_ref().unwrap();
         if !baseline::complete_read(snapshot, Some(&run.cursor), fresh, &chat.runtime.own_ids) {
@@ -284,7 +287,7 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
             run.expected_user = Some(last.id.clone());
             run.progress = None;
             run.state.last_progress_at = human_input_progress(&run.state, at);
-            run.declared = claim(declared, messages, &chat.active.as_ref().unwrap().start.command_id);
+            refresh(run, declared, messages, &chat.active.as_ref().unwrap().start.command_id);
             chat.runtime.pending.clear();
             apply(chat, Event::HumanInput { at });
         } else if let Some(i) = chat.runtime.pending.iter().position(|p| p.receipt.is_some()) {
@@ -365,7 +368,7 @@ fn reserve(
         callback: callback.map(str::to_owned),
         reservation: roles.clone(),
         progress: None,
-        declared: None,
+        declared: None, command_ms: None,
     });
     chat.roles = Some(roles.clone());
     true

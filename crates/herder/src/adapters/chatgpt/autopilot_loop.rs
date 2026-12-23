@@ -38,6 +38,9 @@ pub struct State {
     /// Results in a row whose text the run has already seen.
     #[serde(default)]
     pub repeats: usize,
+    /// Where the results after the last human input start: older ones do not count as repeated.
+    #[serde(default)]
+    pub series_from: usize,
     pub last_progress_at: u64,
     pub pause_started_at: Option<u64>,
     pub pause_deadline: Option<u64>,
@@ -46,7 +49,7 @@ pub struct State {
 impl State {
     pub fn new(run_key: String, at: u64) -> Self {
         Self { run_key, phase: Phase::Waiting, corrections: Vec::new(), results: Vec::new(),
-            correction_count: 0, repeats: 0, last_progress_at: at, pause_started_at: None, pause_deadline: None }
+            correction_count: 0, repeats: 0, series_from: 0, last_progress_at: at, pause_started_at: None, pause_deadline: None }
     }
 }
 
@@ -116,6 +119,7 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
             state.pause_deadline = None;
             state.correction_count = 0;
             state.repeats = 0;
+            state.series_from = state.results.len();
             state.phase = Phase::Waiting;
         }
         Event::StartBlocked { reason, at } if matches!(state.phase, Phase::Waiting) => {
@@ -124,7 +128,7 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
         Event::ResultCompleted { id, fingerprint, at } if matches!(state.phase, Phase::Waiting) => {
             if state.results.iter().any(|(seen, _)| *seen == id) { return (state, Action::Noop); }
             let fingerprint = digest(&fingerprint);
-            let seen = state.results.iter().any(|(_, seen)| *seen == fingerprint);
+            let seen = state.results.iter().skip(state.series_from).any(|(_, seen)| *seen == fingerprint);
             state.repeats = if seen { state.repeats + 1 } else { 0 };
             state.results.push((id.clone(), fingerprint));
             state.last_progress_at = at;

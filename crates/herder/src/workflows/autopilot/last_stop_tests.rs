@@ -50,7 +50,7 @@ fn running(run_key: &str) -> ChatRecord {
         result: String::new(),
         callback: None,
         reservation,
-        progress: None, declared: None,
+        progress: None, declared: None, command_ms: None,
     });
     chat
 }

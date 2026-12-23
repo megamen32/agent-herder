@@ -181,7 +181,7 @@ mod tests {
                     summarizer: "s".into(),
                     leader: "l".into(),
                 },
-                progress: None, declared: None,
+                progress: None, declared: None, command_ms: None,
             }),
             ..Runtime::default()
         };
@@ -281,7 +281,7 @@ mod tests {
             result: "last".into(),
             callback: callback.map(str::to_owned),
             reservation: Reservation { worker: "w".into(), summarizer: "s".into(), leader: "l".into() },
-            progress: None, declared: None,
+            progress: None, declared: None, command_ms: None,
         };
         let chat = |run: Option<Run>, active: bool| {
             let mut record = ChatRecord::new("maha", "chat-1");
@@ -348,7 +348,7 @@ mod tests {
                 result: "last".into(),
                 callback: Some("thread-1".into()),
                 reservation: Reservation { worker: "w".into(), summarizer: "s".into(), leader: "l".into() },
-                progress: None, declared: None,
+                progress: None, declared: None, command_ms: None,
             }),
             ..Runtime::default()
         };

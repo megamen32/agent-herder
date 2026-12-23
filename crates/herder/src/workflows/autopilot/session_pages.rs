@@ -25,6 +25,16 @@ pub fn needed_cursors(record_cursor: Option<&str>, run_cursor: Option<&str>) -> 
     needed
 }
 
+/// Pure: what one read looks for: the needed ids and the commands of starts still waiting for their first
+/// answer, which is looked up after the command. A command out of reach does not make the window incomplete.
+pub fn wanted_ids(needed: &[String], queue: &[super::Start]) -> Vec<String> {
+    let waiting = queue.iter().filter(|start| start.is_awaiting()).map(|start| start.command_id.clone());
+    match needed {
+        [] => Vec::new(),
+        needed => needed.iter().cloned().chain(waiting).collect(),
+    }
+}
+
 /// Pure: whether the messages come oldest first, by the first and the last message time.
 pub fn oldest_first(messages: &[Value]) -> bool {
     let times: Vec<f64> = messages.iter().filter_map(|message| session_source::message_time_ms(&message["created"])).collect();

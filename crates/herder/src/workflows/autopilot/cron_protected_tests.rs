@@ -17,7 +17,7 @@ fn autopilot_cron_protected_chats_table() {
         state: crate::adapters::chatgpt::autopilot_loop::State::new("k".into(), 0),
         cursor: "cmd".into(), expected_user: None, human: vec![], goal: None, result: String::new(), callback: None,
         reservation: crate::workflows::autopilot::roles::Reservation { worker: "w".into(), summarizer: "s".into(), leader: "l".into() },
-        progress: None, declared: None,
+        progress: None, declared: None, command_ms: None,
     });
     let records = vec![
         record("maha", "idle", &idle),

@@ -23,6 +23,7 @@ fn record_with(corrections: usize, declared: Option<Value>) -> ChatRecord {
         reservation: Reservation { worker: "w".into(), summarizer: "s".into(), leader: "l".into() },
         progress: None,
         declared,
+        command_ms: None,
     });
     record
 }
@@ -60,18 +61,24 @@ fn a_goal_of_an_earlier_task_is_not_shown() {
             end_turn: None,
         }]
     };
-    let second = goal(None, "1970-01-01T00:01:40Z", GoalState::Done);
+    let earlier = goal(None, "1970-01-01T00:01:40Z", GoalState::Done);
+    let run = |windows: &[Vec<NormalizedMessage>], goal: Option<&Goal>| {
+        let mut run = record_with(0, None).runtime.run.unwrap();
+        windows.iter().for_each(|messages| refresh(&mut run, goal, messages, "cmd"));
+        run.declared
+    };
     for (seconds, shown) in [(Some(99.0), true), (Some(101.0), false), (None, true)] {
-        assert_eq!(claim(Some(&second), &command(seconds), "cmd").is_some(), shown, "{seconds:?}");
+        assert_eq!(run(&[command(seconds)], Some(&earlier)).is_some(), shown, "{seconds:?}");
     }
-    assert_eq!(claim(Some(&second), &command(None), "cmd").unwrap()["state"], "done");
-    assert_eq!(claim(None, &command(None), "cmd"), None);
+    assert_eq!(run(&[command(Some(101.0)), vec![]], Some(&earlier)), None, "the command has left the window");
+    assert_eq!(run(&[command(None)], Some(&earlier)).unwrap()["state"], "done");
+    assert_eq!(run(&[command(None)], None), None);
 }
 
 #[test]
 fn the_leader_decides_the_state_of_a_declared_goal() {
-    let shown = || Some(json!({"goal": "ship", "check": null}));
-    let other = || Some(json!({"goal": "an earlier goal", "check": null}));
+    let shown = || Some(json!({"goal": "ship", "check": null, "since": null}));
+    let other = || Some(json!({"goal": "ship", "check": null, "since": "2025-01-01T00:00:00Z"}));
     let cases = [
         ("a correction returns done to work", record_with(0, shown()), record_with(1, shown()), GoalState::Done, Some(GoalState::Active)),
         ("a correction returns blocked to work", record_with(1, shown()), record_with(2, shown()), GoalState::Blocked, Some(GoalState::Active)),
