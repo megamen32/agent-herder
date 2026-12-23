@@ -546,14 +546,14 @@ async fn a_tab_that_cannot_enter_the_chat_is_closed_not_left_blank() {
 }
 
 #[tokio::test]
-async fn the_network_script_is_saved_into_our_lease_only_and_read_by_cursor() {
+async fn the_network_script_is_saved_for_our_tab_so_that_it_outlives_the_lease_and_read_by_cursor() {
     let fake = Arc::new(FakeMcp::default());
     let mut page = PageConnection::claim_bezbrowser(
         fake.clone(), "browser".into(), identity(), None, "https://chatgpt.com", None, None,
     )
     .await
     .unwrap();
-    assert!(page.install_network_script().await);
+    assert!(page.install_network_script(true).await);
     let (events, next) = page.network_events(3).await.unwrap();
     assert_eq!((events.len(), next), (1, 7));
     page.remove_network_script().await;
@@ -561,10 +561,30 @@ async fn the_network_script_is_saved_into_our_lease_only_and_read_by_cursor() {
     let save = calls.iter().find(|(tool, _)| tool == "browser_script_save").unwrap();
     assert_eq!(save.1["name"], "herder-chatgpt-network-41");
     assert_eq!((save.1["world"].as_str(), save.1["runAt"].as_str()), (Some("MAIN"), Some("document_start")));
-    assert_eq!(save.1["scope"]["leaseId"], "lease-1");
+    // Bound to the tab, not to the lease: a script bound to a lease stops (and its events are dropped) when the runner
+    // releases the tab, and every turn after the first one is then unseen (live 23.12).
+    assert_eq!((save.1["scope"]["tabId"].as_u64(), save.1["scope"]["browserId"].as_str()), (Some(41), Some("browser")));
+    assert!(save.1["scope"]["leaseId"].is_null(), "{:?}", save.1["scope"]);
     assert_eq!(save.1["browserId"], "browser");
     assert!(save.1["code"].as_str().is_some_and(|code| code.contains("backend-api")));
     let read = calls.iter().find(|(tool, args)| tool == "browser_script_events" && args["since"] == 3).unwrap();
     assert_eq!((read.1["tabId"].as_u64(), read.1["since"].as_u64()), (Some(41), Some(3)));
     assert!(calls.iter().any(|(tool, args)| tool == "browser_script_delete" && args["name"] == "herder-chatgpt-network-41"));
 }
+
+#[tokio::test]
+async fn a_tab_that_is_not_ours_gets_the_script_bound_to_the_lease_that_ends_with_it() {
+    let fake = Arc::new(FakeMcp::default());
+    let mut page = PageConnection::claim_bezbrowser(
+        fake.clone(), "browser".into(), identity(), None, "https://chatgpt.com", None, None,
+    )
+    .await
+    .unwrap();
+    assert!(page.install_network_script(false).await);
+    let calls = fake.calls.lock().unwrap();
+    let saves: Vec<_> = calls.iter().filter(|(tool, _)| tool == "browser_script_save").collect();
+    let last = saves.last().unwrap();
+    assert_eq!(last.1["scope"]["leaseId"], "lease-1");
+    assert!(last.1["scope"]["tabId"].is_null(), "{:?}", last.1["scope"]);
+}
+

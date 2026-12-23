@@ -195,7 +195,7 @@ async fn owned_answer_hint_rechecks_native_state_and_unavailable_is_cached() {
     assert!(
         !calls
             .iter()
-            .any(|(tool, args)| tool == "browser_script_save" && args["scope"]["leaseId"].is_null())
+            .any(|(tool, args)| tool == "browser_script_save" && args["scope"]["leaseId"].is_null() && args["scope"]["tabId"].is_null())
     );
     let probes = |calls: &[(String, Value)]| {
         calls
