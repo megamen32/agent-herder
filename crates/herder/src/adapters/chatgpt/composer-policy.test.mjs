@@ -4,7 +4,7 @@ import {readFile} from 'node:fs/promises';
 import {test} from 'node:test';
 import {runInNewContext} from 'node:vm';
 
-const source = await readFile(new URL('composer.js', import.meta.url), 'utf8');
+const source = (await Promise.all(['composer-text.js', 'composer.js'].map(file => readFile(new URL(file, import.meta.url), 'utf8')))).join('\n');
 test('cleanup requires every observed guard and exact nonblank text', () => {
   const state = {editor: true, form: true, clean: true, settled: true, focused: true, selected: true, account: true};
   assert.equal(composer.allowClear(state, ' prior', ' prior'), true);

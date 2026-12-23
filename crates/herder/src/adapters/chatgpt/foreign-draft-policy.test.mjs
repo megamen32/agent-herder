@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
 
-const [composer, source] = await Promise.all(['composer.js','foreign-draft.js']
+const [composerText, composerBody, source] = await Promise.all(['composer-text.js','composer.js','foreign-draft.js']
   .map(file => readFile(new URL(file, import.meta.url), 'utf8')));
+const composer = composerText + '\n' + composerBody;
 const {foreignDraftPlan, readableForeignDraft} = vm.runInNewContext(
   composer + '\n' + source + '\n;({foreignDraftPlan,readableForeignDraft})', {TextEncoder, TextDecoder});
 
