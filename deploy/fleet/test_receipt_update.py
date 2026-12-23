@@ -42,6 +42,11 @@ class Stub(http.server.BaseHTTPRequestHandler):
             self.send_header("content-length", "0")
             self.end_headers()
             return
+        if self.path.startswith("/api/sessions"):
+            self.send_response(401)  # the catalog needs a login: the server is up, that is all the probe asks
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
         self.send_response(200)
         self.send_header("ETag", '"policy-etag"')
         self.send_header("content-length", "0")
@@ -87,6 +92,21 @@ class PolicyRequest(WithStub):
         started = time.monotonic()
         self.assertIsNone(module.live_policy_etag(time.monotonic() + 1.5))
         self.assertLess(time.monotonic() - started, 4)
+
+
+class WarmupProbe(WithStub):
+    def test_a_server_that_answers_401_to_the_catalog_is_ready(self):
+        module = load()
+        module.SESSIONS_URL = self.url.replace("/api/automation/launch-policy", "/api/sessions")
+        started = time.monotonic()
+        self.assertTrue(module.sessions_ready(timeout=5.0))
+        self.assertLess(time.monotonic() - started, 3)
+
+    def test_a_server_that_never_answers_is_not_ready(self):
+        Stub.mode = "silent"
+        module = load()
+        module.SESSIONS_URL = self.url.replace("/api/automation/launch-policy", "/api/sessions")
+        self.assertFalse(module.sessions_ready(timeout=1.5))
 
 
 class Output(WithStub):
