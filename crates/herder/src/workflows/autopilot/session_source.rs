@@ -195,19 +195,6 @@ pub fn receipt_of(response: &Value) -> Option<String> {
         .or_else(|| response["receipt_message_id"].as_str().and_then(crate::workflows::remote_poll::receipt_message_id))
 }
 
-/// The list pages read to find the session of one browser chat.
-pub const CHAT_LIST_PAGES: usize = 10;
-
-/// Pure: the session of a list page whose page address is the chat `/c/<chat>`, None when no row holds it.
-pub fn session_of_route(list: &Value, chat: &str) -> Option<String> {
-    let rows = list["sessions"].as_array()?;
-    let holds = |row: &&Value| {
-        let route = row["native"]["meta"]["sourceRoute"].as_str().unwrap_or_default();
-        route.split(['?', '#']).next().and_then(|path| path.trim_end_matches('/').rsplit_once("/c/")).is_some_and(|(_, id)| id == chat)
-    };
-    rows.iter().find(holds)?["session_ref"].as_str().filter(|session| !session.is_empty()).map(str::to_owned)
-}
-
 /// Pure: whether a callback target is a native Claude session id (`session_…`), which is woken
 /// through the callback sender instead of the deliver port.
 pub fn native_callback(callback: &str) -> bool {
@@ -492,21 +479,6 @@ mod tests {
             assert_eq!(callback_exhausted(attempts), expected, "attempts={attempts}");
         }
         assert_eq!(CALLBACK_ATTEMPTS, 10);
-    }
-
-    #[test]
-    fn session_source_session_of_route_table() {
-        let row = |session: &str, route: &str| json!({"session_ref": session, "native": {"meta": {"sourceRoute": route}}});
-        let list = json!({"sessions": [
-            {"session_ref": "session:draft"},
-            row("session:a", "https://chatgpt.com/c/abc-1"),
-            row("session:b", "https://chatgpt.com/g/project/c/abc-2?model=x"),
-            row("", "https://chatgpt.com/c/abc-3"),
-        ]});
-        for (chat, expected) in [("abc-1", Some("session:a")), ("abc-2", Some("session:b")), ("abc-3", None), ("abc", None)] {
-            assert_eq!(session_of_route(&list, chat).as_deref(), expected, "{chat}");
-        }
-        assert_eq!(session_of_route(&json!({"code": "no_port"}), "abc-1"), None);
     }
 
     #[test]

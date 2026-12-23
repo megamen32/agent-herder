@@ -21,12 +21,15 @@ const T0: u64 = 1_798_041_300_000;
 enum Answer {
     Refused,
     Unknown,
+    Busy,
     Sent,
 }
 
 #[derive(Default)]
 struct Owner {
     answers: Mutex<VecDeque<Answer>>,
+    /// The list calls that time out.
+    failed_lists: Mutex<u32>,
     /// (session, request key, text) of every deliver call.
     calls: Mutex<Vec<(String, String, String)>>,
 }
@@ -48,6 +51,11 @@ impl ApplicationPort for Owner {
                 // The chat is on the second page of the list.
                 catalog::Request::Sessions(catalog::Sessions::List { instance_ref, cursor, .. }) => {
                     assert_eq!(instance_ref.as_deref(), Some("chatgpt-maha-srv"));
+                    let mut failed = self.failed_lists.lock().unwrap();
+                    if *failed > 0 {
+                        *failed -= 1;
+                        return Some(CallToolResult::structured_error(json!({"code": "owner_read_timeout", "effect": "none"})));
+                    }
                     Some(CallToolResult::structured(match cursor.as_deref() {
                         None => json!({"sessions": [row("session:other", "6b2bdc3c")], "next_cursor": "p2"}),
                         Some(_) => json!({"sessions": [row(SESSION, CHAT)], "next_cursor": null}),
@@ -58,6 +66,7 @@ impl ApplicationPort for Owner {
                     match self.answers.lock().unwrap().pop_front().expect("a scripted answer for every deliver") {
                         Answer::Refused => Some(CallToolResult::structured_error(recorded_refusal())),
                         Answer::Unknown => Some(CallToolResult::structured_error(json!({"code": "outcome_unknown", "effect": "unknown"}))),
+                        Answer::Busy => Some(CallToolResult::structured_error(json!({"code": "scope_busy", "effect": "none"}))),
                         Answer::Sent => Some(CallToolResult::structured(json!({"outcome": "confirmed",
                             "native_receipt_id": format!("ahap-receipt:v1:{}", json!({"kind": "message", "native_id": SENT_ID}))}))),
                     }
@@ -150,9 +159,13 @@ fn a_correction_refused_before_the_send_is_sent_again_under_a_new_key_until_the_
 #[test]
 fn a_correction_with_an_unknown_outcome_is_only_asked_about_under_its_own_key() {
     let directory = tempfile::tempdir().unwrap();
-    let owner = Arc::new(Owner { answers: Mutex::new([Answer::Unknown, Answer::Unknown, Answer::Sent].into()), ..Owner::default() });
+    let owner = Arc::new(Owner { answers: Mutex::new([Answer::Unknown, Answer::Busy, Answer::Sent].into()), ..Owner::default() });
     let app = application(directory.path(), &owner);
-    for step in 1..=4 {
+    minute(&app, 1);
+    // The message may be in the chat: neither a failed lookup nor a busy owner says that it is not.
+    *owner.failed_lists.lock().unwrap() = 1;
+    assert!(minute(&app, 2).iter().any(|line| line.contains("owner_read_timeout")));
+    for step in 3..=5 {
         minute(&app, step);
     }
     let calls = owner.calls.lock().unwrap().clone();
