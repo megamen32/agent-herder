@@ -241,10 +241,10 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         }
         let run = chat.runtime.run.as_ref().unwrap();
         if !baseline::complete_read(snapshot, Some(&run.cursor), fresh, &chat.runtime.own_ids) {
-            return fail(chat);
+            return expiry(chat, at).unwrap_or_default();
         }
         let Some(boundary) = messages.iter().position(|m| m.id == run.cursor) else {
-            return fail(chat);
+            return expiry(chat, at).unwrap_or_default();
         };
         let Ok((_, commands, _)) =
             detect_commands(messages, Some(&run.cursor), &chat.runtime.own_ids, None)
