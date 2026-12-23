@@ -146,12 +146,13 @@ jobs:
         run: >-
           cargo build --locked --release --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core
           --bin herder_native_stdio --bin herder_process_worker --bin herder_state_migrate
+          --bin herder_zcode_ahap
       - name: Pack the deployed binaries with their hashes
         shell: bash
         run: |
           mkdir release-binaries
           cd target-rust-core/release
-          cp herder-http herder_native_stdio herder_process_worker herder_state_migrate ../../release-binaries/
+          cp herder-http herder_native_stdio herder_process_worker herder_state_migrate herder_zcode_ahap ../../release-binaries/
           cd ../../release-binaries
           git rev-parse HEAD > SOURCE_SHA
           sha256sum herder* > SHA256SUMS
