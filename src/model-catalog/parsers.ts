@@ -47,10 +47,6 @@ export function parseClaudeSupportedModels(raw: unknown) {
     id, ...(id === "default" ? {isDefault: true} : {}), ...(str(row.displayName) ? {displayName: str(row.displayName)} : {}),
   }))));
 }
-export function parseQoderListModels(raw: unknown) {
-  return identifiers(str(raw).split(/\r?\n/).map(line => line.trim())
-    .filter(line => /^[\w][\w./:+@-]*$/.test(line) && !/^models?$/i.test(line)));
-}
 export function parseZcodeCatalog(raw: unknown) {
   const available = record(record(record(raw).settings).model).available;
   return identifiers(rows(available).map(row => {

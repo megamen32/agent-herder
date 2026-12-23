@@ -1,6 +1,6 @@
 # Паритет Hermes: TypeScript → Rust
 
-Сверка `src/adapters/hermes/adapter.ts` (TS, не удалён) с портом AHAP
+Сверка удалённого `src/adapters/hermes/adapter.ts` (TS, удалён в ветке `claude/remove-ts-hermes-qoder`) с портом AHAP
 `crates/herder/src/adapters/hermes_port/` (`mod.rs`, `job.rs`, `rows.rs`, `methods.rs`,
 `observe.rs`, `tests.rs`, `watchdog.rs`) и бинарём `crates/herder/src/bin/herder_hermes_ahap.rs`
 (вызывает `hermes_port::serve()`).
@@ -72,8 +72,9 @@
 - Job-режим: observation для `getSession` / `listSessions` / `getSessionMessages` / `getTranscript` с чужим id.
 - Store HumanStop: Rust-адаптер не читает `human-stop-store` напрямую (см. `sendActiveMessage`).
 - `pending` в ответе `getCoordinationMessageAdmission`.
-- Удаление `src/adapters/hermes/adapter.ts` не делается: TS оставлен по решению владельца, как и для Qoder.
-  Правило «PR переноса удаляет свой TS» (`AGENTS.md`) при этом не выполнено, это решить отдельно.
+- Удаление `src/adapters/hermes/adapter.ts` выполнено: по решению владельца на TS остаются только веб-UI и bezbrowser.
+  Живых вызовов TS-класса в `src/` не было (конструктор нигде не вызывался). Открытые пункты выше переехали в `ROADMAP.md`.
+  Канарейка `scripts/native-hermes-herder.mjs` переведена на AHAP (`herder_hermes_ahap`); живой прогон на сервере-44 не выполнен, см. `ROADMAP.md`.
 - Живая сверка `examples/adapter_matrix` для Hermes не запускалась: матрица требует сборки TS (`npm ci`, `build:core`).
 
 ## Проверка

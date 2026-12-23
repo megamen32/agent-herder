@@ -31,7 +31,7 @@ try:
     before_herder = json.load(urllib.request.urlopen(f'http://127.0.0.1:{server.server_port}/_stats', timeout=5))
     herder = subprocess.run(['/usr/bin/node', '/fixture/native-hermes-herder.mjs'], env=env, cwd=root, text=True, capture_output=True, timeout=90)
     stats = json.load(urllib.request.urlopen(f'http://127.0.0.1:{server.server_port}/_stats', timeout=5))
-    receipt = {'version': version, 'exit_code': result.returncode, 'stdout': result.stdout[-8000:], 'stderr': result.stderr[-4000:], 'fixture': stats, 'requests_before_herder': before_herder['requests'], 'herder_adapter_sha256': hashlib.sha256(Path('/fixture/herder/dist/adapters/hermes/adapter.js').read_bytes()).hexdigest(), 'herder': {'exit_code': herder.returncode, 'stdout': herder.stdout[-8000:], 'stderr': herder.stderr[-4000:]}, 'isolation': 'private network namespace, restricted filesystem, empty HOME'}
+    receipt = {'version': version, 'exit_code': result.returncode, 'stdout': result.stdout[-8000:], 'stderr': result.stderr[-4000:], 'fixture': stats, 'requests_before_herder': before_herder['requests'], 'herder_binary_sha256': hashlib.sha256(Path('/fixture/herder_hermes_ahap').read_bytes()).hexdigest(), 'herder': {'exit_code': herder.returncode, 'stdout': herder.stdout[-8000:], 'stderr': herder.stderr[-4000:]}, 'isolation': 'private network namespace, restricted filesystem, empty HOME'}
     receipt['ok'] = result.returncode == 0 and 'HERDER_TEST_MODEL_OK' in result.stdout and before_herder['requests'] > 0 and stats['requests'] > before_herder['requests'] and herder.returncode == 0
     print(json.dumps(receipt, ensure_ascii=False, indent=2))
     sys.exit(0 if receipt['ok'] else 1)
