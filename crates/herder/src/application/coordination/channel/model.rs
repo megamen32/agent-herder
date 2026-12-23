@@ -36,6 +36,17 @@ pub enum Entry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<String>,
     },
+    /// Herder notified the member's session about letters up to `upTo`.
+    Wake {
+        from: String,
+        #[serde(rename = "upTo")]
+        up_to: u64,
+        #[serde(rename = "atMs", default)]
+        at_ms: i64,
+        /// Why the notice could not be delivered, when it was given up.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed: Option<String>,
+    },
     Share {
         #[serde(rename = "keyHash", default, skip_serializing_if = "Option::is_none")]
         key_hash: Option<String>,
@@ -167,6 +178,8 @@ pub struct Channel {
     pub members: BTreeMap<String, Member>,
     /// Highest seq each member marked as read.
     pub read: BTreeMap<String, u64>,
+    /// Last wake of each member: newest letter covered and when.
+    pub woken: BTreeMap<String, (u64, i64)>,
     pub questions: BTreeMap<String, Question>,
     #[serde(skip)]
     pub key_hash: Option<String>,

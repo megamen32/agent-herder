@@ -5,8 +5,8 @@
 
 use super::channel::{
     Channel, Code, Entry, JoinDecision, Kind, Member, Outcome, Post, PostDecision, PostInput,
-    decide_join, decide_post, decide_read, events_after, key_hash, render_entry, unread_for,
-    validate_member, validate_topic,
+    calls_for, decide_join, decide_post, decide_read, events_after, key_hash, render_entry,
+    unread_for, validate_member, validate_topic,
 };
 #[cfg(unix)]
 use super::channel_store::ChannelStore;
@@ -60,6 +60,19 @@ fn random_hex<const N: usize>() -> std::io::Result<String> {
     let mut bytes = [0u8; N];
     std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut bytes)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Percent-encodes a query value.
+pub fn encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 const MAX_READ: usize = 200;
@@ -199,6 +212,21 @@ fn decode<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, Code> {
     serde_json::from_value(args).map_err(|_| "invalid_arguments")
 }
 
+/// Whom herder will notify about this letter. The others see it only when
+/// they open the mailbox.
+fn woken_by<'a>(channel: &'a Channel, post: &Post) -> Vec<&'a str> {
+    channel
+        .members
+        .values()
+        .filter(|member| {
+            member.from != post.from
+                && member.session.as_deref().is_some_and(|s| !s.is_empty())
+                && calls_for(channel, post, &member.from)
+        })
+        .map(|member| member.from.as_str())
+        .collect()
+}
+
 /// The post decision plus what the caller should see, as one pure step.
 pub fn post_outcome(
     channel: &Channel,
@@ -224,7 +252,11 @@ pub fn post_outcome(
         },
         Ok(PostDecision::Append { post, line }) => Outcome {
             line: Some(line),
-            result: Ok(json!({"post": post_json(&post), "duplicate": false})),
+            result: Ok(json!({
+                "wakes": woken_by(channel, &post),
+                "post": post_json(&post),
+                "duplicate": false,
+            })),
         },
         Err(code) => Outcome {
             line: None,

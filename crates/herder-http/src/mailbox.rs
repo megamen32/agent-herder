@@ -9,12 +9,21 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use herder::application::coordination::{
-    channel_store::ChannelStore,
-    mailbox::Context,
-    mailbox_page::{Page, Params, handle},
+use herder::{
+    application::{
+        coordination::{
+            channel::{OUTCOME_UNKNOWN, Pending, Step, after_delivery, may_try},
+            channel_store::ChannelStore,
+            mailbox::Context,
+            mailbox_page::{Page, Params, handle},
+            mailbox_wake,
+        },
+        scoped_stop::mcp_task_server::ScopedTaskServer,
+    },
+    mcp::catalog,
 };
 use serde_json::Value;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 pub fn router(store: ChannelStore) -> Router {
     Router::new()
@@ -95,6 +104,107 @@ async fn open(
         page.body,
     )
         .into_response()
+}
+
+/// How often the topic files are checked for letters that should wake someone.
+const WAKE_TICK: Duration = Duration::from_secs(15);
+/// Every Nth tick reads all topics again, for hourly re-wakes.
+const FULL_SCAN_TICKS: u64 = 40;
+
+/// The waking state between rounds: seen files and failed deliveries.
+#[derive(Default)]
+pub struct Waker {
+    scan: mailbox_wake::Scan,
+    /// (topic, member) of deliveries to try again.
+    pending: BTreeMap<(String, String), Pending>,
+}
+
+impl Waker {
+    /// One pass: delivers what is due and records it in the topics. `deliver`
+    /// takes the arguments of `deliver_message`.
+    pub async fn round<F, R>(
+        &mut self,
+        store: &ChannelStore,
+        full: bool,
+        deliver: F,
+    ) -> std::io::Result<()>
+    where
+        F: Fn(Value) -> R,
+        R: Future<Output = Result<(), String>>,
+    {
+        let context = Context::now("wake".into())?;
+        let now_ms = context.now_ms;
+        let full = full || !self.pending.is_empty();
+        let due = tokio::task::block_in_place(|| self.scan.due(store, now_ms, full))?;
+        self.pending.retain(|(topic, member), _| {
+            due.iter()
+                .any(|d| d.topic == *topic && d.wake.member == *member)
+        });
+        for wake in &due {
+            let id = (wake.topic.clone(), wake.wake.member.clone());
+            let pending = self.pending.get(&id).copied();
+            if !may_try(pending, now_ms) {
+                continue;
+            }
+            let Some(args) = mailbox_wake::delivery(store, wake, &context) else {
+                continue;
+            };
+            let outcome = deliver(args).await;
+            if let Err(reason) = &outcome {
+                eprintln!(
+                    "mailbox wake failed topic={} member={} reason={reason}",
+                    id.0, id.1
+                );
+            }
+            match after_delivery(
+                pending,
+                outcome.as_ref().copied().map_err(|r| r.as_str()),
+                now_ms,
+            ) {
+                Step::Retry(next) => {
+                    self.pending.insert(id, next);
+                }
+                Step::Record(failed) => {
+                    self.pending.remove(&id);
+                    mailbox_wake::record(store, wake, failed.as_deref(), now_ms)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Starts waking through the owner's own `deliver_message`.
+pub fn spawn_waker(store: ChannelStore, server: Arc<ScopedTaskServer>) {
+    let deliver = move |args| {
+        let server = server.clone();
+        async move {
+            let request = catalog::dispatch("deliver_message", args)
+                .map_err(|_| "invalid_arguments".to_owned())?;
+            let result = server
+                .panel_call(request)
+                .await
+                .ok_or_else(|| "unsupported".to_owned())?;
+            if result.is_error != Some(true) {
+                return Ok(());
+            }
+            let value = result.structured_content.unwrap_or(Value::Null);
+            let code = value["code"].as_str().unwrap_or("operation_failed");
+            let unknown = value["effect"] == "unknown";
+            Err(if unknown { OUTCOME_UNKNOWN } else { code }.to_owned())
+        }
+    };
+    tokio::spawn(async move {
+        let mut waker = Waker::default();
+        for round in 0u64.. {
+            let full = round.is_multiple_of(FULL_SCAN_TICKS);
+            if let Err(error) = waker.round(&store, full, &deliver).await {
+                eprintln!("mailbox wake round failed: {error}");
+                waker = Waker::default();
+            }
+            tokio::time::sleep(WAKE_TICK).await;
+        }
+    });
 }
 
 #[cfg(test)]
