@@ -293,3 +293,67 @@ fn a_refused_question_is_not_asked_again_after_a_human_stop() {
     }
     assert_eq!(ask_count(&application), 1, "nothing is asked for a stopped session");
 }
+
+/// The first turn of a goal is refused by the provider: the thread hears it on that tick, once, however many
+/// times the turn is tried again. The goal is not lost: the first answer starts its run.
+#[test]
+fn a_failed_first_turn_is_reported_at_once_and_the_goal_waits() {
+    let directory = tempfile::tempdir().unwrap();
+    let herder = Arc::new(Herder::default());
+    let callbacks = Arc::new(Callbacks::default());
+    let application = application(directory.path(), &herder, &callbacks);
+    let refused = json!({"cause": "auth", "httpStatus": 401});
+    tick(&application, &herder, T0);
+    herder.put(WORK, "user", GOAL_COMMAND, T0 + 10_000, false, "running");
+    tick(&application, &herder, T0 + 10_050);
+    assert!(callbacks.attempts.lock().unwrap().is_empty(), "a running turn has not failed");
+
+    herder.put_failed(WORK, refused.clone(), T0 + 10_100);
+    let (_, warnings) = tick(&application, &herder, T0 + 70_000);
+    {
+        let sent = callbacks.attempts.lock().unwrap();
+        assert_eq!(sent.len(), 1, "reported on the tick that saw the failure");
+        assert_eq!(sent[0].0, CALLBACK);
+        for part in ["Выпустить страницу целей", "401", WORK] {
+            assert!(sent[0].1.contains(part), "{part}: {}", sent[0].1);
+        }
+    }
+    assert!(warnings.iter().any(|line| line.contains("first turn failed")), "{warnings:?}");
+    for minute in 2..=4 {
+        herder.put_failed(WORK, refused.clone(), T0 + minute * 60_000);
+        tick(&application, &herder, T0 + minute * 60_000 + 10_000);
+    }
+    assert_eq!(callbacks.attempts.lock().unwrap().len(), 1, "one report for one goal");
+
+    herder.put(WORK, "assistant", "Всё готово: 200.", T0 + 300_000, true, "idle");
+    let mut leader = VecDeque::from([DONE.to_owned()]);
+    for step in 1..=10 {
+        tick(&application, &herder, T0 + 300_000 + step * 1_000);
+        answer_asks(&application, &mut VecDeque::new(), &mut leader, &mut Vec::new());
+    }
+    let sent = callbacks.attempts.lock().unwrap();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[1].1.contains("задача готова"), "{}", sent[1].1);
+}
+
+/// A human who breaks off the first turn, in the harness or in herder, is not told about it.
+#[test]
+fn a_first_turn_broken_off_by_a_human_is_not_reported() {
+    for (failure, held) in [
+        (json!({"cause": "other", "httpStatus": null, "interrupted": true}), false),
+        (json!({"cause": "auth", "httpStatus": 401}), true),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let herder = Arc::new(Herder::default());
+        let callbacks = Arc::new(Callbacks::default());
+        let application = application(directory.path(), &herder, &callbacks);
+        tick(&application, &herder, T0);
+        herder.put(WORK, "user", GOAL_COMMAND, T0 + 10_000, false, "running");
+        herder.put_failed(WORK, failure.clone(), T0 + 10_100);
+        *herder.stopped.lock().unwrap() = held.then(|| WORK.to_owned());
+        for minute in 1..=3 {
+            tick(&application, &herder, T0 + minute * 60_000);
+        }
+        assert!(callbacks.attempts.lock().unwrap().is_empty(), "{failure} {held}");
+    }
+}

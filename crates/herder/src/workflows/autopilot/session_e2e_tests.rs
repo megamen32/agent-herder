@@ -37,6 +37,8 @@ struct Message {
     text: String,
     created: u64,
     finished: bool,
+    /// The provider's refusal of a turn that ended without an answer.
+    failure: Option<Value>,
 }
 
 #[derive(Default)]
@@ -95,10 +97,16 @@ impl Herder {
         let id = self.next_id("msg");
         let mut sessions = self.sessions.lock().unwrap();
         let entry = sessions.entry(session.to_owned()).or_default();
-        entry.messages.push(Message { id: id.clone(), role, text: text.to_owned(), created, finished });
+        entry.messages.push(Message { id: id.clone(), role, text: text.to_owned(), created, finished, failure: None });
         entry.last_ms = created;
         entry.status = status.to_owned();
         id
+    }
+
+    /// Adds a turn that ended without an answer, as the live OpenCode owner shows it (session ad7eb98e, 23.12.2026).
+    fn put_failed(&self, session: &str, failure: Value, created: u64) {
+        self.put(session, "assistant", "", created, true, "failed");
+        self.sessions.lock().unwrap().get_mut(session).unwrap().messages.last_mut().unwrap().failure = Some(failure);
     }
 
     /// One page of a session, oldest first unless `newest_first`, as the live OpenCode owner answers (checked 23.12.2026): `page_size` messages per page, the
@@ -184,6 +192,12 @@ impl Herder {
 
 fn message_json(message: &Message) -> Value {
     let assistant = message.role == "assistant";
+    if let Some(failure) = &message.failure {
+        return json!({
+            "completed": (message.created + 100) as f64, "created": message.created as f64, "id": message.id,
+            "parent_id": null, "partial": false, "role": "assistant", "terminal_failure": failure, "text": "",
+        });
+    }
     json!({
         "completed": if assistant && message.finished { json!((message.created + 100) as f64) } else { Value::Null },
         "created": message.created as f64,

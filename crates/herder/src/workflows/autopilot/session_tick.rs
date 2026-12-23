@@ -7,7 +7,7 @@ use super::{
     ask_delivery,
     ask_run::RunView,
     chat_run,
-    edge::{self, WorkflowEdge},
+    edge::{self, WorkflowEdge}, first_turn,
     DiscoveryEdge,
     declared::{self, Brief, Declared}, facts,
     live, live_run,
@@ -115,13 +115,13 @@ pub async fn run_account(
             session_pages::needed_cursors(record.cursor.as_deref(), record.runtime.run.as_ref().map(|run| run.cursor.as_str()))
         });
         let (status, messages) = session_edge::read_session(port.as_ref(), identity, chat, &session_pages::wanted_ids(&needed, known.map_or(&[], |record| &record.queue)), at_ms).await;
+        let page = if messages["page"].is_object() { &messages["page"] } else { &messages };
         let reading: Result<Option<crate::adapters::chatgpt::passive::ConversationSnapshot>, crate::adapters::chatgpt::passive::PassiveError> = match session_source::read_error(&status).or_else(|| session_source::read_error(&messages)) {
             Some(reason) => {
                 warnings.push(format!("autopilot account {}: chat {chat}: {reason}", account.profile));
                 Ok(None)
             }
             None => {
-                let page = if messages["page"].is_object() { &messages["page"] } else { &messages };
                 let translation = session_source::translate(chat, page, &status);
                 warnings.extend(translation.warnings);
                 let mut snapshot = translation.snapshot;
@@ -139,6 +139,11 @@ pub async fn run_account(
         let read_ok = matches!(reading, Ok(Some(_)));
         let (ran, chat_warnings) = settle(app, definition, account, &port, identity, chat, &reading, Brief { goal: goal.map(|declared| &declared.goal), facts: seen.as_ref() }, &runs, at_ms, now_ms).await?;
         warnings.extend(chat_warnings);
+        if ran && read_ok && !row.is_some_and(|row| row.stopped) && report_first_turn(app, definition, account, chat, page, &status)? {
+            // The report is owed by the record now: this settle sends it without waiting for the next minute.
+            let (_, sent) = settle(app, definition, account, &port, identity, chat, &Ok(None), Brief::default(), &runs, at_ms, now_ms).await?;
+            warnings.extend(sent);
+        }
         if let (Some(channels), Some(declared)) = (channels, goal) {
             warnings.extend(goal_verdict(app, channels, account, chat, declared, records.iter().find(|record| &record.chat == chat), now_ms));
         }
@@ -195,6 +200,7 @@ async fn settle(
     if let Ok((after, _)) = edge.load(&account.profile, chat) {
         let now_s = now_ms / 1000;
         warnings.extend(visibility::blocked_warning(chat, &after));
+        warnings.extend(first_turn::warning(&after));
         warnings.extend(visibility::phase_warning(chat, &after, now_s, visibility::ask_open(&after)));
         warnings.extend(visibility::last_stop_warning(chat, &after, now_s));
         warnings.extend(ask_delivery::warnings(chat, &after.runtime.pending, runs, now_ms));
@@ -219,6 +225,20 @@ fn halt(app: &WorkflowApplication, definition: &WorkflowDefinition, profile: &st
     let edge = WorkflowEdge { application: app, selected: definition.clone(), profile, chat };
     let (record, token) = edge.load(profile, chat).map_err(|error| error.to_string())?;
     session_source::halted(&record).map_or(Ok(()), |next| edge.compare_and_set(&next, token).map(|_| ()).map_err(|error| error.to_string()))
+}
+
+/// Effect: makes the record owe the report of a failed first turn. A lost save is tried again; losing them all
+/// fails the tick before the chat is marked read, so the next tick reads it again.
+fn report_first_turn(app: &WorkflowApplication, definition: &WorkflowDefinition, account: &Account, chat: &str, page: &serde_json::Value, status: &serde_json::Value) -> Result<bool, String> {
+    let edge = WorkflowEdge { application: app, selected: definition.clone(), profile: &account.profile, chat };
+    for _ in 0..live_run::ATTEMPTS {
+        let (record, token) = edge.load(&account.profile, chat).map_err(|error| error.to_string())?;
+        let Some(next) = first_turn::reported(&record, page, status, account.callback.as_deref()) else { return Ok(false) };
+        if edge.compare_and_set(&next, token).map_err(|error| error.to_string())? {
+            return Ok(true);
+        }
+    }
+    Err(format!("chat {chat}: the report of a failed first turn lost every save"))
 }
 
 /// Effect: records the activity the chat was read at, so the next sweep reads it only after it moves.
