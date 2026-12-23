@@ -49,6 +49,7 @@ impl From<CdpConnection> for PageConnection {
 mod act;
 mod claim;
 mod close;
+mod hold;
 mod mcp; mod network;
 pub(in crate::adapters::browser) use network::ring_events;
 mod read;
