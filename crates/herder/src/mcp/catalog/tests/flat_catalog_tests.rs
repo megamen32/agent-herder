@@ -189,7 +189,7 @@ use super::*;
                 json!({"session_ref":"s","request_id":"id"}),
                 Access::Read,
             ),
-            ("project_memory_read", json!({"project":"p"}), Access::Read),
+            ("project_memory_read", json!({"topic":"p"}), Access::Read),
             (
                 "worker_update",
                 json!({"project":"p","harness":"codex","sessionId":"s","state":"working"}),

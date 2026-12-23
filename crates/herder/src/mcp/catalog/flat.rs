@@ -44,7 +44,6 @@ pub const LEGACY_TOOL_NAMES: &[&str] = &[
     "session_queue_processing_resume",
     "coordination_note",
     "project_digest",
-    "project_memory",
     "worker",
     "project_integration",
 ];

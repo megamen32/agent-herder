@@ -1,13 +1,13 @@
 //! Commit the returned record via chat CAS before consuming the new intents.
 //! Pending intents are for reconciliation by key, never a request to resend.
 use super::{
-    Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, baseline::{self, with_entry}, declared::refresh,
+    Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, baseline::{self, with_entry}, declared::{Brief, claims_end, refresh},
     detect_commands, finish, prompts,
     roles::{self, Reservation},
 };
 use crate::adapters::chatgpt::{
-    autopilot_loop::{self, Action, Event, MAX_CORRECTIONS, Phase, State},
-    autopilot_review::{Verdict, parse_verdict, review_context},
+    autopilot_loop::{self, Action, Event, MAX_CORRECTIONS, Phase, State, review_event},
+    autopilot_review::{OWNER_STOP_REFUSED, Verdict, parse_verdict, review_context},
     autopilot_turn::{Status, Turn, classify_turn},
     passive::ConversationSnapshot,
 };
@@ -46,6 +46,9 @@ pub struct Run {
     /// When the run's command was written, once a read has shown it.
     #[serde(default)]
     pub command_ms: Option<i64>,
+    /// What herder saw itself about the last result (`facts::collect`).
+    #[serde(default)]
+    pub facts: Option<serde_json::Value>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Intent {
@@ -114,7 +117,7 @@ pub enum Observation<'a> {
         /// Cursor for a chat that has no cursor yet (see `baseline::entry_for`). None keeps the
         /// first-observation exemption of the history.
         entry_cursor: Option<String>,
-        declared: Option<&'a crate::application::coordination::channel::Goal>,
+        declared: Option<Brief<'a>>,
     },
 }
 
@@ -368,7 +371,7 @@ fn reserve(
         callback: callback.map(str::to_owned),
         reservation: roles.clone(),
         progress: None,
-        declared: None, command_ms: None,
+        declared: None, command_ms: None, facts: None,
     });
     chat.roles = Some(roles.clone());
     true
@@ -473,8 +476,8 @@ fn observe_turn(
 /// Pure: the leader's review of the run's last result.
 fn ask_leader(run: &Run, hint: Option<&str>, goal: &str, result_id: String) -> Effect {
     let sent: Vec<_> = run.state.corrections.iter().filter(|c| c.confirmed).map(|c| c.text.as_str()).collect();
-    let human = (!run.human.is_empty()).then(|| run.human.join("\n"));
-    let prompt = review_context(Some(goal), Some(&run.result), &sent, hint, human.as_deref(), MAX_CORRECTIONS.saturating_sub(run.state.correction_count), run.declared.as_ref());
+    let prompt = review_context(Some(goal), Some(&run.result), &sent, hint, &run.human, MAX_CORRECTIONS.saturating_sub(run.state.correction_count), run.declared.as_ref(), run.facts.as_ref());
+    let prompt = if run.state.owner_stop_refused { format!("{OWNER_STOP_REFUSED}\n\n{prompt}") } else { prompt };
     Effect::AskLeader { result_id, session: run.reservation.leader.clone(), prompt }
 }
 
@@ -488,6 +491,7 @@ fn receive(chat: &mut ChatRecord, effect: Effect, body: String, at: u64) -> Opti
                     Event::VerdictReceived {
                         result_id,
                         verdict: Verdict::Blocked("Уточните цель".into()),
+                        claimed: false,
                         at,
                     },
                 ));
@@ -498,14 +502,10 @@ fn receive(chat: &mut ChatRecord, effect: Effect, body: String, at: u64) -> Opti
             Some(vec![ask_leader(run, hint, &goal, result_id)])
         }
         Effect::AskLeader { result_id, .. } => Some(match parse_verdict(&body) {
-            Ok(verdict) => apply(
-                chat,
-                Event::VerdictReceived {
-                    result_id,
-                    verdict,
-                    at,
-                },
-            ),
+            Ok(verdict) => {
+                let event = review_event(result_id, verdict, run.human.len(), claims_end(run), at);
+                apply(chat, event)
+            }
             Err(_) => fail(chat),
         }),
         Effect::SendCorrection { delivery_key, .. } => {

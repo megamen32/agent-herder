@@ -2,7 +2,7 @@
 //! the leader sees it as the model's claim, and the leader's decision goes back to the topic. Pure,
 //! except `load` and `record`, which read and append the topic files.
 use super::{ChatRecord, tick::Run};
-use crate::adapters::chatgpt::NormalizedMessage;
+use crate::adapters::chatgpt::{NormalizedMessage, autopilot_loop::OWNER_STOP};
 use crate::application::coordination::{
     channel::{Goal, GoalLine, GoalState, Outcome, decide_goal},
     channel_store::ChannelStore,
@@ -17,6 +17,13 @@ const NOTE_CHARS: usize = 500;
 pub struct Declared {
     pub topic: String,
     pub goal: Goal,
+}
+
+/// What a tick knows about the executor's claims: the declared goal and the facts herder collected.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Brief<'a> {
+    pub goal: Option<&'a Goal>,
+    pub facts: Option<&'a Value>,
 }
 
 /// Effect: the declared goal of every session, the latest one when a session has several. A topic that
@@ -68,11 +75,18 @@ fn claim(goal: Option<&Goal>, command_ms: Option<i64>) -> Option<Value> {
     Some(json!({"goal": goal.text, "check": goal.check, "since": goal.since, "state": goal.state, "note": goal.note, "todos": goal.todos}))
 }
 
-/// The run's claim from the last read. The time of the command is kept: a later window may start after it.
-pub fn refresh(run: &mut Run, goal: Option<&Goal>, messages: &[NormalizedMessage], command_id: &str) {
+/// Pure: whether the claim the leader reviewed says the work is over.
+pub fn claims_end(run: &Run) -> bool {
+    run.declared.as_ref().is_some_and(|claim| claim["state"] == "done" || claim["state"] == "blocked")
+}
+
+/// The run's claim and facts from the last read. The time of the command is kept: a later window may start after it.
+pub fn refresh(run: &mut Run, brief: Option<Brief>, messages: &[NormalizedMessage], command_id: &str) {
     let seconds = messages.iter().find(|m| m.id == command_id).and_then(|m| m.create_time);
     run.command_ms = run.command_ms.or(seconds.map(|seconds| (seconds * 1000.0) as i64));
-    run.declared = claim(goal, run.command_ms);
+    let brief = brief.unwrap_or_default();
+    run.declared = claim(brief.goal, run.command_ms);
+    run.facts = brief.facts.cloned();
 }
 
 /// Pure: what the tick decided about the executor's goal. A correction returns a closed or blocked goal
@@ -87,6 +101,7 @@ pub fn verdict_line(before: &ChatRecord, after: &ChatRecord, goal: &Goal) -> Opt
         let stop = after.last_stop.as_ref().filter(|stop| Some(*stop) != before.last_stop.as_ref())?;
         match stop.reason.as_str() {
             "done" if reviewed => (GoalState::Done, "Лидер автопилота принял результат".to_owned()),
+            OWNER_STOP => (GoalState::Cancelled, "Остановлено владельцем".to_owned()),
             "disabled by human" => (GoalState::Cancelled, "Остановлено человеком".to_owned()),
             _ => return None,
         }

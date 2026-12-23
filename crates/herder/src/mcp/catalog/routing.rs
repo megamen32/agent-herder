@@ -198,7 +198,7 @@ pub(super) fn legacy_flat(name: &str, input: &serde_json::Value) -> Option<Flat>
             .and_then(|action| flat(&format!("project_digest_{action}")));
     }
     if let Some(action) = input["action"].as_str() {
-        if name == "project_memory" || name == "worker" || name == "project_integration" {
+        if name == "worker" || name == "project_integration" {
             return flat(&format!("{name}_{action}"));
         }
         return FLAT

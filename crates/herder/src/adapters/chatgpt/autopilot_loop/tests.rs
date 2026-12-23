@@ -5,7 +5,7 @@ fn result(s: State, id: &str, text: &str, at: u64) -> (State, Action) {
     advance(s, Event::ResultCompleted { id: id.into(), fingerprint: text.into(), at })
 }
 fn verdict(s: State, id: &str, v: Verdict, at: u64) -> (State, Action) {
-    advance(s, Event::VerdictReceived { result_id: id.into(), verdict: v, at })
+    advance(s, Event::VerdictReceived { result_id: id.into(), verdict: v, claimed: false, at })
 }
 fn confirm(s: State, id: &str, at: u64) -> State {
     advance(s, Event::CorrectionConfirmed { result_id: id.into(), at }).0
@@ -181,4 +181,33 @@ fn start_blocked_preserves_elapsed_progress_budget() {
     let (s, _) = advance(state(), Event::StartBlocked { reason: "no result".into(), at: 1700 });
     let (s, _) = advance(s, Event::HumanInput { at: 1710 });
     assert_eq!(s.last_progress_at, 10);
+}
+#[test]
+fn a_stop_by_the_owner_needs_the_owners_message() {
+    let (s, _) = result(state(), "1", "Owner: стоп", 1);
+    let answer = |s: State, owner: usize| advance(s, review_event("1".into(), Verdict::OwnerStop("owner-1".into()), owner, false, 2));
+    assert_eq!(answer(s.clone(), 1).1, Action::Stop { reason: OWNER_STOP.into() });
+    let (refused, a) = answer(s, 0);
+    assert_eq!(a, Action::RequestReview { result_id: "1".into() }, "the leader is asked once more");
+    assert!(matches!(verdict(refused.clone(), "1", Verdict::Continue("go on".into()), 3).1, Action::SendCorrection { .. }));
+    let (paused, a) = answer(refused, 0);
+    assert!(matches!(a, Action::NotifyPaused { .. }), "{a:?}");
+    let (s, _) = advance(paused, Event::HumanInput { at: 4 });
+    let (s, _) = result(s, "2", "next", 5);
+    assert!(!s.owner_stop_refused, "a new result is a new question");
+}
+#[test]
+fn five_returned_claims_ask_the_thread() {
+    let returned = |s: State, n: usize, claimed: bool| {
+        let id = format!("{n}");
+        let (s, _) = result(s, &id, &id, n as u64);
+        let (s, a) = advance(s, review_event(id.clone(), Verdict::Continue(format!("fix {n}")), 0, claimed, n as u64));
+        (confirm(s, &id, n as u64), a)
+    };
+    let run = |claimed: bool| (1..=5).fold(state(), |s, n| returned(s, n, claimed).0);
+    let (s, a) = returned(run(true), 6, true);
+    assert!(matches!(a, Action::NotifyPaused { ref reason } if reason.contains("fix 6")), "{a:?}");
+    let (s, _) = advance(s, Event::HumanInput { at: 7 });
+    assert!(matches!(returned(s, 8, true).1, Action::SendCorrection { .. }), "an answer starts the count again");
+    assert!(matches!(returned(run(false), 6, false).1, Action::SendCorrection { .. }), "without a claim only the common limit counts");
 }

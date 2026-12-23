@@ -23,7 +23,7 @@ fn record_with(corrections: usize, declared: Option<Value>) -> ChatRecord {
         reservation: Reservation { worker: "w".into(), summarizer: "s".into(), leader: "l".into() },
         progress: None,
         declared,
-        command_ms: None,
+        command_ms: None, facts: None,
     });
     record
 }
@@ -64,7 +64,7 @@ fn a_goal_of_an_earlier_task_is_not_shown() {
     let earlier = goal(None, "1970-01-01T00:01:40Z", GoalState::Done);
     let run = |windows: &[Vec<NormalizedMessage>], goal: Option<&Goal>| {
         let mut run = record_with(0, None).runtime.run.unwrap();
-        windows.iter().for_each(|messages| refresh(&mut run, goal, messages, "cmd"));
+        windows.iter().for_each(|messages| refresh(&mut run, Some(Brief { goal, facts: None }), messages, "cmd"));
         run.declared
     };
     for (seconds, shown) in [(Some(99.0), true), (Some(101.0), false), (None, true)] {

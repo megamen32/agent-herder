@@ -62,13 +62,10 @@ await call("wait_register", {session_ref:owner.sessionId,
   request_key:project+"-recheck", kind:{kind:"timer", delay_ms:600000},
   wake_message:"Recheck both workers."});
 // For an absolute wake use trigger:{kind:"at",at:"2026-12-01T12:00:00Z"}.
-const memory = await call("project_memory_read", {project});
-const saved = await call("project_memory_write", {project,
-  ifMatch:memory.revision, text:"Both workers reviewed."});
-if (!saved.ok) throw new Error("Reread the document before merging concurrent edits.");
-const conflict = await call("project_memory_write", {project,
-  ifMatch:memory.revision,text:"This stale update must fail."});
-if (conflict.error !== "revision_conflict") throw new Error("Expected stale-write rejection");
+await call("project_memory_write", {topic:project, me:owner.sessionId,
+  id:"review-state", text:"Both workers reviewed.", source:card.request.requestId});
+const memory = await call("project_memory_read", {topic:project});
+if (!memory.records.some(({id}) => id === "review-state")) throw new Error("Expected the saved record");
 for (const target of [a,b]) await call("worker_resolve", {project,...target});
 ```
 

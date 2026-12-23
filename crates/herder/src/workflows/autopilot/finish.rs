@@ -63,7 +63,7 @@ mod tests {
             result: result.into(),
             callback: callback.map(str::to_owned),
             reservation: Reservation { worker: "w".into(), summarizer: "s".into(), leader: "l".into() },
-            progress: None, declared: None, command_ms: None,
+            progress: None, declared: None, command_ms: None, facts: None,
         }
     }
 

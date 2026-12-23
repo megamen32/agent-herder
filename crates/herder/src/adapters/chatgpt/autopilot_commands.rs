@@ -26,7 +26,7 @@ pub enum DetectionError {
 }
 /// The text after the command word. A line break ends the command word: the task pasted below it is
 /// the body of the same message, so the message is still a start.
-pub(super) fn command_prefix(text: &str) -> Option<&str> {
+pub fn command_prefix(text: &str) -> Option<&str> {
     ["/autopilot", "/goal"].iter().find_map(|word| after_word(text, word))
 }
 

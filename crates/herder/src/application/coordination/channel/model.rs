@@ -1,4 +1,5 @@
 use super::goal::{Goal, GoalLine};
+use super::memory::{Memory, MemoryLine};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -31,6 +32,7 @@ pub enum Entry {
     Answer(Answer),
     Join(Member),
     Goal(GoalLine),
+    Memory(MemoryLine),
     Read {
         from: String,
         #[serde(rename = "upTo")]
@@ -185,6 +187,8 @@ pub struct Channel {
     pub questions: BTreeMap<String, Question>,
     /// The current goal of each member that set one.
     pub goals: BTreeMap<String, Goal>,
+    /// Project memory by record id.
+    pub memory: BTreeMap<String, Memory>,
     #[serde(skip)]
     pub key_hash: Option<String>,
     /// How many times the topic link was revoked; the next key differs.

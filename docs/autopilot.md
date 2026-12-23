@@ -61,6 +61,12 @@ Sessions that existed before are never picked up, only a command sent after the 
   This works in accounts whose chats are herder sessions (`instance` is set); a ChatGPT browser profile runs `/goal` without it.
 - The `session` in `goal_set` is what the agent says about itself, like every id in the mailbox: a claim, not a proof. It gives the
   leader facts to check and never counts as the owner's words.
+- Before a review herder collects facts itself: the branch, uncommitted files and unpushed commits of the folder the session was
+  opened in, the state and checks of the pull requests the answer links (`gh` of herder's user), and whether the files it names
+  exist. What could not be read is `unknown` and stops nothing.
+- The executor's words about the owner are not the owner. The leader can end the run as stopped by the owner only with the id of a
+  message a person wrote in the session; otherwise it is asked once more, and then the thread that gave the task is.
+- After 5 returned "done" or "blocked" claims the run pauses and asks that thread.
 - The run pauses and asks the thread that gave the task after 20 corrections in a row, or after 3 results in a row that
   change nothing. Any message in the session resumes it and starts both counts again; without one it ends in 24 hours.
 
