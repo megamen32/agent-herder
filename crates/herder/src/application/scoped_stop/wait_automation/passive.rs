@@ -56,19 +56,19 @@ impl WaitAutomationApplication {
         let rules = match self.pending_rules(principal) {
             Ok(rules) => rules,
             Err(reason) => {
-                eprintln!(
+                crate::application::log_queue::line(format!(
                     "wait rule reconciliation failed: owner={owner:?} stage=discovery reason={reason}"
-                );
+                ));
                 return;
             }
         };
         let capability = tokio::sync::OnceCell::new();
         for rule in rules {
             if let Err(reason) = self.reconcile_rule(identity, &rule, &capability).await {
-                eprintln!(
+                crate::application::log_queue::line(format!(
                     "wait rule reconciliation failed: rule_ref={} reason={reason} owner={owner:?} stage=reconcile",
                     rule.rule_ref
-                );
+                ));
             }
         }
     }

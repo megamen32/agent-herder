@@ -515,7 +515,7 @@ fn an_unchanged_schema_is_compared_once_and_a_changed_one_again() {
     let check = || {
         let db = Connection::open(&path).unwrap();
         let seen = steps.clone();
-        db.progress_handler(1, Some(move || { seen.fetch_add(1, Ordering::Relaxed); false }));
+        db.progress_handler(1, Some(move || { seen.fetch_add(1, Ordering::Relaxed); false })).unwrap();
         steps.store(0, Ordering::Relaxed);
         let result = Writer::validate_scoped_schema(&db);
         (result.is_ok(), steps.load(Ordering::Relaxed))

@@ -45,7 +45,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 rquickjs = { version = "0.15", default-features = true }
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 regex = "1"
-rusqlite = { version = "0.37", features = ["bundled", "functions", "hooks"] }
+rusqlite = { version = "0.39", features = ["cache", "fallible_uint", "bundled", "functions", "hooks"] }
 rmcp = { version = "=3.9.0", default-features = false, features = ["server", "transport-io"] }
 schemars = "1.2.3"
 serde = { version = "1", features = ["derive"] }

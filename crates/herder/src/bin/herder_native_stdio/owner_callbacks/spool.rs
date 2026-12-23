@@ -74,10 +74,10 @@ pub(super) async fn ingest_spool(owners: &[BoundOwner]) {
         };
         let (instance_ref, arguments) = match spool_entry(&raw, now()) {
             SpoolEntry::Drop(reason) => {
-                eprintln!(
+                herder::application::log_queue::line(format!(
                     "cloud completion spool dropped {}: {reason}",
                     path.display()
-                );
+                ));
                 let _ = std::fs::remove_file(&path);
                 continue;
             }
@@ -96,10 +96,10 @@ pub(super) async fn ingest_spool(owners: &[BoundOwner]) {
         let request = match herder::mcp::catalog::dispatch("session_register", arguments) {
             Ok(request) => request,
             Err(error) => {
-                eprintln!(
+                herder::application::log_queue::line(format!(
                     "cloud completion spool dropped {}: {error:?}",
                     path.display()
-                );
+                ));
                 let _ = std::fs::remove_file(&path);
                 continue;
             }
@@ -120,11 +120,11 @@ pub(super) async fn ingest_spool(owners: &[BoundOwner]) {
                 .and_then(|r| r.structured_content)
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "unsupported".into());
-            eprintln!(
+            herder::application::log_queue::line(format!(
                 "cloud completion spool enrollment pending {}: {}",
                 path.display(),
                 detail.chars().take(300).collect::<String>()
-            );
+            ));
         }
     }
 }

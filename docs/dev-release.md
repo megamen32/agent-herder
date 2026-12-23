@@ -54,8 +54,8 @@ tar --zstd -C "$scratch" -xf "$scratch/release-binaries.tar.zst"
 ```
 
 Внутри `herder-http`, `herder_native_stdio`, `herder_process_worker` и
-`herder_state_migrate`. Они хранятся 14 дней. Если следующий push вытеснил
-сборку нужного SHA из очереди, берите более новый `main`.
+`herder_state_migrate`. Они хранятся 14 дней. Следующий push в `main`
+эту сборку не отменяет.
 
 Это упаковка уже собранных файлов, а не запуск Cargo. Оба бинарника должны
 происходить из одной зафиксированной ревизии; сохраняйте отдельный результат

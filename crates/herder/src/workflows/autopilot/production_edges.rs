@@ -145,7 +145,7 @@ impl Edges for Production<'_> {
 /// the browser and the session transports.
 pub fn stop_admitted_run(app: &WorkflowApplication, workflow: &str, run_key: &str, reason: &str) -> Result<(), String> {
     // The cancel below does not carry the reason; the log keeps it for the job that ends as cancelled.
-    eprintln!("[autopilot {run_key}] run stopped: {reason}");
+    crate::application::log_queue::line(format!("[autopilot {run_key}] run stopped: {reason}"));
     let jobs = app.jobs.live().map_err(|error| error.to_string())?;
     let Some(job) = jobs.iter().find(|job| is_run_job(&job.kind, &job.request_key, workflow, run_key)) else {
         return Ok(());

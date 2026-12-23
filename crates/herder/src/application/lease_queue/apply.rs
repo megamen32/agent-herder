@@ -103,11 +103,11 @@ pub(super) fn apply_importing(
         Ok(result)
     })();
     let mut response = result.unwrap_or_else(|e| {
-        eprintln!("lease unavailable_proceeding: {:?} {}", e.kind(), paths);
+        crate::application::log_queue::line(format!("lease unavailable_proceeding: {:?} {}", e.kind(), paths));
         json!({"lease":"unavailable_proceeding"})
     });
     for w in &warnings {
-        eprintln!("{w}");
+        crate::application::log_queue::line(format!("{w}"));
     }
     response["files"] = paths;
     if !warnings.is_empty() {

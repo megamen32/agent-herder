@@ -75,7 +75,7 @@ impl WorkflowApplication {
             .flatten()
             .is_some_and(|job| poll_matches(&job, &call.key, dispatch));
         if !current {
-            eprintln!("[workflow {id}] discarded stale poll for {}", call.key);
+            crate::application::log_queue::line(format!("[workflow {id}] discarded stale poll for {}", call.key));
             return;
         }
         let remote_wait = if let Some(error) = wall_timeout(call, dispatch) {

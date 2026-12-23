@@ -33,6 +33,8 @@ mod validate;
 mod test_support;
 #[cfg(test)]
 pub(crate) use test_support::{count_steps, unfenced_schema};
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod slow_disk;
 #[cfg(test)]
 mod tests;
 

@@ -224,7 +224,7 @@ impl JobRegistry {
         // A history that cannot be written must not stop live jobs: they stay together.
         let live = archive::split(&store.jobs, now_ms(), self.archivable).and_then(|(live, finished)| {
             archive::append(&self.path, &finished)
-                .inspect_err(|error| eprintln!("job history not archived, kept in the live store: {error}"))
+                .inspect_err(|error| crate::application::log_queue::line(format!("job history not archived, kept in the live store: {error}")))
                 .ok()
                 .map(|()| Store { jobs: live })
         });

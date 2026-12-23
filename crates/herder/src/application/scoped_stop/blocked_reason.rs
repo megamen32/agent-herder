@@ -19,7 +19,7 @@ pub(super) fn describe(dispatch: &DurableDispatch) -> String {
 
 /// Logs the cause and gives the status the caller sees.
 pub(super) fn log_blocked(session: &str, dispatch: &DurableDispatch) -> &'static str {
-    eprintln!("[deliver {session}] blocked: {}", describe(dispatch));
+    crate::application::log_queue::line(format!("[deliver {session}] blocked: {}", describe(dispatch)));
     "blocked"
 }
 

@@ -123,15 +123,8 @@ impl WaitAutomationApplication {
         }
         let raw = serde_json::to_string(state).map_err(|_| "invalid_handoff_state")?;
         writer
-            .connection()
-            .execute(
-                "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
-                 VALUES(?1,?2,?3,1,?4) ON CONFLICT(scope,setting_key) DO UPDATE SET
-                 value_json=excluded.value_json,revision=revision+1,updated_at=excluded.updated_at",
-                rusqlite::params![scope, session, raw, now.to_string()],
-            )
-            .map_err(|_| "store_unavailable")?;
-        Ok(())
+            .put_progress(scope, session, &raw, &now.to_string())
+            .map_err(|_| "store_unavailable")
     }
 
     async fn check_handoff(&self, identity: &ConnectionIdentity, session_ref: &str) -> Result<()> {

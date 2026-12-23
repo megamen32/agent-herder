@@ -122,10 +122,10 @@ pub(super) async fn watch_opencode_events(
                     }
                 }
             }
-            Err(error) => eprintln!(
+            Err(error) => herder::application::log_queue::line(format!(
                 "OpenCode callback event stream unavailable instance={} cause={error}",
                 instance.instance_id
-            ),
+            )),
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(30));

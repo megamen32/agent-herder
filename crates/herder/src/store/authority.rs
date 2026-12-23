@@ -3,6 +3,8 @@
 use super::Writer;
 #[path = "authority_usage.rs"]
 mod usage;
+#[path = "authority_wal.rs"]
+mod wal;
 use rusqlite::{Connection, Error, OpenFlags, Result};
 use std::{
     collections::{HashMap, VecDeque},
@@ -334,7 +336,7 @@ impl Reservation {
             let s = state.stats;
             if (s.reader_opens + s.writer_opens + s.reuses).is_multiple_of(1024) {
                 drop(state);
-                eprintln!(
+                crate::application::log_queue::line(format!(
                     "authority operation=pool reader_opens={} writer_opens={} reuses={} waits={} timeouts={} writer_try_busy={}",
                     s.reader_opens,
                     s.writer_opens,
@@ -342,7 +344,7 @@ impl Reservation {
                     s.waits,
                     s.timeouts,
                     s.writer_try_busy
-                );
+                ));
             }
             db
         } else {
@@ -361,6 +363,7 @@ impl Reservation {
                 )?;
                 if self.pool.is_some() && !read {
                     observe_transactions(&db);
+                    wal::defer(&db);
                 }
                 db
             }
@@ -502,7 +505,7 @@ fn slow_line(
 fn slow(operation: &str, role: Role, start: Instant, site: Option<&std::panic::Location<'_>>) {
     let elapsed = start.elapsed();
     if elapsed >= SLOW {
-        eprintln!("{}", slow_line(operation, role, elapsed.as_millis(), site));
+        crate::application::log_queue::line(slow_line(operation, role, elapsed.as_millis(), site));
     }
 }
 
@@ -517,19 +520,20 @@ fn observe_transactions(db: &Connection) {
                 .unwrap_or_else(|e| e.into_inner())
                 .get_or_insert_with(Instant::now);
         },
-    ));
+    ))
+    .ok();
     let commit = start.clone();
     db.commit_hook(Some(move || {
         if let Some(t) = commit.lock().unwrap_or_else(|e| e.into_inner()).take() {
             slow("transaction_commit", Role::Writer, t, None);
         }
         false
-    }));
+    })).ok();
     db.rollback_hook(Some(move || {
         if let Some(t) = start.lock().unwrap_or_else(|e| e.into_inner()).take() {
             slow("transaction_rollback", Role::Writer, t, None);
         }
-    }));
+    })).ok();
 }
 
 #[test]

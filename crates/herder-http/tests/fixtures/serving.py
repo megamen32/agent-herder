@@ -37,6 +37,25 @@ def record(text):
     transcript.append(text)
 
 
+AUTH_TRACE = "herder-http auth_trace "
+
+
+class Lines(list):
+    """The child's stderr as it arrives: a line can come after the response it describes."""
+    def __init__(self):
+        super().__init__()
+        self.arrived = threading.Condition()
+    def add(self, line):
+        with self.arrived:
+            self.append(line)
+            self.arrived.notify_all()
+    def events(self):
+        return [json.loads(line[len(AUTH_TRACE):]) for line in self if line.startswith(AUTH_TRACE)]
+    def wait(self, done):
+        with self.arrived:
+            assert self.arrived.wait_for(lambda: done(self.events()), timeout=20), "authorization events did not arrive"
+
+
 @contextlib.contextmanager
 def launcher(config, extra=(), sso=False, stderr=None):
     args = [binary, "--listen", "127.0.0.1:0", "--trusted-owner-profile", str(profile), *extra]
@@ -77,6 +96,8 @@ def launcher(config, extra=(), sso=False, stderr=None):
             def drain_stderr():
                 for chunk in child.stderr:
                     child_stderr.write(chunk)
+                    if stderr is not None:
+                        stderr.add(chunk.rstrip("\n"))
             drain = threading.Thread(target=drain_stderr)
             drain.start()
             yield "http://" + line.split("listening on ")[1]
@@ -91,8 +112,6 @@ def launcher(config, extra=(), sso=False, stderr=None):
             if (root/"windows.json").exists():
                 subprocess.run([root/"peer", "--timings"], input=err, text=True, check=True)
             record(line + "\n" + out + err)
-            if stderr is not None:
-                stderr.extend(err.splitlines())
     if sso_server is not None:
         sso_server.shutdown()
         sso_server.server_close()
@@ -292,7 +311,7 @@ def oauth_lock():
     metadata_path = "/.well-known/oauth-protected-resource/mcp"
     register_headers = [("Content-Type", "application/json"), ("Accept", "application/json")]
 
-    stderr, expected = [], []
+    stderr, expected = Lines(), []
     host = (("Host", "agent.bezrabotnyi.com"),)
     owner_cookie = (("Cookie", "owner=fixture-private-sso"),)
     verifier = "fixture-private-pkce-verifier-" + "v" * 32
@@ -477,11 +496,11 @@ def oauth_lock():
                 unlocked_status, _, unlocked_body = http_call(unlocked, "GET", path)
                 locked_status, _, locked_body = request("GET", path, (("Host", "agent.bezrabotnyi.com"),))
                 assert locked_status == unlocked_status and locked_status != 401, (path, locked_status, unlocked_status)
+        stderr.wait(lambda events: len(events) >= len(expected))
 
         sensitive.extend(hashlib.sha256(secret.encode()).hexdigest() for secret in list(sensitive))
 
-    prefix = "herder-http auth_trace "
-    events = [json.loads(line[len(prefix):]) for line in stderr if line.startswith(prefix)]
+    events = stderr.events()
     ids = {event["request_id"] for event in expected}
     assert None not in ids and len(ids) == len(expected), "missing or reused server request ID"
     assert events == expected, "authorization events differ from observed HTTP responses"
@@ -496,7 +515,7 @@ def https_origin():
     with launcher(None, extra) as base:
         curl(base,"/.well-known/oauth-protected-resource/mcp","https origin publishes oauth metadata",200,host)
         curl(base,"/mcp","https origin challenges a tokenless client",401,wire,standard)
-    stderr = []
+    stderr = Lines()
     with launcher({"mode":"none"}, extra, stderr=stderr) as base:
         curl(base,"/.well-known/oauth-protected-resource/mcp","explicit mode none publishes no oauth metadata",404,host)
         status, headers, body = http_call(base, "POST", "/mcp", (
@@ -505,8 +524,8 @@ def https_origin():
         assert status == 200 and json.loads(body)["result"]["protocolVersion"] == "2025-06-18"
         request_id = next(value for key, value in headers.items() if key.lower() == "x-herder-request-id")
         assert tool(base,"discover_nodes",{},headers=host)["nodes"][0]["node_ref"]=="http-node"
-    prefix = "herder-http auth_trace "
-    events = [json.loads(line[len(prefix):]) for line in stderr if line.startswith(prefix)]
+        stderr.wait(lambda events: any(event["request_id"] == request_id for event in events))
+    events = stderr.events()
     assert [event for event in events if event["request_id"] == request_id] == [{
         "request_id": request_id, "mode": "none", "step": "mcp_entry", "route": "/mcp",
         "status": 200, "reason": "auth_not_required",

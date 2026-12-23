@@ -190,7 +190,7 @@ impl ScopedAuthority {
         // The creator record decides whether the watchdog may continue the session at all, and the
         // caller drops this result: a gate that is merely busy right after a restart must not lose it.
         let (_gate, mut writer) = self.lock_bounded(ENROLL_WAIT).map_err(|_| {
-            eprintln!("create attribution: the write gate stayed busy for {ENROLL_WAIT:?}");
+            crate::application::log_queue::line(format!("create attribution: the write gate stayed busy for {ENROLL_WAIT:?}"));
         })?;
         let old: Option<String> = writer
             .connection()
@@ -378,7 +378,7 @@ impl ScopedAuthority {
         f: impl FnOnce(crate::store::Writer) -> T,
     ) -> Result<T, &'static str> {
         let (_gate, writer) = self.lock_bounded(ENROLL_WAIT).map_err(|_| {
-            eprintln!("callback enrollment: the write gate stayed busy for {ENROLL_WAIT:?}");
+            crate::application::log_queue::line(format!("callback enrollment: the write gate stayed busy for {ENROLL_WAIT:?}"));
             "callback_store_busy"
         })?;
         Ok(f(writer))

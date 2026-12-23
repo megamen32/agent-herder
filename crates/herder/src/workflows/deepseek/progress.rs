@@ -228,7 +228,7 @@ impl WorkflowApplication {
             },
         );
         self.spawn_advance(id.to_owned(), source.to_owned(), failed);
-        eprintln!("[workflow {id} {}] {error}", call.key);
+        crate::application::log_queue::line(format!("[workflow {id} {}] {error}", call.key));
         let _ = pending;
     }
 }

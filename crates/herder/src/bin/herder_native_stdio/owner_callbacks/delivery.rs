@@ -120,7 +120,7 @@ pub(super) fn deliver_pending(bindings: &[BoundOwner], runtime: &tokio::runtime:
                 }
             },
             |item| send_callback(bindings, item, runtime),
-            |line| eprintln!("{line}"),
+            |line| herder::application::log_queue::line(format!("{line}")),
         );
     }
     sent
@@ -196,7 +196,7 @@ pub(super) fn scan_leases(
             Ok(_) => {
                 lease_queue::apply(&dir, &resource, Operation::Confirm(id.into()), now() / 1000);
             }
-            Err(e) => eprintln!("lease grant callback unconfirmed: {}", e.code),
+            Err(e) => herder::application::log_queue::line(format!("lease grant callback unconfirmed: {}", e.code)),
         }
     }
 }
