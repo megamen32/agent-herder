@@ -55,7 +55,7 @@ impl Sessions {
                 if stale_draft(draft.state, draft.remote_id.as_deref(), self.drafts.idle_for(&key)) {
                     // An uncertain send that never got a chat and has not changed for a day will not get one: the caller
                     // is told to ask again much later instead of every two seconds.
-                    return Err(RpcError::RateLimited(Some(STALE_DRAFT_RETRY_MS)));
+                    return Err(RpcError::Paused("draft_stale", STALE_DRAFT_RETRY_MS));
                 }
                 Err(RpcError::Unavailable)
             }
