@@ -61,7 +61,9 @@ async fn observe_with(
 ) -> Result<Value, RpcError> {
     let mut sessions = sessions;
     let result = observe_inner(config, params, sessions.as_deref_mut()).await;
-    shape(super::stuck_turn::settle(config, params, sessions, result, cooling).await, cooling)
+    let route = session_id(params).and_then(|session| super::Sessions::cached_route(config, session)).ok();
+    let chat = route.as_deref().and_then(watchdog_id);
+    shape(super::stuck_turn::settle(config, params, chat, sessions, result, cooling).await, cooling)
 }
 
 /// Pure: add the back-off the cooldown asks for to a miss or a refusal.

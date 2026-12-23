@@ -32,7 +32,8 @@ def typed(text):
       if (index) document.execCommand("insertParagraph"); document.execCommand("insertText", false, line); }}); }})()"""
 
 
-def run(stack, bins, root):
+def open_chat(stack, bins, root):
+    """The runner in the fake world with one chat that has answered: (world, rpc, session, tab)."""
     world = World(root)
     stack.callback(world.close)
     home = root / "home"
@@ -45,7 +46,11 @@ def run(stack, bins, root):
     session = mutate(rpc, "session_create", {"instance_ref": CHATGPT, "request_key": "first",
                                              "prompt": "Ответь: ГОТОВ"})["create"]["session_ref"]
     done = wait_for(lambda: [row for row in world.rows("event") if row["name"] == "done"])
-    tab = done[0]["tab"]
+    return world, rpc, session, done[0]["tab"]
+
+
+def run(stack, bins, root):
+    world, rpc, session, tab = open_chat(stack, bins, root)
     for number, (name, left, message, after) in enumerate(CASES):
         world.page(tab, typed(left))
         exact(world.page(tab, READ), left, f"{name}: text in the box before the send")
@@ -56,8 +61,8 @@ def run(stack, bins, root):
     return {"cases": [name for name, *_ in CASES]}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(run=run, about=__doc__):
+    parser = argparse.ArgumentParser(description=about)
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="fresh receipt directory")
     args = parser.parse_args()

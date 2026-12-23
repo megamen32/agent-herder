@@ -71,7 +71,16 @@ pub(in crate::adapters::browser) async fn settling<F: std::future::Future>(work:
 /// `chat_held`, and the page's script says the turn runs (its `conversation` event is the last of the chat): only then are
 /// polls kept off the tab. A hold whose script is silent (not armed, a fixture) protects nothing: polls go on as before.
 pub(in crate::adapters::browser) async fn turn_protected(mcp: Arc<dyn crate::application::browser_chat_parent::BrowserMcp + Send + Sync>, browser: &str, chat: &str) -> bool {
-    chat_held(browser, chat) && super::super::ring_turn::of(mcp, browser, chat).await.is_some_and(|(label, _)| label == "running")
+    chat_held(browser, chat) && super::super::ring_turn::of(mcp, browser, chat).await.is_some_and(|(label, at)| protects(label, at, chrono::Utc::now().timestamp_millis().max(0) as u64))
+}
+
+/// How long a running turn keeps reads off its tab. A turn whose end was lost and could not be proved must not hide the
+/// chat until the hold ends: after this the page is read again, running or not.
+const PROTECT_MS: u64 = 5 * 60_000;
+
+/// Pure: a turn with this word, started at `at`, still keeps reads off its tab.
+fn protects(label: &str, at: u64, now_ms: u64) -> bool {
+    label == "running" && now_ms.saturating_sub(at) < PROTECT_MS
 }
 
 fn register(browser: &str, tab: u64, chat: &str, since_ms: u64, now: Instant) -> bool {
@@ -152,6 +161,13 @@ mod tests {
         let later = now + Duration::from_secs(1);
         for (done, at, expected) in [(false, now, Next::Keep), (true, now, Next::Release), (false, later + Duration::from_secs(1), Next::Release)] {
             assert_eq!(next(done, at, later), expected);
+        }
+    }
+
+    #[test]
+    fn table_only_a_running_turn_of_the_last_minutes_keeps_reads_away() {
+        for (label, now, expected) in [("running", 10, true), ("running", 10 + PROTECT_MS - 1, true), ("running", 10 + PROTECT_MS, false), ("ended", 10, false)] {
+            assert_eq!(protects(label, 10, now), expected, "{label} {now}");
         }
     }
 

@@ -150,13 +150,31 @@ pub(in crate::adapters::browser) async fn ring_events(mcp: Arc<dyn BrowserMcp + 
         let reply = call_mcp(mcp.clone(), "browser_script_events", json!({"browserId": browser, "since": since, "waitMs": 0, "limit": RING_PAGE})).await.ok()?;
         let page = reply["events"].as_array()?;
         let next = reply["next"].as_u64().unwrap_or(since);
-        items.extend(page.iter().filter(|event| event["data"]["conversationId"] == chat).cloned());
+        items.extend(page.iter().filter(|event| about(event, chat)).cloned());
         if page.len() < RING_PAGE as usize || next <= since {
             break;
         }
         since = next;
     }
-    Some(items)
+    Some(super::settled::complete(items, chat))
+}
+
+/// Pure: the event is of `chat`, or says that the bridge dropped events (it names no chat: any of them may miss one).
+fn about(event: &Value, chat: &str) -> bool {
+    event["data"]["conversationId"] == chat || event["name"].as_str().is_some_and(|name| name == "dropped" || name.ends_with(".dropped"))
+}
+
+#[test]
+fn the_events_of_a_chat_include_the_notice_of_dropped_ones() {
+    let event = |name: &str, data: Value| json!({"name": name, "data": data});
+    for (event, expected) in [
+        (event("done", json!({"conversationId": "c"})), true),
+        (event("done", json!({"conversationId": "d"})), false),
+        (event("bezbrowser.dropped", json!({"count": 2})), true),
+        (event("ready", json!({})), false),
+    ] {
+        assert_eq!(about(&event, "c"), expected, "{event}");
+    }
 }
 
 impl PageConnection {

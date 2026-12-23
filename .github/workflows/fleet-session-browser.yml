@@ -170,6 +170,9 @@ jobs:
           /usr/bin/python3 -uB tests/native/chatgpt_draft_smoke.py \
             --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
             --output "$RUNNER_TEMP/browser-tabs-draft"
+          /usr/bin/python3 -uB tests/native/chatgpt_lost_end_smoke.py \
+            --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" \
+            --output "$RUNNER_TEMP/browser-tabs-lost-end"
       - name: Keep fixture receipts for diagnosis
         if: always()
         uses: actions/upload-artifact@v4

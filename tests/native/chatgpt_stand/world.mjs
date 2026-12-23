@@ -1,7 +1,8 @@
 // One process: a fake chatgpt.com whose page sends like the real one (POST /backend-api/f/conversation, SSE
 // delta), the Chrome that shows it, and a bezbrowser bridge with leases and page-script events. Every herder
 // process reaches the same bridge through proxy.mjs, so they share tabs, leases and events as in production.
-// Usage: node world.mjs <state dir>. Flag files in the state dir: drop-events (the page script goes silent),
+// Usage: node world.mjs <state dir>. Flag files in the state dir: drop-events (the end of a turn is lost),
+// drop-notice (and the bridge says that it dropped events),
 // stale (the page's query cache no longer gets new turns), busy (tab ids another program holds). stdin: {"tab":103,"js":"..."} evaluates in a tab.
 // README.md describes the chain run.
 import { execFileSync } from "node:child_process";
@@ -153,8 +154,9 @@ async function addTab(page) {
   await cdp.send("Runtime.enable"); await cdp.send("Page.enable"); await cdp.send("Runtime.addBinding", { name: "__bzEmit" });
   cdp.on("Runtime.bindingCalled", ({ name, payload }) => {
     if (name !== "__bzEmit") return; const e = JSON.parse(payload);
-    const lost = (MODE === "0.8.3" && !live(t)) || (flag("drop-events") && ["answer", "done", "prompt"].includes(e.name));
+    const lost = (MODE === "0.8.3" && !live(t)) || (flag("drop-events") && ["answer", "done"].includes(e.name));
     log("event", { tab: id, name: e.name, chat: e.data?.conversationId, lost });
+    if (lost && flag("drop-notice") && e.name === "done") events.push({ seq: ++seq, name: "bezbrowser.dropped", data: { count: 2 }, tabId: id, browserId: "fixture-browser", ts: Date.now() });
     if (!lost) events.push({ seq: ++seq, script: e.script, name: e.name, data: e.data, tabId: id, browserId: "fixture-browser", ts: Date.now() });
   });
   page.on("close", () => tabs.delete(id)); page.on("dialog", d => d.dismiss().catch(() => {}));
