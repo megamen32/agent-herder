@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 import sys
 sys.path.insert(0, str(ROOT / "deploy/fleet"))
 import fcntl
-import main_guard, ui_publish, post_rollout_check, invoker_identity
+import main_guard, ui_publish, post_rollout_check, invoker_identity, profile_swap
 import http_process_pair as pair
 import browser_runner_rollout as runners
 CHECK = runpy.run_path(str(Path(__file__).with_name("check-rust-http.py")))
@@ -555,7 +555,7 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         if paired_transition:
             pair.require(bool(args.owner_profiles), "explicit_profiles_required")
             pair.preserve_launch_settings(pair.parse_launch(old_dropin, str(old_release / "herder-http")),
-                                          pair.parse_launch(command, str(binary)), pair.named_additions(args))
+                                          pair.parse_launch(command, str(binary)), *profile_swap.allowances(args))
         config = (json.dumps({
             "sourceSha": args.sha, "runtime": "rust-http", "binary": str(binary),
             "binarySha256": manifest["binary_sha256"], "unit": args.unit, "port": port,
@@ -680,7 +680,7 @@ def main() -> int:
                         help="auth configuration file passed to herder-http; {\"mode\":\"none\"} keeps the built-in OAuth door off")
     parser.add_argument("--restart-cmd")
     parser.add_argument("--trusted-owner-profile", dest="owner_profiles", action="append")
-    parser.add_argument("--add-owner-profile", dest="add_owner_profiles", action="append", type=Path)
+    profile_swap.add_arguments(parser)
     parser.add_argument("--web-root", type=Path)
     parser.add_argument("--rollback", action="store_true")
     parser.add_argument("--same-revision-config", action="store_true")
