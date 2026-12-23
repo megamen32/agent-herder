@@ -1,0 +1,36 @@
+{
+ "args": {
+  "session_ref": "session:240b676f3b4d9f095102e5de49674a46"
+ },
+ "result": {
+  "assistant": "",
+  "callbacks": [],
+  "complete": true,
+  "failure": null,
+  "finishedAt": "1797992165620",
+  "interfaceQuota": {
+   "backends": null,
+   "error_class": "unrecognized_provider",
+   "interface": "unknown",
+   "known_remaining": null,
+   "mode": null,
+   "observed_accounts": [],
+   "partial": false,
+   "remaining": null,
+   "routing_hint": "proceed",
+   "state": "unknown",
+   "unknown_backends": null
+  },
+  "lastActivityAt": 1797992173822,
+  "model": "zai-coding-plan/glm-5.3-flash",
+  "native_session_id": "ses_d5fdce364ffeWwJBXn4HJHNJPL",
+  "session_ref": "session:240b676f3b4d9f095102e5de49674a46",
+  "source": {
+   "bounded": true,
+   "kind": "native-session-resource",
+   "messageReads": 2
+  },
+  "status": "idle"
+ },
+ "tool": "session_status"
+}

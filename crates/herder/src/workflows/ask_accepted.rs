@@ -21,9 +21,32 @@ pub(super) enum AtTimeout {
     Wait,
 }
 
+/// What the child's own status says about its turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChildTurn {
+    Running,
+    Idle,
+    /// A chat with no tab of ours: its status is `unknown` / `no_mounted_tab` and only its messages can be read.
+    NoTab,
+    Unknown,
+}
+
+/// Pure: the turn of a child from the result of its `session status`.
+pub(super) fn child_turn(status: &Value) -> ChildTurn {
+    match status["status"].as_str() {
+        Some("running" | "active") => ChildTurn::Running,
+        Some("idle" | "completed" | "finished") => ChildTurn::Idle,
+        Some("unknown") if status["cacheMiss"] == "no_mounted_tab" => ChildTurn::NoTab,
+        _ => ChildTurn::Unknown,
+    }
+}
+
 /// How long an answer must stay unchanged, with the turn known not to run, before it is taken as final: two reads
 /// of the chat a short pause apart, not two idle intervals.
 pub(super) const QUIET_MS: u64 = 25_000;
+/// The same for a chat with no tab: the status cannot say that the turn is over, so the answer must stay unchanged
+/// across two reads at least one read gap (a minute) apart.
+pub(super) const NO_TAB_QUIET_MS: u64 = 60_000;
 
 fn answer_of(dispatch: &Value) -> Option<&str> {
     dispatch["last_assistant"].as_str().map(str::trim).filter(|text| !text.is_empty())
@@ -33,11 +56,17 @@ fn stable_completion(text: &str) -> WorkflowCompletion {
     WorkflowCompletion { message_id: format!("stable:{}", digest(text.as_bytes())), text: text.to_owned() }
 }
 
-/// Pure: the answer of an accepted prompt of a child on another owner that stopped changing while the turn is known
-/// not to run (`busy == Some(false)`): taken as final after `QUIET_MS`, with no probe and no wait for the idle timeout.
-pub(super) fn when_quiet(dispatch: &Value, busy: Option<bool>, now_ms: u64) -> Option<WorkflowCompletion> {
+/// Pure: the answer of an accepted prompt of a child on another owner that stopped changing while its turn is known
+/// not to run (`Idle`: `QUIET_MS`) or cannot be known (`NoTab`: `NO_TAB_QUIET_MS`): taken as final, with no probe and no
+/// wait for the idle timeout.
+pub(super) fn when_quiet(dispatch: &Value, turn: ChildTurn, now_ms: u64) -> Option<WorkflowCompletion> {
     let changed_at = dispatch["last_activity_at"].as_u64().or_else(|| dispatch["dispatched_at"].as_u64())?;
-    (dispatch["remote"] == true && busy == Some(false) && prompt_accepted(dispatch) && now_ms.saturating_sub(changed_at) >= QUIET_MS)
+    let wait = match turn {
+        ChildTurn::Idle => QUIET_MS,
+        ChildTurn::NoTab => NO_TAB_QUIET_MS,
+        ChildTurn::Running | ChildTurn::Unknown => return None,
+    };
+    (dispatch["remote"] == true && prompt_accepted(dispatch) && now_ms.saturating_sub(changed_at) >= wait)
         .then(|| answer_of(dispatch).map(stable_completion))
         .flatten()
 }
@@ -69,7 +98,7 @@ pub(super) fn may_resend(dispatch: Option<&Value>) -> bool {
 /// Pure: the decision at an idle timeout. `error` is what `ask_timeout` says. The first idle timeout of a turn is
 /// answered by the status probe in the same turn (it is not the prompt again); only when the chat is still silent
 /// after the probe (`idle_probe`) the ask ends by what the chat holds.
-pub(super) fn at_timeout(dispatch: &Value, error: Option<&str>, busy: Option<bool>) -> AtTimeout {
+pub(super) fn at_timeout(dispatch: &Value, error: Option<&str>, turn: ChildTurn) -> AtTimeout {
     let Some(error) = error.filter(|error| error.starts_with("idle timeout")) else { return AtTimeout::Continue };
     if delivery_uncertain(dispatch) {
         return AtTimeout::NoAnswer(format!("prompt delivery outcome unknown, not sent again: {error}"));
@@ -80,7 +109,7 @@ pub(super) fn at_timeout(dispatch: &Value, error: Option<&str>, busy: Option<boo
     // A child on another owner that already answered is not nudged: a running turn is waited for, any other state
     // ends the ask by that answer.
     if dispatch["remote"] == true && let Some(text) = answer_of(dispatch) {
-        return if busy == Some(true) { AtTimeout::Wait } else { AtTimeout::Complete(stable_completion(text)) };
+        return if turn == ChildTurn::Running { AtTimeout::Wait } else { AtTimeout::Complete(stable_completion(text)) };
     }
     if dispatch["idle_probe"] != true {
         return AtTimeout::Continue;
@@ -113,11 +142,11 @@ mod tests {
     fn table_an_answer_that_stopped_changing_ends_the_ask_without_a_probe() {
         let now = 1_000_000 + QUIET_MS;
         // The job of 23.12: accepted, answered, the turn known not to run, silent for the quiet interval.
-        assert_eq!(when_quiet(&accepted(), Some(false), now).map(|done| done.text), Some("ЯБЛОКО-341".to_owned()));
+        assert_eq!(when_quiet(&accepted(), ChildTurn::Idle, now).map(|done| done.text), Some("ЯБЛОКО-341".to_owned()));
         // Not yet quiet, a running turn, a turn that says nothing (a chat with no tab): wait for the idle timeout.
-        assert!(when_quiet(&accepted(), Some(false), now - 1).is_none());
-        assert!(when_quiet(&accepted(), Some(true), now).is_none());
-        assert!(when_quiet(&accepted(), None, now).is_none());
+        assert!(when_quiet(&accepted(), ChildTurn::Idle, now - 1).is_none());
+        assert!(when_quiet(&accepted(), ChildTurn::Running, now).is_none());
+        assert!(when_quiet(&accepted(), ChildTurn::Unknown, now).is_none());
         // A child that is not on another owner (a local codex) keeps its probe; no receipt, no answer: nothing to end.
         let mut local = accepted();
         local["remote"] = json!(false);
@@ -126,29 +155,48 @@ mod tests {
         let mut silent = accepted();
         silent["last_assistant"] = json!("  ");
         for dispatch in [local, lost, silent] {
-            assert!(when_quiet(&dispatch, Some(false), now).is_none(), "{dispatch}");
+            assert!(when_quiet(&dispatch, ChildTurn::Idle, now).is_none(), "{dispatch}");
         }
+    }
+
+    /// The recorded status of a chat with no tab (tests/fixtures/chatgpt-runner, 22.12): `unknown` / `no_mounted_tab`.
+    #[test]
+    fn a_chat_with_no_tab_is_taken_after_a_minute_of_the_same_answer() {
+        let status: Value = serde_json::from_str::<Value>(include_str!("../../tests/fixtures/chatgpt-runner/leader_escape.session_status.json")).unwrap()["result"].clone();
+        assert_eq!(child_turn(&status), ChildTurn::NoTab);
+        for (status, turn) in [
+            (json!({"status": "running"}), ChildTurn::Running),
+            (json!({"status": "idle", "turn": "ended"}), ChildTurn::Idle),
+            (json!({"status": "unknown"}), ChildTurn::Unknown),
+            (json!({"status": "unknown", "cacheMiss": "write_in_flight"}), ChildTurn::Unknown),
+            (Value::Null, ChildTurn::Unknown),
+        ] {
+            assert_eq!(child_turn(&status), turn, "{status}");
+        }
+        let now = 1_000_000 + NO_TAB_QUIET_MS;
+        assert_eq!(when_quiet(&accepted(), ChildTurn::NoTab, now).map(|done| done.text), Some("ЯБЛОКО-341".to_owned()));
+        assert!(when_quiet(&accepted(), ChildTurn::NoTab, now - 1).is_none(), "one read gap must pass first");
     }
 
     #[test]
     fn table_at_the_idle_timeout_an_answer_is_waited_for_or_taken_never_nudged() {
         // Answer there, turn not known to run or known idle: taken at once (no probe).
-        assert_eq!(completed(at_timeout(&accepted(), Some(IDLE), None)), "ЯБЛОКО-341");
-        assert_eq!(completed(at_timeout(&accepted(), Some(IDLE), Some(false))), "ЯБЛОКО-341");
+        assert_eq!(completed(at_timeout(&accepted(), Some(IDLE), ChildTurn::Unknown)), "ЯБЛОКО-341");
+        assert_eq!(completed(at_timeout(&accepted(), Some(IDLE), ChildTurn::Idle)), "ЯБЛОКО-341");
         // A turn that runs is waited for, with no probe either.
-        assert_eq!(at_timeout(&accepted(), Some(IDLE), Some(true)), AtTimeout::Wait);
+        assert_eq!(at_timeout(&accepted(), Some(IDLE), ChildTurn::Running), AtTimeout::Wait);
         // Nothing answered yet: the probe goes first (Continue), and only a silent chat after it is an error.
         let mut silent = accepted();
         silent["last_assistant"] = Value::Null;
-        assert_eq!(at_timeout(&silent, Some(IDLE), None), AtTimeout::Continue);
+        assert_eq!(at_timeout(&silent, Some(IDLE), ChildTurn::Unknown), AtTimeout::Continue);
         silent["idle_probe"] = json!(true);
-        assert!(matches!(at_timeout(&silent, Some(IDLE), None), AtTimeout::NoAnswer(error) if error.contains("no answer")));
+        assert!(matches!(at_timeout(&silent, Some(IDLE), ChildTurn::Unknown), AtTimeout::NoAnswer(error) if error.contains("no answer")));
         // A child that is not on another owner keeps the probe even with text (its text may be a commentary).
         let mut local = accepted();
         local["remote"] = json!(false);
-        assert_eq!(at_timeout(&local, Some(IDLE), None), AtTimeout::Continue);
+        assert_eq!(at_timeout(&local, Some(IDLE), ChildTurn::Unknown), AtTimeout::Continue);
         local["idle_probe"] = json!(true);
-        assert_eq!(completed(at_timeout(&local, Some(IDLE), None)), "ЯБЛОКО-341");
+        assert_eq!(completed(at_timeout(&local, Some(IDLE), ChildTurn::Unknown)), "ЯБЛОКО-341");
         // Not decided here: no receipt, a failed turn, no dispatch, a wall clock, no timeout at all.
         let mut lost = accepted();
         lost["turn_id"] = Value::Null;
@@ -163,14 +211,14 @@ mod tests {
             (accepted(), Some("wall clock: 600000 ms")),
             (accepted(), None),
         ] {
-            assert_eq!(at_timeout(&dispatch, error, None), AtTimeout::Continue, "{dispatch} {error:?}");
+            assert_eq!(at_timeout(&dispatch, error, ChildTurn::Unknown), AtTimeout::Continue, "{dispatch} {error:?}");
         }
     }
 
     #[test]
     fn a_prompt_sent_with_an_unknown_outcome_is_not_sent_again() {
         let unknown = json!({"dispatched": true, "awaiting_receipt": true, "turn_id": null, "last_assistant": "an older turn's answer"});
-        assert!(matches!(at_timeout(&unknown, Some(IDLE), None), AtTimeout::NoAnswer(error) if error.contains("outcome unknown")));
+        assert!(matches!(at_timeout(&unknown, Some(IDLE), ChildTurn::Unknown), AtTimeout::NoAnswer(error) if error.contains("outcome unknown")));
     }
 
     #[test]
