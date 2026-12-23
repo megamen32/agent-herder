@@ -12,7 +12,7 @@ use super::{
     live,
     live_run::{self, Settled},
     production_ask,
-    production_edges::{Chat, Production},
+    production_edges::Production,
     role_chats,
     role_guard,
     roles::{self, Reservation},
@@ -24,10 +24,10 @@ use super::{
 };
 use crate::adapters::cdp::CdpTargetIdentity;
 use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
-use crate::application::{coordination::channel_store::ChannelStore, autopilot_hold, browser_chat_parent::BrowserMcp};
+use crate::application::{coordination::channel_store::ChannelStore, autopilot_hold};
 use crate::workflows::{WorkflowApplication, WorkflowDefinition, WorkflowRepository};
 use serde_json::{Value, json};
-use std::{io, sync::Arc};
+use std::io;
 
 /// Saved workflow that owns the minute cron and the chat state records.
 pub const WORKFLOW: &str = "autopilot-discovery";
@@ -296,7 +296,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
                 continue;
             }
             let (_, chat_warnings) =
-                settle(app, &definition, account, &binding.mcp, &identity, chat, &found.result, &runs, now_ms, known.as_ref()).await?;
+                settle(app, &definition, account, chat, &found.result, &runs, now_ms, known.as_ref()).await?;
             warnings.extend(chat_warnings);
             done.push(chat.clone());
             settled += 1;
@@ -309,7 +309,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
                 continue;
             }
             let (_, chat_warnings) =
-                settle(app, &definition, account, &binding.mcp, &identity, chat, &unobserved, &runs, now_ms, known.as_ref()).await?;
+                settle(app, &definition, account, chat, &unobserved, &runs, now_ms, known.as_ref()).await?;
             warnings.extend(chat_warnings);
             done.push(chat.clone());
             settled += 1;
@@ -319,7 +319,7 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
         let records = session_tick::chat_records(&app.workflows, &account.profile).map_err(|error| error.to_string())?;
         for chat in session_source::owed_callback_chats(&account.profile, &records, &done) {
             let (_, chat_warnings) =
-                settle(app, &definition, account, &binding.mcp, &identity, &chat, &unobserved, &runs, now_ms, known.as_ref()).await?;
+                settle(app, &definition, account, &chat, &unobserved, &runs, now_ms, known.as_ref()).await?;
             warnings.extend(chat_warnings);
             settled += 1;
         }
@@ -435,12 +435,10 @@ pub(super) fn other_reservations(repository: &WorkflowRepository, own_key: &str)
 /// observation of the chat's already-open tab. Returns the outcome and the warnings that explain
 /// anything the sweep could not start or had to leave untouched.
 #[allow(clippy::too_many_arguments)]
-async fn settle(
+pub(super) async fn settle(
     app: &WorkflowApplication,
     definition: &WorkflowDefinition,
     account: &Account,
-    mcp: &Arc<dyn BrowserMcp + Send + Sync>,
-    identity: &CdpTargetIdentity,
     chat: &str,
     reading: &Result<Option<ConversationSnapshot>, PassiveError>,
     runs: &[RunView],
@@ -453,15 +451,13 @@ async fn settle(
         profile: &account.profile,
         chat,
     };
+    let host = app.host.as_ref().ok_or("workflow host is unavailable")?;
     let production = Production {
-        chat: Chat {
-            mcp: mcp.clone(),
-            identity: identity.clone(),
-            profile: account.profile.clone(),
-            account: account.account.clone(),
-            chat: chat.to_owned(),
-        },
         app,
+        port: session_tick::port_of(host),
+        identity: host.identity.clone(),
+        instance: bezbrowser::instance_name(&account.profile),
+        chat,
         workflow: chat_run::CHAT_RUN,
     };
     let (record, _): (ChatRecord, _) = edge
@@ -487,7 +483,7 @@ async fn settle(
         .map_err(|error| error.to_string())?;
     let candidate = account.chat_reservation(chat);
     let callback = account.callback.as_deref();
-    let settled = live_run::run_once(true, &edge, &production, &account.profile, chat, now_ms, |record| {
+    let settled = live_run::run_once_with(true, &edge, &production, &account.profile, chat, now_ms, true, |record| {
         tick_loop::observe(record, reading, &candidate, &others, callback, runs, 0, entry.clone(), None)
     })
     .await
@@ -504,6 +500,7 @@ async fn settle(
         warnings.extend(visibility::last_stop_warning(chat, &after, now_s));
         warnings.extend(ask_delivery::warnings(chat, &after.runtime.pending, runs, now_ms));
     }
+    warnings.extend(visibility::step_warnings(chat, &settled));
     Ok((settled, warnings))
 }
 

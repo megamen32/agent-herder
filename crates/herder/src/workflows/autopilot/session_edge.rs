@@ -1,7 +1,7 @@
 //! Effects of the session transport. Each function makes one catalog call through the
 //! `ApplicationPort` the tick was given (FLEET, or the host's reads and deliver ports). The
 //! decisions are in `session_source`; the chat's `Edges` (`SessionChat`) performs the steps.
-use super::{ask_queue::Ask, ask_run, live::Edges, production_ask, production_callback, production_edges, session_pages, session_source};
+use super::{ask_queue::Ask, ask_run, effect_receipt::NOT_SENT, live::Edges, production_ask, production_callback, production_edges, session_pages, session_source};
 use crate::auth::identity::ConnectionIdentity;
 use crate::mcp::{catalog, transport::ApplicationPort};
 use crate::workflows::{WorkflowApplication, callbacks::WorkflowCallback};
@@ -21,12 +21,12 @@ pub struct SessionChat<'a> {
 }
 
 /// Pure: the sessions request of one instance, newest rows first.
-pub fn list_request(instance: &str) -> catalog::Request {
+pub fn list_request(instance: &str, cursor: Option<&str>) -> catalog::Request {
     catalog::Request::Sessions(catalog::Sessions::List {
         project_ref: None,
         node_ref: None,
         instance_ref: Some(instance.to_owned()),
-        cursor: None,
+        cursor: cursor.map(str::to_owned),
         scope: None,
         archived: None,
         parent: None,
@@ -69,13 +69,19 @@ pub fn answer_of(received: Option<&CallToolResult>) -> Value {
     }
 }
 
-/// Pure: the outcome of one deliver call as the step reports it. An error answer is never a receipt;
-/// the step is handed out again with the same key, and the chat dedups it.
+/// Pure: the outcome of one deliver call as the step reports it. An error answer is never a receipt. One with
+/// `effect: none` reached nothing (`NOT_SENT`: sent again under a new key); after any other the step is handed out
+/// again with the same key, and the chat dedups it.
 pub fn deliver_outcome(received: Option<&CallToolResult>) -> Result<Option<String>, String> {
     match received {
         None => Err("session deliver unavailable: no port".into()),
         Some(result) if result.is_error == Some(true) => {
-            let code = result.structured_content.as_ref().and_then(|content| content["code"].as_str()).unwrap_or("refused");
+            let content = result.structured_content.clone().unwrap_or_default();
+            let code = content["code"].as_str().unwrap_or("refused");
+            if content["effect"] == "none" {
+                let reason = content["reason"].as_str().map(|reason| format!(": {reason}")).unwrap_or_default();
+                return Err(format!("{NOT_SENT}{code}{reason}; sent again on the next minute"));
+            }
             Err(format!("session deliver not confirmed ({code}); repeated with the same key"))
         }
         Some(result) => Ok(result.structured_content.as_ref().and_then(session_source::receipt_of)),
@@ -84,7 +90,26 @@ pub fn deliver_outcome(received: Option<&CallToolResult>) -> Result<Option<Strin
 
 /// Effect: the list of one instance's sessions, as the answer of the list call.
 pub async fn list_sessions(port: &dyn ApplicationPort, identity: &ConnectionIdentity, instance: &str) -> Value {
-    answer_of(port.call(identity, list_request(instance)).await.as_ref())
+    answer_of(port.call(identity, list_request(instance, None)).await.as_ref())
+}
+
+/// Effect: the session that holds `chat` on a browser instance, from the instance's list, page by page.
+pub async fn session_of_chat(port: &dyn ApplicationPort, identity: &ConnectionIdentity, instance: &str, chat: &str) -> Result<String, String> {
+    let mut cursor: Option<String> = None;
+    for _ in 0..session_source::CHAT_LIST_PAGES {
+        let list = answer_of(port.call(identity, list_request(instance, cursor.as_deref())).await.as_ref());
+        if let Some(session) = session_source::session_of_route(&list, chat) {
+            return Ok(session);
+        }
+        if let Some(reason) = session_source::read_error(&list) {
+            return Err(format!("{NOT_SENT}session list of {instance}: {reason}"));
+        }
+        cursor = list["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Err(format!("{NOT_SENT}the chat is not in the session list of {instance}"))
 }
 
 /// Effect: the status and the history of one session, as the two answers. The history is read page by
@@ -115,12 +140,15 @@ pub async fn read_session(
     }
 }
 
+/// Effect: one delivery into a session, in the mode of an autopilot send.
+pub async fn send(port: &dyn ApplicationPort, identity: &ConnectionIdentity, session_ref: &str, key: &str, text: &str) -> Result<Option<String>, String> {
+    let mode = ask_run::send_mode(true, false);
+    deliver_outcome(port.call(identity, deliver_request(session_ref, key, text, mode)).await.as_ref())
+}
+
 impl SessionChat<'_> {
-    /// Effect: one delivery into the session, in the mode of an autopilot send.
     async fn send(&self, key: &str, text: &str) -> Result<Option<String>, String> {
-        let mode = ask_run::send_mode(true, false);
-        let received = self.port.call(&self.identity, deliver_request(&self.session_ref, key, text, mode)).await;
-        deliver_outcome(received.as_ref())
+        send(self.port.as_ref(), &self.identity, &self.session_ref, key, text).await
     }
 }
 
@@ -158,7 +186,7 @@ mod tests {
 
     #[test]
     fn session_edge_requests_table() {
-        let list = list_request("opencode-local");
+        let list = list_request("opencode-local", None);
         assert!(matches!(
             list,
             catalog::Request::Sessions(catalog::Sessions::List { ref instance_ref, limit: Some(50), .. }) if instance_ref.as_deref() == Some("opencode-local")
@@ -200,6 +228,10 @@ mod tests {
         assert_eq!(deliver_outcome(Some(&queued)), Ok(None));
         assert!(deliver_outcome(Some(&refused)).unwrap_err().contains("outcome_unknown"));
         assert!(deliver_outcome(Some(&bare)).unwrap_err().contains("refused"));
+        assert!(!deliver_outcome(Some(&bare)).unwrap_err().starts_with(NOT_SENT), "no effect named: it may have landed");
+        let none = CallToolResult::structured_error(json!({"code": "adapter_refused", "effect": "none", "reason": "browser_before_send"}));
+        let error = deliver_outcome(Some(&none)).unwrap_err();
+        assert!(error.starts_with(NOT_SENT) && error.contains("adapter_refused: browser_before_send"), "{error}");
         assert!(deliver_outcome(None).is_err());
     }
 }

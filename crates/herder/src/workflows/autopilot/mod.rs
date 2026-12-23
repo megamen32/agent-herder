@@ -5,6 +5,8 @@ mod baseline; mod finish; mod effect_receipt; mod pace; mod bezbrowser; mod edge
 mod session_e2e_tests;
 #[cfg(test)]
 mod ask_session_tests;
+#[cfg(test)]
+mod chat_delivery_e2e_tests;
 
 use crate::adapters::chatgpt::{
     NormalizedMessage, Role,

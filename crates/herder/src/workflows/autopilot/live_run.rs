@@ -55,7 +55,8 @@ where
 }
 
 /// `run_once` with the delivery policy of the transport: `redeliver` hands out again the deliveries
-/// without a receipt (`live::plan_with`). The session transport is the only caller that sets it.
+/// without a receipt (`live::plan_with`). Both production transports set it: they send
+/// through herder, which dedups by key.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_once_with<'a, S, E, F>(
     enabled: bool,

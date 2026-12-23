@@ -1,0 +1,161 @@
+//! The correction of a ChatGPT chat reaches it through herder: the production `tick_edge::settle` over a real
+//! workflow store and a fake owner port. The chat record is the one production held on 23.12.2026, when the
+//! leader's «continue» was handed out once, was not sent, and nobody repeated or named it. The list row has the shape
+//! of the live `session_list`, the refusal is the recorded one.
+use super::{ChatRecord, DiscoveryEdge, edge, settings, tick::Effect, tick_edge, tick_loop::Account};
+use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
+use crate::auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal};
+use crate::mcp::{catalog, transport::{ApplicationFuture, ApplicationPort}};
+use crate::workflows::{WorkflowApplication, WorkflowHost, callbacks::WorkflowCompletionReader};
+use rmcp::model::CallToolResult;
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
+
+const CHAT: &str = "6b2bdec4-1e6c-83e8-ad6d-a419cc8e1728";
+const SESSION: &str = "session:22f30b4f6afe721dcfee8a3103981ea5";
+const SENT_ID: &str = "0d8c4f0e-0000-4000-8000-000000000001";
+const T0: u64 = 1_798_041_300_000;
+
+/// What the owner answers to one deliver call.
+enum Answer {
+    Refused,
+    Unknown,
+    Sent,
+}
+
+#[derive(Default)]
+struct Owner {
+    answers: Mutex<VecDeque<Answer>>,
+    /// (session, request key, text) of every deliver call.
+    calls: Mutex<Vec<(String, String, String)>>,
+}
+
+fn recorded_refusal() -> Value {
+    let recorded: Value = serde_json::from_str(include_str!("../../../tests/fixtures/chatgpt-runner/test_chat.deliver_message.json")).unwrap();
+    recorded["result"].clone()
+}
+
+fn row(session: &str, chat: &str) -> Value {
+    json!({"session_ref": session, "address": {"native_session_id": "chatgpt::draft%3Acd198202"}, "lastActivity": null,
+        "native": {"meta": {"browserProvider": "chatgpt", "sourceRoute": format!("https://chatgpt.com/c/{chat}")}}})
+}
+
+impl ApplicationPort for Owner {
+    fn call<'a>(&'a self, _identity: &'a ConnectionIdentity, request: catalog::Request) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            match request {
+                // The chat is on the second page of the list.
+                catalog::Request::Sessions(catalog::Sessions::List { instance_ref, cursor, .. }) => {
+                    assert_eq!(instance_ref.as_deref(), Some("chatgpt-maha-srv"));
+                    Some(CallToolResult::structured(match cursor.as_deref() {
+                        None => json!({"sessions": [row("session:other", "6b2bdc3c")], "next_cursor": "p2"}),
+                        Some(_) => json!({"sessions": [row(SESSION, CHAT)], "next_cursor": null}),
+                    }))
+                }
+                catalog::Request::Deliver(catalog::Deliver::Session { session_ref, message, request_key, .. }) => {
+                    self.calls.lock().unwrap().push((session_ref, request_key, message));
+                    match self.answers.lock().unwrap().pop_front().expect("a scripted answer for every deliver") {
+                        Answer::Refused => Some(CallToolResult::structured_error(recorded_refusal())),
+                        Answer::Unknown => Some(CallToolResult::structured_error(json!({"code": "outcome_unknown", "effect": "unknown"}))),
+                        Answer::Sent => Some(CallToolResult::structured(json!({"outcome": "confirmed",
+                            "native_receipt_id": format!("ahap-receipt:v1:{}", json!({"kind": "message", "native_id": SENT_ID}))}))),
+                    }
+                }
+                _ => None,
+            }
+        })
+    }
+}
+
+struct NoCompletion;
+
+impl WorkflowCompletionReader for NoCompletion {
+    fn completion(&self, _: &str, _: Option<&str>) -> Result<Option<crate::workflows::question_parse::WorkflowCompletion>, String> {
+        Ok(None)
+    }
+}
+
+/// The application with the recorded chat record stored, its version counted from an empty store.
+fn application(directory: &std::path::Path, owner: &Arc<Owner>) -> WorkflowApplication {
+    let host = WorkflowHost {
+        identity: ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: PrincipalId("owner".into()) }), None),
+        create: owner.clone(),
+        create_resolver: None,
+        deliver: owner.clone(),
+        mcp: None,
+        callback: None,
+        reader: Arc::new(NoCompletion),
+        instance_ref: "codex-local".into(),
+        cwd: directory.to_string_lossy().into_owned(),
+        reads: OnceLock::new(),
+    };
+    let app = WorkflowApplication::open(&directory.join("owner.db")).unwrap().with_host(host);
+    tick_edge::register(&app.workflows, true).unwrap();
+    let mut record: ChatRecord =
+        serde_json::from_str(include_str!("../../../tests/fixtures/chatgpt-runner/pending_correction.chat_record.json")).unwrap();
+    record.version = 1;
+    let store = edge::WorkflowEdge { application: &app, selected: tick_edge::selected(&app.workflows).unwrap(), profile: "maha", chat: CHAT };
+    let (_, token) = store.load("maha", CHAT).unwrap();
+    assert!(store.compare_and_set(&record, token).unwrap());
+    app
+}
+
+fn account() -> Account {
+    let parsed = settings::parse(&json!({"enabled": true, "accounts": [{"profile": "maha", "account": "acct", "worker": "w",
+        "summarizer": "session:658205bab6d4f8df9448eb1a0a302521", "leader": "session:3ad8faa4d779dcaaec0f19e9c892814d"}]}));
+    parsed.accounts.into_iter().next().expect("a browser account")
+}
+
+/// One minute of the chat: no tab was read this minute, so only the record says what is owed.
+fn minute(app: &WorkflowApplication, minute: u64) -> Vec<String> {
+    let definition = tick_edge::selected(&app.workflows).unwrap();
+    let unread: Result<Option<ConversationSnapshot>, PassiveError> = Ok(None);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(tick_edge::settle(app, &definition, &account(), CHAT, &unread, &[], T0 + minute * 60_000, None))
+        .unwrap()
+        .1
+}
+
+fn record(app: &WorkflowApplication) -> ChatRecord {
+    edge::load_chat(&app.workflows, tick_edge::WORKFLOW, "maha", CHAT, None).unwrap().0
+}
+
+#[test]
+fn a_correction_refused_before_the_send_is_sent_again_under_a_new_key_until_the_chat_takes_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Arc::new(Owner { answers: Mutex::new([Answer::Refused, Answer::Refused, Answer::Sent].into()), ..Owner::default() });
+    let app = application(directory.path(), &owner);
+    let first = minute(&app, 1);
+    assert!(first.iter().any(|line| line.contains(CHAT) && line.contains("chatgpt_draft_present")), "the refusal is named: {first:?}");
+    minute(&app, 2);
+    minute(&app, 3);
+    // The message is in the chat: the next minute sends nothing.
+    minute(&app, 4);
+
+    let calls = owner.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(calls.iter().all(|(session, _, text)| session == SESSION && text.contains("Выполни только шаг 2")), "{calls:?}");
+    let keys: std::collections::BTreeSet<&String> = calls.iter().map(|(_, key, _)| key).collect();
+    assert_eq!(keys.len(), 3, "a refused key is never used again: {keys:?}");
+    let after = record(&app);
+    let correction = after.runtime.pending.iter().find(|intent| matches!(intent.effect, Effect::SendCorrection { .. })).unwrap();
+    assert_eq!(correction.receipt.as_deref(), Some(SENT_ID), "the receipt is the id of the message in the chat");
+    assert!(after.runtime.own_ids.contains(SENT_ID), "the correction is not taken for the owner's words");
+}
+
+#[test]
+fn a_correction_with_an_unknown_outcome_is_only_asked_about_under_its_own_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Arc::new(Owner { answers: Mutex::new([Answer::Unknown, Answer::Unknown, Answer::Sent].into()), ..Owner::default() });
+    let app = application(directory.path(), &owner);
+    for step in 1..=4 {
+        minute(&app, step);
+    }
+    let calls = owner.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 3);
+    assert!(calls.iter().all(|(_, key, _)| *key == calls[0].1), "{calls:?}");
+}

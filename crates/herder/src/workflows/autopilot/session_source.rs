@@ -190,8 +190,22 @@ pub fn callback_exhausted(attempts: u32) -> bool {
 pub fn receipt_of(response: &Value) -> Option<String> {
     let native = response["native_receipt_id"].as_str().filter(|id| !id.is_empty() && !id.starts_with("queued:"));
     native
-        .map(str::to_owned)
+        // The ChatGPT owner wraps the message id in its receipt marker; a plain id is taken as it is.
+        .and_then(|id| if id.starts_with("ahap-receipt:") { crate::workflows::remote_poll::receipt_message_id(id) } else { Some(id.to_owned()) })
         .or_else(|| response["receipt_message_id"].as_str().and_then(crate::workflows::remote_poll::receipt_message_id))
+}
+
+/// The list pages read to find the session of one browser chat.
+pub const CHAT_LIST_PAGES: usize = 10;
+
+/// Pure: the session of a list page whose page address is the chat `/c/<chat>`, None when no row holds it.
+pub fn session_of_route(list: &Value, chat: &str) -> Option<String> {
+    let rows = list["sessions"].as_array()?;
+    let holds = |row: &&Value| {
+        let route = row["native"]["meta"]["sourceRoute"].as_str().unwrap_or_default();
+        route.split(['?', '#']).next().and_then(|path| path.trim_end_matches('/').rsplit_once("/c/")).is_some_and(|(_, id)| id == chat)
+    };
+    rows.iter().find(holds)?["session_ref"].as_str().filter(|session| !session.is_empty()).map(str::to_owned)
 }
 
 /// Pure: whether a callback target is a native Claude session id (`session_…`), which is woken
@@ -481,12 +495,29 @@ mod tests {
     }
 
     #[test]
+    fn session_source_session_of_route_table() {
+        let row = |session: &str, route: &str| json!({"session_ref": session, "native": {"meta": {"sourceRoute": route}}});
+        let list = json!({"sessions": [
+            {"session_ref": "session:draft"},
+            row("session:a", "https://chatgpt.com/c/abc-1"),
+            row("session:b", "https://chatgpt.com/g/project/c/abc-2?model=x"),
+            row("", "https://chatgpt.com/c/abc-3"),
+        ]});
+        for (chat, expected) in [("abc-1", Some("session:a")), ("abc-2", Some("session:b")), ("abc-3", None), ("abc", None)] {
+            assert_eq!(session_of_route(&list, chat).as_deref(), expected, "{chat}");
+        }
+        assert_eq!(session_of_route(&json!({"code": "no_port"}), "abc-1"), None);
+    }
+
+    #[test]
     fn session_source_receipt_table() {
         let marker = r#"ahap-receipt:v1:{"kind":"message","native_id":"msg_29fd"}"#;
         let cases = [
             (json!({"native_receipt_id": "msg_native"}), Some("msg_native")),
             (json!({"native_receipt_id": "queued:abc"}), None),
             (json!({"native_receipt_id": ""}), None),
+            (json!({"native_receipt_id": marker}), Some("msg_29fd")),
+            (json!({"native_receipt_id": "ahap-receipt:v1:{bad"}), None),
             (json!({"receipt_message_id": marker}), Some("msg_29fd")),
             (json!({"receipt_message_id": "ahap-receipt:v1:{bad"}), None),
             (json!({}), None),

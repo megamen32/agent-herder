@@ -430,7 +430,6 @@ pub fn snapshot_complete(
 }
 mod lease;
 mod mounted;
-mod send;
 #[cfg(test)]
 mod cooldown_tests;
 impl PassiveReader {

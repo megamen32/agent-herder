@@ -1,7 +1,7 @@
 //! Pure warnings for every chat the sweep skips or cannot decide. The sweep answer counts only
 //! chats that were settled, so each silent skip must come back here as a `warnings` line.
 
-use super::{ChatRecord, NormalizedMessage, tick::{Effect, PROGRESS_TIMEOUT_S}};
+use super::{ChatRecord, NormalizedMessage, live_run::Settled, tick::{Effect, PROGRESS_TIMEOUT_S}};
 use crate::adapters::chatgpt::{
     autopilot_commands::{Command, detect_commands},
     autopilot_loop::Phase,
@@ -9,6 +9,13 @@ use crate::adapters::chatgpt::{
 };
 use super::{baseline, failure_text};
 use std::collections::HashSet;
+
+/// Pure: one warning per step of a chat that failed, with the reason the edge gave. Without it a message that
+/// did not leave is seen nowhere.
+pub fn step_warnings(chat: &str, settled: &Settled) -> Vec<String> {
+    let Settled::Ran(results) = settled else { return Vec::new() };
+    results.iter().filter_map(|result| result.as_ref().err()).map(|error| format!("chat {chat}: {error}")).collect()
+}
 
 /// Pure: a warning for a discovered chat that was not read, or None when it was read.
 /// `chat` None means the account-level listing failed and no chat id is known; `detail` is then the
@@ -167,6 +174,19 @@ pub fn last_stop_warning(chat: &str, record: &ChatRecord, now_s: u64) -> Option<
 mod tests {
     use super::*;
     use crate::adapters::chatgpt::Role;
+
+    #[test]
+    fn step_warnings_table() {
+        let cases = [
+            (Settled::Ran(vec![Ok(()), Err("not sent: busy".into())]), vec!["chat c: not sent: busy"]),
+            (Settled::Ran(vec![Ok(())]), vec![]),
+            (Settled::Conflict, vec![]),
+            (Settled::Disabled, vec![]),
+        ];
+        for (settled, expected) in cases {
+            assert_eq!(step_warnings("c", &settled), expected, "{settled:?}");
+        }
+    }
 
     #[test]
     fn autopilot_visibility_waiting_chats_are_one_summarized_line() {
