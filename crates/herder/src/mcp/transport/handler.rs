@@ -142,13 +142,13 @@ impl ServerHandler for NativeServer {
         let raw_input = Value::Object(request.arguments.clone().unwrap_or_default());
         let deprecated = catalog::legacy_deprecation(&request.name, &raw_input);
         if let Some(deprecated) = &deprecated {
-            eprintln!(
+            crate::application::log_queue::line(format!(
                 "deprecated herder MCP tool caller={:?} tool={} use={} removed_after={}",
                 self.identity.caller(),
                 request.name,
                 deprecated["use"].as_str().unwrap_or("unknown"),
                 deprecated["removed_after"].as_str().unwrap_or("unknown")
-            );
+            ));
         }
         let input = crate::mcp::await_turn::normalize_arguments(&request.name, raw_input);
         let mut parsed = match catalog::dispatch(&request.name, input) {

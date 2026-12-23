@@ -70,7 +70,7 @@ impl WorkflowApplication {
             }
             if job.state == JobState::Interrupted && self.jobs.resume_interrupted(&job.id).is_err()
             {
-                eprintln!("[workflow {}] failed to resume interrupted job", job.id);
+                crate::application::log_queue::line(format!("[workflow {}] failed to resume interrupted job", job.id));
                 continue;
             }
             let Some(result) = job.result.as_ref() else {

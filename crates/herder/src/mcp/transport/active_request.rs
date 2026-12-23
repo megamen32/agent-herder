@@ -28,10 +28,10 @@ impl ActiveRequest {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis();
-            eprintln!(
+            crate::application::log_queue::line(format!(
                 "herder_owner_admission {}",
                 json!({"event":"start","request":request.id,"owner":owner.as_ref(),"caller":request.label.caller,"method":request.label.method,"started_at_ms":started_at_ms})
-            );
+            ));
         }
         request
     }
@@ -66,7 +66,7 @@ impl Drop for ActiveRequest {
             if let Some(code) = self.code.get_mut().unwrap().as_deref() {
                 line["code"] = json!(code);
             }
-            eprintln!("herder_owner_admission {line}");
+            crate::application::log_queue::line(format!("herder_owner_admission {line}"));
         }
     }
 }

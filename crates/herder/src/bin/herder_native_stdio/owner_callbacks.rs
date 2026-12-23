@@ -212,10 +212,10 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
                         if let Ok((tracked, full_reads, elapsed)) = result
                             && tracked > 0
                         {
-                            eprintln!(
+                            herder::application::log_queue::line(format!(
                                 "parent callback event: children={tracked} thread_reads={full_reads} elapsed_ms={}",
                                 elapsed.as_millis()
-                            );
+                            ));
                         }
                         continue;
                     }
@@ -247,10 +247,10 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
                     || full_reads > 0
                     || tick.is_multiple_of(15))
             {
-                eprintln!(
+                herder::application::log_queue::line(format!(
                     "parent callback scan: children={tracked} thread_reads={full_reads} elapsed_ms={}",
                     elapsed.as_millis()
-                );
+                ));
             }
         }
     });

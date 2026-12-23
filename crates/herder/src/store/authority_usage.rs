@@ -40,7 +40,7 @@ static SITES: LazyLock<Mutex<Sites>> = LazyLock::new(Default::default);
 pub(super) fn note(site: &std::panic::Location<'_>, held: Duration) {
     let site = format!("{}:{}", site.file().rsplit('/').next().unwrap_or(""), site.line());
     if let Some(line) = record(&SITES, site, held, Instant::now()) {
-        eprintln!("{line}");
+        crate::application::log_queue::line(line);
     }
 }
 

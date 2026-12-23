@@ -336,7 +336,7 @@ impl Reservation {
             let s = state.stats;
             if (s.reader_opens + s.writer_opens + s.reuses).is_multiple_of(1024) {
                 drop(state);
-                eprintln!(
+                crate::application::log_queue::line(format!(
                     "authority operation=pool reader_opens={} writer_opens={} reuses={} waits={} timeouts={} writer_try_busy={}",
                     s.reader_opens,
                     s.writer_opens,
@@ -344,7 +344,7 @@ impl Reservation {
                     s.waits,
                     s.timeouts,
                     s.writer_try_busy
-                );
+                ));
             }
             db
         } else {
@@ -505,7 +505,7 @@ fn slow_line(
 fn slow(operation: &str, role: Role, start: Instant, site: Option<&std::panic::Location<'_>>) {
     let elapsed = start.elapsed();
     if elapsed >= SLOW {
-        eprintln!("{}", slow_line(operation, role, elapsed.as_millis(), site));
+        crate::application::log_queue::line(slow_line(operation, role, elapsed.as_millis(), site));
     }
 }
 

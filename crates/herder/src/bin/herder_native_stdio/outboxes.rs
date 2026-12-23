@@ -289,7 +289,7 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
     };
     tokio::spawn(async move {
         let _watch = watch(inbox.clone(), receipts.clone())
-            .inspect_err(|_| eprintln!("outbox event source unavailable; using automation ticks"));
+            .inspect_err(|_| herder::application::log_queue::line(format!("outbox event source unavailable; using automation ticks")));
         let store = FileStorage::new(&inbox);
         let mut cursor = 0;
         let mut due = 0;
@@ -313,7 +313,7 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
                             .await
                             .is_err()
                     {
-                        eprintln!("deferred inbox reconciliation failed");
+                        herder::application::log_queue::line(format!("deferred inbox reconciliation failed"));
                     }
                 },
                 async {
@@ -321,7 +321,7 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
                         && receipts.exists()
                         && notices::drain(&receipts, &home).await.is_err()
                     {
-                        eprintln!("completion receipt reconciliation failed");
+                        herder::application::log_queue::line(format!("completion receipt reconciliation failed"));
                     }
                 }
             );

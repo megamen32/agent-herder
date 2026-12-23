@@ -336,7 +336,7 @@ where
                             "refused:not_sent"
                         }
                         Err(error) => {
-                            eprintln!("[deliver {}] refused: {error:?}", session.0);
+                            crate::application::log_queue::line(format!("[deliver {}] refused: {error:?}", session.0));
                             refusal_reason(&error)
                         }
                         Ok(other) => super::super::blocked_reason::log_blocked(&session.0, &other),

@@ -138,7 +138,7 @@ impl Edges for Production<'_> {
     /// admitted has nothing to stop.
     async fn stop(&self, run_key: &str, reason: &str) -> Result<(), String> {
         // The cancel below does not carry the reason; the log keeps it for the job that ends as cancelled.
-        eprintln!("[autopilot {run_key}] run stopped: {reason}");
+        crate::application::log_queue::line(format!("[autopilot {run_key}] run stopped: {reason}"));
         let jobs = self.app.jobs.live().map_err(|error| error.to_string())?;
         let Some(job) = jobs
             .iter()

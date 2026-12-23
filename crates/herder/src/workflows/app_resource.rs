@@ -233,7 +233,7 @@ impl WorkflowApplication {
             true
         });
         let Some(journal) = claimed_journal.filter(|_| matches!(persisted, Ok(true))) else {
-            eprintln!("[workflow {id}] discarded stale poll for {key}");
+            crate::application::log_queue::line(format!("[workflow {id}] discarded stale poll for {key}"));
             return;
         };
         let application = self.clone_for_task();

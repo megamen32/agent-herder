@@ -166,7 +166,7 @@ impl ScopedTaskServer {
                 .and_then(Value::as_str)
                 .unwrap_or("delivery_refused");
             // The outbox keeps a short class; the owner's log keeps the exact code.
-            eprintln!("parent callback delivery refused: {code}");
+            crate::application::log_queue::line(format!("parent callback delivery refused: {code}"));
             return Err(match code {
                 "idempotency_conflict" => "idempotency_conflict",
                 "delivery_blocked" => "delivery_blocked",

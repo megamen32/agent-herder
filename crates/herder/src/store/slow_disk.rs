@@ -130,3 +130,48 @@ fn a_full_log_is_moved_into_the_database_without_the_writer() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// The service's stderr is the journal, on the same disk: a full pipe there
+/// must not stop the pool, which reports a late request under its own lock.
+/// Runs itself again as a child whose stderr nobody reads.
+#[test]
+fn a_stuck_journal_does_not_hold_the_pool() {
+    const NAME: &str = "store::slow_disk::a_stuck_journal_does_not_hold_the_pool";
+    if std::env::var_os("HERDER_STUCK_STDERR").is_some() {
+        let (_root, path, _gate) = v4_fixture();
+        owner_store(&path);
+        unsafe {
+            let flags = libc::fcntl(2, libc::F_GETFL);
+            libc::fcntl(2, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            while libc::write(2, [b'.'; 512].as_ptr().cast(), 512) > 0 {}
+            while libc::write(2, b".".as_ptr().cast(), 1) > 0 {}
+            libc::fcntl(2, libc::F_SETFL, flags);
+        }
+        let store = authority::store(&path);
+        let holder = store.writer(Wait::Try).unwrap();
+        assert!(store.writer(Wait::bounded(Duration::from_millis(300))).is_err());
+        drop(holder);
+        store.writer(Wait::Try).unwrap();
+        std::process::exit(0);
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture"])
+        .env("HERDER_STUCK_STDERR", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.is_some_and(|status| status.success()), "the pool waited for the journal: {status:?}");
+}

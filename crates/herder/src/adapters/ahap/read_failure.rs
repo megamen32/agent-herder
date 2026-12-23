@@ -26,10 +26,10 @@ impl State {
         self.poison();
         let exited = matches!(self.child.try_wait(), Ok(Some(_)));
         self.timeout_reaped = exited && !matches!(method, "initialize" | "init");
-        eprintln!(
+        crate::application::log_queue::line(format!(
             "ahap: rpc_timeout method={method} pid={} exited={exited} outcome=unknown",
             self.child.id()
-        );
+        ));
         if safe_read(method) {
             AhapError::Read(ReadFailure::RpcTimeout)
         } else {
@@ -79,7 +79,7 @@ fn the_remote_line_carries_codes_and_never_the_message() {
 
 impl ReadFailure {
     pub(super) fn remote(error: &Value) -> Self {
-        eprintln!("ahap: remote read error {}", remote_line(error));
+        crate::application::log_queue::line(format!("ahap: remote read error {}", remote_line(error)));
         match error["data"]["error"].as_str() {
             Some("rate_limited") => Self::RateLimited(error["data"]["retry_after_ms"].as_u64()),
             Some("identity_mismatch") => Self::Identity,

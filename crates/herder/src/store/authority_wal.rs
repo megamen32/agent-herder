@@ -35,7 +35,7 @@ fn mover() -> &'static mpsc::SyncSender<()> {
             }
         });
         if let Err(error) = spawned {
-            eprintln!("authority operation=checkpoint error={error}");
+            crate::application::log_queue::line(format!("authority operation=checkpoint error={error}"));
         }
         tx
     })

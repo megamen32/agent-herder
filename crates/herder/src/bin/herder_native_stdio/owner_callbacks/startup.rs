@@ -12,7 +12,7 @@ pub(super) fn start(bindings: &Weak<Vec<BoundOwner>>) {
                 .and_then(|authority| authority.enable_wal())
                 .is_err()
             {
-                eprintln!("authority: WAL unavailable; retaining current journal mode");
+                herder::application::log_queue::line(format!("authority: WAL unavailable; retaining current journal mode"));
             }
         }
     }

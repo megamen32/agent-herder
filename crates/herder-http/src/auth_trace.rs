@@ -39,7 +39,7 @@ impl RequestId {
         if let Some(id) = client_id.filter(|id| is_public_client_id(id)) {
             event["client_id"] = json!(id);
         }
-        eprintln!("herder-http auth_trace {event}");
+        herder::application::log_queue::line(format!("herder-http auth_trace {event}"));
         response
     }
 }
