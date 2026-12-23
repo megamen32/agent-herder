@@ -1,7 +1,7 @@
 //! Commit the returned record via chat CAS before consuming the new intents.
 //! Pending intents are for reconciliation by key, never a request to resend.
 use super::{
-    Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, baseline::{self, with_entry}, declared::{claims_end, refresh},
+    Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, baseline::{self, with_entry}, declared::{Brief, claims_end, refresh},
     detect_commands, finish, prompts,
     roles::{self, Reservation},
 };
@@ -46,6 +46,9 @@ pub struct Run {
     /// When the run's command was written, once a read has shown it.
     #[serde(default)]
     pub command_ms: Option<i64>,
+    /// What herder saw itself about the last result (`facts::collect`).
+    #[serde(default)]
+    pub facts: Option<serde_json::Value>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Intent {
@@ -114,7 +117,7 @@ pub enum Observation<'a> {
         /// Cursor for a chat that has no cursor yet (see `baseline::entry_for`). None keeps the
         /// first-observation exemption of the history.
         entry_cursor: Option<String>,
-        declared: Option<&'a crate::application::coordination::channel::Goal>,
+        declared: Option<Brief<'a>>,
     },
 }
 
@@ -368,7 +371,7 @@ fn reserve(
         callback: callback.map(str::to_owned),
         reservation: roles.clone(),
         progress: None,
-        declared: None, command_ms: None,
+        declared: None, command_ms: None, facts: None,
     });
     chat.roles = Some(roles.clone());
     true
@@ -473,7 +476,7 @@ fn observe_turn(
 /// Pure: the leader's review of the run's last result.
 fn ask_leader(run: &Run, hint: Option<&str>, goal: &str, result_id: String) -> Effect {
     let sent: Vec<_> = run.state.corrections.iter().filter(|c| c.confirmed).map(|c| c.text.as_str()).collect();
-    let prompt = review_context(Some(goal), Some(&run.result), &sent, hint, &run.human, MAX_CORRECTIONS.saturating_sub(run.state.correction_count), run.declared.as_ref());
+    let prompt = review_context(Some(goal), Some(&run.result), &sent, hint, &run.human, MAX_CORRECTIONS.saturating_sub(run.state.correction_count), run.declared.as_ref(), run.facts.as_ref());
     let prompt = if run.state.owner_stop_refused { format!("{OWNER_STOP_REFUSED}\n\n{prompt}") } else { prompt };
     Effect::AskLeader { result_id, session: run.reservation.leader.clone(), prompt }
 }

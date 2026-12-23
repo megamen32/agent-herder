@@ -93,7 +93,7 @@ pub fn observe<'a>(
     runs: &[RunView],
     jitter_ms: u64,
     entry_cursor: Option<String>,
-    declared: Option<&'a crate::application::coordination::channel::Goal>,
+    declared: Option<super::declared::Brief<'a>>,
 ) -> Observation<'a> {
     match reading {
         Ok(Some(snapshot)) => Observation::View {

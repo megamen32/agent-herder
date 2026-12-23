@@ -9,7 +9,7 @@ use super::{
     chat_run,
     edge::{self, WorkflowEdge},
     DiscoveryEdge,
-    declared::{self, Declared},
+    declared::{self, Brief, Declared}, facts,
     live, live_run,
     production_ask,
     roles::Reservation,
@@ -101,12 +101,13 @@ pub async fn run_account(
     warnings.extend(goal_warnings);
     let mut settled = 0usize;
     for chat in &owed {
-        let (ran, chat_warnings) = settle(app, definition, account, &port, identity, chat, &Ok(None), None, &runs, at_ms, now_ms).await?;
+        let (ran, chat_warnings) = settle(app, definition, account, &port, identity, chat, &Ok(None), Brief::default(), &runs, at_ms, now_ms).await?;
         warnings.extend(chat_warnings);
         settled += usize::from(ran);
     }
     for chat in &plan {
-        let activity = listed.iter().find(|row| &row.session_ref == chat).map(|row| row.last_activity_ms);
+        let row = listed.iter().find(|row| &row.session_ref == chat);
+        let activity = row.map(|row| row.last_activity_ms);
         let known = records.iter().find(|record| &record.chat == chat);
         let needed = known.map_or_else(Vec::new, |record| {
             session_pages::needed_cursors(record.cursor.as_deref(), record.runtime.run.as_ref().map(|run| run.cursor.as_str()))
@@ -126,10 +127,17 @@ pub async fn run_account(
                 Ok(Some(snapshot))
             }
         };
+        let goal = goals.get(chat);
+        let seen = match &reading {
+            Ok(Some(snapshot)) if facts::due(known, snapshot) => {
+                facts::collect(row.and_then(|row| row.cwd.as_deref()), &facts::claimed_text(snapshot, goal.map(|declared| &declared.goal))).await
+            }
+            _ => None,
+        };
         let read_ok = matches!(reading, Ok(Some(_)));
-        let (ran, chat_warnings) = settle(app, definition, account, &port, identity, chat, &reading, goals.get(chat), &runs, at_ms, now_ms).await?;
+        let (ran, chat_warnings) = settle(app, definition, account, &port, identity, chat, &reading, Brief { goal: goal.map(|declared| &declared.goal), facts: seen.as_ref() }, &runs, at_ms, now_ms).await?;
         warnings.extend(chat_warnings);
-        if let (Some(channels), Some(declared)) = (channels, goals.get(chat)) {
+        if let (Some(channels), Some(declared)) = (channels, goal) {
             warnings.extend(goal_verdict(app, channels, account, chat, declared, records.iter().find(|record| &record.chat == chat), now_ms));
         }
         if ran && read_ok && let Some(activity) = activity {
@@ -151,7 +159,7 @@ async fn settle(
     identity: &ConnectionIdentity,
     chat: &str,
     reading: &Result<Option<crate::adapters::chatgpt::passive::ConversationSnapshot>, crate::adapters::chatgpt::passive::PassiveError>,
-    declared: Option<&Declared>,
+    brief: Brief<'_>,
     runs: &[RunView],
     baseline_ms: u64,
     now_ms: u64,
@@ -177,7 +185,7 @@ async fn settle(
     let others = tick_edge::other_reservations(&app.workflows, &edge::key(&account.profile, chat)).map_err(|error| error.to_string())?;
     let callback = account.callback.as_deref();
     let settled = live_run::run_once_with(true, &edge, &edges, &account.profile, chat, now_ms, true, |record| {
-        tick_loop::observe(record, reading, &roles, &others, callback, runs, 0, entry.clone(), declared.map(|declared| &declared.goal))
+        tick_loop::observe(record, reading, &roles, &others, callback, runs, 0, entry.clone(), Some(brief))
     })
     .await
     .map_err(|error| error.to_string())?;

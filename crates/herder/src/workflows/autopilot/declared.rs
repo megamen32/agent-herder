@@ -19,6 +19,13 @@ pub struct Declared {
     pub goal: Goal,
 }
 
+/// What a tick knows about the executor's claims: the declared goal and the facts herder collected.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Brief<'a> {
+    pub goal: Option<&'a Goal>,
+    pub facts: Option<&'a Value>,
+}
+
 /// Effect: the declared goal of every session, the latest one when a session has several. A topic that
 /// cannot be read is skipped with a warning: the run goes on without the claim.
 pub fn load(store: &ChannelStore) -> (BTreeMap<String, Declared>, Vec<String>) {
@@ -73,11 +80,13 @@ pub fn claims_end(run: &Run) -> bool {
     run.declared.as_ref().is_some_and(|claim| claim["state"] == "done" || claim["state"] == "blocked")
 }
 
-/// The run's claim from the last read. The time of the command is kept: a later window may start after it.
-pub fn refresh(run: &mut Run, goal: Option<&Goal>, messages: &[NormalizedMessage], command_id: &str) {
+/// The run's claim and facts from the last read. The time of the command is kept: a later window may start after it.
+pub fn refresh(run: &mut Run, brief: Option<Brief>, messages: &[NormalizedMessage], command_id: &str) {
     let seconds = messages.iter().find(|m| m.id == command_id).and_then(|m| m.create_time);
     run.command_ms = run.command_ms.or(seconds.map(|seconds| (seconds * 1000.0) as i64));
-    run.declared = claim(goal, run.command_ms);
+    let brief = brief.unwrap_or_default();
+    run.declared = claim(brief.goal, run.command_ms);
+    run.facts = brief.facts.cloned();
 }
 
 /// Pure: what the tick decided about the executor's goal. A correction returns a closed or blocked goal

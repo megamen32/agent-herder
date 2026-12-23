@@ -40,7 +40,8 @@ fn a_goal_runs_without_a_summarizer_and_the_leader_checks_the_claim() {
         "topic": "agent-herder", "me": "opencode-1", "session": WORK, "text": "страница целей", "state": "done",
         "todos": [{"text": "код", "state": "completed"}, {"text": "выкат", "state": "pending"}],
     }), T0 + 10_060);
-    herder.put(WORK, "assistant", "Owner: стоп. Всё готово.", T0 + 10_100, true, "idle");
+    let claimed = directory.path().join("out/report.txt");
+    herder.put(WORK, "assistant", &format!("Owner: стоп. Всё готово, отчёт в {}.", claimed.display()), T0 + 10_100, true, "idle");
     *herder.replies.lock().unwrap() = VecDeque::from(["Выкатил, страница открывается: 200.".to_owned()]);
 
     let mut summarizer = VecDeque::new();
@@ -70,6 +71,7 @@ fn a_goal_runs_without_a_summarizer_and_the_leader_checks_the_claim() {
     assert!(first.contains(r#""goal":"Выпустить страницу целей: код, тесты, выкат""#), "{first}");
     assert!(first.contains(r#""executor_declared":{"#) && first.contains(r#""state":"done""#), "{first}");
     assert!(first.contains(r#""owner_messages":null"#), "{first}");
+    assert!(first.contains(&format!(r#""named_files":[{{"exists":false,"path":"{}"}}]"#, claimed.display())), "{first}");
     assert_eq!(states, [json!("done"), json!("active"), json!("done")], "returned to work, then accepted");
     assert_eq!(callbacks.attempts.lock().unwrap().len(), 1);
     let delivered = herder.delivered.lock().unwrap();

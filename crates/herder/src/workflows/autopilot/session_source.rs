@@ -18,6 +18,8 @@ pub const CALLBACK_ATTEMPTS: u32 = 10;
 pub struct Listed {
     pub session_ref: String,
     pub last_activity_ms: u64,
+    /// The folder the session was opened in.
+    pub cwd: Option<String>,
 }
 
 /// Pure: an RFC 3339 timestamp as milliseconds since the epoch. None for anything else.
@@ -34,7 +36,7 @@ pub fn listed_of(list: &Value) -> Vec<Listed> {
         .filter_map(|row| {
             let session_ref = row["session_ref"].as_str().filter(|value| !value.is_empty())?;
             let last_activity_ms = last_activity_ms(row["lastActivity"].as_str()?)?;
-            Some(Listed { session_ref: session_ref.to_owned(), last_activity_ms })
+            Some(Listed { session_ref: session_ref.to_owned(), last_activity_ms, cwd: row["cwd"].as_str().map(str::to_owned) })
         })
         .collect()
 }
@@ -215,7 +217,7 @@ mod tests {
     use serde_json::json;
 
     fn listed(name: &str, at: u64) -> Listed {
-        Listed { session_ref: name.into(), last_activity_ms: at }
+        Listed { session_ref: name.into(), last_activity_ms: at, cwd: None }
     }
 
     fn ids(values: &[&str]) -> Vec<String> {

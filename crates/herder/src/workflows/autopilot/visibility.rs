@@ -334,7 +334,7 @@ mod tests {
                     summarizer: "s".into(),
                     leader: "l".into(),
                 },
-                progress: None, declared: None, command_ms: None,
+                progress: None, declared: None, command_ms: None, facts: None,
             }),
             ..Runtime::default()
         };
@@ -359,7 +359,7 @@ mod tests {
                     summarizer: "s".into(),
                     leader: "l".into(),
                 },
-                progress: None, declared: None, command_ms: None,
+                progress: None, declared: None, command_ms: None, facts: None,
             }),
             pending,
             ..Runtime::default()
