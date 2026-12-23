@@ -40,6 +40,7 @@ pub(super) fn step(
         Decision::Continue if !policy::spaced(turn.now, s.auto.sent_at) => Ok(Step::Retry),
         Decision::Continue => {
             warn("snapshot_unobserved_continue");
+            crate::application::log_queue::line(format!("INFO stall watchdog: continuation path=blind session=…{} answer=-", super::auto_continue::session_tail(&turn.session)));
             let key = continuation_key(turn, intent);
             // Debounce: the next blind continuation needs the full run of skips again.
             s.failures = 0;

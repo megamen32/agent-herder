@@ -70,6 +70,9 @@ struct State {
     unbound: Option<(u64, String)>,
     #[serde(default)]
     auto: crate::domain::auto_continue::History,
+    /// Digest of the answer a continuation was last sent after. Kept across a restart; it only forbids (see `may_continue_on`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent_for: Option<String>,
 }
 
 impl AutomationTick for WaitAutomationApplication {
@@ -366,9 +369,10 @@ impl WaitAutomationApplication {
         {
             // A restart (a new generation) must not let go of the time of the last continuation: the spacing of blind
             // continuations holds across it (four ten seconds apart after a restart, live 23.12). A new input starts afresh.
-            let kept = if s.generation != generation { s.auto.sent_at } else { 0 };
+            let (kept, kept_for) = if s.generation != generation { (s.auto.sent_at, s.sent_for.clone()) } else { (0, None) };
             s = State::default();
             s.auto.sent_at = kept;
+            s.sent_for = kept_for;
         }
         s.auto = auto_continue::observe_order(s.auto, order, input_order, w.initial_order);
         s.generation = generation;

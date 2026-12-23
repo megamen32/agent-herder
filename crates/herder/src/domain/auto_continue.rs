@@ -19,6 +19,14 @@ pub const POLL: u64 = 10;
 /// chat after a restart).
 pub const MIN_BETWEEN: u64 = 180;
 
+/// Pure: a continuation may be decided for the answer with this digest: not when one was already sent after exactly this
+/// answer (kept across a restart, which forgets everything else; a rejected send does not count). A new answer is a new turn.
+pub fn may_continue_on(sent_for: Option<&str>, digest: &str, continued: u32) -> bool {
+    // `continued > 0`: this run of the state has continued before, so the ordinary rules (a repeated answer, a failure
+    // marker, the limit) decide; the memory forbids only what a restart made look like a first continuation.
+    sent_for != Some(digest) || continued > 0
+}
+
 /// Pure: a continuation may be decided now, given when the last one was (0: never).
 pub fn spaced(now: u64, sent_at: u64) -> bool {
     sent_at == 0 || now.saturating_sub(sent_at) >= MIN_BETWEEN
@@ -552,5 +560,27 @@ mod spacing_tests {
         assert_eq!(sends, 1);
         // A new turn later still continues.
         assert!(spaced(1_000 + MIN_BETWEEN + POLL, history.sent_at));
+    }
+
+    /// A restart in the middle: the state is saved and read back, the generation changes (all else is forgotten, the answer
+    /// a continuation was sent after is kept): four passes with one answer send nothing when a continuation was sent before
+    /// the restart, and once when none was; a new answer continues at once.
+    #[test]
+    fn after_a_restart_four_passes_with_one_answer_send_once_or_never_and_a_new_answer_at_once() {
+        for (before, expected) in [(true, 0), (false, 1)] {
+            let mut sent_for: Option<String> = before.then(|| "answer-1".to_owned());
+            let mut sends = 0;
+            for _ in 0..4 {
+                if may_continue_on(sent_for.as_deref(), "answer-1", 0) {
+                    sends += 1;
+                    sent_for = Some("answer-1".to_owned());
+                }
+                sent_for = serde_json::from_str(&serde_json::to_string(&sent_for).unwrap()).unwrap();
+            }
+            assert_eq!(sends, expected, "continued before the restart: {before}");
+            assert!(may_continue_on(sent_for.as_deref(), "answer-2", 0), "a new answer is a new turn");
+        }
+        assert!(may_continue_on(None, "answer-1", 0), "an old state without the field reads as empty");
+        assert!(may_continue_on(Some("answer-1"), "answer-1", 1), "the same run's own rules decide a repeated answer");
     }
 }
