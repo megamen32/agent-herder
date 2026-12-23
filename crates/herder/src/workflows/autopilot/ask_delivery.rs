@@ -67,8 +67,8 @@ fn cause(refusal: &Value) -> String {
 }
 
 /// Pure: one warning per pending ask whose latest attempt ended without being sent or answered.
-/// A not-sent attempt says whether the next minute retries it; an unknown one says it is not resent.
-pub fn warnings(chat: &str, pending: &[Intent], runs: &[RunView]) -> Vec<String> {
+/// A not-sent attempt says when it is retried; an unknown one says it is not resent.
+pub fn warnings(chat: &str, pending: &[Intent], runs: &[RunView], now_ms: u64) -> Vec<String> {
     pending
         .iter()
         .filter(|intent| intent.receipt.is_none() && is_ask(&intent.effect))
@@ -81,8 +81,9 @@ pub fn warnings(chat: &str, pending: &[Intent], runs: &[RunView]) -> Vec<String>
             Some(match delivery_of(latest.phase, &latest.dispatches) {
                 Delivery::NotSent => match ask_run::next_attempt(runs, &intent.key) {
                     Some(next) => format!(
-                        "chat {chat}: ask {} not sent ({cause}); attempt {next} on the next minute",
-                        intent.key
+                        "chat {chat}: ask {} not sent ({cause}); attempt {next} {}",
+                        intent.key,
+                        when(ask_run::retry_wait_min(runs, &intent.key, now_ms))
                     ),
                     None => format!(
                         "chat {chat}: ask {} not sent ({cause}) after {} attempts; not retried",
@@ -97,6 +98,11 @@ pub fn warnings(chat: &str, pending: &[Intent], runs: &[RunView]) -> Vec<String>
             })
         })
         .collect()
+}
+
+/// Pure: when the next attempt goes, in the words of a warning.
+fn when(wait_min: u64) -> String {
+    if wait_min <= 1 { "on the next minute".into() } else { format!("in {wait_min} min") }
 }
 
 fn is_ask(effect: &Effect) -> bool {
@@ -214,12 +220,13 @@ mod tests {
             args: ask_run::ask_args(&ask, number),
             result: Value::Null,
             dispatches,
+            updated_ms: 0,
         }
     }
 
     #[test]
     fn autopilot_ask_delivery_warning_table() {
-        let cases: [(&str, Vec<Intent>, Vec<RunView>, Vec<&str>); 8] = [
+        let cases: [(&str, Vec<Intent>, Vec<RunView>, Vec<&str>); 9] = [
             ("open run has no warning", vec![ask_intent("k", None)], vec![run("k", 1, Phase::Open, vec![])], vec![]),
             ("answered ask has no warning", vec![ask_intent("k", None)], vec![run("k", 1, Phase::Completed, vec![])], vec![]),
             ("receipt already taken", vec![ask_intent("k", Some("r"))], vec![run("k", 1, Phase::Ended, vec![refused()])], vec![]),
@@ -238,12 +245,14 @@ mod tests {
             (
                 "not sent, attempts used up",
                 vec![ask_intent("k", None)],
-                vec![
-                    run("k", 1, Phase::Ended, vec![refused()]),
-                    run("k", 2, Phase::Ended, vec![refused()]),
-                    run("k", 3, Phase::Ended, vec![refused()]),
-                ],
-                vec!["chat c: ask k not sent (delivery_refused: mode_requires_idle) after 3 attempts; not retried"],
+                (1..=9).map(|number| run("k", number, Phase::Ended, vec![refused()])).collect(),
+                vec!["chat c: ask k not sent (delivery_refused: mode_requires_idle) after 9 attempts; not retried"],
+            ),
+            (
+                "not sent, a later attempt says its pause",
+                vec![ask_intent("k", None)],
+                (1..=4).map(|number| run("k", number, Phase::Ended, vec![refused()])).collect(),
+                vec!["chat c: ask k not sent (delivery_refused: mode_requires_idle); attempt 5 in 7 min"],
             ),
             (
                 "refused then landed in the same run is an unknown outcome",
@@ -259,7 +268,7 @@ mod tests {
             ),
         ];
         for (name, pending, runs, expected) in cases {
-            assert_eq!(warnings("c", &pending, &runs), expected, "{name}");
+            assert_eq!(warnings("c", &pending, &runs, 0), expected, "{name}");
         }
     }
 }

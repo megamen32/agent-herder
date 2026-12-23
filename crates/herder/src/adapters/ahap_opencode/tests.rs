@@ -170,6 +170,10 @@ for line in sys.stdin:
  elif m=='createSessionWithOptions':
   with open(os.environ['TRACE']+'.create','w') as f:json.dump(p['options'],f)
   v={'id':session,'harness':harness}
+ elif m=='createSession' and os.environ['MODE']=='create_not_submitted':
+  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'error':{'code':-32000,'message':'cwd is not a registered project','data':{'outcome':'not_submitted','admitted':False,'notSubmitted':True,'retryable':False,'reason':'cwd /x не зарегистрирован как проект'}}}),flush=True);continue
+ elif m=='createSession' and os.environ['MODE']=='create_error_without_proof':
+  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'error':{'code':-32602,'message':'invalid create settings'}}),flush=True);continue
  elif m=='createSession':
   with open(os.environ['TRACE']+'.create','w') as f:json.dump(p['options'],f)
   v={'id':session,'harness':harness}
@@ -392,4 +396,27 @@ async fn a_chatgpt_status_read_that_fails_leaves_the_queued_send_open() {
         let start = crate::domain::adapter::SendCommand { mode: SendMode::Start };
         assert!(crate::domain::adapter::decide_send(&snapshot, &start).is_err(), "no guess that the chat is idle");
     }
+}
+
+/// The runner proves non-admission in error.data: the create is definitely not sent,
+/// and the caller gets the runner's reason instead of an unknown outcome.
+#[test]
+fn a_create_refused_with_not_submitted_proof_is_definitely_not_sent_with_reason() {
+    let (_fixture, adapter) = setup("create_not_submitted");
+    assert_eq!(
+        adapter.create_root_bounded("key", ""),
+        Err(SubmitError::DefinitelyNotSent {
+            reason: "cwd /x не зарегистрирован как проект".into(),
+        })
+    );
+}
+
+/// Without the complete not-submitted proof the same refusal stays an unknown outcome.
+#[test]
+fn a_create_error_without_not_submitted_proof_stays_unknown() {
+    let (_fixture, adapter) = setup("create_error_without_proof");
+    assert!(matches!(
+        adapter.create_root_bounded("key", ""),
+        Err(SubmitError::OutcomeUnknown { receipt: None, .. })
+    ));
 }

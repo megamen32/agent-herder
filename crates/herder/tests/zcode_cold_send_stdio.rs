@@ -74,6 +74,7 @@ fn a_refused_attach_keeps_the_owned_draft_for_the_next_send() {
         Scenario { fail_read_at: Some(3), ..Scenario::default() },
     );
     let cwd = fixture.cwd.to_str().unwrap();
+    register_projects(&fixture.server_root(), &[("proj-work", cwd)]);
     let create = json!({"jsonrpc":"2.0","id":5,"method":"createSession","params":{"options":{"cwd":cwd,"name":"draft"}}});
     let automated = json!({"inputId":"d1","message":"hi","queue":true,"origin":"automation"});
     let (_, replies) = run_writer(

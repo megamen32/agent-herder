@@ -32,7 +32,12 @@ fn create_refused_before_write_is_durable_rejected() {
         )
         .unwrap();
     assert_eq!(state, "rejected", "create result: {outcome:?}");
-    assert_eq!(outcome, CreateResult::DefinitelyNotSent);
+    assert_eq!(
+        outcome,
+        CreateResult::DefinitelyNotSent {
+            reason: "fixture before write".into()
+        }
+    );
     let diagnostic: String = db
         .query_row(
             "SELECT result_json FROM tasks WHERE task_id='rejected-task'",
@@ -80,7 +85,12 @@ fn create_refused_before_write_is_durable_rejected() {
             },
         )
         .unwrap();
-    assert_eq!(next, CreateResult::DefinitelyNotSent);
+    assert_eq!(
+        next,
+        CreateResult::DefinitelyNotSent {
+            reason: "fixture before write".into()
+        }
+    );
     assert_eq!(control.1.load(Ordering::SeqCst), 2);
 }
 

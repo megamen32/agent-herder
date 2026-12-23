@@ -40,6 +40,12 @@ impl Account {
             leader: self.leader.clone(),
         }
     }
+
+    /// Pure: the roles of one chat. The chat is its own worker, so the chats of an account run side by side:
+    /// they share only the summarizer and the leader, whose questions queue per session.
+    pub fn chat_reservation(&self, chat: &str) -> Reservation {
+        Reservation { worker: chat.to_owned(), ..self.reservation() }
+    }
 }
 
 /// Pure: `Running` while the newest assistant message is still streaming; everything else is
@@ -62,14 +68,22 @@ pub fn is_ask(effect: &Effect) -> bool {
 }
 
 /// Pure: a pending ask that may be admitted now: it was never admitted (usually because its
-/// session head was busy), or its last attempt ended known not sent (`ask_run::next_attempt`).
-pub fn redrive_asks(pending: &[Intent], runs: &[RunView]) -> Vec<Step> {
+/// session head was busy), or its last attempt ended known not sent and its pause is over (`ask_run::retry_due`).
+pub fn redrive_asks(pending: &[Intent], runs: &[RunView], now_ms: u64) -> Vec<Step> {
     pending
         .iter()
         .filter(|intent| intent.receipt.is_none() && is_ask(&intent.effect))
-        .filter(|intent| ask_run::next_attempt(runs, &intent.key).is_some())
+        .filter(|intent| ask_run::retry_due(runs, &intent.key, now_ms))
         .map(executor::step)
         .collect()
+}
+
+/// Pure: the asks of a chat to admit on this tick. A run a human is ending asks nothing more.
+pub fn redrive(record: &ChatRecord, runs: &[RunView], now_ms: u64) -> Vec<Step> {
+    if record.active.as_ref().is_some_and(|active| active.off_requested) {
+        return Vec::new();
+    }
+    redrive_asks(&record.runtime.pending, runs, now_ms)
 }
 
 /// Pure: the first pending ask whose run completed, as the tick receipt for this sweep.
@@ -158,6 +172,7 @@ mod tests {
             args: ask_run::ask_args(&ask, 1),
             result,
             dispatches: Vec::new(),
+            updated_ms: 0,
         }
     }
 
@@ -227,14 +242,36 @@ mod tests {
         };
         // Only a never-admitted ask, or one whose last attempt was known not sent, is admitted again.
         assert_eq!(
-            keys(redrive_asks(&pending, &runs)),
+            keys(redrive_asks(&pending, &runs, 0)),
             vec!["ask-behind".to_string(), "ask-not-sent".to_string()],
         );
         // With no run at all, every unanswered ask is admitted again; answered asks and notices are not.
         assert_eq!(
-            keys(redrive_asks(&pending, &[])),
+            keys(redrive_asks(&pending, &[], 0)),
             vec!["ask-behind", "ask-open", "ask-done", "ask-ended", "ask-not-sent", "ask-unknown"],
         );
+    }
+
+    #[test]
+    fn autopilot_tick_loop_redrive_stops_with_the_run() {
+        use crate::workflows::autopilot::{Active, Start};
+        let start = Start { command_id: "c".into(), manual_key: "k".into(), hint: None, goal: None, preceding: Vec::new(), previous_answer: None, blocked_reason: None };
+        let runs = [refused("ask", ask_run::Phase::Ended, json!({"code": "adapter_refused", "effect": "none"}))];
+        for (off_requested, expected) in [(false, 1), (true, 0)] {
+            let mut record = ChatRecord::new("p", "c");
+            record.active = Some(Active { start: start.clone(), off_requested, run_id: None });
+            record.runtime.pending = vec![intent("ask", ask_effect("s"), None)];
+            assert_eq!(redrive(&record, &runs, 0).len(), expected, "off_requested={off_requested}");
+        }
+    }
+
+    #[test]
+    fn autopilot_tick_loop_chats_of_an_account_have_their_own_worker() {
+        let account = Account {
+            profile: "p".into(), account: "a".into(), worker: "w".into(), summarizer: "sum".into(), leader: "lead".into(),
+            callback: None, instance: None,
+        };
+        assert_eq!(account.chat_reservation("chat"), reservation("chat"));
     }
 
     #[test]

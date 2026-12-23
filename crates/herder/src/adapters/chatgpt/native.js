@@ -205,7 +205,7 @@ async function chatGptNative(operation, request) {
     }
   };
   const list = async (offset, limit) => {
-    if (page && offset === 0 && (performance.now() < passive.maxAge || passive.sidebar)) {
+    if (page && offset === 0 && (performance.now() < passive.maxAge || passive.sidebar || request.listLocalOnly)) {
       const loaders = window.__reactRouterDataRouter?.state?.loaderData;
       const history = Object.values(loaders || {}).find(v => v?.sidebarHistory)?.sidebarHistory;
       if (history?.accountId === account) {
@@ -217,6 +217,8 @@ async function chatGptNative(operation, request) {
         }
       }
     }
+    // A profile of the browser bridge lists the sidebar the page itself loaded; our own `GET /conversations` is not made.
+    if (request.listLocalOnly) fail('cache_miss');
     const data = await get('/backend-api/conversations?offset=' + offset + '&limit=' + limit + '&order=updated');
     if (!Array.isArray(data?.items)) fail('invalid');
     return data;

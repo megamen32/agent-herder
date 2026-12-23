@@ -22,6 +22,7 @@ pub fn run_views(app: &WorkflowApplication) -> Result<Vec<RunView>, String> {
             args: job.metadata.as_ref().map_or(serde_json::Value::Null, |metadata| metadata["args"].clone()),
             result: job.result.clone().unwrap_or(serde_json::Value::Null),
             dispatches: job.result.as_ref().map_or_else(Vec::new, ask_delivery::dispatches_of),
+            updated_ms: job.updated_at_ms,
         })
         .collect())
 }

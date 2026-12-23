@@ -114,6 +114,7 @@ pub(super) fn transport_failure(e: AhapError) -> SubmitError {
     match e {
         AhapError::BrowserSendUnconfirmed(diagnostic) => SubmitError::BrowserOutcomeUnknown(diagnostic),
         AhapError::ChatGptTabLimit(reason) => SubmitError::DefinitelyNotSent { reason },
+        AhapError::NotSubmitted(reason) => SubmitError::DefinitelyNotSent { reason },
         AhapError::CodexInvalidCreateOptions => SubmitError::DefinitelyNotSent {
             reason: "invalid target directory or Codex settings".into(),
         },

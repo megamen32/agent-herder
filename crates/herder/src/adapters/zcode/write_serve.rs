@@ -23,6 +23,8 @@ use crate::application::adapter_lease::{Journal, Step, Store};
 use serde_json::{Value, json};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::sync::Mutex;
 use tokio::runtime::Runtime;
 
 /// Writer methods the combined profile advertises. Their presence in the profile is
@@ -51,6 +53,11 @@ const HOLD_UNWIRED: &str =
     "human-stop hold source is not wired to this process: writes disabled";
 const COLD_ENVELOPE: &str =
     "ZCode запрос не проходит проверку конверта холодной отправки: команда не отправлена.";
+const INVALID: Fault = Fault {
+    code: -32602,
+    message: "Invalid params",
+    data: None,
+};
 const UNFENCED: &str =
     "ZCode журнал изменился во время проверки: команда не отправлена.";
 
@@ -110,7 +117,11 @@ fn verdict_fault(verdict: Verdict) -> Fault {
 
 pub struct Writes {
     instance: ZcodeInstance,
-    cwd: String,
+    /// The process cwd: the fallback of a session that no draft or native row names.
+    default_cwd: String,
+    /// The cwd of every session this process created. A draft leaves `Drafts` once a send takes
+    /// it, and this keeps its directory for the sends after it.
+    created: Mutex<HashMap<String, String>>,
     native: PathBuf,
     store: Store,
     generation: u64,
@@ -134,12 +145,13 @@ impl Writes {
         let dir = config.state_dir.as_deref().ok_or(NO_WRITER_CONTRACT)?;
         let generation = config.generation.ok_or(NO_WRITER_CONTRACT)?;
         let hold = hold.ok_or(HOLD_UNWIRED)?;
-        let cwd = config.cwd.to_str().ok_or(NO_WRITER_CONTRACT)?.to_owned();
+        let default_cwd = config.cwd.to_str().ok_or(NO_WRITER_CONTRACT)?.to_owned();
         let store = Store::new(dir, &config.host, &instance.reference.instance_id)
             .map_err(|_| STORE_UNREADABLE)?;
         Ok(Self {
             instance,
-            cwd,
+            default_cwd,
+            created: Mutex::new(HashMap::new()),
             native: config.native_db.clone(),
             store,
             generation,
@@ -156,7 +168,33 @@ impl Writes {
         if call.method() == "sendMessage" {
             return self.send(rt, drafts, call);
         }
-        self.with_writer(|writer| writer.invoke(rt, drafts, call))
+        let cwd = self.call_cwd(drafts, call)?;
+        let reply = self.with_writer(&cwd, |writer| writer.invoke(rt, drafts, call));
+        if let Some(id) = reply.as_ref().ok().and_then(|v| v["id"].as_str()) {
+            self.created.lock().unwrap().insert(id.to_owned(), cwd);
+        }
+        reply
+    }
+
+    /// The cwd a Writer call runs in: a create names its own directory, every other call runs in
+    /// the directory of its session.
+    fn call_cwd(&self, drafts: &Drafts, call: &Call) -> Result<String, Fault> {
+        if call.method() == "createSession" {
+            let named = call.params.options.as_ref().and_then(|o| o["cwd"].as_str());
+            return Ok(named.unwrap_or(&self.default_cwd).to_owned());
+        }
+        let session = call.params.id.as_deref().unwrap_or_default();
+        self.session_cwd(drafts, session, call.params.cwd.as_deref())
+    }
+
+    /// The directory of one session: its draft, else its native row, else the default. A cwd the
+    /// caller names must be that directory; a mismatch is refused before any native call.
+    fn session_cwd(&self, drafts: &Drafts, session: &str, requested: Option<&str>) -> Result<String, Fault> {
+        let draft = drafts.get(session).map(|(_, _, cwd)| cwd.clone());
+        let created = self.created.lock().unwrap().get(session).cloned();
+        let native = native_directory(&self.native, session);
+        write_route::session_cwd(draft.or(created).as_deref(), native.as_deref(), &self.default_cwd, requested)
+            .map_err(|reason| refused(&reason))
     }
 
     /// Hold for one session. A source that cannot be read refuses with its reason.
@@ -170,12 +208,12 @@ impl Writes {
         human_stop::blocks(&(self.hold)(session))
     }
 
-    fn with_writer<T>(&self, f: impl FnOnce(&Writer<'_>) -> T) -> T {
+    fn with_writer<T>(&self, cwd: &str, f: impl FnOnce(&Writer<'_>) -> T) -> T {
         let crash = |_: &str, _: &str| None::<Crash>;
         let stopped = |session: &str| self.stopped(session);
         let writer = Writer {
             instance: self.instance.clone(),
-            cwd: &self.cwd,
+            cwd,
             native: &self.native,
             lease: &self.store,
             generation: self.generation,
@@ -187,6 +225,10 @@ impl Writes {
     }
 
     fn send(&self, rt: &Runtime, drafts: &mut Drafts, call: &Call) -> Reply {
+        let shape = call.params.options.as_ref().unwrap_or(&Value::Null);
+        if !write_route::delivery_shape(shape) {
+            return Err(INVALID);
+        }
         let journal = self.store.load().map_err(|_| DENIED)?;
         if !write_route::writable(journal.owner, journal.generation, self.generation) {
             return Err(DENIED);
@@ -194,22 +236,23 @@ impl Writes {
         let mut call = call.clone();
         let options = write_route::normalize_options(call.params.options.as_ref().unwrap_or(&Value::Null));
         let session = call.params.id.clone().unwrap_or_default();
+        let cwd = self.session_cwd(drafts, &session, call.params.cwd.as_deref())?;
         // A stopped chat costs no native read: the route refuses it on `held` alone.
         let held = self.held(&session)?;
         let live = if held {
             Live::Ready(None)
         } else {
-            rt.block_on(self.live(&session))
+            rt.block_on(self.live(&session, &cwd))
         };
         let (load, permission) = live.split();
         let plan = write_route::plan(&options, held, permission.as_deref()).map_err(reject)?;
         match write_route::residency(load, COLD_WIRED, &plan) {
             Residency::Refused(reason) => Err(refused(reason)),
-            Residency::ColdHandoff => self.cold(rt, &journal, &session, &options),
+            Residency::ColdHandoff => self.cold(rt, &journal, &session, &options, &cwd),
             Residency::Live => match plan {
                 Plan::Writer => {
                     call.params.options = Some(options);
-                    self.with_writer(|writer| writer.invoke(rt, drafts, &call))
+                    self.with_writer(&cwd, |writer| writer.invoke(rt, drafts, &call))
                 }
                 Plan::Sync {
                     input,
@@ -220,7 +263,7 @@ impl Writes {
                         held,
                         permission: permission.as_deref(),
                     };
-                    self.sync(rt, &journal, &session, &gate, &input, &command, &content)
+                    self.sync(rt, &journal, &session, &cwd, &gate, &input, &command, &content)
                 }
             },
         }
@@ -229,7 +272,7 @@ impl Writes {
     /// Cold Queue handoff, fenced. The send is recorded under the request's envelope key before
     /// the session is restored, so a closed journal costs no lifecycle call. A proven refusal
     /// before the boundary clears the mark; an unknown outcome stays pending.
-    fn cold(&self, rt: &Runtime, journal: &Journal, session: &str, options: &Value) -> Reply {
+    fn cold(&self, rt: &Runtime, journal: &Journal, session: &str, options: &Value, cwd: &str) -> Reply {
         let input = options["inputId"].as_str().unwrap_or_default();
         if cold_handoff::send::repeats(&journal.sessions, input) {
             return Err(refused(write_route::REPEATED_INPUT));
@@ -244,10 +287,10 @@ impl Writes {
         .map_err(|reason| refused(&reason))?;
         // Attachments are checked before the mark and the boundary: a refusal here is proven.
         send_attachments::check(&options["images"]).map_err(|error| refused(&send_attachments::refusal_reason(&error)))?;
-        let mark = cold_key(options, session, &self.cwd).ok_or_else(|| refused(COLD_ENVELOPE))?;
+        let mark = cold_key(options, session, cwd).ok_or_else(|| refused(COLD_ENVELOPE))?;
         let mut outcome = None;
         let fenced = self.store.send(journal, session, &mark, || {
-            let result = self.cold_attempt(rt, journal, session, options);
+            let result = self.cold_attempt(rt, journal, session, options, cwd);
             let receipt = match &result {
                 Ok(reply) => Ok(reply.to_string()),
                 Err(_) => Err(io::Error::other("cold send not accepted")),
@@ -265,7 +308,7 @@ impl Writes {
 
     /// The effect inside the fence: `prepare` restores the session under the lease, then the
     /// queued write runs on that lease. Refusals before the boundary are `Verdict::Refused`.
-    fn cold_attempt(&self, rt: &Runtime, journal: &Journal, session: &str, options: &Value) -> Result<Value, Verdict> {
+    fn cold_attempt(&self, rt: &Runtime, journal: &Journal, session: &str, options: &Value, cwd: &str) -> Result<Value, Verdict> {
         let handoff = Handoff {
             native: &self.native,
             instance: self.instance.clone(),
@@ -277,7 +320,7 @@ impl Writes {
             COLD_WIRED,
             write_route::cold_request(options),
         ))?;
-        self.with_writer(|writer| cold_handoff::send::run(writer, rt, journal, prepared, options))
+        self.with_writer(cwd, |writer| cold_handoff::send::run(writer, rt, journal, prepared, options))
     }
 
     /// A proven refusal before the boundary: the mark is cleared, so the same input can be
@@ -303,6 +346,7 @@ impl Writes {
         rt: &Runtime,
         journal: &Journal,
         session: &str,
+        cwd: &str,
         gate: &Gate<'_>,
         input: &str,
         command: &str,
@@ -312,9 +356,9 @@ impl Writes {
         if journal.sessions.keys().any(|k| k.starts_with(&prefix)) {
             return Err(DENIED);
         }
-        let journal_key = key(input, &self.cwd, &json!(command), &json!(content), &json!("sync"));
-        let mut conn = rt.block_on(self.connect())?;
-        let workspace = write_route::workspace(&self.cwd);
+        let journal_key = key(input, cwd, &json!(command), &json!(content), &json!("sync"));
+        let mut conn = rt.block_on(self.connect(cwd))?;
+        let workspace = write_route::workspace(cwd);
         let mut result = None;
         let settled = self.store.send(journal, session, &journal_key, || {
             let outcome = rt.block_on(send_sync::send_and_await(
@@ -348,8 +392,8 @@ impl Writes {
     /// Residency of the session, read fresh. A runtime that is not ready marks a cold session;
     /// the pending-permission text comes from a loaded runtime. Opening the subscription on a
     /// loaded or a not-ready session crosses no lifecycle boundary (it only reads).
-    async fn live(&self, session: &str) -> Live {
-        match QueueSubscription::open(self.instance.clone(), Path::new(&self.cwd), session).await {
+    async fn live(&self, session: &str, cwd: &str) -> Live {
+        match QueueSubscription::open(self.instance.clone(), Path::new(cwd), session).await {
             Err(ZcodeConnectionError::RemoteRpcError(message))
                 if matches!(
                     cold_continuation::probe_from_remote_error(&message),
@@ -370,16 +414,24 @@ impl Writes {
         }
     }
 
-    async fn connect(&self) -> Result<ZcodeConnection, Fault> {
+    async fn connect(&self, cwd: &str) -> Result<ZcodeConnection, Fault> {
         let mut conn = ZcodeConnection::open(self.instance.clone())
             .await
             .map_err(|_| DENIED)?;
-        if conn.initialize(&self.cwd).await.is_err() {
+        if conn.initialize(cwd).await.is_err() {
             let _ = conn.close().await;
             return Err(DENIED);
         }
         Ok(conn)
     }
+}
+
+/// The session's directory in the native store, read only. `None` when the store or the row is
+/// absent, so the caller falls back to its default.
+fn native_directory(db: &Path, session: &str) -> Option<String> {
+    let db = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    db.query_row("select directory from session where id=?1", [session], |row| row.get::<_, String>(0))
+        .ok()
 }
 
 /// The sync reply. An admitted input carries its native user message id when the local store

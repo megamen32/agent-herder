@@ -3,6 +3,7 @@
 //! docs/design/autopilot-glue.md (ask queue, native submit, callbacks, cancel).
 use super::{
     ask_queue::{self, Ask, Queue, Role},
+    ask_run,
     backoff::{self, Backoff, Poll},
     tick::{Effect, Intent},
 };
@@ -35,11 +36,11 @@ pub fn step(intent: &Intent) -> Step {
         Effect::AskSummarizer { session, prompt, .. } => enqueue(intent, session, Role::Summarizer, prompt),
         Effect::AskLeader { session, prompt, .. } => enqueue(intent, session, Role::Leader, prompt),
         Effect::SendCorrection { text, delivery_key } => Step::Deliver {
-            key: delivery_key.clone(),
+            key: send_key(delivery_key, intent.attempts),
             text: text.clone(),
         },
         Effect::NotifyPaused(reason) => Step::Notify {
-            key: intent.key.clone(),
+            key: send_key(&intent.key, intent.attempts),
             text: pause_text(reason),
         },
         Effect::CallbackClaude { thread, reason } => Step::Callback {
@@ -58,6 +59,13 @@ pub fn step(intent: &Intent) -> Step {
         },
         Effect::Backoff { until } => Step::Wait { until_ms: *until },
     }
+}
+
+/// Pure: the request key of a message after `refused` sends that provably reached nothing. A refused key is
+/// spent (the owner answers it with the same refusal), so each such refusal moves to a new one; an unknown
+/// outcome keeps its key and is only asked about. The first key is the intent's own.
+pub fn send_key(key: &str, refused: u32) -> String {
+    ask_run::run_key(key, refused.saturating_add(1))
 }
 
 fn enqueue(intent: &Intent, session: &str, role: Role, prompt: &str) -> Step {
@@ -126,6 +134,15 @@ mod tests {
         ];
         for (effect, expected) in cases {
             assert_eq!(step(&intent("k", effect)), expected);
+        }
+    }
+
+    #[test]
+    fn autopilot_send_key_table() {
+        for (refused, expected) in [(0, "k"), (1, "k:attempt:2"), (2, "k:attempt:3")] {
+            assert_eq!(send_key("k", refused), expected);
+            let notice = Intent { attempts: refused, ..intent("k", Effect::NotifyPaused("p".into())) };
+            assert_eq!(step(&notice), Step::Notify { key: expected.into(), text: pause_text("p") });
         }
     }
 

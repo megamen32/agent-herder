@@ -190,7 +190,8 @@ pub fn callback_exhausted(attempts: u32) -> bool {
 pub fn receipt_of(response: &Value) -> Option<String> {
     let native = response["native_receipt_id"].as_str().filter(|id| !id.is_empty() && !id.starts_with("queued:"));
     native
-        .map(str::to_owned)
+        // The ChatGPT owner wraps the message id in its receipt marker; a plain id is taken as it is.
+        .and_then(|id| if id.starts_with("ahap-receipt:") { crate::workflows::remote_poll::receipt_message_id(id) } else { Some(id.to_owned()) })
         .or_else(|| response["receipt_message_id"].as_str().and_then(crate::workflows::remote_poll::receipt_message_id))
 }
 
@@ -487,6 +488,8 @@ mod tests {
             (json!({"native_receipt_id": "msg_native"}), Some("msg_native")),
             (json!({"native_receipt_id": "queued:abc"}), None),
             (json!({"native_receipt_id": ""}), None),
+            (json!({"native_receipt_id": marker}), Some("msg_29fd")),
+            (json!({"native_receipt_id": "ahap-receipt:v1:{bad"}), None),
             (json!({"receipt_message_id": marker}), Some("msg_29fd")),
             (json!({"receipt_message_id": "ahap-receipt:v1:{bad"}), None),
             (json!({}), None),
