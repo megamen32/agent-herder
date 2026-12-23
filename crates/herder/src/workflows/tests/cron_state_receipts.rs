@@ -386,7 +386,7 @@ fn immediate_admission_decisions_are_data_only() {
         (JobState::Interrupted, false, true, Stopped),
         (JobState::Failed, false, false, Stopped),
     ] {
-        assert_eq!(immediate_admission_decision(&state, busy, intent), expected);
+        assert_eq!(immediate_admission_decision(state == JobState::Running, busy, intent), expected);
     }
 }
 

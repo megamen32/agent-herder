@@ -8,8 +8,10 @@
 - C02–C05: provider_error, model/digest/retry/timers, exec_receipt, journal (JournalValue, settlement, replay-ответы).
 - C01: пустой крейт `crates/workflows-core` (отдельный `[workspace]`, как `herder-http`), подключён зависимостью к `herder`.
 
+## Квитанционные барьеры
+Перенесены в `workflows_core::receipts` вместе с тестами: допуск внешнего эффекта, снимок намерения до отправки, привязка и подтверждение исхода оператором. Состояние задачи хост передаёт флагом `running`.
+
 ## Осталось
-- Квитанционные барьеры `receipts.rs` (admission, снимок намерения, сверка) перенести в крейт.
 - Живой прогон workflow на проде на сборке с этим крейтом.
 
 ## Порядок C04–C08 (зависимости)

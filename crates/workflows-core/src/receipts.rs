@@ -1,22 +1,27 @@
-use super::*;
+//! Receipt barriers: when an external effect may be dispatched, what is saved
+//! before it, and how an operator confirms the one whose outcome is unknown.
+use crate::exec_receipt::options_hash;
+use crate::journal::{Journal, JournalValue, sequence_journal, stamp_journal, unconfirmed_external_effect};
+use crate::model::PendingCall;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
 #[cfg(test)]
 #[path = "receipts_tests.rs"]
 mod tests;
 
-pub(super) use workflows_core::journal::{journal_has_unconfirmed_effect, unconfirmed_external_effect};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ImmediateAdmissionDecision {
+pub enum ImmediateAdmissionDecision {
     Dispatch,
     Busy,
     Stopped,
     Unconfirmed,
 }
 
-pub(super) fn immediate_admission_decision(
-    state: &JobState, busy: bool, previous_intent: bool,
+pub fn immediate_admission_decision(
+    running: bool, busy: bool, previous_intent: bool,
 ) -> ImmediateAdmissionDecision {
-    if *state != JobState::Running {
+    if !running {
         ImmediateAdmissionDecision::Stopped
     } else if busy {
         ImmediateAdmissionDecision::Busy
@@ -27,7 +32,7 @@ pub(super) fn immediate_admission_decision(
     }
 }
 
-pub(super) fn immediate_intent_snapshot(
+pub fn immediate_intent_snapshot(
     current: Option<&Value>, snapshot: &Value, key: &str, stable_exec_order: bool,
 ) -> Option<Value> {
     let mut result = current.cloned().unwrap_or_else(|| json!({}));
@@ -92,7 +97,7 @@ pub(super) fn immediate_intent_snapshot(
     Some(result)
 }
 
-pub(super) fn immediate_receipt_journal(
+pub fn immediate_receipt_journal(
     result: &Value, call: &PendingCall, answer: &JournalValue, stable_exec_order: bool,
 ) -> Option<Journal> {
     if result["dispatch"][&call.key]["immediate_intent"] != true { return None; }
@@ -107,7 +112,7 @@ pub(super) fn immediate_receipt_journal(
     Some(journal)
 }
 
-pub(super) fn external_reconciliation_bindings(id: &str, journal: &Value, result: Option<&Value>) -> Value {
+pub fn external_reconciliation_bindings(id: &str, journal: &Value, result: Option<&Value>) -> Value {
     let Ok(journal) = serde_json::from_value::<Journal>(journal.clone()) else {
         return json!([]);
     };
@@ -120,7 +125,7 @@ pub(super) fn external_reconciliation_bindings(id: &str, journal: &Value, result
             return None;
         }
         let revision = value.revision();
-        let call_hash = native_exec::options_hash(&json!({
+        let call_hash = options_hash(&json!({
             "run_id": id, "key": key, "revision": revision,
             "kind": kind, "args": call["args"],
         }));
@@ -128,7 +133,7 @@ pub(super) fn external_reconciliation_bindings(id: &str, journal: &Value, result
     }).collect::<Vec<_>>())
 }
 
-pub(super) fn effect_intents(metadata: Option<&Value>, result: Option<&Value>) -> BTreeMap<String, String> {
+pub fn effect_intents(metadata: Option<&Value>, result: Option<&Value>) -> BTreeMap<String, String> {
     let mut intents = metadata.and_then(|metadata| {
         serde_json::from_value::<BTreeMap<String, String>>(metadata["immediate_effect_intents"].clone()).ok()
     }).unwrap_or_default();
@@ -148,8 +153,8 @@ pub(super) fn effect_intents(metadata: Option<&Value>, result: Option<&Value>) -
     intents
 }
 
-pub(super) struct ResolutionProjection<'a> { pub key: &'a str, pub revision: u64, pub call_hash: &'a str, pub evidence: &'a str, pub value: &'a Value }
-pub(super) fn confirm_projected_result(
+pub struct ResolutionProjection<'a> { pub key: &'a str, pub revision: u64, pub call_hash: &'a str, pub evidence: &'a str, pub value: &'a Value }
+pub fn confirm_projected_result(
     journal: &Journal,
     bindings: &Value,
     resolution: ResolutionProjection<'_>,

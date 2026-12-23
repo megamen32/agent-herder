@@ -359,7 +359,7 @@ impl WorkflowApplication {
                     let intent = job.result.as_ref().is_some_and(|result| {
                         result["dispatch"][key]["immediate_intent"] == true
                     });
-                    decision = immediate_admission_decision(&job.state, busy,
+                    decision = immediate_admission_decision(job.state == JobState::Running, busy,
                         intent && pre_dispatch_claim.is_none() && !replayable_state_write);
                     if decision == ImmediateAdmissionDecision::Dispatch {
                         #[cfg(test)]
