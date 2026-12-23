@@ -177,7 +177,7 @@ fn first_send_into_a_new_draft_and_a_queue_send_into_another_directory_reach_nat
 fn a_new_draft_without_a_native_row_is_observed_as_loaded_and_idle() {
     let (fixture, app) = projects();
     let _fake = Fake::spawn(&fixture.server_root(), Scenario::default());
-    index_task(&fixture.home, FIRST, &app);
+    index_task(&fixture.home, FIRST, &app.join("")); // the index repeats the registered root
     let (_, replies) = run_writer(
         &fixture,
         &[
@@ -197,7 +197,7 @@ fn a_new_draft_without_a_native_row_is_observed_as_loaded_and_idle() {
 fn a_loaded_session_with_a_finished_turn_is_idle_for_the_queue() {
     let (fixture, app) = projects();
     let _fake = Fake::spawn(&fixture.server_root(), Scenario::default());
-    index_task(&fixture.home, FREE, &app);
+    index_task(&fixture.home, FREE, &app.join(""));
     rusqlite::Connection::open(fixture.home.join(".zcode/v2/tasks-index.sqlite"))
         .unwrap()
         .execute("update tasks set task_status='completed'", [])

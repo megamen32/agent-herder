@@ -3,6 +3,7 @@ use super::archive;
 use super::cold_continuation::{self, Continuation, Probe, Step};
 use super::cold_read::{self, ColdQueue};
 use super::connection::{ZcodeConnection, ZcodeInstance, workspace::observe_instance};
+use super::directory::bare;
 use super::message_view::{message_views, resolve_message_limit, session_entry};
 use super::native_api;
 use super::native_transcript::{self, Failure};
@@ -490,7 +491,8 @@ impl Observer {
             if !seen.insert(id.clone()) {
                 continue;
             }
-            let mut cwd: String = row.get(1).map_err(|_| BAD)?;
+            // The index repeats the registered root; a live session is found by the bare directory.
+            let mut cwd = bare(&row.get::<_, String>(1).map_err(|_| BAD)?).to_owned();
             let title: String = row.get(2).map_err(|_| BAD)?;
             let raw: String = row.get(3).map_err(|_| BAD)?;
             let task: i64 = row.get(4).map_err(|_| BAD)?;

@@ -303,7 +303,8 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
                     return fail("fixture read refused");
                 }
             }
-            if !state.0 {
+            // Observed on 4.1.2: a live session is found by the workspace key it was created with.
+            if !state.0 || created.as_ref().is_some_and(|a| a["workspaceKey"] != args["workspaceKey"]) {
                 return fail(RUNTIME_NOT_READY);
             }
             let mut payload = session_payload(&session, &cwd, draft);
