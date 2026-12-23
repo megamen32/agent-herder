@@ -199,6 +199,7 @@ async fn settle(
         warnings.extend(visibility::last_stop_warning(chat, &after, now_s));
         warnings.extend(ask_delivery::warnings(chat, &after.runtime.pending, runs, now_ms));
     }
+    warnings.extend(visibility::step_warnings(chat, &settled));
     Ok((ran, warnings))
 }
 

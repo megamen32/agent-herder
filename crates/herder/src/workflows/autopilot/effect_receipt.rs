@@ -3,7 +3,7 @@
 //! confirmed stop or callback leaves its owed list. A reply without an id is no receipt, so its
 //! intent stays pending. Every function is pure.
 use super::{
-    ChatRecord, executor::Step, stop_receipt,
+    ChatRecord, executor::{Step, send_key}, stop_receipt,
     tick::{Effect, Intent},
 };
 
@@ -15,7 +15,12 @@ pub struct Confirmed {
     pub callbacks: Vec<String>,
     /// (intent key, message id) of each delivery the chat accepted.
     pub deliveries: Vec<(String, String)>,
+    /// Keys of the sends that provably reached nothing: their messages go again under the next key.
+    pub not_sent: Vec<String>,
 }
+
+/// How a step says that its message provably reached nothing.
+pub const NOT_SENT: &str = "not sent: ";
 
 /// Pure: a message id is a receipt only when it is not empty.
 pub fn receipt_id(id: Option<String>) -> Option<String> {
@@ -33,6 +38,9 @@ pub fn confirmed(steps: &[Step], outcomes: &[Result<Option<String>, String>]) ->
                 if let Some(id) = receipt_id(id.clone()) {
                     confirmed.deliveries.push((key.clone(), id));
                 }
+            }
+            (Step::Deliver { key, .. } | Step::Notify { key, .. }, Err(error)) if error.starts_with(NOT_SENT) => {
+                confirmed.not_sent.push(key.clone());
             }
             _ => {}
         }
@@ -54,7 +62,7 @@ fn is_delivery(effect: &Effect) -> bool {
 pub fn record(chat: &ChatRecord, confirmed: &Confirmed) -> Option<ChatRecord> {
     let mut next = chat.clone();
     let stopped = stop_receipt::settle(&mut next, &confirmed.stops);
-    let delivered = settle_deliveries(&mut next, &confirmed.deliveries);
+    let delivered = settle_deliveries(&mut next, confirmed);
     let before = next.runtime.callbacks.len();
     next.runtime.callbacks.retain(|intent| !confirmed.callbacks.contains(&intent.key));
     if !(stopped || delivered || before != next.runtime.callbacks.len()) {
@@ -64,12 +72,16 @@ pub fn record(chat: &ChatRecord, confirmed: &Confirmed) -> Option<ChatRecord> {
     Some(next)
 }
 
-fn settle_deliveries(chat: &mut ChatRecord, deliveries: &[(String, String)]) -> bool {
+fn settle_deliveries(chat: &mut ChatRecord, confirmed: &Confirmed) -> bool {
     let mut changed = false;
     for intent in chat.runtime.pending.iter_mut().filter(|intent| intent.receipt.is_none() && is_delivery(&intent.effect)) {
-        if let Some((_, id)) = deliveries.iter().find(|(key, _)| *key == intent.key) {
+        let sent_as = send_key(&intent.key, intent.attempts);
+        if let Some((_, id)) = confirmed.deliveries.iter().find(|(key, _)| *key == sent_as) {
             intent.receipt = Some(id.clone());
             chat.runtime.own_ids.insert(id.clone());
+            changed = true;
+        } else if confirmed.not_sent.contains(&sent_as) {
+            intent.attempts = intent.attempts.saturating_add(1);
             changed = true;
         }
     }
@@ -78,7 +90,7 @@ fn settle_deliveries(chat: &mut ChatRecord, deliveries: &[(String, String)]) -> 
 
 /// Pure: the step outcomes after a save that lost every CAS. The effects happened, but their
 /// receipts are not recorded, so each such step reports an error and the next tick sorts it out:
-/// a stop or callback is handed out again, a delivery is never sent again.
+/// a stop or callback is handed out again, a delivery is asked about again under its own key.
 pub fn unsaved(steps: &[Step], confirmed: &Confirmed, results: &mut [Result<(), String>]) {
     for (step, result) in steps.iter().zip(results.iter_mut()) {
         if result.is_err() {
@@ -92,7 +104,7 @@ pub fn unsaved(steps: &[Step], confirmed: &Confirmed, results: &mut [Result<(), 
                 Err("callback receipt not saved; the next tick sends it again under the same key".into())
             }
             Step::Deliver { key, .. } | Step::Notify { key, .. } if confirmed.deliveries.iter().any(|(seen, _)| seen == key) => {
-                Err("delivery receipt not saved; the message is not sent again".into())
+                Err("delivery receipt not saved; the next tick reads it under the same key".into())
             }
             _ => continue,
         };
@@ -146,7 +158,22 @@ mod tests {
             stops: stops.iter().map(|s| (*s).to_owned()).collect(),
             callbacks: callbacks.iter().map(|s| (*s).to_owned()).collect(),
             deliveries: deliveries.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+            not_sent: vec![],
         }
+    }
+
+    #[test]
+    fn autopilot_effect_receipt_not_sent_moves_to_the_next_key() {
+        let steps = vec![Step::Deliver { key: "d".into(), text: "fix".into() }, Step::Notify { key: "n".into(), text: "pause".into() }];
+        let outcomes = vec![Err(format!("{NOT_SENT}busy")), Err("outcome unknown".to_owned())];
+        let refused = confirmed(&steps, &outcomes);
+        assert_eq!(refused, Confirmed { not_sent: vec!["d".into()], ..Confirmed::default() });
+        let once = record(&chat(vec![correction("d")], vec![], true), &refused).expect("the refusal is recorded");
+        assert_eq!((once.runtime.pending[0].attempts, once.runtime.pending[0].receipt.clone()), (1, None));
+        // The same refusal again names a key that is already spent, so it changes nothing.
+        assert_eq!(record(&once, &refused), None);
+        let sent = record(&once, &confirm(&[], &[], &[("d:attempt:2", "m1")])).expect("the second key was taken");
+        assert_eq!(sent.runtime.pending[0].receipt.as_deref(), Some("m1"));
     }
 
     #[test]
