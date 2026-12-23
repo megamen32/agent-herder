@@ -463,4 +463,18 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         description: "Get the public link that lets an agent without herder MCP create a new mailbox topic; the page explains itself and returns the topic link for the other agent.",
         read_only: false,
     },
+    Flat {
+        name: "goal_set",
+        tool: "goal_set",
+        action: None,
+        description: "Tell other agents of a project what you are working on: your goal, how it is checked, and your to-do list. Call it when you start work and when the list or state changes; only the fields you pass change, todos is always the whole list, a different text starts a new goal. topic is the project name (or pass cwd). Nobody is notified.",
+        read_only: false,
+    },
+    Flat {
+        name: "goal_list",
+        tool: "goal_list",
+        action: None,
+        description: "Who is working on what: open goals and to-do lists agents set in a project topic (topic or cwd; neither means every topic). Read it before you start, to avoid doing the same work twice.",
+        read_only: true,
+    },
 ];

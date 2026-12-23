@@ -11,6 +11,7 @@ pub mod channel;
 #[cfg(unix)]
 pub mod channel_store;
 pub mod coordinator;
+pub mod goals;
 pub mod mailbox;
 #[cfg(unix)]
 pub mod mailbox_page;

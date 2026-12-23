@@ -11,6 +11,7 @@
 //! Spec: https://claude.ai/artifact/SoNSsU7Uxwt4DbbdGJvrSi
 
 mod decide;
+mod goal;
 mod model;
 mod parse;
 mod wake;
@@ -20,6 +21,7 @@ pub use decide::{
     decide_delete, decide_edit, decide_join, decide_post, decide_read, events_after, key_hash,
     key_matches, topic_for_workspace, unread_for, validate_member, validate_topic, visible,
 };
+pub use goal::{Goal, GoalLine, GoalState, Todo, TodoState, decide_goal};
 pub use model::{
     Answer, Channel, Edit, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Target,
 };
